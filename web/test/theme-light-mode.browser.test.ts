@@ -4242,8 +4242,30 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 const multiline = document.querySelector('.controls-mobile-multiline');
                 const wrapper = document.querySelector('.controls-wrapper') as HTMLElement | null;
                 const actions = document.querySelector('.controls-composer-trailing-actions') as HTMLElement | null;
+                const quickTriggers = document.querySelector('.controls-composer-quick-triggers') as HTMLElement | null;
                 const composer = document.querySelector('.controls-composer') as HTMLElement | null;
                 const r = actions?.getBoundingClientRect() ?? composer?.getBoundingClientRect();
+                const pickActionsBgPoint = (target: HTMLElement | null, fallback: DOMRect | undefined) => {
+                  if (!target && !fallback) return null;
+                  const rect = target?.getBoundingClientRect() ?? fallback!;
+                  const padBottom = target ? Number.parseFloat(getComputedStyle(target).paddingBottom || '0') : 0;
+                  const candidates = [
+                    ...(padBottom >= 4 ? [{ x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.bottom - padBottom / 2) }] : []),
+                    { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) },
+                    { x: Math.round(rect.left + 8), y: Math.round(rect.top + rect.height / 2) },
+                  ];
+                  for (const pt of candidates) {
+                    const hit = document.elementFromPoint(pt.x, pt.y);
+                    if (target && hit === target) {
+                      return { x: pt.x, y: pt.y, right: rect.right, bottom: rect.bottom, hitIsActionsBg: true, hitTag: hit.tagName };
+                    }
+                  }
+                  const fallbackPt = candidates[0]!;
+                  const hit = document.elementFromPoint(fallbackPt.x, fallbackPt.y);
+                  return { x: fallbackPt.x, y: fallbackPt.y, right: rect.right, bottom: rect.bottom, hitIsActionsBg: Boolean(target && hit === target), hitTag: hit?.tagName || 'null' };
+                };
+                const qtRect = quickTriggers?.getBoundingClientRect() ?? null;
+                const actRect = actions?.getBoundingClientRect() ?? null;
                 const readBlur = (el: HTMLElement | null, pseudo?: string) => {
                   if (!el) return '';
                   const c = getComputedStyle(el, pseudo);
@@ -4268,7 +4290,9 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 document.documentElement.setAttribute('data-native-platform', 'ios');
                 return {
                   hasMultiline: Boolean(multiline),
-                  actionsBox: r ? { x: Math.round(r.left + 8), y: Math.round(r.top + r.height / 2), right: r.right, bottom: r.bottom } : null,
+                  actionsBox: pickActionsBgPoint(actions, r),
+                  quickTriggersRight: qtRect?.right ?? null,
+                  trailingActionsLeft: actRect?.left ?? null,
                   wrapperSelfBlur,
                   wrapperBorderTop,
                   wrapperBorderTopW,
@@ -4295,6 +4319,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               expect(mlProbe.iosMacBlur, `[07g/${vp.key}] .native-ios-mac host must keep backdropFilter disabled`).toBe('none');
               expect(mlProbe.macDesktopBlur, `[07g/${vp.key}] .native-mac-desktop host must keep backdropFilter disabled`).toBe('none');
               expect(mlProbe.actionsBox, `[07g/${vp.key}] Missing multiline trailing actions rect`).not.toBeNull();
+              expect(mlProbe.actionsBox!.hitIsActionsBg, `[07g/${vp.key}] Sample point must hit .controls-composer-trailing-actions bg, not ${mlProbe.actionsBox!.hitTag}`).toBe(true);
+              if (mlProbe.quickTriggersRight !== null && mlProbe.trailingActionsLeft !== null) {
+                expect(mlProbe.quickTriggersRight, `[07g/${vp.key}] Quick triggers overlap trailing actions`).toBeLessThanOrEqual(mlProbe.trailingActionsLeft + 0.5);
+              }
               expect(mlProbe.actionsBox!.x).toBeGreaterThanOrEqual(0);
               expect(mlProbe.actionsBox!.x).toBeLessThan(vp.width);
               expect(mlProbe.actionsBox!.y).toBeGreaterThanOrEqual(0);
@@ -4337,6 +4365,23 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   };
                   const expRect = expanded ? expanded.getBoundingClientRect() : null;
                   const actRect = actions?.getBoundingClientRect() ?? expRect;
+                  const qtRect = document.querySelector('.controls-composer-quick-triggers')?.getBoundingClientRect() ?? null;
+                  const actSample = (() => {
+                    if (!actRect) return null;
+                    const candidates = [
+                      { x: Math.round(actRect.left + actRect.width / 2), y: Math.round(actRect.top + actRect.height / 2) },
+                      { x: Math.round(actRect.left + 8), y: Math.round(actRect.top + actRect.height / 2) },
+                    ];
+                    for (const pt of candidates) {
+                      const hit = document.elementFromPoint(pt.x, pt.y);
+                      if (actions && hit === actions) {
+                        return { x: pt.x, y: pt.y, top: actRect.top, bottom: actRect.bottom, left: actRect.left, right: actRect.right, hitIsActionsBg: true, hitTag: hit.tagName };
+                      }
+                    }
+                    const fallbackPt = candidates[0]!;
+                    const hit = document.elementFromPoint(fallbackPt.x, fallbackPt.y);
+                    return { x: fallbackPt.x, y: fallbackPt.y, top: actRect.top, bottom: actRect.bottom, left: actRect.left, right: actRect.right, hitIsActionsBg: Boolean(actions && hit === actions), hitTag: hit?.tagName || 'null' };
+                  })();
                   return {
                     hasExpanded: Boolean(expanded),
                     blur,
@@ -4344,7 +4389,9 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     expRect: expRect ? { top: Math.round(expRect.top), left: Math.round(expRect.left), bottom: Math.round(expRect.bottom), right: Math.round(expRect.right), height: Math.round(expRect.height) } : null,
                     collapseHit: checkCenterHit(collapseBtn),
                     sendHit: checkCenterHit(sendBtn),
-                    actionsSample: actRect ? { x: Math.round(actRect.left + 8), y: Math.round(actRect.top + actRect.height / 2), top: actRect.top, bottom: actRect.bottom, left: actRect.left, right: actRect.right } : null,
+                    actionsSample: actSample,
+                    quickTriggersRight: qtRect?.right ?? null,
+                    trailingActionsLeft: actRect?.left ?? null,
                   };
                 }, maxHeight);
                 expect(probe.hasExpanded, `[07g/${vp.key}/${tag}] Missing .controls-composer-mobile-expanded`).toBe(true);
@@ -4371,6 +4418,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               expect(expSnap.contrastIssues, `[07g/${vp.key}] Expanded mobile composer contrast issues: ${JSON.stringify(expSnap.contrastIssues)}`).toEqual([]);
               const lightExpProbe = await assertExpandedReachable('light', vp.height, 'light-full');
               if (!pro) {
+                expect(lightExpProbe.actionsSample!.hitIsActionsBg, `[07g/${vp.key}] Expanded sample must hit .controls-composer-trailing-actions bg, not ${lightExpProbe.actionsSample!.hitTag}`).toBe(true);
+                if (lightExpProbe.quickTriggersRight !== null && lightExpProbe.trailingActionsLeft !== null) {
+                  expect(lightExpProbe.quickTriggersRight, `[07g/${vp.key}] Expanded quick triggers overlap trailing actions`).toBeLessThanOrEqual(lightExpProbe.trailingActionsLeft + 0.5);
+                }
                 const expPng = decodePngPixels(await page.screenshot({ path: join(auditShotDir, 'light-final-audit-mobile-composer-expanded.png'), fullPage: true }));
                 const epx = expPng.getRgb(lightExpProbe.actionsSample!.x, lightExpProbe.actionsSample!.y);
                 expect(rgbLuminance(epx), `[07g/${vp.key}] Expanded composer trailing bar leaked dark bg: rgb(${epx.join(',')})`).toBeGreaterThan(0.72);

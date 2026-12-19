@@ -320,6 +320,7 @@ describe('Composer mic stationary geometry in real Chromium', () => {
           const trailingRect = trailing.getBoundingClientRect();
           return {
             composerDirection: getComputedStyle(composer).flexDirection,
+            composerFlexWrap: getComputedStyle(composer).flexWrap,
             trailingPosition: getComputedStyle(trailing).position,
             flexDirection: getComputedStyle(split).flexDirection,
             paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
@@ -329,7 +330,9 @@ describe('Composer mic stationary geometry in real Chromium', () => {
             inputHeight: inputRect.height,
           };
         });
-        expect(procMetrics.composerDirection).toBe('column');
+        // Dual-row multiline composer wraps bottom quick-triggers + trailing actions on row 2 below full-width input.
+        expect(procMetrics.composerDirection).toBe('row');
+        expect(procMetrics.composerFlexWrap).toBe('wrap');
         expect(procMetrics.trailingPosition).toBe('static');
         expect(procMetrics.flexDirection).toBe('row');
         expect(procMetrics.paddingRight).toBeLessThanOrEqual(20);
