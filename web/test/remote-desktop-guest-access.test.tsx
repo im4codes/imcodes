@@ -1636,4 +1636,366 @@ describe('RemoteDesktopGuestAccess', () => {
     const postSaveInput = await screen.findByLabelText('remote_desktop.guest.save_name_placeholder') as HTMLInputElement;
     expect(postSaveInput.hasAttribute('maxlength')).toBe(false);
   });
+
+  it('preserves entered publicNodeId while clearing account state when onWebLogin resolves an async account switch, and clears on subsequent switches', async () => {
+    const serverUrl = 'https://srv-a.example';
+    localStorage.setItem(
+      `imcodes_rd_saved_bookmarks_v1:${encodeURIComponent(serverUrl)}:user-a`,
+      JSON.stringify([{ publicNodeId: '5123456789', name: 'Alpha-Bookmark', savedAt: 1000 }]),
+    );
+    localStorage.setItem(
+      `imcodes_rd_connect_history_v1:${encodeURIComponent(serverUrl)}:user-a`,
+      JSON.stringify([{ publicNodeId: '5999999999', name: 'Alpha-History', mode: 'password', lastOutcome: 'device_offline', connectedAt: 2000 }]),
+    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/password/login')) {
+        return new Response(JSON.stringify({ ok: true, apiKey: 'web-key-1', userId: 'user-b', keyId: 'kid-1' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const listSavedDevices = vi.fn(async () => [
+      { id: 'saved-a', publicNodeId: '4668926325', displayName: 'Alpha-Office', customName: 'Alpha-Office', savedAt: 1000 },
+    ]);
+    const provePassword = vi.fn(async () => ({ status: 'auth_required' as const }));
+    const onWebLogin = vi.fn();
+    const api = {
+      listSavedDevices,
+      provePassword,
+    } as unknown as RemoteDesktopAccessApi;
+
+    const view = render(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-a"
+        serverUrl={serverUrl}
+        onWebLogin={onWebLogin}
+        onExit={vi.fn()}
+        api={api}
+      />,
+    );
+    expect(await screen.findByText('Alpha-Office')).toBeTruthy();
+    expect(screen.getByText('Alpha-Bookmark')).toBeTruthy();
+    expect(screen.getByText('Alpha-History')).toBeTruthy();
+
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5987654321' } });
+    fireEvent.input(screen.getByLabelText(/alias_label/), { target: { value: 'Target-Alias' } });
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'secret-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await screen.findByText('remote_desktop.guest.state_auth_required');
+
+    // Complete embedded web login -> authMode clears and state returns to 'idle' before parent updates accountUserId.
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.sign_in' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'login.password_signin' }));
+    fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'bob' } });
+    fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'Passw0rd1!' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
+    await waitFor(() => expect(onWebLogin).toHaveBeenCalledTimes(1));
+    expect((await screen.findByLabelText(/public_id/) as HTMLInputElement).value).toBe('5987654321');
+
+    // Async account switch arrives after handleEmbeddedAuthComplete() already cleared authFlowActiveRef.
+    const nextList = vi.fn(async () => []);
+    view.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-b"
+        serverUrl={serverUrl}
+        onWebLogin={onWebLogin}
+        onExit={vi.fn()}
+        api={{ ...api, listSavedDevices: nextList } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect(nextList).toHaveBeenCalledTimes(1));
+    expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe('5987654321');
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText(/password/) as HTMLInputElement).value).toBe('');
+    expect(screen.queryByText('Alpha-Office')).toBeNull();
+    expect(screen.queryByText('Alpha-Bookmark')).toBeNull();
+    expect(screen.queryByText('Alpha-History')).toBeNull();
+
+    // Pending transition was consumed once: an unrelated subsequent switch MUST clear publicNodeId.
+    view.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-c"
+        serverUrl={serverUrl}
+        onWebLogin={onWebLogin}
+        onExit={vi.fn()}
+        api={{ ...api, listSavedDevices: nextList } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect(nextList).toHaveBeenCalledTimes(2));
+    expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe('');
+  });
+
+  it('handles async onLoginSuccess account/server switch, same-scope no-arm, and exit/submit clearing', async () => {
+    (globalThis as { Capacitor?: unknown }).Capacitor = { isNativePlatform: () => true };
+    const makeFetch = (userId: string) => vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/password/login')) {
+        return new Response(JSON.stringify({ ok: true, apiKey: 'native-key-1', userId, keyId: 'kid-1' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    // (a) Different user/server via onLoginSuccess preserves publicNodeId once, then clears on next switch.
+    vi.stubGlobal('fetch', makeFetch('user-b'));
+    const onLoginSuccess = vi.fn();
+    const provePassword = vi.fn(async () => ({ status: 'auth_required' as const }));
+    const listA = vi.fn(async () => [
+      { id: 'saved-a', publicNodeId: '4668926325', displayName: 'Alpha-Native', customName: 'Alpha-Native', savedAt: 1000 },
+    ]);
+    const listEmpty = vi.fn(async () => []);
+    const viewA = render(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-a"
+        serverUrl="https://srv-a.example"
+        onLoginSuccess={onLoginSuccess}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listA } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    expect(await screen.findByText('Alpha-Native')).toBeTruthy();
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5987654321' } });
+    fireEvent.input(screen.getByLabelText(/alias_label/), { target: { value: 'Old-Alias' } });
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'secret-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await screen.findByText('remote_desktop.guest.state_auth_required');
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.sign_in' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'login.password_signin' }));
+    fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'bob' } });
+    fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'Passw0rd1!' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
+    await waitFor(() => expect(onLoginSuccess).toHaveBeenCalledWith('user-b', 'https://srv-a.example', undefined));
+
+    viewA.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-b"
+        serverUrl="https://srv-b.example"
+        onLoginSuccess={onLoginSuccess}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect(listEmpty).toHaveBeenCalledTimes(1));
+    expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe('5987654321');
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText(/password/) as HTMLInputElement).value).toBe('');
+    expect(screen.queryByText('Alpha-Native')).toBeNull();
+
+    viewA.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-c"
+        serverUrl="https://srv-b.example"
+        onLoginSuccess={onLoginSuccess}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect(listEmpty).toHaveBeenCalledTimes(2));
+    expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe('');
+    viewA.unmount();
+
+    // (b) Same-scope onLoginSuccess does not arm the pending transition ref.
+    vi.stubGlobal('fetch', makeFetch('user-a'));
+    const onSameLogin = vi.fn();
+    const viewB = render(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-a"
+        serverUrl="https://srv-a.example"
+        onLoginSuccess={onSameLogin}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5987654321' } });
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'secret-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await screen.findByText('remote_desktop.guest.state_auth_required');
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.sign_in' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'login.password_signin' }));
+    fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'alice' } });
+    fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'Passw0rd1!' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
+    await waitFor(() => expect(onSameLogin).toHaveBeenCalledWith('user-a', 'https://srv-a.example', undefined));
+
+    viewB.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-b"
+        serverUrl="https://srv-a.example"
+        onLoginSuccess={onSameLogin}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe(''));
+    viewB.unmount();
+
+    // (c) Same-user onWebLogin followed by a new submit clears the pending ref before a later switch.
+    delete (globalThis as { Capacitor?: unknown }).Capacitor;
+    vi.stubGlobal('fetch', makeFetch('user-a'));
+    const onWebSame = vi.fn();
+    const proveOffline = vi.fn()
+      .mockResolvedValueOnce({ status: 'auth_required' as const })
+      .mockResolvedValueOnce({ status: 'device_offline' as const });
+    const viewC = render(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-a"
+        serverUrl="https://srv-a.example"
+        onWebLogin={onWebSame}
+        onExit={vi.fn()}
+        api={{ provePassword: proveOffline, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5987654321' } });
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'secret-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await screen.findByText('remote_desktop.guest.state_auth_required');
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.sign_in' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'login.password_signin' }));
+    fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'alice' } });
+    fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'Passw0rd1!' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
+    await waitFor(() => expect(onWebSame).toHaveBeenCalledTimes(1));
+
+    // User submits again while staying on user-a -> clears pending embedded-auth transition.
+    fireEvent.input(await screen.findByLabelText(/password/), { target: { value: 'secret-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await screen.findByText('remote_desktop.guest.state_device_offline');
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.try_again' }));
+    viewC.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-b"
+        serverUrl="https://srv-a.example"
+        onWebLogin={onWebSame}
+        onExit={vi.fn()}
+        api={{ provePassword: proveOffline, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe(''));
+    viewC.unmount();
+
+    // (d) Same-user onWebLogin followed by handleExit() clears the pending ref before any later switch.
+    const onWebExit = vi.fn();
+    const viewD = render(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-a"
+        serverUrl="https://srv-a.example"
+        onWebLogin={onWebExit}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5987654321' } });
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'secret-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await screen.findByText('remote_desktop.guest.state_auth_required');
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.sign_in' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'login.password_signin' }));
+    fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'alice' } });
+    fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'Passw0rd1!' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
+    await waitFor(() => expect(onWebExit).toHaveBeenCalledTimes(1));
+    await screen.findByLabelText(/public_id/);
+    fireEvent.click(viewD.container.querySelector('.remote-desktop-guest-exit') as HTMLButtonElement);
+    viewD.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-b"
+        serverUrl="https://srv-a.example"
+        onWebLogin={onWebExit}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe(''));
+  });
+
+  it('re-triggers invite resolution instead of stranding in resolving when embedded login completes an async account switch', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/password/login')) {
+        return new Response(JSON.stringify({ ok: true, apiKey: 'web-key-inv', userId: 'user-b', keyId: 'kid-inv' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let resolveSecond!: (value: RemoteDesktopGuestReady) => void;
+    let resolveThird!: (value: RemoteDesktopGuestReady) => void;
+    const resolveInvite = vi.fn()
+      .mockResolvedValueOnce({ status: 'auth_required' as const })
+      .mockImplementationOnce(() => new Promise<RemoteDesktopGuestReady>((resolve) => { resolveSecond = resolve; }))
+      .mockImplementationOnce(() => new Promise<RemoteDesktopGuestReady>((resolve) => { resolveThird = resolve; }));
+    const starter: RemoteDesktopGuestSessionStarter = { start: vi.fn(async () => ({ stop: vi.fn() })) };
+    const onWebLogin = vi.fn();
+    const bootstrap = Promise.resolve({ status: 'invite' as const, token: 'I'.repeat(43) });
+    const api = { resolveInvite, listSavedDevices: vi.fn(async () => []) } as unknown as RemoteDesktopAccessApi;
+
+    const view = render(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-a"
+        serverUrl="https://srv-a.example"
+        bootstrap={bootstrap}
+        onWebLogin={onWebLogin}
+        onExit={vi.fn()}
+        api={api}
+        sessionStarter={starter}
+      />,
+    );
+    await screen.findByText('remote_desktop.guest.state_auth_required');
+    expect(resolveInvite).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.sign_in' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'login.password_signin' }));
+    fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'bob' } });
+    fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'Passw0rd1!' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
+    await waitFor(() => expect(onWebLogin).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(resolveInvite).toHaveBeenCalledTimes(2));
+
+    // Async account switch arrives while resolveInvite #2 is in flight -> invalidates #2 and starts #3.
+    view.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-b"
+        serverUrl="https://srv-a.example"
+        bootstrap={bootstrap}
+        onWebLogin={onWebLogin}
+        onExit={vi.fn()}
+        api={api}
+        sessionStarter={starter}
+      />,
+    );
+    await waitFor(() => expect(resolveInvite).toHaveBeenCalledTimes(3));
+
+    // Stale #2 resolving must be ignored; #3 transitions cleanly to waiting_for_consent.
+    resolveSecond(await ready());
+    await Promise.resolve();
+    expect(starter.start).not.toHaveBeenCalled();
+
+    resolveThird(await ready());
+    expect(await screen.findByText(/waiting_for_consent/)).toBeTruthy();
+    expect(starter.start).toHaveBeenCalledTimes(1);
+  });
 });

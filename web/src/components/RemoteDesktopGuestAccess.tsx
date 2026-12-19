@@ -237,6 +237,7 @@ export function RemoteDesktopGuestAccess({
   const aliasAutoFilledForRef = useRef<string | null>(null);
   const authFlowActiveRef = useRef(false);
   authFlowActiveRef.current = authMode !== null || state === 'auth_required';
+  const pendingEmbeddedAuthTransitionRef = useRef<{ fromScopeKey: string } | null>(null);
   const initialPublicNodeIdRef = useRef(initialPublicNodeId);
   initialPublicNodeIdRef.current = initialPublicNodeId;
 
@@ -898,6 +899,14 @@ export function RemoteDesktopGuestAccess({
     prevScopeKeyRef.current = scopeKey;
     prevScopeReadyRef.current = scopeReady;
 
+    const pendingEmbeddedAuth = pendingEmbeddedAuthTransitionRef.current;
+    const isEmbeddedAuthCompletion = transitioned
+      && pendingEmbeddedAuth !== null
+      && pendingEmbeddedAuth.fromScopeKey === previousKey;
+    if (transitioned) {
+      pendingEmbeddedAuthTransitionRef.current = null;
+    }
+
     const isPromotingCurrentAttempt = transitioned
       && activeAttemptTargetScopeKeyRef.current !== null
       && activeAttemptTargetScopeKeyRef.current === scopeKey;
@@ -932,9 +941,13 @@ export function RemoteDesktopGuestAccess({
       setError(null);
       setAlias('');
       aliasAutoFilledForRef.current = null;
-      if (!authFlowActiveRef.current) {
+      if (!authFlowActiveRef.current && !isEmbeddedAuthCompletion) {
         setPublicNodeId(normalizePublicNodeId(initialPublicNodeIdRef.current));
         setState('idle');
+      } else if (isEmbeddedAuthCompletion && invite.current) {
+        // attemptSeq.current was just bumped above; re-run invite resolution
+        // under the new account scope so it is never stranded in 'resolving'.
+        void resolveInvite();
       }
     }
 
@@ -964,6 +977,7 @@ export function RemoteDesktopGuestAccess({
     event.preventDefault();
     const formValidation = validateGuestFormInput(publicNodeId, password);
     if (!formValidation.canSubmit) return;
+    pendingEmbeddedAuthTransitionRef.current = null;
     const seq = ++attemptSeq.current;
     session.current?.stop(REMOTE_DESKTOP_STOP_ORIGIN.GUEST_RETRY);
     session.current = null;
@@ -1100,7 +1114,10 @@ export function RemoteDesktopGuestAccess({
     setState('idle');
   };
 
-  const handleEmbeddedAuthComplete = () => {
+  const handleEmbeddedAuthComplete = (trackScopeTransition = true) => {
+    pendingEmbeddedAuthTransitionRef.current = trackScopeTransition
+      ? { fromScopeKey: scopeKeyRef.current }
+      : null;
     setAuthMode(null);
     retryOrReset();
   };
@@ -1140,9 +1157,15 @@ export function RemoteDesktopGuestAccess({
             handleEmbeddedAuthComplete();
           } : undefined}
           onLoginSuccess={!standalone ? (userId, resolvedUrl, r2RelayEnabled) => {
-            loginUserIdRef.current = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+            const normalizedUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+            const resolvedServer = typeof resolvedUrl === 'string' && resolvedUrl.trim()
+              ? resolvedUrl.trim()
+              : scopeServerUrl;
+            const sameScope = normalizedUserId !== null
+              && `${resolvedServer ?? ''}\u0000${normalizedUserId}` === scopeKeyRef.current;
+            loginUserIdRef.current = normalizedUserId;
             onLoginSuccess?.(userId, resolvedUrl, r2RelayEnabled);
-            handleEmbeddedAuthComplete();
+            handleEmbeddedAuthComplete(!sameScope);
           } : undefined}
         />
       </div>,
@@ -1150,6 +1173,7 @@ export function RemoteDesktopGuestAccess({
   }
 
   const handleExit = () => {
+    pendingEmbeddedAuthTransitionRef.current = null;
     activeAttemptTargetScopeKeyRef.current = null;
     void clearRemoteDesktopSessionBrowserKey(publicNodeId, sessionKeyScopeRef.current ?? undefined);
     onExit();
@@ -1402,10 +1426,10 @@ export function RemoteDesktopGuestAccess({
           {state === 'auth_required' && <>
             <p>{t('remote_desktop.guest.auth_required_help')}</p>
             <div class="remote-desktop-guest-auth-actions">
-              <button type="button" onClick={() => setAuthMode('login')}>
+              <button type="button" onClick={() => { pendingEmbeddedAuthTransitionRef.current = null; setAuthMode('login'); }}>
                 {t('remote_desktop.guest.sign_in')}
               </button>
-              <button type="button" onClick={() => setAuthMode('register')}>
+              <button type="button" onClick={() => { pendingEmbeddedAuthTransitionRef.current = null; setAuthMode('register'); }}>
                 {t('remote_desktop.guest.register')}
               </button>
             </div>
