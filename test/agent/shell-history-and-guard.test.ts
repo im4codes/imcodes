@@ -167,6 +167,144 @@ import { stopWatching as stopOpenCodeWatching } from '../../src/daemon/opencode-
 import { trackProcessLaunchWork } from '../helpers/process-launch-work.js';
 import { drainSessionTestPersistence } from '../helpers/session-test-persistence.js';
 
+function runInteractivePtyShell(options: {
+  label: string;
+  launchCmd: string;
+  env: Record<string, string | undefined>;
+  startupDelaySec: number;
+  commands?: string[];
+  rawInput?: string;
+  useCtty: boolean;
+  timeoutSec?: number;
+}): string {
+  const py = [
+    'import errno, fcntl, os, pty, select, subprocess, sys, termios, time',
+    'label = sys.argv[1]',
+    'cmd = sys.argv[2]',
+    'startup_delay = float(sys.argv[3])',
+    'use_ctty = sys.argv[4] == "1"',
+    'timeout_sec = float(sys.argv[5])',
+    'raw_mode = sys.argv[6] == "raw"',
+    'payload = sys.argv[7:]',
+    'm, s = pty.openpty()',
+    'out = bytearray()',
+    'pty_open = True',
+    'deadline = time.monotonic() + timeout_sec',
+    'def read_once(timeout):',
+    '    global pty_open',
+    '    if not pty_open:',
+    '        return False',
+    '    r, _, _ = select.select([m], [], [], timeout)',
+    '    if not r:',
+    '        return True',
+    '    try:',
+    '        chunk = os.read(m, 4096)',
+    '    except OSError as exc:',
+    '        if exc.errno == errno.EIO:',
+    '            pty_open = False',
+    '            return False',
+    '        raise',
+    '    if not chunk:',
+    '        pty_open = False',
+    '        return False',
+    '    out.extend(chunk)',
+    '    return True',
+    'def drain(duration):',
+    '    end = min(time.monotonic() + duration, deadline)',
+    '    while pty_open and time.monotonic() < end:',
+    '        rem = max(0.0, min(0.05, end - time.monotonic()))',
+    '        if not read_once(rem):',
+    '            return False',
+    '    return pty_open',
+    'def write_bytes(data):',
+    '    global pty_open',
+    '    if not pty_open:',
+    '        return False',
+    '    try:',
+    '        os.write(m, data)',
+    '        return True',
+    '    except OSError as exc:',
+    '        if exc.errno == errno.EIO:',
+    '            pty_open = False',
+    '            return False',
+    '        raise',
+    'def preexec():',
+    '    os.setsid()',
+    '    fcntl.ioctl(s, termios.TIOCSCTTY, 0)',
+    'popen_kwargs = {"stdin": s, "stdout": s, "stderr": s, "close_fds": True}',
+    'if use_ctty:',
+    '    popen_kwargs["preexec_fn"] = preexec',
+    'p = subprocess.Popen(["/bin/sh", "-c", f"{cmd} -i"], **popen_kwargs)',
+    'os.close(s)',
+    'try:',
+    '    drain(startup_delay)',
+    '    if raw_mode:',
+    '        write_bytes((payload[0] if payload else "").encode())',
+    '    else:',
+    '        for c in payload:',
+    '            if not write_bytes((c + "\\r").encode()):',
+    '                break',
+    '            drain(0.35)',
+    '        write_bytes(b"exit\\r")',
+    '    while pty_open and time.monotonic() < deadline:',
+    '        rem = max(0.0, min(0.05, deadline - time.monotonic()))',
+    '        if not read_once(rem):',
+    '            break',
+    '        if p.poll() is not None:',
+    '            break',
+    '    if p.poll() is None:',
+    '        remaining = max(0.0, deadline - time.monotonic())',
+    '        try:',
+    '            p.wait(timeout=remaining)',
+    '        except subprocess.TimeoutExpired:',
+    '            p.terminate()',
+    '            grace_end = time.monotonic() + 2.0',
+    '            while p.poll() is None and time.monotonic() < grace_end:',
+    '                if pty_open:',
+    '                    read_once(max(0.0, min(0.05, grace_end - time.monotonic())))',
+    '                else:',
+    '                    try:',
+    '                        p.wait(timeout=max(0.0, min(0.05, grace_end - time.monotonic())))',
+    '                    except subprocess.TimeoutExpired:',
+    '                        pass',
+    '            if p.poll() is None:',
+    '                p.kill()',
+    '                p.wait(timeout=5)',
+    '            tail = out.decode(errors="replace")[-500:]',
+    '            sys.stderr.write(label + " exited on timeout; out=" + tail + "\\n")',
+    '            sys.exit(1)',
+    '    while pty_open:',
+    '        r, _, _ = select.select([m], [], [], 0.02)',
+    '        if not r:',
+    '            break',
+    '        if not read_once(0.0):',
+    '            break',
+    'finally:',
+    '    if p.poll() is None:',
+    '        p.kill()',
+    '        p.wait(timeout=5)',
+    '    os.close(m)',
+    'sys.stdout.write(out.decode(errors="replace"))',
+  ].join('\n');
+  const args = [
+    '-c',
+    py,
+    options.label,
+    options.launchCmd,
+    String(options.startupDelaySec),
+    options.useCtty ? '1' : '0',
+    String(options.timeoutSec ?? 15.0),
+    options.rawInput !== undefined ? 'raw' : 'lines',
+    ...(options.rawInput !== undefined ? [options.rawInput] : (options.commands ?? [])),
+  ];
+  const res = spawnSync('python3', args, {
+    env: options.env,
+    encoding: 'utf8',
+  });
+  expect(res.status, res.stderr || res.error?.message || `${options.label} helper exited ${res.status}`).toBe(0);
+  return res.stdout;
+}
+
 describe('shell history isolation & prompt-injection guard', () => {
   let stateDir: string;
   let launches: ReturnType<typeof trackProcessLaunchWork>;
@@ -525,75 +663,15 @@ describe('shell history isolation & prompt-injection guard', () => {
     const env1 = shellHistoryEnv('deck_sub_real1', 'shell', '/bin/bash');
     const env2 = shellHistoryEnv('deck_sub_real2', 'shell', '/bin/bash');
 
-    const runInteractiveBash = (launchCmd: string, extraEnv: Record<string, string>, scriptInput: string) => {
-      const py = [
-        'import errno, os, pty, select, subprocess, sys, time',
-        'cmd, script_in = sys.argv[1], sys.argv[2]',
-        'm, s = pty.openpty()',
-        'out = bytearray()',
-        'def drain(duration):',
-        '    end = time.time() + duration',
-        '    while time.time() < end:',
-        '        rem = max(0.0, min(0.05, end - time.time()))',
-        '        r, _, _ = select.select([m], [], [], rem)',
-        '        if r:',
-        '            try:',
-        '                chunk = os.read(m, 4096)',
-        '                if not chunk: return False',
-        '                out.extend(chunk)',
-        '            except OSError: return False',
-        '    return True',
-        'p = subprocess.Popen(["/bin/sh", "-c", f"{cmd} -i"], stdin=s, stdout=s, stderr=s, close_fds=True)',
-        'os.close(s)',
-        'try:',
-        '    drain(0.25)',
-        '    try:',
-        '        os.write(m, script_in.encode())',
-        '    except OSError as exc:',
-        '        if exc.errno != errno.EIO: raise',
-        '    deadline = time.time() + 15.0',
-        '    while time.time() < deadline:',
-        '        r, _, _ = select.select([m], [], [], 0.05)',
-        '        if r:',
-        '            try:',
-        '                chunk = os.read(m, 4096)',
-        '                if not chunk: break',
-        '                out.extend(chunk)',
-        '            except OSError: break',
-        '        elif p.poll() is not None:',
-        '            break',
-        '    if p.poll() is None:',
-        '        p.terminate()',
-        '        drain(2.0)',
-        '        if p.poll() is None:',
-        '            p.kill()',
-        '        p.wait(timeout=5)',
-        '        tail = out.decode(errors="replace")[-500:]',
-        '        sys.stderr.write("bash exited on timeout; out=" + tail + "\\n")',
-        '        sys.exit(1)',
-        '    p.wait(timeout=5)',
-        '    while True:',
-        '        r, _, _ = select.select([m], [], [], 0.02)',
-        '        if not r: break',
-        '        try:',
-        '            chunk = os.read(m, 4096)',
-        '            if not chunk: break',
-        '            out.extend(chunk)',
-        '        except OSError: break',
-        'finally:',
-        '    if p.poll() is None:',
-        '        p.kill()',
-        '        p.wait(timeout=5)',
-        '    os.close(m)',
-        'sys.stdout.write(out.decode(errors="replace"))',
-      ].join('\n');
-      const res = spawnSync('python3', ['-c', py, launchCmd, scriptInput], {
+    const runInteractiveBash = (launchCmd: string, extraEnv: Record<string, string>, scriptInput: string) =>
+      runInteractivePtyShell({
+        label: 'bash',
+        launchCmd,
         env: { ...process.env, HOME: fakeHome, ...extraEnv },
-        encoding: 'utf8',
+        startupDelaySec: 0.25,
+        rawInput: scriptInput,
+        useCtty: false,
       });
-      expect(res.status, res.stderr || res.error?.message || `bash helper exited ${res.status}`).toBe(0);
-      return res.stdout;
-    };
 
     const out1 = runInteractiveBash(cmd1, env1, 'echo RC=$RC_LOADED_MARKER\necho ONLY_IN_SH1_TOKEN\nexit\n');
     const out2 = runInteractiveBash(cmd2, env2, 'history\necho ONLY_IN_SH2_TOKEN\nexit\n');
@@ -735,80 +813,10 @@ describe('shell history isolation & prompt-injection guard', () => {
     const hist2 = resolveFishHistoryFilePath(s2)!;
     const histUnset = resolveFishHistoryFilePath(sUnset)!;
 
-    const runInteractiveFish = (launchCmd: string, extraEnv: Record<string, string>, commands: string[]) => {
-      const py = [
-        'import errno, fcntl, os, pty, select, subprocess, sys, termios, time',
-        'cmd = sys.argv[1]',
-        'cmds = sys.argv[2:]',
-        'm, s = pty.openpty()',
-        'out = bytearray()',
-        'def drain(duration):',
-        '    end = time.time() + duration',
-        '    while time.time() < end:',
-        '        rem = max(0.0, min(0.05, end - time.time()))',
-        '        r, _, _ = select.select([m], [], [], rem)',
-        '        if r:',
-        '            try:',
-        '                chunk = os.read(m, 4096)',
-        '                if not chunk: return False',
-        '                out.extend(chunk)',
-        '            except OSError: return False',
-        '    return True',
-        'def preexec():',
-        '    os.setsid()',
-        '    fcntl.ioctl(s, termios.TIOCSCTTY, 0)',
-        'p = subprocess.Popen(["/bin/sh", "-c", f"{cmd} -i"], stdin=s, stdout=s, stderr=s, close_fds=True, preexec_fn=preexec)',
-        'os.close(s)',
-        'try:',
-        '    drain(0.4)',
-        '    for c in cmds:',
-        '        try:',
-        '            os.write(m, (c + "\\r").encode())',
-        '        except OSError as exc:',
-        '            if exc.errno == errno.EIO: break',
-        '            raise',
-        '        drain(0.35)',
-        '    try:',
-        '        os.write(m, b"exit\\r")',
-        '    except OSError as exc:',
-        '        if exc.errno != errno.EIO: raise',
-        '    deadline = time.time() + 15.0',
-        '    while time.time() < deadline:',
-        '        r, _, _ = select.select([m], [], [], 0.1)',
-        '        if r:',
-        '            try:',
-        '                chunk = os.read(m, 4096)',
-        '                if not chunk: break',
-        '                out.extend(chunk)',
-        '            except OSError: break',
-        '        elif p.poll() is not None:',
-        '            break',
-        '    if p.poll() is None:',
-        '        p.terminate()',
-        '        drain(2.0)',
-        '        if p.poll() is None:',
-        '            p.kill()',
-        '        p.wait(timeout=5)',
-        '        tail = out.decode(errors="replace")[-500:]',
-        '        sys.stderr.write("fish exited on timeout; out=" + tail + "\\n")',
-        '        sys.exit(1)',
-        '    p.wait(timeout=5)',
-        '    while True:',
-        '        r, _, _ = select.select([m], [], [], 0.02)',
-        '        if not r: break',
-        '        try:',
-        '            chunk = os.read(m, 4096)',
-        '            if not chunk: break',
-        '            out.extend(chunk)',
-        '        except OSError: break',
-        'finally:',
-        '    if p.poll() is None:',
-        '        p.kill()',
-        '        p.wait(timeout=5)',
-        '    os.close(m)',
-        'sys.stdout.write(out.decode(errors="replace"))',
-      ].join('\n');
-      const res = spawnSync('python3', ['-c', py, launchCmd, ...commands], {
+    const runInteractiveFish = (launchCmd: string, extraEnv: Record<string, string>, commands: string[]) =>
+      runInteractivePtyShell({
+        label: 'fish',
+        launchCmd,
         env: {
           PATH: process.env.PATH,
           HOME: fakeHome,
@@ -816,11 +824,10 @@ describe('shell history isolation & prompt-injection guard', () => {
           XDG_CONFIG_HOME: join(fakeHome, '.config'),
           ...extraEnv,
         },
-        encoding: 'utf8',
+        startupDelaySec: 0.4,
+        commands,
+        useCtty: true,
       });
-      expect(res.status, res.stderr || res.error?.message || `fish helper exited ${res.status}`).toBe(0);
-      return res.stdout;
-    };
 
     const childReadCmd =
       'python3 -c "import os; print(\'SET=\' + str(\'XDG_DATA_HOME\' in os.environ) + \':\' + open(os.path.join(os.environ.get(\'XDG_DATA_HOME\', os.path.expanduser(\'~/.local/share\')), \'myapp\', \'token.txt\')).read())"';
@@ -857,5 +864,43 @@ describe('shell history isolation & prompt-injection guard', () => {
     cleanupShellHistoryFile(s1);
     expect(existsSync(hist1)).toBe(false);
     expect(existsSync(hist2)).toBe(true);
+  });
+
+  it.each([
+    { label: 'bash', useCtty: false, rawInput: 'exit\n' },
+    { label: 'fish', useCtty: true, commands: [] as string[] },
+  ])('waits for child cleanup after early PTY EOF/EIO ($label)', ({ label, useCtty, rawInput, commands }) => {
+    const sentinel = join(stateDir, `early-pty-close-${label}.txt`);
+    const childPy = join(stateDir, `early-pty-child-${label}.py`);
+    writeFileSync(
+      childPy,
+      [
+        'import os, sys, time',
+        'buf = ""',
+        'while "exit" not in buf:',
+        '    ch = sys.stdin.read(1)',
+        '    if not ch:',
+        '        break',
+        '    buf += ch',
+        'for fd in (0, 1, 2):',
+        '    os.close(fd)',
+        'time.sleep(0.2)',
+        `with open(${JSON.stringify(sentinel)}, "w", encoding="utf-8") as fh:`,
+        '    fh.write("CLEAN_EXIT_OK")',
+      ].join('\n'),
+      'utf8',
+    );
+    const launchCmd = `exec python3 ${JSON.stringify(childPy)}`;
+    runInteractivePtyShell({
+      label,
+      launchCmd,
+      env: { PATH: process.env.PATH, HOME: stateDir },
+      startupDelaySec: 0.1,
+      rawInput,
+      commands,
+      useCtty,
+      timeoutSec: 5.0,
+    });
+    expect(readFileSync(sentinel, 'utf8')).toBe('CLEAN_EXIT_OK');
   });
 });
