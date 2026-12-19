@@ -126,6 +126,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           setTimeout(respondNew, 10);
           return;
         }
+        if (process.env.AGY_ACP_FIXTURE_STDERR_ON_NEW) {
+          process.stderr.write(process.env.AGY_ACP_FIXTURE_STDERR_ON_NEW);
+        }
+        if (process.env.AGY_ACP_FIXTURE_OMIT_MODELS === '1' && scenario === 'empty-catalog-always') {
+          return ok(req.id, { sessionId });
+        }
         const sessionModels = scenario === 'empty-catalog-always'
           || (scenario === 'empty-catalog-once' && !(logPath && fs.existsSync(logPath + '.empty-catalog-retried')))
           ? { availableModels: [] }
@@ -145,8 +151,14 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           setTimeout(respondResume, 10);
           return;
         }
+        if (process.env.AGY_ACP_FIXTURE_STDERR_ON_RESUME) {
+          process.stderr.write(process.env.AGY_ACP_FIXTURE_STDERR_ON_RESUME);
+        }
         if (scenario === 'resume-history') note(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD_ERROR from history' } });
         if (scenario === 'resume-empty-metadata') return ok(req.id, {});
+        if (process.env.AGY_ACP_FIXTURE_OMIT_MODELS === '1' && scenario === 'empty-catalog-always') {
+          return ok(req.id, { sessionId: p.sessionId });
+        }
         const sessionModels = scenario === 'empty-catalog-always'
           ? { availableModels: [] }
           : models;
@@ -167,7 +179,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       );
       if (p.modelId === 'invalid' || (scenario === 'unsupported-carbon' && p.modelId === 'gemini-4-carbon-medium') || scenario === 'model-error'
         || scenario === 'empty-catalog-always' || emptyCatalogOnce
-        || modelErrorOnce) return error(req.id, 'Unknown model');
+        || modelErrorOnce) {
+        const message = process.env.AGY_ACP_FIXTURE_SET_MODEL_ERROR || 'Unknown model';
+        const rawData = process.env.AGY_ACP_FIXTURE_SET_MODEL_DATA;
+        const data = rawData ? JSON.parse(rawData) : undefined;
+        return send({ id: req.id, error: { code: -32602, message, ...(data !== undefined ? { data } : {}) } });
+      }
       if (scenario === 'model-unsupported') return error(req.id, 'Method unavailable');
       const respond = () => {
         if (logPath && fs.existsSync(logPath + '.model-hold')) {

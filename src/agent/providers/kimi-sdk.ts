@@ -12,8 +12,11 @@ import { countTokensFallback } from '../../context/tokenizer.js';
 import { AgySubagentTracker, extractAgySubagentEvidenceChildIds, isAgyInteractiveTool, isAgySubagentTool, normalizeAgyToolName, stableJson } from '../agy-subagents.js';
 import { AgyCompactionWatermark } from '../agy-compaction-watermark.js';
 import { AGY_SDK_PROVIDER_ID, AGY_NATIVE_START_RECOVERY_HINT } from '../../../shared/agy-agent.js';
+import { scrubSensitiveQueryParams } from '../../../shared/logging/redact.js';
 import { ACP_ERROR_PHASE, type AcpErrorPhase } from '../../../shared/provider-error-codes.js';
 import { isExplicitCliAuthFailure } from '../../../shared/provider-error-classifier.js';
+import { redactSensitiveText } from '../../../shared/redact-secrets.js';
+import { stripAnsi } from '../../daemon/terminal-parser.js';
 import { AgyContextUsage } from '../agy-context-usage.js';
 import {
   applyHeadlessLinuxAgyAuthEnv,
@@ -343,6 +346,8 @@ interface KimiSdkSessionState {
   loaded: boolean;
   /** True once newSession or loadSession for the active child has returned a non-empty availableModels catalog. */
   sessionModelCatalogLoaded?: boolean;
+  /** Most recent session catalog RPC metadata for diagnostics when catalog loading fails. */
+  lastCatalogLoadInfo?: AcpCatalogLoadInfo;
   /** Wakes a cold-start empty-catalog retry sleep immediately on cancel/disposal. */
   coldStartRetryWake?: () => void;
   /** True once setSessionMode(default) has been accepted for this session. */
@@ -461,12 +466,21 @@ interface AcpExecutableFingerprint {
   script?: AcpFileFingerprint | null;
 }
 
+type AcpCatalogRpcName = 'session/new' | 'session/resume' | 'session/load';
+
+interface AcpCatalogLoadInfo {
+  rpc: AcpCatalogRpcName;
+  modelsPresent: boolean;
+  availableCount: number;
+}
+
 interface AcpTransportSlot {
   child: ChildProcessWithoutNullStreams | null;
   connection: AcpClientConnection | null;
   initPromise: Promise<void> | null;
   sessionListSupported: boolean;
   systemPromptMetaAppendSupported: boolean;
+  stderrTail: string;
 }
 
 interface IsolatedAcpTransport extends AcpTransportSlot {
@@ -563,6 +577,119 @@ const DEFAULT_ACP_MODE_MODEL_RPC_TIMEOUT_MS = 15_000;
 const DEFAULT_ACP_WRITE_TIMEOUT_MS = 10_000;
 const DEFAULT_ACP_COLD_START_CATALOG_RETRY_DELAY_MS = 800;
 const ACP_RPC_TIMEOUT_MARKER = Symbol('acpRpcTimeout');
+const ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS = 4096;
+const ACP_MODEL_CATALOG_DETAIL_MAX_CHARS = 280;
+const acpModelErrorCauses = new WeakMap<object, unknown>();
+
+const GENERIC_UNAVAILABLE_MODEL_RE = /Selected .+ model is unavailable/i;
+const BARE_UNAVAILABLE_MODEL_MSG_RE = /^(?:unknown model|unsupported model|model(?: [^\s]+)? not supported)$/i;
+const ACP_MODEL_CATALOG_SIGNAL_LINE_RE = /(?:error|err|warn|fail(?:ed|ure)?|timeout|timed out|deadline|dial tcp|proxyconnect|connect(?:ion)?\s+(?:refused|reset|failed|closed|aborted)|econn(?:refused|reset|aborted)|etimedout|enotfound|eai_again|dns|tls|ssl|x509|certificate|http\s*[45]\d{2}|status(?:\s+code)?\s*[=:]?\s*[45]\d{2}|unauthorized|forbidden|unauthenticated|401|403|429|5\d{2}|network|unreachable|proxy|auth|login|credential|quota|rate[- ]?limit)/i;
+const ACP_MODEL_CATALOG_NOISE_LINE_RE = /^(?:\[?(?:info|debug|trace)\]?|\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}\S*\s+\[?(?:info|debug|trace)\]?)\b/i;
+const ACP_MODEL_CATALOG_JSON_PUNCT_RE = /^[\s{}\[\],]+$/;
+const ACP_URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/gi;
+const ACP_AUTH_SCHEME_RE = /\b(Bearer|Basic|Digest)\s+[^\s"',;)]+/gi;
+const ACP_SENSITIVE_HEADER_RE = /\b(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token)\s*:\s*[^\r\n}"']+/gi;
+const ACP_SENSITIVE_FIELD_RE = /("?\b(?:api[-_]?key|apiKey|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|auth[-_]?token|authToken|session[-_]?token|sessionToken|client[-_]?secret|clientSecret|cookie|set[-_]?cookie|password|passwd|pwd|secret|token|credential)\b"?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&,;}"']+)/gi;
+const ACP_CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+
+function sanitizeModelCatalogDiagnosticText(raw: string): string {
+  const withoutAnsi = stripAnsi(raw).replace(ACP_CONTROL_CHARS_RE, '');
+  const baseRedacted = scrubSensitiveQueryParams(redactSensitiveText(withoutAnsi));
+  return baseRedacted
+    .replace(ACP_URL_USERINFO_RE, '$1[REDACTED]@')
+    .replace(ACP_AUTH_SCHEME_RE, '$1 [REDACTED]')
+    .replace(ACP_SENSITIVE_HEADER_RE, '$1: [REDACTED]')
+    .replace(ACP_SENSITIVE_FIELD_RE, '$1[REDACTED]');
+}
+
+function truncateDiagnosticDetail(text: string, maxChars = ACP_MODEL_CATALOG_DETAIL_MAX_CHARS): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  if (singleLine.length <= maxChars) return singleLine;
+  return `${singleLine.slice(0, maxChars - 3).trimEnd()}...`;
+}
+
+function pickModelCatalogStderrLine(stderrTail: string): string | undefined {
+  if (!stderrTail.trim()) return undefined;
+  const sanitized = sanitizeModelCatalogDiagnosticText(stderrTail.slice(-ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS));
+  const lines = sanitized
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter((line) => line.length > 0 && !ACP_MODEL_CATALOG_JSON_PUNCT_RE.test(line));
+  if (lines.length === 0) return undefined;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    if (ACP_MODEL_CATALOG_SIGNAL_LINE_RE.test(line) && !GENERIC_UNAVAILABLE_MODEL_RE.test(line)) {
+      return line;
+    }
+  }
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    if (!ACP_MODEL_CATALOG_NOISE_LINE_RE.test(line) && !GENERIC_UNAVAILABLE_MODEL_RE.test(line)) {
+      return line;
+    }
+  }
+  const last = lines[lines.length - 1]!;
+  return GENERIC_UNAVAILABLE_MODEL_RE.test(last) ? undefined : last;
+}
+
+function extractRawCatalogErrorText(err: unknown): string | undefined {
+  const underlying = err && typeof err === 'object' && acpModelErrorCauses.has(err)
+    ? acpModelErrorCauses.get(err)
+    : err;
+  let raw = extractErrorMessage(underlying).trim();
+  if (underlying && typeof underlying === 'object') {
+    const data = (underlying as { data?: unknown }).data;
+    if (data && typeof data === 'object') {
+      const record = data as { message?: unknown; error?: unknown };
+      const extra = typeof record.message === 'string'
+        ? record.message.trim()
+        : (typeof record.error === 'string' ? record.error.trim() : '');
+      if (extra && !raw.includes(extra)) {
+        raw = raw ? `${raw} ${extra}` : extra;
+      }
+    }
+  }
+  if (!raw) return undefined;
+  const cleaned = truncateDiagnosticDetail(sanitizeModelCatalogDiagnosticText(raw));
+  if (!cleaned || GENERIC_UNAVAILABLE_MODEL_RE.test(cleaned) || BARE_UNAVAILABLE_MODEL_MSG_RE.test(cleaned)) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+function formatModelCatalogFailureDetail(input: {
+  stderrTail: string;
+  error: unknown;
+  catalogInfo?: AcpCatalogLoadInfo;
+}): { detail: string; specific: boolean } {
+  const stderrLine = pickModelCatalogStderrLine(input.stderrTail);
+  const rpcError = extractRawCatalogErrorText(input.error);
+  if (stderrLine && rpcError) {
+    if (stderrLine.includes(rpcError)) {
+      return { detail: truncateDiagnosticDetail(stderrLine), specific: true };
+    }
+    if (rpcError.includes(stderrLine)) {
+      return { detail: truncateDiagnosticDetail(rpcError), specific: true };
+    }
+    return { detail: truncateDiagnosticDetail(`${stderrLine}; ${rpcError}`), specific: true };
+  }
+  if (stderrLine) {
+    return { detail: truncateDiagnosticDetail(stderrLine), specific: true };
+  }
+  if (rpcError) {
+    return { detail: truncateDiagnosticDetail(rpcError), specific: true };
+  }
+  if (input.catalogInfo) {
+    if (!input.catalogInfo.modelsPresent) {
+      return { detail: `${input.catalogInfo.rpc} omitted models catalog`, specific: false };
+    }
+    if (input.catalogInfo.availableCount === 0) {
+      return { detail: `${input.catalogInfo.rpc} returned no available models`, specific: false };
+    }
+    return { detail: `${input.catalogInfo.rpc} rejected model selection`, specific: false };
+  }
+  return { detail: 'no available models returned', specific: false };
+}
 
 export interface KimiSdkProviderOptions {
   cancelGraceMs?: number;
@@ -756,6 +883,8 @@ export class KimiSdkProvider implements TransportProvider {
   private sessionListSupported = false;
   /** Negotiated ACP support for `_meta.antigravity.systemPrompt.append`. */
   private systemPromptMetaAppendSupported = false;
+  /** Bounded stderr tail from the active shared ACP child process. */
+  private sharedStderrTail = '';
   private isDisconnecting = false;
   private sharedConnectInFlight: Promise<void> | null = null;
   private sharedRecycleInFlight: Promise<void> | null = null;
@@ -929,6 +1058,7 @@ export class KimiSdkProvider implements TransportProvider {
       }
       state.loaded = false;
       state.sessionModelCatalogLoaded = false;
+      state.lastCatalogLoadInfo = undefined;
       state.modeApplied = false;
       state.confirmedModel = undefined;
       state.modelApplyRequest = undefined;
@@ -1202,6 +1332,9 @@ export class KimiSdkProvider implements TransportProvider {
       sessionModelCatalogLoaded: (!config.fresh && existing?.isolatedTransport)
         ? Boolean(existing.sessionModelCatalogLoaded)
         : false,
+      lastCatalogLoadInfo: (!config.fresh && existing?.isolatedTransport)
+        ? existing.lastCatalogLoadInfo
+        : undefined,
       modeApplied: false,
       promptInFlight: false,
       promptSubmittedGeneration: null,
@@ -1240,6 +1373,7 @@ export class KimiSdkProvider implements TransportProvider {
           initPromise: null,
           sessionListSupported: false,
           systemPromptMetaAppendSupported: false,
+          stderrTail: '',
           sourceHome: baseSourceHome,
         },
       } : this.profile.perSessionTransport && !config.fresh && existing?.isolatedTransport ? {
@@ -2459,8 +2593,10 @@ export class KimiSdkProvider implements TransportProvider {
               this.logAcpFailure(error, ACP_ERROR_PHASE.CONFIRM_MODEL);
               // Report only our own bounded model guidance, never raw ACP diagnostics.
               if (error instanceof RequestError && /unknown model|unsupported model|model.*not supported/i.test(error.message)) {
-                throw this.makeError(PROVIDER_ERROR_CODES.CONFIG_ERROR,
+                const wrapped = this.makeError(PROVIDER_ERROR_CODES.CONFIG_ERROR,
                   `Selected ${this.profile.displayName} model is unavailable; choose a supported model and retry.`, false);
+                acpModelErrorCauses.set(wrapped, error);
+                throw wrapped;
               }
               throw error;
             }
@@ -3095,6 +3231,7 @@ export class KimiSdkProvider implements TransportProvider {
       initPromise: null,
       sessionListSupported: false,
       systemPromptMetaAppendSupported: false,
+      stderrTail: '',
     };
     state.isolatedTransport = transport;
     try {
@@ -3147,6 +3284,7 @@ export class KimiSdkProvider implements TransportProvider {
       initPromise: null,
       sessionListSupported: false,
       systemPromptMetaAppendSupported: false,
+      stderrTail: '',
       incognitoEnv,
       sourceHome,
     };
@@ -3194,6 +3332,8 @@ export class KimiSdkProvider implements TransportProvider {
       const setSessionListSupported = (value: boolean) => { this.sessionListSupported = value; };
       const getSystemPromptMetaAppendSupported = () => this.systemPromptMetaAppendSupported;
       const setSystemPromptMetaAppendSupported = (value: boolean) => { this.systemPromptMetaAppendSupported = value; };
+      const getStderrTail = () => this.sharedStderrTail;
+      const setStderrTail = (value: string) => { this.sharedStderrTail = value; };
       return {
         get child() { return getChild(); },
         set child(value) { setChild(value); },
@@ -3205,6 +3345,8 @@ export class KimiSdkProvider implements TransportProvider {
         set sessionListSupported(value) { setSessionListSupported(value); },
         get systemPromptMetaAppendSupported() { return getSystemPromptMetaAppendSupported(); },
         set systemPromptMetaAppendSupported(value) { setSystemPromptMetaAppendSupported(value); },
+        get stderrTail() { return getStderrTail(); },
+        set stderrTail(value) { setStderrTail(value); },
       };
     };
     const transport: AcpTransportSlot = isolatedFor
@@ -3267,10 +3409,15 @@ export class KimiSdkProvider implements TransportProvider {
     });
 
     let stderrTail = '';
+    transport.stderrTail = '';
     child.stderr.on('data', (chunk: Buffer | string) => {
       const text = chunk.toString().trim();
       if (!text) return;
-      stderrTail = `${stderrTail}\n${text}`.slice(-4096);
+      const bounded = text.length > ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS
+        ? text.slice(-ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS)
+        : text;
+      stderrTail = (stderrTail ? `${stderrTail}\n${bounded}` : bounded).slice(-ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS);
+      transport.stderrTail = stderrTail;
       // Kimi CLI writes verbose startup noise to stderr. Keep it at debug to
       // avoid polluting normal daemon logs.
       logger.debug({ provider: this.id, stderrBytes: Buffer.byteLength(text) }, `${this.profile.displayName} ACP stderr`);
@@ -3999,6 +4146,7 @@ export class KimiSdkProvider implements TransportProvider {
     let beforeNativeStartRan = false;
     let sharedRecycleRetried = false;
     let emptyCatalogRetried = false;
+    let lastCatalogFailure: { detail: string; specific: boolean } | undefined;
     const isReadyOwnerActive = (): boolean => (
       this.sessions.get(sessionId) === state
       && !state.cancelled
@@ -4261,6 +4409,19 @@ export class KimiSdkProvider implements TransportProvider {
       } catch (err) {
         const rpcTimedOut = isAcpRpcTimeoutError(err);
         if (!state.incognito && (!state.loaded || coldStartModelConfigFailed || rpcTimedOut) && this.profile.perSessionTransport) {
+          if (coldStartCatalogUnavailable) {
+            const stderrTail = (this.usesIsolatedTransport(state)
+              ? state.isolatedTransport?.stderrTail
+              : this.sharedStderrTail) ?? '';
+            const attemptFailure = formatModelCatalogFailureDetail({
+              stderrTail,
+              error: err,
+              catalogInfo: state.lastCatalogLoadInfo,
+            });
+            if (!lastCatalogFailure || attemptFailure.specific || !lastCatalogFailure.specific) {
+              lastCatalogFailure = attemptFailure;
+            }
+          }
           if (this.sessions.get(sessionId) === state) {
             await this.disposeIsolatedSession(state, { preserveResumeId: true });
           }
@@ -4270,7 +4431,12 @@ export class KimiSdkProvider implements TransportProvider {
             continue;
           }
           if (coldStartCatalogUnavailable) {
+            const detail = lastCatalogFailure?.detail || '';
             if (!emptyCatalogRetried) {
+              logger.warn(
+                { provider: this.id, sessionId, detail: detail || undefined },
+                `${this.profile.displayName} cold-start model catalog load failed; retrying once`,
+              );
               if (!isReadyOwnerActive()) {
                 throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'ACP session owner changed or stopped', true);
               }
@@ -4301,9 +4467,15 @@ export class KimiSdkProvider implements TransportProvider {
               this.sharedSessionReadyInFlight.delete(sessionId);
               continue;
             }
+            logger.warn(
+              { provider: this.id, sessionId, detail: detail || undefined },
+              `${this.profile.displayName} model catalog load failed after retry`,
+            );
             throw this.makeError(
               PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-              `${this.profile.displayName} could not load its model catalog; please retry.`,
+              detail
+                ? `${this.profile.displayName} could not load its model catalog (${detail}); please retry.`
+                : `${this.profile.displayName} could not load its model catalog; please retry.`,
               true,
             );
           }
@@ -4383,7 +4555,12 @@ export class KimiSdkProvider implements TransportProvider {
     state.loaded = true;
     state.sessionLoadEpoch++;
     this.cacheModelsFromSessionResponse(loadResult || undefined);
-    this.applySessionMetadata(sessionId, state, loadResult || undefined);
+    this.applySessionMetadata(
+      sessionId,
+      state,
+      loadResult || undefined,
+      this.profile.resumeWithoutReplay ? 'session/resume' : 'session/load',
+    );
   }
 
   private async createFreshAcpSession(
@@ -4455,7 +4632,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyContextUsageMetaSeeded = false;
     this.registerAcpRoute(state.acpSessionId, sessionId);
     this.cacheModelsFromSessionResponse(result);
-    this.applySessionMetadata(sessionId, state, result);
+    this.applySessionMetadata(sessionId, state, result, 'session/new');
     this.emitSessionInfo(sessionId, { resumeId: state.acpSessionId });
   }
 
@@ -4585,11 +4762,18 @@ export class KimiSdkProvider implements TransportProvider {
     sessionId: string,
     state: KimiSdkSessionState,
     info: ((NewSessionResponse | LoadSessionResponse) & { models?: { currentModelId?: string | null; availableModels?: Array<Record<string, unknown>> } | null }) | undefined,
+    rpcPhase: AcpCatalogRpcName = 'session/new',
   ): void {
     const currentModel = typeof info?.models?.currentModelId === 'string' && info.models.currentModelId.trim()
       ? info.models.currentModelId.trim()
       : undefined;
+    const modelsPresent = Boolean(info?.models && typeof info.models === 'object');
     const available = Array.isArray(info?.models?.availableModels) ? info.models.availableModels : [];
+    state.lastCatalogLoadInfo = {
+      rpc: rpcPhase,
+      modelsPresent,
+      availableCount: available.length,
+    };
     if (available.length > 0) {
       state.sessionModelCatalogLoaded = true;
     }

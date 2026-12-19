@@ -7827,12 +7827,219 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     expect(errors[0]?.recoverable).toBe(true);
     expect(errors[0]?.message).not.toContain('Selected Antigravity model is unavailable');
     expect(errors[0]?.message).toContain('could not load its model catalog');
+    expect(errors[0]?.message).toContain('session/resume returned no available models');
+    expect(errors[0]?.message).toContain('please retry.');
 
     const rows = await requests();
     const bootPids = rows.filter((r) => r.fixture === 'boot').map((r) => r.pid);
     expect(new Set(bootPids).size).toBe(2);
     expect(rows.filter((r) => r.method === 'session/new')).toHaveLength(1);
     expect(rows.filter((r) => r.method === 'session/resume')).toHaveLength(1);
+  });
+
+  it('surfaces redacted stderr network/proxy errors and strips ANSI/secrets/cookies/JSON auth dumps', async () => {
+    const stderrDump = [
+      '\x1b[33mINFO starting ACP client\x1b[0m',
+      '{',
+      '  "access_token": "tok-json-secret-value",',
+      '  "refresh_token": "ref-json-secret-value"',
+      '}',
+      'Cookie: sid=topsecretcookie; pref=dark',
+      '\x1b[31mERROR proxyconnect tcp: dial tcp http://alice:s3cr3tpass@127.0.0.1:7890: connection refused; Authorization: Bearer shorttok123; api_key=sk-test-secret-123; token=ya29.aaaaaaaaaaaaaaaaaaaa\x1b[0m',
+      'INFO shutting down idle worker',
+    ].join('\n');
+    const { provider } = await setup(
+      'empty-catalog-always',
+      {
+        AGY_ACP_FIXTURE_STDERR_ON_NEW: stderrDump,
+        AGY_ACP_FIXTURE_STDERR_ON_RESUME: stderrDump,
+      },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const id = 'deck_test_agy_empty_catalog_stderr_redact';
+    await provider.createSession({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-b' });
+
+    const errors: Array<{ code: string; message: string; recoverable?: boolean }> = [];
+    provider.onError((_sid, err) => errors.push(err));
+
+    await expect(provider.send(id, 'hello-proxy-fail')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+      recoverable: true,
+    });
+    expect(errors).toHaveLength(1);
+    const msg = errors[0]!.message;
+    expect(msg).toContain('Antigravity could not load its model catalog (');
+    expect(msg).toContain('); please retry.');
+    expect(msg).toContain('proxyconnect tcp: dial tcp http://[REDACTED]@127.0.0.1:7890: connection refused');
+    expect(msg).not.toContain('Selected Antigravity model is unavailable');
+    expect(msg).not.toContain('\x1b[');
+    expect(msg).not.toContain('\n');
+    for (const secret of [
+      's3cr3tpass',
+      'shorttok123',
+      'sk-test-secret-123',
+      'ya29.aaaaaaaaaaaaaaaaaaaa',
+      'topsecretcookie',
+      'pref=dark',
+      'tok-json-secret-value',
+      'ref-json-secret-value',
+    ]) {
+      expect(msg).not.toContain(secret);
+    }
+
+    // Also verify pure multi-line JSON auth dump + Cookie stderr never leaks secrets when no network line exists.
+    const authOnlyDump = [
+      '{',
+      '  "access_token": "tok-only-secret",',
+      '  "refresh_token": "ref-only-secret"',
+      '}',
+      'Cookie: session=cookie-only-secret; other=val-only-secret',
+    ].join('\n');
+    const authCase = await setup(
+      'empty-catalog-always',
+      {
+        AGY_ACP_FIXTURE_STDERR_ON_RESUME: authOnlyDump,
+      },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const authId = 'deck_test_agy_empty_catalog_auth_only';
+    await authCase.provider.createSession({ sessionKey: authId, sessionName: authId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(authCase.provider.send(authId, 'hello-auth-dump')).rejects.toSatisfy((err: unknown) => {
+      const m = (err as { message: string }).message;
+      return m.includes('could not load its model catalog')
+        && !m.includes('tok-only-secret')
+        && !m.includes('ref-only-secret')
+        && !m.includes('cookie-only-secret')
+        && !m.includes('val-only-secret');
+    });
+  });
+
+  it('surfaces raw RPC error data, omitted-models fallback, and preserves specific attempt-1 stderr across generic retry', async () => {
+    // 1. Raw RPC error data surfaced when stderr is empty
+    const rpcCase = await setup(
+      'empty-catalog-always',
+      {
+        AGY_ACP_FIXTURE_SET_MODEL_ERROR: 'Unknown model',
+        AGY_ACP_FIXTURE_SET_MODEL_DATA: JSON.stringify({ details: 'upstream HTTP 502 via proxy' }),
+      },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const rpcId = 'deck_test_agy_empty_catalog_rpc_data';
+    await rpcCase.provider.createSession({ sessionKey: rpcId, sessionName: rpcId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(rpcCase.provider.send(rpcId, 'hello-rpc-data')).rejects.toSatisfy((err: unknown) => {
+      const e = err as { code: string; message: string; recoverable?: boolean };
+      return e.code === PROVIDER_ERROR_CODES.PROVIDER_ERROR
+        && e.recoverable === true
+        && e.message.includes('upstream HTTP 502 via proxy')
+        && !e.message.includes('Selected Antigravity model is unavailable');
+    });
+
+    // 2. Omitted models object produces explicit omitted-models fallback
+    const omitCase = await setup(
+      'empty-catalog-always',
+      { AGY_ACP_FIXTURE_OMIT_MODELS: '1' },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const omitId = 'deck_test_agy_empty_catalog_omitted';
+    await omitCase.provider.createSession({ sessionKey: omitId, sessionName: omitId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(omitCase.provider.send(omitId, 'hello-omitted')).rejects.toSatisfy((err: unknown) => {
+      const e = err as { code: string; message: string; recoverable?: boolean };
+      return e.code === PROVIDER_ERROR_CODES.PROVIDER_ERROR
+        && e.recoverable === true
+        && e.message.includes('session/resume omitted models catalog')
+        && !e.message.includes('Selected Antigravity model is unavailable');
+    });
+
+    // 3. Specific attempt-1 stderr is preserved when retry only produces generic empty-catalog fallback
+    const attempt1Case = await setup(
+      'empty-catalog-always',
+      { AGY_ACP_FIXTURE_STDERR_ON_NEW: 'dial tcp 10.0.0.1:443: i/o timeout\n' },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const attempt1Id = 'deck_test_agy_empty_catalog_preserve_attempt1';
+    await attempt1Case.provider.createSession({ sessionKey: attempt1Id, sessionName: attempt1Id, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(attempt1Case.provider.send(attempt1Id, 'hello-attempt1')).rejects.toSatisfy((err: unknown) => {
+      const e = err as { code: string; message: string; recoverable?: boolean };
+      return e.code === PROVIDER_ERROR_CODES.PROVIDER_ERROR
+        && e.recoverable === true
+        && e.message.includes('dial tcp 10.0.0.1:443: i/o timeout')
+        && !e.message.includes('Selected Antigravity model is unavailable');
+    });
+  });
+
+  it('bounds oversized noisy stderr, prefers error lines over info noise, and preserves CONFIG_ERROR when catalog IS loaded', async () => {
+    const infoPadding = `${'INFO heartbeat tick ok\n'.repeat(3000)}`; // ~69KB noise
+    const noisyStderr = `${infoPadding}ERROR TLS handshake timeout: x509: certificate expired api_key=verysecretkey999\nINFO trailing noise\n`;
+    const noisyCase = await setup(
+      'empty-catalog-always',
+      {
+        AGY_ACP_FIXTURE_STDERR_ON_RESUME: noisyStderr,
+      },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const noisyId = 'deck_test_agy_empty_catalog_noisy_stderr';
+    await noisyCase.provider.createSession({ sessionKey: noisyId, sessionName: noisyId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(noisyCase.provider.send(noisyId, 'hello-noisy')).rejects.toSatisfy((err: unknown) => {
+      const e = err as { code: string; message: string; recoverable?: boolean };
+      const match = /could not load its model catalog \((.*)\); please retry\./.exec(e.message);
+      return e.code === PROVIDER_ERROR_CODES.PROVIDER_ERROR
+        && e.recoverable === true
+        && Boolean(match)
+        && match![1]!.length <= 280
+        && !match![1]!.includes('\n')
+        && match![1]!.includes('ERROR TLS handshake timeout: x509: certificate expired')
+        && !match![1]!.includes('verysecretkey999');
+    });
+
+    // Huge single-line error with spaces is truncated cleanly to <=280 chars with '...' without leaking trailing secrets.
+    const hugeLine = `ERROR fetch failed: ${'segment '.repeat(120)} api_key=trailingsecret888`;
+    const hugeCase = await setup(
+      'empty-catalog-always',
+      { AGY_ACP_FIXTURE_STDERR_ON_RESUME: hugeLine },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const hugeId = 'deck_test_agy_empty_catalog_huge_line';
+    await hugeCase.provider.createSession({ sessionKey: hugeId, sessionName: hugeId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(hugeCase.provider.send(hugeId, 'hello-huge')).rejects.toSatisfy((err: unknown) => {
+      const e = err as { message: string };
+      const match = /could not load its model catalog \((.*)\); please retry\./.exec(e.message);
+      return Boolean(match)
+        && match![1]!.length <= 280
+        && match![1]!.endsWith('...')
+        && !match![1]!.includes('trailingsecret888');
+    });
+
+    // Huge unbroken 10KB token-like line stays bounded and redacts trailing secrets without ReDoS.
+    const unbrokenLine = `ERROR fetch failed: ${'x'.repeat(10000)} api_key=unbrokensecret777`;
+    const unbrokenCase = await setup(
+      'empty-catalog-always',
+      { AGY_ACP_FIXTURE_STDERR_ON_RESUME: unbrokenLine },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const unbrokenId = 'deck_test_agy_empty_catalog_unbroken_line';
+    await unbrokenCase.provider.createSession({ sessionKey: unbrokenId, sessionName: unbrokenId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(unbrokenCase.provider.send(unbrokenId, 'hello-unbroken')).rejects.toSatisfy((err: unknown) => {
+      const e = err as { message: string };
+      const match = /could not load its model catalog \((.*)\); please retry\./.exec(e.message);
+      return Boolean(match)
+        && match![1]!.length <= 280
+        && !match![1]!.includes('unbrokensecret777')
+        && !match![1]!.includes('xxxxxxxxxx');
+    });
+
+    // When catalog IS loaded, invalid model stays non-recoverable CONFIG_ERROR with no raw upstream message/cause leaked.
+    const loadedCase = await setup('model-error', {}, { coldStartCatalogRetryDelayMs: 20 });
+    const loadedId = 'deck_test_agy_loaded_catalog_invalid_model';
+    await loadedCase.provider.createSession({ sessionKey: loadedId, sessionName: loadedId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(loadedCase.provider.send(loadedId, 'hello-loaded-invalid')).rejects.toSatisfy((err: unknown) => {
+      const e = err as { code: string; message: string; recoverable?: boolean; details?: unknown };
+      const detailsJson = JSON.stringify(e.details ?? null);
+      return e.code === PROVIDER_ERROR_CODES.CONFIG_ERROR
+        && e.recoverable === false
+        && e.message === 'Selected Antigravity model is unavailable; choose a supported model and retry.'
+        && !detailsJson.includes('Unknown model')
+        && !Object.prototype.hasOwnProperty.call(e, 'cause');
+    });
   });
 
   it('aborts cold-start empty-catalog retry backoff immediately on cancel without spawning a retry child', async () => {
