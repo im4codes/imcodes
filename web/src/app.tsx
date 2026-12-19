@@ -5520,6 +5520,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (pendingAgg && pendingAgg.serverId === targetServerId) {
           if (navigableMapped.some((session) => session.name === pendingAgg.sessionName)) {
             pendingAggregateTargetRef.current = null;
+            explicitSelectionServerRef.current = targetServerId;
             if (activeSessionRef.current !== pendingAgg.sessionName) {
               selectMainSessionTabNavRef.current(pendingAgg.sessionName, { preserveAutoFocusState: true });
             }
@@ -5532,7 +5533,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
           // Otherwise keep pendingCandidate until authoritative WS session_list settles:
           // REST cannot confirm incognito rows or cached normal rows omitted from DB rows.
-        } else {
+        } else if (!aggregateViewActiveRef.current) {
           restoreLastTabRef.current(targetServerId, navigableMapped.map((session) => session.name));
         }
       }
@@ -8946,6 +8947,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else if (name) {
       dismissIdleAlerts([name]);
     }
+    activeSessionRef.current = name;
     setActiveSessionState(name);
     let restoredOpenSubIds: string[] = [];
     if (!opts?.keepSubWindows) {
@@ -9430,25 +9432,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (activePending && (!activePending.serverId || activePending.serverId === serverId)) {
       return null;
     }
-    if (
-      aggregateViewActiveRef.current
-      && (
-        restoredAggregateScopeRef.current !== serverPreferenceScopeRef.current
-        || lastAggregateTargetRef.current !== null
-      )
-    ) {
+    if (aggregateViewActiveRef.current) {
       return null;
     }
-    const workspaceAllowedNames = aggregateViewActiveRef.current
-      ? new Set(
-          workspaceAggregateItemsRef.current
-            .filter((item) => item.serverId === serverId)
-            .map((item) => item.sessionName),
-        )
-      : null;
-    const scopedNavigableNames = workspaceAllowedNames
-      ? navigableNames.filter((name) => workspaceAllowedNames.has(name))
-      : navigableNames;
+    const scopedNavigableNames = navigableNames;
     if (explicitSelectionServerRef.current === serverId || scopedNavigableNames.length === 0) return null;
     const incogPreferred = incognitoActiveSessionByServerRef.current.get(serverId);
     const incogHit = incogPreferred && scopedNavigableNames.includes(incogPreferred) ? incogPreferred : null;
@@ -9610,7 +9597,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         closeAllSubSessionWindows();
         scheduleMainChatScrollToBottom(name);
       } else {
-        setActiveSession(name, { remember: false });
+        setActiveSession(name, { remember: false, preserveSingleServerMemory: true });
       }
       dismissIdleAlerts([name]);
       return;
@@ -13886,6 +13873,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (pendingAgg && pendingAgg.serverId === selectedServerId) {
           pendingAggregateTargetRef.current = null;
           if (postMergeNavigable.some((s) => s.name === pendingAgg.sessionName)) {
+            explicitSelectionServerRef.current = selectedServerId;
             if (activeSessionRef.current !== pendingAgg.sessionName) {
               selectMainSessionTabNavRef.current(pendingAgg.sessionName, { preserveAutoFocusState: true });
             }
@@ -13893,8 +13881,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             aggregateViewActiveRef.current
             && hasWorkspaceAggregateItem(workspaceAggregateItemsRef.current, selectedServerId, pendingAgg.sessionName)
           ) {
+            explicitSelectionServerRef.current = selectedServerId;
             if (activeSessionRef.current !== pendingAgg.sessionName) {
-              setActiveSession(pendingAgg.sessionName, { remember: false });
+              setActiveSession(pendingAgg.sessionName, { remember: false, preserveSingleServerMemory: true });
             }
           } else {
             const disappearedActive = Boolean(
@@ -16508,15 +16497,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       .filter(isNavigableMainSession)
       .map((session) => session.name);
     const explicitTarget = options?.targetSessionName;
+    const preserveAgg = Boolean(options?.preserveAggregateView);
     const isPendingAggTarget = Boolean(
       explicitTarget
       && pendingAggregateTargetRef.current?.serverId === serverId
       && pendingAggregateTargetRef.current?.sessionName === explicitTarget,
     );
-    if (explicitTarget && (navigableSwitchNames.length === 0 || navigableSwitchNames.includes(explicitTarget) || isPendingAggTarget)) {
+    if (explicitTarget && (navigableSwitchNames.length === 0 || navigableSwitchNames.includes(explicitTarget) || isPendingAggTarget || preserveAgg)) {
       explicitSelectionServerRef.current = serverId;
       const isIncogExplicit = isIncognitoMainSessionName(serverId, explicitTarget);
-      const preserveAgg = Boolean(options?.preserveAggregateView);
       initialHashStateRef.current = {
         serverId,
         sessionName: preserveAgg || isIncogExplicit ? null : explicitTarget,
@@ -16527,6 +16516,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         writeServerSession(serverId, explicitTarget);
       }
       writeSafeHashState(serverId, explicitTarget, null);
+    } else if (preserveAgg) {
+      writeSafeHashState(serverId, null, null);
     } else if (pendingDashboardTabCandidateRef.current?.serverId === serverId) {
       writeSafeHashState(serverId, null, null);
     } else if (navigableSwitchNames.length > 0) {
@@ -20402,8 +20393,32 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           deniedSharedEntryIdsRef.current,
         )
       : null;
+    const cancelMismatchedPendingNav = () => {
+      const activePendingNav = pendingNavRef.current;
+      if (
+        activePendingNav
+        && (activePendingNav.serverId !== tab.serverId || activePendingNav.session !== tab.sessionName)
+      ) {
+        updatePendingNav(null);
+        if (
+          activePendingNav.nativeProOrigin?.kind === 'session'
+          && activeNativeProSessionTapRef.current?.nonce === activePendingNav.nativeProOrigin.nonce
+        ) {
+          activeNativeProSessionTapRef.current = null;
+        } else if (
+          activePendingNav.nativeProOrigin?.kind === 'voice'
+          && pendingProVoiceRef.current?.nonce === activePendingNav.nativeProOrigin.nonce
+        ) {
+          updatePendingProVoice((prev) => (prev?.nonce === activePendingNav.nativeProOrigin?.nonce ? null : prev));
+        }
+        setPendingTaskQuote(null);
+        clearPendingTaskPanelCollapse();
+        setPendingTaskPanelCollapse(null);
+      }
+    };
     if ((tab.serverMissing || (isSharedServer && !resolvedSharedEntry)) && isWorkspaceTabPendingDiscoveryOrSync(tab)) {
       if (!options?.fromStartupRestore) {
+        cancelMismatchedPendingNav();
         bumpWorkspaceExternalSyncEpoch();
         if (workspaceAggregateHydratedRef.current) {
           restoredAggregateScopeRef.current = serverPreferenceScopeRef.current;
@@ -20427,6 +20442,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     if (!options?.fromStartupRestore) {
+      cancelMismatchedPendingNav();
       bumpWorkspaceExternalSyncEpoch();
       if (workspaceAggregateHydratedRef.current) {
         restoredAggregateScopeRef.current = serverPreferenceScopeRef.current;
@@ -20473,7 +20489,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             ...(options?.preserveAutoFocusState ? { preserveAutoFocusState: true } : {}),
           });
         } else {
-          setActiveSession(tab.sessionName, { remember: false });
+          setActiveSession(tab.sessionName, { remember: false, preserveSingleServerMemory: true });
         }
         return;
       }
@@ -20486,7 +20502,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && authoritativeMainCatalogRef.current.complete === true;
       if (!sameServerAuthoritative && !navigableMainSessionsRef.current.some((s) => s.name === tab.sessionName)) {
         pendingAggregateTargetRef.current = { serverId: tab.serverId, sessionName: tab.sessionName };
-        setActiveSession(tab.sessionName, { remember: false });
+        explicitSelectionServerRef.current = tab.serverId;
+        setActiveSession(tab.sessionName, { remember: false, preserveSingleServerMemory: true });
       } else {
         pendingAggregateTargetRef.current = null;
         selectMainSessionTabNavRef.current(tab.sessionName, {
@@ -20504,7 +20521,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ...(options?.preserveAutoFocusState ? { preserveAutoFocusState: true } : {}),
       ...(options?.preserveOverlays ? { dismissOverlays: false } : {}),
     });
-  }, [bumpWorkspaceExternalSyncEpoch, cancelMismatchedWorkspaceSharedOpen, isWorkspaceSharedServer, isWorkspaceTabPendingDiscoveryOrSync, openWorkspaceSharedTarget, setActiveSession, setAggregateViewActive, setPendingWorkspaceDiscoveryTarget, setRememberedAggregateTarget, setWorkspaceFailedTarget, showErrorToast, trans]);
+  }, [bumpWorkspaceExternalSyncEpoch, cancelMismatchedWorkspaceSharedOpen, isWorkspaceSharedServer, isWorkspaceTabPendingDiscoveryOrSync, openWorkspaceSharedTarget, setActiveSession, setAggregateViewActive, setPendingWorkspaceDiscoveryTarget, setRememberedAggregateTarget, setWorkspaceFailedTarget, showErrorToast, trans, updatePendingNav, updatePendingProVoice]);
   const selectAggregateTabRef = useRef(selectAggregateTab);
   selectAggregateTabRef.current = selectAggregateTab;
 

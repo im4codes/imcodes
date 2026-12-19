@@ -5027,4 +5027,297 @@ describe('App Workspace Aggregate integration', () => {
       expect(readServerSession('srv-2')).toBe('deck_beta_brain');
     }, 20_000);
   });
+
+  describe('cross-server tab switch stability (no bounce)', () => {
+    const getActiveTabKey = () =>
+      document.querySelector('[role="tab"][aria-selected="true"]')?.closest('[data-tab-key]')?.getAttribute('data-tab-key') ?? null;
+
+    async function setupTwoServerAggregate(opts: {
+      cachedB?: unknown[];
+      rccSessionB?: string;
+      includeShared?: boolean;
+      delayRestB?: boolean;
+      restBMissingJdzs?: boolean;
+    }) {
+      const now = Date.now();
+      window.location.hash = '';
+      srv1SessionsState.splice(
+        0,
+        srv1SessionsState.length,
+        { name: 'deck_ai_radar_brain', project_name: 'ai_radar', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'ai_radar' },
+        { name: 'deck_materials_brain', project_name: 'materials', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'materials_prod_rules' },
+      );
+      srv2SessionsState.splice(
+        0,
+        srv2SessionsState.length,
+        ...(opts.restBMissingJdzs
+          ? [{ name: 'deck_imcodes_brain', project_name: 'imcodes', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'imcodes' }]
+          : [
+              { name: 'deck_imcodes_brain', project_name: 'imcodes', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'imcodes' },
+              { name: 'deck_jdzs_brain', project_name: 'jdzs', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'jdzs' },
+            ]),
+      );
+      const items = [
+        { serverId: 'srv-1', sessionName: 'deck_ai_radar_brain', serverName: '100管理机', label: 'ai_radar', project: 'ai_radar', agentType: 'claude-code', addedAt: 1 },
+        { serverId: 'srv-1', sessionName: 'deck_materials_brain', serverName: '100管理机', label: 'materials_prod_rules', project: 'materials', agentType: 'claude-code', addedAt: 2 },
+        { serverId: 'srv-2', sessionName: 'deck_imcodes_brain', serverName: '1-215', label: 'imcodes', project: 'imcodes', agentType: 'claude-code', addedAt: 3 },
+        { serverId: 'srv-2', sessionName: 'deck_jdzs_brain', serverName: '1-215', label: 'jdzs', project: 'jdzs', agentType: 'claude-code', addedAt: 4 },
+      ];
+      if (opts.includeShared) {
+        sharedEntriesState.push({
+          id: 'entry-srv-shared',
+          serverId: 'srv-shared',
+          serverName: 'shared-host',
+          target: { kind: 'server' },
+          status: 'active',
+          role: 'participant',
+        });
+        items.push(
+          { serverId: 'srv-shared', sessionName: 'deck_shared_a', serverName: 'shared-host', label: 'shared_a', project: 'shared_a', agentType: 'claude-code', addedAt: 5 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'shared-host', label: 'shared_b', project: 'shared_b', agentType: 'claude-code', addedAt: 6 },
+        );
+      }
+      serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+        v: { version: 1, items },
+        t: now,
+      }));
+      serverPrefs.set('tab_order', JSON.stringify({ v: ['deck_imcodes_brain', 'deck_jdzs_brain'], t: now }));
+      if (opts.rccSessionB) localStorage.setItem('rcc_session_srv-2', opts.rccSessionB);
+      if (opts.cachedB) localStorage.setItem('rcc_cached_sessions_srv-2', JSON.stringify(opts.cachedB));
+      const { writeWorkspaceAggregateViewActive, writeWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
+      writeWorkspaceAggregateViewActive('user-ws-1', true);
+      writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_materials_brain' });
+    }
+
+    it('stays on clicked cross-server tab across cached sessions, REST response, and WS session_list while preserving single-server memory', async () => {
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+        ],
+      });
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain'));
+
+      const targetTab = (await screen.findByTestId('workspace-tab-server-srv-2::deck_jdzs_brain')).closest('[role="tab"]')!;
+      fireEvent.click(targetTab);
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      await waitFor(() => {
+        expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/server/srv-2/sessions'))).toBe(true);
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      act(() => {
+        wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+            { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+          ],
+        });
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(window.location.hash).toBe('#/srv-2/deck_jdzs_brain');
+      expect(localStorage.getItem('rcc_session_srv-2')).toBe('deck_imcodes_brain');
+    }, 20_000);
+
+    it('cancels a stale pendingNav targeting another session on the destination server when clicking a Workspace tab', async () => {
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      const baseFetch = fetchMock.getMockImplementation();
+      let releaseSrv2Rest: (() => void) | null = null;
+      const srv2RestGate = new Promise<void>((resolve) => {
+        releaseSrv2Rest = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/server/srv-2/sessions')) {
+          await srv2RestGate;
+          return new Response(JSON.stringify({ sessions: srv2SessionsState }), { status: 200 });
+        }
+        return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
+      });
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain'));
+
+      // Trigger a delayed notification navigation to srv-2::deck_imcodes_brain (leaves pendingNav alive while srv-2 REST is pending).
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: { serverId: 'srv-2', session: 'deck_imcodes_brain', preferWorkspaceAggregate: true },
+        }));
+      });
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-2::deck_imcodes_brain'));
+
+      // Before srv-2 REST resolves, user explicitly clicks srv-2::deck_jdzs_brain.
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!);
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      // Now srv-2 REST resolves (while WS is still connecting): must NOT bounce back to deck_imcodes_brain!
+      await act(async () => {
+        releaseSrv2Rest?.();
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(window.location.hash).toBe('#/srv-2/deck_jdzs_brain');
+      expect(localStorage.getItem('rcc_session_srv-2')).toBe('deck_imcodes_brain');
+    }, 20_000);
+
+    it('settles on the final tab across rapid cross-server A -> B1 -> A -> B2 clicks with out-of-order REST and WS', async () => {
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      const baseFetch = fetchMock.getMockImplementation();
+      const srv2Resolvers: Array<() => void> = [];
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/server/srv-2/sessions')) {
+          await new Promise<void>((resolve) => { srv2Resolvers.push(resolve); });
+          return new Response(JSON.stringify({ sessions: srv2SessionsState }), { status: 200 });
+        }
+        return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
+      });
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain'));
+      const tap = (key: string) => fireEvent.click(screen.getByTestId(`workspace-tab-server-${key}`).closest('[role="tab"]')!);
+
+      tap('srv-2::deck_imcodes_brain');
+      const firstWs = wsInstances.findLast((w) => w.serverId === 'srv-2');
+      tap('srv-1::deck_materials_brain');
+      tap('srv-2::deck_jdzs_brain');
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      // Flush stale first REST + stale first WS, then latest REST + WS.
+      await act(async () => {
+        srv2Resolvers[0]?.();
+        firstWs?.emitMessage({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          ],
+        });
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      await act(async () => {
+        for (const r of srv2Resolvers.slice(1)) r();
+        wsInstances.findLast((w) => w.serverId === 'srv-2')?.emitMessage({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+            { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+          ],
+        });
+        await new Promise((r) => setTimeout(r, 60));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(window.location.hash).toBe('#/srv-2/deck_jdzs_brain');
+      expect(localStorage.getItem('rcc_session_srv-2')).toBe('deck_imcodes_brain');
+    }, 20_000);
+
+    it('never bounces cross-server click to single-server memory when REST arrives after Workspace target memory is cleared or session is temporarily absent', async () => {
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        restBMissingJdzs: true,
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+        ],
+      });
+      const { App } = await import('../src/app.js');
+      const { writeWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
+      render(<App />);
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain'));
+
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!);
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      // Simulate cleared Workspace last-target memory while REST & WS settle.
+      writeWorkspaceAggregateLastTarget('user-ws-1', null);
+
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      act(() => {
+        wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          ],
+        });
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 60));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(localStorage.getItem('rcc_session_srv-2')).toBe('deck_imcodes_brain');
+    }, 20_000);
+
+    it('switches to a cross-server shared-in tab without bouncing to remembered shared session and syncs runtime hashchange cleanly', async () => {
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        includeShared: true,
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      localStorage.setItem('rcc_shared_session_srv-shared', 'deck_shared_a');
+      const baseFetch = fetchMock.getMockImplementation();
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/shares/open')) {
+          return new Response(JSON.stringify({
+            server: { id: 'srv-shared', name: 'shared-host', online: true },
+            target: { kind: 'server' },
+            role: 'participant',
+            sessions: [
+              { name: 'deck_shared_a', project: 'shared_a', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'shared_a' },
+              { name: 'deck_shared_b', project: 'shared_b', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'shared_b' },
+            ],
+            subSessions: [],
+          }), { status: 200 });
+        }
+        return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
+      });
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain'));
+
+      const sharedTab = (await screen.findByTestId('workspace-tab-server-srv-shared::deck_shared_b')).closest('[role="tab"]')!;
+      fireEvent.click(sharedTab);
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-shared::deck_shared_b'));
+      expect(localStorage.getItem('rcc_shared_session_srv-shared')).toBe('deck_shared_a');
+
+      // Runtime hashchange to another Workspace owned tab switches directly without leaking single-server memory.
+      act(() => {
+        window.location.hash = '#/srv-2/deck_jdzs_brain';
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain'));
+      expect(localStorage.getItem('rcc_session_srv-2')).toBe('deck_imcodes_brain');
+    }, 20_000);
+  });
 });
