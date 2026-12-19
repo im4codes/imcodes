@@ -1268,7 +1268,18 @@
     },
     "capacity_retrying": "モデルが混雑しています。自動で再試行中（15 秒以内の間隔）",
     "state_error": "セッションエラー",
-    "state_error_detail": "エラー: {{error}}"
+    "state_error_detail": "エラー: {{error}}",
+    "quick_triggers": {
+      "aria": "クイック入力トリガー",
+      "at": "ファイル・エージェント・リソースを参照 (@)",
+      "alias": "エイリアスを挿入 (;)",
+      "skill": "スキルを挿入 ($)",
+      "cloud_doc": "クラウドドキュメントを挿入 (&)",
+      "machine": "マシンを参照 (^)",
+      "task_pair": "タスクペアを参照 (%)",
+      "phrase": "クイックフレーズ (#)",
+      "command": "スラッシュコマンド (/)"
+    }
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

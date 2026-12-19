@@ -14770,6 +14770,159 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
   }, [isMobileLayout, isTouchMobileDevice]);
 
+  const hasAnyInlinePickerOpen = atPickerOpen
+    || aliasPickerOpen
+    || machinePickerOpen
+    || cloudDocPickerOpen
+    || taskPairPickerOpen
+    || quickSuggestionKind !== null;
+  const mobileComposerDualRow = isMobileLayout && (
+    composerFocused
+    || mobileComposerMultiline
+    || mobileComposerExpanded
+    || hasAnyInlinePickerOpen
+  );
+
+  const closeAllInlinePickers = useCallback((except?: 'at' | 'alias' | 'machine' | 'cloud_doc' | 'task_pair' | 'quick') => {
+    if (except !== 'at') {
+      setAtPickerOpen(false);
+      setAtPickerStage('choose');
+      setAtQuery('');
+    }
+    if (except !== 'alias') {
+      setAliasPickerOpen(false);
+      setAliasQuery('');
+    }
+    if (except !== 'machine') {
+      dismissInlineMachinePicker();
+    }
+    if (except !== 'cloud_doc') {
+      closeCloudDocPicker(true);
+    }
+    if (except !== 'task_pair') {
+      setTaskPairPickerOpen(false);
+      setTaskPairQuery('');
+    }
+    if (except !== 'quick') {
+      closeQuickSuggestions();
+    }
+  }, [closeCloudDocPicker, closeQuickSuggestions, dismissInlineMachinePicker]);
+
+  const handleQuickTriggerClick = useCallback((trigger: 'at' | 'alias' | 'skill' | 'cloud_doc' | 'machine' | 'task_pair' | 'phrase' | 'command') => {
+    if (!activeSession || inputDisabledRef.current) return;
+    if (!composerFocusedRef.current && divRef.current) {
+      focusComposerForTyping();
+    }
+    if (trigger === 'at') {
+      if (atPickerOpen) {
+        setAtPickerOpen(false);
+        setAtPickerStage('choose');
+        setAtQuery('');
+        return;
+      }
+      closeAllInlinePickers('at');
+      setAtPickerStage('choose');
+      setAtQuery('');
+      setAtPickerOpen(true);
+      return;
+    }
+    if (trigger === 'alias') {
+      if (aliasPickerOpen) {
+        setAliasPickerOpen(false);
+        setAliasQuery('');
+        return;
+      }
+      closeAllInlinePickers('alias');
+      setAliasQuery('');
+      setAliasHighlightIdx(0);
+      setAliasPickerOpen(true);
+      return;
+    }
+    if (trigger === 'machine') {
+      if (machinePickerOpen) {
+        dismissInlineMachinePicker();
+        return;
+      }
+      closeAllInlinePickers('machine');
+      setMachineQuery('');
+      setMachineHighlightIdx(0);
+      setMachinePickerOpen(true);
+      return;
+    }
+    if (trigger === 'cloud_doc') {
+      if (cloudDocPickerOpen) {
+        closeCloudDocPicker(true);
+        return;
+      }
+      closeAllInlinePickers('cloud_doc');
+      setCloudDocQuery('');
+      setCloudDocHighlightIdx(0);
+      setCloudDocPickerOpen(true);
+      return;
+    }
+    if (trigger === 'task_pair') {
+      if (taskPairPickerOpen) {
+        setTaskPairPickerOpen(false);
+        setTaskPairQuery('');
+        return;
+      }
+      closeAllInlinePickers('task_pair');
+      setTaskPairQuery('');
+      setTaskPairHighlightIdx(0);
+      setTaskPairPickerOpen(true);
+      return;
+    }
+    if (trigger === 'skill') {
+      if (quickSuggestionKind === 'skill') {
+        closeQuickSuggestions();
+        return;
+      }
+      closeAllInlinePickers('quick');
+      setQuickSuggestionKind('skill');
+      setQuickSuggestionQuery('');
+      setQuickSuggestionHighlightIdx(0);
+      return;
+    }
+    if (trigger === 'phrase') {
+      if (quickSuggestionKind === 'phrase') {
+        closeQuickSuggestions();
+        return;
+      }
+      closeAllInlinePickers('quick');
+      setQuickSuggestionKind('phrase');
+      setQuickSuggestionQuery('');
+      setQuickSuggestionHighlightIdx(0);
+      return;
+    }
+    if (quickSuggestionKind === 'command' || quickSuggestionKind === 'model') {
+      closeQuickSuggestions();
+      return;
+    }
+    closeAllInlinePickers('quick');
+    setQuickSuggestionKind('command');
+    setQuickSuggestionQuery('');
+    setQuickSuggestionHighlightIdx(0);
+  }, [
+    activeSession,
+    aliasPickerOpen,
+    atPickerOpen,
+    closeAllInlinePickers,
+    closeCloudDocPicker,
+    closeQuickSuggestions,
+    cloudDocPickerOpen,
+    dismissInlineMachinePicker,
+    focusComposerForTyping,
+    machinePickerOpen,
+    quickSuggestionKind,
+    taskPairPickerOpen,
+  ]);
+
+  const appendSpaceBeforeInsert = (before: string): string => (
+    before && !/\s$/.test(before) ? `${before} ` : before
+  );
+
+  const controlsClassName = `controls${isMobileLayout && mobileComposerMultiline ? ' controls-mobile-multiline' : ''}${mobileComposerDualRow ? ' controls-mobile-dual-row' : ''}`;
+
   return (
     <>
     {appendSuccessNotice && typeof document !== 'undefined' && createPortal(
@@ -16719,7 +16872,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       )}
 
       {/* Main input row */}
-      <div class={`controls${isMobileLayout && mobileComposerMultiline ? ' controls-mobile-multiline' : ''}`}>
+      <div class={controlsClassName}>
         {/* Quick input trigger — left of input */}
         <div class="qp-trigger-wrap" ref={quickWrapRef}>
           {isMobileLayout && (mobileComposerMultiline || mobileComposerExpanded) && (
@@ -16845,7 +16998,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             sessionName={isShareScopedSession ? activeSession.name : undefined}
             onSelectFile={(path) => {
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+              const before = appendSpaceBeforeInsert(text.replace(TRAILING_AT_TRIGGER_RE, ''));
               const nextText = `${before}@${path} `;
               writeComposerManualText(divRef.current!, nextText);
               atSelectionSnapshotRef.current = nextText;
@@ -16891,7 +17044,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onSelectAgent={(session, mode) => {
               setPendingDelegateTarget(null);
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+              const before = appendSpaceBeforeInsert(text.replace(TRAILING_AT_TRIGGER_RE, ''));
               // Show short @@label in input (double-@ = P2P, single-@ = file ref)
               const label = buildAgentLabel(session, mode);
               const nextText = `${before}${label} `;
@@ -16918,7 +17071,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               setPendingDelegateTarget(null);
               // Show @@all(config) — daemon expands per config. Store custom rounds + config override.
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+              const before = appendSpaceBeforeInsert(text.replace(TRAILING_AT_TRIGGER_RE, ''));
               const labelMode = modeOverride === 'config' ? 'config' : modeOverride;
               const label = rounds > 1 ? `@@all(${labelMode} ×${rounds})` : `@@all(${labelMode})`;
               const nextText = `${before}${label} `;
@@ -17815,6 +17968,141 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onDragLeave={handleFileDragLeave}
             onDrop={handleFileDrop}
           />
+          {mobileComposerDualRow && activeSession && !inputDisabled && (
+            <div
+              class="controls-composer-quick-triggers"
+              role="toolbar"
+              aria-label={t('session.quick_triggers.aria')}
+            >
+              <button
+                type="button"
+                class={`controls-composer-quick-trigger controls-composer-quick-trigger-glyph${atPickerOpen ? ' is-active' : ''}`}
+                data-quick-trigger="at"
+                aria-pressed={atPickerOpen}
+                aria-label={t('session.quick_triggers.at')}
+                title={t('session.quick_triggers.at')}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleQuickTriggerClick('at')}
+              >
+                @
+              </button>
+              <button
+                type="button"
+                class={`controls-composer-quick-trigger controls-composer-quick-trigger-glyph${aliasPickerOpen ? ' is-active' : ''}`}
+                data-quick-trigger="alias"
+                aria-pressed={aliasPickerOpen}
+                aria-label={t('session.quick_triggers.alias')}
+                title={t('session.quick_triggers.alias')}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleQuickTriggerClick('alias')}
+              >
+                ;
+              </button>
+              {!isShellLike && (
+                <button
+                  type="button"
+                  class={`controls-composer-quick-trigger${quickSuggestionKind === 'skill' ? ' is-active' : ''}`}
+                  data-quick-trigger="skill"
+                  aria-pressed={quickSuggestionKind === 'skill'}
+                  aria-label={t('session.quick_triggers.skill')}
+                  title={t('session.quick_triggers.skill')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleQuickTriggerClick('skill')}
+                >
+                  <SkillSparkIcon class="controls-composer-quick-trigger-svg" />
+                </button>
+              )}
+              {!isShellLike && (
+                <button
+                  type="button"
+                  class={`controls-composer-quick-trigger${cloudDocPickerOpen ? ' is-active' : ''}`}
+                  data-quick-trigger="cloud_doc"
+                  aria-pressed={cloudDocPickerOpen}
+                  aria-label={t('session.quick_triggers.cloud_doc')}
+                  title={t('session.quick_triggers.cloud_doc')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleQuickTriggerClick('cloud_doc')}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <polyline points="14 2 14 8 20 8" />
+                    <line x1="8" y1="13" x2="16" y2="13" />
+                    <line x1="8" y1="17" x2="13" y2="17" />
+                  </svg>
+                </button>
+              )}
+              <button
+                type="button"
+                class={`controls-composer-quick-trigger${machinePickerOpen ? ' is-active' : ''}`}
+                data-quick-trigger="machine"
+                aria-pressed={machinePickerOpen}
+                aria-label={t('session.quick_triggers.machine')}
+                title={t('session.quick_triggers.machine')}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleQuickTriggerClick('machine')}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="3" width="20" height="8" rx="2" ry="2" />
+                  <rect x="2" y="13" width="20" height="8" rx="2" ry="2" />
+                  <line x1="6" y1="7" x2="6.01" y2="7" />
+                  <line x1="6" y1="17" x2="6.01" y2="17" />
+                </svg>
+              </button>
+              {!isShellLike && taskPairReferences.length > 0 && (
+                <button
+                  type="button"
+                  class={`controls-composer-quick-trigger${taskPairPickerOpen ? ' is-active' : ''}`}
+                  data-quick-trigger="task_pair"
+                  aria-pressed={taskPairPickerOpen}
+                  aria-label={t('session.quick_triggers.task_pair')}
+                  title={t('session.quick_triggers.task_pair')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleQuickTriggerClick('task_pair')}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9 11l3 3L22 4" />
+                    <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+                  </svg>
+                </button>
+              )}
+              {quickData.data.phrases.length > 0 && (
+                <button
+                  type="button"
+                  class={`controls-composer-quick-trigger${quickSuggestionKind === 'phrase' ? ' is-active' : ''}`}
+                  data-quick-trigger="phrase"
+                  aria-pressed={quickSuggestionKind === 'phrase'}
+                  aria-label={t('session.quick_triggers.phrase')}
+                  title={t('session.quick_triggers.phrase')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleQuickTriggerClick('phrase')}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="4" y1="9" x2="20" y2="9" />
+                    <line x1="4" y1="15" x2="20" y2="15" />
+                    <line x1="10" y1="3" x2="8" y2="21" />
+                    <line x1="16" y1="3" x2="14" y2="21" />
+                  </svg>
+                </button>
+              )}
+              {!isShellLike && (
+                <button
+                  type="button"
+                  class={`controls-composer-quick-trigger${quickSuggestionKind === 'command' || quickSuggestionKind === 'model' ? ' is-active' : ''}`}
+                  data-quick-trigger="command"
+                  aria-pressed={quickSuggestionKind === 'command' || quickSuggestionKind === 'model'}
+                  aria-label={t('session.quick_triggers.command')}
+                  title={t('session.quick_triggers.command')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleQuickTriggerClick('command')}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="4 17 10 11 4 5" />
+                    <line x1="12" y1="19" x2="20" y2="19" />
+                  </svg>
+                </button>
+              )}
+            </div>
+          )}
           <ComposerTrailingActionsSection
             isMobileLayout={isMobileLayout}
             voiceAvailable={voiceAvailable}

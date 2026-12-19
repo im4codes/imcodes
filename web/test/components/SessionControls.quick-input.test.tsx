@@ -33,7 +33,7 @@ vi.mock('../../src/components/VoiceInput.js', () => ({
 }));
 
 vi.mock('../../src/components/AtPicker.js', () => ({
-  AtPicker: () => null,
+  AtPicker: (props: { visible?: boolean }) => (props.visible ? h('div', { class: 'at-picker', 'data-testid': 'mock-at-picker' }) : null),
 }));
 
 vi.mock('../../src/components/P2pConfigPanel.js', () => ({
@@ -86,6 +86,7 @@ vi.mock('../../src/api.js', () => ({
   getUserPref: vi.fn().mockResolvedValue(null),
   saveUserPref: vi.fn().mockResolvedValue(undefined),
   onUserPrefChanged: vi.fn(() => () => {}),
+  listCloudDocsApi: vi.fn().mockResolvedValue({ docs: [] }),
   apiFetch: vi.fn().mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } }),
 }));
 
@@ -1880,5 +1881,194 @@ describe('inline ^ controlled-node paste filtering', () => {
     } finally {
       apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
     }
+  });
+});
+
+describe('mobile composer focus dual-row quick triggers', () => {
+  const prevWidth = window.innerWidth;
+
+  afterEach(() => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevWidth });
+    delete (window as any).__imcodesTaskPairSnapshot;
+  });
+
+  const withPhrases = (phrases: string[]) => {
+    const base = makeQuickData();
+    return { ...base, data: { ...base.data, phrases } };
+  };
+
+  it('expands to dual-row on focus, renders literal @/; and SVG icons for all supported triggers, toggles cleanly, and collapses on empty blur', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    (window as any).__imcodesTaskPairSnapshot = {
+      serverId: 'srv-mobile-qt',
+      authoritative: true,
+      tasks: [{ taskId: 'tsk-1', title: 'Fix mobile bar', pair: { status: 'working' } }],
+    };
+    const ws = {
+      connected: true,
+      send: vi.fn(),
+      sendSessionCommand: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    const { container, unmount } = render(
+      <SessionControls
+        ws={ws}
+        connected
+        activeSession={makeSession({ name: 'sess-mobile-qt', agentType: 'codex-sdk', projectDir: '/repo' })}
+        quickData={withPhrases(['check errors', 'write tests'])}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-mobile-qt"
+      />,
+    );
+    try {
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+
+    // 1. Unfocused empty mobile composer stays single-row with no quick-trigger bar.
+    expect(container.querySelector('.controls-mobile-dual-row')).toBeNull();
+    expect(container.querySelector('.controls-mobile-multiline')).toBeNull();
+    expect(container.querySelector('.controls-composer-quick-triggers')).toBeNull();
+
+    // 2. Focusing immediately activates dual-row (without promoting to multiline) and renders all 8 triggers.
+    fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+    expect(container.querySelector('.controls-mobile-dual-row')).toBeTruthy();
+    expect(container.querySelector('.controls-mobile-multiline')).toBeNull();
+    const toolbar = container.querySelector('.controls-composer-quick-triggers')!;
+    expect(toolbar).toBeTruthy();
+    expect(container.querySelector('.controls-composer-trailing-actions')).toBeTruthy();
+
+    const triggerKeys = Array.from(toolbar.querySelectorAll<HTMLButtonElement>('[data-quick-trigger]'))
+      .map((btn) => btn.getAttribute('data-quick-trigger'));
+    expect(triggerKeys).toEqual(['at', 'alias', 'skill', 'cloud_doc', 'machine', 'task_pair', 'phrase', 'command']);
+
+    const atBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="at"]')!;
+    const aliasBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="alias"]')!;
+    const skillBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="skill"]')!;
+    const cloudDocBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="cloud_doc"]')!;
+    const machineBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="machine"]')!;
+    const taskPairBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="task_pair"]')!;
+    const phraseBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="phrase"]')!;
+    const commandBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="command"]')!;
+
+    // @ and ; are literal glyphs; the rest render inline SVG icons with aria-label & title.
+    expect(atBtn.textContent).toBe('@');
+    expect(atBtn.querySelector('svg')).toBeNull();
+    expect(aliasBtn.textContent).toBe(';');
+    expect(aliasBtn.querySelector('svg')).toBeNull();
+    for (const btn of [skillBtn, cloudDocBtn, machineBtn, taskPairBtn, phraseBtn, commandBtn]) {
+      expect(btn.querySelector('svg')).toBeTruthy();
+      expect(btn.getAttribute('aria-label')).toBeTruthy();
+      expect(btn.getAttribute('title')).toBeTruthy();
+    }
+
+    // 3. mousedown prevents blur; clicking each trigger opens its real dropdown, toggles closed cleanly, and switches cleanly.
+    const prevent = (btn: HTMLButtonElement) => {
+      const md = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      btn.dispatchEvent(md);
+      expect(md.defaultPrevented).toBe(true);
+      fireEvent.click(btn);
+    };
+
+    prevent(atBtn);
+    expect(container.querySelector('.at-picker')).toBeTruthy();
+    expect(atBtn.getAttribute('aria-pressed')).toBe('true');
+    prevent(atBtn);
+    expect(container.querySelector('.at-picker')).toBeNull();
+    expect(input.textContent).toBe('');
+
+    prevent(aliasBtn);
+    expect(container.querySelector('.controls-alias-picker')).toBeTruthy();
+    prevent(skillBtn);
+    expect(container.querySelector('.controls-alias-picker')).toBeNull();
+    expect(container.querySelector('.controls-slash-picker')?.getAttribute('data-kind') ?? container.querySelector('.controls-slash-picker')).toBeTruthy();
+    prevent(cloudDocBtn);
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy();
+    prevent(machineBtn);
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull();
+    expect(container.querySelector('.controls-machine-picker')).toBeTruthy();
+    prevent(taskPairBtn);
+    expect(container.querySelector('.controls-machine-picker')).toBeNull();
+    expect(container.querySelector('.controls-task-pair-picker')).toBeTruthy();
+    prevent(phraseBtn);
+    expect(container.querySelector('.controls-task-pair-picker')).toBeNull();
+    expect(container.querySelector('.controls-slash-picker')).toBeTruthy();
+    expect(container.querySelector('[data-quick-phrase="check errors"]')).toBeTruthy();
+    prevent(commandBtn);
+    expect(container.querySelector('[data-slash-command="/compact"]')).toBeTruthy();
+    prevent(commandBtn);
+    expect(container.querySelector('.controls-slash-picker')).toBeNull();
+    expect(input.textContent).toBe('');
+
+    // 4. Selecting from % task-pair picker preserves preceding text with a separating space.
+    input.textContent = 'Check this';
+    fireEvent.input(input);
+    prevent(taskPairBtn);
+    const taskOpt = container.querySelector('[data-task-pair-id="tsk-1"]')!;
+    fireEvent.mouseDown(taskOpt);
+    expect(input.textContent).toBe('Check this %Fix mobile bar ');
+
+    // 5. Keeping an inline picker open preserves dual-row on blur; genuine empty blur collapses cleanly.
+    input.textContent = '';
+    fireEvent.input(input);
+    prevent(aliasBtn);
+    fireEvent(input, new FocusEvent('focusout', { bubbles: true }));
+    expect(container.querySelector('.controls-mobile-dual-row')).toBeTruthy();
+    prevent(aliasBtn);
+    fireEvent(input, new FocusEvent('focusout', { bubbles: true }));
+    expect(container.querySelector('.controls-mobile-dual-row')).toBeNull();
+    expect(container.querySelector('.controls-composer-quick-triggers')).toBeNull();
+    } finally {
+      unmount();
+    }
+  });
+
+  it('gates shell-unsupported triggers and keeps desktop untouched', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    (window as any).__imcodesTaskPairSnapshot = {
+      serverId: 'srv-shell-qt',
+      authoritative: true,
+      tasks: [{ taskId: 'tsk-s', title: 'Should hide', pair: { status: 'working' } }],
+    };
+    const ws = {
+      connected: true,
+      send: vi.fn(),
+      sendSessionCommand: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    const shellView = render(
+      <SessionControls
+        ws={ws}
+        connected
+        activeSession={makeSession({ name: 'sess-shell-qt', agentType: 'shell', projectDir: '/repo' })}
+        quickData={withPhrases(['ls -la'])}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-shell-qt"
+      />,
+    );
+    const shellInput = shellView.getByRole('textbox');
+    fireEvent(shellInput, new FocusEvent('focusin', { bubbles: true }));
+    const shellKeys = Array.from(shellView.container.querySelectorAll<HTMLButtonElement>('[data-quick-trigger]'))
+      .map((btn) => btn.getAttribute('data-quick-trigger'));
+    expect(shellKeys).toEqual(['at', 'alias', 'machine', 'phrase']);
+    shellView.unmount();
+
+    // Desktop never activates dual-row or renders the mobile quick-trigger bar.
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    const desktopView = render(
+      <SessionControls
+        ws={ws}
+        connected
+        activeSession={makeSession({ name: 'sess-desk-qt', agentType: 'codex-sdk', projectDir: '/repo' })}
+        quickData={withPhrases(['check errors'])}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-shell-qt"
+      />,
+    );
+    fireEvent(desktopView.getByRole('textbox'), new FocusEvent('focusin', { bubbles: true }));
+    expect(desktopView.container.querySelector('.controls-mobile-dual-row')).toBeNull();
+    expect(desktopView.container.querySelector('.controls-composer-quick-triggers')).toBeNull();
+    desktopView.unmount();
   });
 });

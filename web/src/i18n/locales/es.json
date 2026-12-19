@@ -1268,7 +1268,18 @@
     },
     "capacity_retrying": "Modelo al límite de capacidad: reintentando automáticamente (cada ≤15 s)",
     "state_error": "Error de sesión",
-    "state_error_detail": "Error: {{error}}"
+    "state_error_detail": "Error: {{error}}",
+    "quick_triggers": {
+      "aria": "Disparadores de inserción rápida",
+      "at": "Mencionar archivo, agente o recurso (@)",
+      "alias": "Insertar alias (;)",
+      "skill": "Insertar habilidad ($)",
+      "cloud_doc": "Insertar documento en la nube (&)",
+      "machine": "Insertar máquina (^)",
+      "task_pair": "Referenciar par de tareas (%)",
+      "phrase": "Frases rápidas (#)",
+      "command": "Comandos de barra (/)"
+    }
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

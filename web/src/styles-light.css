@@ -11760,6 +11760,7 @@ html[data-theme="light"].pro-unlocked .layout .controls-wrapper::after {
 
 @media (max-width: 640px) {
   html[data-theme="light"] .layout .controls-composer,
+  html[data-theme="light"] .layout .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded),
   html[data-theme="light"] .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded),
   html[data-theme="light"] .layout .controls-composer.controls-composer-mobile-expanded {
     background-color: rgba(255, 255, 255, 0.80);
@@ -11782,6 +11783,7 @@ html[data-theme="light"].pro-unlocked .layout .controls-wrapper::after {
 
   html[data-theme="light"] .layout .controls-composer .controls-input,
   html[data-theme="light"] .layout .controls-composer .controls-input:focus,
+  html[data-theme="light"] .layout .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded) .controls-input,
   html[data-theme="light"] .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-input,
   html[data-theme="light"] .layout .controls-composer.controls-composer-mobile-expanded .controls-input,
   html[data-theme="light"] .layout .controls-composer-voice-ready .controls-input,
@@ -11792,6 +11794,22 @@ html[data-theme="light"].pro-unlocked .layout .controls-wrapper::after {
     border-color: transparent;
     box-shadow: none;
     color: var(--light-text);
+  }
+
+  html[data-theme="light"] .layout .controls-composer-quick-trigger {
+    background-color: rgba(255, 255, 255, 0.82);
+    background-image: var(--lg-surface-pill);
+    border: 1px solid var(--lg-edge-border);
+    box-shadow: var(--lg-shadow-sm);
+    color: #334155;
+  }
+
+  html[data-theme="light"] .layout .controls-composer-quick-trigger:active,
+  html[data-theme="light"] .layout .controls-composer-quick-trigger.is-active {
+    background-color: rgba(2, 132, 199, 0.14);
+    background-image: none;
+    border-color: rgba(2, 132, 199, 0.52);
+    color: #0369a1;
   }
 }
 

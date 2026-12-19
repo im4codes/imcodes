@@ -1268,7 +1268,18 @@
     },
     "capacity_retrying": "Model at capacity — retrying automatically (every ≤15 s)",
     "state_error": "Session error",
-    "state_error_detail": "Error: {{error}}"
+    "state_error_detail": "Error: {{error}}",
+    "quick_triggers": {
+      "aria": "Quick insert triggers",
+      "at": "Mention file, agent, or resource (@)",
+      "alias": "Insert alias (;)",
+      "skill": "Insert skill ($)",
+      "cloud_doc": "Insert Cloud Doc (&)",
+      "machine": "Insert machine (^)",
+      "task_pair": "Reference task pair (%)",
+      "phrase": "Quick phrases (#)",
+      "command": "Slash commands (/)"
+    }
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

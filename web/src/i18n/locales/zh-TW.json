@@ -1268,7 +1268,18 @@
     },
     "capacity_retrying": "模型容量已滿，正在自動重試（間隔不超過 15 秒）",
     "state_error": "工作階段錯誤",
-    "state_error_detail": "錯誤：{{error}}"
+    "state_error_detail": "錯誤：{{error}}",
+    "quick_triggers": {
+      "aria": "快捷輸入觸發",
+      "at": "引用檔案、代理或資源 (@)",
+      "alias": "插入別名 (;)",
+      "skill": "插入技能 ($)",
+      "cloud_doc": "插入雲端文件 (&)",
+      "machine": "引用機器 (^)",
+      "task_pair": "引用任務對 (%)",
+      "phrase": "快捷短語 (#)",
+      "command": "斜線命令 (/)"
+    }
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

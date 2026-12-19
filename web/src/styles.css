@@ -4134,26 +4134,91 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   .controls-composer:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-5 {
     padding-right: 162px;
   }
+  .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded),
   .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) {
-    flex-direction: column;
-    align-items: stretch;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
   }
+  .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded) .controls-input,
   .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-input {
-    flex: 0 1 auto;
+    flex: 0 0 100%;
     width: 100%;
   }
+  .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded) .controls-input:not(.controls-input-measuring-singleline),
   .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-input:not(.controls-input-measuring-singleline) {
     padding-right: 11px;
   }
+  .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded) > .controls-composer-trailing-actions,
   .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) > .controls-composer-trailing-actions {
     position: static;
     top: auto;
     right: auto;
     bottom: auto;
     transform: none;
+    flex: 0 0 auto;
     align-self: flex-end;
     justify-content: flex-end;
-    padding: 4px 5px 0;
+    margin-left: auto;
+    padding: 4px 5px 4px 0;
+  }
+  .controls-composer-quick-triggers {
+    display: flex;
+    flex: 1 1 0%;
+    min-width: 0;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    padding: 2px 4px 4px 6px;
+    touch-action: manipulation;
+  }
+  .controls-composer-quick-triggers::-webkit-scrollbar {
+    display: none;
+  }
+  .controls-composer-quick-trigger {
+    flex: 0 0 auto;
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(15, 23, 42, 0.55);
+    color: #cbd5e1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+  .controls-composer-quick-trigger svg {
+    width: 14px;
+    height: 14px;
+    flex: 0 0 auto;
+  }
+  .controls-composer-quick-trigger:active,
+  .controls-composer-quick-trigger.is-active {
+    background: rgba(34, 211, 238, 0.18);
+    border-color: rgba(34, 211, 238, 0.58);
+    color: #67e8f9;
+  }
+  .controls-composer-mobile-expanded .controls-composer-quick-triggers {
+    position: absolute;
+    left: 10px;
+    right: 50px;
+    bottom: 10px;
+    z-index: 2;
+    padding: 0;
+  }
+  .controls-composer-mobile-expanded:has(.controls-composer-quick-triggers) .controls-input {
+    padding-bottom: 44px;
   }
   .controls .btn-attachment-mobile-stacked {
     width: 38px;
@@ -40843,24 +40908,49 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
     box-shadow: inset 0 0.8px 0 rgba(255, 255, 255, 0.36), inset 0 0 0 0.9px rgba(255, 255, 255, 0.28), 0 6px 16px rgba(0, 0, 0, 0.42);
   }
 
+  .layout .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded),
   .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) {
     border-radius: 20px;
   }
 
+  .layout .controls-mobile-dual-row .controls-composer-voice-ready:not(.controls-composer-mobile-expanded)::after,
   .layout .controls-mobile-multiline .controls-composer-voice-ready:not(.controls-composer-mobile-expanded)::after {
     border-radius: 20px;
   }
 
+  .layout .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded) .controls-input,
   .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-input {
     border-radius: 20px;
   }
 
+  .layout .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded) .controls-input:not(.controls-input-measuring-singleline),
   .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-input:not(.controls-input-measuring-singleline) {
     padding-right: 14px;
   }
 
+  .layout .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded) > .controls-composer-trailing-actions,
   .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) > .controls-composer-trailing-actions {
-    padding: 0 8px 8px;
+    padding: 0 8px 8px 0;
+  }
+
+  .layout .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded) > .controls-composer-quick-triggers,
+  .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) > .controls-composer-quick-triggers {
+    padding: 0 4px 8px 10px;
+  }
+
+  .layout .controls-composer-quick-trigger {
+    border: 0;
+    border-radius: 999px;
+    background: var(--nd-glass);
+    box-shadow: var(--nd-glass-edge);
+    color: #e0e3e8;
+  }
+
+  .layout .controls-composer-quick-trigger:active,
+  .layout .controls-composer-quick-trigger.is-active {
+    background: rgba(56, 189, 248, 0.22);
+    box-shadow: inset 0 0 0 1px rgba(125, 211, 252, 0.6);
+    color: #bae6fd;
   }
 
   .layout .controls .btn-attachment-mobile-stacked {
