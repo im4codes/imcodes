@@ -2473,4 +2473,145 @@ describe('ShareTargetModal & shared session attachment upload', () => {
     expect(uploadFileWithDirectFallbackMock.mock.calls[1]?.[0]).toMatchObject({ serverId: 'srv-1', file: queuedOne });
     expect(uploadFileWithDirectFallbackMock.mock.calls[2]?.[0]).toMatchObject({ serverId: 'srv-1', file: queuedTwo });
   });
+
+  it('closes Task Mode and delivers queued Workspace shares even after launchKey was set or skipped while hydration was gated', async () => {
+    composerHydrationGate.ready = false;
+    shareReceiverProbe.listener = null;
+    wsSendSessionCommandMock.mockReset();
+    wsSendMock.mockReset();
+
+    uploadFileWithDirectFallbackMock.mockImplementation(async ({ file, serverId }: { file: File; serverId: string }) => ({
+      attachment: { id: `att-${serverId}-${file.name}`, daemonPath: `/tmp/uploads/${serverId}/${file.name}`, serverId },
+      mode: 'relay',
+    }));
+
+    const now = Date.now();
+    fetchMeMock.mockResolvedValue({ id: 'user-1', is_admin: true, display_name: 'Ada', username: 'ada', has_password: true });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'Alpha Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+            { id: 'srv-2', name: 'Gamma Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'Alpha', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/alpha', runtime_type: 'transport', label: 'Alpha Brain' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_gamma_brain', project_name: 'Gamma', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/gamma', runtime_type: 'transport', label: 'Gamma Brain' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_workspace_aggregate_active_v1:user-1', '1');
+    localStorage.setItem(
+      'rcc_workspace_aggregate_target_v1:user-1',
+      JSON.stringify({ serverId: 'srv-1', sessionName: 'deck_alpha_brain' }),
+    );
+    seededSyncedPrefs.set('workspace_aggregate_v1', {
+      version: 1,
+      items: [
+        { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha Brain', project: 'Alpha', agentType: 'codex-sdk', addedAt: now },
+        { serverId: 'srv-2', sessionName: 'deck_gamma_brain', serverName: 'Gamma Server', label: 'Gamma Brain', project: 'Gamma', agentType: 'codex-sdk', addedAt: now },
+      ],
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(shareReceiverProbe.listener).toBeTypeOf('function');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeDefined();
+    });
+
+    const alphaTabId = `${encodeURIComponent('srv-1')}::${encodeURIComponent('deck_alpha_brain')}`;
+    const gammaTabId = `${encodeURIComponent('srv-2')}::${encodeURIComponent('deck_gamma_brain')}`;
+
+    // 1. Same active Workspace tab (no navigation launched): confirm first -> open Task Mode -> confirm second -> hydrate
+    const first = new File(['ws-first'], 'ws-first.txt', { type: 'text/plain' });
+    const second = new File(['ws-second'], 'ws-second.txt', { type: 'text/plain' });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-tm-first', files: [first], text: 'ws first' });
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId(`share-target-workspace-tab-${alphaTabId}`));
+    });
+    expect(screen.queryByTestId('share-target-modal')).toBeNull();
+    expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-pending-upload-id')).toBe('ws-tm-first');
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('desktop-task-mode-btn'));
+    });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-tm-second', files: [second], text: 'ws second' });
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId(`share-target-workspace-tab-${alphaTabId}`));
+    });
+    expect(screen.queryByTestId('share-target-modal')).toBeNull();
+    await waitFor(() => {
+      expect(screen.getByTestId('desktop-task-mode-btn').getAttribute('aria-pressed')).toBe('false');
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('hydrate-deck_alpha_brain'));
+    });
+    await waitFor(() => {
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(2);
+    });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[0]?.[0]).toMatchObject({ serverId: 'srv-1', file: first });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[1]?.[0]).toMatchObject({ serverId: 'srv-1', file: second });
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
+
+    // 2. Cross-tab navigation (launchKey IS set): confirm navFirst to Gamma -> arrives gated -> open Task Mode while navSecond modal open -> confirm navSecond -> Task Mode closes and both deliver
+    composerHydrationGate.ready = false;
+    const navFirst = new File(['nav-1'], 'nav-1.txt', { type: 'text/plain' });
+    const navSecond = new File(['nav-2'], 'nav-2.txt', { type: 'text/plain' });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-nav-first', files: [navFirst], text: 'nav first' });
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId(`share-target-workspace-tab-${gammaTabId}`));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-pending-upload-id')).toBe('ws-nav-first');
+    });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-nav-second', files: [navSecond], text: 'nav second' });
+    });
+    await screen.findByTestId('share-target-modal');
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('desktop-task-mode-btn'));
+    });
+    expect(screen.getByTestId('desktop-task-mode-btn').getAttribute('aria-pressed')).toBe('true');
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId(`share-target-workspace-tab-${gammaTabId}`));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('desktop-task-mode-btn').getAttribute('aria-pressed')).toBe('false');
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('hydrate-deck_gamma_brain'));
+    });
+    await waitFor(() => {
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(4);
+    });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[2]?.[0]).toMatchObject({ serverId: 'srv-2', file: navFirst });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[3]?.[0]).toMatchObject({ serverId: 'srv-2', file: navSecond });
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
+  });
 });

@@ -16782,13 +16782,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       prev.some((item) => item.id === nextUpload.id) ? prev : [...prev, nextUpload]
     ));
     if (pendingSharedUploads.length === 0) {
-      pendingSharedUploadLaunchRef.current = getPendingSharedUploadLaunchKey(nextUpload);
       if (needsWorkspaceShareViewRoute(safeTab, workspaceFailedTargetRef.current, {
         aggregateViewActive: aggregateViewActiveRef.current,
         showTaskMode,
         selectedServerId: selectedServerIdRef.current,
         activeSession: activeSessionRef.current,
       })) {
+        pendingSharedUploadLaunchRef.current = getPendingSharedUploadLaunchKey(nextUpload);
         selectAggregateTabRef.current(safeTab, { preserveAutoFocusState: true });
       }
     }
@@ -20542,6 +20542,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       if (pendingDiscovery) return;
+      const isAtTargetView = aggregateViewActive
+        && pendingSharedUpload.serverId === selectedServerIdRef.current
+        && pendingSharedUpload.sessionName === activeSession;
+      if (isAtTargetView && !latestFailedTarget) {
+        clearPendingSharedUploadLaunch(pendingSharedUpload.id);
+        if (showTaskMode && !hasPendingSharedModal) {
+          setShowTaskMode(false);
+        }
+        return;
+      }
       if (needsWorkspaceShareViewRoute(pendingSharedUpload, latestFailedTarget, {
         aggregateViewActive,
         showTaskMode,
@@ -20579,6 +20589,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     activeSharedUploadId,
     aggregateViewActive,
     awaitingInitialServerSync,
+    clearPendingSharedUploadLaunch,
     handleSelectServer,
     hasPendingSharedModal,
     isWorkspaceTabPendingDiscoveryOrSync,
