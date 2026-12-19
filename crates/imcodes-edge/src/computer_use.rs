@@ -2191,35 +2191,53 @@ enum FastElementActionResult {
 }
 
 impl ComputerUseManager {
-    async fn mark_ocu_app_state_group(&self, owner_key: &str, aliases: &[&str]) {
+    async fn mark_ocu_app_state_with_ids(
+        &self,
+        owner_key: &str,
+        req_app: Option<&str>,
+        display_name: Option<&str>,
+        bundle_id: Option<&str>,
+    ) {
         #[cfg_attr(any(not(target_os = "macos"), test), allow(unused_mut))]
-        let mut owned: Vec<String> = aliases
-            .iter()
-            .map(|s| s.trim())
+        let mut live_display: Option<String> = display_name
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+            .map(str::to_string);
+        #[cfg_attr(any(not(target_os = "macos"), test), allow(unused_mut))]
+        let mut live_bundle: Option<String> = bundle_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         #[cfg(all(target_os = "macos", not(test)))]
         {
-            let seed = owned.clone();
-            for item in seed {
-                for resolved in macos_resolve_app_aliases_live(&item) {
-                    if !owned.iter().any(|x| x.eq_ignore_ascii_case(&resolved)) {
-                        owned.push(resolved);
+            for seed in [
+                req_app.unwrap_or(""),
+                display_name.unwrap_or(""),
+                bundle_id.unwrap_or(""),
+            ] {
+                if !seed.trim().is_empty() {
+                    let resolved = macos_resolve_app_aliases_live(seed);
+                    if live_display.is_none() {
+                        live_display = resolved.unique_display_name;
+                    }
+                    if live_bundle.is_none() {
+                        live_bundle = resolved.unique_bundle_id;
                     }
                 }
             }
         }
-        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        self.element_snapshots
-            .lock()
-            .await
-            .mark_ocu_group(owner_key, &refs);
+        self.element_snapshots.lock().await.mark_ocu_identity(
+            owner_key,
+            req_app,
+            live_display.as_deref(),
+            live_bundle.as_deref(),
+        );
     }
 
     async fn mark_ocu_app_state(&self, owner_key: &str, app: Option<&str>) {
         if let Some(a) = app.map(str::trim).filter(|s| !s.is_empty()) {
-            self.mark_ocu_app_state_group(owner_key, &[a]).await;
+            self.mark_ocu_app_state_with_ids(owner_key, Some(a), None, None)
+                .await;
         }
     }
 
@@ -2230,17 +2248,13 @@ impl ComputerUseManager {
         raw_res: &Value,
     ) {
         let parsed = parse_foreground_from_app_state(&extract_mcp_text(raw_res));
-        let mut aliases: Vec<&str> = Vec::new();
-        if let Some(a) = req_app.map(str::trim).filter(|s| !s.is_empty()) {
-            aliases.push(a);
-        }
-        if let Some(pa) = parsed.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            aliases.push(pa);
-        }
-        if let Some(pid) = parsed.app_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            aliases.push(pid);
-        }
-        self.mark_ocu_app_state_group(owner_key, &aliases).await;
+        self.mark_ocu_app_state_with_ids(
+            owner_key,
+            req_app,
+            parsed.app.as_deref(),
+            parsed.app_id.as_deref(),
+        )
+        .await;
     }
 
     async fn try_fast_list_apps(
@@ -2359,20 +2373,11 @@ impl ComputerUseManager {
                         let helper_instance_id = test_native_helper_instance_id();
                         let mut store = self.element_snapshots.lock().await;
                         let gen = store.alloc_generation();
-                        let mut aliases: Vec<&str> = vec![out.app.as_str()];
-                        if let Some(ref aid) = out.app_id {
-                            if !aid.trim().is_empty() {
-                                aliases.push(aid.as_str());
-                            }
-                        }
-                        if let Some(ref ra) = req_app {
-                            if !ra.eq_ignore_ascii_case(&out.app) {
-                                aliases.push(ra.as_str());
-                            }
-                        }
                         let snapshot_id = store.insert_native_snapshot(
                             owner_key,
-                            &aliases,
+                            Some(out.app.as_str()),
+                            out.app_id.as_deref(),
+                            req_app.as_deref(),
                             helper_instance_id,
                             ElementTreeSnapshot::TestNative {
                                 pid: out.pid,
@@ -2433,30 +2438,26 @@ impl ComputerUseManager {
                             }
                             let mut store = self.element_snapshots.lock().await;
                             let gen = store.alloc_generation();
-                            let mut aliases: Vec<String> = vec![capture.app.clone()];
-                            if let Some(ref aid) = capture.app_id {
-                                if !aid.trim().is_empty() {
-                                    aliases.push(aid.clone());
-                                }
-                            }
-                            if let Some(ref ra) = req_app {
-                                if !ra.eq_ignore_ascii_case(&capture.app) {
-                                    aliases.push(ra.clone());
-                                }
-                            }
-                            for item in [capture.app.as_str(), req_app.as_deref().unwrap_or("")] {
-                                if !item.trim().is_empty() {
-                                    for resolved in macos_resolve_app_aliases_live(item) {
-                                        if !aliases.iter().any(|x| x.eq_ignore_ascii_case(&resolved)) {
-                                            aliases.push(resolved);
+                            let mut live_bundle = capture.app_id.clone();
+                            let mut live_display = Some(capture.app.clone());
+                            for seed in [capture.app.as_str(), req_app.as_deref().unwrap_or("")] {
+                                if !seed.trim().is_empty() {
+                                    let resolved = macos_resolve_app_aliases_live(seed);
+                                    if live_bundle.is_none() {
+                                        live_bundle = resolved.unique_bundle_id;
+                                    }
+                                    if live_display.as_deref().is_some_and(|d| NativeElementSnapshotStore::looks_like_bundle_id(&NativeElementSnapshotStore::normalize_app_key(d))) {
+                                        if let Some(dn) = resolved.unique_display_name {
+                                            live_display = Some(dn);
                                         }
                                     }
                                 }
                             }
-                            let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
                             let snapshot_id = store.insert_native_snapshot(
                                 owner_key,
-                                &alias_refs,
+                                live_display.as_deref(),
+                                live_bundle.as_deref(),
+                                req_app.as_deref(),
                                 0,
                                 ElementTreeSnapshot::MacosInProcess {
                                     pid: capture.pid,
@@ -2525,40 +2526,32 @@ impl ComputerUseManager {
                                             .map(str::to_string)
                                             .or_else(|| req_app.clone())
                                             .unwrap_or_default();
-                                        let app_id = val
+                                        let mut live_bundle = val
                                             .get("appId")
                                             .and_then(|v| v.as_str())
                                             .map(str::trim)
                                             .filter(|s| !s.is_empty())
                                             .map(str::to_string);
-                                        let mut store = self.element_snapshots.lock().await;
-                                        let mut aliases: Vec<String> = Vec::new();
-                                        if !app_name.is_empty() {
-                                            aliases.push(app_name.clone());
-                                        }
-                                        if let Some(ref aid) = app_id {
-                                            if !aliases.iter().any(|x| x.eq_ignore_ascii_case(aid)) {
-                                                aliases.push(aid.clone());
-                                            }
-                                        }
-                                        if let Some(ref ra) = req_app {
-                                            if !ra.eq_ignore_ascii_case(&app_name) {
-                                                aliases.push(ra.clone());
-                                            }
-                                        }
-                                        for item in [app_name.as_str(), req_app.as_deref().unwrap_or("")] {
-                                            if !item.trim().is_empty() {
-                                                for resolved in macos_resolve_app_aliases_live(item) {
-                                                    if !aliases.iter().any(|x| x.eq_ignore_ascii_case(&resolved)) {
-                                                        aliases.push(resolved);
+                                        let mut live_display = (!app_name.is_empty()).then_some(app_name.clone());
+                                        for seed in [app_name.as_str(), req_app.as_deref().unwrap_or("")] {
+                                            if !seed.trim().is_empty() {
+                                                let resolved = macos_resolve_app_aliases_live(seed);
+                                                if live_bundle.is_none() {
+                                                    live_bundle = resolved.unique_bundle_id;
+                                                }
+                                                if live_display.as_deref().is_some_and(|d| NativeElementSnapshotStore::looks_like_bundle_id(&NativeElementSnapshotStore::normalize_app_key(d))) {
+                                                    if let Some(dn) = resolved.unique_display_name {
+                                                        live_display = Some(dn);
                                                     }
                                                 }
                                             }
                                         }
-                                        let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+                                        let mut store = self.element_snapshots.lock().await;
                                         let snapshot_id = store.insert_native_snapshot(
                                             owner_key,
-                                            &alias_refs,
+                                            live_display.as_deref(),
+                                            live_bundle.as_deref(),
+                                            req_app.as_deref(),
                                             instance_id,
                                             ElementTreeSnapshot::AideskServer {
                                                 pid,
@@ -2616,22 +2609,13 @@ impl ComputerUseManager {
                                 let app_name = tree
                                     .app
                                     .clone()
-                                    .or_else(|| req_app.clone())
-                                    .unwrap_or_default();
+                                    .or_else(|| req_app.clone());
                                 let mut store = self.element_snapshots.lock().await;
-                                let mut aliases: Vec<String> = Vec::new();
-                                if !app_name.is_empty() {
-                                    aliases.push(app_name.clone());
-                                }
-                                if let Some(ref ra) = req_app {
-                                    if !ra.eq_ignore_ascii_case(&app_name) {
-                                        aliases.push(ra.clone());
-                                    }
-                                }
-                                let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
                                 let snapshot_id = store.insert_native_snapshot(
                                     owner_key,
-                                    &alias_refs,
+                                    app_name.as_deref(),
+                                    None,
+                                    req_app.as_deref(),
                                     instance_id,
                                     ElementTreeSnapshot::WindowsUia {
                                         pid: tree.pid,
@@ -13703,7 +13687,9 @@ enum ElementTreeSnapshot {
 
 struct StoredElementSnapshot {
     owner_key: String,
-    aliases: Vec<String>,
+    display_name: Option<String>,
+    bundle_id: Option<String>,
+    req_app_norm: Option<String>,
     helper_instance_id: u64,
     kind: ElementTreeSnapshot,
 }
@@ -13716,30 +13702,46 @@ enum LatestIndexedTreeSource {
     OcuMcp,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum AppIdentityKey {
+    Bundle(String),
+    DisplayName(String),
+}
+
 #[derive(Default)]
 struct NativeElementSnapshotStore {
     next_generation: u64,
     next_snapshot_seq: u64,
     by_id: HashMap<String, StoredElementSnapshot>,
     id_order: VecDeque<String>,
-    latest_tree_source: HashMap<(String, String), LatestIndexedTreeSource>,
+    latest_tree_source: HashMap<(String, AppIdentityKey), LatestIndexedTreeSource>,
     last_owner_source: HashMap<String, LatestIndexedTreeSource>,
-    alias_groups: HashMap<String, HashSet<String>>,
+    display_to_bundles: HashMap<(String, String), HashSet<String>>,
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn macos_resolve_app_aliases_live(app_or_bid: &str) -> Vec<String> {
+#[derive(Default)]
+struct LiveAppAliasResolution {
+    unique_display_name: Option<String>,
+    unique_bundle_id: Option<String>,
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn macos_resolve_app_aliases_live(app_or_bid: &str) -> LiveAppAliasResolution {
     use std::ffi::{c_void, CStr};
     let target = app_or_bid.trim();
     if target.is_empty() {
-        return Vec::new();
+        return LiveAppAliasResolution::default();
     }
     type MsgSendObj = unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void;
     type MsgSendUsize = unsafe extern "C" fn(*const c_void, *const c_void) -> usize;
     type MsgSendAt = unsafe extern "C" fn(*const c_void, *const c_void, usize) -> *const c_void;
     type MsgSendCstr =
         unsafe extern "C" fn(*const c_void, *const c_void) -> *const std::os::raw::c_char;
-    let mut out = Vec::new();
+    let mut name_for_matched_bid: Option<String> = None;
+    let mut matched_bids_for_target: Vec<String> = Vec::new();
+    let mut matched_names: Vec<String> = Vec::new();
+    let mut all_running: Vec<(Option<String>, Option<String>)> = Vec::new();
     unsafe {
         let pool = macos_cgevent::objc_autoreleasePoolPush();
         let ws_cls = macos_cgevent::objc_getClass(c"NSWorkspace".as_ptr());
@@ -13787,21 +13789,28 @@ fn macos_resolve_app_aliases_live(app_or_bid: &str) -> Vec<String> {
                         }
                         let name = nsstring_to_rust(msg_obj(app, sel_name));
                         let bid = nsstring_to_rust(msg_obj(app, sel_bid));
-                        let matched = name.as_deref().is_some_and(|n| {
+                        all_running.push((name.clone(), bid.clone()));
+                        if bid.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(target)) {
+                            if let Some(b) = bid {
+                                if !matched_bids_for_target.iter().any(|x| x.eq_ignore_ascii_case(&b)) {
+                                    matched_bids_for_target.push(b);
+                                }
+                            }
+                            if let Some(n) = name {
+                                name_for_matched_bid = Some(n);
+                            }
+                        } else if name.as_deref().is_some_and(|n| {
                             n.eq_ignore_ascii_case(target)
                                 || n.eq_ignore_ascii_case(target_stripped)
-                        }) || bid
-                            .as_deref()
-                            .is_some_and(|b| b.eq_ignore_ascii_case(target));
-                        if matched {
+                        }) {
                             if let Some(n) = name {
-                                if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&n)) {
-                                    out.push(n);
+                                if !matched_names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+                                    matched_names.push(n);
                                 }
                             }
                             if let Some(b) = bid {
-                                if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&b)) {
-                                    out.push(b);
+                                if !matched_bids_for_target.iter().any(|x| x.eq_ignore_ascii_case(&b)) {
+                                    matched_bids_for_target.push(b);
                                 }
                             }
                         }
@@ -13811,7 +13820,35 @@ fn macos_resolve_app_aliases_live(app_or_bid: &str) -> Vec<String> {
         }
         macos_cgevent::objc_autoreleasePoolPop(pool);
     }
-    out
+    let unique_bundle_id = if matched_bids_for_target.len() == 1 {
+        matched_bids_for_target.into_iter().next()
+    } else {
+        None
+    };
+    let unique_display_name = if let Some(n) = name_for_matched_bid {
+        // Only treat the display name as unique if no distinct running bundle ID shares it.
+        let mut distinct_bids: HashSet<String> = HashSet::new();
+        for (rn, rb) in &all_running {
+            if rn.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&n)) {
+                if let Some(b) = rb {
+                    distinct_bids.insert(b.to_ascii_lowercase());
+                }
+            }
+        }
+        if distinct_bids.len() <= 1 {
+            Some(n)
+        } else {
+            None
+        }
+    } else if matched_names.len() == 1 {
+        Some(matched_names.into_iter().next().unwrap())
+    } else {
+        None
+    };
+    LiveAppAliasResolution {
+        unique_display_name,
+        unique_bundle_id,
+    }
 }
 
 impl NativeElementSnapshotStore {
@@ -13820,48 +13857,82 @@ impl NativeElementSnapshotStore {
         trimmed.strip_suffix(".app").unwrap_or(&trimmed).to_string()
     }
 
+    fn looks_like_bundle_id(norm: &str) -> bool {
+        !norm.is_empty()
+            && norm.contains('.')
+            && !norm.chars().any(char::is_whitespace)
+            && !norm.ends_with(".exe")
+            && !norm.ends_with(".app")
+    }
+
+    fn classify_identities(
+        display_name: Option<&str>,
+        bundle_id: Option<&str>,
+        req_app: Option<&str>,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let mut norm_name: Option<String> = None;
+        let mut norm_bid = bundle_id
+            .map(Self::normalize_app_key)
+            .filter(|s| !s.is_empty());
+        let norm_req = req_app
+            .map(Self::normalize_app_key)
+            .filter(|s| !s.is_empty());
+
+        if let Some(dn) = display_name.map(Self::normalize_app_key).filter(|s| !s.is_empty()) {
+            if Self::looks_like_bundle_id(&dn) {
+                if norm_bid.is_none() {
+                    norm_bid = Some(dn);
+                }
+            } else {
+                norm_name = Some(dn);
+            }
+        }
+        if let Some(ref rq) = norm_req {
+            if Self::looks_like_bundle_id(rq) {
+                if norm_bid.is_none() {
+                    norm_bid = Some(rq.clone());
+                }
+            } else if norm_name.is_none() {
+                norm_name = Some(rq.clone());
+            }
+        }
+        (norm_name, norm_bid, norm_req)
+    }
+
+    fn record_display_bundle_pair(
+        &mut self,
+        owner_key: &str,
+        norm_name: Option<&str>,
+        norm_bid: Option<&str>,
+    ) {
+        if let (Some(n), Some(b)) = (norm_name, norm_bid) {
+            self.display_to_bundles
+                .entry((owner_key.to_string(), n.to_string()))
+                .or_default()
+                .insert(b.to_string());
+        }
+    }
+
+    fn unique_bundle_for_display_name(&self, owner_key: &str, norm_name: &str) -> Option<&str> {
+        let set = self
+            .display_to_bundles
+            .get(&(owner_key.to_string(), norm_name.to_string()))?;
+        if set.len() == 1 {
+            set.iter().next().map(String::as_str)
+        } else {
+            None
+        }
+    }
+
+    fn unique_display_for_bundle_id(&self, owner_key: &str, norm_bid: &str) -> Option<String> {
+        self.display_to_bundles.iter().find_map(|((o, n), set)| {
+            (o == owner_key && set.len() == 1 && set.contains(norm_bid)).then(|| n.clone())
+        })
+    }
+
     fn alloc_generation(&mut self) -> u64 {
         self.next_generation = self.next_generation.saturating_add(1);
         self.next_generation
-    }
-
-    fn link_aliases(&mut self, aliases: &[&str]) -> Vec<String> {
-        let mut group: HashSet<String> = HashSet::new();
-        for a in aliases {
-            let norm = Self::normalize_app_key(a);
-            if norm.is_empty() {
-                continue;
-            }
-            group.insert(norm.clone());
-            if let Some(existing) = self.alias_groups.get(&norm) {
-                for item in existing {
-                    group.insert(item.clone());
-                }
-            }
-        }
-        if group.is_empty() {
-            return Vec::new();
-        }
-        for key in &group {
-            self.alias_groups.insert(key.clone(), group.clone());
-        }
-        let mut list: Vec<String> = group.into_iter().collect();
-        list.sort();
-        list
-    }
-
-    fn expand_aliases(&self, app: &str) -> Vec<String> {
-        let norm = Self::normalize_app_key(app);
-        if norm.is_empty() {
-            return Vec::new();
-        }
-        if let Some(group) = self.alias_groups.get(&norm) {
-            let mut list: Vec<String> = group.iter().cloned().collect();
-            list.sort();
-            list
-        } else {
-            vec![norm]
-        }
     }
 
     fn owner_has_active_native_source(&self, owner_key: &str) -> bool {
@@ -13874,16 +13945,57 @@ impl NativeElementSnapshotStore {
             .any(|((o, _), src)| o == owner_key && matches!(src, LatestIndexedTreeSource::Native(_)))
     }
 
-    fn mark_ocu_group(&mut self, owner_key: &str, aliases: &[&str]) {
-        let expanded = self.link_aliases(aliases);
-        if !expanded.is_empty() {
-            for alias in expanded {
-                self.latest_tree_source
-                    .insert((owner_key.to_string(), alias), LatestIndexedTreeSource::OcuMcp);
+    fn mark_ocu_identity(
+        &mut self,
+        owner_key: &str,
+        req_app: Option<&str>,
+        display_name: Option<&str>,
+        bundle_id: Option<&str>,
+    ) {
+        let (norm_name, norm_bid, _) = Self::classify_identities(display_name, bundle_id, req_app);
+        self.record_display_bundle_pair(owner_key, norm_name.as_deref(), norm_bid.as_deref());
+
+        let mut marked_any = false;
+        if let Some(ref b) = norm_bid {
+            self.latest_tree_source.insert(
+                (owner_key.to_string(), AppIdentityKey::Bundle(b.clone())),
+                LatestIndexedTreeSource::OcuMcp,
+            );
+            marked_any = true;
+            if norm_name.is_none() {
+                if let Some(unique_n) = self.unique_display_for_bundle_id(owner_key, b) {
+                    self.latest_tree_source.insert(
+                        (owner_key.to_string(), AppIdentityKey::DisplayName(unique_n)),
+                        LatestIndexedTreeSource::OcuMcp,
+                    );
+                }
             }
-            self.last_owner_source
-                .insert(owner_key.to_string(), LatestIndexedTreeSource::OcuMcp);
-        } else if !self.owner_has_active_native_source(owner_key) {
+        }
+        if let Some(ref n) = norm_name {
+            let collides = self
+                .display_to_bundles
+                .get(&(owner_key.to_string(), n.clone()))
+                .is_some_and(|s| s.len() > 1);
+            if !collides || norm_bid.is_none() {
+                self.latest_tree_source.insert(
+                    (owner_key.to_string(), AppIdentityKey::DisplayName(n.clone())),
+                    LatestIndexedTreeSource::OcuMcp,
+                );
+            }
+            marked_any = true;
+            if norm_bid.is_none() {
+                if let Some(unique_b) = self
+                    .unique_bundle_for_display_name(owner_key, n)
+                    .map(str::to_string)
+                {
+                    self.latest_tree_source.insert(
+                        (owner_key.to_string(), AppIdentityKey::Bundle(unique_b)),
+                        LatestIndexedTreeSource::OcuMcp,
+                    );
+                }
+            }
+        }
+        if marked_any || !self.owner_has_active_native_source(owner_key) {
             self.last_owner_source
                 .insert(owner_key.to_string(), LatestIndexedTreeSource::OcuMcp);
         }
@@ -13892,13 +14004,18 @@ impl NativeElementSnapshotStore {
     fn insert_native_snapshot(
         &mut self,
         owner_key: &str,
-        aliases: &[&str],
+        display_name: Option<&str>,
+        bundle_id: Option<&str>,
+        req_app: Option<&str>,
         helper_instance_id: u64,
         kind: ElementTreeSnapshot,
     ) -> String {
         self.next_snapshot_seq = self.next_snapshot_seq.saturating_add(1);
         let snapshot_id = format!("native_{}_{}", helper_instance_id, self.next_snapshot_seq);
-        let norm_aliases = self.link_aliases(aliases);
+        let (norm_name, norm_bid, norm_req) =
+            Self::classify_identities(display_name, bundle_id, req_app);
+        self.record_display_bundle_pair(owner_key, norm_name.as_deref(), norm_bid.as_deref());
+
         if self.by_id.len() >= MAX_STORED_ELEMENT_SNAPSHOTS {
             if let Some(old) = self.id_order.pop_front() {
                 self.by_id.remove(&old);
@@ -13906,16 +14023,45 @@ impl NativeElementSnapshotStore {
         }
         self.id_order.push_back(snapshot_id.clone());
         let src = LatestIndexedTreeSource::Native(snapshot_id.clone());
-        for alias in &norm_aliases {
-            self.latest_tree_source
-                .insert((owner_key.to_string(), alias.clone()), src.clone());
+        if let Some(ref b) = norm_bid {
+            self.latest_tree_source.insert(
+                (owner_key.to_string(), AppIdentityKey::Bundle(b.clone())),
+                src.clone(),
+            );
+            if norm_name.is_none() {
+                if let Some(unique_n) = self.unique_display_for_bundle_id(owner_key, b) {
+                    self.latest_tree_source.insert(
+                        (owner_key.to_string(), AppIdentityKey::DisplayName(unique_n)),
+                        src.clone(),
+                    );
+                }
+            }
+        }
+        if let Some(ref n) = norm_name {
+            self.latest_tree_source.insert(
+                (owner_key.to_string(), AppIdentityKey::DisplayName(n.clone())),
+                src.clone(),
+            );
+            if norm_bid.is_none() {
+                if let Some(unique_b) = self
+                    .unique_bundle_for_display_name(owner_key, n)
+                    .map(str::to_string)
+                {
+                    self.latest_tree_source.insert(
+                        (owner_key.to_string(), AppIdentityKey::Bundle(unique_b)),
+                        src.clone(),
+                    );
+                }
+            }
         }
         self.last_owner_source.insert(owner_key.to_string(), src);
         self.by_id.insert(
             snapshot_id.clone(),
             StoredElementSnapshot {
                 owner_key: owner_key.to_string(),
-                aliases: norm_aliases,
+                display_name: norm_name,
+                bundle_id: norm_bid,
+                req_app_norm: norm_req,
                 helper_instance_id,
                 kind,
             },
@@ -13932,25 +14078,77 @@ impl NativeElementSnapshotStore {
             "element_index_requires_snapshot_id: an indexed observation returned a native snapshot and this call cannot be uniquely attributed to a confirmed OCU read; pass the Snapshot ID emitted with the original tree observation, or re-read via accessibility_tree / get_app_state(includeImage=true)".to_string()
         };
         if let Some(a) = app.map(str::trim).filter(|s| !s.is_empty()) {
-            let candidates = self.expand_aliases(a);
-            let mut saw_ocu = false;
-            for key in &candidates {
-                match self.latest_tree_source.get(&(owner_key.to_string(), key.clone())) {
+            let norm = Self::normalize_app_key(a);
+            if Self::looks_like_bundle_id(&norm) {
+                match self
+                    .latest_tree_source
+                    .get(&(owner_key.to_string(), AppIdentityKey::Bundle(norm.clone())))
+                {
                     Some(LatestIndexedTreeSource::Native(_)) => return Some(reject_msg()),
-                    Some(LatestIndexedTreeSource::OcuMcp) => saw_ocu = true,
-                    None => {}
+                    Some(LatestIndexedTreeSource::OcuMcp) => return None,
+                    None => {
+                        if let Some(unique_n) = self.unique_display_for_bundle_id(owner_key, &norm) {
+                            match self.latest_tree_source.get(&(
+                                owner_key.to_string(),
+                                AppIdentityKey::DisplayName(unique_n),
+                            )) {
+                                Some(LatestIndexedTreeSource::Native(_)) => {
+                                    return Some(reject_msg())
+                                }
+                                Some(LatestIndexedTreeSource::OcuMcp) => return None,
+                                None => {}
+                            }
+                        }
+                        if self.owner_has_active_native_source(owner_key) {
+                            return Some(reject_msg());
+                        }
+                        return None;
+                    }
                 }
             }
-            if saw_ocu {
-                return None;
+            if let Some(bundles) = self
+                .display_to_bundles
+                .get(&(owner_key.to_string(), norm.clone()))
+            {
+                if bundles.len() > 1 {
+                    // Shared display name maps to multiple canonical bundle IDs: reject if any
+                    // colliding bundle (or display key) has an active native source, or cannot be
+                    // uniquely attributed to OCU.
+                    if bundles.iter().any(|b| {
+                        matches!(
+                            self.latest_tree_source
+                                .get(&(owner_key.to_string(), AppIdentityKey::Bundle(b.clone()))),
+                            Some(LatestIndexedTreeSource::Native(_))
+                        )
+                    }) {
+                        return Some(reject_msg());
+                    }
+                    if self.owner_has_active_native_source(owner_key) {
+                        return Some(reject_msg());
+                    }
+                } else if let Some(sole_b) = bundles.iter().next() {
+                    if matches!(
+                        self.latest_tree_source
+                            .get(&(owner_key.to_string(), AppIdentityKey::Bundle(sole_b.clone()))),
+                        Some(LatestIndexedTreeSource::Native(_))
+                    ) {
+                        return Some(reject_msg());
+                    }
+                }
             }
-            // No confirmed OCU entry exists for this app identifier on this owner: if any
-            // active native observation exists for this owner (possibly under another alias
-            // such as bundle ID vs display name), fail closed instead of routing to OCU.
-            if self.owner_has_active_native_source(owner_key) {
-                return Some(reject_msg());
+            match self
+                .latest_tree_source
+                .get(&(owner_key.to_string(), AppIdentityKey::DisplayName(norm)))
+            {
+                Some(LatestIndexedTreeSource::Native(_)) => return Some(reject_msg()),
+                Some(LatestIndexedTreeSource::OcuMcp) => return None,
+                None => {
+                    if self.owner_has_active_native_source(owner_key) {
+                        return Some(reject_msg());
+                    }
+                    return None;
+                }
             }
-            return None;
         }
         if self.owner_has_active_native_source(owner_key) {
             return Some(reject_msg());
@@ -13971,9 +14169,22 @@ impl NativeElementSnapshotStore {
             return Err("element_index_stale:owner_mismatch");
         }
         if let Some(a) = app.map(str::trim).filter(|s| !s.is_empty()) {
-            let candidates = self.expand_aliases(a);
-            if !candidates.iter().any(|c| stored.aliases.contains(c)) {
-                return Err("element_index_stale:app_mismatch");
+            let norm = Self::normalize_app_key(a);
+            if Self::looks_like_bundle_id(&norm) {
+                if stored.bundle_id.as_deref() != Some(norm.as_str()) {
+                    return Err("element_index_stale:app_mismatch");
+                }
+            } else {
+                let name_matches = stored.display_name.as_deref() == Some(norm.as_str())
+                    || stored.req_app_norm.as_deref() == Some(norm.as_str());
+                if !name_matches {
+                    let via_unique_bid = self
+                        .unique_bundle_for_display_name(owner_key, &norm)
+                        .is_some_and(|b| stored.bundle_id.as_deref() == Some(b));
+                    if !via_unique_bid {
+                        return Err("element_index_stale:app_mismatch");
+                    }
+                }
             }
         }
         Ok(stored)
@@ -14137,12 +14348,11 @@ where
         }
     }
 
-    if omitted_count == 0 && !skipped_children_els.is_empty() {
+    if !skipped_children_els.is_empty() {
         for sel in &skipped_children_els {
             let cnt = count_children(sel)?;
             if cnt > 0 {
                 omitted_count += cnt;
-                break;
             }
         }
     }
@@ -38254,6 +38464,59 @@ done
         .unwrap();
         assert_eq!(exact_branch.captured, vec!["A", "B", "C"]);
         assert_eq!(exact_branch.omitted_count, 0);
+
+        // Two non-empty depth-boundary branches under root: A -> [B(->B1), C(->C1)] at max_depth=1, max_nodes=20
+        // MUST sum omitted leaves across ALL skipped branches (= 2), not stop at first branch (= 1).
+        let dual_depth_children = |id: &str| -> Vec<String> {
+            match id {
+                "A" => vec!["B".to_string(), "C".to_string()],
+                "B" => vec!["B1".to_string()],
+                "C" => vec!["C1".to_string()],
+                _ => vec![],
+            }
+        };
+        let dual_depth_out = run_ax_bfs_with_truncation(
+            vec!["A".to_string()],
+            20,
+            1,
+            64 * 1024,
+            true,
+            |_q| Ok(()),
+            |id, _depth, skip_children, idx| {
+                let children = if skip_children { vec![] } else { dual_depth_children(id) };
+                Ok(Some((false, None, format!("[{idx}] {id}"), children)))
+            },
+            |id| Ok(dual_depth_children(id).len()),
+        )
+        .unwrap();
+        assert_eq!(dual_depth_out.captured, vec!["A", "B", "C"]);
+        assert_eq!(dual_depth_out.omitted_count, 2);
+
+        // Combined queue-overflow + skipped frontier children: A -> [B(->B1,B2), C] at max_nodes=2
+        // C is omitted via queue overflow (1) + B1,B2 via skipped frontier (2) = 3 total omitted without double-counting.
+        let combo_children = |id: &str| -> Vec<String> {
+            match id {
+                "A" => vec!["B".to_string(), "C".to_string()],
+                "B" => vec!["B1".to_string(), "B2".to_string()],
+                _ => vec![],
+            }
+        };
+        let combo_out = run_ax_bfs_with_truncation(
+            vec!["A".to_string()],
+            2,
+            10,
+            64 * 1024,
+            true,
+            |_q| Ok(()),
+            |id, _depth, skip_children, idx| {
+                let children = if skip_children { vec![] } else { combo_children(id) };
+                Ok(Some((false, None, format!("[{idx}] {id}"), children)))
+            },
+            |id| Ok(combo_children(id).len()),
+        )
+        .unwrap();
+        assert_eq!(combo_out.captured, vec!["A", "B"]);
+        assert_eq!(combo_out.omitted_count, 3);
     }
 
     #[tokio::test]
@@ -38440,6 +38703,206 @@ done
         .await;
         let r7 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
         assert_eq!(r7["ok"], true, "{r7}");
+        assert_eq!(ocu_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn same_display_name_distinct_bundle_ids_never_merge_snapshots() {
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+        let ocu_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let ocu_c = Arc::clone(&ocu_calls);
+        let _ocu_guard = OcuCallTestHookGuard::install(Arc::new(move |tool: &str, args: &Value| {
+            ocu_c.lock().unwrap().push((tool.to_string(), args.clone()));
+            Ok(json!({
+                "content": [{ "type": "text", "text": "App: Same Name\n[0] button \"OCU\"" }]
+            }))
+        }));
+
+        let next_app = Arc::new(std::sync::Mutex::new((
+            "org.example.one".to_string(),
+            6101i64,
+        )));
+        let next_app_c = Arc::clone(&next_app);
+        let _ax_guard = MacosNativeAxTestHookGuard::install(Arc::new(move |_app, _mn, _md| {
+            let (bid, pid) = next_app_c.lock().unwrap().clone();
+            TestNativeAxResult::Ok(TestNativeAxOutput {
+                app: "Same Name".to_string(),
+                app_id: Some(bid),
+                pid,
+                text: format!("App: Same Name (pid {pid})\n[0] button \"Submit\""),
+                truncated: false,
+                element_count: 1,
+            })
+        }));
+
+        let elem_pids = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+        let elem_pids_c = Arc::clone(&elem_pids);
+        let _elem_guard = MacosNativeElemActionTestHookGuard::install(Arc::new(
+            move |pid, _gen, _idx, _act, _val| {
+                elem_pids_c.lock().unwrap().push(pid);
+                Ok(None)
+            },
+        ));
+
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1. Capture snap1 for "Same Name" / org.example.one (pid 6101)
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "same_read_one",
+                "tool": "accessibility_tree",
+                "arguments": { "app": "Same Name", "maxNodes": 25, "maxDepth": 8 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let r1 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        let snap1 = r1["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("Snapshot: "))
+            .unwrap()
+            .to_string();
+
+        // 2. Capture snap2 for "Same Name" / org.example.two (pid 6102)
+        *next_app.lock().unwrap() = ("org.example.two".to_string(), 6102);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "same_read_two",
+                "tool": "accessibility_tree",
+                "arguments": { "app": "Same Name", "maxNodes": 25, "maxDepth": 8 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let r2 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        let snap2 = r2["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("Snapshot: "))
+            .unwrap()
+            .to_string();
+
+        // 3. Explicit bundle ID org.example.two MUST NOT validate against snap1 (org.example.one)!
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "same_cross_reject",
+                "tool": "click",
+                "arguments": { "app": "org.example.two", "snapshotId": snap1, "element_index": 0 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let r_bad = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(r_bad["ok"], false, "{r_bad}");
+        assert!(r_bad["error"].as_str().unwrap().contains("element_index_stale:app_mismatch"), "{r_bad}");
+        assert!(elem_pids.lock().unwrap().is_empty());
+        assert!(ocu_calls.lock().unwrap().is_empty());
+
+        // 4. Matching bundle IDs route each snapshot to its exact owning PID (6101 vs 6102)
+        for (cid, bid, snap, expected_pid) in [
+            ("same_ok_one", "org.example.one", snap1.as_str(), 6101i64),
+            ("same_ok_two", "org.example.two", snap2.as_str(), 6102i64),
+        ] {
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": cid,
+                    "tool": "click",
+                    "arguments": { "app": bid, "snapshotId": snap, "element_index": 0 },
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let rok = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(rok["ok"], true, "{rok}");
+            assert_eq!(elem_pids.lock().unwrap().last().copied(), Some(expected_pid));
+        }
+
+        // 5. Ambiguous OCU re-read using shared "Same Name" does NOT unlock either bundle ID or display name without pinning!
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "same_ocu_ambig",
+                "tool": "get_app_state",
+                "arguments": { "app": "Same Name", "includeImage": true },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        ocu_calls.lock().unwrap().clear();
+
+        for (cid, app_arg) in [
+            ("same_unpinned_one", "org.example.one"),
+            ("same_unpinned_two", "org.example.two"),
+            ("same_unpinned_shared", "Same Name"),
+        ] {
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": cid,
+                    "tool": "click",
+                    "arguments": { "app": app_arg, "element_index": 0 },
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let rblk = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(rblk["ok"], false, "{rblk}");
+            assert!(rblk["error"].as_str().unwrap().contains("element_index_requires_snapshot_id"), "{rblk}");
+            assert!(ocu_calls.lock().unwrap().is_empty());
+        }
+
+        // 6. Explicit OCU re-read of org.example.two unlocks ONLY org.example.two; org.example.one stays blocked!
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "same_ocu_two",
+                "tool": "get_app_state",
+                "arguments": { "app": "org.example.two", "includeImage": true },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        ocu_calls.lock().unwrap().clear();
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "same_unpinned_two_ok",
+                "tool": "click",
+                "arguments": { "app": "org.example.two", "element_index": 0 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let rtwo = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(rtwo["ok"], true, "{rtwo}");
         assert_eq!(ocu_calls.lock().unwrap().len(), 1);
     }
 }

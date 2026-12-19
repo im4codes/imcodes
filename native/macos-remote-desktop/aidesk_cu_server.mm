@@ -898,7 +898,7 @@ void HandleAxTree(
     }
   }
 
-  if (!timedOut && omittedCount == 0 && skippedChildrenEls.count > 0) {
+  if (!timedOut && skippedChildrenEls.count > 0) {
     for (id skippedObj in skippedChildrenEls) {
       if (std::chrono::steady_clock::now() >= deadline) {
         timedOut = YES;
@@ -914,7 +914,6 @@ void HandleAxTree(
       }
       if (cntErr == kAXErrorSuccess && childCount > 0) {
         omittedCount += static_cast<size_t>(childCount);
-        break;
       }
     }
   }
