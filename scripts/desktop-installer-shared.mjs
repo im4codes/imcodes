@@ -790,17 +790,20 @@ run_systemctl_sys() {
 }
 
 resolve_target_unix_user() {
-  for cand_u in "\${SUDO_USER:-}" "\${DOAS_USER:-}"; do
-    if [ -n "$cand_u" ] && [ "$cand_u" != "root" ]; then
-      printf '%s\\n' "$cand_u"
-      return 0
-    fi
-  done
-  if [ -n "\${PKEXEC_UID:-}" ] && [ "\${PKEXEC_UID}" != "0" ]; then
-    pk_user="$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1 || true)"
-    if [ -n "$pk_user" ] && [ "$pk_user" != "root" ]; then
-      printf '%s\\n' "$pk_user"
-      return 0
+  cur_uid="$(id -u 2>/dev/null || echo 0)"
+  if [ "$cur_uid" -eq 0 ]; then
+    for cand_u in "\${SUDO_USER:-}" "\${DOAS_USER:-}"; do
+      if [ -n "$cand_u" ] && [ "$cand_u" != "root" ]; then
+        printf '%s\\n' "$cand_u"
+        return 0
+      fi
+    done
+    if [ -n "\${PKEXEC_UID:-}" ] && [ "\${PKEXEC_UID}" != "0" ]; then
+      pk_user="$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1 || true)"
+      if [ -n "$pk_user" ] && [ "$pk_user" != "root" ]; then
+        printf '%s\\n' "$pk_user"
+        return 0
+      fi
     fi
   fi
   if [ -d "$EFF_HOME" ]; then
@@ -810,7 +813,7 @@ resolve_target_unix_user() {
       return 0
     fi
   fi
-  if [ "$(id -u 2>/dev/null || echo 0)" -ne 0 ]; then
+  if [ "$cur_uid" -ne 0 ]; then
     cur_u="$(id -un 2>/dev/null || true)"
     if [ -n "$cur_u" ] && [ "$cur_u" != "root" ]; then
       printf '%s\\n' "$cur_u"

@@ -2315,15 +2315,22 @@ exec /usr/bin/id "$@"
       join(macPlistDir, 'imcodes.daemon.plist'),
       '<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>imcodes.daemon</string></dict></plist>\n',
     );
+    const runnerEnv = {
+      ...shEnv,
+      IMCODES_LAUNCHCTL_BIN: fakeLaunchctl,
+      SUDO_USER: 'consoleowner',
+      DOAS_USER: 'consoleowner',
+      PKEXEC_UID: String(fakeConsoleUid),
+    };
     execFileSync(
       macRunner,
       ['--isolated-root', isoMac, '--home', homeMac, '--confirm-fda-switch', '--force-takeover', '--apply-services'],
-      { env: { ...shEnv, IMCODES_LAUNCHCTL_BIN: fakeLaunchctl }, encoding: 'utf8' },
+      { env: runnerEnv, encoding: 'utf8' },
     );
     execFileSync(
       macRunner,
       ['--isolated-root', isoMac, '--home', homeMac, '--rollback'],
-      { env: { ...shEnv, IMCODES_LAUNCHCTL_BIN: fakeLaunchctl }, encoding: 'utf8' },
+      { env: runnerEnv, encoding: 'utf8' },
     );
     const log = readFileSync(launchLogFile, 'utf8');
     expect(log).toContain(`bootout ${daemonLabel}`);
@@ -2359,22 +2366,35 @@ exec /usr/bin/id "$@"
       FAKE_STAT_HOME: rootOwnedHome,
       FAKE_STAT_HOME_OWNER: 'root',
     })).toBe('consoleowner');
-    // Non-root caller with missing EFF_HOME still targets itself, never /dev/console.
+    // Non-root caller with self-owned EFF_HOME and inherited SUDO_USER/DOAS_USER/PKEXEC_UID targets itself, never desktop user.
+    const selfOwnedHome = join(root, 'self-owned-home');
+    mkdirSync(selfOwnedHome, { recursive: true });
     expect(probe({
       FAKE_ID_UID: '550',
       FAKE_ID_USER: 'ci-runner',
-      SUDO_USER: '',
-      DOAS_USER: '',
-      PKEXEC_UID: '',
+      SUDO_USER: 'consoleowner',
+      DOAS_USER: 'consoleowner',
+      PKEXEC_UID: String(fakeConsoleUid),
+      EFF_HOME: selfOwnedHome,
+      FAKE_STAT_HOME: selfOwnedHome,
+      FAKE_STAT_HOME_OWNER: 'ci-runner',
+    })).toBe('ci-runner');
+    // Non-root caller with missing EFF_HOME and inherited SUDO_USER still targets itself, never /dev/console.
+    expect(probe({
+      FAKE_ID_UID: '550',
+      FAKE_ID_USER: 'ci-runner',
+      SUDO_USER: 'consoleowner',
+      DOAS_USER: 'consoleowner',
+      PKEXEC_UID: String(fakeConsoleUid),
       EFF_HOME: join(root, 'does-not-exist'),
     })).toBe('ci-runner');
-    // Existing EFF_HOME owned by UNKNOWN falls through to non-root caller, not UNKNOWN.
+    // Existing EFF_HOME owned by UNKNOWN falls through to non-root caller, not UNKNOWN or SUDO_USER.
     expect(probe({
       FAKE_ID_UID: '550',
       FAKE_ID_USER: 'ci-runner',
-      SUDO_USER: '',
-      DOAS_USER: '',
-      PKEXEC_UID: '',
+      SUDO_USER: 'consoleowner',
+      DOAS_USER: 'consoleowner',
+      PKEXEC_UID: String(fakeConsoleUid),
       EFF_HOME: rootOwnedHome,
       FAKE_STAT_HOME: rootOwnedHome,
       FAKE_STAT_HOME_OWNER: 'UNKNOWN',
