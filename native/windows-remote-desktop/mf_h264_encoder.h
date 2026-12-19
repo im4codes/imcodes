@@ -81,6 +81,12 @@ struct MfH264RuntimeDiagnostics {
   int uncapped_height = 0;
   int uncapped_fps = 0;
   uint32_t uncapped_bitrate_bps = 0;
+  bool has_probed_uncapped_selection = false;
+  std::string probed_uncapped_preset;
+  int probed_uncapped_width = 0;
+  int probed_uncapped_height = 0;
+  int probed_uncapped_fps = 0;
+  uint32_t probed_uncapped_bitrate_bps = 0;
   bool has_expected_capped_selection = false;
   std::string expected_capped_preset;
   int expected_capped_width = 0;

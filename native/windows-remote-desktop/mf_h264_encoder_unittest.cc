@@ -6514,5 +6514,117 @@ TEST_F(MfH264EncoderTest,
   ClearMfH264SoftwareFallbackStatusForSession("fail-sw-sess");
 }
 
+TEST_F(MfH264EncoderTest,
+       RealPublishDiagnosticsHandlesCombinedProbeAndSoftwareCap) {
+  MockH264Transform::Config sw_cfg{};
+  sw_cfg.async = false;
+  sw_cfg.d3d11_aware = false;
+
+  auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->activate_transform =
+      [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+        if (hardware) return false;
+        Microsoft::WRL::ComPtr<MockH264Transform> next;
+        next.Attach(new MockH264Transform(sw_cfg));
+        *out = next;
+        return true;
+      };
+
+  const std::string session_id = "sw-probe-cap-real-diag";
+  QualityPreference pref;
+  pref.max_height = 0;
+  pref.max_fps = 30;
+  pref.max_bitrate_bps = 50'000'000;
+  pref.minimum_bitrate_bps = 50'000'000;
+  pref.enforce_bitrate_floor = true;
+  SetMfH264QualityPreferenceForSession(session_id, pref);
+
+  MfH264Encoder enc(/*prefer_hardware=*/false, session_id);
+  enc.SetTestHooksForTest(hooks);
+  RecordingCallback cb;
+  ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+  webrtc::VideoCodec codec = MakeTestH264Codec(1920, 1080);
+  codec.startBitrate = 25'000;
+  codec.maxBitrate = 50'000;
+  ASSERT_EQ(enc.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  const QualitySelection expected_probe =
+      SelectQuality(50'000'000, 1920, 1080, NormalizeQualityPreference(pref));
+  const imcodes::remote_desktop::common::QualitySelection sel_50m{
+      expected_probe.id,
+      {static_cast<uint32_t>(expected_probe.width),
+       static_cast<uint32_t>(expected_probe.height)},
+      static_cast<uint32_t>(expected_probe.fps),
+      expected_probe.bitrate_bps,
+      expected_probe.bitrate_bps};
+
+  // Sweep reserved bitrates across 25M (at cap), 30M (between cap and floor),
+  // and 50M (at floor) using real PublishDiagnostics() output.
+  for (const uint32_t reserved_bps : {25'000'000u, 30'000'000u, 50'000'000u}) {
+    webrtc::VideoEncoder::RateControlParameters rate;
+    ASSERT_TRUE(rate.bitrate.SetBitrate(0, 0, reserved_bps));
+    rate.framerate_fps = 30.0;
+    enc.SetRates(rate);
+
+    const MfH264RuntimeDiagnostics diag = enc.GetRuntimeDiagnostics();
+    ASSERT_TRUE(diag.initialized);
+    ASSERT_FALSE(diag.hardware);
+    EXPECT_EQ(diag.reserved_bitrate_bps, reserved_bps);
+    EXPECT_EQ(diag.bitrate_bps, kSoftwareEncoderMaxBitrateBps);
+    EXPECT_TRUE(diag.has_expected_capped_selection);
+    EXPECT_EQ(diag.expected_capped_bitrate_bps, kSoftwareEncoderMaxBitrateBps);
+
+    const MfH264QualityDecision decision =
+        EvaluateMfH264QualityDecision(diag, sel_50m, 1, false);
+    EXPECT_FALSE(decision.accepted) << "reserved_bps=" << reserved_bps;
+    EXPECT_TRUE(decision.deferred) << "reserved_bps=" << reserved_bps;
+
+    // Negative: unexpected drop below the expected 25M cap must still reject.
+    if (reserved_bps == 30'000'000u) {
+      MfH264RuntimeDiagnostics dropped = diag;
+      dropped.bitrate_bps = 10'000'000u;
+      const MfH264QualityDecision rejected_drop =
+          EvaluateMfH264QualityDecision(dropped, sel_50m, 1, false);
+      EXPECT_FALSE(rejected_drop.accepted);
+      EXPECT_FALSE(rejected_drop.deferred);
+
+      // Negative: unrelated selection neither uncapped (30M) nor probed (50M)
+      // must still reject.
+      const imcodes::remote_desktop::common::QualitySelection sel_35m{
+          expected_probe.id,
+          {static_cast<uint32_t>(expected_probe.width),
+           static_cast<uint32_t>(expected_probe.height)},
+          static_cast<uint32_t>(expected_probe.fps),
+          35'000'000u,
+          50'000'000u};
+      const MfH264QualityDecision rejected_mid =
+          EvaluateMfH264QualityDecision(diag, sel_35m, 1, false);
+      EXPECT_FALSE(rejected_mid.accepted);
+      EXPECT_FALSE(rejected_mid.deferred);
+    }
+  }
+
+  // Negative: when enforce_bitrate_floor is disabled, reserved=30M requesting
+  // 50M is NOT a valid floor probe and must reject.
+  pref.enforce_bitrate_floor = false;
+  SetMfH264QualityPreferenceForSession(session_id, pref);
+  webrtc::VideoEncoder::RateControlParameters rate_30m;
+  ASSERT_TRUE(rate_30m.bitrate.SetBitrate(0, 0, 30'000'000u));
+  rate_30m.framerate_fps = 30.0;
+  enc.SetRates(rate_30m);
+  const MfH264RuntimeDiagnostics no_probe_diag = enc.GetRuntimeDiagnostics();
+  EXPECT_FALSE(no_probe_diag.has_probed_uncapped_selection);
+  const MfH264QualityDecision rejected_no_probe =
+      EvaluateMfH264QualityDecision(no_probe_diag, sel_50m, 1, false);
+  EXPECT_FALSE(rejected_no_probe.accepted);
+  EXPECT_FALSE(rejected_no_probe.deferred);
+
+  EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
 }  // namespace
 }  // namespace imcodes::rd

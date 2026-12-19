@@ -541,33 +541,54 @@ MfH264QualityDecision EvaluateMfH264QualityDecision(
       bitrate_match;
   decision.accepted = exact || (active_encoder_count > 1 && !closed);
   if (!decision.accepted && !closed) {
-    // 1. Exact pre-cap / post-cap pair match from SelectQuality vs
+    // 1. Exact pre-cap / post-cap pair match from SelectQuality (both direct
+    //    reserved target and preference-floor probed target) vs
     //    SelectEffectiveQualityLocked handles coupled dimension/FPS/bitrate
-    //    shifts (e.g. 2160p30 -> 1080p60 under SW maxHeight=1080, or
-    //    50M -> 25M under SW maxBitrate) while rejecting an encoder that did
-    //    not actually reach the expected capped rung.
-    const bool matches_expected_cap_pair =
-        own->has_uncapped_selection && own->has_expected_capped_selection &&
+    //    shifts (e.g. 2160p30 -> 1080p60 under SW maxHeight=1080,
+    //    50M -> 25M under SW maxBitrate, or reserved=30M/SW=25M/floor=50M)
+    //    while rejecting an encoder that did not actually reach the expected
+    //    capped rung.
+    const bool matches_expected_own =
+        own->has_expected_capped_selection &&
+        own->preset == own->expected_capped_preset &&
+        own->width == own->expected_capped_width &&
+        own->height == own->expected_capped_height &&
+        own->fps == own->expected_capped_fps &&
+        own->bitrate_bps == own->expected_capped_bitrate_bps;
+    const bool matches_uncapped_selection =
+        own->has_uncapped_selection &&
         own->uncapped_preset == selection.preset_id &&
         own->uncapped_width ==
             static_cast<int>(selection.encoded_pixels.width) &&
         own->uncapped_height ==
             static_cast<int>(selection.encoded_pixels.height) &&
         own->uncapped_fps == static_cast<int>(selection.frame_rate) &&
-        own->uncapped_bitrate_bps == selection.bitrate_bps &&
-        own->preset == own->expected_capped_preset &&
-        own->width == own->expected_capped_width &&
-        own->height == own->expected_capped_height &&
-        own->fps == own->expected_capped_fps &&
-        own->bitrate_bps == own->expected_capped_bitrate_bps;
+        own->uncapped_bitrate_bps == selection.bitrate_bps;
+    const bool matches_probed_uncapped_selection =
+        own->has_probed_uncapped_selection &&
+        own->probed_uncapped_preset == selection.preset_id &&
+        own->probed_uncapped_width ==
+            static_cast<int>(selection.encoded_pixels.width) &&
+        own->probed_uncapped_height ==
+            static_cast<int>(selection.encoded_pixels.height) &&
+        own->probed_uncapped_fps == static_cast<int>(selection.frame_rate) &&
+        own->probed_uncapped_bitrate_bps == selection.bitrate_bps;
+    const bool matches_expected_cap_pair =
+        matches_expected_own &&
+        (matches_uncapped_selection || matches_probed_uncapped_selection);
     // 2. Transport proactively probes up to viewer_preference_.minimum_bitrate_bps
     //    before network BWE / SetRates catches up to own->reserved_bitrate_bps.
+    //    When PublishDiagnostics() emitted an expected capped rung for a
+    //    non-legacy encoder, require the encoder to actually match it so a
+    //    missed coupled cap (e.g. 1080p30 vs 1080p60) is still rejected.
     const bool bitrate_probe_lag =
         own->preference_enforce_bitrate_floor &&
         own->reserved_bitrate_bps > 0 &&
         own->bitrate_bps == own->reserved_bitrate_bps &&
         own->preference_minimum_bitrate_bps > own->reserved_bitrate_bps &&
-        selection.bitrate_bps == own->preference_minimum_bitrate_bps;
+        selection.bitrate_bps == own->preference_minimum_bitrate_bps &&
+        (!own->has_expected_capped_selection || own->legacy_intel_in_place ||
+         matches_expected_own);
     // 3. Effective FPS cap (legacy Intel <= 60, hardware_max_fps_, or
     //    software_max_fps_ / kSoftwareEncoderMaxFps) intentionally clamps FPS.
     const bool fps_capped_mismatch =
@@ -2971,12 +2992,14 @@ void MfH264Encoder::PublishDiagnostics() const {
   } else if (hardware_max_fps_ > 0) {
     effective_max_fps = hardware_max_fps_;
   }
-  const QualityPreference raw_pref =
-      session_id_.empty() ? g_quality_preference.load() : preference_;
+  const QualityPreference raw_pref = NormalizeQualityPreference(
+      session_id_.empty() ? g_quality_preference.load() : preference_);
   const QualityPreference effective_pref = NormalizeQualityPreference(
       EffectiveQualityPreferenceLocked(initialized_ && !hardware_));
   bool has_cap_pair = false;
+  bool has_probed_pair = false;
   QualitySelection uncapped{};
+  QualitySelection probed_uncapped{};
   QualitySelection capped{};
   if (initialized_ && !reconfigure_pending_ && source_width_ > 0 &&
       source_height_ > 0) {
@@ -2989,7 +3012,23 @@ void MfH264Encoder::PublishDiagnostics() const {
         uncapped.width != capped.width ||
         uncapped.height != capped.height || uncapped.fps != capped.fps ||
         uncapped.bitrate_bps != capped.bitrate_bps;
+    // Mirror TransportSessionCore::ApplyQualityTarget preference-floor probing
+    // (on direct peers or relays without an explicit operator cap) so combined
+    // probing + encoder capping (e.g. reserved=30M, SW cap=25M, floor=50M)
+    // validates against the exact expected capped encoder rung.
+    if (raw_pref.enforce_bitrate_floor &&
+        raw_pref.minimum_bitrate_bps > target_bps) {
+      probed_uncapped = SelectQuality(raw_pref.minimum_bitrate_bps,
+                                      source_width_, source_height_, raw_pref);
+      has_probed_pair =
+          std::string_view(probed_uncapped.id) != std::string_view(capped.id) ||
+          probed_uncapped.width != capped.width ||
+          probed_uncapped.height != capped.height ||
+          probed_uncapped.fps != capped.fps ||
+          probed_uncapped.bitrate_bps != capped.bitrate_bps;
+    }
   }
+  const bool has_expected_capped = has_cap_pair || has_probed_pair;
   diagnostics_ = {
       initialized_,
       hardware_,
@@ -3016,12 +3055,18 @@ void MfH264Encoder::PublishDiagnostics() const {
       has_cap_pair ? uncapped.height : 0,
       has_cap_pair ? uncapped.fps : 0,
       has_cap_pair ? uncapped.bitrate_bps : 0u,
-      has_cap_pair,
-      has_cap_pair ? capped.id : std::string(),
-      has_cap_pair ? capped.width : 0,
-      has_cap_pair ? capped.height : 0,
-      has_cap_pair ? capped.fps : 0,
-      has_cap_pair ? capped.bitrate_bps : 0u,
+      has_probed_pair,
+      has_probed_pair ? probed_uncapped.id : std::string(),
+      has_probed_pair ? probed_uncapped.width : 0,
+      has_probed_pair ? probed_uncapped.height : 0,
+      has_probed_pair ? probed_uncapped.fps : 0,
+      has_probed_pair ? probed_uncapped.bitrate_bps : 0u,
+      has_expected_capped,
+      has_expected_capped ? capped.id : std::string(),
+      has_expected_capped ? capped.width : 0,
+      has_expected_capped ? capped.height : 0,
+      has_expected_capped ? capped.fps : 0,
+      has_expected_capped ? capped.bitrate_bps : 0u,
   };
   std::lock_guard lock(g_diagnostics_mutex);
   g_diagnostics = diagnostics_;
