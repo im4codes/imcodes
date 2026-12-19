@@ -728,9 +728,7 @@ void HandleAxTree(
     (__bridge id)kAXSizeAttribute,
     (__bridge id)kAXChildrenAttribute,
   ];
-  NSArray* attrsLeaf = [attrsWithChildren subarrayWithRange:NSMakeRange(0, 8)];
   CFArrayRef attrsWithChildrenRef = (__bridge CFArrayRef)attrsWithChildren;
-  CFArrayRef attrsLeafRef = (__bridge CFArrayRef)attrsLeaf;
 
   NSMutableArray* queueEls = [NSMutableArray array];
   NSMutableArray<NSNumber*>* queueDepths = [NSMutableArray array];
@@ -744,7 +742,6 @@ void HandleAxTree(
   }
 
   NSMutableArray* capturedEls = [NSMutableArray array];
-  NSMutableArray* skippedChildrenEls = [NSMutableArray array];
   NSMutableArray<NSString*>* nodeLines = [NSMutableArray array];
   size_t totalLineBytes = 0;
   size_t omittedCount = 0;
@@ -788,14 +785,13 @@ void HandleAxTree(
     int depth = queueDepths[qIdx].intValue;
     qIdx++;
 
-    BOOL skipChildrenFetch = (depth >= maxDepth) ||
-                             (static_cast<int>(capturedEls.count) + 1 +
-                              static_cast<int>(queueEls.count - qIdx)) >= maxNodes;
+    BOOL skipChildrenEnqueue = (depth >= maxDepth) ||
+                               (static_cast<int>(capturedEls.count) + 1 +
+                                static_cast<int>(queueEls.count - qIdx)) >= maxNodes;
     AXUIElementRef el = (__bridge AXUIElementRef)elObj;
     AXUIElementSetMessagingTimeout(el, remTimeoutSec());
     CFArrayRef rawValues = nullptr;
-    AXError axErr = AXUIElementCopyMultipleAttributeValues(
-        el, skipChildrenFetch ? attrsLeafRef : attrsWithChildrenRef, 0, &rawValues);
+    AXError axErr = AXUIElementCopyMultipleAttributeValues(el, attrsWithChildrenRef, 0, &rawValues);
     if (std::chrono::steady_clock::now() >= deadline) {
       if (rawValues) CFRelease(rawValues);
       timedOut = YES;
@@ -878,13 +874,10 @@ void HandleAxTree(
     [capturedEls addObject:elObj];
     [nodeLines addObject:line];
     totalLineBytes += lineBytes;
-    if (skipChildrenFetch) {
-      [skippedChildrenEls addObject:elObj];
-    }
 
-    if (!skipChildrenFetch && [childrenVal isKindOfClass:[NSArray class]]) {
+    if ([childrenVal isKindOfClass:[NSArray class]]) {
       NSArray* children = (NSArray*)childrenVal;
-      if (depth >= maxDepth) {
+      if (skipChildrenEnqueue) {
         omittedCount += children.count;
       } else {
         for (id child in children) {
@@ -894,26 +887,6 @@ void HandleAxTree(
             [queueDepths addObject:@(depth + 1)];
           }
         }
-      }
-    }
-  }
-
-  if (!timedOut && skippedChildrenEls.count > 0) {
-    for (id skippedObj in skippedChildrenEls) {
-      if (std::chrono::steady_clock::now() >= deadline) {
-        timedOut = YES;
-        break;
-      }
-      AXUIElementRef sel = (__bridge AXUIElementRef)skippedObj;
-      AXUIElementSetMessagingTimeout(sel, remTimeoutSec());
-      CFIndex childCount = 0;
-      AXError cntErr = AXUIElementGetAttributeValueCount(sel, kAXChildrenAttribute, &childCount);
-      if (std::chrono::steady_clock::now() >= deadline) {
-        timedOut = YES;
-        break;
-      }
-      if (cntErr == kAXErrorSuccess && childCount > 0) {
-        omittedCount += static_cast<size_t>(childCount);
       }
     }
   }

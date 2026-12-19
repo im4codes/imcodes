@@ -2446,7 +2446,7 @@ impl ComputerUseManager {
                                     if live_bundle.is_none() {
                                         live_bundle = resolved.unique_bundle_id;
                                     }
-                                    if live_display.as_deref().is_some_and(|d| NativeElementSnapshotStore::looks_like_bundle_id(&NativeElementSnapshotStore::normalize_app_key(d))) {
+                                    if live_display.as_deref().is_some_and(|d| NativeElementSnapshotStore::looks_like_bundle_id(&NativeElementSnapshotStore::normalize_bundle_id(d))) {
                                         if let Some(dn) = resolved.unique_display_name {
                                             live_display = Some(dn);
                                         }
@@ -2539,7 +2539,7 @@ impl ComputerUseManager {
                                                 if live_bundle.is_none() {
                                                     live_bundle = resolved.unique_bundle_id;
                                                 }
-                                                if live_display.as_deref().is_some_and(|d| NativeElementSnapshotStore::looks_like_bundle_id(&NativeElementSnapshotStore::normalize_app_key(d))) {
+                                                if live_display.as_deref().is_some_and(|d| NativeElementSnapshotStore::looks_like_bundle_id(&NativeElementSnapshotStore::normalize_bundle_id(d))) {
                                                     if let Some(dn) = resolved.unique_display_name {
                                                         live_display = Some(dn);
                                                     }
@@ -13852,17 +13852,39 @@ fn macos_resolve_app_aliases_live(app_or_bid: &str) -> LiveAppAliasResolution {
 }
 
 impl NativeElementSnapshotStore {
-    fn normalize_app_key(app: &str) -> String {
+    fn normalize_bundle_id(id: &str) -> String {
+        id.trim().to_ascii_lowercase()
+    }
+
+    fn normalize_display_name(app: &str) -> String {
         let trimmed = app.trim().to_ascii_lowercase();
         trimmed.strip_suffix(".app").unwrap_or(&trimmed).to_string()
     }
 
-    fn looks_like_bundle_id(norm: &str) -> bool {
-        !norm.is_empty()
-            && norm.contains('.')
-            && !norm.chars().any(char::is_whitespace)
-            && !norm.ends_with(".exe")
-            && !norm.ends_with(".app")
+    fn looks_like_bundle_id(norm_full: &str) -> bool {
+        if norm_full.is_empty()
+            || !norm_full.contains('.')
+            || norm_full.chars().any(char::is_whitespace)
+            || norm_full.ends_with(".exe")
+        {
+            return false;
+        }
+        // Treat reverse-DNS multi-segment identifiers (e.g. `org.example.editor.app` with >= 2 dots)
+        // as canonical bundle IDs, while `Finder.app` (single dot ending in `.app`) stays a package/display name.
+        !norm_full.ends_with(".app") || norm_full.matches('.').count() >= 2
+    }
+
+    fn is_known_bundle_id(&self, owner_key: &str, norm_full: &str) -> bool {
+        self.latest_tree_source
+            .contains_key(&(owner_key.to_string(), AppIdentityKey::Bundle(norm_full.to_string())))
+            || self
+                .display_to_bundles
+                .iter()
+                .any(|((o, _), set)| o == owner_key && set.contains(norm_full))
+            || self
+                .by_id
+                .values()
+                .any(|s| s.owner_key == owner_key && s.bundle_id.as_deref() == Some(norm_full))
     }
 
     fn classify_identities(
@@ -13872,28 +13894,34 @@ impl NativeElementSnapshotStore {
     ) -> (Option<String>, Option<String>, Option<String>) {
         let mut norm_name: Option<String> = None;
         let mut norm_bid = bundle_id
-            .map(Self::normalize_app_key)
+            .map(Self::normalize_bundle_id)
             .filter(|s| !s.is_empty());
         let norm_req = req_app
-            .map(Self::normalize_app_key)
+            .map(Self::normalize_display_name)
             .filter(|s| !s.is_empty());
 
-        if let Some(dn) = display_name.map(Self::normalize_app_key).filter(|s| !s.is_empty()) {
-            if Self::looks_like_bundle_id(&dn) {
+        if let Some(dn_full) = display_name
+            .map(Self::normalize_bundle_id)
+            .filter(|s| !s.is_empty())
+        {
+            if Self::looks_like_bundle_id(&dn_full) {
                 if norm_bid.is_none() {
-                    norm_bid = Some(dn);
+                    norm_bid = Some(dn_full);
                 }
             } else {
-                norm_name = Some(dn);
+                norm_name = Some(Self::normalize_display_name(&dn_full));
             }
         }
-        if let Some(ref rq) = norm_req {
-            if Self::looks_like_bundle_id(rq) {
+        if let Some(rq_full) = req_app
+            .map(Self::normalize_bundle_id)
+            .filter(|s| !s.is_empty())
+        {
+            if Self::looks_like_bundle_id(&rq_full) {
                 if norm_bid.is_none() {
-                    norm_bid = Some(rq.clone());
+                    norm_bid = Some(rq_full);
                 }
             } else if norm_name.is_none() {
-                norm_name = Some(rq.clone());
+                norm_name = Some(Self::normalize_display_name(&rq_full));
             }
         }
         (norm_name, norm_bid, norm_req)
@@ -14078,16 +14106,19 @@ impl NativeElementSnapshotStore {
             "element_index_requires_snapshot_id: an indexed observation returned a native snapshot and this call cannot be uniquely attributed to a confirmed OCU read; pass the Snapshot ID emitted with the original tree observation, or re-read via accessibility_tree / get_app_state(includeImage=true)".to_string()
         };
         if let Some(a) = app.map(str::trim).filter(|s| !s.is_empty()) {
-            let norm = Self::normalize_app_key(a);
-            if Self::looks_like_bundle_id(&norm) {
+            let norm_full = Self::normalize_bundle_id(a);
+            if Self::looks_like_bundle_id(&norm_full) || self.is_known_bundle_id(owner_key, &norm_full)
+            {
                 match self
                     .latest_tree_source
-                    .get(&(owner_key.to_string(), AppIdentityKey::Bundle(norm.clone())))
+                    .get(&(owner_key.to_string(), AppIdentityKey::Bundle(norm_full.clone())))
                 {
                     Some(LatestIndexedTreeSource::Native(_)) => return Some(reject_msg()),
                     Some(LatestIndexedTreeSource::OcuMcp) => return None,
                     None => {
-                        if let Some(unique_n) = self.unique_display_for_bundle_id(owner_key, &norm) {
+                        if let Some(unique_n) =
+                            self.unique_display_for_bundle_id(owner_key, &norm_full)
+                        {
                             match self.latest_tree_source.get(&(
                                 owner_key.to_string(),
                                 AppIdentityKey::DisplayName(unique_n),
@@ -14106,14 +14137,12 @@ impl NativeElementSnapshotStore {
                     }
                 }
             }
+            let norm = Self::normalize_display_name(a);
             if let Some(bundles) = self
                 .display_to_bundles
                 .get(&(owner_key.to_string(), norm.clone()))
             {
                 if bundles.len() > 1 {
-                    // Shared display name maps to multiple canonical bundle IDs: reject if any
-                    // colliding bundle (or display key) has an active native source, or cannot be
-                    // uniquely attributed to OCU.
                     if bundles.iter().any(|b| {
                         matches!(
                             self.latest_tree_source
@@ -14169,12 +14198,14 @@ impl NativeElementSnapshotStore {
             return Err("element_index_stale:owner_mismatch");
         }
         if let Some(a) = app.map(str::trim).filter(|s| !s.is_empty()) {
-            let norm = Self::normalize_app_key(a);
-            if Self::looks_like_bundle_id(&norm) {
-                if stored.bundle_id.as_deref() != Some(norm.as_str()) {
+            let norm_full = Self::normalize_bundle_id(a);
+            if Self::looks_like_bundle_id(&norm_full) || self.is_known_bundle_id(owner_key, &norm_full)
+            {
+                if stored.bundle_id.as_deref() != Some(norm_full.as_str()) {
                     return Err("element_index_stale:app_mismatch");
                 }
             } else {
+                let norm = Self::normalize_display_name(a);
                 let name_matches = stored.display_name.as_deref() == Some(norm.as_str())
                     || stored.req_app_norm.as_deref() == Some(norm.as_str());
                 if !name_matches {
@@ -14267,7 +14298,7 @@ struct BfsTruncationOutcome<E> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn run_ax_bfs_with_truncation<E, FExpand, FFetch, FCount>(
+fn run_ax_bfs_with_truncation<E, FExpand, FFetch>(
     roots: Vec<E>,
     max_nodes: usize,
     max_depth: usize,
@@ -14275,14 +14306,12 @@ fn run_ax_bfs_with_truncation<E, FExpand, FFetch, FCount>(
     already_expanded_other_windows: bool,
     mut expand_other_windows: FExpand,
     mut fetch_node: FFetch,
-    mut count_children: FCount,
 ) -> Result<BfsTruncationOutcome<E>, NativeAxRunError>
 where
     E: Clone,
     FExpand: FnMut(&mut VecDeque<(E, usize)>) -> Result<(), NativeAxRunError>,
-    // Returns Ok(Some((is_focused, title_if_root, line, children))) or Ok(None) to skip element on benign AX error.
-    FFetch: FnMut(&E, usize, bool, usize) -> Result<Option<(bool, Option<String>, String, Vec<E>)>, NativeAxRunError>,
-    FCount: FnMut(&E) -> Result<usize, NativeAxRunError>,
+    // Returns Ok(Some((is_focused, title_if_root, line, children, direct_omitted_count))) or Ok(None) on benign AX error.
+    FFetch: FnMut(&E, usize, bool, usize) -> Result<Option<(bool, Option<String>, String, Vec<E>, usize)>, NativeAxRunError>,
 {
     let mut queue: VecDeque<(E, usize)> = VecDeque::new();
     for r in roots {
@@ -14290,7 +14319,6 @@ where
     }
 
     let mut captured: Vec<E> = Vec::new();
-    let mut skipped_children_els: Vec<E> = Vec::new();
     let mut node_lines: Vec<String> = Vec::new();
     let mut total_line_bytes: usize = 0;
     let mut omitted_count: usize = 0;
@@ -14316,10 +14344,10 @@ where
             break;
         }
 
-        let skip_children_fetch =
+        let skip_children_enqueue =
             depth >= max_depth || (captured.len() + 1 + queue.len()) >= max_nodes;
-        let Some((is_focused, maybe_root_title, line, children)) =
-            fetch_node(&el, depth, skip_children_fetch, captured.len())?
+        let Some((is_focused, maybe_root_title, line, children, direct_omitted)) =
+            fetch_node(&el, depth, skip_children_enqueue, captured.len())?
         else {
             continue;
         };
@@ -14336,23 +14364,14 @@ where
             root_title = maybe_root_title;
         }
         total_line_bytes += line_bytes;
-        captured.push(el.clone());
+        captured.push(el);
         node_lines.push(line);
 
-        if skip_children_fetch {
-            skipped_children_els.push(el);
+        if skip_children_enqueue {
+            omitted_count += direct_omitted;
         } else if !children.is_empty() {
             for child in children {
                 queue.push_back((child, depth + 1));
-            }
-        }
-    }
-
-    if !skipped_children_els.is_empty() {
-        for sel in &skipped_children_els {
-            let cnt = count_children(sel)?;
-            if cnt > 0 {
-                omitted_count += cnt;
             }
         }
     }
@@ -14723,15 +14742,6 @@ fn macos_native_ax_tree_blocking(
         ))
     }
     .ok_or_else(|| NativeAxRunError::Fallback("cf_array_alloc_failed".to_string()))?;
-    let attrs_leaf_array = unsafe {
-        CfOwned::from_retained(macos_cgevent::CFArrayCreate(
-            macos_cgevent::kCFAllocatorDefault,
-            attr_ptrs.as_ptr(),
-            (attr_ptrs.len() - 1) as isize,
-            &macos_cgevent::kCFTypeArrayCallBacks as *const _ as *const std::ffi::c_void,
-        ))
-    }
-    .ok_or_else(|| NativeAxRunError::Fallback("cf_array_alloc_failed".to_string()))?;
 
     let visited: std::cell::RefCell<HashMap<usize, Vec<CfOwned>>> =
         std::cell::RefCell::new(HashMap::new());
@@ -14758,8 +14768,6 @@ fn macos_native_ax_tree_blocking(
     }
 
     let max_budget_bytes = COMPUTER_USE_MAX_TEXT_BYTES.saturating_sub(256);
-    let k_children_count = cf_string("AXChildren")
-        .ok_or_else(|| NativeAxRunError::Fallback("cf_attr_alloc_failed".to_string()))?;
 
     let bfs = run_ax_bfs_with_truncation(
         initial_roots,
@@ -14791,19 +14799,14 @@ fn macos_native_ax_tree_blocking(
             }
             Ok(())
         },
-        |el, _depth, skip_children_fetch, next_idx| {
+        |el, _depth, skip_children_enqueue, next_idx| {
             ax_check_budget(deadline, cancel_flag)?;
-            let query_attrs = if skip_children_fetch {
-                attrs_leaf_array.as_ptr()
-            } else {
-                attrs_array.as_ptr()
-            };
             let mut raw_values: macos_cgevent::CFArrayRef = std::ptr::null();
             let ax_err = unsafe {
                 ax_set_remaining_timeout(el.as_ptr(), deadline);
                 macos_cgevent::AXUIElementCopyMultipleAttributeValues(
                     el.as_ptr(),
-                    query_attrs,
+                    attrs_array.as_ptr(),
                     0,
                     &mut raw_values,
                 )
@@ -14888,48 +14891,32 @@ fn macos_native_ax_tree_blocking(
             }
 
             let mut children: Vec<CfOwned> = Vec::new();
-            if !skip_children_fetch {
-                let children_ptr = safe_val(8);
-                if !children_ptr.is_null()
-                    && unsafe {
-                        macos_cgevent::CFGetTypeID(children_ptr)
-                            == macos_cgevent::CFArrayGetTypeID()
-                    }
-                {
-                    let child_count = unsafe { macos_cgevent::CFArrayGetCount(children_ptr) };
-                    for ci in 0..child_count {
-                        let cptr =
-                            unsafe { macos_cgevent::CFArrayGetValueAtIndex(children_ptr, ci) };
-                        if let Some(c_owned) = unsafe { CfOwned::from_borrowed(cptr) } {
-                            if mark_visited(&c_owned) {
-                                children.push(c_owned);
+            let mut direct_omitted = 0usize;
+            let children_ptr = safe_val(8);
+            if !children_ptr.is_null()
+                && unsafe {
+                    macos_cgevent::CFGetTypeID(children_ptr)
+                        == macos_cgevent::CFArrayGetTypeID()
+                }
+            {
+                let child_count = unsafe { macos_cgevent::CFArrayGetCount(children_ptr) };
+                if child_count > 0 {
+                    if skip_children_enqueue {
+                        direct_omitted = child_count as usize;
+                    } else {
+                        for ci in 0..child_count {
+                            let cptr =
+                                unsafe { macos_cgevent::CFArrayGetValueAtIndex(children_ptr, ci) };
+                            if let Some(c_owned) = unsafe { CfOwned::from_borrowed(cptr) } {
+                                if mark_visited(&c_owned) {
+                                    children.push(c_owned);
+                                }
                             }
                         }
                     }
                 }
             }
-            Ok(Some((is_focused, maybe_root_title, line, children)))
-        },
-        |el| {
-            ax_check_budget(deadline, cancel_flag)?;
-            let mut cnt: isize = 0;
-            let rc = unsafe {
-                ax_set_remaining_timeout(el.as_ptr(), deadline);
-                macos_cgevent::AXUIElementGetAttributeValueCount(
-                    el.as_ptr(),
-                    k_children_count.as_ptr(),
-                    &mut cnt,
-                )
-            };
-            ax_check_budget(deadline, cancel_flag)?;
-            if rc == macos_cgevent::K_AX_ERROR_API_DISABLED {
-                return Err(NativeAxRunError::Fallback("macos_ax_untrusted".to_string()));
-            }
-            if rc == macos_cgevent::K_AX_ERROR_SUCCESS && cnt > 0 {
-                Ok(cnt as usize)
-            } else {
-                Ok(0)
-            }
+            Ok(Some((is_focused, maybe_root_title, line, children, direct_omitted)))
         },
     )?;
 
@@ -38403,10 +38390,14 @@ done
                 true,
                 |_q| Ok(()),
                 |id, _depth, skip_children, idx| {
-                    let children = if skip_children { vec![] } else { chain_children(id) };
-                    Ok(Some((false, None, format!("[{idx}] {id}"), children)))
+                    let all = chain_children(id);
+                    let (children, direct_omitted) = if skip_children {
+                        (vec![], all.len())
+                    } else {
+                        (all, 0)
+                    };
+                    Ok(Some((false, None, format!("[{idx}] {id}"), children, direct_omitted)))
                 },
-                |id| Ok(chain_children(id).len()),
             )
             .unwrap();
             assert_eq!(out.captured, expected_cap, "max_nodes={max_nodes}, max_depth={max_depth}");
@@ -38432,10 +38423,14 @@ done
             true,
             |_q| Ok(()),
             |id, _depth, skip_children, idx| {
-                let children = if skip_children { vec![] } else { branch_with_child(id) };
-                Ok(Some((false, None, format!("[{idx}] {id}"), children)))
+                let all = branch_with_child(id);
+                let (children, direct_omitted) = if skip_children {
+                    (vec![], all.len())
+                } else {
+                    (all, 0)
+                };
+                Ok(Some((false, None, format!("[{idx}] {id}"), children, direct_omitted)))
             },
-            |id| Ok(branch_with_child(id).len()),
         )
         .unwrap();
         assert_eq!(trunc_branch.captured, vec!["A", "B", "C"]);
@@ -38456,10 +38451,14 @@ done
             true,
             |_q| Ok(()),
             |id, _depth, skip_children, idx| {
-                let children = if skip_children { vec![] } else { complete_branch(id) };
-                Ok(Some((false, None, format!("[{idx}] {id}"), children)))
+                let all = complete_branch(id);
+                let (children, direct_omitted) = if skip_children {
+                    (vec![], all.len())
+                } else {
+                    (all, 0)
+                };
+                Ok(Some((false, None, format!("[{idx}] {id}"), children, direct_omitted)))
             },
-            |id| Ok(complete_branch(id).len()),
         )
         .unwrap();
         assert_eq!(exact_branch.captured, vec!["A", "B", "C"]);
@@ -38483,10 +38482,14 @@ done
             true,
             |_q| Ok(()),
             |id, _depth, skip_children, idx| {
-                let children = if skip_children { vec![] } else { dual_depth_children(id) };
-                Ok(Some((false, None, format!("[{idx}] {id}"), children)))
+                let all = dual_depth_children(id);
+                let (children, direct_omitted) = if skip_children {
+                    (vec![], all.len())
+                } else {
+                    (all, 0)
+                };
+                Ok(Some((false, None, format!("[{idx}] {id}"), children, direct_omitted)))
             },
-            |id| Ok(dual_depth_children(id).len()),
         )
         .unwrap();
         assert_eq!(dual_depth_out.captured, vec!["A", "B", "C"]);
@@ -38509,10 +38512,14 @@ done
             true,
             |_q| Ok(()),
             |id, _depth, skip_children, idx| {
-                let children = if skip_children { vec![] } else { combo_children(id) };
-                Ok(Some((false, None, format!("[{idx}] {id}"), children)))
+                let all = combo_children(id);
+                let (children, direct_omitted) = if skip_children {
+                    (vec![], all.len())
+                } else {
+                    (all, 0)
+                };
+                Ok(Some((false, None, format!("[{idx}] {id}"), children, direct_omitted)))
             },
-            |id| Ok(combo_children(id).len()),
         )
         .unwrap();
         assert_eq!(combo_out.captured, vec!["A", "B"]);
@@ -38621,22 +38628,27 @@ done
             assert!(ocu_calls.lock().unwrap().is_empty());
         }
 
-        // 4. click with snapshotId using cross-alias "com.apple.finder" resolves native snapshot cleanly
-        mgr.dispatch(
-            json!({
-                "type": "computer.use",
-                "correlationId": "id_ok_cross_alias_snap",
-                "tool": "click",
-                "arguments": { "app": "com.apple.finder", "snapshotId": snap_finder, "element_index": 0 },
-                "timeoutMs": 3000
-            }),
-            out_tx.clone(),
-            auth_rx.clone(),
-        )
-        .await;
-        let r4 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
-        assert_eq!(r4["ok"], true, "{r4}");
-        assert!(ocu_calls.lock().unwrap().is_empty());
+        // 4. click with snapshotId using cross-alias "com.apple.finder" or "Finder.app" resolves native snapshot cleanly
+        for (cid, app_alias) in [
+            ("id_ok_cross_alias_snap", "com.apple.finder"),
+            ("id_ok_dot_app_alias_snap", "Finder.app"),
+        ] {
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": cid,
+                    "tool": "click",
+                    "arguments": { "app": app_alias, "snapshotId": snap_finder, "element_index": 0 },
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let r4 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(r4["ok"], true, "{cid}: {r4}");
+            assert!(ocu_calls.lock().unwrap().is_empty());
+        }
 
         // 5. Explicitly OCU-confirmed separate app "Calculator" still works with element_index without snapshotId
         mgr.dispatch(
@@ -38904,5 +38916,56 @@ done
         let rtwo = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
         assert_eq!(rtwo["ok"], true, "{rtwo}");
         assert_eq!(ocu_calls.lock().unwrap().len(), 1);
+
+        // 7. Bundle ID ending in `.app` (`org.example.editor` vs `org.example.editor.app`) under shared display name "Editor" NEVER collides!
+        let mut store = NativeElementSnapshotStore::default();
+        let snap_ed_plain = store.insert_native_snapshot(
+            "owner_a",
+            Some("Editor"),
+            Some("org.example.editor"),
+            Some("Editor"),
+            0,
+            ElementTreeSnapshot::TestNative {
+                pid: 7001,
+                generation: 1,
+                len: 1,
+            },
+        );
+        let snap_ed_dotapp = store.insert_native_snapshot(
+            "owner_a",
+            Some("Editor"),
+            Some("org.example.editor.app"),
+            Some("Editor"),
+            0,
+            ElementTreeSnapshot::TestNative {
+                pid: 7002,
+                generation: 2,
+                len: 1,
+            },
+        );
+        assert_eq!(
+            store.resolve_native_snapshot(&snap_ed_plain, "owner_a", Some("org.example.editor.app")).err(),
+            Some("element_index_stale:app_mismatch")
+        );
+        assert_eq!(
+            store.resolve_native_snapshot(&snap_ed_dotapp, "owner_a", Some("org.example.editor")).err(),
+            Some("element_index_stale:app_mismatch")
+        );
+        assert!(store.resolve_native_snapshot(&snap_ed_plain, "owner_a", Some("org.example.editor")).is_ok());
+        assert!(store.resolve_native_snapshot(&snap_ed_dotapp, "owner_a", Some("org.example.editor.app")).is_ok());
+        // Single-bundle Finder.app display alias still resolves its unique bundle
+        let snap_f = store.insert_native_snapshot(
+            "owner_b",
+            Some("Finder"),
+            Some("com.apple.finder"),
+            Some("Finder"),
+            0,
+            ElementTreeSnapshot::TestNative {
+                pid: 7003,
+                generation: 3,
+                len: 1,
+            },
+        );
+        assert!(store.resolve_native_snapshot(&snap_f, "owner_b", Some("Finder.app")).is_ok());
     }
 }
