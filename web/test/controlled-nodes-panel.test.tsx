@@ -2528,6 +2528,26 @@ it('renames saved remote devices inline via PATCH and clears back to public ID o
     expect(text).toContain('5123456789');
     expect(text).not.toContain('Renamed Office');
   });
+
+  // Inline rename enforces the 80-code-point limit (not UTF-16 maxLength).
+  const emoji80 = '😀'.repeat(80);
+  const emoji81 = '😀'.repeat(81);
+  const renameThirdBtn = [...container.querySelectorAll('.controlled-nodes-saved-remote button')]
+    .find((btn) => btn.textContent?.includes('remote_desktop.guest.rename'))!;
+  fireEvent.click(renameThirdBtn);
+  const emojiInput = container.querySelector('.controlled-nodes-saved-remote-edit input') as HTMLInputElement;
+  expect(emojiInput.hasAttribute('maxlength')).toBe(false);
+  fireEvent.input(emojiInput, { target: { value: emoji81 } });
+  const emojiSaveBtn = [...container.querySelectorAll('.controlled-nodes-saved-remote-edit button')]
+    .find((btn) => btn.textContent?.includes('remote_desktop.guest.rename_save'))!;
+  fireEvent.click(emojiSaveBtn);
+  expect(await waitFor(() => container.textContent?.includes('remote_desktop.guest.bookmark_invalid_name'))).toBe(true);
+
+  fireEvent.input(emojiInput, { target: { value: emoji80 } });
+  fireEvent.click(emojiSaveBtn);
+  await waitFor(() => {
+    expect(container.querySelector('.controlled-nodes-saved-remote')?.textContent).toContain(emoji80);
+  });
 });
 
 it('renders empty catalog state when only retired legacy modern and glibc217 artifacts are reported', async () => {

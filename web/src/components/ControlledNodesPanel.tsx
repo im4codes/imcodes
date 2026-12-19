@@ -2206,7 +2206,6 @@ export function ControlledNodesPanel({
                     <div class="controlled-nodes-saved-remote-edit">
                       <input
                         type="text"
-                        maxLength={REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS}
                         aria-label={t('remote_desktop.guest.rename_placeholder')}
                         placeholder={t('remote_desktop.guest.rename_placeholder')}
                         value={renamingSavedDeviceName}

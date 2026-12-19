@@ -1032,4 +1032,314 @@ describe('RemoteDesktopGuestAccess', () => {
     fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
     expect(await screen.findByText(/waiting_for_consent/)).toBeTruthy();
   });
+
+  it('resolves cookie-authenticated account scope on standalone mount, unifies bookmark/history buckets, and stays usable anonymously', async () => {
+    let activeUser: string | null = 'user-a';
+    const resolveAccountScope = vi.fn(async () => ({ userId: activeUser, serverUrl: 'https://srv.example' }));
+    const listSavedDevices = vi.fn(async () => (
+      activeUser === 'user-a'
+        ? [{ id: 'saved-a', publicNodeId: '5123456789', displayName: 'Alpha-Office', customName: 'Alpha-Office', savedAt: 1000 }]
+        : []
+    ));
+    const requestAttendedAccess = vi.fn(async () => ({ status: 'device_offline' as const }));
+
+    // Standalone entry passes NO accountUserId prop.
+    const viewA = render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{ resolveAccountScope, listSavedDevices, requestAttendedAccess } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={{ start: vi.fn(async () => ({ stop: vi.fn() })) }}
+      />,
+    );
+
+    expect(await screen.findByText('Alpha-Office')).toBeTruthy();
+    expect(listSavedDevices).toHaveBeenCalledTimes(1);
+
+    // Manual bookmark save writes into :user-a (NOT :anon).
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '4668926325' } });
+    fireEvent.input(screen.getByLabelText(/alias_label/), { target: { value: 'Alpha-Local' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.bookmark_save' }));
+    expect(await screen.findByText('remote_desktop.guest.bookmark_saved')).toBeTruthy();
+
+    const keysAfterBookmark = Object.keys(localStorage);
+    expect(keysAfterBookmark.some((k) => k.startsWith('imcodes_rd_saved_bookmarks_v1:') && k.endsWith(':user-a'))).toBe(true);
+    expect(keysAfterBookmark.some((k) => k.startsWith('imcodes_rd_saved_bookmarks_v1:') && k.endsWith(':anon'))).toBe(false);
+
+    // Submitting and receiving device_offline records history into :user-a, visible on retry.
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    expect(await screen.findByText('remote_desktop.guest.state_device_offline')).toBeTruthy();
+    const historyKeys = Object.keys(localStorage).filter((k) => k.startsWith('imcodes_rd_connect_history_v1:'));
+    expect(historyKeys.length).toBe(1);
+    expect(historyKeys[0]).toMatch(/:user-a$/);
+
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.try_again' }));
+    const historySection = await screen.findByLabelText('remote_desktop.guest.history_title');
+    expect(historySection.textContent).toContain('4668926325');
+    viewA.unmount();
+
+    // Reopening standalone as user-b hides user-a's saved devices and bookmarks.
+    activeUser = 'user-b';
+    const viewB = render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{ resolveAccountScope, listSavedDevices, requestAttendedAccess } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={{ start: vi.fn(async () => ({ stop: vi.fn() })) }}
+      />,
+    );
+    await waitFor(() => expect(listSavedDevices).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('Alpha-Office')).toBeNull();
+    expect(screen.queryByText('Alpha-Local')).toBeNull();
+    viewB.unmount();
+
+    // Fast bookmark save before mount resolveAccountScope settles still writes to resolved user-a bucket.
+    let resolveDelayed!: (value: { userId: string | null; serverUrl: string | null }) => void;
+    const delayedScope = vi.fn(() => new Promise<{ userId: string | null; serverUrl: string | null }>((resolve) => {
+      resolveDelayed = resolve;
+    }));
+    const listSavedFast = vi.fn(async () => []);
+    const viewFast = render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{ resolveAccountScope: delayedScope, listSavedDevices: listSavedFast } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '6123456789' } });
+    fireEvent.input(screen.getByLabelText(/alias_label/), { target: { value: 'Fast-Save' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.bookmark_save' }));
+    await waitFor(() => expect(delayedScope.mock.calls.length).toBeGreaterThanOrEqual(2));
+    resolveDelayed({ userId: 'user-a', serverUrl: 'https://srv.example' });
+    expect(await screen.findByText('Fast-Save')).toBeTruthy();
+    const fastKeys = Object.keys(localStorage).filter((k) => k.startsWith('imcodes_rd_saved_bookmarks_v1:') && k.endsWith(':anon'));
+    expect(fastKeys).toHaveLength(0);
+    viewFast.unmount();
+
+    // Truly anonymous or failed scope probe still connects cleanly without calling listSavedDevices.
+    const listSavedAnon = vi.fn(async () => []);
+    const requestAnon = vi.fn(async () => ({ status: 'device_offline' as const }));
+    render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{
+          resolveAccountScope: vi.fn(async () => { throw new Error('401'); }),
+          listSavedDevices: listSavedAnon,
+          requestAttendedAccess: requestAnon,
+        } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '7123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    expect(await screen.findByText('remote_desktop.guest.state_device_offline')).toBeTruthy();
+    expect(listSavedAnon).not.toHaveBeenCalled();
+  });
+
+  it('isolates lists, form fields, and late async callbacks on in-place account/server switches while preserving auth_required target', async () => {
+    let resolveListB!: (devices: Array<{ id: string; publicNodeId: string; displayName: string; customName: string | null; savedAt: number }>) => void;
+    let resolveRenameA!: (device: { id: string; publicNodeId: string; displayName: string; customName: string | null; savedAt: number }) => void;
+    let resolveRemoveA!: () => void;
+
+    const listSavedDevices = vi.fn()
+      .mockResolvedValueOnce([
+        { id: 'saved-a', publicNodeId: '4668926325', displayName: 'Alpha-Office', customName: 'Alpha-Office', savedAt: 1000 },
+      ])
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveListB = resolve; }))
+      .mockResolvedValueOnce([]);
+    const renameSavedDevice = vi.fn(() => new Promise<{ id: string; publicNodeId: string; displayName: string; customName: string | null; savedAt: number }>((resolve) => {
+      resolveRenameA = resolve;
+    }));
+    const removeSavedDevice = vi.fn(() => new Promise<void>((resolve) => {
+      resolveRemoveA = resolve;
+    }));
+
+    const api = { listSavedDevices, renameSavedDevice, removeSavedDevice } as unknown as RemoteDesktopAccessApi;
+    const view = render(
+      <RemoteDesktopGuestAccess accountUserId="user-a" serverUrl="https://srv-a.example" api={api} />,
+    );
+    expect(await screen.findByText('Alpha-Office')).toBeTruthy();
+
+    // Fill A's device into the join form, then trigger a slow rename request for A.
+    fireEvent.click(screen.getByRole('button', { name: /Alpha-Office/ }));
+    expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe('4668926325');
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('Alpha-Office');
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.rename' }));
+    fireEvent.input(screen.getByLabelText('remote_desktop.guest.rename_placeholder'), { target: { value: 'Alpha-Late-Rename' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.rename_save' }));
+    expect(renameSavedDevice).toHaveBeenCalledTimes(1);
+
+    // Switch account in-place to user-b while B's listSavedDevices is still pending.
+    view.rerender(
+      <RemoteDesktopGuestAccess accountUserId="user-b" serverUrl="https://srv-a.example" api={api} />,
+    );
+    expect(screen.queryByText('Alpha-Office')).toBeNull();
+    expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('');
+
+    // Late rename from A resolves after switch -> MUST NOT appear in B's view.
+    resolveRenameA({ id: 'saved-a', publicNodeId: '4668926325', displayName: 'Alpha-Late-Rename', customName: 'Alpha-Late-Rename', savedAt: 1000 });
+    await Promise.resolve();
+    resolveListB([{ id: 'saved-b', publicNodeId: '5123456789', displayName: 'Beta-Home', customName: 'Beta-Home', savedAt: 2000 }]);
+    expect(await screen.findByText('Beta-Home')).toBeTruthy();
+    expect(screen.queryByText('Alpha-Office')).toBeNull();
+    expect(screen.queryByText('Alpha-Late-Rename')).toBeNull();
+
+    // Start slow remove on B and switch server in-place -> immediately clears B's data and discards late remove.
+    fireEvent.click(screen.getByRole('button', { name: /Beta-Home/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'common.remove' }));
+    view.rerender(
+      <RemoteDesktopGuestAccess accountUserId="user-b" serverUrl="https://srv-b.example" api={api} />,
+    );
+    expect(screen.queryByText('Beta-Home')).toBeNull();
+    expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('');
+    resolveRemoveA();
+    await waitFor(() => expect(listSavedDevices).toHaveBeenCalledTimes(3));
+    expect(screen.queryByText('Beta-Home')).toBeNull();
+    view.unmount();
+
+    // Preserve explicit publicNodeId when transitioning scope during auth_required login retry.
+    const requestAuthRequired = vi.fn(async () => ({ status: 'auth_required' as const }));
+    const authView = render(
+      <RemoteDesktopGuestAccess
+        accountUserId="user-a"
+        serverUrl="https://srv-a.example"
+        api={{ requestAttendedAccess: requestAuthRequired, listSavedDevices: vi.fn(async () => []) } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '4668926325' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    expect(await screen.findByText('remote_desktop.guest.state_auth_required')).toBeTruthy();
+    authView.rerender(
+      <RemoteDesktopGuestAccess
+        accountUserId="user-b"
+        serverUrl="https://srv-a.example"
+        api={{ requestAttendedAccess: requestAuthRequired, listSavedDevices: vi.fn(async () => []) } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    // Auth flow remains active (does not reset state to idle or lose target).
+    expect(screen.getByText('remote_desktop.guest.state_auth_required')).toBeTruthy();
+  });
+
+  it('clears previous alias when clicking an unnamed history item or manually changing publicNodeId', async () => {
+    const scope = { serverUrl: 'https://srv.example', userId: 'user-alias' };
+    localStorage.setItem(
+      `imcodes_rd_connect_history_v1:${encodeURIComponent('https://srv.example')}:user-alias`,
+      JSON.stringify([
+        { publicNodeId: '5123456789', mode: 'consent', lastOutcome: 'device_offline', connectedAt: 2000 },
+      ]),
+    );
+    const requestAttendedAccess = vi.fn(async () => ({ status: 'device_offline' as const }));
+    const { container } = render(
+      <RemoteDesktopGuestAccess
+        accountUserId={scope.userId}
+        serverUrl={scope.serverUrl}
+        api={{ requestAttendedAccess } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+
+    const idInput = screen.getByLabelText(/public_id/) as HTMLInputElement;
+    const aliasInput = screen.getByLabelText(/alias_label/) as HTMLInputElement;
+    const saveFormBookmark = () => container.querySelector('.remote-desktop-guest-bookmark-btn') as HTMLButtonElement;
+
+    // Save named device A.
+    fireEvent.input(idInput, { target: { value: '4668926325' } });
+    fireEvent.input(aliasInput, { target: { value: 'Alpha-Office' } });
+    fireEvent.click(saveFormBookmark());
+    expect(await screen.findByText('Alpha-Office')).toBeTruthy();
+
+    // Fill A, then click unnamed history entry B -> alias MUST clear so B never inherits Alpha-Office.
+    fireEvent.click(screen.getByRole('button', { name: /Alpha-Office/ }));
+    expect(aliasInput.value).toBe('Alpha-Office');
+    const historySection = screen.getByLabelText('remote_desktop.guest.history_title');
+    fireEvent.click(historySection.querySelector('.remote-desktop-guest-item-main') as HTMLButtonElement);
+    expect(idInput.value).toBe('5123456789');
+    expect(aliasInput.value).toBe('');
+
+    // Save B and connect B -> neither bookmark nor history contains Alpha-Office.
+    fireEvent.click(saveFormBookmark());
+    const savedRaw = localStorage.getItem(`imcodes_rd_saved_bookmarks_v1:${encodeURIComponent('https://srv.example')}:user-alias`) ?? '[]';
+    const savedB = (JSON.parse(savedRaw) as Array<{ publicNodeId: string; name: string }>).find((item) => item.publicNodeId === '5123456789');
+    expect(savedB?.name).toBe('');
+
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    expect(await screen.findByText('remote_desktop.guest.state_device_offline')).toBeTruthy();
+    const historyRaw = localStorage.getItem(`imcodes_rd_connect_history_v1:${encodeURIComponent('https://srv.example')}:user-alias`) ?? '[]';
+    const historyB = (JSON.parse(historyRaw) as Array<{ publicNodeId: string; name?: string }>).find((item) => item.publicNodeId === '5123456789');
+    expect(historyB?.name).toBeUndefined();
+
+    // Return to idle, fill A, manually edit publicNodeId -> alias clears; editing alias on same ID keeps it.
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.try_again' }));
+    fireEvent.click(screen.getByRole('button', { name: /Alpha-Office/ }));
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('Alpha-Office');
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '6123456789' } });
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('');
+    fireEvent.input(screen.getByLabelText(/alias_label/), { target: { value: 'Custom C' } });
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('Custom C');
+  });
+
+  it('enforces saved device custom name limit by Unicode code points instead of UTF-16 maxLength', async () => {
+    const emoji80 = '😀'.repeat(80);
+    const emoji81 = '😀'.repeat(81);
+    const browserKey = await generateRemoteDesktopBrowserKeyPair();
+    const provePassword = vi.fn(async () => ({
+      status: 'ready' as const,
+      hostId: 'host-u',
+      serverId: 'srv-u',
+      bootstrapTicket: 'U'.repeat(43),
+      expiresAt: Date.now() + 60_000,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD,
+      browserKey,
+    }));
+    const listSavedDevices = vi.fn(async () => [
+      { id: 'saved-u', publicNodeId: '5123456789', displayName: '5123456789', customName: null, savedAt: 1000 },
+    ]);
+    const renameSavedDevice = vi.fn(async (id: string, customName: string | null) => ({
+      id,
+      publicNodeId: '5123456789',
+      displayName: customName ?? '5123456789',
+      customName,
+      savedAt: 1000,
+    }));
+    render(
+      <RemoteDesktopGuestAccess
+        accountUserId="user-emoji"
+        serverUrl="https://srv.example"
+        api={{ listSavedDevices, renameSavedDevice, provePassword } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={{ start: vi.fn(async () => ({ stop: vi.fn() })) }}
+      />,
+    );
+
+    const aliasInput = screen.getByLabelText(/alias_label/) as HTMLInputElement;
+    expect(aliasInput.hasAttribute('maxlength')).toBe(false);
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '4668926325' } });
+    fireEvent.input(aliasInput, { target: { value: emoji81 } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.bookmark_save' }));
+    expect(await screen.findByText(/bookmark_invalid_name/)).toBeTruthy();
+
+    fireEvent.input(aliasInput, { target: { value: emoji80 } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.bookmark_save' }));
+    expect(await screen.findByText('remote_desktop.guest.bookmark_saved')).toBeTruthy();
+    expect(screen.getByText(emoji80)).toBeTruthy();
+
+    // Inline rename input also has no UTF-16 maxLength, rejects 81 emoji, accepts 80 emoji.
+    const savedSection = await screen.findByLabelText('remote_desktop.guest.saved_devices_title');
+    const renameButtons = [...savedSection.querySelectorAll('button')].filter((b) => b.textContent === 'remote_desktop.guest.rename');
+    fireEvent.click(renameButtons[renameButtons.length - 1]);
+    const renameInput = screen.getByLabelText('remote_desktop.guest.rename_placeholder') as HTMLInputElement;
+    expect(renameInput.hasAttribute('maxlength')).toBe(false);
+    fireEvent.input(renameInput, { target: { value: emoji81 } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.rename_save' }));
+    expect(await screen.findByText(/bookmark_invalid_name/)).toBeTruthy();
+    expect(renameSavedDevice).not.toHaveBeenCalled();
+
+    fireEvent.input(renameInput, { target: { value: emoji80 } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.rename_save' }));
+    await waitFor(() => expect(renameSavedDevice).toHaveBeenCalledWith('saved-u', emoji80));
+
+    // Post-connect save name input also has no UTF-16 maxLength.
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'secret-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    const postSaveInput = await screen.findByLabelText('remote_desktop.guest.save_name_placeholder') as HTMLInputElement;
+    expect(postSaveInput.hasAttribute('maxlength')).toBe(false);
+  });
 });
