@@ -4102,6 +4102,9 @@ done
     ).toEqual({ app: 'LibreOffice', appId: 'org.libreoffice.script' });
 
     const psScript = getWindowsFastPointerScriptForTest();
+    expect(psScript).toContain('NextNonForegroundCommandLine');
+    expect(psScript).toContain('ParseFastQueryForegroundId');
+    expect(psScript).toContain('_lastFgPid');
     const launchSpec = buildWindowsFastPointerLaunchSpecForTest();
     const simulatedWinCmd = `powershell.exe ${launchSpec.args.join(' ')}`;
     expect(simulatedWinCmd.length).toBeLessThan(2048);

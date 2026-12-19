@@ -2200,6 +2200,22 @@ impl ComputerUseManager {
         }
     }
 
+    async fn mark_ocu_app_state_from_raw(
+        &self,
+        owner_key: &str,
+        req_app: Option<&str>,
+        raw_res: &Value,
+    ) {
+        let parsed = parse_foreground_from_app_state(&extract_mcp_text(raw_res));
+        let mut store = self.element_snapshots.lock().await;
+        if let Some(a) = req_app.map(str::trim).filter(|s| !s.is_empty()) {
+            store.mark_ocu(owner_key, a);
+        }
+        if let Some(pa) = parsed.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            store.mark_ocu(owner_key, pa);
+        }
+    }
+
     async fn try_fast_list_apps(
         &self,
         deadline: Instant,
@@ -2605,13 +2621,27 @@ impl ComputerUseManager {
         ) {
             return None;
         }
-        // Compatibility calls without a `snapshotId` stay strictly on the OCU index path
-        // so stale/cross-read native snapshots can never collide with OCU indexes.
-        let snapshot_id = optional_nonempty_str(args, "snapshotId")?;
-        if !snapshot_id.starts_with("native_") {
-            return None;
-        }
         let app_name = optional_nonempty_str(args, "app");
+        let Some(snapshot_id) = optional_nonempty_str(args, "snapshotId") else {
+            if let Some(latest_snap) = self
+                .element_snapshots
+                .lock()
+                .await
+                .latest_native_snapshot_for_app(owner_key, app_name)
+            {
+                return Some(Err((
+                    format!(
+                        "element_index_requires_snapshot_id: latest indexed observation returned native snapshot \"{latest_snap}\"; pass snapshotId=\"{latest_snap}\" with element_index, or re-read via get_app_state(includeImage=true)"
+                    ),
+                    false,
+                )));
+            }
+            // Compatibility calls when no native snapshot supersedes OCU stay on OCU index path.
+            return None;
+        };
+        if !snapshot_id.starts_with("native_") {
+            return Some(Err(("element_index_stale:missing_snapshot".to_string(), false)));
+        }
         let snap_action = if tool == "scroll" {
             "element_frame"
         } else {
@@ -4022,8 +4052,12 @@ impl ComputerUseManager {
                         };
                         match outcome {
                             Ok(Ok(state_raw)) => {
-                                self.mark_ocu_app_state(owner_key, optional_nonempty_str(args, "app"))
-                                    .await;
+                                self.mark_ocu_app_state_from_raw(
+                                    owner_key,
+                                    optional_nonempty_str(args, "app"),
+                                    &state_raw,
+                                )
+                                .await;
                                 let state_payload =
                                     normalize_ocu_result("get_app_state", args, &state_raw);
                                 if state_payload.ok {
@@ -4096,6 +4130,7 @@ impl ComputerUseManager {
         let helper_tool = helper_tool_name(tool);
         let forwarded = forwarded_ocu_args(tool, &effective_args);
         let mut refreshed_ocu_app: Option<String> = None;
+        let mut refreshed_ocu_raw: Option<Value> = None;
         let outcome = tokio::select! {
             res = async {
                 let mut res = client
@@ -4122,8 +4157,11 @@ impl ComputerUseManager {
                                 deadline,
                             )
                             .await;
-                        if matches!(ref_res, Ok(ref v) if v.get("isError").and_then(|b| b.as_bool()) != Some(true)) {
-                            refreshed_ocu_app = Some(app_name.to_string());
+                        if let Ok(v) = ref_res {
+                            if v.get("isError").and_then(|b| b.as_bool()) != Some(true) {
+                                refreshed_ocu_app = Some(app_name.to_string());
+                                refreshed_ocu_raw = Some(v);
+                            }
                         }
                         res = client
                             .request(
@@ -4152,6 +4190,7 @@ impl ComputerUseManager {
                     {
                         if state_res.get("isError").and_then(|b| b.as_bool()) != Some(true) {
                             refreshed_ocu_app = optional_nonempty_str(&effective_args, "app").map(str::to_string);
+                            refreshed_ocu_raw = Some(state_res.clone());
                         }
                         follow_up_state = Some(state_res);
                     }
@@ -4164,12 +4203,19 @@ impl ComputerUseManager {
         if helper_tool == "get_app_state" {
             if let Ok((ref raw, _)) = outcome {
                 if raw.get("isError").and_then(|v| v.as_bool()) != Some(true) {
-                    self.mark_ocu_app_state(owner_key, optional_nonempty_str(args, "app"))
-                        .await;
+                    self.mark_ocu_app_state_from_raw(
+                        owner_key,
+                        optional_nonempty_str(args, "app"),
+                        raw,
+                    )
+                    .await;
                 }
             }
         }
-        if let Some(ref ra) = refreshed_ocu_app {
+        if let Some(ref raw) = refreshed_ocu_raw {
+            self.mark_ocu_app_state_from_raw(owner_key, refreshed_ocu_app.as_deref(), raw)
+                .await;
+        } else if let Some(ref ra) = refreshed_ocu_app {
             self.mark_ocu_app_state(owner_key, Some(ra)).await;
         }
 
@@ -12406,6 +12452,8 @@ mod macos_cgevent {
         pub fn AXUIElementGetTypeID() -> usize;
         pub fn AXValueGetTypeID() -> usize;
         pub fn AXUIElementCreateApplication(pid: libc::pid_t) -> AXUIElementRef;
+        pub fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+        pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut libc::pid_t) -> i32;
         pub fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeoutInSeconds: f32) -> i32;
         pub fn AXUIElementCopyAttributeValue(
             element: AXUIElementRef,
@@ -13094,6 +13142,19 @@ fn macos_frontmost_application_live() -> Option<(i64, String, Option<String>)> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn is_macos_interactive_app_window_layer(layer: i64) -> bool {
+    (0..=19).contains(&layer)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_bounds_match_focused(a: &WindowBoundsEntry, fx: f64, fy: f64, fw: f64, fh: f64) -> bool {
+    (a.x - fx).abs() <= 2.0
+        && (a.y - fy).abs() <= 2.0
+        && (a.width - fw).abs() <= 2.0
+        && (a.height - fh).abs() <= 2.0
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn select_front_macos_window_detail(
     details: &[MacosWindowDetail],
     active_pid: i64,
@@ -13103,7 +13164,7 @@ fn select_front_macos_window_detail(
     }
     details.iter().find(|d| {
         d.bounds.pid == active_pid
-            && d.bounds.layer == 0
+            && is_macos_interactive_app_window_layer(d.bounds.layer)
             && d.bounds.alpha > 0.01
             && d.bounds.width > 0.0
             && d.bounds.height > 0.0
@@ -13111,11 +13172,63 @@ fn select_front_macos_window_detail(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn correlate_macos_foreground_from_details(
+fn correlate_macos_foreground_from_details_with_focus(
     front_app: Option<(i64, String, Option<String>)>,
     details: &[MacosWindowDetail],
+    focused_win_hint: Option<(f64, f64, f64, f64, Option<String>)>,
 ) -> Option<ForegroundContext> {
     let (active_pid, active_name, active_bundle_id) = front_app?;
+    if let Some((fx, fy, fw, fh, ref ftitle)) = focused_win_hint {
+        if fw > 0.0 && fh > 0.0 {
+            let mut fallback_match: Option<&MacosWindowDetail> = None;
+            for d in details {
+                if d.bounds.pid != active_pid
+                    || d.bounds.layer < 0
+                    || d.bounds.layer == 20
+                    || d.bounds.layer == 24
+                    || d.bounds.layer == 25
+                    || d.bounds.alpha <= 0.01
+                    || d.bounds.width <= 0.0
+                    || d.bounds.height <= 0.0
+                {
+                    continue;
+                }
+                if !macos_bounds_match_focused(&d.bounds, fx, fy, fw, fh) {
+                    continue;
+                }
+                if let Some(ft) = ftitle.as_deref() {
+                    if d.window_title.as_deref() == Some(ft) {
+                        fallback_match = Some(d);
+                        break;
+                    }
+                }
+                if fallback_match.is_none() {
+                    fallback_match = Some(d);
+                }
+            }
+            if let Some(front) = fallback_match {
+                let app_name = if front.bounds.owner_name.trim().is_empty() {
+                    active_name
+                } else {
+                    front.bounds.owner_name.trim().to_string()
+                };
+                return Some(ForegroundContext {
+                    app: Some(app_name),
+                    app_id: active_bundle_id,
+                    window_title: front.window_title.clone().or_else(|| ftitle.clone()),
+                    window_id: (front.window_id > 0).then_some(front.window_id),
+                    pid: Some(active_pid),
+                });
+            }
+            return Some(ForegroundContext {
+                app: Some(active_name),
+                app_id: active_bundle_id,
+                window_title: ftitle.clone(),
+                window_id: None,
+                pid: Some(active_pid),
+            });
+        }
+    }
     if let Some(front) = select_front_macos_window_detail(details, active_pid) {
         let app_name = if front.bounds.owner_name.trim().is_empty() {
             active_name
@@ -13130,7 +13243,7 @@ fn correlate_macos_foreground_from_details(
             pid: Some(active_pid),
         });
     }
-    // Active app has NO visible normal CG window: return real active app identity without
+    // Active app has NO visible interactive CG window: return real active app identity without
     // window_id/title so callers never confuse a background app's window with foreground.
     Some(ForegroundContext {
         app: Some(active_name),
@@ -13139,6 +13252,14 @@ fn correlate_macos_foreground_from_details(
         window_id: None,
         pid: Some(active_pid),
     })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn correlate_macos_foreground_from_details(
+    front_app: Option<(i64, String, Option<String>)>,
+    details: &[MacosWindowDetail],
+) -> Option<ForegroundContext> {
+    correlate_macos_foreground_from_details_with_focus(front_app, details, None)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -13182,10 +13303,67 @@ fn merge_macos_native_foreground_title_sample(ctx: &mut ForegroundContext, val: 
 }
 
 #[cfg(target_os = "macos")]
+fn probe_macos_focused_window_hint_live(
+    pid: i64,
+) -> Option<(f64, f64, f64, f64, Option<String>)> {
+    if pid <= 0 || unsafe { macos_cgevent::AXIsProcessTrusted() == 0 } {
+        return None;
+    }
+    unsafe {
+        let app_ax = CfOwned::from_retained(macos_cgevent::AXUIElementCreateApplication(
+            pid as libc::pid_t,
+        ))?;
+        macos_cgevent::AXUIElementSetMessagingTimeout(app_ax.as_ptr(), 0.05);
+        let focused_win = ax_copy_attr_owned(app_ax.as_ptr(), "AXFocusedWindow")?;
+        macos_cgevent::AXUIElementSetMessagingTimeout(focused_win.as_ptr(), 0.05);
+        let k_pos = cf_string("AXPosition")?;
+        let k_size = cf_string("AXSize")?;
+        let k_title = cf_string("AXTitle")?;
+        let ptrs = [k_pos.as_ptr(), k_size.as_ptr(), k_title.as_ptr()];
+        let attrs_arr = CfOwned::from_retained(macos_cgevent::CFArrayCreate(
+            macos_cgevent::kCFAllocatorDefault,
+            ptrs.as_ptr(),
+            ptrs.len() as isize,
+            &macos_cgevent::kCFTypeArrayCallBacks as *const _ as *const std::ffi::c_void,
+        ))?;
+        let mut raw_vals: macos_cgevent::CFArrayRef = std::ptr::null();
+        let rc = macos_cgevent::AXUIElementCopyMultipleAttributeValues(
+            focused_win.as_ptr(),
+            attrs_arr.as_ptr(),
+            0,
+            &mut raw_vals,
+        );
+        let vals = CfOwned::from_retained(raw_vals)?;
+        if rc != macos_cgevent::K_AX_ERROR_SUCCESS {
+            return None;
+        }
+        let cnt = macos_cgevent::CFArrayGetCount(vals.as_ptr());
+        if cnt < 2 {
+            return None;
+        }
+        let p_pos = macos_cgevent::CFArrayGetValueAtIndex(vals.as_ptr(), 0);
+        let p_size = macos_cgevent::CFArrayGetValueAtIndex(vals.as_ptr(), 1);
+        let p_title = if cnt >= 3 {
+            macos_cgevent::CFArrayGetValueAtIndex(vals.as_ptr(), 2)
+        } else {
+            std::ptr::null()
+        };
+        let (x, y, w, h) = ax_extract_frame(p_pos, p_size)?;
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let title = cf_extract_string(p_title, 160);
+        Some((x, y, w, h, title))
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn probe_macos_cgwindow_foreground_live() -> Option<ForegroundContext> {
     let front_app = macos_frontmost_application_live()?;
+    let focused_hint = probe_macos_focused_window_hint_live(front_app.0);
     let details = query_macos_on_screen_window_details().unwrap_or_default();
-    let mut ctx = correlate_macos_foreground_from_details(Some(front_app), &details)?;
+    let mut ctx =
+        correlate_macos_foreground_from_details_with_focus(Some(front_app), &details, focused_hint)?;
     if ctx.app_id.is_none() {
         ctx.app_id = ctx.pid.and_then(resolve_macos_bundle_id_for_pid);
     }
@@ -13201,7 +13379,7 @@ fn format_macos_cgwindow_list_apps_live() -> Option<String> {
     let mut seen_pids = HashSet::new();
     let mut has_front_win = false;
     for d in details {
-        if d.bounds.layer != 0
+        if !is_macos_interactive_app_window_layer(d.bounds.layer)
             || d.bounds.alpha <= 0.01
             || d.bounds.width <= 0.0
             || d.bounds.height <= 0.0
@@ -13312,13 +13490,20 @@ struct StoredElementSnapshot {
 
 const MAX_STORED_ELEMENT_SNAPSHOTS: usize = 64;
 
+#[derive(Clone)]
+enum LatestIndexedTreeSource {
+    Native(String),
+    OcuMcp,
+}
+
 #[derive(Default)]
 struct NativeElementSnapshotStore {
     next_generation: u64,
     next_snapshot_seq: u64,
     by_id: HashMap<String, StoredElementSnapshot>,
     id_order: VecDeque<String>,
-    ocu_apps: HashSet<(String, String)>,
+    latest_tree_source: HashMap<(String, String), LatestIndexedTreeSource>,
+    last_owner_source: HashMap<String, LatestIndexedTreeSource>,
 }
 
 impl NativeElementSnapshotStore {
@@ -13333,8 +13518,13 @@ impl NativeElementSnapshotStore {
     }
 
     fn mark_ocu(&mut self, owner_key: &str, app: &str) {
-        self.ocu_apps
-            .insert((owner_key.to_string(), Self::normalize_app_key(app)));
+        let norm = Self::normalize_app_key(app);
+        if !norm.is_empty() {
+            self.latest_tree_source
+                .insert((owner_key.to_string(), norm), LatestIndexedTreeSource::OcuMcp);
+        }
+        self.last_owner_source
+            .insert(owner_key.to_string(), LatestIndexedTreeSource::OcuMcp);
     }
 
     fn insert_native_snapshot(
@@ -13359,6 +13549,12 @@ impl NativeElementSnapshotStore {
             }
         }
         self.id_order.push_back(snapshot_id.clone());
+        let src = LatestIndexedTreeSource::Native(snapshot_id.clone());
+        for alias in &norm_aliases {
+            self.latest_tree_source
+                .insert((owner_key.to_string(), alias.clone()), src.clone());
+        }
+        self.last_owner_source.insert(owner_key.to_string(), src);
         self.by_id.insert(
             snapshot_id.clone(),
             StoredElementSnapshot {
@@ -13369,6 +13565,19 @@ impl NativeElementSnapshotStore {
             },
         );
         snapshot_id
+    }
+
+    fn latest_native_snapshot_for_app(&self, owner_key: &str, app: Option<&str>) -> Option<&str> {
+        let entry = if let Some(a) = app.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = Self::normalize_app_key(a);
+            self.latest_tree_source.get(&(owner_key.to_string(), norm))
+        } else {
+            self.last_owner_source.get(owner_key)
+        };
+        match entry {
+            Some(LatestIndexedTreeSource::Native(sid)) => Some(sid.as_str()),
+            _ => None,
+        }
     }
 
     fn resolve_native_snapshot(
@@ -13496,7 +13705,7 @@ fn macos_point_hits_expected_pid(
         return false;
     }
     for d in details {
-        if d.bounds.layer != 0
+        if d.bounds.layer < 0
             || d.bounds.alpha <= 0.01
             || d.bounds.width <= 0.0
             || d.bounds.height <= 0.0
@@ -13648,7 +13857,7 @@ fn macos_native_ax_tree_blocking(
         }
         Some(target) => {
             if let Some(win) = details.iter().find(|d| {
-                d.bounds.layer == 0
+                is_macos_interactive_app_window_layer(d.bounds.layer)
                     && d.bounds.width > 0.0
                     && d.bounds.height > 0.0
                     && d.bounds.pid > 0
@@ -13686,8 +13895,54 @@ fn macos_native_ax_tree_blocking(
     .ok_or_else(|| NativeAxRunError::Fallback("ax_app_create_failed".to_string()))?;
 
     ax_check_budget(deadline, cancel_flag)?;
-    unsafe { ax_set_remaining_timeout(app_ax.as_ptr(), deadline); }
-    let focused_win = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXFocusedWindow") };
+    let (focused_win, focused_el) = unsafe {
+        ax_set_remaining_timeout(app_ax.as_ptr(), deadline);
+        let k_fw = cf_string("AXFocusedWindow");
+        let k_fe = cf_string("AXFocusedUIElement");
+        let mut fw_out: Option<CfOwned> = None;
+        let mut fe_out: Option<CfOwned> = None;
+        if let (Some(k_fw), Some(k_fe)) = (k_fw, k_fe) {
+            let ptrs = [k_fw.as_ptr(), k_fe.as_ptr()];
+            if let Some(app_attrs_arr) = CfOwned::from_retained(macos_cgevent::CFArrayCreate(
+                macos_cgevent::kCFAllocatorDefault,
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                &macos_cgevent::kCFTypeArrayCallBacks as *const _ as *const std::ffi::c_void,
+            )) {
+                let mut raw_vals: macos_cgevent::CFArrayRef = std::ptr::null();
+                let rc = macos_cgevent::AXUIElementCopyMultipleAttributeValues(
+                    app_ax.as_ptr(),
+                    app_attrs_arr.as_ptr(),
+                    0,
+                    &mut raw_vals,
+                );
+                if let Some(vals) = CfOwned::from_retained(raw_vals) {
+                    if rc == macos_cgevent::K_AX_ERROR_SUCCESS {
+                        let cnt = macos_cgevent::CFArrayGetCount(vals.as_ptr());
+                        let valid_el = |idx: isize| -> Option<CfOwned> {
+                            if idx >= cnt {
+                                return None;
+                            }
+                            let p = macos_cgevent::CFArrayGetValueAtIndex(vals.as_ptr(), idx);
+                            if p.is_null() {
+                                return None;
+                            }
+                            if macos_cgevent::CFGetTypeID(p) == macos_cgevent::AXValueGetTypeID()
+                                && macos_cgevent::AXValueGetType(p)
+                                    == macos_cgevent::K_AX_VALUE_AX_ERROR_TYPE
+                            {
+                                return None;
+                            }
+                            CfOwned::from_borrowed(p)
+                        };
+                        fw_out = valid_el(0);
+                        fe_out = valid_el(1);
+                    }
+                }
+            }
+        }
+        (fw_out, fe_out)
+    };
     ax_check_budget(deadline, cancel_flag)?;
     let main_win = if focused_win.is_none() {
         unsafe { ax_set_remaining_timeout(app_ax.as_ptr(), deadline); }
@@ -13697,12 +13952,14 @@ fn macos_native_ax_tree_blocking(
     } else {
         None
     };
-    unsafe { ax_set_remaining_timeout(app_ax.as_ptr(), deadline); }
-    let all_windows = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXWindows") };
-    ax_check_budget(deadline, cancel_flag)?;
-    unsafe { ax_set_remaining_timeout(app_ax.as_ptr(), deadline); }
-    let focused_el = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXFocusedUIElement") };
-    ax_check_budget(deadline, cancel_flag)?;
+    let all_windows = if focused_win.is_none() {
+        unsafe { ax_set_remaining_timeout(app_ax.as_ptr(), deadline); }
+        let w = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXWindows") };
+        ax_check_budget(deadline, cancel_flag)?;
+        w
+    } else {
+        None
+    };
 
     let mut roots: Vec<CfOwned> = Vec::new();
     let push_unique_cf = |list: &mut Vec<CfOwned>, item: CfOwned| {
@@ -13713,6 +13970,7 @@ fn macos_native_ax_tree_blocking(
             list.push(item);
         }
     };
+    let has_focused_win_root = focused_win.is_some();
     if let Some(w) = focused_win {
         push_unique_cf(&mut roots, w);
     }
@@ -13736,15 +13994,7 @@ fn macos_native_ax_tree_blocking(
         roots.push(app_ax.clone());
     }
 
-    let win_title = roots
-        .first()
-        .and_then(|r| unsafe {
-            ax_set_remaining_timeout(r.as_ptr(), deadline);
-            let t = ax_copy_attr_owned(r.as_ptr(), "AXTitle")?;
-            cf_extract_string(t.as_ptr(), 160)
-        })
-        .or(win_title_fallback);
-    ax_check_budget(deadline, cancel_flag)?;
+    let mut win_title: Option<String> = None;
 
     const AX_ATTRS: [&str; 9] = [
         "AXRole",
@@ -13770,6 +14020,15 @@ fn macos_native_ax_tree_blocking(
             macos_cgevent::kCFAllocatorDefault,
             attr_ptrs.as_ptr(),
             attr_ptrs.len() as isize,
+            &macos_cgevent::kCFTypeArrayCallBacks as *const _ as *const std::ffi::c_void,
+        ))
+    }
+    .ok_or_else(|| NativeAxRunError::Fallback("cf_array_alloc_failed".to_string()))?;
+    let attrs_leaf_array = unsafe {
+        CfOwned::from_retained(macos_cgevent::CFArrayCreate(
+            macos_cgevent::kCFAllocatorDefault,
+            attr_ptrs.as_ptr(),
+            (attr_ptrs.len() - 1) as isize,
             &macos_cgevent::kCFTypeArrayCallBacks as *const _ as *const std::ffi::c_void,
         ))
     }
@@ -13802,21 +14061,60 @@ fn macos_native_ax_tree_blocking(
     let mut total_line_bytes: usize = 0;
     let mut omitted_count: usize = 0;
     let mut focused_idx: Option<usize> = None;
+    let mut expanded_other_windows = !has_focused_win_root;
     let max_budget_bytes = COMPUTER_USE_MAX_TEXT_BYTES.saturating_sub(256);
 
-    while let Some((el, depth)) = queue.pop_front() {
+    loop {
+        if queue.is_empty() {
+            if !expanded_other_windows && captured.len() < max_nodes {
+                expanded_other_windows = true;
+                ax_check_budget(deadline, cancel_flag)?;
+                unsafe { ax_set_remaining_timeout(app_ax.as_ptr(), deadline); }
+                let extra_wins = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXWindows") };
+                ax_check_budget(deadline, cancel_flag)?;
+                if let Some(wins) = extra_wins {
+                    unsafe {
+                        if macos_cgevent::CFGetTypeID(wins.as_ptr())
+                            == macos_cgevent::CFArrayGetTypeID()
+                        {
+                            let count = macos_cgevent::CFArrayGetCount(wins.as_ptr());
+                            for i in 0..count {
+                                let elem = macos_cgevent::CFArrayGetValueAtIndex(wins.as_ptr(), i);
+                                if let Some(owned) = CfOwned::from_borrowed(elem) {
+                                    if mark_visited(&owned) {
+                                        queue.push_back((owned, 0));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if queue.is_empty() {
+                break;
+            }
+        }
+        let Some((el, depth)) = queue.pop_front() else {
+            break;
+        };
         ax_check_budget(deadline, cancel_flag)?;
         if captured.len() >= max_nodes {
             omitted_count += 1 + queue.len();
             break;
         }
 
+        let skip_children_fetch = captured.len() + 1 + queue.len() >= max_nodes;
+        let query_attrs = if skip_children_fetch {
+            attrs_leaf_array.as_ptr()
+        } else {
+            attrs_array.as_ptr()
+        };
         let mut raw_values: macos_cgevent::CFArrayRef = std::ptr::null();
         let ax_err = unsafe {
             ax_set_remaining_timeout(el.as_ptr(), deadline);
             macos_cgevent::AXUIElementCopyMultipleAttributeValues(
                 el.as_ptr(),
-                attrs_array.as_ptr(),
+                query_attrs,
                 0,
                 &mut raw_values,
             )
@@ -13864,6 +14162,9 @@ fn macos_native_ax_tree_blocking(
         let role_str = unsafe { cf_extract_string(safe_val(0), 64) };
         let role = macos_short_ax_role(role_str.as_deref());
         let title = unsafe { cf_extract_string(safe_val(1), 100) };
+        if win_title.is_none() && captured.is_empty() {
+            win_title = unsafe { cf_extract_string(safe_val(1), 160) };
+        }
         let desc = unsafe { cf_extract_string(safe_val(2), 100) };
         let value = unsafe { cf_extract_string(safe_val(3), 80) };
         let ident = unsafe { cf_extract_string(safe_val(4), 64) };
@@ -13930,6 +14231,9 @@ fn macos_native_ax_tree_blocking(
 
     if captured.is_empty() {
         return Err(NativeAxRunError::Fallback("ax_root_unreadable".to_string()));
+    }
+    if win_title.is_none() {
+        win_title = win_title_fallback;
     }
 
     let mut out_lines = Vec::with_capacity(node_lines.len() + 4);
@@ -14036,20 +14340,19 @@ fn macos_native_element_action_blocking(
                 let cx = x + w * 0.5;
                 let cy = y + h * 0.5;
 
-                // Verify topmost CGWindow at (cx, cy) belongs to expected_pid and AX hit-test hits the same element.
+                // Verify topmost CGWindow (including floating/modal layers) belongs to expected_pid
+                // and system-wide AX hit-test hits the same element.
                 let details = query_macos_on_screen_window_details()
                     .map_err(|e| (e, false))?;
                 if !macos_point_hits_expected_pid(&details, cx, cy, expected_pid) {
                     return Err(("element_occluded".to_string(), false));
                 }
-                let app_ax = CfOwned::from_retained(macos_cgevent::AXUIElementCreateApplication(
-                    expected_pid as libc::pid_t,
-                ))
-                .ok_or_else(|| ("ax_action_target_unverified".to_string(), false))?;
-                ax_set_remaining_timeout(app_ax.as_ptr(), deadline);
+                let sys_ax = CfOwned::from_retained(macos_cgevent::AXUIElementCreateSystemWide())
+                    .ok_or_else(|| ("ax_action_target_unverified".to_string(), false))?;
+                ax_set_remaining_timeout(sys_ax.as_ptr(), deadline);
                 let mut hit_raw: macos_cgevent::AXUIElementRef = std::ptr::null();
                 let hit_rc = macos_cgevent::AXUIElementCopyElementAtPosition(
-                    app_ax.as_ptr(),
+                    sys_ax.as_ptr(),
                     cx as f32,
                     cy as f32,
                     &mut hit_raw,
@@ -14057,9 +14360,13 @@ fn macos_native_element_action_blocking(
                 let hit_el = CfOwned::from_retained(hit_raw);
                 check_abort()?;
                 let same_el = hit_rc == macos_cgevent::K_AX_ERROR_SUCCESS
-                    && hit_el
-                        .as_ref()
-                        .is_some_and(|h| macos_cgevent::CFEqual(h.as_ptr(), el.as_ptr()) != 0);
+                    && hit_el.as_ref().is_some_and(|h| {
+                        let mut hit_pid: libc::pid_t = 0;
+                        macos_cgevent::AXUIElementGetPid(h.as_ptr(), &mut hit_pid)
+                            == macos_cgevent::K_AX_ERROR_SUCCESS
+                            && i64::from(hit_pid) == expected_pid
+                            && macos_cgevent::CFEqual(h.as_ptr(), el.as_ptr()) != 0
+                    });
                 if !same_el {
                     return Err(("element_occluded".to_string(), false));
                 }
@@ -15052,6 +15359,8 @@ public static class ImcodesWinFastInput {
     public long windowId;
     public uint pid;
   }
+  static uint _lastFgPid = 0;
+  static string _lastFgAppB64 = "";
   public static ForegroundResult QueryForeground() {
     IntPtr hwnd = GetForegroundWindow();
     if (hwnd == IntPtr.Zero) {
@@ -15059,12 +15368,20 @@ public static class ImcodesWinFastInput {
     }
     uint pid = 0;
     GetWindowThreadProcessId(hwnd, out pid);
-    string appName = "";
+    string appB64 = "";
     if (pid != 0) {
-      try {
-        Process proc = Process.GetProcessById((int)pid);
-        if (proc != null && !string.IsNullOrEmpty(proc.ProcessName)) appName = proc.ProcessName;
-      } catch {}
+      if (pid == _lastFgPid && !string.IsNullOrEmpty(_lastFgAppB64)) {
+        appB64 = _lastFgAppB64;
+      } else {
+        try {
+          Process proc = Process.GetProcessById((int)pid);
+          if (proc != null && !string.IsNullOrEmpty(proc.ProcessName)) {
+            appB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(proc.ProcessName));
+            _lastFgPid = pid;
+            _lastFgAppB64 = appB64;
+          }
+        } catch {}
+      }
     }
     string title = "";
     int len = GetWindowTextLengthW(hwnd);
@@ -15076,11 +15393,53 @@ public static class ImcodesWinFastInput {
     return new ForegroundResult {
       ok = true,
       code = "",
-      appB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(appName ?? "")),
+      appB64 = appB64,
       titleB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(title ?? "")),
       windowId = hwnd.ToInt64(),
       pid = pid
     };
+  }
+  static long ParseFastQueryForegroundId(string line) {
+    if (string.IsNullOrEmpty(line) || line.Length > 256) return -1;
+    if (line.IndexOf('{', 1) >= 0) return -1;
+    if (line.IndexOf("\"action\":\"queryForeground\"", StringComparison.Ordinal) < 0 &&
+        line.IndexOf("\"action\": \"queryForeground\"", StringComparison.Ordinal) < 0) {
+      return -1;
+    }
+    int idIdx = line.IndexOf("\"id\"", StringComparison.Ordinal);
+    if (idIdx < 0) return -1;
+    int colon = line.IndexOf(':', idIdx + 4);
+    if (colon < 0) return -1;
+    int p = colon + 1;
+    while (p < line.Length && (line[p] == ' ' || line[p] == '\t')) p++;
+    if (p >= line.Length || line[p] < '0' || line[p] > '9') return -1;
+    long val = 0;
+    while (p < line.Length && line[p] >= '0' && line[p] <= '9') {
+      val = val * 10 + (line[p] - '0');
+      p++;
+    }
+    return val;
+  }
+  public static string NextNonForegroundCommandLine() {
+    string line;
+    while ((line = Console.In.ReadLine()) != null) {
+      long fastId = ParseFastQueryForegroundId(line);
+      if (fastId >= 0) {
+        ForegroundResult fg = QueryForeground();
+        var sb = new System.Text.StringBuilder(256);
+        sb.Append("{\"id\":").Append(fastId)
+          .Append(",\"ok\":").Append(fg.ok ? "true" : "false")
+          .Append(",\"code\":\"\",\"appB64\":\"").Append(fg.appB64 ?? "")
+          .Append("\",\"titleB64\":\"").Append(fg.titleB64 ?? "")
+          .Append("\",\"windowId\":").Append(fg.windowId)
+          .Append(",\"pid\":").Append(fg.pid).Append('}');
+        Console.Out.WriteLine(sb.ToString());
+        Console.Out.Flush();
+        continue;
+      }
+      return line;
+    }
+    return null;
   }
   static FastResult MakeErr(string code, bool partial, bool timedOut) {
     return new FastResult { ok = false, code = code ?? "", partial = partial, timedOut = timedOut };
@@ -15500,7 +15859,7 @@ public static class ImcodesWinUia {
   $script:uiaReady = $false
 }
 [Console]::Out.WriteLine('{"ready":true}')
-while (($line = [Console]::In.ReadLine()) -ne $null) {
+while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
   $payload = $null
   try {
@@ -17285,6 +17644,31 @@ type MacosNativeAxTestFn = Arc<dyn Fn(Option<&str>, usize, usize) -> TestNativeA
 type MacosNativeElemActionTestFn = Arc<
     dyn Fn(i64, u64, usize, &str, Option<&str>) -> Result<Option<(f64, f64)>, String> + Send + Sync,
 >;
+
+#[cfg(test)]
+type MacosHelperFgTestFn = Arc<dyn Fn() -> Option<Value> + Send + Sync>;
+#[cfg(test)]
+static TEST_MACOS_HELPER_FG_HOOK: OnceLock<std::sync::Mutex<Option<MacosHelperFgTestFn>>> =
+    OnceLock::new();
+#[cfg(test)]
+fn macos_helper_fg_test_hook_slot() -> &'static std::sync::Mutex<Option<MacosHelperFgTestFn>> {
+    TEST_MACOS_HELPER_FG_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+#[cfg(test)]
+struct MacosHelperFgTestHookGuard;
+#[cfg(test)]
+impl MacosHelperFgTestHookGuard {
+    fn install(handler: MacosHelperFgTestFn) -> Self {
+        *macos_helper_fg_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for MacosHelperFgTestHookGuard {
+    fn drop(&mut self) {
+        *macos_helper_fg_test_hook_slot().lock().unwrap() = None;
+    }
+}
 
 #[cfg(test)]
 static TEST_MACOS_CGWINDOW_FG_HOOK: OnceLock<std::sync::Mutex<Option<MacosCgWindowFgTestFn>>> =
@@ -20446,6 +20830,49 @@ fn native_env_overridden() -> bool {
             .is_some_and(|s| !s.trim().is_empty())
 }
 
+fn merge_ocu_state_into_foreground_context(
+    ctx: &mut ForegroundContext,
+    state_ctx: ForegroundContext,
+    helper_title_rejected: bool,
+) -> Result<(), String> {
+    if foreground_identities_conflict(ctx, &state_ctx) {
+        let active_app = ctx.app.as_deref().unwrap_or("unknown");
+        let state_app = state_ctx
+            .app
+            .as_deref()
+            .or(state_ctx.app_id.as_deref())
+            .unwrap_or("unknown");
+        return Err(format!(
+            "foreground_probe_conflict:list={active_app},state={state_app}"
+        ));
+    }
+    if ctx.window_id.is_some() {
+        if let Some(state_wid) = state_ctx.window_id {
+            if Some(state_wid) != ctx.window_id {
+                return Err(format!(
+                    "foreground_probe_conflict:window_id={},state_window_id={state_wid}",
+                    ctx.window_id.unwrap_or(0)
+                ));
+            }
+        }
+    }
+    if ctx.app_id.is_none() && state_ctx.app_id.is_some() {
+        ctx.app_id = state_ctx.app_id;
+    }
+    let can_merge_title = !helper_title_rejected
+        && match ctx.window_id {
+            None => true,
+            Some(wid) => state_ctx.window_id == Some(wid),
+        };
+    if ctx.window_title.is_none() && can_merge_title {
+        ctx.window_title = state_ctx.window_title;
+    }
+    if ctx.window_id.is_none() && !helper_title_rejected && state_ctx.window_id.is_some() {
+        ctx.window_id = state_ctx.window_id;
+    }
+    Ok(())
+}
+
 async fn try_probe_native_foreground(
     client_binary: &Path,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] need_window_title_str: bool,
@@ -20456,7 +20883,7 @@ async fn try_probe_native_foreground(
     win_fast: Option<WinFastInputSlot<'_>>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
-) -> Result<Option<ForegroundContext>, (String, bool)> {
+) -> Result<(Option<ForegroundContext>, bool), (String, bool)> {
     if cancel_rx.has_changed().unwrap_or(false) {
         return Err(("authority_revoked".to_string(), false));
     }
@@ -20467,25 +20894,43 @@ async fn try_probe_native_foreground(
     {
         let mac_hook = macos_cgwindow_fg_test_hook_slot().lock().unwrap().clone();
         if let Some(hook) = mac_hook {
-            return Ok(hook());
+            let mut ctx = hook();
+            let mut helper_rejected = false;
+            if let Some(ref mut c) = ctx {
+                if need_window_title_str && c.window_title.is_none() {
+                    let h_hook = macos_helper_fg_test_hook_slot().lock().unwrap().clone();
+                    if let Some(hh) = h_hook {
+                        if let Some(val) = hh() {
+                            if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                                && val.get("found").and_then(|v| v.as_bool()) == Some(true)
+                                && !merge_macos_native_foreground_title_sample(c, &val)
+                            {
+                                helper_rejected = true;
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok((ctx, helper_rejected));
         }
         let win_hook = windows_fg_test_hook_slot().lock().unwrap().clone();
         if let Some(hook) = win_hook {
-            return hook().map_err(|e| (e, false));
+            return hook().map(|v| (v, false)).map_err(|e| (e, false));
         }
         let _ = (client_binary, need_window_title_str, native_ctx, win_fast);
-        return Ok(None);
+        return Ok((None, false));
     }
     #[cfg(not(test))]
     {
         if native_env_overridden() {
-            return Ok(None);
+            return Ok((None, false));
         }
         #[cfg(target_os = "macos")]
         {
             let _ = win_fast;
             if is_macos_disclaimed_ocu_target(client_binary) {
                 let mut ctx = probe_macos_cgwindow_foreground_live();
+                let mut helper_rejected = false;
                 if let Some(ref mut c) = ctx {
                     if need_window_title_str && c.window_title.is_none() {
                         if let Some((mgr, _)) = native_ctx {
@@ -20501,15 +20946,20 @@ async fn try_probe_native_foreground(
                                 )
                                 .await
                                 {
-                                    let _ = merge_macos_native_foreground_title_sample(c, &val);
+                                    if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                                        && val.get("found").and_then(|v| v.as_bool()) == Some(true)
+                                        && !merge_macos_native_foreground_title_sample(c, &val)
+                                    {
+                                        helper_rejected = true;
+                                    }
                                 }
                             }
                         }
                     }
-                    return Ok(ctx);
+                    return Ok((ctx, helper_rejected));
                 }
             }
-            return Ok(None);
+            return Ok((None, false));
         }
         #[cfg(all(windows, not(test)))]
         {
@@ -20530,7 +20980,7 @@ async fn try_probe_native_foreground(
                         if let Some(Ok(maybe_ctx)) =
                             parse_windows_fast_foreground_response(&line, id)
                         {
-                            return Ok(maybe_ctx);
+                            return Ok((maybe_ctx, false));
                         }
                     }
                     Err(DirectInputOutcome::Fatal {
@@ -20548,12 +20998,12 @@ async fn try_probe_native_foreground(
                     Err(DirectInputOutcome::Fallback(_)) | Err(DirectInputOutcome::Completed) => {}
                 }
             }
-            return Ok(None);
+            return Ok((None, false));
         }
         #[cfg(not(any(target_os = "macos", all(windows, not(test)))))]
         {
             let _ = (client_binary, need_window_title_str, native_ctx, win_fast);
-            Ok(None)
+            Ok((None, false))
         }
     }
 }
@@ -20570,7 +21020,7 @@ async fn probe_foreground_context_with_fast(
     if remaining_until(deadline).is_zero() {
         return Err(("deadline_exceeded".to_string(), false));
     }
-    let fast_ctx = if let Some(native) = try_probe_native_foreground(
+    let (native_opt, helper_title_rejected) = try_probe_native_foreground(
         &client.binary,
         require_window_title_str,
         native_ctx,
@@ -20578,8 +21028,8 @@ async fn probe_foreground_context_with_fast(
         deadline,
         cancel_rx,
     )
-    .await?
-    {
+    .await?;
+    let fast_ctx = if let Some(native) = native_opt {
         Some(native)
     } else if should_use_macos_lsappinfo_foreground_probe(&client.binary) {
         probe_macos_lsappinfo_foreground(deadline, cancel_rx).await?
@@ -20616,7 +21066,7 @@ async fn probe_foreground_context_with_fast(
         need_window_title && ctx.window_title.is_none() && ctx.window_id.is_none()
     };
     if need_state_for_title {
-        if let Some(active_app) = ctx.app.as_deref() {
+        if let Some(active_app) = ctx.app.as_deref().map(str::to_string) {
             if remaining_until(deadline).is_zero() {
                 return Err(("deadline_exceeded".to_string(), false));
             }
@@ -20638,19 +21088,8 @@ async fn probe_foreground_context_with_fast(
             };
             if state_res.get("isError").and_then(|v| v.as_bool()) != Some(true) {
                 let state_ctx = parse_foreground_from_app_state(&extract_mcp_text(&state_res));
-                if foreground_identities_conflict(&ctx, &state_ctx) {
-                    let state_app = state_ctx.app.as_deref().or(state_ctx.app_id.as_deref()).unwrap_or("unknown");
-                    return Err((
-                        format!("foreground_probe_conflict:list={active_app},state={state_app}"),
-                        false,
-                    ));
-                }
-                if ctx.app_id.is_none() && state_ctx.app_id.is_some() {
-                    ctx.app_id = state_ctx.app_id;
-                }
-                if ctx.window_title.is_none() {
-                    ctx.window_title = state_ctx.window_title;
-                }
+                merge_ocu_state_into_foreground_context(&mut ctx, state_ctx, helper_title_rejected)
+                    .map_err(|e| (e, false))?;
             }
         }
     }
@@ -21494,9 +21933,14 @@ async fn run_ocu_action_batch_with_user(
                                         failed_step_index = Some(idx);
                                         break;
                                     }
-                                    Ok(_) => {
+                                    Ok(ref raw_state) => {
                                         if let Some((mgr, ok_key)) = native_ctx {
-                                            mgr.mark_ocu_app_state(ok_key, Some(app_name)).await;
+                                            mgr.mark_ocu_app_state_from_raw(
+                                                ok_key,
+                                                Some(app_name),
+                                                raw_state,
+                                            )
+                                            .await;
                                         }
                                     }
                                 }
@@ -21663,7 +22107,8 @@ async fn run_ocu_action_batch_with_user(
                     match state_res {
                         Ok(Ok(raw_state)) => {
                             if let Some((mgr, ok_key)) = native_ctx {
-                                mgr.mark_ocu_app_state(ok_key, target_app).await;
+                                mgr.mark_ocu_app_state_from_raw(ok_key, target_app, &raw_state)
+                                    .await;
                             }
                             if latest_ctx.window_title.is_none() || !stopped_early {
                                 let parsed_post = parse_foreground_from_app_state(&extract_mcp_text(&raw_state));
@@ -36295,23 +36740,137 @@ done
         assert!(rstale["error"].as_str().unwrap().contains("element_index_stale:process_changed"));
         assert!(ocu_calls.lock().unwrap().is_empty());
 
-        // 6. Legacy compatibility call without snapshotId stays on OCU index path!
+        // 6. Calling without snapshotId AFTER a native read MUST fail closed (never hit stale OCU tree)!
         mgr.dispatch(
             json!({
                 "type": "computer.use",
-                "correlationId": "corr_legacy_no_snap",
+                "correlationId": "corr_legacy_no_snap_blocked",
                 "tool": "click",
                 "arguments": { "app": "LibreOffice", "element_index": 0 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let r_blocked = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(r_blocked["ok"], false, "{r_blocked}");
+        assert!(
+            r_blocked["error"]
+                .as_str()
+                .unwrap()
+                .contains("element_index_requires_snapshot_id"),
+            "{r_blocked}"
+        );
+        assert!(ocu_calls.lock().unwrap().is_empty());
+
+        // Also rejected inside action_batch when snapshotId is omitted after a native read!
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_batch_no_snap_blocked",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "LibreOffice",
+                    "returnStateAfter": "none",
+                    "steps": [{ "tool": "click", "arguments": { "app": "LibreOffice", "element_index": 0 } }]
+                },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let r_batch_blocked = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(r_batch_blocked["ok"], false, "{r_batch_blocked}");
+        assert!(
+            r_batch_blocked["error"]
+                .as_str()
+                .unwrap()
+                .contains("element_index_requires_snapshot_id"),
+            "{r_batch_blocked}"
+        );
+        assert!(ocu_calls.lock().unwrap().is_empty());
+
+        // 7. Re-reading via OCU (includeImage=true) switches app back to OCU compatibility mode,
+        //    so legacy click without snapshotId hits OCU; then native read switches back and action_batch with snap2 succeeds.
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ocu_reread",
+                "tool": "get_app_state",
+                "arguments": { "app": "LibreOffice", "includeImage": true },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let r_ocu_read = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(r_ocu_read["ok"], true, "{r_ocu_read}");
+        ocu_calls.lock().unwrap().clear();
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_legacy_no_snap_ok_after_ocu",
+                "tool": "click",
+                "arguments": { "app": "LibreOffice", "element_index": 0 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let r_after = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(r_after["ok"], true, "{r_after}");
+        assert_eq!(ocu_calls.lock().unwrap().len(), 1);
+        assert_eq!(ocu_calls.lock().unwrap()[0].0, "click");
+        ocu_calls.lock().unwrap().clear();
+
+        stale_pid.store(false, std::sync::atomic::Ordering::SeqCst);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_native_read_2",
+                "tool": "accessibility_tree",
+                "arguments": { "app": "LibreOffice", "maxNodes": 25, "maxDepth": 8 },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let r_nat2 = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(r_nat2["ok"], true, "{r_nat2}");
+        let snap2 = r_nat2["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("Snapshot:"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_batch_with_snap2",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "LibreOffice",
+                    "returnStateAfter": "none",
+                    "steps": [{ "tool": "click", "arguments": { "app": "LibreOffice", "element_index": 0, "snapshotId": snap2 } }]
+                },
                 "timeoutMs": 3000
             }),
             out_tx,
             auth_rx,
         )
         .await;
-        let r_after = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
-        assert_eq!(r_after["ok"], true);
-        assert_eq!(ocu_calls.lock().unwrap().len(), 1);
-        assert_eq!(ocu_calls.lock().unwrap()[0].0, "click");
+        let r_batch_ok = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(r_batch_ok["ok"], true, "{r_batch_ok}");
+        assert!(ocu_calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -36614,8 +37173,224 @@ done
                 window_id: 1,
                 window_title: None,
             };
+            let floating_occluding = MacosWindowDetail {
+                bounds: WindowBoundsEntry {
+                    layer: 3, // NSFloatingWindowLevel
+                    pid: 200,
+                    owner_name: "FloatingIndicator".to_string(),
+                    x: 100.0,
+                    y: 100.0,
+                    width: 200.0,
+                    height: 200.0,
+                    alpha: 1.0,
+                },
+                window_id: 3,
+                window_title: None,
+            };
+            let modal_occluding = MacosWindowDetail {
+                bounds: WindowBoundsEntry {
+                    layer: 8, // NSModalPanelWindowLevel
+                    pid: 200,
+                    owner_name: "ModalCover".to_string(),
+                    x: 100.0,
+                    y: 100.0,
+                    width: 200.0,
+                    height: 200.0,
+                    alpha: 1.0,
+                },
+                window_id: 4,
+                window_title: None,
+            };
             assert!(!macos_point_hits_expected_pid(&[occluding, target.clone()], 150.0, 150.0, 100));
+            assert!(!macos_point_hits_expected_pid(&[floating_occluding, target.clone()], 150.0, 150.0, 100));
+            assert!(!macos_point_hits_expected_pid(&[modal_occluding, target.clone()], 150.0, 150.0, 100));
             assert!(macos_point_hits_expected_pid(&[target], 150.0, 150.0, 100));
+
+            // 4b. Untitled higher-layer modal window (layer=8) & AXFocusedWindow correlation choose modal wid,
+            //     and helper rejection followed by OCU another-window title never stitches across windows.
+            let modal_win = MacosWindowDetail {
+                bounds: WindowBoundsEntry {
+                    layer: 8,
+                    pid: 34573,
+                    owner_name: "LibreOffice".to_string(),
+                    x: 300.0,
+                    y: 250.0,
+                    width: 400.0,
+                    height: 220.0,
+                    alpha: 1.0,
+                },
+                window_id: 29002,
+                window_title: None,
+            };
+            let normal_win = MacosWindowDetail {
+                bounds: WindowBoundsEntry {
+                    layer: 0,
+                    pid: 34573,
+                    owner_name: "LibreOffice".to_string(),
+                    x: 100.0,
+                    y: 100.0,
+                    width: 1200.0,
+                    height: 800.0,
+                    alpha: 1.0,
+                },
+                window_id: 29001,
+                window_title: Some("Main Doc".to_string()),
+            };
+            let details_pair = vec![modal_win.clone(), normal_win.clone()];
+            let modal_ctx = correlate_macos_foreground_from_details(
+                Some((34573, "LibreOffice".to_string(), Some("org.libreoffice.script".to_string()))),
+                &details_pair,
+            )
+            .unwrap();
+            assert_eq!(modal_ctx.window_id, Some(29002));
+            assert_eq!(modal_ctx.window_title, None);
+
+            // Even if normal_win precedes modal in list, AXFocusedWindow hint picks focused modal's exact window_id
+            let reversed_pair = vec![normal_win.clone(), modal_win.clone()];
+            let hint_ctx = correlate_macos_foreground_from_details_with_focus(
+                Some((34573, "LibreOffice".to_string(), Some("org.libreoffice.script".to_string()))),
+                &reversed_pair,
+                Some((300.0, 250.0, 400.0, 220.0, None)),
+            )
+            .unwrap();
+            assert_eq!(hint_ctx.window_id, Some(29002));
+            assert_eq!(hint_ctx.window_title, None);
+
+            // Helper rejects wid 29009 != 29002, then OCU state returns "Main Doc" without windowId -> must NOT fill Main Doc onto wid 29002!
+            let mut guarded_ctx = hint_ctx.clone();
+            assert!(!merge_macos_native_foreground_title_sample(
+                &mut guarded_ctx,
+                &json!({ "ok": true, "found": true, "pid": 34573, "windowId": 29009, "windowTitle": "Main Doc" })
+            ));
+            let ocu_other_win = ForegroundContext {
+                app: Some("LibreOffice".to_string()),
+                app_id: None,
+                window_title: Some("Main Doc".to_string()),
+                window_id: None,
+                pid: None,
+            };
+            merge_ocu_state_into_foreground_context(&mut guarded_ctx, ocu_other_win, true).unwrap();
+            assert_eq!(guarded_ctx.window_id, Some(29002));
+            assert_eq!(guarded_ctx.window_title, None);
+
+            // Even without helper rejection, OCU state lacking matching window_id must NOT graft title onto wid 29002
+            let mut unverified_ocu_ctx = hint_ctx.clone();
+            let ocu_unscoped = ForegroundContext {
+                app: Some("LibreOffice".to_string()),
+                app_id: None,
+                window_title: Some("Main Doc".to_string()),
+                window_id: None,
+                pid: None,
+            };
+            merge_ocu_state_into_foreground_context(&mut unverified_ocu_ctx, ocu_unscoped, false).unwrap();
+            assert_eq!(unverified_ocu_ctx.window_id, Some(29002));
+            assert_eq!(unverified_ocu_ctx.window_title, None);
+
+            // End-to-end action_batch: helper rejects windowId mismatch + OCU get_app_state returns Main Doc -> expectedWindowTitle fails closed without running steps!
+            let step_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let step_calls_c = Arc::clone(&step_calls);
+            let _fg_guard = MacosCgWindowFgTestHookGuard::install(Arc::new(|| {
+                Some(ForegroundContext {
+                    app: Some("LibreOffice".to_string()),
+                    app_id: Some("org.libreoffice.script".to_string()),
+                    window_title: None,
+                    window_id: Some(29002),
+                    pid: Some(34573),
+                })
+            }));
+            let _hfg_guard = MacosHelperFgTestHookGuard::install(Arc::new(|| {
+                Some(json!({ "ok": true, "found": true, "pid": 34573, "windowId": 29001, "windowTitle": "Main Doc" }))
+            }));
+            let _ocu_guard2 = OcuCallTestHookGuard::install(Arc::new(move |tool: &str, _args: &Value| {
+                step_calls_c.lock().unwrap().push(tool.to_string());
+                Ok(json!({ "content": [{ "type": "text", "text": "App: LibreOffice\nWindow: \"Main Doc\"\n[0] button \"OK\"" }] }))
+            }));
+            let mgr2 = Arc::new(ComputerUseManager::new());
+            let (out_tx2, mut out_rx2) = mpsc::unbounded_channel();
+            let (_auth_tx2, auth_rx2) = watch::channel(true);
+            mgr2.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_helper_reject_ocu_mismatch",
+                    "tool": "action_batch",
+                    "arguments": {
+                        "expectedWindowTitle": "Main Doc",
+                        "returnStateAfter": "none",
+                        "steps": [{ "tool": "press_key", "arguments": { "key": "Return" } }]
+                    },
+                    "timeoutMs": 3000
+                }),
+                out_tx2.clone(),
+                auth_rx2.clone(),
+            )
+            .await;
+            let r_mm = tokio::time::timeout(Duration::from_secs(3), out_rx2.recv()).await.unwrap().unwrap();
+            assert_eq!(r_mm["ok"], false, "{r_mm}");
+            assert!(
+                r_mm["error"].as_str().unwrap().contains("unexpected_window_title"),
+                "{r_mm}"
+            );
+            assert_eq!(step_calls.lock().unwrap().as_slice(), &["get_app_state"]);
+            drop(_ocu_guard2);
+            drop(_hfg_guard);
+            drop(_fg_guard);
+
+            // End-to-end native element click occlusion test ensures element_occluded aborts and dispatches 0 OCU/OS clicks
+            let _ax_occ = MacosNativeAxTestHookGuard::install(Arc::new(|_app, _mn, _md| {
+                TestNativeAxResult::Ok(TestNativeAxOutput {
+                    app: "LibreOffice".to_string(),
+                    pid: 4100,
+                    text: "App: LibreOffice (pid 4100)\n[0] button \"Save\"".to_string(),
+                    truncated: false,
+                    element_count: 1,
+                })
+            }));
+            let _elem_occ = MacosNativeElemActionTestHookGuard::install(Arc::new(
+                |_pid, _gen, _idx, _act, _val| Err("element_occluded".to_string()),
+            ));
+            let ocu_occ = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let ocu_occ_c = Arc::clone(&ocu_occ);
+            let _ocu_occ_g = OcuCallTestHookGuard::install(Arc::new(move |tool: &str, _args: &Value| {
+                ocu_occ_c.lock().unwrap().push(tool.to_string());
+                Ok(json!({ "content": [{ "type": "text", "text": "clicked" }] }))
+            }));
+            mgr2.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_occ_read",
+                    "tool": "accessibility_tree",
+                    "arguments": { "app": "LibreOffice" },
+                    "timeoutMs": 3000
+                }),
+                out_tx2.clone(),
+                auth_rx2.clone(),
+            )
+            .await;
+            let r_occ_read = tokio::time::timeout(Duration::from_secs(3), out_rx2.recv()).await.unwrap().unwrap();
+            let occ_snap = r_occ_read["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("Snapshot:"))
+                .unwrap()
+                .trim()
+                .to_string();
+            mgr2.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_occ_click",
+                    "tool": "click",
+                    "arguments": { "app": "LibreOffice", "snapshotId": occ_snap, "element_index": 0 },
+                    "timeoutMs": 3000
+                }),
+                out_tx2,
+                auth_rx2,
+            )
+            .await;
+            let r_occ_clk = tokio::time::timeout(Duration::from_secs(3), out_rx2.recv()).await.unwrap().unwrap();
+            assert_eq!(r_occ_clk["ok"], false, "{r_occ_clk}");
+            assert!(r_occ_clk["error"].as_str().unwrap().contains("element_occluded"), "{r_occ_clk}");
+            assert!(ocu_occ.lock().unwrap().is_empty());
 
             // 5. Blocked AX read with cancel_flag ensures OS dispatch count == 0 after outer abort
             let dispatched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -36657,6 +37432,9 @@ done
         assert!(script.contains("GetWindowTextLengthW"));
         assert!(script.contains("CharSet = CharSet.Unicode"));
         assert!(script.contains("QueryForeground"));
+        assert!(script.contains("NextNonForegroundCommandLine"));
+        assert!(script.contains("ParseFastQueryForegroundId"));
+        assert!(script.contains("_lastFgPid"));
         assert!(script.contains("UIAutomationClient"));
         assert!(script.contains("ClickWindowCoordinate"));
         assert!(script.contains("clickScreen"));

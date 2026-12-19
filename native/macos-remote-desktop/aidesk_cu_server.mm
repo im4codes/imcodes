@@ -80,6 +80,64 @@ NSString* BundleIdForPid(pid_t pid) {
   return app.bundleIdentifier.length > 0 ? app.bundleIdentifier : nil;
 }
 
+NSString* SanitizeInlineText(NSString* raw, NSUInteger maxLen);
+id CopyAxAttr(AXUIElementRef el, CFStringRef attr);
+bool ExtractAxFrame(id posVal, id sizeVal, CGRect* outFrame);
+
+bool IsInteractiveAppWindowLayer(int layer) {
+  return layer >= 0 && layer <= 19;
+}
+
+bool BoundsMatchFocusedWindow(CGRect a, CGRect b) {
+  return std::fabs(a.origin.x - b.origin.x) <= 2.0 &&
+         std::fabs(a.origin.y - b.origin.y) <= 2.0 &&
+         std::fabs(a.size.width - b.size.width) <= 2.0 &&
+         std::fabs(a.size.height - b.size.height) <= 2.0;
+}
+
+bool QueryAxFocusedWindowHint(pid_t activePid, CGRect* outFrame, NSString** outTitle) {
+  *outFrame = CGRectZero;
+  if (outTitle) *outTitle = nil;
+  if (activePid <= 0 || !AXIsProcessTrusted()) return false;
+  AXUIElementRef rawApp = AXUIElementCreateApplication(activePid);
+  if (!rawApp) return false;
+  id appObj = CFBridgingRelease(rawApp);
+  AXUIElementRef appAx = (__bridge AXUIElementRef)appObj;
+  AXUIElementSetMessagingTimeout(appAx, 0.05f);
+  id focusedWin = CopyAxAttr(appAx, kAXFocusedWindowAttribute);
+  if (!focusedWin) return false;
+  AXUIElementRef winAx = (__bridge AXUIElementRef)focusedWin;
+  AXUIElementSetMessagingTimeout(winAx, 0.05f);
+  NSArray* attrs = @[
+    (__bridge id)kAXPositionAttribute,
+    (__bridge id)kAXSizeAttribute,
+    (__bridge id)kAXTitleAttribute,
+  ];
+  CFArrayRef rawVals = nullptr;
+  AXError err = AXUIElementCopyMultipleAttributeValues(
+      winAx, (__bridge CFArrayRef)attrs, 0, &rawVals);
+  if (err != kAXErrorSuccess || !rawVals) return false;
+  NSArray* vals = CFBridgingRelease(rawVals);
+  auto safeAt = [&](NSUInteger idx) -> id {
+    if (idx >= vals.count) return nil;
+    id v = vals[idx];
+    if (!v || v == (id)kCFNull) return nil;
+    CFTypeRef ref = (__bridge CFTypeRef)v;
+    if (CFGetTypeID(ref) == AXValueGetTypeID() &&
+        AXValueGetType(static_cast<AXValueRef>(ref)) == kAXValueAXErrorType) {
+      return nil;
+    }
+    return v;
+  };
+  CGRect f = CGRectZero;
+  if (!ExtractAxFrame(safeAt(0), safeAt(1), &f) || f.size.width <= 0 || f.size.height <= 0) {
+    return false;
+  }
+  *outFrame = f;
+  if (outTitle) *outTitle = SanitizeInlineText(safeAt(2), 160);
+  return true;
+}
+
 bool QueryFrontWindowInfo(FrontWindowInfo* out) {
   NSRunningApplication* activeApp = [NSWorkspace sharedWorkspace].frontmostApplication;
   if (!activeApp || activeApp.processIdentifier <= 0) return false;
@@ -91,16 +149,69 @@ bool QueryFrontWindowInfo(FrontWindowInfo* out) {
   out->window_id = 0;
   out->window_title = nil;
 
+  CGRect focusedRect = CGRectZero;
+  NSString* focusedTitle = nil;
+  BOOL hasFocusedRect = QueryAxFocusedWindowHint(activePid, &focusedRect, &focusedTitle);
+
   CFArrayRef list = CGWindowListCopyWindowInfo(
       kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
       kCGNullWindowID);
-  if (!list) return out->app_name.length > 0;
+  if (!list) {
+    if (hasFocusedRect && focusedTitle.length > 0) {
+      out->window_title = focusedTitle;
+    }
+    return out->app_name.length > 0;
+  }
   NSArray* arr = CFBridgingRelease(list);
+  if (hasFocusedRect) {
+    NSDictionary* fallbackMatch = nil;
+    for (NSDictionary* entry in arr) {
+      NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
+      if (!pidNum || pidNum.intValue != activePid) continue;
+      NSNumber* layer = entry[(id)kCGWindowLayer];
+      int lv = layer ? layer.intValue : -1;
+      if (lv < 0 || lv == 20 || lv == 24 || lv == 25) continue;
+      NSNumber* alpha = entry[(id)kCGWindowAlpha];
+      if (alpha && alpha.doubleValue <= 0.01) continue;
+      NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
+      CGRect bounds = CGRectZero;
+      if (!boundsDict ||
+          !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+        continue;
+      }
+      if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
+      if (!BoundsMatchFocusedWindow(bounds, focusedRect)) continue;
+      NSString* cgTitle = SanitizeInlineText(entry[(id)kCGWindowName], 160);
+      if (focusedTitle.length > 0 && cgTitle.length > 0 && [cgTitle isEqualToString:focusedTitle]) {
+        fallbackMatch = entry;
+        break;
+      }
+      if (!fallbackMatch) fallbackMatch = entry;
+    }
+    if (fallbackMatch) {
+      NSString* owner = fallbackMatch[(id)kCGWindowOwnerName];
+      if ([owner isKindOfClass:[NSString class]] && owner.length > 0) {
+        out->app_name = owner;
+      }
+      NSNumber* widNum = fallbackMatch[(id)kCGWindowNumber];
+      out->window_id = (widNum && widNum.longLongValue > 0)
+                           ? static_cast<uint32_t>(widNum.unsignedIntValue)
+                           : 0;
+      NSString* cgTitle = SanitizeInlineText(fallbackMatch[(id)kCGWindowName], 160);
+      out->window_title = cgTitle.length > 0 ? cgTitle : focusedTitle;
+      return true;
+    }
+    if (focusedTitle.length > 0) {
+      out->window_title = focusedTitle;
+    }
+    return out->app_name.length > 0;
+  }
+
   for (NSDictionary* entry in arr) {
     NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
     if (!pidNum || pidNum.intValue != activePid) continue;
     NSNumber* layer = entry[(id)kCGWindowLayer];
-    if (!layer || layer.intValue != 0) continue;
+    if (!layer || !IsInteractiveAppWindowLayer(layer.intValue)) continue;
     NSNumber* alpha = entry[(id)kCGWindowAlpha];
     if (alpha && alpha.doubleValue <= 0.01) continue;
     NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
@@ -154,7 +265,7 @@ pid_t ResolveTargetAppPid(NSString* targetApp, NSString** resolvedAppName) {
   }
   for (NSDictionary* entry in arr) {
     NSNumber* layer = entry[(id)kCGWindowLayer];
-    if (!layer || layer.intValue != 0) continue;
+    if (!layer || !IsInteractiveAppWindowLayer(layer.intValue)) continue;
     NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
     CGRect bounds = CGRectZero;
     if (!boundsDict ||
@@ -190,7 +301,7 @@ bool PointHitsExpectedPidWindow(CGPoint pt, pid_t expectedPid) {
   NSArray* arr = CFBridgingRelease(list);
   for (NSDictionary* entry in arr) {
     NSNumber* layer = entry[(id)kCGWindowLayer];
-    if (!layer || layer.intValue != 0) continue;
+    if (!layer || layer.intValue < 0) continue;
     NSNumber* alpha = entry[(id)kCGWindowAlpha];
     if (alpha && alpha.doubleValue <= 0.01) continue;
     NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
@@ -434,29 +545,49 @@ void HandleAxTree(
     return std::clamp(static_cast<float>(remMs) / 1000.0f, 0.02f, 1.5f);
   };
   AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
-
-  id focusedWindow = CopyAxAttr(appAx, kAXFocusedWindowAttribute);
+  NSArray* appAttrs = @[
+    (__bridge id)kAXFocusedWindowAttribute,
+    (__bridge id)kAXFocusedUIElementAttribute,
+  ];
+  CFArrayRef rawAppVals = nullptr;
+  AXError appValsErr = AXUIElementCopyMultipleAttributeValues(
+      appAx, (__bridge CFArrayRef)appAttrs, 0, &rawAppVals);
   if (std::chrono::steady_clock::now() >= deadline) {
+    if (rawAppVals) CFRelease(rawAppVals);
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
     return;
   }
-  AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
-  id mainWindow = focusedWindow ? nil : CopyAxAttr(appAx, kAXMainWindowAttribute);
-  if (std::chrono::steady_clock::now() >= deadline) {
-    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
-    return;
-  }
-  AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
-  id allWindowsObj = CopyAxAttr(appAx, kAXWindowsAttribute);
-  if (std::chrono::steady_clock::now() >= deadline) {
-    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
-    return;
-  }
-  AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
-  id focusedEl = CopyAxAttr(appAx, kAXFocusedUIElementAttribute);
-  if (std::chrono::steady_clock::now() >= deadline) {
-    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
-    return;
+  NSArray* appVals = (appValsErr == kAXErrorSuccess && rawAppVals)
+                         ? CFBridgingRelease(rawAppVals)
+                         : nil;
+  auto appSafeAt = [&](NSUInteger idx) -> id {
+    if (!appVals || idx >= appVals.count) return nil;
+    id v = appVals[idx];
+    if (!v || v == (id)kCFNull) return nil;
+    CFTypeRef ref = (__bridge CFTypeRef)v;
+    if (CFGetTypeID(ref) == AXValueGetTypeID() &&
+        AXValueGetType(static_cast<AXValueRef>(ref)) == kAXValueAXErrorType) {
+      return nil;
+    }
+    return v;
+  };
+  id focusedWindow = appSafeAt(0);
+  id focusedEl = appSafeAt(1);
+  id mainWindow = nil;
+  id allWindowsObj = nil;
+  if (!focusedWindow) {
+    AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
+    mainWindow = CopyAxAttr(appAx, kAXMainWindowAttribute);
+    if (std::chrono::steady_clock::now() >= deadline) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+      return;
+    }
+    AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
+    allWindowsObj = CopyAxAttr(appAx, kAXWindowsAttribute);
+    if (std::chrono::steady_clock::now() >= deadline) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+      return;
+    }
   }
 
   NSMutableArray* roots = [NSMutableArray array];
@@ -470,18 +601,7 @@ void HandleAxTree(
   if (roots.count == 0) [roots addObject:appAxObj];
 
   NSString* winTitle = nil;
-  if (roots.count > 0) {
-    id titleObj = CopyAxAttr((__bridge AXUIElementRef)roots[0], kAXTitleAttribute);
-    winTitle = SanitizeInlineText(titleObj, 160);
-  }
-  if (!winTitle.length) {
-    FrontWindowInfo front;
-    if (QueryFrontWindowInfo(&front) && front.pid == pid && front.window_title.length > 0) {
-      winTitle = front.window_title;
-    }
-  }
-
-  NSArray* attrs = @[
+  NSArray* attrsWithChildren = @[
     (__bridge id)kAXRoleAttribute,
     (__bridge id)kAXTitleAttribute,
     (__bridge id)kAXDescriptionAttribute,
@@ -492,7 +612,9 @@ void HandleAxTree(
     (__bridge id)kAXSizeAttribute,
     (__bridge id)kAXChildrenAttribute,
   ];
-  CFArrayRef attrsRef = (__bridge CFArrayRef)attrs;
+  NSArray* attrsLeaf = [attrsWithChildren subarrayWithRange:NSMakeRange(0, 8)];
+  CFArrayRef attrsWithChildrenRef = (__bridge CFArrayRef)attrsWithChildren;
+  CFArrayRef attrsLeafRef = (__bridge CFArrayRef)attrsLeaf;
 
   NSMutableArray* queueEls = [NSMutableArray array];
   NSMutableArray<NSNumber*>* queueDepths = [NSMutableArray array];
@@ -511,9 +633,31 @@ void HandleAxTree(
   size_t omittedCount = 0;
   NSInteger focusedIdx = -1;
   BOOL timedOut = NO;
+  BOOL expandedOtherWindows = !focusedWindow;
   size_t qIdx = 0;
 
-  while (qIdx < queueEls.count) {
+  while (true) {
+    if (qIdx >= queueEls.count) {
+      if (!expandedOtherWindows && static_cast<int>(capturedEls.count) < maxNodes) {
+        expandedOtherWindows = YES;
+        AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
+        id extraWins = CopyAxAttr(appAx, kAXWindowsAttribute);
+        if (std::chrono::steady_clock::now() >= deadline) {
+          timedOut = YES;
+          break;
+        }
+        if ([extraWins isKindOfClass:[NSArray class]]) {
+          for (id w in (NSArray*)extraWins) {
+            if (![visited containsObject:w]) {
+              [visited addObject:w];
+              [queueEls addObject:w];
+              [queueDepths addObject:@(0)];
+            }
+          }
+        }
+      }
+      if (qIdx >= queueEls.count) break;
+    }
     if (std::chrono::steady_clock::now() >= deadline) {
       timedOut = YES;
       omittedCount += (queueEls.count - qIdx);
@@ -527,10 +671,13 @@ void HandleAxTree(
     int depth = queueDepths[qIdx].intValue;
     qIdx++;
 
+    BOOL skipChildrenFetch = (static_cast<int>(capturedEls.count) + 1 +
+                              static_cast<int>(queueEls.count - qIdx)) >= maxNodes;
     AXUIElementRef el = (__bridge AXUIElementRef)elObj;
     AXUIElementSetMessagingTimeout(el, remTimeoutSec());
     CFArrayRef rawValues = nullptr;
-    AXError axErr = AXUIElementCopyMultipleAttributeValues(el, attrsRef, 0, &rawValues);
+    AXError axErr = AXUIElementCopyMultipleAttributeValues(
+        el, skipChildrenFetch ? attrsLeafRef : attrsWithChildrenRef, 0, &rawValues);
     if (std::chrono::steady_clock::now() >= deadline) {
       if (rawValues) CFRelease(rawValues);
       timedOut = YES;
@@ -576,6 +723,9 @@ void HandleAxTree(
 
     NSString* roleStr = ShortAxRole([roleVal isKindOfClass:[NSString class]] ? roleVal : nil);
     NSString* titleStr = SanitizeInlineText(titleVal, 100);
+    if (!winTitle.length && capturedEls.count == 0) {
+      winTitle = SanitizeInlineText(titleVal, 160);
+    }
     NSString* descStr = SanitizeInlineText(descVal, 100);
     NSString* valueStr = [valVal isKindOfClass:[NSString class]]
                              ? SanitizeInlineText(valVal, 80)
@@ -664,6 +814,13 @@ void HandleAxTree(
       .app_key = appKey,
       .elements = [capturedEls copy],
   });
+
+  if (!winTitle.length) {
+    FrontWindowInfo front;
+    if (QueryFrontWindowInfo(&front) && front.pid == pid && front.window_title.length > 0) {
+      winTitle = front.window_title;
+    }
+  }
 
   NSMutableArray<NSString*>* outputLines = [NSMutableArray array];
   [outputLines addObject:[NSString stringWithFormat:@"App: %@ (pid %d)", resolvedApp ?: @"Unknown", pid]];
@@ -800,23 +957,27 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"element_occluded"});
       return;
     }
-    AXUIElementRef rawAppAx = AXUIElementCreateApplication(snap->pid);
-    if (!rawAppAx) {
+    AXUIElementRef rawSysAx = AXUIElementCreateSystemWide();
+    if (!rawSysAx) {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"ax_action_target_unverified"});
       return;
     }
-    id appAxObj = CFBridgingRelease(rawAppAx);
-    AXUIElementRef appAx = (__bridge AXUIElementRef)appAxObj;
-    AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
+    id sysAxObj = CFBridgingRelease(rawSysAx);
+    AXUIElementRef sysAx = (__bridge AXUIElementRef)sysAxObj;
+    AXUIElementSetMessagingTimeout(sysAx, remTimeoutSec());
     AXUIElementRef rawHit = nullptr;
     AXError hitErr = AXUIElementCopyElementAtPosition(
-        appAx, static_cast<float>(pt.x), static_cast<float>(pt.y), &rawHit);
+        sysAx, static_cast<float>(pt.x), static_cast<float>(pt.y), &rawHit);
     id hitObj = rawHit ? CFBridgingRelease(rawHit) : nil;
     if (std::chrono::steady_clock::now() >= deadline) {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
       return;
     }
-    if (hitErr != kAXErrorSuccess || !hitObj || !CFEqual((__bridge CFTypeRef)hitObj, el)) {
+    pid_t hitPid = 0;
+    BOOL samePid = hitObj &&
+                   AXUIElementGetPid((__bridge AXUIElementRef)hitObj, &hitPid) == kAXErrorSuccess &&
+                   hitPid == snap->pid;
+    if (hitErr != kAXErrorSuccess || !hitObj || !samePid || !CFEqual((__bridge CFTypeRef)hitObj, el)) {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"element_occluded"});
       return;
     }

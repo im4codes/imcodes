@@ -1455,6 +1455,8 @@ public static class ImcodesFastPointer {
     public long windowId;
     public uint pid;
   }
+  static uint _lastFgPid = 0;
+  static string _lastFgAppB64 = "";
   public static ForegroundResult QueryForeground() {
     IntPtr hwnd = GetForegroundWindow();
     if (hwnd == IntPtr.Zero) {
@@ -1462,12 +1464,20 @@ public static class ImcodesFastPointer {
     }
     uint pid = 0;
     GetWindowThreadProcessId(hwnd, out pid);
-    string appName = "";
+    string appB64 = "";
     if (pid != 0) {
-      try {
-        Process proc = Process.GetProcessById((int)pid);
-        if (proc != null && !string.IsNullOrEmpty(proc.ProcessName)) appName = proc.ProcessName;
-      } catch {}
+      if (pid == _lastFgPid && !string.IsNullOrEmpty(_lastFgAppB64)) {
+        appB64 = _lastFgAppB64;
+      } else {
+        try {
+          Process proc = Process.GetProcessById((int)pid);
+          if (proc != null && !string.IsNullOrEmpty(proc.ProcessName)) {
+            appB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(proc.ProcessName));
+            _lastFgPid = pid;
+            _lastFgAppB64 = appB64;
+          }
+        } catch {}
+      }
     }
     string title = "";
     int len = GetWindowTextLengthW(hwnd);
@@ -1479,11 +1489,53 @@ public static class ImcodesFastPointer {
     return new ForegroundResult {
       ok = true,
       code = "",
-      appB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(appName ?? "")),
+      appB64 = appB64,
       titleB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(title ?? "")),
       windowId = hwnd.ToInt64(),
       pid = pid
     };
+  }
+  static long ParseFastQueryForegroundId(string line) {
+    if (string.IsNullOrEmpty(line) || line.Length > 256) return -1;
+    if (line.IndexOf('{', 1) >= 0) return -1;
+    if (line.IndexOf("\"action\":\"queryForeground\"", StringComparison.Ordinal) < 0 &&
+        line.IndexOf("\"action\": \"queryForeground\"", StringComparison.Ordinal) < 0) {
+      return -1;
+    }
+    int idIdx = line.IndexOf("\"id\"", StringComparison.Ordinal);
+    if (idIdx < 0) return -1;
+    int colon = line.IndexOf(':', idIdx + 4);
+    if (colon < 0) return -1;
+    int p = colon + 1;
+    while (p < line.Length && (line[p] == ' ' || line[p] == '\t')) p++;
+    if (p >= line.Length || line[p] < '0' || line[p] > '9') return -1;
+    long val = 0;
+    while (p < line.Length && line[p] >= '0' && line[p] <= '9') {
+      val = val * 10 + (line[p] - '0');
+      p++;
+    }
+    return val;
+  }
+  public static string NextNonForegroundCommandLine() {
+    string line;
+    while ((line = Console.In.ReadLine()) != null) {
+      long fastId = ParseFastQueryForegroundId(line);
+      if (fastId >= 0) {
+        ForegroundResult fg = QueryForeground();
+        var sb = new System.Text.StringBuilder(256);
+        sb.Append("{\"id\":").Append(fastId)
+          .Append(",\"ok\":").Append(fg.ok ? "true" : "false")
+          .Append(",\"code\":\"\",\"appB64\":\"").Append(fg.appB64 ?? "")
+          .Append("\",\"titleB64\":\"").Append(fg.titleB64 ?? "")
+          .Append("\",\"windowId\":").Append(fg.windowId)
+          .Append(",\"pid\":").Append(fg.pid).Append('}');
+        Console.Out.WriteLine(sb.ToString());
+        Console.Out.Flush();
+        continue;
+      }
+      return line;
+    }
+    return null;
   }
   static FastResult MakeErr(string code, bool partial, bool timedOut) {
     return new FastResult { ok = false, code = code ?? "", partial = partial, timedOut = timedOut };
@@ -1653,7 +1705,7 @@ Add-Type -TypeDefinition $src
 # a non-zero window origin and the local OCU frame stay in the same space.
 try { [void][ImcodesFastPointer]::SetProcessDpiAwareness(2) } catch {}
 [Console]::Out.WriteLine('{"ready":true}')
-while (($line = [Console]::In.ReadLine()) -ne $null) {
+while (($line = [ImcodesFastPointer]::NextNonForegroundCommandLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
   $payload = $null
   $dragDispatched = $false
