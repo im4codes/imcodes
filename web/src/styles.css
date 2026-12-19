@@ -4352,6 +4352,26 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     bottom: auto;
     z-index: calc(var(--mobile-fullscreen-window-z) + 2);
   }
+  .controls-wrapper-mobile-expanded .controls :is(
+    .at-picker,
+    .controls-slash-picker,
+    .controls-alias-picker,
+    .controls-machine-picker,
+    .controls-task-pair-picker,
+    .controls-cloud-doc-picker
+  ) {
+    position: fixed !important;
+    top: calc(var(--vvh, var(--imcodes-ui-dvh)) - 54px) !important;
+    bottom: auto !important;
+    left: 18px !important;
+    right: 18px !important;
+    width: auto !important;
+    box-sizing: border-box !important;
+    transform: translateY(-100%) !important;
+    max-height: min(280px, max(96px, calc(var(--vvh, var(--imcodes-ui-dvh)) - var(--sat, 0px) - 106px))) !important;
+    overflow-y: auto !important;
+    z-index: calc(var(--mobile-fullscreen-window-z) + 10) !important;
+  }
   .btn-voice-embedded:hover,
   .btn-voice-embedded:active,
   .btn-paste-embedded:hover,

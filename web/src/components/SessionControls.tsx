@@ -134,12 +134,14 @@ import {
 } from '../util/machine-trigger.js';
 import {
   MACHINE_IDENTITY_UNAVAILABLE,
+  buildMachineComposerReference,
   convertRemoteDesktopCitationsToComposerReferences,
 } from '@shared/machine-reference.js';
 import type { MachineListItem } from '../api/machines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import { openRemoteDesktopWindow } from '../remote-desktop-window.js';
-import { parseAliasMarkers } from '@shared/alias-types.js';
+import { buildAliasMarker, parseAliasMarkers } from '@shared/alias-types.js';
+import { formatCloudDocCitation } from '@shared/cloud-docs.js';
 import { filterTaskPairReferences, matchTaskPairReferenceTrigger, openTaskPairReferences, replaceTaskPairReferenceTrigger, taskPairReferenceStatusKey, type TaskPairReference } from '../util/task-pair-reference.js';
 import {
   filterCloudDocReferences,
@@ -2166,6 +2168,14 @@ function dataTransferHasFiles(dataTransfer: DataTransfer | null | undefined): bo
   } catch {
     return false;
   }
+}
+
+type InlinePickerOwner = 'at' | 'alias' | 'machine' | 'cloud_doc' | 'task_pair' | 'quick';
+
+interface SavedPickerSelection {
+  owner: InlinePickerOwner;
+  start: number;
+  end: number;
 }
 
 function appendComposerNewline(parts: string[]): void {
@@ -4429,17 +4439,34 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const agentSkillsLoading = Boolean(agentSkillsContextKey)
     && (agentSkillsLoadingState.contextKey !== agentSkillsContextKey || agentSkillsLoadingState.loading);
   const agentSkillsReqGenRef = useRef(0);
+  const buttonPickerSelectionRef = useRef<SavedPickerSelection | null>(null);
+  const clearButtonPickerSelection = useCallback((owner?: InlinePickerOwner) => {
+    if (!owner || buttonPickerSelectionRef.current?.owner === owner) {
+      buttonPickerSelectionRef.current = null;
+    }
+  }, []);
+  const getButtonPickerSelection = useCallback((owner: InlinePickerOwner): SavedPickerSelection | null => (
+    buttonPickerSelectionRef.current?.owner === owner ? buttonPickerSelectionRef.current : null
+  ), []);
+  const consumeButtonPickerSelection = useCallback((owner: InlinePickerOwner): SavedPickerSelection | null => {
+    const saved = buttonPickerSelectionRef.current;
+    if (!saved || saved.owner !== owner) return null;
+    buttonPickerSelectionRef.current = null;
+    return saved;
+  }, []);
   const closeQuickSuggestions = useCallback(() => {
+    clearButtonPickerSelection('quick');
     setQuickSuggestionKind(null);
     setQuickSuggestionQuery('');
     setQuickSuggestionHighlightIdx(0);
-  }, []);
+  }, [clearButtonPickerSelection]);
   useEffect(() => {
     const onSnapshot = (event: Event) => {
       const detail = (event as CustomEvent).detail;
       if (detail?.authoritative === false) return;
       if (detail?.scopeReset || detail?.authorityUnavailable) {
         setTaskPairReferences([]);
+        clearButtonPickerSelection('task_pair');
         setTaskPairPickerOpen(false);
         setTaskPairQuery('');
         return;
@@ -4449,12 +4476,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
     window.addEventListener('supervision:task-pairs', onSnapshot);
     return () => window.removeEventListener('supervision:task-pairs', onSnapshot);
-  }, [serverId]);
+  }, [clearButtonPickerSelection, serverId]);
   useEffect(() => {
     setTaskPairReferences(currentTaskPairReferences());
+    clearButtonPickerSelection();
     setTaskPairPickerOpen(false);
     setTaskPairQuery('');
-  }, [serverId, activeSession?.name]);
+  }, [serverId, activeSession?.name, clearButtonPickerSelection]);
   const filteredTaskPairReferences = useMemo(
     () => filterTaskPairReferences(taskPairReferences, taskPairQuery),
     [taskPairReferences, taskPairQuery],
@@ -4492,6 +4520,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     cloudDocImeCommitAtRef.current = 0;
     setCloudDocPickerOpen(false);
     setCloudDocQuery('');
+    clearButtonPickerSelection('cloud_doc');
     setCloudDocItems((prev) => (prev.length === 0 ? prev : []));
     setCloudDocLoading(false);
     setCloudDocError(null);
@@ -5097,10 +5126,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setPendingLocalNodeActivation((prev) => (prev?.mode === 'inline' ? null : prev));
   }, []);
   const dismissInlineMachinePicker = useCallback(() => {
+    clearButtonPickerSelection('machine');
     setMachinePickerOpen(false);
     setMachineQuery('');
     invalidateInlineMachineIntent();
-  }, [invalidateInlineMachineIntent]);
+  }, [clearButtonPickerSelection, invalidateInlineMachineIntent]);
   const invalidatePendingLocalNodeActivation = useCallback(() => {
     localNodeActivationEpochRef.current += 1;
     invalidateInlineMachineIntent();
@@ -7610,24 +7640,83 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     syncMobileComposerMetrics();
   }, [dismissInlineMachinePicker, focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
 
+  const applyButtonPickerInsertion = useCallback((
+    rawSnippet: string,
+    saved: SavedPickerSelection,
+    opts?: { trailingSpace?: boolean | 'if_after'; syncHistory?: boolean },
+  ): string => {
+    const el = divRef.current;
+    const current = el ? readComposerElementText(el) : '';
+    const start = Math.min(Math.max(0, saved.start), current.length);
+    const end = Math.min(Math.max(start, saved.end), current.length);
+    const before = current.slice(0, start);
+    const after = current.slice(end);
+    const leadSpace = before && !/\s$/.test(before) ? ' ' : '';
+    const afterStartsWithSpace = after.length > 0 && /^\s/.test(after);
+    const trailingSpaceMode = opts?.trailingSpace ?? true;
+    const tailSpace = trailingSpaceMode === 'if_after'
+      ? (after.length > 0 && !afterStartsWithSpace ? ' ' : '')
+      : (trailingSpaceMode && !afterStartsWithSpace ? ' ' : '');
+    const inserted = `${leadSpace}${rawSnippet}${tailSpace}`;
+    const nextText = `${before}${inserted}${after}`;
+    const caretOffset = before.length + inserted.length;
+    if (el) {
+      writeComposerManualText(el, nextText);
+      focusComposerForTyping();
+      setComposerCaretOffset(el, caretOffset);
+    }
+    if (!nextText.trim()) setInlineVoiceExpanded(false);
+    setHasText(!!nextText.trim());
+    publishComposerText(nextText);
+    syncMobileComposerMetrics();
+    if (opts?.syncHistory) {
+      const activeHistory = getNavigableHistory(
+        quickData.data,
+        activeSessionIncognito ? undefined : activeSession?.name,
+      );
+      syncHistoryEditOrDraft(nextText, activeHistory);
+    }
+    return nextText;
+  }, [
+    activeSession?.name,
+    activeSessionIncognito,
+    focusComposerForTyping,
+    publishComposerText,
+    quickData.data,
+    syncHistoryEditOrDraft,
+    syncMobileComposerMetrics,
+    writeComposerManualText,
+  ]);
+
   const selectQuickSuggestion = (value: string) => {
+    const savedButtonSelection = getButtonPickerSelection('quick');
     const activeHistory = getNavigableHistory(
       quickData.data,
       activeSessionIncognito ? undefined : activeSession?.name,
     );
     if (quickSuggestionKind === 'command' && value.toLocaleLowerCase() === SESSION_MODEL_COMMAND) {
-      const nextValue = `${SESSION_MODEL_COMMAND} `;
       setQuickSuggestionKind('model');
       setQuickSuggestionQuery('');
       setQuickSuggestionHighlightIdx(0);
-      fillInput(nextValue);
-      syncHistoryEditOrDraft(nextValue, activeHistory);
+      if (!savedButtonSelection) {
+        const nextValue = `${SESSION_MODEL_COMMAND} `;
+        fillInput(nextValue);
+        syncHistoryEditOrDraft(nextValue, activeHistory);
+      }
       if (supportsDynamicTransportModels(activeSession?.agentType)) {
         dynamicTransportModels.refresh();
       }
       return;
     }
     const nextValue = quickSuggestionKind === 'model' ? `${SESSION_MODEL_COMMAND} ${value}` : value;
+    if (savedButtonSelection) {
+      consumeButtonPickerSelection('quick');
+      setQuickSuggestionKind(null);
+      setQuickSuggestionQuery('');
+      setQuickSuggestionHighlightIdx(0);
+      applyButtonPickerInsertion(nextValue, savedButtonSelection, { trailingSpace: 'if_after', syncHistory: true });
+      return;
+    }
     setQuickSuggestionKind(null);
     setQuickSuggestionQuery('');
     fillInput(nextValue);
@@ -7712,9 +7801,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [mountedSkillsContextKey]);
 
   const selectSkillSuggestion = useCallback((skill: AgentSkillEntry) => {
+    const savedButtonSelection = consumeButtonPickerSelection('quick');
+    if (savedButtonSelection) {
+      applyButtonPickerInsertion(buildAgentSkillMarker(skill, agentSkills), savedButtonSelection);
+      closeQuickSuggestions();
+      return;
+    }
     insertSkillMarker(skill, { stripTrailingTrigger: true });
     closeQuickSuggestions();
-  }, [closeQuickSuggestions, insertSkillMarker]);
+  }, [agentSkills, applyButtonPickerInsertion, closeQuickSuggestions, consumeButtonPickerSelection, insertSkillMarker]);
 
   const appendToInput = (paths: string[]) => {
     if (!paths.length) return;
@@ -7741,8 +7836,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
    * before the inserted marker. Used by both the inline picker and the
    * `@别名` category.
    */
-  const insertAliasMarker = useCallback((name: string) => {
+  const insertAliasMarker = useCallback((name: string, savedButtonSelection?: SavedPickerSelection | null) => {
     invalidateInlineMachineIntent();
+    if (savedButtonSelection) {
+      applyButtonPickerInsertion(buildAliasMarker(name), savedButtonSelection);
+      return;
+    }
     const el = divRef.current;
     if (el) {
       const current = readComposerElementText(el);
@@ -7758,19 +7857,27 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
-  }, [focusComposerForTyping, invalidateInlineMachineIntent, publishComposerText, syncMobileComposerMetrics]);
+  }, [applyButtonPickerInsertion, focusComposerForTyping, invalidateInlineMachineIntent, publishComposerText, syncMobileComposerMetrics]);
 
-  const insertTaskPairReference = useCallback((title: string) => {
+  const insertTaskPairReference = useCallback((title: string, savedButtonSelection?: SavedPickerSelection | null) => {
+    if (savedButtonSelection) {
+      applyButtonPickerInsertion(`%${title}`, savedButtonSelection);
+      return;
+    }
     const el = divRef.current;
     const current = el ? readComposerElementText(el) : '';
     fillInput(replaceTaskPairReferenceTrigger(current, title));
-  }, [fillInput]);
+  }, [applyButtonPickerInsertion, fillInput]);
 
-  const insertCloudDocReference = useCallback((doc: { id: string; name: string }) => {
+  const insertCloudDocReference = useCallback((doc: { id: string; name: string }, savedButtonSelection?: SavedPickerSelection | null) => {
+    if (savedButtonSelection) {
+      applyButtonPickerInsertion(formatCloudDocCitation(doc.name, doc.id), savedButtonSelection);
+      return;
+    }
     const el = divRef.current;
     const current = el ? readComposerElementText(el) : '';
     fillInput(replaceInlineCloudDocTrigger(current, doc));
-  }, [fillInput]);
+  }, [applyButtonPickerInsertion, fillInput]);
 
   /**
    * Insert a `^^(nodeId)-(displayName)` machine reference at the caret via the
@@ -7781,7 +7888,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
    * stray `^dep` before the inserted marker. Used by both the inline picker and
    * the `@machine` category.
    */
-  const applyComposerMachineInsert = useCallback((nodeId: string, displayName: string) => {
+  const applyComposerMachineInsert = useCallback((nodeId: string, displayName: string, savedButtonSelection?: SavedPickerSelection | null) => {
+    if (savedButtonSelection) {
+      applyButtonPickerInsertion(buildMachineComposerReference(nodeId, displayName), savedButtonSelection);
+      return;
+    }
     const el = divRef.current;
     if (el) {
       const current = readComposerElementText(el);
@@ -7797,14 +7908,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
-  }, [focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
+  }, [applyButtonPickerInsertion, focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
 
-  const insertMachineMarker = useCallback((nodeId: string, displayName: string) => {
+  const insertMachineMarker = useCallback((nodeId: string, displayName: string, savedButtonSelection?: SavedPickerSelection | null) => {
     invalidatePendingLocalNodeActivation();
-    applyComposerMachineInsert(nodeId, displayName);
+    applyComposerMachineInsert(nodeId, displayName, savedButtonSelection);
   }, [applyComposerMachineInsert, invalidatePendingLocalNodeActivation]);
 
-  const insertAgentHostLabel = useCallback((agentHostName: string) => {
+  const insertAgentHostLabel = useCallback((agentHostName: string, savedButtonSelection?: SavedPickerSelection | null) => {
+    invalidatePendingLocalNodeActivation();
+    if (savedButtonSelection) {
+      applyButtonPickerInsertion(t('target_machine.agent_host_insert', { name: agentHostName }), savedButtonSelection);
+      return;
+    }
     const el = divRef.current;
     if (el) {
       const current = readComposerElementText(el);
@@ -7812,13 +7928,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
-    invalidatePendingLocalNodeActivation();
     insertPlainTextAtCaret(t('target_machine.agent_host_insert', { name: agentHostName }));
     const nextText = el ? readComposerElementText(el) : '';
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
-  }, [focusComposerForTyping, invalidatePendingLocalNodeActivation, publishComposerText, syncMobileComposerMetrics, t]);
+  }, [applyButtonPickerInsertion, focusComposerForTyping, invalidatePendingLocalNodeActivation, publishComposerText, syncMobileComposerMetrics, t]);
 
   const handleOpenMachineRemoteDesktop = useCallback((machine: MachineListItem) => {
     if (!canOpenRemoteDesktopMachine(machine)) return;
@@ -8060,15 +8175,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ? t('target_machine.this_computer_agent_node')
         : t('target_machine.agent_node');
     if (entry.nodeId) {
+      const savedButtonSelection = consumeButtonPickerSelection('machine');
       setMachinePickerOpen(false);
       setMachineQuery('');
-      insertMachineMarker(entry.nodeId, entry.displayName || label);
+      insertMachineMarker(entry.nodeId, entry.displayName || label, savedButtonSelection);
       return true;
     }
     if ((isAgent || isMerged) && entry.agentServerName) {
+      const savedButtonSelection = consumeButtonPickerSelection('machine');
       setMachinePickerOpen(false);
       setMachineQuery('');
-      insertAgentHostLabel(entry.agentServerName);
+      insertAgentHostLabel(entry.agentServerName, savedButtonSelection);
       return true;
     }
     if (entry.kind === 'this_computer' && (entry.needsInstall || entry.canRebindToCurrentServer)) {
@@ -8076,7 +8193,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return true;
     }
     return false;
-  }, [handleEnableThisComputer, insertAgentHostLabel, insertMachineMarker, t]);
+  }, [consumeButtonPickerSelection, handleEnableThisComputer, insertAgentHostLabel, insertMachineMarker, t]);
 
   const toComposerReference = useCallback((path: string) => {
     const cwd = activeSession?.projectDir;
@@ -12535,6 +12652,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        clearButtonPickerSelection('quick');
         setQuickSuggestionKind(null);
         setQuickSuggestionQuery('');
         return;
@@ -12567,6 +12685,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       )) {
         // A fully typed command keeps the established one-Enter send behavior.
         // Only incomplete queries (or Tab) are claimed as autocomplete picks.
+        clearButtonPickerSelection('quick');
         setQuickSuggestionKind(null);
         setQuickSuggestionQuery('');
       } else if ((e.key === 'Tab' || e.key === 'Enter') && quickSuggestions.length > 0) {
@@ -12588,6 +12707,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        clearButtonPickerSelection('alias');
         setAliasPickerOpen(false);
         setAliasQuery('');
         return;
@@ -12596,11 +12716,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         e.preventDefault();
         e.stopPropagation();
         const chosen = aliasFiltered[activeAliasIndex];
+        const savedButtonSelection = consumeButtonPickerSelection('alias');
         setAliasPickerOpen(false);
         setAliasQuery('');
         aliasJustClosedRef.current = true;
         setTimeout(() => { aliasJustClosedRef.current = false; }, 150);
-        if (chosen) insertAliasMarker(chosen.name);
+        if (chosen) insertAliasMarker(chosen.name, savedButtonSelection);
         return;
       }
     }
@@ -12636,9 +12757,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           if (pinnedEntry) activateInlinePinnedEntry(pinnedEntry);
         } else {
           const chosen = visibleMachines[activeMachineIndex - inlinePinnedCount]?.machine;
+          const savedButtonSelection = consumeButtonPickerSelection('machine');
           setMachinePickerOpen(false);
           setMachineQuery('');
-          if (chosen?.nodeId) insertMachineMarker(chosen.nodeId, chosen.displayName);
+          if (chosen?.nodeId) insertMachineMarker(chosen.nodeId, chosen.displayName, savedButtonSelection);
         }
         return;
       }
@@ -12649,6 +12771,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        clearButtonPickerSelection('task_pair');
         setTaskPairPickerOpen(false);
         setTaskPairQuery('');
         return;
@@ -12657,11 +12780,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         e.preventDefault();
         e.stopPropagation();
         const chosen = filteredTaskPairReferences[activeTaskPairIndex];
+        const savedButtonSelection = consumeButtonPickerSelection('task_pair');
         setTaskPairPickerOpen(false);
         setTaskPairQuery('');
         taskPairJustClosedRef.current = true;
         setTimeout(() => { taskPairJustClosedRef.current = false; }, 150);
-        if (chosen) insertTaskPairReference(chosen.title);
+        if (chosen) insertTaskPairReference(chosen.title, savedButtonSelection);
         return;
       }
     }
@@ -12695,16 +12819,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         e.preventDefault();
         e.stopPropagation();
         const chosen = filteredCloudDocs[activeCloudDocIndex];
+        const savedButtonSelection = consumeButtonPickerSelection('cloud_doc');
         closeCloudDocPicker(true);
-        if (chosen) insertCloudDocReference(chosen);
+        if (chosen) insertCloudDocReference(chosen, savedButtonSelection);
         return;
       }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         e.stopPropagation();
         const chosen = filteredCloudDocs[activeCloudDocIndex];
+        const savedButtonSelection = consumeButtonPickerSelection('cloud_doc');
         closeCloudDocPicker(true);
-        if (chosen) insertCloudDocReference(chosen);
+        if (chosen) insertCloudDocReference(chosen, savedButtonSelection);
         return;
       }
     }
@@ -14783,13 +14909,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     || hasAnyInlinePickerOpen
   );
 
-  const closeAllInlinePickers = useCallback((except?: 'at' | 'alias' | 'machine' | 'cloud_doc' | 'task_pair' | 'quick') => {
+  const closeAllInlinePickers = useCallback((except?: InlinePickerOwner) => {
     if (except !== 'at') {
+      clearButtonPickerSelection('at');
       setAtPickerOpen(false);
       setAtPickerStage('choose');
       setAtQuery('');
     }
     if (except !== 'alias') {
+      clearButtonPickerSelection('alias');
       setAliasPickerOpen(false);
       setAliasQuery('');
     }
@@ -14800,27 +14928,33 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       closeCloudDocPicker(true);
     }
     if (except !== 'task_pair') {
+      clearButtonPickerSelection('task_pair');
       setTaskPairPickerOpen(false);
       setTaskPairQuery('');
     }
     if (except !== 'quick') {
       closeQuickSuggestions();
     }
-  }, [closeCloudDocPicker, closeQuickSuggestions, dismissInlineMachinePicker]);
+  }, [clearButtonPickerSelection, closeCloudDocPicker, closeQuickSuggestions, dismissInlineMachinePicker]);
 
   const handleQuickTriggerClick = useCallback((trigger: 'at' | 'alias' | 'skill' | 'cloud_doc' | 'machine' | 'task_pair' | 'phrase' | 'command') => {
     if (!activeSession || inputDisabledRef.current) return;
-    if (!composerFocusedRef.current && divRef.current) {
+    const el = divRef.current;
+    const fallbackEnd = el ? readComposerElementText(el).length : 0;
+    const savedOffsets = (el ? getComposerSelectionOffsets(el) : null) ?? { start: fallbackEnd, end: fallbackEnd };
+    if (!composerFocusedRef.current && el) {
       focusComposerForTyping();
     }
     if (trigger === 'at') {
       if (atPickerOpen) {
+        clearButtonPickerSelection('at');
         setAtPickerOpen(false);
         setAtPickerStage('choose');
         setAtQuery('');
         return;
       }
       closeAllInlinePickers('at');
+      buttonPickerSelectionRef.current = { owner: 'at', ...savedOffsets };
       setAtPickerStage('choose');
       setAtQuery('');
       setAtPickerOpen(true);
@@ -14828,11 +14962,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     if (trigger === 'alias') {
       if (aliasPickerOpen) {
+        clearButtonPickerSelection('alias');
         setAliasPickerOpen(false);
         setAliasQuery('');
         return;
       }
       closeAllInlinePickers('alias');
+      buttonPickerSelectionRef.current = { owner: 'alias', ...savedOffsets };
       setAliasQuery('');
       setAliasHighlightIdx(0);
       setAliasPickerOpen(true);
@@ -14844,6 +14980,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return;
       }
       closeAllInlinePickers('machine');
+      buttonPickerSelectionRef.current = { owner: 'machine', ...savedOffsets };
       setMachineQuery('');
       setMachineHighlightIdx(0);
       setMachinePickerOpen(true);
@@ -14855,6 +14992,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return;
       }
       closeAllInlinePickers('cloud_doc');
+      buttonPickerSelectionRef.current = { owner: 'cloud_doc', ...savedOffsets };
       setCloudDocQuery('');
       setCloudDocHighlightIdx(0);
       setCloudDocPickerOpen(true);
@@ -14862,11 +15000,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     if (trigger === 'task_pair') {
       if (taskPairPickerOpen) {
+        clearButtonPickerSelection('task_pair');
         setTaskPairPickerOpen(false);
         setTaskPairQuery('');
         return;
       }
       closeAllInlinePickers('task_pair');
+      buttonPickerSelectionRef.current = { owner: 'task_pair', ...savedOffsets };
       setTaskPairQuery('');
       setTaskPairHighlightIdx(0);
       setTaskPairPickerOpen(true);
@@ -14878,6 +15018,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return;
       }
       closeAllInlinePickers('quick');
+      buttonPickerSelectionRef.current = { owner: 'quick', ...savedOffsets };
       setQuickSuggestionKind('skill');
       setQuickSuggestionQuery('');
       setQuickSuggestionHighlightIdx(0);
@@ -14889,6 +15030,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return;
       }
       closeAllInlinePickers('quick');
+      buttonPickerSelectionRef.current = { owner: 'quick', ...savedOffsets };
       setQuickSuggestionKind('phrase');
       setQuickSuggestionQuery('');
       setQuickSuggestionHighlightIdx(0);
@@ -14899,6 +15041,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     closeAllInlinePickers('quick');
+    buttonPickerSelectionRef.current = { owner: 'quick', ...savedOffsets };
     setQuickSuggestionKind('command');
     setQuickSuggestionQuery('');
     setQuickSuggestionHighlightIdx(0);
@@ -14906,6 +15049,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     activeSession,
     aliasPickerOpen,
     atPickerOpen,
+    clearButtonPickerSelection,
     closeAllInlinePickers,
     closeCloudDocPicker,
     closeQuickSuggestions,
@@ -14916,10 +15060,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     quickSuggestionKind,
     taskPairPickerOpen,
   ]);
-
-  const appendSpaceBeforeInsert = (before: string): string => (
-    before && !/\s$/.test(before) ? `${before} ` : before
-  );
 
   const controlsClassName = `controls${isMobileLayout && mobileComposerMultiline ? ' controls-mobile-multiline' : ''}${mobileComposerDualRow ? ' controls-mobile-dual-row' : ''}`;
 
@@ -16997,31 +17137,38 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               : (activeSession.projectDir ?? '')}
             sessionName={isShareScopedSession ? activeSession.name : undefined}
             onSelectFile={(path) => {
-              const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = appendSpaceBeforeInsert(text.replace(TRAILING_AT_TRIGGER_RE, ''));
-              const nextText = `${before}@${path} `;
-              writeComposerManualText(divRef.current!, nextText);
+              const savedButtonSelection = consumeButtonPickerSelection('at');
+              let nextText: string;
+              if (savedButtonSelection) {
+                nextText = applyButtonPickerInsertion(`@${path}`, savedButtonSelection);
+              } else {
+                const text = divRef.current ? readComposerElementText(divRef.current) : '';
+                const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+                nextText = `${before}@${path} `;
+                writeComposerManualText(divRef.current!, nextText);
+                setHasText(true);
+                // Move cursor to end
+                try {
+                  const sel = window.getSelection();
+                  const range = document.createRange();
+                  range.selectNodeContents(divRef.current!);
+                  range.collapse(false);
+                  sel?.removeAllRanges();
+                  sel?.addRange(range);
+                } catch { /* jsdom lacks Selection API */ }
+              }
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
               setAtPickerOpen(false);
               setAtPickerStage('choose');
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
-              setHasText(true);
-              // Move cursor to end
-              try {
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(divRef.current!);
-                range.collapse(false);
-                sel?.removeAllRanges();
-                sel?.addRange(range);
-              } catch { /* jsdom lacks Selection API */ }
             }}
             onSelectDelegateAgent={(session) => {
+              const savedButtonSelection = consumeButtonPickerSelection('at');
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
-              if (divRef.current) writeComposerManualText(divRef.current, before);
+              const before = savedButtonSelection ? text : text.replace(TRAILING_AT_TRIGGER_RE, '');
+              if (!savedButtonSelection && divRef.current) writeComposerManualText(divRef.current, before);
               setPendingDelegateTarget({ session, label: buildDelegateLabel(session) });
               pendingAtTargetsRef.current = [];
               pendingConfigOverrideRef.current = null;
@@ -17032,23 +17179,44 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
               setHasText(!!before.trim());
-              try {
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(divRef.current!);
-                range.collapse(false);
-                sel?.removeAllRanges();
-                sel?.addRange(range);
-              } catch { /* jsdom lacks Selection API */ }
+              if (savedButtonSelection) {
+                focusComposerForTyping();
+                if (divRef.current) setComposerCaretOffset(divRef.current, savedButtonSelection.end);
+              } else {
+                try {
+                  const sel = window.getSelection();
+                  const range = document.createRange();
+                  range.selectNodeContents(divRef.current!);
+                  range.collapse(false);
+                  sel?.removeAllRanges();
+                  sel?.addRange(range);
+                } catch { /* jsdom lacks Selection API */ }
+              }
             }}
             onSelectAgent={(session, mode) => {
+              const savedButtonSelection = consumeButtonPickerSelection('at');
               setPendingDelegateTarget(null);
-              const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = appendSpaceBeforeInsert(text.replace(TRAILING_AT_TRIGGER_RE, ''));
               // Show short @@label in input (double-@ = P2P, single-@ = file ref)
               const label = buildAgentLabel(session, mode);
-              const nextText = `${before}${label} `;
-              writeComposerManualText(divRef.current!, nextText);
+              let nextText: string;
+              if (savedButtonSelection) {
+                nextText = applyButtonPickerInsertion(label, savedButtonSelection);
+              } else {
+                const text = divRef.current ? readComposerElementText(divRef.current) : '';
+                const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+                nextText = `${before}${label} `;
+                writeComposerManualText(divRef.current!, nextText);
+                setHasText(true);
+                // Move cursor to end
+                try {
+                  const sel = window.getSelection();
+                  const range = document.createRange();
+                  range.selectNodeContents(divRef.current!);
+                  range.collapse(false);
+                  sel?.removeAllRanges();
+                  sel?.addRange(range);
+                } catch { /* jsdom lacks Selection API */ }
+              }
               pendingAtTargetsRef.current.push({ session, mode, label });
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
@@ -17056,26 +17224,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               setAtPickerStage('choose');
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
-              setHasText(true);
-              // Move cursor to end
-              try {
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(divRef.current!);
-                range.collapse(false);
-                sel?.removeAllRanges();
-                sel?.addRange(range);
-              } catch { /* jsdom lacks Selection API */ }
             }}
             onSelectAllConfig={(config, rounds, modeOverride) => {
+              const savedButtonSelection = consumeButtonPickerSelection('at');
               setPendingDelegateTarget(null);
               // Show @@all(config) — daemon expands per config. Store custom rounds + config override.
-              const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = appendSpaceBeforeInsert(text.replace(TRAILING_AT_TRIGGER_RE, ''));
               const labelMode = modeOverride === 'config' ? 'config' : modeOverride;
               const label = rounds > 1 ? `@@all(${labelMode} ×${rounds})` : `@@all(${labelMode})`;
-              const nextText = `${before}${label} `;
-              writeComposerManualText(divRef.current!, nextText);
+              let nextText: string;
+              if (savedButtonSelection) {
+                nextText = applyButtonPickerInsertion(label, savedButtonSelection);
+              } else {
+                const text = divRef.current ? readComposerElementText(divRef.current) : '';
+                const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+                nextText = `${before}${label} `;
+                writeComposerManualText(divRef.current!, nextText);
+                setHasText(true);
+                try {
+                  const sel = window.getSelection();
+                  const range = document.createRange();
+                  range.selectNodeContents(divRef.current!);
+                  range.collapse(false);
+                  sel?.removeAllRanges();
+                  sel?.addRange(range);
+                } catch { /* jsdom lacks Selection API */ }
+              }
               pendingAtTargetsRef.current.push({ session: '__all__', mode: 'config', label });
               // Store custom config + rounds for handleSend
               pendingConfigOverrideRef.current = { config, rounds, modeOverride };
@@ -17085,24 +17258,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               setAtPickerStage('choose');
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
-              setHasText(true);
-              try {
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(divRef.current!);
-                range.collapse(false);
-                sel?.removeAllRanges();
-                sel?.addRange(range);
-              } catch { /* jsdom lacks Selection API */ }
             }}
             onLaunchTeam={(modeKey, rounds) => {
+              const savedButtonSelection = consumeButtonPickerSelection('at');
               // From the @ picker → TEAM stage: strip the @, close the picker,
               // and launch the discussion directly (reuses the member-gated
               // combo launcher with the chosen round count).
-              const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
-              if (divRef.current) writeComposerManualText(divRef.current, before);
-              setHasText(before.trim().length > 0);
+              if (!savedButtonSelection) {
+                const text = divRef.current ? readComposerElementText(divRef.current) : '';
+                const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+                if (divRef.current) writeComposerManualText(divRef.current, before);
+                setHasText(before.trim().length > 0);
+              }
               setAtPickerOpen(false);
               setAtPickerStage('choose');
               atJustClosedRef.current = true;
@@ -17110,70 +17277,82 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               handleDirectComboSelect(modeKey, rounds);
             }}
             onSelectAlias={(name) => {
-              // @别名 → strip the trailing `@query` fragment, then insert the
-              // `;;(name)` marker via the shared value-secret helper.
-              const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
-              if (divRef.current) writeComposerManualText(divRef.current, before);
-              try {
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(divRef.current!);
-                range.collapse(false);
-                sel?.removeAllRanges();
-                sel?.addRange(range);
-              } catch { /* jsdom lacks Selection API */ }
+              const savedButtonSelection = consumeButtonPickerSelection('at');
+              if (!savedButtonSelection) {
+                // @别名 → strip the trailing `@query` fragment, then insert the
+                // `;;(name)` marker via the shared value-secret helper.
+                const text = divRef.current ? readComposerElementText(divRef.current) : '';
+                const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+                if (divRef.current) writeComposerManualText(divRef.current, before);
+                try {
+                  const sel = window.getSelection();
+                  const range = document.createRange();
+                  range.selectNodeContents(divRef.current!);
+                  range.collapse(false);
+                  sel?.removeAllRanges();
+                  sel?.addRange(range);
+                } catch { /* jsdom lacks Selection API */ }
+              }
               setAtPickerOpen(false);
               setAtPickerStage('choose');
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
-              insertAliasMarker(name);
+              insertAliasMarker(name, savedButtonSelection);
             }}
             onSelectMachine={(refName, displayName) => {
-              // @machine → strip the trailing `@query` fragment, then insert the
-              // stable marker plus its human-readable display note.
-              const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
-              if (divRef.current) writeComposerManualText(divRef.current, before);
-              try {
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(divRef.current!);
-                range.collapse(false);
-                sel?.removeAllRanges();
-                sel?.addRange(range);
-              } catch { /* jsdom lacks Selection API */ }
+              const savedButtonSelection = consumeButtonPickerSelection('at');
+              if (!savedButtonSelection) {
+                // @machine → strip the trailing `@query` fragment, then insert the
+                // stable marker plus its human-readable display note.
+                const text = divRef.current ? readComposerElementText(divRef.current) : '';
+                const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+                if (divRef.current) writeComposerManualText(divRef.current, before);
+                try {
+                  const sel = window.getSelection();
+                  const range = document.createRange();
+                  range.selectNodeContents(divRef.current!);
+                  range.collapse(false);
+                  sel?.removeAllRanges();
+                  sel?.addRange(range);
+                } catch { /* jsdom lacks Selection API */ }
+              }
               setAtPickerOpen(false);
               setAtPickerStage('choose');
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
-              insertMachineMarker(refName, displayName);
+              insertMachineMarker(refName, displayName, savedButtonSelection);
             }}
             onSelectSkill={(skill) => {
-              const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
-              const nextText = `${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill, agentSkills)} `;
-              if (divRef.current) writeComposerManualText(divRef.current, nextText);
+              const savedButtonSelection = consumeButtonPickerSelection('at');
+              let nextText: string;
+              if (savedButtonSelection) {
+                nextText = applyButtonPickerInsertion(buildAgentSkillMarker(skill, agentSkills), savedButtonSelection);
+              } else {
+                const text = divRef.current ? readComposerElementText(divRef.current) : '';
+                const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+                nextText = `${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill, agentSkills)} `;
+                if (divRef.current) writeComposerManualText(divRef.current, nextText);
+                setHasText(true);
+                publishComposerText(nextText);
+                try {
+                  const sel = window.getSelection();
+                  const range = document.createRange();
+                  range.selectNodeContents(divRef.current!);
+                  range.collapse(false);
+                  sel?.removeAllRanges();
+                  sel?.addRange(range);
+                } catch { /* jsdom lacks Selection API */ }
+              }
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
               setAtPickerOpen(false);
               setAtPickerStage('choose');
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
-              setHasText(true);
-              publishComposerText(nextText);
-              try {
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(divRef.current!);
-                range.collapse(false);
-                sel?.removeAllRanges();
-                sel?.addRange(range);
-              } catch { /* jsdom lacks Selection API */ }
             }}
             serverId={serverId}
             p2pConfig={p2pSavedConfig}
-            onClose={() => { setAtPickerOpen(false); setAtPickerStage('choose'); }}
+            onClose={() => { clearButtonPickerSelection('at'); setAtPickerOpen(false); setAtPickerStage('choose'); }}
             onStageChange={setAtPickerStage}
             visible={true}
           />
@@ -17281,9 +17460,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   // Use mousedown so selecting doesn't blur the composer first.
                   onMouseDown={(e) => {
                     e.preventDefault();
+                    const savedButtonSelection = consumeButtonPickerSelection('alias');
                     setAliasPickerOpen(false);
                     setAliasQuery('');
-                    insertAliasMarker(a.name);
+                    insertAliasMarker(a.name, savedButtonSelection);
                   }}
                   onMouseEnter={() => setAliasHighlightIdx(idx)}
                 >
@@ -17456,9 +17636,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     // Use mousedown so selecting doesn't blur the composer first.
                     onMouseDown={(e) => {
                       e.preventDefault();
+                      const savedButtonSelection = consumeButtonPickerSelection('machine');
                       setMachinePickerOpen(false);
                       setMachineQuery('');
-                      if (m.nodeId) insertMachineMarker(m.nodeId, m.displayName);
+                      if (m.nodeId) insertMachineMarker(m.nodeId, m.displayName, savedButtonSelection);
                     }}
                     onMouseEnter={() => setMachineHighlightIdx(itemIdx)}
                   >
@@ -17524,11 +17705,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   style={highlighted ? aliasPickerItemHighlightStyle : aliasPickerItemStyle}
                   onMouseDown={(event) => {
                     event.preventDefault();
+                    const savedButtonSelection = consumeButtonPickerSelection('task_pair');
                     setTaskPairPickerOpen(false);
                     setTaskPairQuery('');
                     taskPairJustClosedRef.current = true;
                     setTimeout(() => { taskPairJustClosedRef.current = false; }, 150);
-                    insertTaskPairReference(task.title);
+                    insertTaskPairReference(task.title, savedButtonSelection);
                   }}
                   onMouseEnter={() => setTaskPairHighlightIdx(idx)}
                 >
@@ -17582,8 +17764,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   style={highlighted ? aliasPickerItemHighlightStyle : aliasPickerItemStyle}
                   onMouseDown={(event) => {
                     event.preventDefault();
+                    const savedButtonSelection = consumeButtonPickerSelection('cloud_doc');
                     closeCloudDocPicker(true);
-                    insertCloudDocReference(doc);
+                    insertCloudDocReference(doc, savedButtonSelection);
                   }}
                   onMouseEnter={() => setCloudDocHighlightIdx(idx)}
                 >
@@ -17803,6 +17986,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               machinePasteSuppressRef.current = false;
               const cloudDocPasteSuppressed = cloudDocPasteSuppressRef.current;
               cloudDocPasteSuppressRef.current = false;
+              clearButtonPickerSelection();
 
               const closeCompetingPickersForCloudDoc = () => {
                 setAtPickerOpen(false);

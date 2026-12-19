@@ -4341,4 +4341,30 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\s+\.tab\.active:not\(\.brain\)\s+\.session-tab-seq\s*\{[^}]*background:\s*#b45309;/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab\.incognito\.active,[\s\S]*?border-style:\s*dashed;[\s\S]*?inset 0 -2\.5px 0 #6d28d9/);
   });
+
+  it('positions all inline pickers above the fullscreen expanded mobile composer within visual viewport bounds', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    const rule = mobileBlocks.match(/\.controls-wrapper-mobile-expanded\s+\.controls\s+:is\(\s*([\s\S]*?)\)\s*\{([^}]*)\}/);
+    expect(rule).not.toBeNull();
+    const selectors = rule![1];
+    const body = rule![2];
+    for (const cls of [
+      '.at-picker',
+      '.controls-slash-picker',
+      '.controls-alias-picker',
+      '.controls-machine-picker',
+      '.controls-task-pair-picker',
+      '.controls-cloud-doc-picker',
+    ]) {
+      expect(selectors).toContain(cls);
+    }
+    expect(body).toMatch(/position:\s*fixed\s*!important/);
+    expect(body).toMatch(/top:\s*calc\(var\(--vvh,\s*var\(--imcodes-ui-dvh\)\)\s*-\s*54px\)\s*!important/);
+    expect(body).toMatch(/transform:\s*translateY\(-100%\)\s*!important/);
+    expect(body).toMatch(/max-height:\s*min\(280px,[^;]*var\(--vvh,\s*var\(--imcodes-ui-dvh\)\)[^;]*var\(--sat,\s*0px\)[^;]*\)\s*!important/);
+    expect(body).toMatch(/overflow-y:\s*auto\s*!important/);
+    expect(body).toMatch(/z-index:\s*calc\(var\(--mobile-fullscreen-window-z\)\s*\+\s*10\)\s*!important/);
+  });
 });

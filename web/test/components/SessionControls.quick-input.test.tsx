@@ -33,7 +33,46 @@ vi.mock('../../src/components/VoiceInput.js', () => ({
 }));
 
 vi.mock('../../src/components/AtPicker.js', () => ({
-  AtPicker: (props: { visible?: boolean }) => (props.visible ? h('div', { class: 'at-picker', 'data-testid': 'mock-at-picker' }) : null),
+  AtPicker: (props: {
+    visible?: boolean;
+    onSelectFile?: (path: string) => void;
+    onSelectAgent?: (session: string, mode: string) => void;
+    onSelectAllConfig?: (config: unknown, rounds: number, modeOverride: string) => void;
+    onSelectAlias?: (name: string) => void;
+    onSelectMachine?: (nodeId: string, displayName: string) => void;
+    onSelectSkill?: (skill: { name: string; source?: string }) => void;
+    onSelectDelegateAgent?: (session: string) => void;
+    onClose?: () => void;
+  }) => (props.visible
+    ? h('div', { class: 'at-picker', 'data-testid': 'mock-at-picker' },
+      h('button', { type: 'button', 'data-mock-at-file': 'src/app.ts', onClick: () => props.onSelectFile?.('src/app.ts') }, 'file'),
+      h('button', { type: 'button', 'data-mock-at-agent': 'deck_w1', onClick: () => props.onSelectAgent?.('deck_w1', 'audit') }, 'agent'),
+      h('button', { type: 'button', 'data-mock-at-all': 'config', onClick: () => props.onSelectAllConfig?.({}, 2, 'audit') }, 'all'),
+      h('button', { type: 'button', 'data-mock-at-alias': 'deploy-key', onClick: () => props.onSelectAlias?.('deploy-key') }, 'alias'),
+      h('button', { type: 'button', 'data-mock-at-machine': '1000000001', onClick: () => props.onSelectMachine?.('1000000001', 'Online Node') }, 'machine'),
+      h('button', { type: 'button', 'data-mock-at-skill': 'review', onClick: () => props.onSelectSkill?.({ name: 'review' }) }, 'skill'),
+      h('button', { type: 'button', 'data-mock-at-delegate': 'deck_w2', onClick: () => props.onSelectDelegateAgent?.('deck_w2') }, 'delegate'),
+      h('button', { type: 'button', 'data-mock-at-close': 'true', onClick: () => props.onClose?.() }, 'close'),
+    )
+    : null),
+}));
+
+vi.mock('../../src/hooks/useAliases.js', () => ({
+  useAliases: (query = '') => {
+    const aliases = [{ name: 'deploy-key', description: 'Deploy secret', value: 'secret-val', createdAt: 1, updatedAt: 1 }];
+    const q = query.trim().toLowerCase();
+    return {
+      aliases,
+      filtered: q ? aliases.filter((a) => a.name.toLowerCase().includes(q) || (a.description ?? '').toLowerCase().includes(q)) : aliases,
+      loaded: true,
+      loading: false,
+      error: null,
+      stale: false,
+      refetch: vi.fn(),
+      create: vi.fn(),
+      remove: vi.fn(),
+    };
+  },
 }));
 
 vi.mock('../../src/components/P2pConfigPanel.js', () => ({
@@ -2018,6 +2057,267 @@ describe('mobile composer focus dual-row quick triggers', () => {
     expect(container.querySelector('.controls-mobile-dual-row')).toBeNull();
     expect(container.querySelector('.controls-composer-quick-triggers')).toBeNull();
     } finally {
+      unmount();
+    }
+  });
+
+  it('inserts all 8 button-opened triggers at caret or selected range, keeps /model intermediate draft intact, protects $100/emails, and preserves desktop typed @', async () => {
+    const apiMod = await import('../../src/api.js');
+    const apiFetchMock = vi.mocked(apiMod.apiFetch);
+    const listCloudDocsMock = vi.mocked(apiMod.listCloudDocsApi);
+    apiFetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/agent-skills')) {
+        return Promise.resolve({
+          skills: [{ name: 'review', description: 'Code review', source: 'project' }],
+        });
+      }
+      return Promise.resolve({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    });
+    listCloudDocsMock.mockResolvedValue({
+      docs: [{ id: 'cdoc_123', name: 'Spec.md', updatedAt: 100 }],
+    } as any);
+
+    const origExecCommand = document.execCommand;
+    (document as any).execCommand = vi.fn(() => false);
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    (window as any).__imcodesTaskPairSnapshot = {
+      serverId: 'srv-mobile-caret',
+      authoritative: true,
+      tasks: [{ taskId: 'tsk-caret', title: 'Fix mobile bar', pair: { status: 'working' } }],
+    };
+
+    const setDraftAndCaret = (el: HTMLDivElement, text: string, start: number, end = start) => {
+      el.textContent = text;
+      const node = el.firstChild as Text;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      // Do NOT fire input after setting selection — we want to simulate cursor move in existing draft.
+    };
+    const readCaret = (el: HTMLDivElement) => {
+      const sel = window.getSelection()!;
+      const r = sel.getRangeAt(0);
+      const pre = document.createRange();
+      pre.selectNodeContents(el);
+      pre.setEnd(r.startContainer, r.startOffset);
+      return pre.toString().length;
+    };
+    const clickTrigger = (toolbar: Element, key: string) => {
+      const btn = toolbar.querySelector<HTMLButtonElement>(`[data-quick-trigger="${key}"]`)!;
+      const md = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      btn.dispatchEvent(md);
+      expect(md.defaultPrevented).toBe(true);
+      fireEvent.click(btn);
+      return btn;
+    };
+
+    const ws = {
+      connected: true,
+      send: vi.fn(),
+      sendSessionCommand: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    const { container, unmount } = render(
+      <SessionControls
+        ws={ws}
+        connected
+        activeSession={makeSession({ name: 'sess-mobile-caret', agentType: 'claude-code-sdk', projectDir: '/repo' })}
+        quickData={withPhrases(['check errors'])}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-mobile-caret"
+      />,
+    );
+    try {
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+      const toolbar = container.querySelector('.controls-composer-quick-triggers')!;
+
+      // Load skills & Cloud Docs once before parameterized checks.
+      clickTrigger(toolbar, 'skill');
+      await waitFor(() => expect(container.querySelector('[data-skill-name="review"]')).toBeTruthy());
+      clickTrigger(toolbar, 'skill');
+      clickTrigger(toolbar, 'cloud_doc');
+      await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="cdoc_123"]')).toBeTruthy());
+      clickTrigger(toolbar, 'cloud_doc');
+
+      // Parameterized middle-of-draft insertion across all 8 triggers (plus @ sub-callbacks).
+      const cases: Array<{
+        name: string;
+        trigger: string;
+        select: () => void | Promise<void>;
+        expected: string;
+        expectedCaret: number;
+      }> = [
+        {
+          name: '@ file',
+          trigger: 'at',
+          select: () => fireEvent.click(container.querySelector('[data-mock-at-file="src/app.ts"]')!),
+          expected: 'Before @src/app.ts After',
+          expectedCaret: 'Before @src/app.ts '.length,
+        },
+        {
+          name: '@ agent',
+          trigger: 'at',
+          select: () => fireEvent.click(container.querySelector('[data-mock-at-agent="deck_w1"]')!),
+          expected: 'Before @@deck_w1(audit) After',
+          expectedCaret: 'Before @@deck_w1(audit) '.length,
+        },
+        {
+          name: '@ alias',
+          trigger: 'at',
+          select: () => fireEvent.click(container.querySelector('[data-mock-at-alias="deploy-key"]')!),
+          expected: 'Before ;;(deploy-key) After',
+          expectedCaret: 'Before ;;(deploy-key) '.length,
+        },
+        {
+          name: '@ machine',
+          trigger: 'at',
+          select: () => fireEvent.click(container.querySelector('[data-mock-at-machine="1000000001"]')!),
+          expected: 'Before ^^(1000000001)-(Online Node) After',
+          expectedCaret: 'Before ^^(1000000001)-(Online Node) '.length,
+        },
+        {
+          name: '@ skill',
+          trigger: 'at',
+          select: () => fireEvent.click(container.querySelector('[data-mock-at-skill="review"]')!),
+          expected: 'Before $$(review) After',
+          expectedCaret: 'Before $$(review) '.length,
+        },
+        {
+          name: '; alias',
+          trigger: 'alias',
+          select: () => fireEvent.mouseDown(container.querySelector('[data-alias-name="deploy-key"]')!),
+          expected: 'Before ;;(deploy-key) After',
+          expectedCaret: 'Before ;;(deploy-key) '.length,
+        },
+        {
+          name: '$ skill',
+          trigger: 'skill',
+          select: () => fireEvent.click(container.querySelector('[data-skill-name="review"]')!),
+          expected: 'Before $$(review@project) After',
+          expectedCaret: 'Before $$(review@project) '.length,
+        },
+        {
+          name: '& cloud doc',
+          trigger: 'cloud_doc',
+          select: async () => {
+            await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="cdoc_123"]')).toBeTruthy());
+            fireEvent.mouseDown(container.querySelector('[data-cloud-doc-id="cdoc_123"]')!);
+          },
+          expected: 'Before [CloudDoc: Spec.md | id=cdoc_123] After',
+          expectedCaret: 'Before [CloudDoc: Spec.md | id=cdoc_123] '.length,
+        },
+        {
+          name: '^ machine',
+          trigger: 'machine',
+          select: () => fireEvent.mouseDown(container.querySelector(`[data-machine-node-id="${CONTROLLED_NODE_ID_MIN}"]`)!),
+          expected: `Before ^^(1000000000)-(Online Node) After`,
+          expectedCaret: `Before ^^(1000000000)-(Online Node) `.length,
+        },
+        {
+          name: '% task pair',
+          trigger: 'task_pair',
+          select: () => fireEvent.mouseDown(container.querySelector('[data-task-pair-id="tsk-caret"]')!),
+          expected: 'Before %Fix mobile bar After',
+          expectedCaret: 'Before %Fix mobile bar '.length,
+        },
+        {
+          name: '# phrase',
+          trigger: 'phrase',
+          select: () => fireEvent.click(container.querySelector('[data-quick-phrase="check errors"]')!),
+          expected: 'Before check errors After',
+          expectedCaret: 'Before check errors '.length,
+        },
+        {
+          name: '/ command',
+          trigger: 'command',
+          select: () => fireEvent.click(container.querySelector('[data-slash-command="/compact"]')!),
+          expected: 'Before /compact After',
+          expectedCaret: 'Before /compact '.length,
+        },
+      ];
+
+      for (const tc of cases) {
+        setDraftAndCaret(input, 'Before After', 7);
+        clickTrigger(toolbar, tc.trigger);
+        await tc.select();
+        expect(input.textContent, tc.name).toBe(tc.expected);
+        expect(readCaret(input), `${tc.name} caret`).toBe(tc.expectedCaret);
+      }
+
+      // /model two-stage: intermediate selection keeps draft intact; cancel leaves zero intermediate text; final pick inserts at saved caret.
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('Before After');
+      expect(container.querySelector('[data-model-command="opus[1M]"]')).toBeTruthy();
+      clickTrigger(toolbar, 'command'); // cancel
+      expect(input.textContent).toBe('Before After');
+      expect(container.querySelector('.controls-slash-picker')).toBeNull();
+
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+      expect(input.textContent).toBe('Before /model opus[1M] After');
+      expect(readCaret(input)).toBe('Before /model opus[1M] '.length);
+
+      // Selected range replacement replaces ONLY the selected slice.
+      setDraftAndCaret(input, 'Before Mid After', 7, 10);
+      clickTrigger(toolbar, 'phrase');
+      fireEvent.click(container.querySelector('[data-quick-phrase="check errors"]')!);
+      expect(input.textContent).toBe('Before check errors After');
+
+      // Protects existing literal $100 and email addresses when opening triggers via button.
+      setDraftAndCaret(input, 'Budget $100', 11);
+      clickTrigger(toolbar, 'skill');
+      fireEvent.click(container.querySelector('[data-skill-name="review"]')!);
+      expect(input.textContent).toBe('Budget $100 $$(review@project) ');
+
+      setDraftAndCaret(input, 'Mail user@example.com', 21);
+      clickTrigger(toolbar, 'at');
+      fireEvent.click(container.querySelector('[data-mock-at-file="src/app.ts"]')!);
+      expect(input.textContent).toBe('Mail user@example.com @src/app.ts ');
+
+      // Button-opened @ delegate agent keeps draft untouched (does not strip unrelated user@example.com).
+      setDraftAndCaret(input, 'Mail user@example.com', 21);
+      clickTrigger(toolbar, 'at');
+      fireEvent.click(container.querySelector('[data-mock-at-delegate="deck_w2"]')!);
+      expect(input.textContent).toBe('Mail user@example.com');
+
+      // Switching to mobileComposerExpanded wraps composer + pickers inside .controls-wrapper-mobile-expanded.
+      Object.defineProperty(input, 'clientHeight', { configurable: true, value: 32 });
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, value: 44 });
+      input.textContent = 'Line 1\nLine 2\nLine 3';
+      fireEvent.input(input);
+      const expandBtn = container.querySelector<HTMLButtonElement>('.btn-input-expand-floating')!;
+      expect(expandBtn).toBeTruthy();
+      fireEvent.click(expandBtn);
+      expect(container.querySelector('.controls-wrapper-mobile-expanded')).toBeTruthy();
+      expect(container.querySelector('.controls-composer-mobile-expanded .controls-composer-quick-triggers')).toBeTruthy();
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(container.querySelector('.controls-composer-quick-triggers')!, 'task_pair');
+      const expandedPicker = container.querySelector('.controls-wrapper-mobile-expanded .controls .controls-task-pair-picker');
+      expect(expandedPicker).toBeTruthy();
+      fireEvent.mouseDown(expandedPicker!.querySelector('[data-task-pair-id="tsk-caret"]')!);
+      expect(input.textContent).toBe('Before %Fix mobile bar After');
+
+      // Collapse and verify desktop/typed @ does NOT unconditionally insert a space before @path.
+      fireEvent.click(container.querySelector('.controls-composer-backdrop')!);
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      input.textContent = 'foo@';
+      fireEvent.input(input);
+      expect(container.querySelector('.at-picker')).toBeTruthy();
+      fireEvent.click(container.querySelector('[data-mock-at-file="src/app.ts"]')!);
+      expect(input.textContent).toBe('foo@src/app.ts ');
+    } finally {
+      (document as any).execCommand = origExecCommand;
+      apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+      listCloudDocsMock.mockResolvedValue({ docs: [] } as any);
       unmount();
     }
   });
