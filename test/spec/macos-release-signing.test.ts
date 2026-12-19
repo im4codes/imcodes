@@ -1196,7 +1196,7 @@ describe('concurrent macOS signing keychain isolation', () => {
       };
 
       await Promise.all([runWorker('A'), runWorker('B')]);
-      const events = readFileSync(eventsPath, 'utf8')
+      const events = readFileSync(eventsPath).toString('utf8')
         .trim()
         .split('\n')
         .map((line) => JSON.parse(line) as { id: string; kind: string; ts: number });
@@ -1273,7 +1273,7 @@ describe('concurrent macOS signing keychain isolation', () => {
           pollIntervalMs: 15,
         }),
       ).toThrow(new RegExp(`Timed out waiting 80ms.*holder pid=${process.pid}`, 'u'));
-      expect(JSON.parse(readFileSync(join(lockDir, 'owner.json'), 'utf8')).token).toBe('live-token');
+      expect(JSON.parse(readFileSync(join(lockDir, 'owner.json')).toString('utf8')).token).toBe('live-token');
       rmSync(lockDir, { recursive: true, force: true });
 
       // Symlink lock path must fail loudly without removing target
@@ -1373,7 +1373,7 @@ describe('concurrent macOS signing keychain isolation', () => {
           lockTimeoutMs: 5000,
           lockPollIntervalMs: 10,
           runCommand: (_tool, args) => {
-            const list = JSON.parse(fs.readFileSync(searchListPath, 'utf8'));
+            const list = JSON.parse(fs.readFileSync(searchListPath).toString('utf8'));
             if (args[0] === 'delete-keychain') {
               fs.appendFileSync(eventsPath, JSON.stringify({
                 actor: 'A',
@@ -1415,7 +1415,7 @@ describe('concurrent macOS signing keychain isolation', () => {
           lockTimeoutMs: 5000,
           lockPollIntervalMs: 10,
           runCommand: (_tool, args) => {
-            const list = JSON.parse(fs.readFileSync(searchListPath, 'utf8'));
+            const list = JSON.parse(fs.readFileSync(searchListPath).toString('utf8'));
             if (args[0] === 'create-keychain') {
               fs.writeFileSync(bEntered, '1');
               fs.appendFileSync(eventsPath, JSON.stringify({ actor: 'B', kind: 'enter' }) + '\\n');
@@ -1474,7 +1474,7 @@ describe('concurrent macOS signing keychain isolation', () => {
 
       await Promise.all([waitForExit(procA, 'A'), waitForExit(procB, 'B')]);
 
-      const events = readFileSync(eventsPath, 'utf8')
+      const events = readFileSync(eventsPath).toString('utf8')
         .trim()
         .split('\n')
         .map((line) => JSON.parse(line) as { actor: string; kind: string; sawBActive?: boolean });
@@ -1485,7 +1485,7 @@ describe('concurrent macOS signing keychain isolation', () => {
         { actor: 'A', kind: 'exit' },
       ]);
       // Sibling keychain B and login keychain remain intact; A is gone.
-      expect(JSON.parse(readFileSync(searchListPath, 'utf8'))).toEqual([kcB, loginKeychain]);
+      expect(JSON.parse(readFileSync(searchListPath).toString('utf8'))).toEqual([kcB, loginKeychain]);
       expect(existsSync(kcA)).toBe(false);
       expect(existsSync(kcB)).toBe(true);
       expect(existsSync(lockDir)).toBe(false);
