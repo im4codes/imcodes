@@ -5520,5 +5520,221 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-active')).toBe('true');
       expect(window.location.hash).toBe('#/srv-2/deck_jdzs_brain');
     }, 20_000);
+
+    it('cancels a delayed cold launch session deep link resolving after explicit cross-server Workspace tab click while allowing newer appUrlOpen links', async () => {
+      nativeState.isNative = true;
+      nativeState.platform = 'ios';
+      nativeState.serverUrl = window.location.origin;
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            addListener: vi.fn(async (eventName: string, fn: (raw?: unknown) => void) => {
+              proEventListeners.set(eventName, fn);
+              return { remove: vi.fn(async () => { proEventListeners.delete(eventName); }) };
+            }),
+          },
+        },
+      };
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      const baseFetch = fetchMock.getMockImplementation();
+      let releaseSrv2Rest: (() => void) | null = null;
+      const srv2RestGate = new Promise<void>((resolve) => {
+        releaseSrv2Rest = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/server/srv-2/sessions')) {
+          await srv2RestGate;
+          return new Response(JSON.stringify({ sessions: srv2SessionsState }), { status: 200 });
+        }
+        return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
+      });
+
+      let resolveLaunch: ((value: { url?: string | null }) => void) | null = null;
+      const launchPromise = new Promise<{ url?: string | null }>((resolve) => {
+        resolveLaunch = resolve;
+      });
+      const { App: NativeApp } = await import('@capacitor/app');
+      vi.mocked(NativeApp.getLaunchUrl).mockReturnValueOnce(launchPromise as Promise<{ url: string }>);
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
+        expect(appUrlListeners.size).toBeGreaterThan(0);
+        expect(NativeApp.getLaunchUrl).toHaveBeenCalledTimes(1);
+      });
+
+      // Click directly across servers from srv-1 to srv-2::deck_jdzs_brain BEFORE getLaunchUrl resolves.
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!);
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      // Delayed cold launch URL now resolves with a conflicting target while REST is still pending.
+      await act(async () => {
+        resolveLaunch?.({ url: 'imcodes://open?action=session&serverId=srv-2&session=deck_imcodes_brain' });
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      await act(async () => {
+        releaseSrv2Rest?.();
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-active')).toBe('true');
+      expect(window.location.hash).toBe('#/srv-2/deck_jdzs_brain');
+
+      // A genuinely new warm appUrlOpen delivered AFTER the explicit click must still navigate.
+      act(() => {
+        for (const listener of appUrlListeners) {
+          listener({ url: 'imcodes://open?action=session&serverId=srv-2&session=deck_imcodes_brain' });
+        }
+      });
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-2::deck_imcodes_brain');
+        expect(screen.getByTestId('session-pane-deck_imcodes_brain').getAttribute('data-active')).toBe('true');
+      });
+    }, 20_000);
+
+    it('cancels a delayed cold launch voice deep link resolving after explicit cross-server Workspace tab click', async () => {
+      nativeState.isNative = true;
+      nativeState.platform = 'ios';
+      nativeState.serverUrl = window.location.origin;
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            addListener: vi.fn(async (eventName: string, fn: (raw?: unknown) => void) => {
+              proEventListeners.set(eventName, fn);
+              return { remove: vi.fn(async () => { proEventListeners.delete(eventName); }) };
+            }),
+          },
+        },
+      };
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      const baseFetch = fetchMock.getMockImplementation();
+      let releaseSrv2Rest: (() => void) | null = null;
+      const srv2RestGate = new Promise<void>((resolve) => {
+        releaseSrv2Rest = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/server/srv-2/sessions')) {
+          await srv2RestGate;
+          return new Response(JSON.stringify({ sessions: srv2SessionsState }), { status: 200 });
+        }
+        return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
+      });
+
+      let resolveLaunch: ((value: { url?: string | null }) => void) | null = null;
+      const launchPromise = new Promise<{ url?: string | null }>((resolve) => {
+        resolveLaunch = resolve;
+      });
+      const { App: NativeApp } = await import('@capacitor/app');
+      vi.mocked(NativeApp.getLaunchUrl).mockReturnValueOnce(launchPromise as Promise<{ url: string }>);
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
+        expect(NativeApp.getLaunchUrl).toHaveBeenCalledTimes(1);
+      });
+
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!);
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      await act(async () => {
+        resolveLaunch?.({ url: 'imcodes://open?action=voice&serverId=srv-2&session=deck_imcodes_brain' });
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      await act(async () => {
+        releaseSrv2Rest?.();
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-active')).toBe('true');
+      expect(window.location.hash).toBe('#/srv-2/deck_jdzs_brain');
+    }, 20_000);
+
+    it('preserves a delayed cold launch same-target prefill after explicit cross-server Workspace tab click', async () => {
+      nativeState.isNative = true;
+      nativeState.platform = 'ios';
+      nativeState.serverUrl = window.location.origin;
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            addListener: vi.fn(async (eventName: string, fn: (raw?: unknown) => void) => {
+              proEventListeners.set(eventName, fn);
+              return { remove: vi.fn(async () => { proEventListeners.delete(eventName); }) };
+            }),
+          },
+        },
+      };
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      const baseFetch = fetchMock.getMockImplementation();
+      let releaseSrv2Rest: (() => void) | null = null;
+      const srv2RestGate = new Promise<void>((resolve) => {
+        releaseSrv2Rest = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/server/srv-2/sessions')) {
+          await srv2RestGate;
+          return new Response(JSON.stringify({ sessions: srv2SessionsState }), { status: 200 });
+        }
+        return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
+      });
+
+      let resolveLaunch: ((value: { url?: string | null }) => void) | null = null;
+      const launchPromise = new Promise<{ url?: string | null }>((resolve) => {
+        resolveLaunch = resolve;
+      });
+      const { App: NativeApp } = await import('@capacitor/app');
+      vi.mocked(NativeApp.getLaunchUrl).mockReturnValueOnce(launchPromise as Promise<{ url: string }>);
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
+        expect(NativeApp.getLaunchUrl).toHaveBeenCalledTimes(1);
+      });
+
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!);
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      await act(async () => {
+        resolveLaunch?.({ url: 'imcodes://open?action=session&serverId=srv-2&session=deck_jdzs_brain&prefill=cold%20launch%20note' });
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      await act(async () => {
+        releaseSrv2Rest?.();
+      });
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+        expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-active')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-pending-prefill')).toBe('cold launch note');
+      });
+    }, 20_000);
   });
 });

@@ -3610,7 +3610,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const boundBaseUrl = verifiedReady ? authRef.current!.baseUrl : null;
         const capturedAt = Date.now();
         const entry: PendingExternalDeepLinkState = {
-          seq: ++pendingExternalDeepLinkSeqRef.current,
+          // Cold-start launch URLs always sort strictly older than restored web links (seq=1)
+          // and live warm `'open'` events (seq>=2), even if `getLaunchUrl()` resolves late.
+          seq: source === 'launch' ? 0 : ++pendingExternalDeepLinkSeqRef.current,
           rawUrl,
           source,
           boundUserId,
@@ -18626,7 +18628,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const explicitAgg = lastExplicitAggIntentRef.current;
     if (
       explicitAgg
-      && activeEntry.seq <= explicitAgg.seq
+      && (
+        activeEntry.source === 'launch'
+        || activeEntry.source === 'web'
+        || activeEntry.seq <= explicitAgg.seq
+      )
       && (intent.kind === 'session' || intent.kind === 'voice')
       && (
         (intent.serverId && intent.serverId !== explicitAgg.serverId)
