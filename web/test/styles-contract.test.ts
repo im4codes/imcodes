@@ -4301,4 +4301,44 @@ describe('styles.css regression contracts', () => {
       await browser.close();
     }
   });
+
+  it('enhances active session tab highlight contrast across dark, brain, Pro, incognito, and light themes without altering --nd-pill-selected', () => {
+    const darkCss = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+
+    // Shared pill variable stays unchanged for unrelated components
+    expect(darkCss).toContain('--nd-pill-selected: linear-gradient(160deg, #4a4e55, #343940);');
+
+    // Dark regular & brain active tabs have distinct tinted backgrounds, strong borders, bottom accent bar, and pinned/alert vars
+    expect(darkCss).toMatch(/\.layout\s+\.tab\.active,\s*\.layout\.layout-mobile\s+\.tab\.active\s*\{[^}]*rgba\(14,\s*165,\s*233,\s*0\.34\)[^}]*--tab-active-crown:[^}]*var\(--tab-pinned-edge,[^}]*--tab-active-inner:/);
+    expect(darkCss).toMatch(/\.layout\s+\.tab\.active::before,\s*\.layout\.layout-mobile\s+\.tab\.active::before\s*\{[^}]*display:\s*block;[^}]*bottom:\s*0;[^}]*height:\s*2px;/);
+    expect(darkCss).toMatch(/\.layout\s+\.tab\.active:not\(\.incognito\),\s*\.layout\.layout-mobile\s+\.tab\.active:not\(\.incognito\)\s*\{[^}]*border:\s*1px solid rgba\(56,\s*189,\s*248,\s*0\.88\);/);
+
+    expect(darkCss).toMatch(/\.layout\s+\.tab\.brain\.active,\s*\.layout\.layout-mobile\s+\.tab\.brain\.active\s*\{[^}]*rgba\(167,\s*139,\s*250,\s*0\.36\)[^}]*--tab-active-crown:[^}]*var\(--tab-pinned-edge,[^}]*--tab-active-inner:/);
+    expect(darkCss).toMatch(/\.layout\s+\.tab\.brain\.active::before,\s*\.layout\.layout-mobile\s+\.tab\.brain\.active::before\s*\{[^}]*display:\s*block;[^}]*bottom:\s*0;[^}]*height:\s*2px;/);
+    expect(darkCss).toMatch(/\.layout\s+\.tab\.brain\.active:not\(\.incognito\),\s*\.layout\.layout-mobile\s+\.tab\.brain\.active:not\(\.incognito\)\s*\{[^}]*border:\s*1px solid rgba\(192,\s*132,\s*252,\s*0\.90\);/);
+
+    // Dark incognito active keeps dashed border semantics
+    expect(darkCss).toMatch(/\.layout\s+\.tab\.incognito\.active,\s*\.layout\.layout-mobile\s+\.tab\.incognito\.active\s*\{[^}]*border-style:\s*dashed;[^}]*border-width:\s*1px;/);
+
+    // Dark .session-tab-seq distinguishes active regular vs active brain vs Pro
+    expect(darkCss).toMatch(/\.layout\s+\.tab\.active\s+\.session-tab-seq\s*\{[^}]*background:\s*rgba\(8,\s*51,\s*68,\s*0\.96\);[^}]*border-color:\s*rgba\(103,\s*232,\s*249,\s*0\.92\);/);
+    expect(darkCss).toMatch(/\.layout\s+\.tab\.brain\.active\s+\.session-tab-seq\s*\{[^}]*background:\s*rgba\(59,\s*7,\s*100,\s*0\.94\);[^}]*border-color:\s*rgba\(216,\s*180,\s*254,\s*0\.92\);/);
+
+    // Dark Pro active tab uses gold tint + bottom accent bar + dashed incognito preservation
+    expect(darkCss).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab\.active,\s*html\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab\.active\s*\{[^}]*rgba\(245,\s*196,\s*81,\s*0\.28\)[^}]*border-color:\s*var\(--pro-gold-border-strong\)/);
+    expect(darkCss).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab\.active::before,\s*html\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab\.active::before\s*\{[^}]*rgba\(251,\s*191,\s*36,\s*0\.96\)/);
+    expect(darkCss).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab\.active\s+\.session-tab-seq\s*\{[^}]*background:\s*rgba\(68,\s*46,\s*14,\s*0\.96\);/);
+    expect(darkCss).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab\.brain\.active,\s*html\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab\.brain\.active\s*\{[^}]*rgba\(167,\s*139,\s*250,\s*0\.36\)[^}]*border-color:\s*var\(--pro-gold-border-strong\)/);
+    expect(darkCss).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab\.incognito\.active,\s*html\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab\.incognito\.active\s*\{[^}]*border-style:\s*dashed;[^}]*border-color:\s*var\(--pro-gold-border-strong\);/);
+
+    // Light active tabs add crisp bottom accent line (inset 0 -2.5px 0) and stronger borders without top-bar regressions
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab\.active,[\s\S]*?border:\s*1px solid rgba\(2,\s*132,\s*199,\s*0\.88\);[\s\S]*?color:\s*#082f49;[\s\S]*?inset 0 -2\.5px 0 #0284c7/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab\.brain\.active,[\s\S]*?border:\s*1px solid rgba\(2,\s*132,\s*199,\s*0\.90\);[\s\S]*?color:\s*#082f49;[\s\S]*?inset 0 -2\.5px 0 #0284c7/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\s+\.tab\.active:not\(\.brain\):not\(\.incognito\),[\s\S]*?inset 0 -2\.5px 0 #b45309/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\s+\.tab\.active:not\(\.brain\)\s+\.session-tab-seq\s*\{[^}]*background:\s*#b45309;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab\.incognito\.active,[\s\S]*?border-style:\s*dashed;[\s\S]*?inset 0 -2\.5px 0 #6d28d9/);
+  });
 });
