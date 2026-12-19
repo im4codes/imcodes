@@ -91,8 +91,9 @@ export function startDaemon(fixture: Fixture, children: ChildProcess[]): number 
   return child.pid!;
 }
 
+// BSD nohup exits 127 ("can't detach from console") in headless macOS sessions without a tty.
 export const START_NEW_DAEMON = (stateDir: string) => `OLD=$(cat "${stateDir}/daemon.pid" 2>/dev/null); [ -n "$OLD" ] && kill "$OLD" 2>/dev/null
-nohup sleep 300 >/dev/null 2>&1 &
+(trap '' HUP; exec sleep 300) </dev/null >/dev/null 2>&1 &
 echo $! > "${stateDir}/daemon.pid"`;
 
 
