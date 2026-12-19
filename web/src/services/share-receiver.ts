@@ -32,6 +32,7 @@ export interface PendingSharedSessionUpload {
   sessionName: string;
   files: File[];
   text?: string;
+  preserveAggregateView?: boolean;
 }
 
 export interface ReadSharedFileChunkResult {

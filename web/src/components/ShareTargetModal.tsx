@@ -2,8 +2,10 @@ import { useEffect, useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { FS_READ_ERROR_CODES } from '@shared/fs-read-error-codes.js';
 import { FILE_TRANSFER_LIMITS } from '@shared/transport/file-transfer.js';
+import { WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID } from '@shared/workspace-aggregate.js';
 import type { SessionInfo } from '../types.js';
 import type { SharedPayload } from '../services/share-receiver.js';
+import type { ResolvedWorkspaceAggregateTab } from '../workspace-aggregate.js';
 import { formatLabel } from '../format-label.js';
 import { formatTransferBytes } from '../util/transfer-format.js';
 import { isNavigableMainSession } from '../session-list-merge.js';
@@ -20,6 +22,12 @@ export interface ShareTargetModalProps {
   sessions: readonly SessionInfo[];
   activeSession: string | null;
   sessionsLoading?: boolean;
+  workspaceTabs?: readonly ResolvedWorkspaceAggregateTab[];
+  workspaceActive?: boolean;
+  workspaceActiveTab?: { serverId: string; sessionName: string } | null;
+  workspaceSelected?: boolean;
+  onSelectWorkspace?: () => void;
+  onSelectWorkspaceTab?: (tab: ResolvedWorkspaceAggregateTab) => void;
   onSelectServer: (serverId: string) => void;
   onSelectSession: (serverId: string, sessionName: string) => void;
   onClose: () => void;
@@ -32,19 +40,28 @@ export function ShareTargetModal({
   sessions,
   activeSession,
   sessionsLoading = false,
+  workspaceTabs,
+  workspaceActive = false,
+  workspaceActiveTab = null,
+  workspaceSelected = false,
+  onSelectWorkspace,
+  onSelectWorkspaceTab,
   onSelectServer,
   onSelectSession,
   onClose,
 }: ShareTargetModalProps) {
   const { t } = useTranslation();
 
+  const hasWorkspaceOption = Boolean(workspaceTabs && workspaceTabs.length > 0);
+  const isWorkspaceSelected = hasWorkspaceOption && workspaceSelected;
   const effectiveServerId = selectedServerId ?? servers[0]?.id ?? '';
+  const selectValue = isWorkspaceSelected ? WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID : effectiveServerId;
 
   useEffect(() => {
-    if (!selectedServerId && servers.length > 0 && servers[0]?.id) {
+    if (!isWorkspaceSelected && !selectedServerId && servers.length > 0 && servers[0]?.id) {
       onSelectServer(servers[0].id);
     }
-  }, [onSelectServer, selectedServerId, servers]);
+  }, [isWorkspaceSelected, onSelectServer, selectedServerId, servers]);
 
   const orderedMainSessions = useMemo(() => {
     const main = sessions.filter(isNavigableMainSession);
@@ -54,6 +71,31 @@ export function ShareTargetModal({
     const activeItem = main[activeIdx]!;
     return [activeItem, ...main.slice(0, activeIdx), ...main.slice(activeIdx + 1)];
   }, [activeSession, sessions]);
+
+  const orderedWorkspaceTabs = useMemo(() => {
+    if (!workspaceTabs || workspaceTabs.length === 0) return [];
+    if (!workspaceActive || !workspaceActiveTab) return [...workspaceTabs];
+    const activeIdx = workspaceTabs.findIndex(
+      (tab) => tab.serverId === workspaceActiveTab.serverId
+        && tab.sessionName === workspaceActiveTab.sessionName,
+    );
+    if (activeIdx <= 0) return [...workspaceTabs];
+    const activeItem = workspaceTabs[activeIdx]!;
+    return [activeItem, ...workspaceTabs.slice(0, activeIdx), ...workspaceTabs.slice(activeIdx + 1)];
+  }, [workspaceActive, workspaceActiveTab, workspaceTabs]);
+
+  const handleSourceSelectChange = (nextValue: string) => {
+    if (!nextValue) return;
+    if (nextValue === WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID) {
+      if (!isWorkspaceSelected) {
+        onSelectWorkspace?.();
+      }
+      return;
+    }
+    if (isWorkspaceSelected || nextValue !== selectedServerId) {
+      onSelectServer(nextValue);
+    }
+  };
 
   const hasUsableContent = payload.files.length > 0 || Boolean(payload.text && payload.text.trim());
 
@@ -252,30 +294,26 @@ export function ShareTargetModal({
             </div>
           )}
 
-          {/* Server selector */}
+          {/* Target source selector (Workspace Aggregate when present + owned servers) */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <label
               for="share-target-server-select"
               style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}
             >
-              {t('shareTarget.server_label')}
+              {hasWorkspaceOption ? t('shareTarget.target_label') : t('shareTarget.server_label')}
             </label>
             <select
               id="share-target-server-select"
               data-testid="share-target-server-select"
-              value={effectiveServerId}
-              disabled={servers.length === 0}
+              value={selectValue}
+              disabled={!hasWorkspaceOption && servers.length === 0}
               onInput={(e) => {
-                const nextServerId = ((e.currentTarget ?? e.target) as HTMLSelectElement).value;
-                if (nextServerId && nextServerId !== selectedServerId) {
-                  onSelectServer(nextServerId);
-                }
+                const nextValue = ((e.currentTarget ?? e.target) as HTMLSelectElement).value;
+                handleSourceSelectChange(nextValue);
               }}
               onChange={(e) => {
-                const nextServerId = ((e.currentTarget ?? e.target) as HTMLSelectElement).value;
-                if (nextServerId && nextServerId !== selectedServerId) {
-                  onSelectServer(nextServerId);
-                }
+                const nextValue = ((e.currentTarget ?? e.target) as HTMLSelectElement).value;
+                handleSourceSelectChange(nextValue);
               }}
               style={{
                 width: '100%',
@@ -287,7 +325,12 @@ export function ShareTargetModal({
                 fontSize: 13,
               }}
             >
-              {servers.length === 0 ? (
+              {hasWorkspaceOption && (
+                <option value={WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID}>
+                  {t('workspace.title')}
+                </option>
+              )}
+              {!hasWorkspaceOption && servers.length === 0 ? (
                 <option value="">{t('shareTarget.no_servers')}</option>
               ) : (
                 servers.map((server) => (
@@ -299,39 +342,12 @@ export function ShareTargetModal({
             </select>
           </div>
 
-          {/* Main sessions list */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}>
-              {t('shareTarget.main_sessions_label')}
-            </div>
-
-            {sessionsLoading && orderedMainSessions.length === 0 ? (
-              <div
-                data-testid="share-target-sessions-loading"
-                style={{
-                  padding: '20px 12px',
-                  textAlign: 'center',
-                  color: 'var(--light-text-muted, #94a3b8)',
-                  fontSize: 13,
-                }}
-              >
-                {t('shareTarget.loading_sessions')}
+          {/* Workspace Aggregate tabs or single-server main sessions list */}
+          {isWorkspaceSelected ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}>
+                {t('shareTarget.workspace_sessions_label')}
               </div>
-            ) : orderedMainSessions.length === 0 ? (
-              <div
-                data-testid="share-target-no-sessions"
-                style={{
-                  padding: '20px 12px',
-                  textAlign: 'center',
-                  color: 'var(--light-text-muted, #64748b)',
-                  fontSize: 13,
-                  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
-                  borderRadius: 8,
-                }}
-              >
-                {t('shareTarget.no_sessions')}
-              </div>
-            ) : (
               <div
                 data-testid="share-target-session-list"
                 style={{
@@ -342,20 +358,24 @@ export function ShareTargetModal({
                   overflowY: 'auto',
                 }}
               >
-                {orderedMainSessions.map((session) => {
-                  const isCurrent = session.name === activeSession;
-                  const displayTitle = session.label
-                    ? formatLabel(session.label)
-                    : (session.project || session.name);
+                {orderedWorkspaceTabs.map((tab) => {
+                  const isCurrent = Boolean(
+                    workspaceActive
+                    && workspaceActiveTab
+                    && tab.serverId === workspaceActiveTab.serverId
+                    && tab.sessionName === workspaceActiveTab.sessionName,
+                  );
+                  const canSelect = hasUsableContent && !tab.serverMissing;
+                  const displayTitle = tab.displayLabel || tab.sessionName;
                   return (
                     <button
-                      key={session.name}
+                      key={tab.tabId}
                       type="button"
-                      data-testid={`share-target-session-${session.name}`}
-                      disabled={!hasUsableContent || !effectiveServerId}
+                      data-testid={`share-target-workspace-tab-${tab.tabId}`}
+                      disabled={!canSelect}
                       onClick={() => {
-                        if (!effectiveServerId || !hasUsableContent) return;
-                        onSelectSession(effectiveServerId, session.name);
+                        if (!canSelect) return;
+                        onSelectWorkspaceTab?.(tab);
                       }}
                       style={{
                         display: 'flex',
@@ -373,8 +393,8 @@ export function ShareTargetModal({
                           ? '1px solid var(--light-info, rgba(56, 189, 248, 0.55))'
                           : '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
                         color: 'var(--light-text, #f8fafc)',
-                        cursor: hasUsableContent && effectiveServerId ? 'pointer' : 'not-allowed',
-                        opacity: hasUsableContent && effectiveServerId ? 1 : 0.5,
+                        cursor: canSelect ? 'pointer' : 'not-allowed',
+                        opacity: canSelect ? 1 : 0.5,
                       }}
                     >
                       <div style={{ minWidth: 0, flex: 1 }}>
@@ -396,6 +416,37 @@ export function ShareTargetModal({
                           >
                             {displayTitle}
                           </span>
+                          <span
+                            data-testid="share-target-workspace-server-badge"
+                            style={{
+                              fontSize: 10,
+                              padding: '1px 6px',
+                              borderRadius: 999,
+                              background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.09))',
+                              border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+                              color: 'var(--light-text-muted, #94a3b8)',
+                              fontWeight: 600,
+                              flexShrink: 0,
+                            }}
+                          >
+                            {tab.serverName}
+                          </span>
+                          {tab.isSharedIn && (
+                            <span
+                              data-testid="share-target-workspace-shared-badge"
+                              style={{
+                                fontSize: 10,
+                                padding: '1px 6px',
+                                borderRadius: 999,
+                                background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.09))',
+                                color: 'var(--light-text-muted, #94a3b8)',
+                                fontWeight: 600,
+                                flexShrink: 0,
+                              }}
+                            >
+                              {t('shareTarget.shared_badge')}
+                            </span>
+                          )}
                           {isCurrent && (
                             <span
                               data-testid="share-target-current-badge"
@@ -423,7 +474,9 @@ export function ShareTargetModal({
                             whiteSpace: 'nowrap',
                           }}
                         >
-                          {session.project ? `${session.project} · ` : ''}{session.agentType}
+                          {tab.serverMissing
+                            ? t('workspace.server_missing')
+                            : `${tab.project ? `${tab.project} · ` : ''}${tab.agentType}`}
                         </div>
                       </div>
                       <span style={{ fontSize: 12, color: 'var(--light-info, #60a5fa)', flexShrink: 0 }}>
@@ -433,8 +486,144 @@ export function ShareTargetModal({
                   );
                 })}
               </div>
-            )}
-          </div>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}>
+                {t('shareTarget.main_sessions_label')}
+              </div>
+
+              {sessionsLoading && orderedMainSessions.length === 0 ? (
+                <div
+                  data-testid="share-target-sessions-loading"
+                  style={{
+                    padding: '20px 12px',
+                    textAlign: 'center',
+                    color: 'var(--light-text-muted, #94a3b8)',
+                    fontSize: 13,
+                  }}
+                >
+                  {t('shareTarget.loading_sessions')}
+                </div>
+              ) : orderedMainSessions.length === 0 ? (
+                <div
+                  data-testid="share-target-no-sessions"
+                  style={{
+                    padding: '20px 12px',
+                    textAlign: 'center',
+                    color: 'var(--light-text-muted, #64748b)',
+                    fontSize: 13,
+                    background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
+                    borderRadius: 8,
+                  }}
+                >
+                  {t('shareTarget.no_sessions')}
+                </div>
+              ) : (
+                <div
+                  data-testid="share-target-session-list"
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                    maxHeight: 260,
+                    overflowY: 'auto',
+                  }}
+                >
+                  {orderedMainSessions.map((session) => {
+                    const isCurrent = session.name === activeSession;
+                    const displayTitle = session.label
+                      ? formatLabel(session.label)
+                      : (session.project || session.name);
+                    return (
+                      <button
+                        key={session.name}
+                        type="button"
+                        data-testid={`share-target-session-${session.name}`}
+                        disabled={!hasUsableContent || !effectiveServerId}
+                        onClick={() => {
+                          if (!effectiveServerId || !hasUsableContent) return;
+                          onSelectSession(effectiveServerId, session.name);
+                        }}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          width: '100%',
+                          textAlign: 'left',
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          background: isCurrent
+                            ? 'var(--light-bg-active, rgba(56, 189, 248, 0.16))'
+                            : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.05))',
+                          border: isCurrent
+                            ? '1px solid var(--light-info, rgba(56, 189, 248, 0.55))'
+                            : '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
+                          color: 'var(--light-text, #f8fafc)',
+                          cursor: hasUsableContent && effectiveServerId ? 'pointer' : 'not-allowed',
+                          opacity: hasUsableContent && effectiveServerId ? 1 : 0.5,
+                        }}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              fontWeight: 600,
+                              fontSize: 13,
+                            }}
+                          >
+                            <span
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {displayTitle}
+                            </span>
+                            {isCurrent && (
+                              <span
+                                data-testid="share-target-current-badge"
+                                style={{
+                                  fontSize: 10,
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  background: '#2563eb',
+                                  color: '#ffffff',
+                                  fontWeight: 600,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {t('shareTarget.current_session')}
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: 'var(--light-text-muted, #94a3b8)',
+                              marginTop: 2,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {session.project ? `${session.project} · ` : ''}{session.agentType}
+                          </div>
+                        </div>
+                        <span style={{ fontSize: 12, color: 'var(--light-info, #60a5fa)', flexShrink: 0 }}>
+                          →
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)' }}>
             {t('shareTarget.composer_hint')}

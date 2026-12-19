@@ -3019,6 +3019,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const [pendingSharedPayloads, setPendingSharedPayloads] = useState<SharedPayload[]>([]);
   const [pendingSharedUploads, setPendingSharedUploads] = useState<PendingSharedSessionUpload[]>([]);
+  const [shareTargetSourceState, setShareTargetSourceState] = useState<{
+    payloadId: string;
+    source: 'workspace' | 'server';
+  } | null>(null);
   const pendingSharedPayload = pendingSharedPayloads[0] ?? null;
   const pendingSharedUpload = pendingSharedUploads[0] ?? null;
 
@@ -16693,6 +16697,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, [handleSelectServerForShare, pendingSharedPayload, pendingSharedUploads.length, selectMainSessionTab]);
 
+  const handleConfirmShareTargetWorkspaceTab = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
+    if (!pendingSharedPayload || tab.serverMissing) return;
+    const resolvedTab = resolvedAggregateTabsRef.current.find(
+      (item) => item.serverId === tab.serverId && item.sessionName === tab.sessionName,
+    );
+    if (!resolvedTab || resolvedTab.serverMissing) return;
+    const payload = pendingSharedPayload;
+    const nextUpload: PendingSharedSessionUpload = {
+      id: payload.id,
+      serverId: resolvedTab.serverId,
+      sessionName: resolvedTab.sessionName,
+      files: payload.files,
+      ...(payload.text ? { text: payload.text } : {}),
+      preserveAggregateView: true,
+    };
+    setPendingSharedPayloads((prev) => prev.filter((item) => item.id !== payload.id));
+    setPendingSharedUploads((prev) => (
+      prev.some((item) => item.id === nextUpload.id) ? prev : [...prev, nextUpload]
+    ));
+    if (pendingSharedUploads.length === 0) {
+      if (
+        !aggregateViewActiveRef.current
+        || resolvedTab.serverId !== selectedServerIdRef.current
+        || resolvedTab.sessionName !== activeSessionRef.current
+      ) {
+        selectAggregateTabRef.current(resolvedTab, { preserveAutoFocusState: true });
+      }
+    }
+  }, [pendingSharedPayload, pendingSharedUploads.length]);
+
   const handlePendingSharedUploadConsumed = useCallback((id: string) => {
     setPendingSharedUploads((prev) => prev.filter((item) => item.id !== id));
   }, []);
@@ -16701,6 +16735,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const hasPendingSharedModal = pendingSharedPayload !== null;
   useEffect(() => {
     if (!pendingSharedUpload) return;
+    if (pendingSharedUpload.preserveAggregateView) {
+      if (
+        !aggregateViewActiveRef.current
+        || pendingSharedUpload.serverId !== selectedServerIdRef.current
+        || pendingSharedUpload.sessionName !== activeSession
+      ) {
+        if (hasPendingSharedModal) return;
+        const targetTab = resolvedAggregateTabsRef.current.find(
+          (t) => t.serverId === pendingSharedUpload.serverId
+            && t.sessionName === pendingSharedUpload.sessionName,
+        );
+        if (targetTab && !targetTab.serverMissing) {
+          selectAggregateTabRef.current(targetTab, { preserveAutoFocusState: true });
+        }
+      }
+      return;
+    }
     if (pendingSharedUpload.serverId !== selectedServerIdRef.current) {
       if (hasPendingSharedModal) return;
       handleSelectServerForShare(pendingSharedUpload.serverId);
@@ -26838,19 +26889,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         />
       )}
 
-      {pendingSharedPayload && (
-        <ShareTargetModal
-          payload={pendingSharedPayload}
-          servers={orderedServers.map((s) => ({ id: s.id, name: s.name }))}
-          selectedServerId={selectedServerId}
-          sessions={visibleMainSessions}
-          activeSession={activeSession}
-          sessionsLoading={!sessionsLoaded && visibleMainSessions.length === 0 && Boolean(selectedServerId)}
-          onSelectServer={handleSelectServerForShare}
-          onSelectSession={handleConfirmShareTargetSession}
-          onClose={() => handleDismissSharedPayload(pendingSharedPayload.id)}
-        />
-      )}
+      {pendingSharedPayload && (() => {
+        const hasWorkspaceShareTabs = resolvedAggregateTabs.length > 0;
+        const effectiveShareSource = shareTargetSourceState?.payloadId === pendingSharedPayload.id
+          ? shareTargetSourceState.source
+          : (aggregateViewActive && hasWorkspaceShareTabs ? 'workspace' : 'server');
+        const shareWorkspaceSelected = hasWorkspaceShareTabs && effectiveShareSource === 'workspace';
+        return (
+          <ShareTargetModal
+            payload={pendingSharedPayload}
+            servers={orderedServers.map((s) => ({ id: s.id, name: s.name }))}
+            selectedServerId={selectedServerId}
+            sessions={visibleMainSessions}
+            activeSession={activeSession}
+            sessionsLoading={!sessionsLoaded && visibleMainSessions.length === 0 && Boolean(selectedServerId)}
+            workspaceTabs={resolvedAggregateTabs}
+            workspaceActive={aggregateViewActive}
+            workspaceActiveTab={
+              aggregateViewActive && selectedServerId && activeSession
+                ? { serverId: selectedServerId, sessionName: activeSession }
+                : null
+            }
+            workspaceSelected={shareWorkspaceSelected}
+            onSelectWorkspace={() => {
+              setShareTargetSourceState({ payloadId: pendingSharedPayload.id, source: 'workspace' });
+            }}
+            onSelectWorkspaceTab={handleConfirmShareTargetWorkspaceTab}
+            onSelectServer={(nextServerId) => {
+              setShareTargetSourceState({ payloadId: pendingSharedPayload.id, source: 'server' });
+              handleSelectServerForShare(nextServerId);
+            }}
+            onSelectSession={handleConfirmShareTargetSession}
+            onClose={() => handleDismissSharedPayload(pendingSharedPayload.id)}
+          />
+        );
+      })()}
 
       {showWorkspacePicker && (
         <WorkspaceSessionPickerModal
