@@ -1397,7 +1397,46 @@ export const REMOTE_DESKTOP_ACCESS_LIMITS = {
   PASSWORD_MAX_BYTES: 32,
   LEGACY_PASSWORD_MAX_BYTES: 256,
   WALL_MAX_HOSTS: 16,
+  SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS: 80,
 } as const;
+
+/**
+ * Normalize a user-supplied remote desktop saved-device or local bookmark alias.
+ * Rejects ASCII control characters and strings exceeding
+ * `SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS` Unicode code points. Returns `null` for
+ * empty/whitespace-only input so callers clear back to the default node ID.
+ */
+export function normalizeRemoteDesktopSavedDeviceCustomName(
+  value: unknown,
+): { ok: true; value: string | null } | { ok: false } {
+  if (value === null || value === undefined) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false };
+  if (/[\u0000-\u001f\u007f]/.test(value)) return { ok: false };
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return { ok: true, value: null };
+  if ([...trimmed].length > REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS) {
+    return { ok: false };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/**
+ * Clamp a potentially oversized or control-character-bearing alias string into a
+ * safe display/storage value within `SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS` code points.
+ */
+export function clampRemoteDesktopSavedDeviceCustomName(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (!cleaned) return '';
+  const codePoints = [...cleaned];
+  if (codePoints.length <= REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS) {
+    return cleaned;
+  }
+  return codePoints
+    .slice(0, REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS)
+    .join('')
+    .trim();
+}
 
 /**
  * Frozen browser-claim wire format.

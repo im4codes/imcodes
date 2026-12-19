@@ -200,6 +200,20 @@ vi.mock('../src/api.js', async (importOriginal) => {
       if (path === '/api/remote-desktop/guest/saved-devices') {
         return { devices: savedRemoteDevices };
       }
+      if (path.startsWith('/api/remote-desktop/guest/saved-devices/') && init?.method === 'PATCH') {
+        const id = decodeURIComponent(path.slice('/api/remote-desktop/guest/saved-devices/'.length));
+        const body = JSON.parse(String(init.body ?? '{}')) as { customName?: string | null };
+        const existing = savedRemoteDevices.find((item) => item.id === id);
+        if (!existing) throw new Error('not_found');
+        const nextName = body.customName?.trim() || null;
+        const updated = {
+          ...existing,
+          displayName: nextName ?? existing.publicNodeId,
+          customName: nextName,
+        };
+        savedRemoteDevices = savedRemoteDevices.map((item) => (item.id === id ? updated : item));
+        return { device: updated };
+      }
       return actual.apiFetch(path, init);
     },
     downloadControlledNodeExecutable: (...a: unknown[]) => downloadControlledNodeExecutable(...a),
@@ -2474,6 +2488,46 @@ it('opens connect-by-id and saved remote devices in-app without window.open on m
   fireEvent.click(overlay.querySelector('.remote-desktop-guest-exit') as HTMLButtonElement);
   expect(document.body.querySelector('.remote-desktop-guest-overlay')).toBeNull();
   openSpy.mockRestore();
+});
+
+it('renames saved remote devices inline via PATCH and clears back to public ID on blank input', async () => {
+  savedRemoteDevices = [
+    { id: 'saved-1', publicNodeId: '5123456789', displayName: 'Office PC', savedAt: 1_700_000_000_000 },
+  ];
+  const { container } = render(<ControlledNodesPanel onConnectById={vi.fn()} />);
+  const renameBtn = await waitFor(() => {
+    const section = container.querySelector('.controlled-nodes-saved-remote');
+    expect(section).not.toBeNull();
+    const btns = [...section!.querySelectorAll('button')];
+    const target = btns.find((btn) => btn.textContent?.includes('remote_desktop.guest.rename'));
+    expect(target).toBeTruthy();
+    return target!;
+  });
+  fireEvent.click(renameBtn);
+  const input = container.querySelector('.controlled-nodes-saved-remote-edit input') as HTMLInputElement;
+  expect(input).not.toBeNull();
+  fireEvent.input(input, { target: { value: 'Renamed Office' } });
+  const saveBtn = [...container.querySelectorAll('.controlled-nodes-saved-remote-edit button')]
+    .find((btn) => btn.textContent?.includes('remote_desktop.guest.rename_save'))!;
+  fireEvent.click(saveBtn);
+  await waitFor(() => {
+    expect(container.querySelector('.controlled-nodes-saved-remote')?.textContent).toContain('Renamed Office');
+  });
+
+  // Clearing to whitespace resets displayName back to publicNodeId.
+  const renameAgainBtn = [...container.querySelectorAll('.controlled-nodes-saved-remote button')]
+    .find((btn) => btn.textContent?.includes('remote_desktop.guest.rename'))!;
+  fireEvent.click(renameAgainBtn);
+  const clearInput = container.querySelector('.controlled-nodes-saved-remote-edit input') as HTMLInputElement;
+  fireEvent.input(clearInput, { target: { value: '   ' } });
+  const clearSaveBtn = [...container.querySelectorAll('.controlled-nodes-saved-remote-edit button')]
+    .find((btn) => btn.textContent?.includes('remote_desktop.guest.rename_save'))!;
+  fireEvent.click(clearSaveBtn);
+  await waitFor(() => {
+    const text = container.querySelector('.controlled-nodes-saved-remote')?.textContent ?? '';
+    expect(text).toContain('5123456789');
+    expect(text).not.toContain('Renamed Office');
+  });
 });
 
 it('renders empty catalog state when only retired legacy modern and glibc217 artifacts are reported', async () => {

@@ -131,6 +131,10 @@ import {
   subscribeControlledNodeTargetGroupRolloutChanged,
 } from '../controlled-node-rollout-sync.js';
 import { VerificationMachinesSection } from './VerificationMachinesSection.js';
+import {
+  REMOTE_DESKTOP_ACCESS_LIMITS,
+  normalizeRemoteDesktopSavedDeviceCustomName,
+} from '@shared/remote-desktop-access.js';
 import { createRemoteDesktopAccessApi, type SavedRemoteDesktopDevice } from '../api/remote-desktop-access.js';
 import type { RemoteDesktopConnectionManager, RemoteDesktopConnectionSummary } from '../remote-desktop-connection-manager.js';
 import type { ControlledNodesInitialTab } from '../enterprise/contract.js';
@@ -768,6 +772,12 @@ export function ControlledNodesPanel({
   }, [machines]);
 
 
+  const refreshSavedRemoteDevices = useCallback(() => (
+    savedRemoteDesktopApi.listSavedDevices()
+      .then((devices) => { setSavedRemoteDevices(devices); })
+      .catch(() => { setSavedRemoteDevices([]); })
+  ), [savedRemoteDesktopApi]);
+
   useEffect(() => {
     let active = true;
     void savedRemoteDesktopApi.listSavedDevices().then((devices) => {
@@ -775,6 +785,32 @@ export function ControlledNodesPanel({
     }).catch(() => { if (active) setSavedRemoteDevices([]); });
     return () => { active = false; };
   }, [savedRemoteDesktopApi]);
+
+  const [renamingSavedDeviceId, setRenamingSavedDeviceId] = useState<string | null>(null);
+  const [renamingSavedDeviceName, setRenamingSavedDeviceName] = useState('');
+  const [renamingSavedDeviceBusy, setRenamingSavedDeviceBusy] = useState(false);
+
+  const handleSaveSavedDeviceRename = async (device: SavedRemoteDesktopDevice) => {
+    if (typeof savedRemoteDesktopApi.renameSavedDevice !== 'function') return;
+    const normalized = normalizeRemoteDesktopSavedDeviceCustomName(renamingSavedDeviceName);
+    if (!normalized.ok) {
+      setActionError(t('remote_desktop.guest.bookmark_invalid_name', {
+        max: REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS,
+      }));
+      return;
+    }
+    setRenamingSavedDeviceBusy(true);
+    try {
+      const updated = await savedRemoteDesktopApi.renameSavedDevice(device.id, normalized.value);
+      setSavedRemoteDevices((items) => items.map((item) => (item.id === updated.id ? updated : item)));
+      setRenamingSavedDeviceId(null);
+      setRenamingSavedDeviceName('');
+    } catch {
+      setActionError(t('remote_desktop.guest.rename_error'));
+    } finally {
+      setRenamingSavedDeviceBusy(false);
+    }
+  };
 
   const [localGuestConnect, setLocalGuestConnect] = useState<{ publicNodeId?: string } | null>(null);
   const openSavedRemoteDevice = (device: SavedRemoteDesktopDevice) => {
@@ -2159,15 +2195,63 @@ export function ControlledNodesPanel({
         {savedRemoteDevices.length > 0 && <section class="controlled-nodes-saved-remote" aria-label={t('remote_desktop.guest.saved_device')}>
           <h4>{t('remote_desktop.guest.saved_device')}</h4>
           <ul>
-            {savedRemoteDevices.map((device) => <li key={device.id}>
-              <span><strong>{device.displayName}</strong> <small>{device.publicNodeId}</small></span>
-              <button type="button" onClick={() => openSavedRemoteDevice(device)}>{t('remote_desktop.connect_by_id')}</button>
-              <button type="button" onClick={() => void savedRemoteDesktopApi.removeSavedDevice(device.id)
-                .then(() => setSavedRemoteDevices((items) => items.filter((item) => item.id !== device.id)))
-                .catch(() => setActionError(t('controlled_nodes.refresh_error')))}>
-                {t('common.remove')}
-              </button>
-            </li>)}
+            {savedRemoteDevices.map((device) => {
+              const isRenaming = renamingSavedDeviceId === device.id;
+              const currentCustomLabel = device.customName !== undefined
+                ? (device.customName ?? '')
+                : (device.displayName !== device.publicNodeId ? device.displayName : '');
+              return (
+                <li key={device.id}>
+                  {isRenaming ? (
+                    <div class="controlled-nodes-saved-remote-edit">
+                      <input
+                        type="text"
+                        maxLength={REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS}
+                        aria-label={t('remote_desktop.guest.rename_placeholder')}
+                        placeholder={t('remote_desktop.guest.rename_placeholder')}
+                        value={renamingSavedDeviceName}
+                        disabled={renamingSavedDeviceBusy}
+                        onInput={(e) => setRenamingSavedDeviceName((e.target as HTMLInputElement).value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleSaveSavedDeviceRename(device);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setRenamingSavedDeviceId(null);
+                            setRenamingSavedDeviceName('');
+                          }
+                        }}
+                      />
+                      <button type="button" disabled={renamingSavedDeviceBusy} onClick={() => void handleSaveSavedDeviceRename(device)}>
+                        {t('remote_desktop.guest.rename_save')}
+                      </button>
+                      <button type="button" disabled={renamingSavedDeviceBusy} onClick={() => { setRenamingSavedDeviceId(null); setRenamingSavedDeviceName(''); }}>
+                        {t('remote_desktop.guest.rename_cancel')}
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <span><strong>{device.displayName}</strong> <small>{device.publicNodeId}</small></span>
+                      <button type="button" onClick={() => openSavedRemoteDevice(device)}>{t('remote_desktop.connect_by_id')}</button>
+                      {typeof savedRemoteDesktopApi.renameSavedDevice === 'function' && (
+                        <button type="button" onClick={() => {
+                          setRenamingSavedDeviceId(device.id);
+                          setRenamingSavedDeviceName(currentCustomLabel);
+                        }}>
+                          {t('remote_desktop.guest.rename')}
+                        </button>
+                      )}
+                      <button type="button" onClick={() => void savedRemoteDesktopApi.removeSavedDevice(device.id)
+                        .then(() => setSavedRemoteDevices((items) => items.filter((item) => item.id !== device.id)))
+                        .catch(() => setActionError(t('controlled_nodes.refresh_error')))}>
+                        {t('common.remove')}
+                      </button>
+                    </>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </section>}
         {(presenceRefreshFailed || error) && (
@@ -3203,7 +3287,10 @@ export function ControlledNodesPanel({
           standalone={false}
           initialPublicNodeId={localGuestConnect.publicNodeId}
           zIndex={20000}
-          onExit={() => setLocalGuestConnect(null)}
+          onExit={() => {
+            setLocalGuestConnect(null);
+            void refreshSavedRemoteDevices();
+          }}
         />,
         document.body,
       )}

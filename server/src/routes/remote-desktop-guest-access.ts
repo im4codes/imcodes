@@ -15,6 +15,7 @@ import {
   isCanonicalRemoteDesktopCreationRequestId,
   isCanonicalRemoteDesktopBrowserKeyThumbprint,
   isCanonicalRemoteDesktopConnectNodeIdString,
+  normalizeRemoteDesktopSavedDeviceCustomName,
   validateRemoteDesktopAttendedDirectRequest,
   validateRemoteDesktopClaimProof,
   validateRemoteDesktopLinkCreateRequest,
@@ -85,6 +86,7 @@ import logger from '../util/logger.js';
 import {
   listSavedRemoteDesktopDevices,
   removeSavedRemoteDesktopDevice,
+  renameRemoteDesktopSavedDevice,
   saveRemoteDesktopDevice,
 } from '../services/remote-desktop-saved-devices.js';
 
@@ -231,14 +233,24 @@ function parseSavedDeviceProof(value: unknown): {
   publicNodeId: string;
   bootstrapTicket: string;
   browserKeyThumbprint: string;
+  customName?: string | null;
 } | null {
-  const body = asExactRecord(value, ['publicNodeId', 'bootstrapTicket', 'browserKeyThumbprint']);
+  const body = asExactRecord(value, ['publicNodeId', 'bootstrapTicket', 'browserKeyThumbprint'], ['customName']);
   if (!body
     || !isCanonicalRemoteDesktopConnectNodeIdString(body.publicNodeId)
     || typeof body.bootstrapTicket !== 'string'
-    || typeof body.bootstrapTicket !== 'string'
     || body.bootstrapTicket.length < 20 || body.bootstrapTicket.length > 512
     || !isCanonicalRemoteDesktopBrowserKeyThumbprint(body.browserKeyThumbprint)) return null;
+  if (Object.hasOwn(body, 'customName')) {
+    const normalized = normalizeRemoteDesktopSavedDeviceCustomName(body.customName);
+    if (!normalized.ok) return null;
+    return {
+      publicNodeId: body.publicNodeId,
+      bootstrapTicket: body.bootstrapTicket,
+      browserKeyThumbprint: body.browserKeyThumbprint,
+      customName: normalized.value,
+    };
+  }
   return {
     publicNodeId: body.publicNodeId,
     bootstrapTicket: body.bootstrapTicket,
@@ -249,8 +261,15 @@ function parseSavedDeviceProof(value: unknown): {
 function presentSavedDevice(device: Awaited<ReturnType<typeof saveRemoteDesktopDevice>>): Record<string, unknown> | null {
   if (!device) return null;
   // Guest locators intentionally do not disclose the owner's internal host id
-  // or server display name; the public ID is the only reconnect label.
-  return { id: device.id, publicNodeId: device.publicNodeId, displayName: device.publicNodeId, savedAt: device.savedAt };
+  // or server display name; only the guest's own custom alias or public ID is returned.
+  const customName = device.customName?.trim() || null;
+  return {
+    id: device.id,
+    publicNodeId: device.publicNodeId,
+    displayName: customName ?? device.publicNodeId,
+    customName,
+    savedAt: device.savedAt,
+  };
 }
 
 /** Explicit response allowlist: hashes, bearers and browser material cannot leak if the service grows. */
@@ -450,6 +469,27 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/saved-devices', async
   });
   const presented = presentSavedDevice(device);
   return presented ? c.json({ device: presented }) : c.json({ error: 'not_found_or_unauthorized' }, 404);
+});
+
+remoteDesktopGuestAccessRoutes.patch('/remote-desktop/guest/saved-devices/:id', async (c) => {
+  c.header('Cache-Control', 'no-store');
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const id = c.req.param('id');
+  if (!isRemoteDesktopId(id)) return c.json({ error: 'request_invalid' }, 400);
+  const body = asExactRecord(await readJson(c), ['customName']);
+  if (!body) return c.json({ error: 'request_invalid' }, 400);
+  const normalized = normalizeRemoteDesktopSavedDeviceCustomName(body.customName);
+  if (!normalized.ok) return c.json({ error: 'request_invalid' }, 400);
+  const device = await renameRemoteDesktopSavedDevice(
+    c.env.DB,
+    auth.session.userId,
+    id,
+    normalized.value,
+    Date.now(),
+  );
+  const presented = presentSavedDevice(device);
+  return presented ? c.json({ device: presented }) : c.json({ error: 'not_found' }, 404);
 });
 
 remoteDesktopGuestAccessRoutes.delete('/remote-desktop/guest/saved-devices/:id', async (c) => {

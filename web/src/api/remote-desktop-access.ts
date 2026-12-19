@@ -54,6 +54,7 @@ export interface SavedRemoteDesktopDevice {
   hostId?: string;
   publicNodeId: string;
   displayName: string;
+  customName?: string | null;
   savedAt: number;
 }
 
@@ -114,7 +115,8 @@ export interface RemoteDesktopAccessApi {
   requestAttendedAccess(input: { publicNodeId: number; browserKey: RemoteDesktopBrowserKeyPair }): Promise<RemoteDesktopGuestProofResult>;
   resolveAccountScope?: () => Promise<{ userId: string | null; serverUrl?: string | null }>;
   listSavedDevices(): Promise<SavedRemoteDesktopDevice[]>;
-  saveDevice(input: { publicNodeId: string; bootstrapTicket: string; browserKeyThumbprint: string }): Promise<SavedRemoteDesktopDevice>;
+  saveDevice(input: { publicNodeId: string; bootstrapTicket: string; browserKeyThumbprint: string; customName?: string | null }): Promise<SavedRemoteDesktopDevice>;
+  renameSavedDevice?(id: string, customName: string | null): Promise<SavedRemoteDesktopDevice>;
   removeSavedDevice(id: string): Promise<void>;
 }
 
@@ -499,12 +501,14 @@ function decodeGuestReady(value: unknown, browserKey: RemoteDesktopBrowserKeyPai
 function decodeSavedDevice(value: unknown): SavedRemoteDesktopDevice {
   if (!isRecord(value) || typeof value.id !== 'string' || (value.hostId !== undefined && typeof value.hostId !== 'string')
     || typeof value.publicNodeId !== 'string' || typeof value.displayName !== 'string'
+    || (value.customName !== undefined && value.customName !== null && typeof value.customName !== 'string')
     || typeof value.savedAt !== 'number') throw new Error('invalid_saved_remote_desktop_device');
   return {
     id: value.id,
     ...(typeof value.hostId === 'string' ? { hostId: value.hostId } : {}),
     publicNodeId: value.publicNodeId,
     displayName: value.displayName,
+    ...(value.customName !== undefined ? { customName: value.customName } : {}),
     savedAt: value.savedAt,
   };
 }
@@ -699,6 +703,14 @@ export function createRemoteDesktopAccessApi(): RemoteDesktopAccessApi {
       const response = await apiFetch('/api/remote-desktop/guest/saved-devices', {
         method: 'POST',
         body: JSON.stringify(input),
+      });
+      if (!isRecord(response) || !isRecord(response.device)) throw new Error('invalid_saved_remote_desktop_device');
+      return decodeSavedDevice(response.device);
+    },
+    async renameSavedDevice(id, customName) {
+      const response = await apiFetch(`/api/remote-desktop/guest/saved-devices/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ customName }),
       });
       if (!isRecord(response) || !isRecord(response.device)) throw new Error('invalid_saved_remote_desktop_device');
       return decodeSavedDevice(response.device);

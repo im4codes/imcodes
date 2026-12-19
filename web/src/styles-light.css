@@ -9615,7 +9615,10 @@ html[data-theme="light"] .remote-desktop-link-audit-summary span,
 html[data-theme="light"] .remote-desktop-link-audit-history li span,
 html[data-theme="light"] .remote-desktop-guest-card > p,
 html[data-theme="light"] .remote-desktop-guest-card label,
-html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-exit {
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-exit,
+html[data-theme="light"] .remote-desktop-guest-section-header h2,
+html[data-theme="light"] .remote-desktop-guest-item-meta,
+html[data-theme="light"] .remote-desktop-guest-item-meta code {
   color: var(--light-text-secondary);
 }
 
@@ -9624,7 +9627,9 @@ html[data-theme="light"] .remote-desktop-access select,
 html[data-theme="light"] .remote-desktop-guest-card input,
 html[data-theme="light"] .remote-desktop-link-list li,
 html[data-theme="light"] .remote-desktop-link-audit-history,
-html[data-theme="light"] .remote-desktop-link-audit-history li {
+html[data-theme="light"] .remote-desktop-link-audit-history li,
+html[data-theme="light"] .remote-desktop-guest-list-item,
+html[data-theme="light"] .controlled-nodes-saved-remote-edit input {
   background: #f8fafc;
   border-color: var(--light-border);
   color: var(--light-text);
@@ -9637,6 +9642,32 @@ html[data-theme="light"] .remote-desktop-guest-state {
   background: #ffffff;
   border-color: var(--light-border);
   color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-item-main,
+html[data-theme="light"] .remote-desktop-guest-item-title strong {
+  background: transparent;
+  border-color: transparent;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-item-main:hover {
+  background: rgba(15, 23, 42, 0.05);
+}
+
+html[data-theme="light"] .remote-desktop-guest-section {
+  border-top-color: var(--light-border);
+}
+
+html[data-theme="light"] .remote-desktop-guest-badge,
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-clear-btn {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-notice {
+  color: #166534;
 }
 
 html[data-theme="light"] .remote-desktop-guest-overlay,

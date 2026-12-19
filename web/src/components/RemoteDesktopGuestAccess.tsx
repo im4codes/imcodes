@@ -1,10 +1,11 @@
 import type { JSX } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   REMOTE_DESKTOP_ACCESS_LIMITS,
   REMOTE_DESKTOP_ACTOR_SOURCE,
   isCanonicalRemoteDesktopConnectNodeIdString,
+  normalizeRemoteDesktopSavedDeviceCustomName,
 } from '@shared/remote-desktop-access.js';
 import {
   REMOTE_DESKTOP_STOP_ORIGIN,
@@ -19,6 +20,7 @@ import {
   type RemoteDesktopGuestReady,
   type RemoteDesktopGuestSessionStarter,
   type RemoteDesktopGuestSessionState,
+  type SavedRemoteDesktopDevice,
 } from '../api/remote-desktop-access.js';
 import type { RemoteDesktopInviteBootstrapResult } from '../remote-desktop-invite-bootstrap.js';
 import { getApiBaseUrl, getExpectedUserId, subscribeAuthIdentityChange } from '../api.js';
@@ -34,6 +36,21 @@ import {
   type PersistedRemoteDesktopInviteBinding,
   type RemoteDesktopSessionBrowserKeyScope,
 } from '../remote-desktop-access-crypto.js';
+import {
+  clearRemoteDesktopConnectHistory,
+  loadRemoteDesktopConnectHistory,
+  loadRemoteDesktopLocalBookmarks,
+  recordRemoteDesktopConnectHistory,
+  removeRemoteDesktopConnectHistoryEntry,
+  removeRemoteDesktopLocalBookmark,
+  renameRemoteDesktopLocalBookmark,
+  saveRemoteDesktopLocalBookmark,
+  type RemoteDesktopConnectHistoryEntry,
+  type RemoteDesktopConnectHistoryMode,
+  type RemoteDesktopConnectHistoryOutcome,
+  type RemoteDesktopConnectHistoryScope,
+  type RemoteDesktopLocalBookmark,
+} from '../remote-desktop-connect-history.js';
 import './remote-desktop-access.css';
 
 export interface RemoteDesktopGuestAccessProps {
@@ -70,6 +87,23 @@ type GuestSaveContext = {
   bootstrapTicket: string;
   browserKeyThumbprint: string;
 };
+
+type MergedSavedRemoteDesktopEntry = {
+  publicNodeId: string;
+  displayName: string;
+  customLabel: string;
+  serverDevice: SavedRemoteDesktopDevice | null;
+  localBookmark: RemoteDesktopLocalBookmark | null;
+  sortTime: number;
+};
+
+function formatHistoryTimestamp(timestamp: number): string {
+  try {
+    return new Date(timestamp).toLocaleString();
+  } catch {
+    return '';
+  }
+}
 
 function normalizePublicNodeId(value: string | undefined): string {
   return isCanonicalRemoteDesktopConnectNodeIdString(value) ? value : '';
@@ -123,7 +157,7 @@ function validateGuestFormInput(publicNodeId: string, password: string) {
 
 export function RemoteDesktopGuestAccess({
   bootstrap = Promise.resolve({ status: 'unavailable' }),
-  api = createRemoteDesktopAccessApi(),
+  api: apiProp,
   sessionStarter = remoteDesktopGuestSessionStarter,
   initialPublicNodeId,
   standalone = true,
@@ -136,29 +170,135 @@ export function RemoteDesktopGuestAccess({
   onExit = () => window.location.replace('/'),
 }: RemoteDesktopGuestAccessProps) {
   const { t } = useTranslation();
+  const api = useMemo(() => apiProp ?? createRemoteDesktopAccessApi(), [apiProp]);
   const [state, setState] = useState<GuestUiState>('idle');
   const [publicNodeId, setPublicNodeId] = useState(() => readResumablePublicNodeId(standalone, initialPublicNodeId));
+  const [alias, setAlias] = useState('');
   const [password, setPassword] = useState('');
   const [target, setTarget] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [bookmarkNotice, setBookmarkNotice] = useState<string | null>(null);
+  const [aliasError, setAliasError] = useState<string | null>(null);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [authMode, setAuthMode] = useState<'login' | 'register' | null>(null);
   const [fallbackServerUrl, setFallbackServerUrl] = useState<string | null>(null);
   const [expectedAuthUserId, setExpectedAuthUserId] = useState<string | null>(() => getExpectedUserId());
   const loginUserIdRef = useRef<string | null>(null);
   const sessionKeyScopeRef = useRef<RemoteDesktopSessionBrowserKeyScope | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
   // Bearer/proof material is operational state only. Keep it out of the
   // render tree and clear it whenever this guest session stops.
   const saveReady = useRef<GuestSaveContext | null>(null);
   const [saveAvailable, setSaveAvailable] = useState(false);
+  const [saveCustomName, setSaveCustomName] = useState('');
   const [saved, setSaved] = useState(false);
+  const [serverSavedDevices, setServerSavedDevices] = useState<SavedRemoteDesktopDevice[]>([]);
+  const [localBookmarks, setLocalBookmarks] = useState<RemoteDesktopLocalBookmark[]>([]);
+  const [connectHistory, setConnectHistory] = useState<RemoteDesktopConnectHistoryEntry[]>([]);
+  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState('');
+  const [editingBusy, setEditingBusy] = useState(false);
   const session = useRef<{ stop(origin: RemoteDesktopStopOrigin): void } | null>(null);
   const invite = useRef<PersistedRemoteDesktopInviteBinding | null>(null);
   const video = useRef<HTMLVideoElement | null>(null);
   const alive = useRef(true);
   const attemptSeq = useRef(0);
 
+  const effectiveServerUrl = serverUrl !== undefined ? serverUrl : fallbackServerUrl;
+  const effectiveUserId = accountUserId !== undefined
+    ? (accountUserId?.trim() || null)
+    : (expectedAuthUserId ?? getExpectedUserId() ?? null);
+  const scopeServerUrl = effectiveServerUrl ?? getApiBaseUrl();
+  const storageScope = useMemo<RemoteDesktopConnectHistoryScope>(
+    () => ({ serverUrl: scopeServerUrl, userId: effectiveUserId }),
+    [scopeServerUrl, effectiveUserId],
+  );
+  const storageScopeRef = useRef(storageScope);
+  storageScopeRef.current = storageScope;
+
   const isCurrentAttempt = (seq: number) => alive.current && attemptSeq.current === seq;
+
+  const mergedSavedEntries = useMemo<MergedSavedRemoteDesktopEntry[]>(() => {
+    const byId = new Map<string, MergedSavedRemoteDesktopEntry>();
+    for (const serverDevice of serverSavedDevices) {
+      const custom = serverDevice.customName?.trim() || '';
+      const fallback = serverDevice.displayName?.trim() || '';
+      const customLabel = custom || (fallback && fallback !== serverDevice.publicNodeId ? fallback : '');
+      byId.set(serverDevice.publicNodeId, {
+        publicNodeId: serverDevice.publicNodeId,
+        displayName: customLabel || serverDevice.publicNodeId,
+        customLabel,
+        serverDevice,
+        localBookmark: null,
+        sortTime: serverDevice.savedAt,
+      });
+    }
+    for (const bookmark of localBookmarks) {
+      const existing = byId.get(bookmark.publicNodeId);
+      if (existing) {
+        const customLabel = existing.serverDevice?.customName?.trim()
+          || bookmark.name.trim()
+          || existing.customLabel;
+        byId.set(bookmark.publicNodeId, {
+          ...existing,
+          localBookmark: bookmark,
+          customLabel,
+          displayName: customLabel || bookmark.publicNodeId,
+          sortTime: Math.max(existing.sortTime, bookmark.updatedAt),
+        });
+      } else {
+        const customLabel = bookmark.name.trim();
+        byId.set(bookmark.publicNodeId, {
+          publicNodeId: bookmark.publicNodeId,
+          displayName: customLabel || bookmark.publicNodeId,
+          customLabel,
+          serverDevice: null,
+          localBookmark: bookmark,
+          sortTime: bookmark.updatedAt,
+        });
+      }
+    }
+    return [...byId.values()].sort((a, b) => b.sortTime - a.sortTime);
+  }, [serverSavedDevices, localBookmarks]);
+
+  const savedNameByNodeId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of mergedSavedEntries) {
+      if (entry.customLabel) map.set(entry.publicNodeId, entry.customLabel);
+    }
+    return map;
+  }, [mergedSavedEntries]);
+  const savedNameByNodeIdRef = useRef(savedNameByNodeId);
+  savedNameByNodeIdRef.current = savedNameByNodeId;
+
+  const savedNodeIdSet = useMemo(
+    () => new Set(mergedSavedEntries.map((entry) => entry.publicNodeId)),
+    [mergedSavedEntries],
+  );
+
+  const recordHistoryOutcome = (
+    scope: RemoteDesktopConnectHistoryScope,
+    nodeId: string,
+    mode: RemoteDesktopConnectHistoryMode,
+    lastOutcome: RemoteDesktopConnectHistoryOutcome,
+    explicitName?: string | null,
+  ) => {
+    if (!isCanonicalRemoteDesktopConnectNodeIdString(nodeId)) return;
+    const resolvedName = explicitName?.trim() || savedNameByNodeIdRef.current.get(nodeId) || undefined;
+    const updated = recordRemoteDesktopConnectHistory(scope, {
+      publicNodeId: nodeId,
+      name: resolvedName,
+      mode,
+      lastOutcome,
+    });
+    if (
+      alive.current
+      && scope.serverUrl === storageScopeRef.current.serverUrl
+      && (scope.userId ?? null) === (storageScopeRef.current.userId ?? null)
+    ) {
+      setConnectHistory(updated);
+    }
+  };
 
   useEffect(() => {
     if (!video.current) return;
@@ -166,15 +306,24 @@ export function RemoteDesktopGuestAccess({
     if (stream) void video.current.play().catch(() => {});
   }, [stream]);
 
-  const startReady = async (ready: RemoteDesktopGuestReady, targetLabel: string, seq: number) => {
+  const startReady = async (
+    ready: RemoteDesktopGuestReady,
+    targetLabel: string,
+    seq: number,
+    historyContext?: { scope: RemoteDesktopConnectHistoryScope; mode: RemoteDesktopConnectHistoryMode; name?: string | null },
+  ) => {
     const proof = await createRemoteDesktopBootstrapProof(ready);
     if (!isCurrentAttempt(seq)) return;
     session.current?.stop(REMOTE_DESKTOP_STOP_ORIGIN.GUEST_RETRY);
     session.current = null;
     setTarget(targetLabel);
     const attended = ready.source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK;
+    const attended = ready.source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK;
     let latestSessionState: RemoteDesktopGuestSessionState = attended ? 'waiting_for_consent' : 'approved';
     setState(latestSessionState);
+    if (historyContext) {
+      recordHistoryOutcome(historyContext.scope, targetLabel, historyContext.mode, latestSessionState, historyContext.name);
+    }
     try {
       const started = await sessionStarter.start({
         serverId: ready.serverId,
@@ -188,7 +337,11 @@ export function RemoteDesktopGuestAccess({
         },
       }, (next) => {
         latestSessionState = next;
-        if (isCurrentAttempt(seq)) setState(next);
+        if (!isCurrentAttempt(seq)) return;
+        setState(next);
+        if (historyContext) {
+          recordHistoryOutcome(historyContext.scope, targetLabel, historyContext.mode, next, historyContext.name);
+        }
       });
       if (!isCurrentAttempt(seq)) {
         started.stop(alive.current ? REMOTE_DESKTOP_STOP_ORIGIN.GUEST_RETRY : REMOTE_DESKTOP_STOP_ORIGIN.GUEST_UNMOUNT);
@@ -200,16 +353,32 @@ export function RemoteDesktopGuestAccess({
       setError(mapRemoteDesktopApiError(reason));
       if (latestSessionState === 'waiting_for_consent' || latestSessionState === 'approved') {
         setState('failed');
+        if (historyContext) {
+          recordHistoryOutcome(historyContext.scope, targetLabel, historyContext.mode, 'failed', historyContext.name);
+        }
       }
     }
   };
 
   const saveCurrentDevice = async () => {
     const context = saveReady.current;
-    if (!context) return;
+    if (!context || typeof api.saveDevice !== 'function') return;
+    const normalized = normalizeRemoteDesktopSavedDeviceCustomName(saveCustomName);
+    if (!normalized.ok) {
+      setAliasError(t('remote_desktop.guest.bookmark_invalid_name', {
+        max: REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS,
+      }));
+      return;
+    }
+    setAliasError(null);
     try {
-      await api.saveDevice(context);
+      const payload = normalized.value ? { ...context, customName: normalized.value } : context;
+      const savedDevice = await api.saveDevice(payload);
       if (!alive.current) return;
+      setServerSavedDevices((prev) => [
+        savedDevice,
+        ...prev.filter((item) => item.id !== savedDevice.id && item.publicNodeId !== savedDevice.publicNodeId),
+      ]);
       setSaved(true);
       saveReady.current = null;
       setSaveAvailable(false);
@@ -223,6 +392,7 @@ export function RemoteDesktopGuestAccess({
     if (ready.source !== REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD) {
       saveReady.current = null;
       setSaveAvailable(false);
+      setSaveCustomName('');
       return;
     }
     saveReady.current = {
@@ -230,7 +400,126 @@ export function RemoteDesktopGuestAccess({
       bootstrapTicket: ready.bootstrapTicket,
       browserKeyThumbprint: ready.browserKey.thumbprint,
     };
+    setSaveCustomName(alias.trim() || savedNameByNodeIdRef.current.get(targetLabel) || '');
     setSaveAvailable(true);
+  };
+
+  const handleSaveBookmarkFromForm = async () => {
+    if (!isCanonicalRemoteDesktopConnectNodeIdString(publicNodeId)) return;
+    const normalized = normalizeRemoteDesktopSavedDeviceCustomName(alias);
+    if (!normalized.ok) {
+      setAliasError(t('remote_desktop.guest.bookmark_invalid_name', {
+        max: REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS,
+      }));
+      setBookmarkNotice(null);
+      return;
+    }
+    setAliasError(null);
+    setError(null);
+    const updated = saveRemoteDesktopLocalBookmark(storageScope, {
+      publicNodeId,
+      name: normalized.value ?? '',
+    });
+    setLocalBookmarks(updated);
+    const matchingServer = serverSavedDevices.find((item) => item.publicNodeId === publicNodeId);
+    if (matchingServer && typeof api.renameSavedDevice === 'function') {
+      try {
+        const renamed = await api.renameSavedDevice(matchingServer.id, normalized.value);
+        if (alive.current) {
+          setServerSavedDevices((prev) => prev.map((item) => (item.id === renamed.id ? renamed : item)));
+        }
+      } catch {
+        if (alive.current) setError(t('remote_desktop.guest.rename_error'));
+        return;
+      }
+    }
+    if (alive.current) setBookmarkNotice(t('remote_desktop.guest.bookmark_saved'));
+  };
+
+  const handleFillNodeId = (nodeId: string, preferredName?: string) => {
+    setPublicNodeId(nodeId);
+    if (preferredName !== undefined) setAlias(preferredName);
+    setBookmarkNotice(null);
+    setAliasError(null);
+    setError(null);
+    passwordInputRef.current?.focus();
+  };
+
+  const handleStartRename = (entry: MergedSavedRemoteDesktopEntry) => {
+    setEditingNodeId(entry.publicNodeId);
+    setEditingName(entry.customLabel);
+    setAliasError(null);
+    setError(null);
+  };
+
+  const handleSaveRename = async (entry: MergedSavedRemoteDesktopEntry) => {
+    const normalized = normalizeRemoteDesktopSavedDeviceCustomName(editingName);
+    if (!normalized.ok) {
+      setAliasError(t('remote_desktop.guest.bookmark_invalid_name', {
+        max: REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS,
+      }));
+      return;
+    }
+    setAliasError(null);
+    setEditingBusy(true);
+    try {
+      if (entry.serverDevice && typeof api.renameSavedDevice === 'function') {
+        const updatedServer = await api.renameSavedDevice(entry.serverDevice.id, normalized.value);
+        if (!alive.current) return;
+        setServerSavedDevices((prev) => prev.map((item) => (item.id === updatedServer.id ? updatedServer : item)));
+      }
+      if (entry.localBookmark) {
+        const updatedLocal = renameRemoteDesktopLocalBookmark(storageScope, entry.publicNodeId, normalized.value);
+        if (updatedLocal && alive.current) setLocalBookmarks(updatedLocal);
+      }
+      if (alive.current) {
+        setEditingNodeId(null);
+        setEditingName('');
+      }
+    } catch {
+      if (alive.current) setError(t('remote_desktop.guest.rename_error'));
+    } finally {
+      if (alive.current) setEditingBusy(false);
+    }
+  };
+
+  const handleRemoveSavedEntry = async (entry: MergedSavedRemoteDesktopEntry) => {
+    setError(null);
+    if (entry.serverDevice && typeof api.removeSavedDevice === 'function') {
+      try {
+        await api.removeSavedDevice(entry.serverDevice.id);
+        if (!alive.current) return;
+        setServerSavedDevices((prev) => prev.filter((item) => item.id !== entry.serverDevice!.id));
+      } catch {
+        if (alive.current) setError(t('remote_desktop.guest.generic_error'));
+        return;
+      }
+    }
+    if (entry.localBookmark) {
+      setLocalBookmarks(removeRemoteDesktopLocalBookmark(storageScope, entry.publicNodeId));
+    }
+    if (editingNodeId === entry.publicNodeId) {
+      setEditingNodeId(null);
+      setEditingName('');
+    }
+  };
+
+  const handleSaveFromHistory = (entry: RemoteDesktopConnectHistoryEntry) => {
+    setBookmarkNotice(null);
+    setAliasError(null);
+    setLocalBookmarks(saveRemoteDesktopLocalBookmark(storageScope, {
+      publicNodeId: entry.publicNodeId,
+      name: entry.name ?? '',
+    }));
+  };
+
+  const handleRemoveHistoryItem = (nodeId: string) => {
+    setConnectHistory(removeRemoteDesktopConnectHistoryEntry(storageScope, nodeId));
+  };
+
+  const handleClearHistory = () => {
+    clearRemoteDesktopConnectHistory(storageScope);
+    setConnectHistory([]);
   };
 
   const resolveInvite = async () => {
@@ -326,6 +615,26 @@ export function RemoteDesktopGuestAccess({
     return () => { active = false; };
   }, [serverUrl]);
 
+  useEffect(() => {
+    setLocalBookmarks(loadRemoteDesktopLocalBookmarks(storageScope));
+    setConnectHistory(loadRemoteDesktopConnectHistory(storageScope));
+    setEditingNodeId(null);
+    setEditingName('');
+    setBookmarkNotice(null);
+    setAliasError(null);
+    if (!storageScope.userId || typeof api.listSavedDevices !== 'function') {
+      setServerSavedDevices([]);
+      return;
+    }
+    let active = true;
+    void api.listSavedDevices().then((devices) => {
+      if (active) setServerSavedDevices(devices);
+    }).catch(() => {
+      if (active) setServerSavedDevices([]);
+    });
+    return () => { active = false; };
+  }, [api, storageScope]);
+
   const provePassword = async (event: Event) => {
     event.preventDefault();
     const formValidation = validateGuestFormInput(publicNodeId, password);
@@ -376,6 +685,11 @@ export function RemoteDesktopGuestAccess({
       setPassword('');
       if (result.status !== 'ready') {
         if (result.status === 'auth_required') replacePublicNodeIdHistoryState(targetLabel, standalone);
+        if (result.status === 'device_offline') {
+          recordHistoryOutcome(keyScope, targetLabel, isPasswordBlank ? 'consent' : 'password', 'device_offline', alias);
+        } else if (result.status === 'unavailable') {
+          recordHistoryOutcome(keyScope, targetLabel, isPasswordBlank ? 'consent' : 'password', 'unavailable', alias);
+        }
         setState(result.status === 'auth_required'
           ? 'auth_required'
           : result.status === 'rate_limited' ? 'cooldown'
@@ -387,10 +701,21 @@ export function RemoteDesktopGuestAccess({
       replacePublicNodeIdHistoryState(null, standalone);
       captureSaveContext(result, targetLabel);
       setSaved(false);
-      await startReady(result, targetLabel, seq);
+      await startReady(result, targetLabel, seq, {
+        scope: keyScope,
+        mode: isPasswordBlank ? 'consent' : 'password',
+        name: alias,
+      });
     } catch (reason) {
       if (!isCurrentAttempt(seq)) return;
       setPassword('');
+      recordHistoryOutcome(
+        sessionKeyScopeRef.current ?? storageScopeRef.current,
+        targetLabel,
+        isPasswordBlank ? 'consent' : 'password',
+        'unavailable',
+        alias,
+      );
       setError(mapRemoteDesktopApiError(reason));
       setState(isPasswordBlank ? 'unavailable' : 'password_unavailable');
     }
@@ -417,8 +742,6 @@ export function RemoteDesktopGuestAccess({
     setAuthMode(null);
     retryOrReset();
   };
-
-  const effectiveServerUrl = serverUrl !== undefined ? serverUrl : fallbackServerUrl;
 
   // Authentication stays in this same-origin tab. Successful LoginPage flows
   // reload this exact scrubbed path; history.state then recovers the token hash
@@ -495,6 +818,7 @@ export function RemoteDesktopGuestAccess({
               </label>
               <label>{t('remote_desktop.guest.password')}
                 <input
+                  ref={passwordInputRef}
                   type="password"
                   maxLength={REMOTE_DESKTOP_ACCESS_LIMITS.LEGACY_PASSWORD_MAX_BYTES}
                   autoComplete="current-password"
@@ -503,6 +827,36 @@ export function RemoteDesktopGuestAccess({
                   onInput={(event) => setPassword(event.currentTarget.value)}
                 />
               </label>
+              <div class="remote-desktop-guest-alias-row">
+                <label>{t('remote_desktop.guest.alias_label')}
+                  <input
+                    type="text"
+                    maxLength={REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS}
+                    autoComplete="off"
+                    placeholder={t('remote_desktop.guest.alias_placeholder')}
+                    value={alias}
+                    onInput={(event) => {
+                      setAlias(event.currentTarget.value);
+                      setBookmarkNotice(null);
+                      setAliasError(null);
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  class="remote-desktop-guest-bookmark-btn"
+                  disabled={!isCanonicalRemoteDesktopConnectNodeIdString(publicNodeId)}
+                  onClick={() => void handleSaveBookmarkFromForm()}
+                >
+                  {t('remote_desktop.guest.bookmark_save')}
+                </button>
+              </div>
+              {bookmarkNotice && (
+                <p class="remote-desktop-guest-notice" role="status">{bookmarkNotice}</p>
+              )}
+              {aliasError && (
+                <p class="remote-desktop-guest-hint" role="alert">{aliasError}</p>
+              )}
               <button type="submit" disabled={!canSubmit}>
                 {isPasswordBlank ? t('remote_desktop.guest.connect_with_consent') : t('remote_desktop.guest.connect')}
               </button>
@@ -519,13 +873,153 @@ export function RemoteDesktopGuestAccess({
           );
         })()}
 
+        {state === 'idle' && mergedSavedEntries.length > 0 && (
+          <section class="remote-desktop-guest-section" aria-label={t('remote_desktop.guest.saved_devices_title')}>
+            <div class="remote-desktop-guest-section-header">
+              <h2>{t('remote_desktop.guest.saved_devices_title')}</h2>
+            </div>
+            <ul class="remote-desktop-guest-list">
+              {mergedSavedEntries.map((entry) => {
+                const isEditing = editingNodeId === entry.publicNodeId;
+                return (
+                  <li key={entry.publicNodeId} class="remote-desktop-guest-list-item">
+                    {isEditing ? (
+                      <div class="remote-desktop-guest-inline-edit">
+                        <input
+                          type="text"
+                          maxLength={REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS}
+                          aria-label={t('remote_desktop.guest.rename_placeholder')}
+                          placeholder={t('remote_desktop.guest.rename_placeholder')}
+                          value={editingName}
+                          disabled={editingBusy}
+                          onInput={(event) => setEditingName(event.currentTarget.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault();
+                              void handleSaveRename(entry);
+                            } else if (event.key === 'Escape') {
+                              event.preventDefault();
+                              setEditingNodeId(null);
+                              setEditingName('');
+                            }
+                          }}
+                        />
+                        <div class="remote-desktop-guest-item-actions">
+                          <button type="button" disabled={editingBusy} onClick={() => void handleSaveRename(entry)}>
+                            {t('remote_desktop.guest.rename_save')}
+                          </button>
+                          <button type="button" disabled={editingBusy} onClick={() => { setEditingNodeId(null); setEditingName(''); }}>
+                            {t('remote_desktop.guest.rename_cancel')}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          class="remote-desktop-guest-item-main"
+                          onClick={() => handleFillNodeId(entry.publicNodeId, entry.customLabel)}
+                        >
+                          <span class="remote-desktop-guest-item-title">
+                            <strong>{entry.displayName}</strong>
+                            <span class="remote-desktop-guest-badge">
+                              {entry.serverDevice ? t('remote_desktop.guest.saved_source_verified') : t('remote_desktop.guest.saved_source_local')}
+                            </span>
+                          </span>
+                          <span class="remote-desktop-guest-item-meta">
+                            <code>{entry.publicNodeId}</code>
+                          </span>
+                        </button>
+                        <div class="remote-desktop-guest-item-actions">
+                          <button type="button" onClick={() => handleStartRename(entry)}>
+                            {t('remote_desktop.guest.rename')}
+                          </button>
+                          <button type="button" onClick={() => void handleRemoveSavedEntry(entry)}>
+                            {t('common.remove')}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
+        {state === 'idle' && connectHistory.length > 0 && (
+          <section class="remote-desktop-guest-section" aria-label={t('remote_desktop.guest.history_title')}>
+            <div class="remote-desktop-guest-section-header">
+              <h2>{t('remote_desktop.guest.history_title')}</h2>
+              <button type="button" class="remote-desktop-guest-clear-btn" onClick={handleClearHistory}>
+                {t('remote_desktop.guest.history_clear')}
+              </button>
+            </div>
+            <ul class="remote-desktop-guest-list">
+              {connectHistory.map((item) => {
+                const resolvedName = savedNameByNodeId.get(item.publicNodeId) || item.name || item.publicNodeId;
+                const alreadySaved = savedNodeIdSet.has(item.publicNodeId);
+                return (
+                  <li key={item.publicNodeId} class="remote-desktop-guest-list-item">
+                    <button
+                      type="button"
+                      class="remote-desktop-guest-item-main"
+                      onClick={() => handleFillNodeId(item.publicNodeId, savedNameByNodeId.get(item.publicNodeId) || item.name)}
+                    >
+                      <span class="remote-desktop-guest-item-title">
+                        <strong>{resolvedName}</strong>
+                        <span class="remote-desktop-guest-badge">{t(`remote_desktop.guest.history_mode_${item.mode}`)}</span>
+                        <span class="remote-desktop-guest-badge">{t(`remote_desktop.guest.history_outcome_${item.lastOutcome}`)}</span>
+                      </span>
+                      <span class="remote-desktop-guest-item-meta">
+                        <code>{item.publicNodeId}</code>
+                        <span>{formatHistoryTimestamp(item.connectedAt)}</span>
+                      </span>
+                    </button>
+                    <div class="remote-desktop-guest-item-actions">
+                      {!alreadySaved && (
+                        <button type="button" onClick={() => handleSaveFromHistory(item)}>
+                          {t('remote_desktop.guest.bookmark_save')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={t('remote_desktop.guest.history_remove')}
+                        onClick={() => handleRemoveHistoryItem(item.publicNodeId)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
         {state !== 'idle' && <div class="remote-desktop-guest-state" role="status" aria-live="polite">
           <strong>{t(`remote_desktop.guest.state_${state}`)}</strong>
           {target && <p>{t('remote_desktop.guest.target', { target })}</p>}
           {state === 'waiting_for_consent' && <p>{t('remote_desktop.guest.waiting_help')}</p>}
-          {saveAvailable && !saved && (state === 'approved' || state === 'waiting_for_consent') && <button type="button" onClick={() => void saveCurrentDevice()}>
-            {t('remote_desktop.guest.save_device')}
-          </button>}
+          {saveAvailable && !saved && (state === 'approved' || state === 'waiting_for_consent') && (
+            <div class="remote-desktop-guest-save-row">
+              <input
+                type="text"
+                maxLength={REMOTE_DESKTOP_ACCESS_LIMITS.SAVED_DEVICE_CUSTOM_NAME_MAX_CHARS}
+                aria-label={t('remote_desktop.guest.save_name_placeholder')}
+                placeholder={t('remote_desktop.guest.save_name_placeholder')}
+                value={saveCustomName}
+                onInput={(event) => {
+                  setSaveCustomName(event.currentTarget.value);
+                  setAliasError(null);
+                }}
+              />
+              <button type="button" onClick={() => void saveCurrentDevice()}>
+                {t('remote_desktop.guest.save_device')}
+              </button>
+            </div>
+          )}
+          {aliasError && <p class="remote-desktop-guest-hint" role="alert">{aliasError}</p>}
           {saved && <p role="status">{t('remote_desktop.guest.saved_device')}</p>}
           {state === 'auth_required' && <>
             <p>{t('remote_desktop.guest.auth_required_help')}</p>
