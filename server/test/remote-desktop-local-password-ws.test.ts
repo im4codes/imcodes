@@ -386,7 +386,10 @@ describe('WsBridge local password sync and attended consent requester label', ()
   it('resolves authenticated requester display label on remote_desktop.consent.request', async () => {
     const serverId = `srv-local-pw-consent-${Date.now()}`;
     const hostId = 'host-00000000-0000-4000-8000-000000000103';
-    const { internals, ws } = makeBridgeWithControlledDaemon({ serverId, hostId, generation: 9 });
+    const { internals, ws, mockDb } = makeBridgeWithControlledDaemon({ serverId, hostId, generation: 9 });
+    await internals.sendRemoteDesktopNodeContext(mockDb, ws, 9);
+    await new Promise((r) => setTimeout(r, 10));
+    ws.sent.length = 0;
 
     const outcome = await internals.requestRemoteDesktopAttendedConsent({
       actor: {
@@ -411,6 +414,56 @@ describe('WsBridge local password sync and attended consent requester label', ()
     expect(ws.sent).toHaveLength(1);
     const consentReq = JSON.parse(ws.sent[0]!) as Record<string, unknown>;
     expect(consentReq.requesterLabel).toBe('Alice Chen (Laptop)');
+  });
+
+  it('blocks all local_password.state responses (QUERY, SET, malformed requestId, and push) until heartbeat_ack', async () => {
+    const serverId = `srv-lp-preack-${Date.now()}`;
+    const hostId = 'host-00000000-0000-4000-8000-000000000199';
+    const { internals, ws, mockDb, state } = makeBridgeWithControlledDaemon({ serverId, hostId, generation: 7 });
+    internals.controlledNodeHeartbeatAckedGeneration = 0;
+
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+      requestId: 'req-preack-query',
+      daemonGeneration: 7,
+    }, ws, 7);
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-preack-invalid',
+      hostId: 'not-valid',
+      daemonGeneration: 7,
+    }, ws, 7);
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-preack-set',
+      hostId,
+      daemonGeneration: 7,
+      password: 'ValidLocalPassword-123',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+    }, ws, 7);
+    await (internals as unknown as {
+      pushRemoteDesktopLocalPasswordState(d: Database, s: MockWs, g: number, h: string): Promise<void>;
+    }).pushRemoteDesktopLocalPasswordState(mockDb, ws, 7, hostId);
+    expect(ws.sent).toHaveLength(0);
+    expect(state.passwordRow).toBeNull();
+
+    // Once heartbeat_ack is recorded for generation 7, both QUERY and invalid-request replies work normally.
+    internals.controlledNodeHeartbeatAckedGeneration = 7;
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+      requestId: 'req-postack-query',
+      daemonGeneration: 7,
+    }, ws, 7);
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-postack-invalid',
+      hostId: 'not-valid',
+      daemonGeneration: 7,
+    }, ws, 7);
+    const frames = ws.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+    expect(frames).toHaveLength(2);
+    expect(frames[0]).toMatchObject({ type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE, requestId: 'req-postack-query', ok: true, enabled: false });
+    expect(frames[1]).toMatchObject({ type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE, requestId: 'req-postack-invalid', ok: false, error: 'invalid_request' });
   });
 
   it('prevents a delayed-KDF request on a superseded generation from overwriting newer state', async () => {
@@ -453,6 +506,7 @@ describe('WsBridge local password sync and attended consent requester label', ()
     const ws6 = new MockWs();
     internals.daemonWs = ws6;
     internals.daemonGeneration = 6;
+    internals.controlledNodeHeartbeatAckedGeneration = 6;
     internals.authenticated = true;
     internals.localPasswordKdf = {
       async hash(): Promise<string> {

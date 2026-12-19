@@ -64,9 +64,9 @@ describe('remote desktop management Web privacy API', () => {
     }, source)).toBe('failed');
   });
 
-  it('publishes failed instead of cancelled when remoteDesktopGuestSessionStarter client.start rejects without a terminal snapshot', async () => {
+  it('publishes failed instead of cancelled when remoteDesktopGuestSessionStarter client.start rejects with real client.stop cleanup', async () => {
     vi.spyOn(RemoteDesktopClient.prototype, 'start').mockRejectedValueOnce(new Error('remote_desktop_bootstrap_failed'));
-    vi.spyOn(RemoteDesktopClient.prototype, 'stop').mockImplementation(() => {});
+    const stopSpy = vi.spyOn(RemoteDesktopClient.prototype, 'stop');
     const states: RemoteDesktopGuestSessionState[] = [];
     await expect(remoteDesktopGuestSessionStarter.start({
       serverId: 'srv-boot-fail',
@@ -80,7 +80,36 @@ describe('remote desktop management Web privacy API', () => {
       },
       expiresAt: Date.now() + 30_000,
     }, (s) => states.push(s))).rejects.toThrow('remote_desktop_bootstrap_failed');
+    expect(stopSpy).toHaveBeenCalledTimes(1);
     expect(states).toEqual(['failed']);
+  });
+
+  it('preserves a prior specific terminal state when client.start rejects and real client.stop runs cleanup', async () => {
+    vi.spyOn(RemoteDesktopClient.prototype, 'start').mockImplementationOnce(async function mockStart(this: RemoteDesktopClient) {
+      (this as unknown as {
+        publish(patch: { state: string; error: string }): void;
+      }).publish({
+        state: REMOTE_DESKTOP_STATE.FAILED,
+        error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
+      });
+      throw new Error('access_denied');
+    });
+    const stopSpy = vi.spyOn(RemoteDesktopClient.prototype, 'stop');
+    const states: RemoteDesktopGuestSessionState[] = [];
+    await expect(remoteDesktopGuestSessionStarter.start({
+      serverId: 'srv-denied-fail',
+      hostId: 'host-denied-fail',
+      mode: 'control',
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+      bootstrapProof: {
+        ticket: 'B'.repeat(43),
+        browserKeyThumbprint: 'thumb',
+        signature: 'sig',
+      },
+      expiresAt: Date.now() + 30_000,
+    }, (s) => states.push(s))).rejects.toThrow('access_denied');
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(states).toEqual(['denied']);
   });
 
   it('uses the production begin/end routes and carries only the opaque epoch ref', async () => {

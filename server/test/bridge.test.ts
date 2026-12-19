@@ -113,6 +113,7 @@ import {
 } from '../../shared/remote-desktop-install.js';
 import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
+  REMOTE_DESKTOP_CONSENT_CANCEL_REASON,
   REMOTE_DESKTOP_CONSENT_MSG,
   REMOTE_DESKTOP_LINK_LIMITS,
   REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
@@ -649,18 +650,30 @@ describe('WsBridge', () => {
       daemonWs: MockWs;
       authenticated: boolean;
       daemonGeneration: number;
+      controlledNodeHeartbeatAckedGeneration: number;
       remoteDesktopAuthorityReadyGeneration: number | null;
+      remoteDesktopNodeContextDelivered: {
+        generation: number;
+        kind: 'current' | 'unavailable';
+        hostId: string | null;
+      } | null;
       daemonNodeRole: 'controlled';
       controlledNodeCapabilities: Set<string>;
       trySendRemoteDesktopConsent(command: {
         executionServerId: string;
         daemonGeneration: number;
-        message: RemoteDesktopConsentRequest;
+        message: RemoteDesktopConsentRequest | {
+          type: typeof REMOTE_DESKTOP_CONSENT_MSG.CANCEL;
+          approvalId: string;
+          reason: typeof REMOTE_DESKTOP_CONSENT_CANCEL_REASON[keyof typeof REMOTE_DESKTOP_CONSENT_CANCEL_REASON];
+        };
       }): boolean;
     };
     internals.daemonWs = daemon;
     internals.authenticated = true;
     internals.daemonGeneration = 4;
+    internals.controlledNodeHeartbeatAckedGeneration = 0;
+    internals.remoteDesktopNodeContextDelivered = null;
     internals.daemonNodeRole = 'controlled';
     internals.controlledNodeCapabilities = new Set([
       REMOTE_DESKTOP_CAPABILITY,
@@ -676,13 +689,42 @@ describe('WsBridge', () => {
       deadlineAt: 1_800_000_030_000,
       daemonGeneration: 4,
     };
+    const cancelMessage = {
+      type: REMOTE_DESKTOP_CONSENT_MSG.CANCEL,
+      approvalId: message.approvalId,
+      reason: REMOTE_DESKTOP_CONSENT_CANCEL_REASON.BROWSER_DISCONNECTED,
+    };
     const command = { executionServerId: serverId, daemonGeneration: 4, message };
 
     internals.remoteDesktopAuthorityReadyGeneration = null;
     expect(internals.trySendRemoteDesktopConsent(command)).toBe(false);
     expect(daemon.sent).toEqual([]);
 
+    // Authority ready without heartbeat_ack / delivered CURRENT: REQUEST blocked, CANCEL allowed.
     internals.remoteDesktopAuthorityReadyGeneration = 4;
+    expect(internals.trySendRemoteDesktopConsent(command)).toBe(false);
+    expect(internals.trySendRemoteDesktopConsent({ executionServerId: serverId, daemonGeneration: 4, message: cancelMessage })).toBe(true);
+    expect(daemon.sentStrings.map((value) => JSON.parse(value))).toEqual([cancelMessage]);
+    daemon.sent.length = 0;
+
+    // Heartbeat acked without delivered CURRENT: REQUEST still blocked.
+    internals.controlledNodeHeartbeatAckedGeneration = 4;
+    expect(internals.trySendRemoteDesktopConsent(command)).toBe(false);
+
+    // Delivered CURRENT for a different hostId: REQUEST still blocked.
+    internals.remoteDesktopNodeContextDelivered = {
+      generation: 4,
+      kind: 'current',
+      hostId: 'host-00000000-0000-4000-8000-999999999999',
+    };
+    expect(internals.trySendRemoteDesktopConsent(command)).toBe(false);
+
+    // Delivered CURRENT matching generation + hostId: REQUEST allowed.
+    internals.remoteDesktopNodeContextDelivered = {
+      generation: 4,
+      kind: 'current',
+      hostId: message.hostId,
+    };
     expect(internals.trySendRemoteDesktopConsent(command)).toBe(true);
     expect(daemon.sentStrings.map((value) => JSON.parse(value))).toEqual([message]);
     expect(internals.trySendRemoteDesktopConsent({ ...command, daemonGeneration: 3 })).toBe(false);

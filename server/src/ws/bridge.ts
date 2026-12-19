@@ -3370,7 +3370,8 @@ export class WsBridge {
     if (this.daemonWs !== ws
       || this.daemonGeneration !== connectionGeneration
       || !this.authenticated
-      || this.controlledNodeHeartbeatAckedGeneration !== connectionGeneration) {
+      || this.controlledNodeHeartbeatAckedGeneration !== connectionGeneration
+      || this.remoteDesktopAuthorityReadyGeneration !== connectionGeneration) {
       return;
     }
     const delivered = this.remoteDesktopNodeContextDelivered;
@@ -3460,7 +3461,8 @@ export class WsBridge {
         if (this.remoteDesktopNodeContextDelivered?.generation === connectionGeneration) {
           return;
         }
-        if (this.controlledNodeHeartbeatAckedGeneration !== connectionGeneration) {
+        if (this.controlledNodeHeartbeatAckedGeneration !== connectionGeneration
+          || this.remoteDesktopAuthorityReadyGeneration !== connectionGeneration) {
           return;
         }
         continue;
@@ -3826,7 +3828,17 @@ export class WsBridge {
           phases.reconcileMs = reconciledAt - startedAt;
           phases.revalidateMs = recovered === 0 ? Date.now() - reconciledAt : 0;
         }
-        if (isCurrent()) this.remoteDesktopAuthorityReadyGeneration = generation;
+        if (isCurrent()) {
+          this.remoteDesktopAuthorityReadyGeneration = generation;
+          if (this.db
+            && this.daemonWs
+            && this.daemonGeneration === generation
+            && this.authenticated
+            && this.daemonNodeRole === NODE_ROLE.CONTROLLED
+            && this.controlledNodeHeartbeatAckedGeneration === generation) {
+            void this.sendRemoteDesktopNodeContext(this.db, this.daemonWs, generation);
+          }
+        }
         return;
       } catch (error) {
         if (!isCurrent()) return;
@@ -20289,6 +20301,7 @@ export class WsBridge {
       && this.authenticated
       && this.daemonWs === ws
       && this.daemonGeneration === connectionGeneration
+      && this.controlledNodeHeartbeatAckedGeneration === connectionGeneration
       && ws.readyState === WebSocket.OPEN,
     );
   }
@@ -20546,6 +20559,16 @@ export class WsBridge {
       || !this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN
       || this.remoteDesktopAuthorityReadyGeneration !== this.daemonGeneration
       || !this.hasDaemonCapability(REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY)) return false;
+    if (parsed.value.type === REMOTE_DESKTOP_CONSENT_MSG.REQUEST) {
+      const delivered = this.remoteDesktopNodeContextDelivered;
+      if (this.controlledNodeHeartbeatAckedGeneration !== this.daemonGeneration
+        || !delivered
+        || delivered.generation !== this.daemonGeneration
+        || delivered.kind !== 'current'
+        || delivered.hostId !== parsed.value.hostId) {
+        return false;
+      }
+    }
     try {
       this.daemonWs.send(JSON.stringify(parsed.value));
       return true;

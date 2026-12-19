@@ -268,6 +268,7 @@ export function remoteDesktopGuestSessionStateFromSnapshot(
 export const remoteDesktopGuestSessionStarter: RemoteDesktopGuestSessionStarter = {
   async start(input, onState) {
     let lastState: RemoteDesktopGuestSessionState | null = null;
+    let suppressingCleanupSnapshot = false;
     const publishState = (state: RemoteDesktopGuestSessionState) => {
       if (lastState === state) return;
       lastState = state;
@@ -276,6 +277,7 @@ export const remoteDesktopGuestSessionStarter: RemoteDesktopGuestSessionStarter 
     const client = new RemoteDesktopClient(input.serverId, {
       onSnapshot(snapshot) {
         input.onSnapshot?.(snapshot);
+        if (suppressingCleanupSnapshot) return;
         const state = remoteDesktopGuestSessionStateFromSnapshot(snapshot, input.source);
         if (state) publishState(state);
       },
@@ -283,8 +285,16 @@ export const remoteDesktopGuestSessionStarter: RemoteDesktopGuestSessionStarter 
     try {
       await client.start();
     } catch (error) {
-      client.stop(REMOTE_DESKTOP_STOP_ORIGIN.START_FAILURE);
-      if (lastState === null || lastState === 'waiting_for_consent' || lastState === 'approved') {
+      const hadTerminalState = lastState !== null
+        && lastState !== 'waiting_for_consent'
+        && lastState !== 'approved';
+      suppressingCleanupSnapshot = true;
+      try {
+        client.stop(REMOTE_DESKTOP_STOP_ORIGIN.START_FAILURE);
+      } finally {
+        suppressingCleanupSnapshot = false;
+      }
+      if (!hadTerminalState) {
         publishState('failed');
       }
       throw error;

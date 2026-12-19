@@ -406,6 +406,79 @@ describe('WsBridge Batch B-2: heartbeat throttling, node context cache, ownershi
       // No stale frames leaked onto ws1.
       expect(ws1.sentFrames.filter((f) => f.daemonGeneration === gen2)).toHaveLength(0);
     });
+
+    it('holds node_context & local_password.state on early heartbeat until slow reconcile completes, then flushes once without another heartbeat', async () => {
+      const serverId = 'srv-rd-slow-reconcile';
+      const hostId = 'host-00000000-0000-4000-8000-000000000009';
+      let releaseRevalidator: (() => void) | null = null;
+      const revalidatorGate = new Promise<void>((resolve) => { releaseRevalidator = resolve; });
+      const prevRevalidator = (WsBridge as unknown as {
+        remoteDesktopReconnectRevalidator: ((sid: string, preserve?: unknown) => Promise<void>) | null;
+      }).remoteDesktopReconnectRevalidator;
+      WsBridge.setRemoteDesktopReconnectRevalidator(async (sid) => {
+        if (sid === serverId) await revalidatorGate;
+      });
+      try {
+        const db: Database = {
+          queryOne: async (sql: string) => {
+            if (sql.includes('remote_desktop_host_endpoints')) return { host_id: hostId };
+            if (sql.includes('remote_desktop_local_passwords') || sql.includes('remote_desktop_unattended_passwords')) return null;
+            if (sql.includes('FROM servers')) {
+              return {
+                token_hash: tokenHash,
+                user_id: 'owner-1',
+                owner_status: 'active',
+                node_role: 'controlled',
+                revoked_at: null,
+                os: CONTROLLED_NODE_OS_WIN,
+              };
+            }
+            return null;
+          },
+          query: async () => [],
+          execute: async () => ({ changes: 1 }),
+          exec: async () => {},
+          transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db),
+          close: () => {},
+        } as unknown as Database;
+
+        const bridge = WsBridge.get(serverId);
+        const ws = new MockWs();
+        bridge.handleDaemonConnection(ws as never, db, {} as never);
+        ws.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'test-token', capabilities: [] }));
+        await flush();
+
+        // Early heartbeat arrives while slow revalidator is still blocked:
+        // heartbeat_ack must be sent immediately, but CURRENT and local_password.state must NOT be sent yet.
+        ws.emit('message', JSON.stringify({ type: 'heartbeat' }));
+        await flush();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(ws.sentFrames.some((f) => f.type === 'heartbeat_ack')).toBe(true);
+        expect(ws.sentFrames.some((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT)).toBe(false);
+        expect(ws.sentFrames.some((f) => f.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE)).toBe(false);
+
+        const gen = bridge.daemonConnectionGeneration();
+        // Now release slow revalidator with NO further heartbeat: CURRENT + local_password.state flush immediately & once.
+        releaseRevalidator!();
+        await flush();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const ackIdx = ws.sentFrames.findIndex((f) => f.type === 'heartbeat_ack');
+        const ctxFrames = ws.sentFrames.filter((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT);
+        const ctxIdx = ws.sentFrames.findIndex((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT);
+        const lpIdx = ws.sentFrames.findIndex((f) => f.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE);
+        expect(ctxFrames).toEqual([{
+          type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
+          hostId,
+          daemonGeneration: gen,
+        }]);
+        expect(ackIdx).toBeGreaterThanOrEqual(0);
+        expect(ctxIdx).toBeGreaterThan(ackIdx);
+        expect(lpIdx).toBeGreaterThan(ctxIdx);
+      } finally {
+        releaseRevalidator?.();
+        WsBridge.setRemoteDesktopReconnectRevalidator(prevRevalidator as never);
+      }
+    });
   });
 
   describe('3. verifySessionOwnership main-session positive cache & invalidation', () => {
