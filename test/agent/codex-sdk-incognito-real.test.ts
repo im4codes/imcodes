@@ -1,13 +1,25 @@
 import { describe, expect, it, vi } from 'vitest';
 import { existsSync } from 'node:fs';
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import readline from 'node:readline';
 import { CodexSdkProvider } from '../../src/agent/providers/codex-sdk.js';
 
 const REAL_CODEX_BIN = '/usr/local/bin/codex';
+
+function isRunnableCodexBinary(binaryPath: string): boolean {
+  if (!existsSync(binaryPath)) return false;
+  const probe = spawnSync(binaryPath, ['--version'], {
+    stdio: 'ignore',
+    timeout: 5_000,
+    env: process.env,
+  });
+  return probe.status === 0 && !probe.error;
+}
+
+const HAS_REAL_CODEX_BIN = isRunnableCodexBinary(REAL_CODEX_BIN);
 
 async function collectFilesRecursive(dir: string): Promise<string[]> {
   if (!existsSync(dir)) return [];
@@ -24,7 +36,7 @@ async function collectFilesRecursive(dir: string): Promise<string[]> {
   return results;
 }
 
-describe.skipIf(!existsSync(REAL_CODEX_BIN))('real codex app-server ephemeral disk isolation', () => {
+describe.skipIf(!HAS_REAL_CODEX_BIN)('real codex app-server ephemeral disk isolation', () => {
   it('thread/start with ephemeral:true writes zero rollout files and rejects thread/resume in isolated CODEX_HOME', async () => {
     const codexHome = await mkdtemp(join(tmpdir(), 'imcodes-real-codex-incog-'));
     const child = spawn(REAL_CODEX_BIN, ['app-server'], {
@@ -100,8 +112,20 @@ describe.skipIf(!existsSync(REAL_CODEX_BIN))('real codex app-server ephemeral di
       expect(sessionFiles).toEqual([]);
     } finally {
       rl.close();
-      child.kill('SIGTERM');
-      await rm(codexHome, { recursive: true, force: true });
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise<void>((resolve) => {
+          const forceTimer = setTimeout(() => {
+            child.kill('SIGKILL');
+          }, 2_000);
+          child.once('exit', () => {
+            clearTimeout(forceTimer);
+            resolve();
+          });
+        });
+        child.kill('SIGTERM');
+        await exited;
+      }
+      await rm(codexHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 20_000);
 });
@@ -226,7 +250,7 @@ args = ["memory", "mcp"]
   };
 }
 
-describe.skipIf(!existsSync(REAL_CODEX_BIN))('real CodexSdkProvider imcodes-memory MCP isolation', () => {
+describe.skipIf(!HAS_REAL_CODEX_BIN)('real CodexSdkProvider imcodes-memory MCP isolation', () => {
   it('normal-first then incognito coexistence keeps imcodes-memory excluded/uncallable on incognito while active on normal', async () => {
     const sandbox = await setupIsolatedCodexMcpSandbox();
     const provider = new CodexSdkProvider();
