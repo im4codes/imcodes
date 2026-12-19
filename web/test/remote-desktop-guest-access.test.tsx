@@ -1998,4 +1998,131 @@ describe('RemoteDesktopGuestAccess', () => {
     expect(await screen.findByText(/waiting_for_consent/)).toBeTruthy();
     expect(starter.start).toHaveBeenCalledTimes(1);
   });
+
+  it('clears pending embedded-auth preservation when user selects a bookmark, history entry, or edits publicNodeId after same-user onWebLogin', async () => {
+    const serverUrl = 'https://srv-a.example';
+    const completeSameUserWebLogin = async (view: ReturnType<typeof render>, onWebLogin: ReturnType<typeof vi.fn>) => {
+      fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5987654321' } });
+      fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'secret-password' } });
+      fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+      await screen.findByText('remote_desktop.guest.state_auth_required');
+      fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.sign_in' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'login.password_signin' }));
+      fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'alice' } });
+      fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'Passw0rd1!' } });
+      fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
+      await waitFor(() => expect(onWebLogin).toHaveBeenCalledTimes(1));
+      await screen.findByLabelText(/public_id/);
+      return view;
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/password/login')) {
+        return new Response(JSON.stringify({ ok: true, apiKey: 'web-key-same', userId: 'user-a', keyId: 'kid-same' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const provePassword = vi.fn(async () => ({ status: 'auth_required' as const }));
+    const listEmpty = vi.fn(async () => []);
+
+    // (1) Selecting a saved bookmark after same-user onWebLogin (no submit) must clear on subsequent switch.
+    localStorage.setItem(
+      `imcodes_rd_saved_bookmarks_v1:${encodeURIComponent(serverUrl)}:user-a`,
+      JSON.stringify([{ publicNodeId: '5123456789', name: 'Alpha-Bookmark', savedAt: 1000 }]),
+    );
+    const onWebBookmark = vi.fn();
+    const view1 = render(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-a"
+        serverUrl={serverUrl}
+        onWebLogin={onWebBookmark}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await completeSameUserWebLogin(view1, onWebBookmark);
+    fireEvent.click(await screen.findByRole('button', { name: /Alpha-Bookmark/ }));
+    expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe('5123456789');
+    view1.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-b"
+        serverUrl={serverUrl}
+        onWebLogin={onWebBookmark}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect(listEmpty).toHaveBeenCalled());
+    expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe('');
+    view1.unmount();
+
+    // (2) Selecting a history entry after same-user onWebLogin (no submit) must clear on subsequent switch.
+    localStorage.clear();
+    localStorage.setItem(
+      `imcodes_rd_connect_history_v1:${encodeURIComponent(serverUrl)}:user-a`,
+      JSON.stringify([{ publicNodeId: '5999999999', name: 'Alpha-History', mode: 'password', lastOutcome: 'device_offline', connectedAt: 2000 }]),
+    );
+    const onWebHistory = vi.fn();
+    const view2 = render(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-a"
+        serverUrl={serverUrl}
+        onWebLogin={onWebHistory}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await completeSameUserWebLogin(view2, onWebHistory);
+    fireEvent.click(await screen.findByRole('button', { name: /Alpha-History/ }));
+    expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe('5999999999');
+    view2.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-b"
+        serverUrl={serverUrl}
+        onWebLogin={onWebHistory}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe(''));
+    view2.unmount();
+
+    // (3) Manually editing publicNodeId (even back to the original ID) must clear on subsequent switch.
+    localStorage.clear();
+    const onWebEdit = vi.fn();
+    const view3 = render(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-a"
+        serverUrl={serverUrl}
+        onWebLogin={onWebEdit}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await completeSameUserWebLogin(view3, onWebEdit);
+    const idInput = screen.getByLabelText(/public_id/) as HTMLInputElement;
+    fireEvent.input(idInput, { target: { value: '5111111111' } });
+    fireEvent.input(idInput, { target: { value: '5987654321' } });
+    view3.rerender(
+      <RemoteDesktopGuestAccess
+        standalone={false}
+        accountUserId="user-b"
+        serverUrl={serverUrl}
+        onWebLogin={onWebEdit}
+        onExit={vi.fn()}
+        api={{ provePassword, listSavedDevices: listEmpty } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect((screen.getByLabelText(/public_id/) as HTMLInputElement).value).toBe(''));
+  });
 });

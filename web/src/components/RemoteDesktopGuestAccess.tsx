@@ -683,8 +683,13 @@ export function RemoteDesktopGuestAccess({
     }
   };
 
+  const updateTargetPublicNodeId = (nextId: string) => {
+    pendingEmbeddedAuthTransitionRef.current = null;
+    setPublicNodeId(nextId);
+  };
+
   const handleFillNodeId = (nodeId: string, preferredName?: string) => {
-    setPublicNodeId(nodeId);
+    updateTargetPublicNodeId(nodeId);
     setAlias(preferredName ?? '');
     aliasAutoFilledForRef.current = nodeId;
     setBookmarkNotice(null);
@@ -1096,7 +1101,10 @@ export function RemoteDesktopGuestAccess({
     }
   };
 
-  const retryOrReset = () => {
+  const retryOrReset = (options?: { preservePendingEmbeddedAuth?: boolean }) => {
+    if (!options?.preservePendingEmbeddedAuth) {
+      pendingEmbeddedAuthTransitionRef.current = null;
+    }
     attemptSeq.current += 1;
     activeAttemptTargetScopeKeyRef.current = null;
     session.current?.stop(REMOTE_DESKTOP_STOP_ORIGIN.GUEST_RETRY);
@@ -1119,7 +1127,7 @@ export function RemoteDesktopGuestAccess({
       ? { fromScopeKey: scopeKeyRef.current }
       : null;
     setAuthMode(null);
-    retryOrReset();
+    retryOrReset({ preservePendingEmbeddedAuth: trackScopeTransition });
   };
 
   // Authentication stays in this same-origin tab. Successful LoginPage flows
@@ -1209,7 +1217,7 @@ export function RemoteDesktopGuestAccess({
                   value={publicNodeId}
                   onInput={(event) => {
                     const nextId = event.currentTarget.value;
-                    setPublicNodeId(nextId);
+                    updateTargetPublicNodeId(nextId);
                     if (aliasAutoFilledForRef.current !== null && aliasAutoFilledForRef.current !== nextId) {
                       setAlias('');
                       aliasAutoFilledForRef.current = null;
@@ -1439,7 +1447,7 @@ export function RemoteDesktopGuestAccess({
             || state === 'password_invalid' || state === 'device_offline' || state === 'failed'
             || state === 'cooldown' || state === 'denied' || state === 'timeout' || state === 'cancelled'
             || (!standalone && state === 'auth_required'))
-            && <button type="button" onClick={retryOrReset}>{t('remote_desktop.guest.try_again')}</button>}
+            && <button type="button" onClick={() => retryOrReset()}>{t('remote_desktop.guest.try_again')}</button>}
         </div>}
         {stream && <video
           ref={video}
