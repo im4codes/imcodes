@@ -2012,9 +2012,33 @@ TEST(PeerSessionTest,
   EXPECT_EQ(PeerSessionTestAccessor::LastFailureDetailForTest(*session),
             "prior.detail");
 
+  // Direct 8 -> 12 Mbps preference-floor probe (encoder still holds 8 Mbps
+  // reserved) must also defer silently without emitting adapter_failure.
+  webrtc::VideoEncoder::RateControlParameters rate_8m;
+  ASSERT_TRUE(rate_8m.bitrate.SetBitrate(0, 0, 8'000'000));
+  rate_8m.framerate_fps = 30.0;
+  enc.SetRates(rate_8m);
+  ASSERT_TRUE(PeerSessionTestAccessor::UpdateQualityTargetForTest(
+      *session, 8'000'000, 1600, 900));
+  emitted.clear();
+  PeerSessionTestAccessor::SetLastFailureForTest(*session, "prior.source",
+                                                 "prior.detail");
+  Json::Value probe_pref = BaseControlFrame(seq++, "set_quality_preference");
+  probe_pref["sessionId"] = kSessionId;
+  probe_pref["maxHeight"] = 0;
+  probe_pref["maxFps"] = 30;
+  probe_pref["maxBitrateBps"] = 12'000'000;
+  probe_pref["priority"] = "balanced";
+  PeerSessionTestAccessor::ReceiveControlData(*session, probe_pref);
+  EXPECT_TRUE(FilterWorkerDiags(emitted, "adapter_failure").empty());
+  EXPECT_EQ(PeerSessionTestAccessor::LastFailureSourceForTest(*session),
+            "prior.source");
+  EXPECT_EQ(PeerSessionTestAccessor::LastFailureDetailForTest(*session),
+            "prior.detail");
+
   // Genuine unexpected mismatch on a steady-state open single-viewer encoder
-  // (no pending reconfigure, no legacy/HW/SW cap) must still emit
-  // adapter_failure("quality_rejected").
+  // (no pending reconfigure, no legacy/HW/SW cap, no floor probe) must still
+  // emit adapter_failure("quality_rejected").
   EXPECT_FALSE(enc.GetRuntimeDiagnostics().reconfigure_pending);
   const common::QualitySelection unexpected_mismatch{
       "900p30", {1600, 900}, 30, 4'000'000, 12'000'000};

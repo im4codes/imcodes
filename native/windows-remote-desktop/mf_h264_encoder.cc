@@ -531,33 +531,50 @@ MfH264QualityDecision EvaluateMfH264QualityDecision(
   }
   decision.has_encoder_bitrate = true;
   decision.encoder_bitrate_bps = own->bitrate_bps;
-  const bool exact = own->preset == selection.preset_id &&
-                     own->width ==
-                         static_cast<int>(selection.encoded_pixels.width) &&
-                     own->height ==
-                         static_cast<int>(selection.encoded_pixels.height) &&
-                     own->fps == static_cast<int>(selection.frame_rate) &&
-                     own->bitrate_bps == selection.bitrate_bps;
+  const bool dims_match =
+      own->width == static_cast<int>(selection.encoded_pixels.width) &&
+      own->height == static_cast<int>(selection.encoded_pixels.height);
+  const bool fps_match = own->fps == static_cast<int>(selection.frame_rate);
+  const bool bitrate_match = own->bitrate_bps == selection.bitrate_bps;
+  const bool exact =
+      own->preset == selection.preset_id && dims_match && fps_match &&
+      bitrate_match;
   decision.accepted = exact || (active_encoder_count > 1 && !closed);
   if (!decision.accepted && !closed) {
     // Expected asynchronous or policy-capped mismatches defer silently while
-    // genuine steady-state mismatches still surface quality_rejected.
-    const bool hw_fps_capped =
-        own->hardware_fps_capped &&
-        static_cast<int>(selection.frame_rate) > own->fps;
+    // genuine steady-state mismatches (including on legacy Intel) still
+    // surface quality_rejected.
+    const bool bitrate_probe_lag =
+        own->preference_enforce_bitrate_floor &&
+        own->reserved_bitrate_bps > 0 &&
+        own->bitrate_bps == own->reserved_bitrate_bps &&
+        own->preference_minimum_bitrate_bps > own->reserved_bitrate_bps &&
+        selection.bitrate_bps == own->preference_minimum_bitrate_bps;
+    const bool fps_capped_mismatch =
+        own->effective_max_fps > 0 &&
+        static_cast<int>(selection.frame_rate) > own->effective_max_fps &&
+        own->fps <= own->effective_max_fps;
     const bool hw_res_capped =
-        own->hardware_resolution_capped &&
+        own->hardware && own->hardware_resolution_capped &&
         static_cast<int>(selection.encoded_pixels.height) >
             kSoftwareEncoderMaxHeight;
-    const bool sw_capped =
+    const bool sw_ceiling_capped =
         !own->hardware &&
         (static_cast<int>(selection.encoded_pixels.height) >
              kSoftwareEncoderMaxHeight ||
-         static_cast<int>(selection.frame_rate) > kSoftwareEncoderMaxFps ||
          selection.bitrate_bps > kSoftwareEncoderMaxBitrateBps);
-    decision.deferred = own->reconfigure_pending ||
-                        own->legacy_intel_in_place || hw_fps_capped ||
-                        hw_res_capped || sw_capped;
+    const bool bitrate_ok = bitrate_match || bitrate_probe_lag;
+    const bool fps_ok = fps_match || fps_capped_mismatch;
+    const bool dims_ok = dims_match || hw_res_capped || sw_ceiling_capped ||
+                         fps_capped_mismatch;
+    const bool legacy_in_place_mismatch =
+        own->legacy_intel_in_place && bitrate_ok &&
+        (!dims_match || fps_capped_mismatch);
+    const bool cap_or_probe_explained =
+        bitrate_ok && fps_ok && dims_ok &&
+        (fps_capped_mismatch || hw_res_capped || sw_ceiling_capped);
+    decision.deferred = own->reconfigure_pending || bitrate_probe_lag ||
+                        legacy_in_place_mismatch || cap_or_probe_explained;
   }
   return decision;
 }
@@ -2925,6 +2942,24 @@ bool MfH264Encoder::HighResolutionTimerActiveForTest() const {
 }
 
 void MfH264Encoder::PublishDiagnostics() const {
+  const bool legacy_intel_in_place =
+      initialized_ && hardware_ && IsLegacyIntelHardwareMftLocked();
+  int effective_max_fps = 0;
+  if (initialized_ && !hardware_) {
+    effective_max_fps =
+        software_max_fps_ > 0
+            ? std::min(software_max_fps_, kSoftwareEncoderMaxFps)
+            : kSoftwareEncoderMaxFps;
+  } else if (legacy_intel_in_place) {
+    effective_max_fps =
+        hardware_max_fps_ > 0
+            ? std::min(hardware_max_fps_, kLegacyIntelHardwareMftMaxFps)
+            : kLegacyIntelHardwareMftMaxFps;
+  } else if (hardware_max_fps_ > 0) {
+    effective_max_fps = hardware_max_fps_;
+  }
+  const QualityPreference effective_pref = NormalizeQualityPreference(
+      EffectiveQualityPreferenceLocked(initialized_ && !hardware_));
   diagnostics_ = {
       initialized_,
       hardware_,
@@ -2939,9 +2974,12 @@ void MfH264Encoder::PublishDiagnostics() const {
       software_fallback_state_,
       software_fallback_seq_,
       reconfigure_pending_,
-      hardware_max_fps_ > 0,
+      legacy_intel_in_place,
+      effective_max_fps,
       hardware_resolution_capped_,
-      initialized_ && hardware_ && IsLegacyIntelHardwareMftLocked(),
+      reserved_bitrate_bps_,
+      effective_pref.minimum_bitrate_bps,
+      effective_pref.enforce_bitrate_floor,
   };
   std::lock_guard lock(g_diagnostics_mutex);
   g_diagnostics = diagnostics_;

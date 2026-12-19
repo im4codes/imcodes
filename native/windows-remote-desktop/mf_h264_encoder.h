@@ -69,9 +69,12 @@ struct MfH264RuntimeDiagnostics {
   SoftwareFallbackState software_fallback_state = SoftwareFallbackState::kNone;
   uint64_t software_fallback_seq = 0;
   bool reconfigure_pending = false;
-  bool hardware_fps_capped = false;
-  bool hardware_resolution_capped = false;
   bool legacy_intel_in_place = false;
+  int effective_max_fps = 0;
+  bool hardware_resolution_capped = false;
+  uint32_t reserved_bitrate_bps = 0;
+  uint32_t preference_minimum_bitrate_bps = 0;
+  bool preference_enforce_bitrate_floor = false;
 };
 
 struct MfH264PerformanceDiagnostics {

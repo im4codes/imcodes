@@ -679,12 +679,67 @@ TEST_F(MfH264EncoderTest, SinglePeerStillRejectsAnActualQualityMismatch) {
   EXPECT_FALSE(deferred_pending.accepted);
   EXPECT_TRUE(deferred_pending.deferred);
 
+  // Legacy Intel MUST NOT swallow a steady-state pure bitrate fault (6M vs 4M).
   MfH264RuntimeDiagnostics legacy = own;
   legacy.legacy_intel_in_place = true;
-  const MfH264QualityDecision deferred_legacy = EvaluateMfH264QualityDecision(
-      legacy, mismatched, 1, false);
-  EXPECT_FALSE(deferred_legacy.accepted);
-  EXPECT_TRUE(deferred_legacy.deferred);
+  legacy.effective_max_fps = kLegacyIntelHardwareMftMaxFps;
+  const MfH264QualityDecision rejected_legacy_bitrate =
+      EvaluateMfH264QualityDecision(legacy, mismatched, 1, false);
+  EXPECT_FALSE(rejected_legacy_bitrate.accepted);
+  EXPECT_FALSE(rejected_legacy_bitrate.deferred);
+
+  // Legacy Intel DOES defer a mismatch explained by retained dimensions / FPS cap.
+  const imcodes::remote_desktop::common::QualitySelection legacy_res_switch{
+      "720p120", {1280, 720}, 120, 6'000'000, 6'000'000};
+  const MfH264QualityDecision deferred_legacy_switch =
+      EvaluateMfH264QualityDecision(legacy, legacy_res_switch, 1, false);
+  EXPECT_FALSE(deferred_legacy_switch.accepted);
+  EXPECT_TRUE(deferred_legacy_switch.deferred);
+
+  // Bitrate probe lag: encoder holds 8 Mbps reserved while transport probes
+  // viewer_preference_.minimum_bitrate_bps = 12 Mbps on the same 900p30 rung.
+  MfH264RuntimeDiagnostics probe_own;
+  probe_own.initialized = true;
+  probe_own.hardware = true;
+  probe_own.preset = "900p30";
+  probe_own.width = 1600;
+  probe_own.height = 900;
+  probe_own.fps = 30;
+  probe_own.bitrate_bps = 8'000'000;
+  probe_own.reserved_bitrate_bps = 8'000'000;
+  probe_own.preference_enforce_bitrate_floor = true;
+  probe_own.preference_minimum_bitrate_bps = 12'000'000;
+  const imcodes::remote_desktop::common::QualitySelection probe_sel{
+      "900p30", {1600, 900}, 30, 12'000'000, 12'000'000};
+  const MfH264QualityDecision deferred_probe =
+      EvaluateMfH264QualityDecision(probe_own, probe_sel, 1, false);
+  EXPECT_FALSE(deferred_probe.accepted);
+  EXPECT_TRUE(deferred_probe.deferred);
+
+  // Software MFT stepped down to software_max_fps_ = 30 defers a 60 fps request
+  // while still rejecting a steady-state pure bitrate fault at 30 fps.
+  MfH264RuntimeDiagnostics sw_capped;
+  sw_capped.initialized = true;
+  sw_capped.hardware = false;
+  sw_capped.preset = "1080p30";
+  sw_capped.width = 1920;
+  sw_capped.height = 1080;
+  sw_capped.fps = 30;
+  sw_capped.bitrate_bps = 25'000'000;
+  sw_capped.effective_max_fps = 30;
+  const imcodes::remote_desktop::common::QualitySelection sw_60fps{
+      "1080p60", {1920, 1080}, 60, 25'000'000, 25'000'000};
+  const MfH264QualityDecision deferred_sw_fps =
+      EvaluateMfH264QualityDecision(sw_capped, sw_60fps, 1, false);
+  EXPECT_FALSE(deferred_sw_fps.accepted);
+  EXPECT_TRUE(deferred_sw_fps.deferred);
+
+  const imcodes::remote_desktop::common::QualitySelection sw_bad_bitrate{
+      "1080p30", {1920, 1080}, 30, 10'000'000, 25'000'000};
+  const MfH264QualityDecision rejected_sw_bitrate =
+      EvaluateMfH264QualityDecision(sw_capped, sw_bad_bitrate, 1, false);
+  EXPECT_FALSE(rejected_sw_bitrate.accepted);
+  EXPECT_FALSE(rejected_sw_bitrate.deferred);
 }
 
 TEST_F(MfH264EncoderTest, SustainsPacedProductionLadder) {
