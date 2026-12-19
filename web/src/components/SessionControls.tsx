@@ -7646,7 +7646,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     opts?: { trailingSpace?: boolean | 'if_after'; syncHistory?: boolean },
   ): string => {
     const el = divRef.current;
-    const current = el ? readComposerElementText(el) : '';
+    const current = el ? readComposerElementText(el, { preserveEditingLines: true }) : '';
     const start = Math.min(Math.max(0, saved.start), current.length);
     const end = Math.min(Math.max(start, saved.end), current.length);
     const before = current.slice(0, start);
@@ -14940,7 +14940,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const handleQuickTriggerClick = useCallback((trigger: 'at' | 'alias' | 'skill' | 'cloud_doc' | 'machine' | 'task_pair' | 'phrase' | 'command') => {
     if (!activeSession || inputDisabledRef.current) return;
     const el = divRef.current;
-    const fallbackEnd = el ? readComposerElementText(el).length : 0;
+    const fallbackEnd = el ? readComposerElementText(el, { preserveEditingLines: true }).length : 0;
     const savedOffsets = (el ? getComposerSelectionOffsets(el) : null) ?? { start: fallbackEnd, end: fallbackEnd };
     if (!composerFocusedRef.current && el) {
       focusComposerForTyping();

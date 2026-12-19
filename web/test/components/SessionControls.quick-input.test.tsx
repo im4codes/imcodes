@@ -129,7 +129,7 @@ vi.mock('../../src/api.js', () => ({
   apiFetch: vi.fn().mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } }),
 }));
 
-import { SessionControls, matchInlineAliasTrigger, matchInlineSkillTrigger } from '../../src/components/SessionControls.js';
+import { SessionControls, matchInlineAliasTrigger, matchInlineSkillTrigger, readComposerElementText } from '../../src/components/SessionControls.js';
 import type { SessionInfo } from '../../src/types.js';
 
 const makeSession = (overrides: Partial<SessionInfo> = {}): SessionInfo => ({
@@ -2289,6 +2289,35 @@ describe('mobile composer focus dual-row quick triggers', () => {
       fireEvent.click(container.querySelector('[data-mock-at-delegate="deck_w2"]')!);
       expect(input.textContent).toBe('Mail user@example.com');
 
+      // Multiline DOM blank line + selected range replacement preserves editing lines and exact caret.
+      input.innerHTML = '<div>Before</div><div><br></div><div>Mid After</div>';
+      const thirdLineText = input.childNodes[2].firstChild as Text;
+      const mlRange = document.createRange();
+      mlRange.setStart(thirdLineText, 0);
+      mlRange.setEnd(thirdLineText, 3);
+      const mlSel = window.getSelection()!;
+      mlSel.removeAllRanges();
+      mlSel.addRange(mlRange);
+      clickTrigger(toolbar, 'phrase');
+      fireEvent.click(container.querySelector('[data-quick-phrase="check errors"]')!);
+      expect(readComposerElementText(input, { preserveEditingLines: true })).toBe('Before\n\ncheck errors After');
+      expect(readCaret(input)).toBe('Before\n\ncheck errors'.length);
+
+      // Trailing newline with caret on the new line keeps the newline instead of collapsing onto line 1.
+      setDraftAndCaret(input, 'Before\n', 7);
+      clickTrigger(toolbar, 'phrase');
+      fireEvent.click(container.querySelector('[data-quick-phrase="check errors"]')!);
+      expect(readComposerElementText(input, { preserveEditingLines: true })).toBe('Before\ncheck errors');
+      expect(readCaret(input)).toBe('Before\ncheck errors'.length);
+
+      // Trailing newline with no active selection uses preserveEditingLines fallbackEnd.
+      input.textContent = 'Before\n';
+      window.getSelection()?.removeAllRanges();
+      clickTrigger(toolbar, 'phrase');
+      fireEvent.click(container.querySelector('[data-quick-phrase="check errors"]')!);
+      expect(readComposerElementText(input, { preserveEditingLines: true })).toBe('Before\ncheck errors');
+      expect(readCaret(input)).toBe('Before\ncheck errors'.length);
+
       // Switching to mobileComposerExpanded wraps composer + pickers inside .controls-wrapper-mobile-expanded.
       Object.defineProperty(input, 'clientHeight', { configurable: true, value: 32 });
       Object.defineProperty(input, 'scrollHeight', { configurable: true, value: 44 });
@@ -2299,12 +2328,20 @@ describe('mobile composer focus dual-row quick triggers', () => {
       fireEvent.click(expandBtn);
       expect(container.querySelector('.controls-wrapper-mobile-expanded')).toBeTruthy();
       expect(container.querySelector('.controls-composer-mobile-expanded .controls-composer-quick-triggers')).toBeTruthy();
-      setDraftAndCaret(input, 'Before After', 7);
+      input.innerHTML = '<div>Before</div><div><br></div><div>Mid After</div>';
+      const expThird = input.childNodes[2].firstChild as Text;
+      const expRange = document.createRange();
+      expRange.setStart(expThird, 0);
+      expRange.setEnd(expThird, 3);
+      const expSel = window.getSelection()!;
+      expSel.removeAllRanges();
+      expSel.addRange(expRange);
       clickTrigger(container.querySelector('.controls-composer-quick-triggers')!, 'task_pair');
       const expandedPicker = container.querySelector('.controls-wrapper-mobile-expanded .controls .controls-task-pair-picker');
       expect(expandedPicker).toBeTruthy();
       fireEvent.mouseDown(expandedPicker!.querySelector('[data-task-pair-id="tsk-caret"]')!);
-      expect(input.textContent).toBe('Before %Fix mobile bar After');
+      expect(readComposerElementText(input, { preserveEditingLines: true })).toBe('Before\n\n%Fix mobile bar After');
+      expect(readCaret(input)).toBe('Before\n\n%Fix mobile bar'.length);
 
       // Collapse and verify desktop/typed @ does NOT unconditionally insert a space before @path.
       fireEvent.click(container.querySelector('.controls-composer-backdrop')!);
