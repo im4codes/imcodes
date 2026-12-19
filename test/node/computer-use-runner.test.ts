@@ -3823,24 +3823,25 @@ done
     const prevExe = process.env.IMCODES_COMPUTER_USE_EXE;
     process.env.IMCODES_COMPUTER_USE_EXE = stub;
     await closeComputerUseRuntimeForProcessExit();
-    const warmStubRuntime = async () => {
+    let warmupSeq = 0;
+    const warmStubRuntime = async (mode = 'static') => {
       await closeComputerUseRuntimeForProcessExit();
       writeFileSync(countFile, '0');
       writeFileSync(modeFile, 'static');
       const warmRes = await runComputerUseTool({
-        correlationId: `corr_wait_warmup_${Date.now()}`,
+        correlationId: `corr_wait_warmup_${++warmupSeq}`,
         tool: 'screenshot',
         arguments: {},
         timeoutMs: 5_000,
       });
       expect(warmRes.ok, warmRes.error).toBe(true);
       writeFileSync(countFile, '0');
+      writeFileSync(modeFile, mode);
     };
 
     try {
       // 1. Static screen times out with changed:false and zero image content items
-      await warmStubRuntime();
-      writeFileSync(modeFile, 'static');
+      await warmStubRuntime('static');
       const staticRes = await runComputerUseTool({
         correlationId: 'corr_wait_static_01',
         tool: 'wait_for_screen_change',
@@ -3857,8 +3858,7 @@ done
       expect(staticJson.baselineHash).toBe(staticJson.lastHash);
 
       // 2. Real change triggers immediately; includeImage:false omits image, includeImage:true attaches it
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'change_on_2');
+      await warmStubRuntime('change_on_2');
       const changedNoImg = await runComputerUseTool({
         correlationId: 'corr_wait_change_no_img',
         tool: 'wait_for_screen_change',
@@ -3874,8 +3874,7 @@ done
         samples: 2,
       });
 
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'change_on_2');
+      await warmStubRuntime('change_on_2');
       const changedWithImg = await runComputerUseTool({
         correlationId: 'corr_wait_change_with_img',
         tool: 'wait_for_screen_change',
@@ -3891,8 +3890,7 @@ done
       });
 
       // 3. Outside-region change is ignored; inside-region change triggers
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'change_on_2');
+      await warmStubRuntime('change_on_2');
       const outsideRegion = await runComputerUseTool({
         correlationId: 'corr_wait_region_outside',
         tool: 'wait_for_screen_change',
@@ -3908,8 +3906,7 @@ done
         diffRatio: 0,
       });
 
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'left_change_on_2');
+      await warmStubRuntime('left_change_on_2');
       const insideRegion = await runComputerUseTool({
         correlationId: 'corr_wait_region_inside',
         tool: 'wait_for_screen_change',
@@ -3924,8 +3921,7 @@ done
       });
 
       // 4. Tiny single-pixel noise stays below threshold
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'noise_on_2');
+      await warmStubRuntime('noise_on_2');
       const noiseRes = await runComputerUseTool({
         correlationId: 'corr_wait_noise_01',
         tool: 'wait_for_screen_change',
@@ -3941,8 +3937,7 @@ done
       });
 
       // 5. Out-of-bounds region fails closed
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'static');
+      await warmStubRuntime('static');
       const oobRes = await runComputerUseTool({
         correlationId: 'corr_wait_region_oob',
         tool: 'wait_for_screen_change',
@@ -3953,8 +3948,7 @@ done
       expect(oobRes.error).toBe('region_out_of_bounds');
 
       // 6. Screenshot error propagates immediately (never masked as changed:false)
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'error');
+      await warmStubRuntime('error');
       const errRes = await runComputerUseTool({
         correlationId: 'corr_wait_error_01',
         tool: 'wait_for_screen_change',
@@ -3965,8 +3959,7 @@ done
       expect(errRes.error).toContain('screenshot_device_lost');
 
       // 7. AbortSignal exits promptly
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'static');
+      await warmStubRuntime('static');
       const ac = new AbortController();
       const abortTimer = setTimeout(() => ac.abort(), 120);
       const t0 = Date.now();
@@ -3982,8 +3975,7 @@ done
       expect(Date.now() - t0).toBeLessThan(1_500);
 
       // 8. R2 P0 #2: slow baseline exceeding timeoutMs (with 30s outer timeout) times out promptly
-      await warmStubRuntime();
-      writeFileSync(modeFile, 'slow_baseline');
+      await warmStubRuntime('slow_baseline');
       const tSlowBase = Date.now();
       const slowBaseRes = await runComputerUseTool({
         correlationId: 'corr_wait_slow_base',
@@ -3997,8 +3989,7 @@ done
       expect(Date.now() - tSlowBase).toBeLessThan(1_500);
 
       // 9. R2 P0 #2: late changing frame past wait deadline is NOT accepted as changed:true
-      await warmStubRuntime();
-      writeFileSync(modeFile, 'late_change_on_2');
+      await warmStubRuntime('late_change_on_2');
       const tLate = Date.now();
       const lateRes = await runComputerUseTool({
         correlationId: 'corr_wait_late_frame',
@@ -4017,8 +4008,7 @@ done
       expect(Date.now() - tLate).toBeLessThan(1_200);
 
       // 10. R2 P0 #2: abort during slow in-flight capture exits promptly
-      await warmStubRuntime();
-      writeFileSync(modeFile, 'slow_baseline');
+      await warmStubRuntime('slow_baseline');
       const acMid = new AbortController();
       const midTimer = setTimeout(() => acMid.abort(), 150);
       const tMid = Date.now();
@@ -4034,8 +4024,7 @@ done
       expect(Date.now() - tMid).toBeLessThan(1_000);
 
       // 11. R2 P0 #3: region ignores full-frame resize when region pixels match, detects content change, rejects shrink OOB, and full-frame resize still triggers without region
-      await warmStubRuntime();
-      writeFileSync(modeFile, 'wide_same_on_2');
+      await warmStubRuntime('wide_same_on_2');
       const wideSameRegion = await runComputerUseTool({
         correlationId: 'corr_wait_wide_same_region',
         tool: 'wait_for_screen_change',
@@ -4050,8 +4039,7 @@ done
         diffRatio: 0,
       });
 
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'wide_changed_on_2');
+      await warmStubRuntime('wide_changed_on_2');
       const wideChangedRegion = await runComputerUseTool({
         correlationId: 'corr_wait_wide_changed_region',
         tool: 'wait_for_screen_change',
@@ -4065,8 +4053,7 @@ done
         timedOut: false,
       });
 
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'narrow_on_2');
+      await warmStubRuntime('narrow_on_2');
       const shrinkOob = await runComputerUseTool({
         correlationId: 'corr_wait_shrink_oob',
         tool: 'wait_for_screen_change',
@@ -4076,8 +4063,7 @@ done
       expect(shrinkOob.ok).toBe(false);
       expect(shrinkOob.error).toBe('region_out_of_bounds');
 
-      writeFileSync(countFile, '0');
-      writeFileSync(modeFile, 'wide_same_on_2');
+      await warmStubRuntime('wide_same_on_2');
       const fullResize = await runComputerUseTool({
         correlationId: 'corr_wait_full_resize',
         tool: 'wait_for_screen_change',
@@ -4097,7 +4083,7 @@ done
       else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 45_000);
 
   it('parses LibreOffice macOS lsappinfo header, enforces Windows/Linux UTF-8 & xdotool guards, and routes click/type_text fast paths', async () => {
     expect(
