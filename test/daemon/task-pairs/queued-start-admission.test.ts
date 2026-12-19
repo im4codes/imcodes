@@ -9,6 +9,7 @@ import { createTaskPairGitTemplate, type TaskPairGitTemplate } from '../../helpe
  * Real git and real directories under temporary roots; the real queue
  * (TaskPairAutomation) with fake busy/limit/pick dependencies.
  */
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +20,7 @@ import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../..
 import { resetTaskPairFocusForTests, setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/delivery.js';
 import { taskPairService } from '../../../src/daemon/task-pairs/service.js';
 import { TaskPairAutomation } from '../../../src/daemon/task-pairs/scheduler.js';
+import { pausePair, resumePair } from '../../../src/daemon/task-pairs/suspension.js';
 import { setTaskPairWorkspaceDepsForTests } from '../../../src/daemon/task-pairs/workspace.js';
 import { TASK_PAIR_WORKSPACE_EFFECTS, TASK_PAIR_WORKSPACE_EVENT_VERB, type TaskPairState } from '../../../shared/task-pair.js';
 
@@ -206,9 +208,10 @@ describe('a queued pair starts only through admission', () => {
     }
   });
 
-  it('CAUSAL: while workspace preparation is suspended the pair stays queued with zero dispatch, and cancelling aborts commit', async () => {
+  it('CAUSAL: while workspace preparation is suspended the pair stays queued with zero dispatch, and cancelling registers and sweeps the created worktree', async () => {
     await queuedBehindCapacity();
     const realPrepare = taskPairService.prepareWorkspace.bind(taskPairService);
+    let preparedPath = '';
     let releasePrep!: () => void;
     let enteredPrep!: () => void;
     const entered = new Promise<void>((resolve) => { enteredPrep = resolve; });
@@ -216,6 +219,7 @@ describe('a queued pair starts only through admission', () => {
     const spy = vi.spyOn(taskPairService, 'prepareWorkspace').mockImplementation(async (project, taskId, overrides) => {
       if (taskId === 'D2') {
         const result = await realPrepare(project, taskId, overrides);
+        if (result.ok && result.workspace) preparedPath = result.workspace.path;
         enteredPrep();
         await gate;
         return result;
@@ -225,6 +229,8 @@ describe('a queued pair starts only through admission', () => {
     try {
       marker(BRAIN, '<!-- IMCODES_TASK DONE D1 force=true -->');
       await entered;
+      expect(preparedPath).toBeTruthy();
+      expect(existsSync(preparedPath)).toBe(true);
       expect(pair('D2').status).toBe('queued');
       expect(pair('D2').workspace).toBeUndefined();
       expect(sentTo(EXEC2, 'dispatch')).toHaveLength(0);
@@ -234,6 +240,59 @@ describe('a queued pair starts only through admission', () => {
       await flush();
       expect(pair('D2').status).toBe('cancelled');
       expect(sentTo(EXEC2, 'dispatch')).toHaveLength(0);
+      expect(pair('D2').workspace).toMatchObject({ path: preparedPath, status: 'ended' });
+
+      await taskPairService.sweepWorkspaces(now + 48 * 60 * 60_000, { force: true });
+      expect(existsSync(preparedPath)).toBe(false);
+      const worktreesList = execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' });
+      expect(worktreesList).not.toContain(preparedPath);
+    } finally {
+      releasePrep();
+      spy.mockRestore();
+    }
+  });
+
+  it('CAUSAL: pausing/changing revision while workspace preparation is suspended adopts the worktree as active and reuses it on resume', async () => {
+    await queuedBehindCapacity();
+    const realPrepare = taskPairService.prepareWorkspace.bind(taskPairService);
+    let preparedPath = '';
+    let prepareCalls = 0;
+    let releasePrep!: () => void;
+    let enteredPrep!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredPrep = resolve; });
+    const gate = new Promise<void>((resolve) => { releasePrep = resolve; });
+    const spy = vi.spyOn(taskPairService, 'prepareWorkspace').mockImplementation(async (project, taskId, overrides) => {
+      if (taskId === 'D2') {
+        prepareCalls += 1;
+        const result = await realPrepare(project, taskId, overrides);
+        if (result.ok && result.workspace) preparedPath = result.workspace.path;
+        enteredPrep();
+        await gate;
+        return result;
+      }
+      return realPrepare(project, taskId, overrides);
+    });
+    try {
+      marker(BRAIN, '<!-- IMCODES_TASK DONE D1 force=true -->');
+      await entered;
+      expect(preparedPath).toBeTruthy();
+
+      // Bump revision by pausing D2 while prepareWorkspace is suspended.
+      pausePair(PROJECT, 'D2', BRAIN, 'manual');
+      releasePrep();
+      await flush();
+      expect(pair('D2').status).toBe('queued');
+      expect(pair('D2').workspace).toMatchObject({ path: preparedPath, status: 'active' });
+      expect(sentTo(EXEC2, 'dispatch')).toHaveLength(0);
+
+      resumePair(PROJECT, 'D2', BRAIN);
+      await automation.reconcileSuspensions();
+      await automation.runQueue(PROJECT, BRAIN);
+      await flush();
+      expect(pair('D2').status).toBe('working');
+      expect(pair('D2').workspace).toMatchObject({ path: preparedPath, status: 'active' });
+      expect(prepareCalls).toBe(1);
+      expect(sentTo(EXEC2, 'dispatch')).toHaveLength(1);
     } finally {
       releasePrep();
       spy.mockRestore();

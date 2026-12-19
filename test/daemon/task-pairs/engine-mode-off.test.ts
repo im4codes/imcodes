@@ -215,6 +215,7 @@ describe('task-pair engine: mode off with no explicit engine is inert', () => {
       vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
       marker(BRAIN, `<!-- IMCODES_TASK DISPATCH offpair executor=${EXEC} auditor=${AUD} -->`);
       await taskPairService.waitForIdle();
+      sent = [];
     });
 
     afterEach(() => {
@@ -257,7 +258,7 @@ describe('task-pair engine: mode off with no explicit engine is inert', () => {
       }));
       expect(resolveTaskPairEngineState(PROJECT)).toBe('off');
       expect(isPairsEngineProject(PROJECT)).toBe(false);
-      sent = [];
+      expect(sent.length).toBe(0);
       await tick(3);
       expect(sent).toHaveLength(0);
       expect(getSession(BRAIN)?.transportConfig?.supervision).toMatchObject({

@@ -384,7 +384,8 @@ async function sameBytes(a: string, b: string): Promise<boolean> {
   let fa: Awaited<ReturnType<typeof open>> | undefined;
   let fb: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    [fa, fb] = await Promise.all([open(a, 'r'), open(b, 'r')]);
+    fa = await open(a, 'r');
+    fb = await open(b, 'r');
     const bufA = Buffer.allocUnsafe(COMPARE_CHUNK_BYTES);
     const bufB = Buffer.allocUnsafe(COMPARE_CHUNK_BYTES);
     let offset = 0;
@@ -431,7 +432,11 @@ async function fileLooksBinary(abs: string, size: number): Promise<boolean> {
 }
 
 /** The project file still matches the exact identity captured when the clone was made (strict when nanosecond/inode fingerprints exist). */
-async function projectMatchesBase(abs: string, entry: Pick<CowManifestEntry, 'kind' | 'size' | 'mtimeMs' | 'mtimeNs' | 'ctimeNs' | 'ino' | 'target'>): Promise<boolean> {
+async function projectMatchesBase(
+  abs: string,
+  entry: Pick<CowManifestEntry, 'kind' | 'size' | 'mtimeMs' | 'mtimeNs' | 'ctimeNs' | 'ino' | 'target'>,
+  manifestCreatedAt?: number,
+): Promise<boolean> {
   if (entry.kind === 'link') {
     const info = await lstat(abs).catch(() => undefined);
     return Boolean(info?.isSymbolicLink() && (await readlink(abs).catch(() => undefined)) === entry.target);
@@ -447,8 +452,18 @@ async function projectMatchesBase(abs: string, entry: Pick<CowManifestEntry, 'ki
       && info.ctimeNs.toString() === entry.ctimeNs,
     );
   }
-  const info = await lstat(abs).catch(() => undefined);
-  return Boolean(info?.isFile() && info.size === entry.size && sameMtime(info.mtimeMs, entry.mtimeMs));
+  const info = await lstat(abs, { bigint: true }).catch(() => undefined);
+  if (!info?.isFile() || Number(info.size) !== entry.size || !sameMtime(Number(info.mtimeNs) / 1_000_000, entry.mtimeMs)) {
+    return false;
+  }
+  // Legacy manifests lack project-side (mtimeNs, ctimeNs, ino): require
+  // project ctime to be strictly older than manifest creation (minus the
+  // tolerance window) so a post-clone same-size/same-mtime project edit can
+  // never masquerade as the unmodified base and get overwritten.
+  if (manifestCreatedAt !== undefined && Number(info.ctimeNs / 1_000_000n) >= manifestCreatedAt - MTIME_TOLERANCE_MS) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -490,7 +505,7 @@ export async function computeCowChanges(taskDir: string, manifest?: CowManifest)
     if (untouched && !modeChanged) continue;
     const original = join(base.projectRoot, ...parts(entry.rel));
     const cloneFile = join(taskDir, ...parts(entry.rel));
-    const contentSame = untouched || (await projectMatchesBase(original, before) && await sameBytes(original, cloneFile));
+    const contentSame = untouched || (await projectMatchesBase(original, before, base.createdAt) && await sameBytes(original, cloneFile));
     if (contentSame && !modeChanged) continue;
     changes.push({ path: entry.rel, kind: 'modified', sizeBefore: before.size, sizeAfter: entry.size, ...(contentSame ? { modeOnly: true } : {}) });
   }
@@ -716,7 +731,7 @@ export async function findApplyBackConflicts(taskDir: string, manifest: CowManif
       continue;
     }
     if (!info) { conflicts.push({ path: change.path, reason: 'missing_in_project' }); continue; }
-    if (!(await projectMatchesBase(safe.abs, base))) conflicts.push({ path: change.path, reason: 'changed_in_project' });
+    if (!(await projectMatchesBase(safe.abs, base, manifest.createdAt))) conflicts.push({ path: change.path, reason: 'changed_in_project' });
   }
   return conflicts;
 }
@@ -854,7 +869,7 @@ export async function rollbackApplyBack(
     const holdsNew = entry.op !== 'delete' && present && info !== undefined && (entry.isLink
       ? info.isSymbolicLink() && (await readlink(safe.abs).catch(() => undefined)) === entry.newTarget
       : Boolean(entry.written && await projectMatchesBase(safe.abs, { kind: 'file', ...entry.written })));
-    const holdsOld = entry.hadOld && present && entry.base !== undefined && await projectMatchesBase(safe.abs, entry.base);
+    const holdsOld = entry.hadOld && present && entry.base !== undefined && await projectMatchesBase(safe.abs, entry.base, manifest?.createdAt);
     if (entry.hadOld) {
       if (holdsOld && !holdsNew) continue; // never written (or already restored)
       // Only what the apply wrote, or a deletion the apply made, is restored over.

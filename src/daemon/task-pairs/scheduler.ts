@@ -2592,6 +2592,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
           || isTaskPairSuspended(afterPrepare.state)
           || (afterPrepare.state.scheduling?.epoch ?? 0) !== expectedEpoch
           || !this.#scheduleStillCurrent(project, afterPrepare.state)) {
+          taskPairService.reconcileUncommittedWorkspace(project, pair.taskId, prepared, this.#now());
           continue;
         }
       }
@@ -2606,7 +2607,18 @@ export class TaskPairAutomation implements TaskPairScheduler {
       });
       const dispatchedStored = this.#healStaleCapacityFlags(project, pair.taskId) ?? store.getPair(project, pair.taskId);
       const dispatched = dispatchedStored?.state;
-      if (!dispatched || !result.pair) continue;
+      const adoptedPrepared = Boolean(
+        dispatched
+        && result.pair
+        && dispatched.status === 'working'
+        && (!prepared.workspace || dispatched.workspace?.path === prepared.workspace.path),
+      );
+      if (!dispatched || !result.pair || !adoptedPrepared) {
+        if (prepared.created && prepared.workspace) {
+          taskPairService.reconcileUncommittedWorkspace(project, pair.taskId, prepared, this.#now());
+        }
+        continue;
+      }
       const cleaned = dispatched;
       open += 1;
       if (prepared.created && prepared.nonGit) {

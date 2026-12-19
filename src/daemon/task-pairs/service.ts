@@ -2514,6 +2514,55 @@ export class TaskPairService {
     };
   }
 
+  /**
+   * Reconcile a freshly created workspace when queue admission did not commit
+   * `working` with that workspace (pair cancelled/finished, suspended, or
+   * revision/epoch moved while `prepareWorkspace` was in flight).
+   *
+   * Only acts when `prepared.created` is true (never touches a workspace that
+   * was merely reused/reopened from an existing record) and never overwrites a
+   * different workspace already adopted by another transition. Terminal pairs
+   * register it as `ended` so `sweepWorkspaces` reclaims it safely; active or
+   * queued pairs register it as `active` so a later retry reuses it (or a
+   * subsequent cancel ends it cleanly).
+   */
+  reconcileUncommittedWorkspace(
+    project: string,
+    taskId: string,
+    prepared: { ok: true; workspace?: TaskPairWorkspace; created?: boolean },
+    now: number,
+  ): void {
+    if (!prepared.created || !prepared.workspace) return;
+    const store = getTaskPairStore();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const fresh = store.getPair(project, taskId);
+      if (!fresh) {
+        logger.warn({ project, taskId, path: prepared.workspace.path }, 'task-pair: uncommitted workspace has no pair record to attach to');
+        return;
+      }
+      const existing = fresh.state.workspace;
+      if (existing && existing.status !== 'removed') {
+        if (existing.path !== prepared.workspace.path) {
+          logger.warn(
+            { project, taskId, existingPath: existing.path, uncommittedPath: prepared.workspace.path },
+            'task-pair: uncommitted workspace differs from already-adopted workspace; leaving both untouched',
+          );
+        }
+        return;
+      }
+      const workspace: TaskPairWorkspace = isTerminalTaskPairStatus(fresh.state.status)
+        ? { ...prepared.workspace, status: 'ended', endedAt: now }
+        : { ...prepared.workspace, status: 'active' };
+      try {
+        store.savePair(project, { ...fresh.state, workspace }, { expectedRevision: fresh.revision });
+        return;
+      } catch {
+        // Concurrent revision bump; re-read and re-classify (e.g. queued -> cancelled).
+      }
+    }
+    logger.warn({ project, taskId, path: prepared.workspace.path }, 'task-pair: failed to attach uncommitted workspace after revision retries');
+  }
+
   async ensureWorkspace(project: string, taskId: string): Promise<TaskPairState | undefined> {
     const store = getTaskPairStore();
     const currentStored = store.getPair(project, taskId);
