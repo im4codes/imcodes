@@ -2705,6 +2705,18 @@ impl ComputerUseManager {
             .or_else(|| args.get("value").and_then(|v| v.as_str()))
             .map(str::to_string);
 
+        #[cfg(not(any(target_os = "macos", all(windows, not(test)), test)))]
+        {
+            let _ = (&snap_action, elem_idx, &set_val_owned, deadline, cancel_rx);
+            let guard = self.element_snapshots.lock().await;
+            return match guard.resolve_native_snapshot(snapshot_id, owner_key, app_name) {
+                Ok(_) => None,
+                Err(code) => Some(Err((code.to_string(), false))),
+            };
+        }
+
+        #[cfg(any(target_os = "macos", all(windows, not(test)), test))]
+        {
         enum ResolvedSnapshotTarget {
             #[cfg(target_os = "macos")]
             MacosInProcess {
@@ -3075,6 +3087,7 @@ impl ComputerUseManager {
                     }
                 }
             }
+        }
         }
     }
 }
