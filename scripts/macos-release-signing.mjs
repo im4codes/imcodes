@@ -7,10 +7,15 @@
 // account; the shell calls around them stay thin on purpose.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { macosArtifactCanCarryNotarizationTicket } from '../src/node/macos-apple-trust.mjs';
+
+export const DEFAULT_MACOS_RELEASE_KEYCHAIN_FILENAME = 'imcodes-macos-release-signing.keychain-db';
+export const DEFAULT_KEYCHAIN_LOCK_TIMEOUT_MS = 30_000;
+export const DEFAULT_KEYCHAIN_LOCK_POLL_INTERVAL_MS = 25;
+export const DEFAULT_KEYCHAIN_LOCK_STALE_OWNER_GRACE_MS = 5_000;
 
 export const MACOS_RELEASE_SIGNING_TOOLS = Object.freeze({
   security: '/usr/bin/security',
@@ -148,6 +153,168 @@ export function buildNotarizationRecord(input) {
  * The Windows job already treats leftover signing material as a build failure;
  * a private key surviving on a runner is the same problem whichever OS leaks it.
  */
+export function resolveMacosReleaseKeychainPath(env = process.env) {
+  const explicit = typeof env?.IMCODES_MACOS_KEYCHAIN_PATH === 'string'
+    ? env.IMCODES_MACOS_KEYCHAIN_PATH.trim()
+    : '';
+  if (explicit) return explicit;
+  const runnerTemp = env?.RUNNER_TEMP ?? env?.TMPDIR ?? '/tmp';
+  return join(runnerTemp, DEFAULT_MACOS_RELEASE_KEYCHAIN_FILENAME);
+}
+
+export function resolveKeychainSearchListLockDir(options = {}) {
+  if (typeof options?.lockDir === 'string' && options.lockDir.trim().length > 0) {
+    return options.lockDir.trim();
+  }
+  const uid = typeof options?.uid === 'number'
+    ? options.uid
+    : (typeof process.getuid === 'function' ? process.getuid() : 'unknown');
+  // Deliberately NOT os.tmpdir(): concurrent CI jobs for the same UID run with
+  // different RUNNER_TEMP / TMPDIR directories and MUST share one lock.
+  const baseDir = process.platform === 'win32'
+    ? (process.env.TEMP ?? process.env.TMP ?? '/tmp')
+    : '/tmp';
+  return join(baseDir, `imcodes-macos-keychain-search-list-${uid}.lock`);
+}
+
+function normalizeKeychainPath(value) {
+  const unquoted = String(value ?? '').trim().replace(/^"|"$/gu, '');
+  if (!unquoted) return '';
+  return resolve(unquoted);
+}
+
+function sameKeychainPath(left, right) {
+  const a = normalizeKeychainPath(left);
+  const b = normalizeKeychainPath(right);
+  return Boolean(a && b && a === b);
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function readLockOwner(ownerPath) {
+  try {
+    const raw = readFileSync(ownerPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function assertSafeLockDirStat(lockDir) {
+  const stat = lstatSync(lockDir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`macOS keychain search-list lock path is not a directory: ${lockDir}`);
+  }
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+    throw new Error(`macOS keychain search-list lock is owned by another uid (${stat.uid}): ${lockDir}`);
+  }
+  return stat;
+}
+
+function reclaimStaleLockDir(lockDir, ownerPath, expectedToken) {
+  // Brief jitter + re-read reduces the chance of two waiters reclaiming at once
+  // or racing with a brand-new owner that just acquired the lock.
+  sleepMs(10 + randomBytes(1)[0] % 20);
+  try {
+    assertSafeLockDirStat(lockDir);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw error;
+  }
+  const currentOwner = readLockOwner(ownerPath);
+  if (expectedToken) {
+    if (currentOwner?.token !== expectedToken) return;
+    if (isProcessAlive(currentOwner.pid)) return;
+  } else if (currentOwner && isProcessAlive(currentOwner.pid)) {
+    return;
+  }
+  const stalePath = `${lockDir}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
+  try {
+    renameSync(lockDir, stalePath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw error;
+  }
+  rmSync(stalePath, { recursive: true, force: true });
+}
+
+export function withKeychainSearchListLock(fn, options = {}) {
+  const lockDir = resolveKeychainSearchListLockDir(options);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_KEYCHAIN_LOCK_TIMEOUT_MS;
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_KEYCHAIN_LOCK_POLL_INTERVAL_MS;
+  const staleOwnerGraceMs = options.staleOwnerGraceMs ?? DEFAULT_KEYCHAIN_LOCK_STALE_OWNER_GRACE_MS;
+  const ownerPath = join(lockDir, 'owner.json');
+  const token = `${process.pid}-${Date.now()}-${randomBytes(8).toString('hex')}`;
+  const deadline = Date.now() + timeoutMs;
+  let lastHolderPid;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      mkdirSync(lockDir, { mode: 0o700 });
+      try {
+        writeFileSync(
+          ownerPath,
+          JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }),
+          { mode: 0o600 },
+        );
+      } catch (writeError) {
+        rmSync(lockDir, { recursive: true, force: true });
+        throw writeError;
+      }
+      acquired = true;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') {
+        throw error;
+      }
+      let dirStat;
+      try {
+        dirStat = assertSafeLockDirStat(lockDir);
+      } catch (statError) {
+        if (statError?.code === 'ENOENT') continue;
+        throw statError;
+      }
+      const owner = readLockOwner(ownerPath);
+      if (owner && Number.isInteger(owner.pid) && owner.pid > 0) {
+        lastHolderPid = owner.pid;
+        if (!isProcessAlive(owner.pid)) {
+          reclaimStaleLockDir(lockDir, ownerPath, typeof owner.token === 'string' ? owner.token : undefined);
+          continue;
+        }
+      } else if (Date.now() - dirStat.mtimeMs >= staleOwnerGraceMs) {
+        reclaimStaleLockDir(lockDir, ownerPath, undefined);
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        const holderNote = lastHolderPid ? ` (holder pid=${lastHolderPid})` : '';
+        throw new Error(
+          `Timed out waiting ${timeoutMs}ms for macOS keychain search-list lock ${lockDir}${holderNote}`,
+        );
+      }
+      sleepMs(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    const owner = readLockOwner(ownerPath);
+    if (owner?.token === token) {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+  }
+}
+
 export function assertSigningMaterialRemoved(input) {
   const { keychainListOutput, remainingPaths, searchListUpdateError } = input;
   const leftovers = [];
@@ -156,7 +323,7 @@ export function assertSigningMaterialRemoved(input) {
   }
   const keychainPath = input.keychainPath;
   if (typeof keychainPath === 'string' && keychainPath.length > 0
-    && String(keychainListOutput ?? '').includes(keychainPath)) {
+    && parseKeychainSearchList(keychainListOutput).some((entry) => sameKeychainPath(entry, keychainPath))) {
     leftovers.push(keychainPath);
   }
   if (searchListUpdateError) {
@@ -190,8 +357,85 @@ async function runAsync(tool, args, options = {}) {
   });
 }
 
-function run(tool, args, options = {}) {
-  return execFileSync(tool, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...options });
+function redactSecurityArgs(args) {
+  const list = Array.isArray(args) ? args.map((item) => String(item)) : [];
+  const subcommand = list[0] ?? '';
+  const sensitiveFlags = new Set();
+  if (subcommand === 'create-keychain' || subcommand === 'unlock-keychain' || subcommand === 'set-keychain-password') {
+    sensitiveFlags.add('-p');
+  } else if (subcommand === 'import') {
+    sensitiveFlags.add('-P');
+  } else if (subcommand === 'set-key-partition-list') {
+    sensitiveFlags.add('-k');
+  }
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const arg = list[i];
+    if (sensitiveFlags.has(arg)) {
+      out.push(arg);
+      if (i + 1 < list.length) {
+        out.push('[REDACTED]');
+        i += 1;
+      }
+      continue;
+    }
+    let matchedPrefix = false;
+    for (const flag of sensitiveFlags) {
+      if (arg.startsWith(flag) && arg.length > flag.length) {
+        out.push(`${flag}[REDACTED]`);
+        matchedPrefix = true;
+        break;
+      }
+    }
+    if (!matchedPrefix) out.push(arg);
+  }
+  return out;
+}
+
+function redactSecretValues(text, secrets = []) {
+  let out = String(text ?? '');
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret.length > 0) {
+      out = out.replaceAll(secret, '[REDACTED]');
+    }
+  }
+  return out;
+}
+
+function sanitizeCommandError(error, tool, args, secrets = []) {
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const stderr = typeof error?.stderr === 'string'
+    ? redactSecretValues(error.stderr, secrets)
+    : (Buffer.isBuffer(error?.stderr) ? redactSecretValues(error.stderr.toString('utf8'), secrets) : '');
+  const stdout = typeof error?.stdout === 'string'
+    ? redactSecretValues(error.stdout, secrets)
+    : (Buffer.isBuffer(error?.stdout) ? redactSecretValues(error.stdout.toString('utf8'), secrets) : '');
+  let message = redactSecretValues(rawMessage, secrets);
+  if (tool === MACOS_RELEASE_SIGNING_TOOLS.security || String(tool).endsWith('/security') || tool === 'security') {
+    const safeArgs = redactSecurityArgs(args).join(' ');
+    const statusLabel = error?.status ?? error?.signal ?? error?.code ?? 'error';
+    const detail = stderr.trim() || stdout.trim();
+    if (rawMessage.startsWith('Command failed:')) {
+      message = detail
+        ? `Command failed: ${tool} ${safeArgs} (${statusLabel}): ${detail}`
+        : `Command failed: ${tool} ${safeArgs} (${statusLabel})`;
+    }
+  }
+  const sanitized = new Error(message);
+  if (error?.code !== undefined) sanitized.code = error.code;
+  if (error?.status !== undefined) sanitized.status = error.status;
+  if (error?.signal !== undefined) sanitized.signal = error.signal;
+  if (stdout) sanitized.stdout = stdout;
+  if (stderr) sanitized.stderr = stderr;
+  return sanitized;
+}
+
+function run(tool, args, options = {}, meta = {}) {
+  try {
+    return execFileSync(tool, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...options });
+  } catch (error) {
+    throw sanitizeCommandError(error, tool, args, meta.secrets);
+  }
 }
 
 /**
@@ -222,39 +466,68 @@ export function parseKeychainSearchList(output) {
 }
 
 export function importSigningIdentity(input) {
-  const { pkcs12Base64, pkcs12Password, keychainPath, keychainPassword, teamId, runCommand = run } = input;
+  const {
+    pkcs12Base64,
+    pkcs12Password,
+    keychainPath,
+    keychainPassword,
+    teamId,
+    runCommand = run,
+    lockDir,
+    lockTimeoutMs,
+    lockPollIntervalMs,
+    lockStaleOwnerGraceMs,
+  } = input;
+  const secrets = [pkcs12Password, keychainPassword].filter((value) => typeof value === 'string' && value.length > 0);
+  const runSecurity = (args) => {
+    try {
+      return runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, args);
+    } catch (error) {
+      throw sanitizeCommandError(error, MACOS_RELEASE_SIGNING_TOOLS.security, args, secrets);
+    }
+  };
   const pkcs12Path = `${keychainPath}.p12`;
   writeFileSync(pkcs12Path, Buffer.from(pkcs12Base64, 'base64'), { mode: 0o600 });
   try {
-    if (!existsSync(keychainPath)) {
-      runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['create-keychain', '-p', keychainPassword, keychainPath]);
-    }
-    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['set-keychain-settings', '-lut', '21600', keychainPath]);
-    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['unlock-keychain', '-p', keychainPassword, keychainPath]);
-    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, [
-      'import', pkcs12Path,
-      '-k', keychainPath,
-      '-P', pkcs12Password,
-      '-T', MACOS_RELEASE_SIGNING_TOOLS.codesign,
-      '-T', MACOS_RELEASE_SIGNING_TOOLS.productsign,
-      '-f', 'pkcs12',
-    ]);
-    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, [
-      'set-key-partition-list',
-      '-S', 'apple-tool:,apple:',
-      '-s', '-k', keychainPassword, keychainPath,
-    ]);
-    const existing = parseKeychainSearchList(
-      runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
-    );
-    const filteredExisting = existing.filter((entry) => entry !== keychainPath);
-    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', keychainPath, ...filteredExisting]);
-    const certificateType = input.certificateType ?? 'application';
-    const findIdentityArgs = buildSecurityFindIdentityArgs(keychainPath, certificateType);
-    const found = runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, findIdentityArgs);
-    return selectDeveloperIdSigningIdentity(found, {
-      teamId,
-      certificateType,
+    // Hold the UID-scoped search-list lock across create-keychain through
+    // list-keychains update and find-identity because `security create-keychain`
+    // can implicitly mutate the user search list on macOS.
+    return withKeychainSearchListLock(() => {
+      if (!existsSync(keychainPath)) {
+        runSecurity(['create-keychain', '-p', keychainPassword, keychainPath]);
+      }
+      runSecurity(['set-keychain-settings', '-lut', '21600', keychainPath]);
+      runSecurity(['unlock-keychain', '-p', keychainPassword, keychainPath]);
+      runSecurity([
+        'import', pkcs12Path,
+        '-k', keychainPath,
+        '-P', pkcs12Password,
+        '-T', MACOS_RELEASE_SIGNING_TOOLS.codesign,
+        '-T', MACOS_RELEASE_SIGNING_TOOLS.productsign,
+        '-f', 'pkcs12',
+      ]);
+      runSecurity([
+        'set-key-partition-list',
+        '-S', 'apple-tool:,apple:',
+        '-s', '-k', keychainPassword, keychainPath,
+      ]);
+      const existing = parseKeychainSearchList(
+        runSecurity(['list-keychains', '-d', 'user']),
+      );
+      const filteredExisting = existing.filter((entry) => !sameKeychainPath(entry, keychainPath));
+      runSecurity(['list-keychains', '-d', 'user', '-s', keychainPath, ...filteredExisting]);
+      const certificateType = input.certificateType ?? 'application';
+      const findIdentityArgs = buildSecurityFindIdentityArgs(keychainPath, certificateType);
+      const found = runSecurity(findIdentityArgs);
+      return selectDeveloperIdSigningIdentity(found, {
+        teamId,
+        certificateType,
+      });
+    }, {
+      lockDir,
+      timeoutMs: lockTimeoutMs,
+      pollIntervalMs: lockPollIntervalMs,
+      staleOwnerGraceMs: lockStaleOwnerGraceMs,
     });
   } finally {
     // The PKCS#12 leaves the disk whether or not the import worked.
@@ -435,6 +708,15 @@ export function isTransientCodesignTimestampFailure(error) {
 
 const SLEEP_WAIT_ARRAY = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
 
+function sleepMs(ms) {
+  if (!(ms > 0)) return;
+  if (SLEEP_WAIT_ARRAY) {
+    Atomics.wait(SLEEP_WAIT_ARRAY, 0, 0, Math.round(ms));
+    return;
+  }
+  execFileSync('/bin/sleep', [String(ms / 1000)]);
+}
+
 function defaultSleepSeconds(seconds) {
   if (!(seconds > 0)) return;
   if (SLEEP_WAIT_ARRAY) {
@@ -442,6 +724,70 @@ function defaultSleepSeconds(seconds) {
     return;
   }
   execFileSync('/bin/sleep', [String(seconds)]);
+}
+
+function inspectCodesignArgs(argList) {
+  let isAdHoc = false;
+  let isVerify = false;
+  let hasKeychain = false;
+  let hasTimestamp = false;
+  let signInsertIndex = -1;
+
+  for (let index = 0; index < argList.length; index += 1) {
+    const arg = argList[index];
+    if (arg === '--') break;
+    if (arg === '--verify' || arg === '-V') {
+      isVerify = true;
+    } else if (arg === '--keychain' || arg.startsWith('--keychain=')) {
+      hasKeychain = true;
+    } else if (arg === '--timestamp' || (arg.startsWith('--timestamp=') && arg !== '--timestamp=none')) {
+      hasTimestamp = true;
+    } else if (arg === '--sign' || arg === '-s') {
+      const identity = argList[index + 1];
+      if (identity === '-') {
+        isAdHoc = true;
+      } else if (typeof identity === 'string' && identity.length > 0 && signInsertIndex === -1) {
+        signInsertIndex = index + 2;
+      }
+      index += 1;
+    } else if (arg === '--sign=-' || arg === '-s-') {
+      isAdHoc = true;
+    } else if (arg.startsWith('--sign=')) {
+      if (arg.length > '--sign='.length && signInsertIndex === -1) {
+        signInsertIndex = index + 1;
+      }
+    } else if (arg.startsWith('-s') && !arg.startsWith('--') && arg.length > 2) {
+      if (signInsertIndex === -1) {
+        signInsertIndex = index + 1;
+      }
+    }
+  }
+
+  return {
+    isAdHoc,
+    isVerify,
+    hasKeychain,
+    hasTimestamp: hasTimestamp && !isAdHoc && !isVerify,
+    signInsertIndex,
+  };
+}
+
+/**
+ * Append `--keychain <keychainPath>` to real signing `codesign` invocations so
+ * concurrent jobs sharing the same macOS UID never depend on the mutable user
+ * keychain search list. Never modifies ad-hoc (`--sign -`), `--verify`,
+ * already-pinned `--keychain`, or non-signing calls.
+ */
+export function appendCodesignKeychainArgs(args, keychainPath = process.env.IMCODES_MACOS_KEYCHAIN_PATH) {
+  const argList = Array.isArray(args) ? [...args] : [];
+  const normalizedKeychain = typeof keychainPath === 'string' ? keychainPath.trim() : '';
+  if (!normalizedKeychain) return argList;
+  const info = inspectCodesignArgs(argList);
+  if (info.isAdHoc || info.isVerify || info.hasKeychain || info.signInsertIndex === -1) {
+    return argList;
+  }
+  argList.splice(info.signInsertIndex, 0, '--keychain', normalizedKeychain);
+  return argList;
 }
 
 function defaultRunCodesign(tool, args, options = {}) {
@@ -478,16 +824,12 @@ function defaultRunCodesign(tool, args, options = {}) {
  * fails immediately on non-timestamp errors or invocations without `--timestamp`.
  */
 export function runCodesignWithTimestampRetry(tool, args, options = {}, dependencies = {}) {
-  const argList = Array.isArray(args) ? [...args] : [];
-  const isAdHoc = argList.some((arg, index) => (
-    ((arg === '--sign' || arg === '-s') && argList[index + 1] === '-')
-    || arg === '--sign=-'
-    || arg === '-s-'
-  ));
-  const isVerify = argList.includes('--verify') || argList.includes('-V');
-  const hasTimestamp = argList.some(
-    (arg) => arg === '--timestamp' || (arg.startsWith('--timestamp=') && arg !== '--timestamp=none'),
-  ) && !isAdHoc && !isVerify;
+  const rawArgs = Array.isArray(args) ? [...args] : [];
+  const keychainPath = Object.prototype.hasOwnProperty.call(dependencies, 'keychainPath')
+    ? dependencies.keychainPath
+    : process.env.IMCODES_MACOS_KEYCHAIN_PATH;
+  const argList = appendCodesignKeychainArgs(rawArgs, keychainPath);
+  const { hasTimestamp } = inspectCodesignArgs(argList);
   const delays = hasTimestamp
     ? (dependencies.retryDelaysSeconds ?? MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS)
     : [];
@@ -672,14 +1014,35 @@ export function resolveCleanupExtraPaths({ runnerTemp, env = process.env } = {})
 
 /** Delete the throwaway keychain and refuse to finish while anything remains. */
 export function removeSigningMaterial(input) {
-  const { keychainPath, extraPaths = [], runCommand = run } = input;
-  try {
-    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['delete-keychain', keychainPath]);
-  } catch {
-    // Already gone, or never created: the assertion below is the real gate.
-  }
-  const remainingPaths = [keychainPath, `${keychainPath}.p12`, ...extraPaths]
-    .filter((path) => {
+  const {
+    keychainPath,
+    extraPaths = [],
+    runCommand = run,
+    lockDir,
+    lockTimeoutMs,
+    lockPollIntervalMs,
+    lockStaleOwnerGraceMs,
+  } = input;
+  // Hold the UID-scoped search-list lock across delete-keychain, file cleanup,
+  // list-keychains read-modify-write, and the final verification read because
+  // `security delete-keychain` can implicitly mutate the user search list.
+  withKeychainSearchListLock(() => {
+    try {
+      runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['delete-keychain', keychainPath]);
+    } catch {
+      // Already gone, or never created: the assertion below is the real gate.
+    }
+    const remainingPaths = [keychainPath, `${keychainPath}.p12`, ...extraPaths]
+      .filter((path) => {
+        try {
+          readFileSync(path);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    for (const path of remainingPaths) rmSync(path, { force: true });
+    const stillPresent = remainingPaths.filter((path) => {
       try {
         readFileSync(path);
         return true;
@@ -687,32 +1050,29 @@ export function removeSigningMaterial(input) {
         return false;
       }
     });
-  for (const path of remainingPaths) rmSync(path, { force: true });
-  const stillPresent = remainingPaths.filter((path) => {
-    try {
-      readFileSync(path);
-      return true;
-    } catch {
-      return false;
+    const listed = parseKeychainSearchList(
+      runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
+    );
+    let searchListUpdateError;
+    if (listed.some((entry) => sameKeychainPath(entry, keychainPath))) {
+      const remainingKeychains = listed.filter((entry) => !sameKeychainPath(entry, keychainPath));
+      try {
+        runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', ...remainingKeychains]);
+      } catch (error) {
+        searchListUpdateError = error;
+      }
     }
-  });
-  const listed = parseKeychainSearchList(
-    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
-  );
-  let searchListUpdateError;
-  if (listed.some((entry) => entry === keychainPath)) {
-    const remainingKeychains = listed.filter((entry) => entry !== keychainPath);
-    try {
-      runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', ...remainingKeychains]);
-    } catch (error) {
-      searchListUpdateError = error;
-    }
-  }
-  assertSigningMaterialRemoved({
-    keychainPath,
-    keychainListOutput: runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
-    remainingPaths: stillPresent,
-    searchListUpdateError,
+    assertSigningMaterialRemoved({
+      keychainPath,
+      keychainListOutput: runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
+      remainingPaths: stillPresent,
+      searchListUpdateError,
+    });
+  }, {
+    lockDir,
+    timeoutMs: lockTimeoutMs,
+    pollIntervalMs: lockPollIntervalMs,
+    staleOwnerGraceMs: lockStaleOwnerGraceMs,
   });
 }
 
@@ -755,7 +1115,7 @@ function requireEnv(name) {
 async function main(argv) {
   const mode = argv[0];
   const runnerTemp = process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? '/tmp';
-  const keychainPath = join(runnerTemp, 'imcodes-macos-release-signing.keychain-db');
+  const keychainPath = resolveMacosReleaseKeychainPath(process.env);
 
   if (mode === 'import') {
     const identity = importSigningIdentity({
@@ -765,7 +1125,7 @@ async function main(argv) {
       teamId: requireEnv('IMCODES_MACOS_TEAM_ID'),
       keychainPath,
     });
-    process.stdout.write(`${JSON.stringify(identity)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...identity, keychainPath })}\n`);
     return;
   }
   if (mode === 'import-installer') {
@@ -777,7 +1137,7 @@ async function main(argv) {
       keychainPath,
       certificateType: 'installer',
     });
-    process.stdout.write(`${JSON.stringify(identity)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...identity, keychainPath })}\n`);
     return;
   }
   if (mode === 'sign-pkg') {

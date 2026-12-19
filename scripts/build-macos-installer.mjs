@@ -409,7 +409,7 @@ export async function buildMacosInstaller(options) {
       signInstallerPackage({
         pkgPath,
         identitySha1: signIdentity,
-        keychainPath: options.keychainPath,
+        keychainPath: options.keychainPath ?? (process.env.IMCODES_MACOS_KEYCHAIN_PATH?.trim() || undefined),
       });
     }
 

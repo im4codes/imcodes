@@ -25,7 +25,7 @@ import {
   loadUpstreamLock,
 } from './build-macos-legacy-open-computer-use.mjs';
 import { readMacosRemoteDesktopCodeIdentity } from './macos-remote-desktop-build.mjs';
-import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+import { appendCodesignKeychainArgs, runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import product from '../shared/aidesk-product.json' with { type: 'json' };
 import fsDelegate from '../shared/macos-fs-delegate.json' with { type: 'json' };
 import agentBuild from '../native/macos-remote-desktop/aidesk-agent-build.json' with { type: 'json' };
@@ -346,7 +346,10 @@ export function signAideskApp(bundlePath, options = {}) {
         throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
       }
       args.push('--timestamp', '--options', 'runtime', '--entitlements', entitlements, '--sign', identity);
-      runCodesignWithTimestampRetry('/usr/bin/codesign', [...args, target]);
+      runCodesignWithTimestampRetry(
+        '/usr/bin/codesign',
+        appendCodesignKeychainArgs([...args, target], process.env.IMCODES_MACOS_KEYCHAIN_PATH),
+      );
     } else {
       args.push('--sign', '-');
       sh('/usr/bin/codesign', [...args, target]);
@@ -454,7 +457,10 @@ export function signAideskDmg(dmgPath, options = {}) {
   if (!/^[A-F0-9]{40}$/iu.test(identity)) {
     throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
   }
-  runCodesignWithTimestampRetry('/usr/bin/codesign', ['--force', '--timestamp', '--sign', identity, dmgPath]);
+  runCodesignWithTimestampRetry(
+    '/usr/bin/codesign',
+    appendCodesignKeychainArgs(['--force', '--timestamp', '--sign', identity, dmgPath], process.env.IMCODES_MACOS_KEYCHAIN_PATH),
+  );
   sh('/usr/bin/codesign', ['--verify', '--strict', '--verbose=2', dmgPath]);
 }
 

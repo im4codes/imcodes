@@ -102,6 +102,7 @@ jobs:
           # The fingerprint, not the common name: a name can match several
           # certificates, and the build plan pins the exact one it signed with.
           echo "IMCODES_MACOS_SIGNING_IDENTITY=$(printf '%s' "$IDENTITY" | node -e 'process.stdin.on("data",(d)=>process.stdout.write(JSON.parse(d).sha1))')" >> "$GITHUB_ENV"
+          echo "IMCODES_MACOS_KEYCHAIN_PATH=$(printf '%s' "$IDENTITY" | node -e 'process.stdin.on("data",(d)=>process.stdout.write(JSON.parse(d).keychainPath))')" >> "$GITHUB_ENV"
       - name: Write macOS notary API key
         if: runner.os == 'macOS'
         env:
@@ -555,7 +556,7 @@ jobs:
         run: |
           set -euo pipefail
           HAS_INSTALLER_CERT=0
-          if [ -n "${IMCODES_MACOS_INSTALLER_P12_BASE64:-}" ] || security find-identity -v "$RUNNER_TEMP/imcodes-macos-release-signing.keychain-db" 2>/dev/null | grep -q "Developer ID Installer:"; then
+          if [ -n "${IMCODES_MACOS_INSTALLER_P12_BASE64:-}" ] || security find-identity -v "${IMCODES_MACOS_KEYCHAIN_PATH:-$RUNNER_TEMP/imcodes-macos-release-signing.keychain-db}" 2>/dev/null | grep -q "Developer ID Installer:"; then
             if [ -n "${IMCODES_MACOS_INSTALLER_P12_BASE64:-}" ]; then
               node scripts/macos-release-signing.mjs import-installer >/dev/null
             fi

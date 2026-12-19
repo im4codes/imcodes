@@ -59,7 +59,7 @@ import {
   sha256File,
   verifyOfficialNodeArtifact,
 } from './node-exe-artifacts.mjs';
-import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+import { appendCodesignKeychainArgs, runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import {
   buildWindowsSigningPsArgs,
   parsePrintedSignerSha256,
@@ -804,7 +804,15 @@ export function signMacosBundle(stageDir, { shFn = sh, codesignRetryFn = runCode
     if (!identity) {
       shFn('codesign', ['--force', '--sign', '-', binary]);
     } else {
-      codesignRetryFn('codesign', ['--force', '--timestamp', '--options', 'runtime', '--sign', identity, binary]);
+      codesignRetryFn(
+        'codesign',
+        appendCodesignKeychainArgs(
+          ['--force', '--timestamp', '--options', 'runtime', '--sign', identity, binary],
+          env.IMCODES_MACOS_KEYCHAIN_PATH,
+        ),
+        {},
+        { keychainPath: env.IMCODES_MACOS_KEYCHAIN_PATH ?? '' },
+      );
     }
   }
 
@@ -816,14 +824,22 @@ export function signMacosBundle(stageDir, { shFn = sh, codesignRetryFn = runCode
     if (!identity) {
       shFn('codesign', ['--force', '--sign', '-', binPath]);
     } else {
-      codesignRetryFn('codesign', [
-        '--force',
-        '--timestamp',
-        '--options', 'runtime',
-        '--entitlements', entitlementsPath,
-        '--sign', identity,
-        binPath,
-      ]);
+      codesignRetryFn(
+        'codesign',
+        appendCodesignKeychainArgs(
+          [
+            '--force',
+            '--timestamp',
+            '--options', 'runtime',
+            '--entitlements', entitlementsPath,
+            '--sign', identity,
+            binPath,
+          ],
+          env.IMCODES_MACOS_KEYCHAIN_PATH,
+        ),
+        {},
+        { keychainPath: env.IMCODES_MACOS_KEYCHAIN_PATH ?? '' },
+      );
       shFn('codesign', ['--verify', '--strict', '--verbose=2', binPath]);
     }
   }

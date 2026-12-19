@@ -4600,4 +4600,32 @@ exit 0
     expect(buildPathPrefix).toContain('imcodes-codesign-shim-');
     expect(existsSync(buildPathPrefix)).toBe(false);
   });
+
+  it('forwards IMCODES_MACOS_KEYCHAIN_PATH via --keychain in runMacosCodesignRetryShim only for real signing calls', () => {
+    const seen: string[][] = [];
+    const kc = '/tmp/pc-app-job/signing.keychain-db';
+    const sha1 = 'B'.repeat(40);
+    const deps = {
+      codesignBin: '/usr/bin/codesign',
+      run: (_tool: string, args: string[]) => {
+        seen.push(args);
+        return '';
+      },
+    };
+    runMacosCodesignRetryShim(['--force', '--timestamp', '--sign', sha1, '/tmp/My.app'], {
+      IMCODES_MACOS_KEYCHAIN_PATH: kc,
+    }, deps);
+    runMacosCodesignRetryShim(['--force', '--sign', '-', '/tmp/My.app'], {
+      IMCODES_MACOS_KEYCHAIN_PATH: kc,
+    }, deps);
+    runMacosCodesignRetryShim(['--verify', '--deep', '--strict', '/tmp/My.app'], {
+      IMCODES_MACOS_KEYCHAIN_PATH: kc,
+    }, deps);
+    runMacosCodesignRetryShim(['--force', '--timestamp', '--sign', sha1, '/tmp/My.app'], {}, deps);
+
+    expect(seen[0]).toEqual(['--force', '--timestamp', '--sign', sha1, '--keychain', kc, '/tmp/My.app']);
+    expect(seen[1]).toEqual(['--force', '--sign', '-', '/tmp/My.app']);
+    expect(seen[2]).toEqual(['--verify', '--deep', '--strict', '/tmp/My.app']);
+    expect(seen[3]).toEqual(['--force', '--timestamp', '--sign', sha1, '/tmp/My.app']);
+  });
 });

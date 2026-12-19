@@ -2122,8 +2122,12 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
     const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
     const signedCalls: Array<{ cmd: string; args: string[] }> = [];
     try {
+      const keychainPath = '/tmp/imcodes-job-runtime/signing.keychain-db';
       const sha1 = signMacosBundle(stageMac, {
-        env: { IMCODES_MACOS_SIGNING_IDENTITY: 'a'.repeat(40) },
+        env: {
+          IMCODES_MACOS_SIGNING_IDENTITY: 'a'.repeat(40),
+          IMCODES_MACOS_KEYCHAIN_PATH: keychainPath,
+        },
         shFn: (cmd: string, args: string[]) => {
           signedCalls.push({ cmd, args });
         },
@@ -2132,9 +2136,14 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
         },
       });
       expect(sha1).toBe('a'.repeat(40));
-      expect(signedCalls.some((c) => c.cmd === 'codesign' && c.args.includes('--options') && c.args.includes('runtime') && c.args.includes(join(stageMac, 'bin', 'opencode')))).toBe(true);
-      expect(signedCalls.some((c) => c.cmd === 'codesign' && c.args.includes('--verify') && c.args.includes(join(stageMac, 'bin', 'opencode')))).toBe(true);
-      expect(signedCalls.some((c) => c.cmd === 'codesign' && c.args.includes('--options') && c.args.includes('runtime') && c.args.includes(join(stageMac, 'bin', 'node')))).toBe(true);
+      const opencodeSign = signedCalls.find((c) => c.cmd === 'codesign' && c.args.includes('--options') && c.args.includes('runtime') && c.args.includes(join(stageMac, 'bin', 'opencode')));
+      const opencodeVerify = signedCalls.find((c) => c.cmd === 'codesign' && c.args.includes('--verify') && c.args.includes(join(stageMac, 'bin', 'opencode')));
+      const nodeSign = signedCalls.find((c) => c.cmd === 'codesign' && c.args.includes('--options') && c.args.includes('runtime') && c.args.includes(join(stageMac, 'bin', 'node')));
+      expect(opencodeSign?.args).toContain('--keychain');
+      expect(opencodeSign?.args).toContain(keychainPath);
+      expect(opencodeVerify?.args).not.toContain('--keychain');
+      expect(nodeSign?.args).toContain('--keychain');
+      expect(nodeSign?.args).toContain(keychainPath);
     } finally {
       platformSpy.mockRestore();
     }

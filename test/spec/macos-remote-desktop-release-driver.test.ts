@@ -204,11 +204,15 @@ describe('macOS remote-desktop release driver', () => {
     for (const component of plan.components) {
       const args: string[] = [];
       signComponent(component, '/release/component', {
+        env: { IMCODES_MACOS_KEYCHAIN_PATH: '/tmp/rd-job/signing.keychain-db' },
         run: (_tool: string, given: string[]) => { args.push(...given); },
       });
       const value = args[args.indexOf('--entitlements') + 1];
       expect(value.startsWith('/')).toBe(true);
       expect(value.endsWith(component.entitlementsFile)).toBe(true);
+      const kcIndex = args.indexOf('--keychain');
+      expect(kcIndex).toBeGreaterThan(-1);
+      expect(args[kcIndex + 1]).toBe('/tmp/rd-job/signing.keychain-db');
     }
   });
 

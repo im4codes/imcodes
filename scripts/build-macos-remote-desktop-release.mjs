@@ -29,7 +29,11 @@ import {
   buildMacosRemoteDesktopManifest,
   verifyBuiltMacosRemoteDesktopComponent,
 } from './macos-remote-desktop-build.mjs';
-import { notarizeExecutableAsync, runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+import {
+  appendCodesignKeychainArgs,
+  notarizeExecutableAsync,
+  runCodesignWithTimestampRetry,
+} from './macos-release-signing.mjs';
 import { isModuleEntry } from './module-entry.mjs';
 // From the packaging module, not the TypeScript originals: this runs as
 // `node scripts/build-macos-remote-desktop-release.mjs` on a build machine,
@@ -107,7 +111,15 @@ export function signComponent(component, executablePath, dependencies = {}) {
   if (!resolved.includes(entitlementsPath)) {
     throw new Error(`codesign arguments for ${component.kind} carry no entitlements path to resolve`);
   }
-  return runCodesignWithTimestampRetry(tool, [...resolved, executablePath], {}, dependencies);
+  const keychainPath = Object.prototype.hasOwnProperty.call(dependencies, 'keychainPath')
+    ? dependencies.keychainPath
+    : (dependencies.env?.IMCODES_MACOS_KEYCHAIN_PATH ?? process.env.IMCODES_MACOS_KEYCHAIN_PATH);
+  return runCodesignWithTimestampRetry(
+    tool,
+    appendCodesignKeychainArgs([...resolved, executablePath], keychainPath),
+    {},
+    { ...dependencies, keychainPath: keychainPath ?? '' },
+  );
 }
 
 /**

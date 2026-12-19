@@ -171,6 +171,7 @@ jobs:
           set -euo pipefail
           IDENTITY="$(node scripts/macos-release-signing.mjs import)"
           echo "IMCODES_MACOS_SIGNING_IDENTITY=$(printf '%s' "$IDENTITY" | node -e 'process.stdin.on("data",(d)=>process.stdout.write(JSON.parse(d).sha1))')" >> "$GITHUB_ENV"
+          echo "IMCODES_MACOS_KEYCHAIN_PATH=$(printf '%s' "$IDENTITY" | node -e 'process.stdin.on("data",(d)=>process.stdout.write(JSON.parse(d).keychainPath))')" >> "$GITHUB_ENV"
       - name: Write macOS notary API key
         if: runner.os == 'macOS'
         env:

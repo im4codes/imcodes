@@ -59,7 +59,9 @@ import {
 } from '../apps/pc-app/scripts/write-build-config.mjs';
 import { buildWindowsSigningPsArgs, resolveWindowsSigningConfig } from './windows-signing-config.mjs';
 import {
+  appendCodesignKeychainArgs,
   notarizeAndStaple,
+  resolveMacosReleaseKeychainPath,
   runCodesignWithTimestampRetry,
   selectDeveloperIdSigningIdentity,
   signInstallerPackage,
@@ -2244,14 +2246,10 @@ export function updateMacosLatestYamlWithPkg({ outDir, pkgPath }) {
   };
 }
 
-function resolveMacosReleaseKeychainPath(env = process.env) {
-  const runnerTemp = env.RUNNER_TEMP ?? env.TMPDIR ?? '/tmp';
-  return join(runnerTemp, 'imcodes-macos-release-signing.keychain-db');
-}
-
 function resolveInstallerSigningIdentity(env = process.env, execFn = execFileSync) {
   const explicit = env.IMCODES_MACOS_INSTALLER_SIGNING_IDENTITY?.trim() ?? '';
-  if (explicit) return { sha1: explicit, keychainPath: undefined };
+  const explicitKeychain = env.IMCODES_MACOS_KEYCHAIN_PATH?.trim() ?? '';
+  if (explicit) return { sha1: explicit, keychainPath: explicitKeychain || undefined };
   const keychainPath = resolveMacosReleaseKeychainPath(env);
   if (!existsSync(keychainPath)) return null;
   try {
@@ -2595,7 +2593,7 @@ function signMergedMacosMachO(
     execFn('codesign', ['--force', '--sign', '-', filePath], { stdio: 'pipe' });
     return;
   }
-  const args = [
+  const args = appendCodesignKeychainArgs([
     '--force',
     '--timestamp',
     '--options',
@@ -2604,9 +2602,9 @@ function signMergedMacosMachO(
     '--sign',
     identity,
     filePath,
-  ];
+  ], env.IMCODES_MACOS_KEYCHAIN_PATH);
   if (execFn === execFileSync) {
-    runCodesignWithTimestampRetry('codesign', args);
+    runCodesignWithTimestampRetry('codesign', args, {}, { keychainPath: env.IMCODES_MACOS_KEYCHAIN_PATH ?? '' });
   } else {
     execFn('codesign', args, { stdio: 'pipe' });
   }

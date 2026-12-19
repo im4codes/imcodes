@@ -12,7 +12,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+import { appendCodesignKeychainArgs, runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 
 export const DEFAULT_MACOS_CODESIGN_BIN = '/usr/bin/codesign';
 export const MACOS_CODESIGN_SHIM_WRAPPER_MARKER = '# IMCODES_CODESIGN_RETRY_SHIM_WRAPPER';
@@ -115,12 +115,14 @@ export function runMacosCodesignRetryShim(
 ) {
   const tool = deps.codesignBin ?? resolveCodesignToolPath(env, deps.shimPath);
   const runWithRetry = deps.runCodesignWithTimestampRetryFn ?? runCodesignWithTimestampRetry;
-  const retryDeps = {};
+  const keychainPath = env?.IMCODES_MACOS_KEYCHAIN_PATH ?? '';
+  const args = appendCodesignKeychainArgs(argv, keychainPath);
+  const retryDeps = { keychainPath };
   if (deps.run) retryDeps.run = deps.run;
   if (deps.sleep) retryDeps.sleep = deps.sleep;
   if (deps.retryDelaysSeconds) retryDeps.retryDelaysSeconds = deps.retryDelaysSeconds;
   if (deps.attempts !== undefined) retryDeps.attempts = deps.attempts;
-  return runWithRetry(tool, argv, {}, retryDeps);
+  return runWithRetry(tool, args, {}, retryDeps);
 }
 
 if (process.argv[1] && resolveRealPath(process.argv[1]) === resolveRealPath(SHIM_FILE_PATH)) {

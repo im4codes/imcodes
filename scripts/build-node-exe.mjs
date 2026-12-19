@@ -32,7 +32,7 @@ import {
 } from './node-exe-artifacts.mjs';
 
 import { CONTROLLED_NODE_ABI_PROFILES, ABI_MODERN, resolveNodeExeAbiProfile, verifyCompatNodeArtifact } from './controlled-node-abi.mjs';
-import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+import { appendCodesignKeychainArgs, runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import {
   buildWindowsSigningPsArgs,
   parsePrintedSignerSha256,
@@ -88,14 +88,17 @@ function runMacosReleaseSigning(artifactPath) {
     // certificates and the release must pin the exact one.
     throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
   }
-  runCodesignWithTimestampRetry('codesign', [
-    '--force',
-    '--timestamp',
-    '--options', 'runtime',
-    '--entitlements', join(root, 'native', 'macos-node', 'imcodes-node.entitlements'),
-    '--sign', identity,
-    artifactPath,
-  ]);
+  runCodesignWithTimestampRetry(
+    'codesign',
+    appendCodesignKeychainArgs([
+      '--force',
+      '--timestamp',
+      '--options', 'runtime',
+      '--entitlements', join(root, 'native', 'macos-node', 'imcodes-node.entitlements'),
+      '--sign', identity,
+      artifactPath,
+    ], process.env.IMCODES_MACOS_KEYCHAIN_PATH),
+  );
   // Verify here rather than trusting the exit code: a signature that does not
   // satisfy its own designated requirement is rejected by notarization, and
   // finding that out now costs seconds instead of a round trip to Apple.

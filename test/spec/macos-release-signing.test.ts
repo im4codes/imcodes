@@ -1,8 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, it, expect, vi } from 'vitest';
 import {
+  appendCodesignKeychainArgs,
   assertSigningMaterialRemoved,
   buildNotarizationRecord,
   buildSecurityFindIdentityArgs,
@@ -17,8 +19,11 @@ import {
   parseNotarizationSubmission,
   removeSigningMaterial,
   resolveCleanupExtraPaths,
+  resolveKeychainSearchListLockDir,
+  resolveMacosReleaseKeychainPath,
   runCodesignWithTimestampRetry,
   selectDeveloperIdSigningIdentity,
+  withKeychainSearchListLock,
 } from '../../scripts/macos-release-signing.mjs';
 import { readSource } from '../helpers/read-source.js';
 
@@ -1000,6 +1005,396 @@ describe('notarizeExecutableAsync', () => {
           },
         }),
       ).toThrow(/macOS release-signing material cleanup was incomplete/u);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('concurrent macOS signing keychain isolation', () => {
+  it('resolves a UID-scoped lock path independent of RUNNER_TEMP/TMPDIR and honors IMCODES_MACOS_KEYCHAIN_PATH', () => {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 'unknown';
+    const prevRunnerTemp = process.env.RUNNER_TEMP;
+    const prevTmpDir = process.env.TMPDIR;
+    try {
+      process.env.RUNNER_TEMP = '/tmp/imcodes-runner-a';
+      process.env.TMPDIR = '/tmp/imcodes-tmp-a';
+      const lockA = resolveKeychainSearchListLockDir();
+
+      process.env.RUNNER_TEMP = '/tmp/imcodes-runner-b';
+      process.env.TMPDIR = '/tmp/imcodes-tmp-b';
+      const lockB = resolveKeychainSearchListLockDir();
+
+      expect(lockA).toBe(lockB);
+      expect(lockA).toContain(`imcodes-macos-keychain-search-list-${uid}.lock`);
+      expect(lockA).not.toContain('imcodes-runner-a');
+      expect(lockA).not.toContain('imcodes-tmp-b');
+    } finally {
+      if (prevRunnerTemp === undefined) delete process.env.RUNNER_TEMP;
+      else process.env.RUNNER_TEMP = prevRunnerTemp;
+      if (prevTmpDir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevTmpDir;
+    }
+
+    expect(resolveMacosReleaseKeychainPath({
+      IMCODES_MACOS_KEYCHAIN_PATH: '  /custom/runner-a/signing.keychain-db  ',
+      RUNNER_TEMP: '/tmp/other',
+    })).toBe('/custom/runner-a/signing.keychain-db');
+    expect(resolveMacosReleaseKeychainPath({
+      RUNNER_TEMP: '/tmp/runner-b',
+    })).toBe('/tmp/runner-b/imcodes-macos-release-signing.keychain-db');
+  });
+
+  it('compares keychain search-list entries by full path, never substring prefix', () => {
+    const keychainA = '/tmp/imcodes-job-1/imcodes-macos-release-signing.keychain-db';
+    const keychainPrefixSibling = `${keychainA}.sibling`;
+    const keychainOtherDir = '/tmp/imcodes-job-10/imcodes-macos-release-signing.keychain-db';
+    const output = [
+      `    "${keychainPrefixSibling}"`,
+      `    "${keychainOtherDir}"`,
+      '    "/Users/ci-runner/Library/Keychains/login.keychain-db"',
+    ].join('\n');
+
+    expect(() => assertSigningMaterialRemoved({
+      keychainPath: keychainA,
+      keychainListOutput: output,
+      remainingPaths: [],
+    })).not.toThrow();
+
+    expect(() => assertSigningMaterialRemoved({
+      keychainPath: keychainA,
+      keychainListOutput: `${output}\n    "${keychainA}"`,
+      remainingPaths: [],
+    })).toThrow(/cleanup was incomplete/u);
+  });
+
+  it('preserves sibling keychain entries across interleaved import and cleanup (including implicit delete-keychain mutations)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-kc-interleave-'));
+    try {
+      const lockDir = join(dir, 'shared.lock');
+      const loginKeychain = '/Users/ci-runner/Library/Keychains/login.keychain-db';
+      const jobAKeychain = join(dir, 'job-a', 'imcodes-macos-release-signing.keychain-db');
+      const jobBKeychain = join(dir, 'job-b', 'imcodes-macos-release-signing.keychain-db');
+      mkdirSync(join(dir, 'job-a'), { recursive: true });
+      mkdirSync(join(dir, 'job-b'), { recursive: true });
+      let searchList = [loginKeychain];
+
+      const makeRun = (kcPath: string, sha1: string) => (_tool: string, args: string[]) => {
+        if (args[0] === 'create-keychain') {
+          writeFileSync(kcPath, 'kc-bytes');
+          // Simulate macOS implicitly prepending created keychain to search list
+          searchList = [kcPath, ...searchList];
+          return '';
+        }
+        if (args[0] === 'list-keychains' && args[2] === 'user' && args[3] === '-s') {
+          searchList = args.slice(4);
+          return '';
+        }
+        if (args[0] === 'list-keychains' && args[2] === 'user') {
+          return searchList.map((entry) => `    "${entry}"`).join('\n') + '\n';
+        }
+        if (args[0] === 'find-identity') {
+          return `  1) ${sha1} "Developer ID Application: Lei Sun (${TEAM})"\n     1 valid identities found\n`;
+        }
+        if (args[0] === 'delete-keychain') {
+          rmSync(kcPath, { force: true });
+          searchList = searchList.filter((entry) => entry !== kcPath);
+          return '';
+        }
+        return '';
+      };
+
+      const runA = makeRun(jobAKeychain, 'A'.repeat(40));
+      const runB = makeRun(jobBKeychain, 'B'.repeat(40));
+
+      importSigningIdentity({
+        pkcs12Base64: Buffer.from('a').toString('base64'),
+        pkcs12Password: 'fake-p12-a',
+        keychainPassword: 'fake-kc-a',
+        keychainPath: jobAKeychain,
+        teamId: TEAM,
+        runCommand: runA,
+        lockDir,
+      });
+      importSigningIdentity({
+        pkcs12Base64: Buffer.from('b').toString('base64'),
+        pkcs12Password: 'fake-p12-b',
+        keychainPassword: 'fake-kc-b',
+        keychainPath: jobBKeychain,
+        teamId: TEAM,
+        runCommand: runB,
+        lockDir,
+      });
+      expect(searchList).toEqual([jobBKeychain, jobAKeychain, loginKeychain]);
+
+      // Cleaning up job A must remove ONLY job A's keychain and leave job B intact
+      removeSigningMaterial({ keychainPath: jobAKeychain, runCommand: runA, lockDir });
+      expect(existsSync(jobAKeychain)).toBe(false);
+      expect(existsSync(jobBKeychain)).toBe(true);
+      expect(searchList).toEqual([jobBKeychain, loginKeychain]);
+
+      // Cleaning up job B fails closed when its own entry stays pinned in search list
+      expect(() =>
+        removeSigningMaterial({
+          keychainPath: jobBKeychain,
+          lockDir,
+          runCommand: (_tool: string, args: string[]) => {
+            if (args[0] === 'delete-keychain') return '';
+            if (args[0] === 'list-keychains' && args[3] === '-s') return '';
+            return runB(_tool, args);
+          },
+        }),
+      ).toThrow(/cleanup was incomplete/u);
+      expect(existsSync(lockDir)).toBe(false);
+
+      // Normal cleanup of job B succeeds and restores login keychain only
+      removeSigningMaterial({ keychainPath: jobBKeychain, runCommand: runB, lockDir });
+      expect(existsSync(jobBKeychain)).toBe(false);
+      expect(searchList).toEqual([loginKeychain]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes concurrent child processes under the shared lock even with different RUNNER_TEMP/TMPDIR', async () => {
+    const { spawn } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-kc-multiproc-'));
+    try {
+      const lockDir = join(dir, 'shared.lock');
+      const eventsPath = join(dir, 'events.jsonl');
+      const moduleUrl = pathToFileURL(join(process.cwd(), 'scripts', 'macos-release-signing.mjs')).href;
+      const workerCode = `
+        import { appendFileSync } from 'node:fs';
+        import { withKeychainSearchListLock } from ${JSON.stringify(moduleUrl)};
+        const id = process.argv[1];
+        const lockDir = process.argv[2];
+        const eventsPath = process.argv[3];
+        const wait = new Int32Array(new SharedArrayBuffer(4));
+        withKeychainSearchListLock(() => {
+          appendFileSync(eventsPath, JSON.stringify({ id, kind: 'enter', ts: Date.now() }) + '\\n');
+          Atomics.wait(wait, 0, 0, 120);
+          appendFileSync(eventsPath, JSON.stringify({ id, kind: 'exit', ts: Date.now() }) + '\\n');
+        }, { lockDir, timeoutMs: 5000, pollIntervalMs: 10 });
+      `;
+
+      const runWorker = (id: string) => {
+        const workerTmp = join(dir, `tmp-${id}`);
+        mkdirSync(workerTmp, { recursive: true });
+        return new Promise<void>((resolvePromise, rejectPromise) => {
+          const child = spawn(process.execPath, ['--input-type=module', '-e', workerCode, id, lockDir, eventsPath], {
+            env: { ...process.env, RUNNER_TEMP: workerTmp, TMPDIR: workerTmp },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stderr = '';
+          child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+          child.on('error', rejectPromise);
+          child.on('close', (code) => {
+            if (code === 0) resolvePromise();
+            else rejectPromise(new Error(`worker ${id} exited ${code}: ${stderr}`));
+          });
+        });
+      };
+
+      await Promise.all([runWorker('A'), runWorker('B')]);
+      const events = readFileSync(eventsPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { id: string; kind: string; ts: number });
+      expect(events).toHaveLength(4);
+      // Strict mutual exclusion: first worker must exit before second enters
+      expect(events[0].kind).toBe('enter');
+      expect(events[1].kind).toBe('exit');
+      expect(events[1].id).toBe(events[0].id);
+      expect(events[2].kind).toBe('enter');
+      expect(events[2].id).not.toBe(events[0].id);
+      expect(events[3].kind).toBe('exit');
+      expect(events[3].id).toBe(events[2].id);
+      expect(existsSync(lockDir)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers stale dead-PID and aged malformed locks, times out on live PID, rejects symlinks, and releases on error', async () => {
+    const { spawnSync } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-kc-lock-edges-'));
+    try {
+      const lockDir = join(dir, 'edge.lock');
+
+      // Dead PID recovery
+      const deadChild = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+      expect(deadChild.pid).toBeGreaterThan(0);
+      mkdirSync(lockDir, { mode: 0o700 });
+      writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: deadChild.pid, token: 'dead-token', createdAt: 0 }));
+      const recovered = withKeychainSearchListLock(() => 'recovered-dead-pid', {
+        lockDir,
+        timeoutMs: 1000,
+        pollIntervalMs: 10,
+      });
+      expect(recovered).toBe('recovered-dead-pid');
+      expect(existsSync(lockDir)).toBe(false);
+
+      // Aged malformed owner.json recovery
+      mkdirSync(lockDir, { mode: 0o700 });
+      writeFileSync(join(lockDir, 'owner.json'), '{not-json');
+      const oldTime = new Date(Date.now() - 10_000);
+      utimesSync(lockDir, oldTime, oldTime);
+      const recoveredMalformed = withKeychainSearchListLock(() => 'recovered-malformed', {
+        lockDir,
+        timeoutMs: 1000,
+        pollIntervalMs: 10,
+        staleOwnerGraceMs: 50,
+      });
+      expect(recoveredMalformed).toBe('recovered-malformed');
+      expect(existsSync(lockDir)).toBe(false);
+
+      // Fresh malformed owner.json must NOT be reclaimed before grace window
+      mkdirSync(lockDir, { mode: 0o700 });
+      writeFileSync(join(lockDir, 'owner.json'), '{not-json');
+      expect(() =>
+        withKeychainSearchListLock(() => 'should-not-run', {
+          lockDir,
+          timeoutMs: 80,
+          pollIntervalMs: 15,
+          staleOwnerGraceMs: 10_000,
+        }),
+      ).toThrow(/Timed out waiting/u);
+      rmSync(lockDir, { recursive: true, force: true });
+
+      // Live PID times out without deleting the live holder's lock
+      mkdirSync(lockDir, { mode: 0o700 });
+      writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'live-token', createdAt: Date.now() }));
+      expect(() =>
+        withKeychainSearchListLock(() => 'should-not-run', {
+          lockDir,
+          timeoutMs: 80,
+          pollIntervalMs: 15,
+        }),
+      ).toThrow(new RegExp(`Timed out waiting 80ms.*holder pid=${process.pid}`, 'u'));
+      expect(JSON.parse(readFileSync(join(lockDir, 'owner.json'), 'utf8')).token).toBe('live-token');
+      rmSync(lockDir, { recursive: true, force: true });
+
+      // Symlink lock path must fail loudly without removing target
+      const realTarget = join(dir, 'real-target');
+      mkdirSync(realTarget, { mode: 0o700 });
+      symlinkSync(realTarget, lockDir);
+      expect(() => withKeychainSearchListLock(() => 'nope', { lockDir, timeoutMs: 200 })).toThrow(/not a directory/u);
+      expect(existsSync(realTarget)).toBe(true);
+      rmSync(lockDir, { force: true });
+
+      // Error inside critical section releases lock cleanly
+      expect(() =>
+        withKeychainSearchListLock(() => {
+          throw new Error('boom inside lock');
+        }, { lockDir, timeoutMs: 500 }),
+      ).toThrow(/boom inside lock/u);
+      expect(existsSync(lockDir)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('appends --keychain only to real signing codesign invocations and respects explicit keychain overrides', () => {
+    const kc = '/tmp/job-a/signing.keychain-db';
+    const sha1 = 'A'.repeat(40);
+
+    expect(appendCodesignKeychainArgs(['--force', '--timestamp', '--sign', sha1, '/tmp/app'], kc)).toEqual([
+      '--force', '--timestamp', '--sign', sha1, '--keychain', kc, '/tmp/app',
+    ]);
+    expect(appendCodesignKeychainArgs(['--force', '-s', sha1, '/tmp/app'], kc)).toEqual([
+      '--force', '-s', sha1, '--keychain', kc, '/tmp/app',
+    ]);
+    expect(appendCodesignKeychainArgs(['--force', `--sign=${sha1}`, '/tmp/app'], kc)).toEqual([
+      '--force', `--sign=${sha1}`, '--keychain', kc, '/tmp/app',
+    ]);
+    expect(appendCodesignKeychainArgs(['--force', '--sign', sha1, '--', '/tmp/--verify'], kc)).toEqual([
+      '--force', '--sign', sha1, '--keychain', kc, '--', '/tmp/--verify',
+    ]);
+    // Unset / ad-hoc / verify / non-signing / already-pinned must remain unchanged
+    for (const args of [
+      ['--force', '--sign', '-', '/tmp/app'],
+      ['--force', '-s', '-', '/tmp/app'],
+      ['--force', '--sign=-', '/tmp/app'],
+      ['--force', '-s-', '/tmp/app'],
+      ['--verify', '--deep', '--strict', '/tmp/app'],
+      ['-V', '/tmp/app'],
+      ['--remove-signature', '/tmp/app'],
+      ['--force', '--sign', sha1, '--keychain', '/other/kc', '/tmp/app'],
+      ['--force', '--sign', sha1, '--keychain=/other/kc', '/tmp/app'],
+    ]) {
+      expect(appendCodesignKeychainArgs(args, kc)).toEqual(args);
+    }
+    expect(appendCodesignKeychainArgs(['--force', '--sign', sha1, '/tmp/app'], '')).toEqual([
+      '--force', '--sign', sha1, '/tmp/app',
+    ]);
+
+    const seen: string[][] = [];
+    const prevKc = process.env.IMCODES_MACOS_KEYCHAIN_PATH;
+    try {
+      process.env.IMCODES_MACOS_KEYCHAIN_PATH = kc;
+      runCodesignWithTimestampRetry('codesign', ['--force', '--sign', sha1, '/tmp/app'], {}, {
+        run: (_tool: string, args: string[]) => {
+          seen.push(args);
+          return '';
+        },
+      });
+      runCodesignWithTimestampRetry('codesign', ['--force', '--sign', sha1, '/tmp/app'], {}, {
+        keychainPath: '',
+        run: (_tool: string, args: string[]) => {
+          seen.push(args);
+          return '';
+        },
+      });
+      expect(seen[0]).toEqual(['--force', '--sign', sha1, '--keychain', kc, '/tmp/app']);
+      expect(seen[1]).toEqual(['--force', '--sign', sha1, '/tmp/app']);
+    } finally {
+      if (prevKc === undefined) delete process.env.IMCODES_MACOS_KEYCHAIN_PATH;
+      else process.env.IMCODES_MACOS_KEYCHAIN_PATH = prevKc;
+    }
+  });
+
+  it('redacts passwords when security commands fail during importSigningIdentity', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-kc-redact-'));
+    try {
+      const lockDir = join(dir, 'redact.lock');
+      const keychainPath = join(dir, 'signing.keychain-db');
+      const fakeP12Password = 'FAKE-P12-SECRET-98765!';
+      const fakeKeychainPassword = 'FAKE-KC-SECRET-12345!';
+
+      let thrown: (Error & { stderr?: string; stdout?: string }) | undefined;
+      try {
+        importSigningIdentity({
+          pkcs12Base64: Buffer.from('fake-p12').toString('base64'),
+          pkcs12Password: fakeP12Password,
+          keychainPassword: fakeKeychainPassword,
+          keychainPath,
+          teamId: TEAM,
+          lockDir,
+          runCommand: (_tool: string, args: string[]) => {
+            if (args[0] === 'import') {
+              const err = new Error(
+                `Command failed: /usr/bin/security import ${keychainPath}.p12 -k ${keychainPath} -P ${fakeP12Password}`,
+              ) as Error & { status?: number; stderr?: string; stdout?: string };
+              err.status = 1;
+              err.stderr = `security: SecKeychainItemImport failed for ${fakeP12Password} / ${fakeKeychainPassword}`;
+              err.stdout = `echo ${fakeKeychainPassword}`;
+              throw err;
+            }
+            return '';
+          },
+        });
+      } catch (error) {
+        thrown = error as Error & { stderr?: string; stdout?: string };
+      }
+      expect(thrown).toBeDefined();
+      expect(thrown!.message).not.toContain(fakeP12Password);
+      expect(thrown!.message).not.toContain(fakeKeychainPassword);
+      expect(thrown!.message).toContain('[REDACTED]');
+      expect(thrown!.stderr ?? '').not.toContain(fakeP12Password);
+      expect(thrown!.stderr ?? '').not.toContain(fakeKeychainPassword);
+      expect(thrown!.stdout ?? '').not.toContain(fakeKeychainPassword);
+      expect(existsSync(`${keychainPath}.p12`)).toBe(false);
+      expect(existsSync(lockDir)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -13,7 +13,7 @@ import {
   canHostExecuteEdgeTarget,
   resolveEdgeScriptHostTarget,
 } from './controlled-node-edge-targets.mjs';
-import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+import { appendCodesignKeychainArgs, runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import {
   buildWindowsSigningPsArgs,
   parsePrintedSignerSha256,
@@ -292,7 +292,11 @@ function signAndVerifyWindowsExecutable(exePath, signingConfig) {
   };
 }
 
-function signAndVerifyMacosExecutable(binPath, signingIdentity, { smoke = false } = {}) {
+function signAndVerifyMacosExecutable(
+  binPath,
+  signingIdentity,
+  { smoke = false, keychainPath = process.env.IMCODES_MACOS_KEYCHAIN_PATH } = {},
+) {
   if (process.platform !== 'darwin') {
     throw new Error('macOS code signing requires a macOS host');
   }
@@ -306,15 +310,20 @@ function signAndVerifyMacosExecutable(binPath, signingIdentity, { smoke = false 
     if (!SHA1_RE.test(identity)) {
       throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
     }
-    runCodesignWithTimestampRetry('/usr/bin/codesign', [
-      '--force',
-      '--timestamp',
-      '--options',
-      'runtime',
-      '--sign',
-      identity,
-      binPath,
-    ]);
+    runCodesignWithTimestampRetry(
+      '/usr/bin/codesign',
+      appendCodesignKeychainArgs([
+        '--force',
+        '--timestamp',
+        '--options',
+        'runtime',
+        '--sign',
+        identity,
+        binPath,
+      ], keychainPath),
+      {},
+      { keychainPath: keychainPath ?? '' },
+    );
   }
   execFileSync('/usr/bin/codesign', ['--verify', '--strict', '--verbose=2', binPath], {
     stdio: 'inherit',
@@ -465,6 +474,7 @@ export async function assembleAndSignMacosNodeAppBundle({
   outDir = join(REPO_ROOT, 'dist-node-exe'),
   version,
   macosSigningIdentity = process.env.IMCODES_MACOS_SIGNING_IDENTITY,
+  keychainPath = process.env.IMCODES_MACOS_KEYCHAIN_PATH,
   smoke = false,
 }) {
   if (process.platform !== 'darwin') {
@@ -496,15 +506,20 @@ export async function assembleAndSignMacosNodeAppBundle({
       throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
     }
     for (const target of [exePath, bundlePath]) {
-      runCodesignWithTimestampRetry('/usr/bin/codesign', [
-        '--force',
-        '--timestamp',
-        '--options',
-        'runtime',
-        '--sign',
-        identity,
-        target,
-      ]);
+      runCodesignWithTimestampRetry(
+        '/usr/bin/codesign',
+        appendCodesignKeychainArgs([
+          '--force',
+          '--timestamp',
+          '--options',
+          'runtime',
+          '--sign',
+          identity,
+          target,
+        ], keychainPath),
+        {},
+        { keychainPath: keychainPath ?? '' },
+      );
     }
   }
   return packageMacosNodeAppArchive({ outDir, version, smoke });
@@ -587,7 +602,10 @@ export async function buildEdgeArtifact({
     if (!archSet.has('arm64') || !archSet.has('x86_64')) {
       throw new Error(`macOS binary must be Universal 2 (arm64 + x86_64), got: ${archsOut}`);
     }
-    signAndVerifyMacosExecutable(destPath, macosSigningIdentity, { smoke });
+    signAndVerifyMacosExecutable(destPath, macosSigningIdentity, {
+      smoke,
+      keychainPath: signingEnv?.IMCODES_MACOS_KEYCHAIN_PATH ?? process.env.IMCODES_MACOS_KEYCHAIN_PATH,
+    });
   } else {
     const triple = spec.rustTriples[0];
     const encodedRustflags = buildEncodedRustflagsForTriple(triple, {
@@ -640,6 +658,7 @@ export async function buildEdgeArtifact({
         outDir,
         version: buildVersion,
         macosSigningIdentity,
+        keychainPath: signingEnv?.IMCODES_MACOS_KEYCHAIN_PATH ?? process.env.IMCODES_MACOS_KEYCHAIN_PATH,
         smoke: true,
       });
     }
@@ -670,6 +689,7 @@ export async function buildEdgeArtifact({
       outDir,
       version: buildVersion,
       macosSigningIdentity,
+      keychainPath: signingEnv?.IMCODES_MACOS_KEYCHAIN_PATH ?? process.env.IMCODES_MACOS_KEYCHAIN_PATH,
       smoke,
     });
   }

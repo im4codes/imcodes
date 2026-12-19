@@ -38,6 +38,20 @@ describe('release workflows use the validated notarization result once', () => {
     },
   );
 
+  it.each([
+    '.github/workflows/ci.yml',
+    '.github/workflows/build-edge-node.yml',
+    '.github/workflows/build-node-exe.yml',
+    '.github/workflows/build-pc-app.yml',
+  ])('%s exports IMCODES_MACOS_KEYCHAIN_PATH from every signing import step and avoids hardcoded paths', (file) => {
+    const raw = readSource(file);
+    const importMatches = raw.match(/IDENTITY="\$\(node scripts\/macos-release-signing\.mjs import\)"/gu) ?? [];
+    const exportMatches = raw.match(/echo "IMCODES_MACOS_KEYCHAIN_PATH=\$\(printf '%s' "\$IDENTITY" \| node -e 'process\.stdin\.on\("data",\(d\)=>process\.stdout\.write\(JSON\.parse\(d\)\.keychainPath\)\)'\)" >> "\$GITHUB_ENV"/gu) ?? [];
+    expect(importMatches.length).toBeGreaterThanOrEqual(1);
+    expect(exportMatches.length).toBe(importMatches.length);
+    expect(raw).not.toContain('"$RUNNER_TEMP/imcodes-macos-release-signing.keychain-db"');
+  });
+
   it('ci.yml overlaps standalone imcodes-node-macos notarization through DMG and joins both on failure', async () => {
     const { spawnSync } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
     const workflow = parse(readSource('.github/workflows/ci.yml'));
