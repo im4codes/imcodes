@@ -43,6 +43,43 @@ function sha256Hex(content: Buffer | string): string {
   return createHash('sha256').update(content).digest('hex');
 }
 
+function findCommandLineIndex(script: string, pattern: RegExp): number {
+  const lines = script.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (pattern.test(trimmed)) return i;
+  }
+  return -1;
+}
+
+function assertOrderedCommands(
+  script: string,
+  commands: ReadonlyArray<{ label: string; pattern: RegExp }>,
+  context: string,
+): void {
+  const indices = commands.map(({ label, pattern }) => {
+    const index = findCommandLineIndex(script, pattern);
+    expect(index, `${context}: missing non-comment command "${label}"`).toBeGreaterThanOrEqual(0);
+    return { label, index };
+  });
+  for (let i = 1; i < indices.length; i += 1) {
+    const prev = indices[i - 1]!;
+    const curr = indices[i]!;
+    expect(
+      prev.index,
+      `${context}: expected "${prev.label}" (line ${prev.index + 1}) before "${curr.label}" (line ${curr.index + 1})`,
+    ).toBeLessThan(curr.index);
+  }
+}
+
+const FETCH_INSTALL_VERIFY_STORE_COMMANDS = [
+  { label: 'fetch', pattern: /^bash scripts\/ci-libwebrtc-archive-cache\.sh fetch\b/ },
+  { label: 'install', pattern: /^node scripts\/install-libwebrtc-sdk\.mjs\b/ },
+  { label: 'verify-sdk-lock', pattern: /^node scripts\/libwebrtc-sdk-artifacts\.mjs verify-sdk-lock\b/ },
+  { label: 'store', pattern: /^bash scripts\/ci-libwebrtc-archive-cache\.sh store\b/ },
+] as const;
+
 function setupFixture(content = 'libwebrtc-archive-bytes-v1') {
   const root = makeTempDir('imcodes-libwebrtc-cache-');
   const binDir = join(root, 'bin');
@@ -69,8 +106,11 @@ function setupFixture(content = 'libwebrtc-archive-bytes-v1') {
   }));
 
   const ghCallsFile = join(root, 'gh-calls.log');
+  const sleepCallsFile = join(root, 'sleep-calls.log');
   const ghFailCountFile = join(root, 'gh-fail-count');
+  const ghFailExitFile = join(root, 'gh-fail-exit');
   writeFileSync(ghFailCountFile, '0');
+  writeFileSync(ghFailExitFile, '1');
   const ghStub = join(binDir, 'gh');
   writeFileSync(
     ghStub,
@@ -81,7 +121,7 @@ remaining="$(cat "${ghFailCountFile}")"
 if [ "$remaining" -gt 0 ]; then
   echo "$((remaining - 1))" > "${ghFailCountFile}"
   echo "HTTP 502 simulated transient error" >&2
-  exit 1
+  exit "$(cat "${ghFailExitFile}")"
 fi
 out_dir=""
 while [ "$#" -gt 0 ]; do
@@ -97,11 +137,20 @@ cp "${remoteArchive}" "$out_dir/${ASSET_NAME}"
   );
   chmodSync(ghStub, 0o755);
 
+  const sleepStub = join(binDir, 'sleep');
+  writeFileSync(
+    sleepStub,
+    `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "${sleepCallsFile}"
+`,
+  );
+  chmodSync(sleepStub, 0o755);
+
   const baseEnv = (overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv => {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: `${binDir}:${process.env.PATH ?? ''}`,
-      IMCODES_LIBWEBRTC_RETRY_SLEEP_OVERRIDE: '0',
     };
     for (const [k, v] of Object.entries(overrides)) {
       if (v === undefined) delete env[k];
@@ -115,6 +164,11 @@ cp "${remoteArchive}" "$out_dir/${ASSET_NAME}"
       ? readFileSync(ghCallsFile, 'utf8').split(/\r?\n/).filter(Boolean)
       : [];
 
+  const sleepCalls = (): string[] =>
+    existsSync(sleepCallsFile)
+      ? readFileSync(sleepCallsFile, 'utf8').split(/\r?\n/).filter(Boolean)
+      : [];
+
   return {
     root,
     binDir,
@@ -125,8 +179,10 @@ cp "${remoteArchive}" "$out_dir/${ASSET_NAME}"
     sha,
     lockPath,
     ghFailCountFile,
+    ghFailExitFile,
     baseEnv,
     ghCalls,
+    sleepCalls,
   };
 }
 
@@ -148,14 +204,15 @@ describe('CI libwebrtc archive cache and controlled-node upload wiring', () => {
     const macRdStep = ci.jobs['macos-remote-desktop-components']?.steps?.find(
       (s) => s.name === 'Install and build from the pinned libwebrtc SDKs (x64 & arm64)',
     );
-    expect(macRdStep?.run).toContain('bash scripts/ci-libwebrtc-archive-cache.sh fetch');
-    expect(macRdStep?.run).toContain('bash scripts/ci-libwebrtc-archive-cache.sh store');
-    expect(macRdStep!.run!.indexOf('ci-libwebrtc-archive-cache.sh fetch'))
-      .toBeLessThan(macRdStep!.run!.indexOf('scripts/install-libwebrtc-sdk.mjs'));
-    expect(macRdStep!.run!.indexOf('verify-sdk-lock'))
-      .toBeLessThan(macRdStep!.run!.indexOf('ci-libwebrtc-archive-cache.sh store'));
-    expect(macRdStep!.run!.indexOf('ci-libwebrtc-archive-cache.sh store'))
-      .toBeLessThan(macRdStep!.run!.indexOf('rm -rf "$download"'));
+    expect(macRdStep?.run).toBeTruthy();
+    assertOrderedCommands(
+      macRdStep!.run!,
+      [
+        ...FETCH_INSTALL_VERIFY_STORE_COMMANDS,
+        { label: 'cleanup download dir', pattern: /^rm -rf "\$download"$/ },
+      ],
+      'ci.yml macos-remote-desktop-components',
+    );
 
     // 2. controlled-node-executables macOS + Linux + Windows + upload
     const cneSteps = ci.jobs['controlled-node-executables']?.steps ?? [];
@@ -172,12 +229,12 @@ describe('CI libwebrtc archive cache and controlled-node upload wiring', () => {
       'Build and test the Linux remote-desktop worker from the SDK',
     ]) {
       const step = cneSteps.find((s) => s.name === stepName);
-      expect(step?.run).toContain('bash scripts/ci-libwebrtc-archive-cache.sh fetch');
-      expect(step?.run).toContain('bash scripts/ci-libwebrtc-archive-cache.sh store');
-      expect(step!.run!.indexOf('ci-libwebrtc-archive-cache.sh fetch'))
-        .toBeLessThan(step!.run!.indexOf('scripts/install-libwebrtc-sdk.mjs'));
-      expect(step!.run!.indexOf('verify-sdk-lock'))
-        .toBeLessThan(step!.run!.indexOf('ci-libwebrtc-archive-cache.sh store'));
+      expect(step?.run).toBeTruthy();
+      assertOrderedCommands(
+        step!.run!,
+        FETCH_INSTALL_VERIFY_STORE_COMMANDS,
+        `ci.yml controlled-node-executables (${stepName})`,
+      );
     }
 
     const winDownload = cneSteps.find((s) => s.name === 'Download fixed libwebrtc foundation SDK');
@@ -212,16 +269,27 @@ describe('CI libwebrtc archive cache and controlled-node upload wiring', () => {
       'Build and test the Linux remote-desktop worker from the SDK',
     ]) {
       const step = bneSteps.find((s) => s.name === stepName);
-      expect(step?.run).toContain('bash scripts/ci-libwebrtc-archive-cache.sh fetch');
-      expect(step?.run).toContain('bash scripts/ci-libwebrtc-archive-cache.sh store');
-      expect(step!.run!.indexOf('ci-libwebrtc-archive-cache.sh fetch'))
-        .toBeLessThan(step!.run!.indexOf('scripts/install-libwebrtc-sdk.mjs'));
-      expect(step!.run!.indexOf('verify-sdk-lock'))
-        .toBeLessThan(step!.run!.indexOf('ci-libwebrtc-archive-cache.sh store'));
+      expect(step?.run).toBeTruthy();
+      assertOrderedCommands(
+        step!.run!,
+        FETCH_INSTALL_VERIFY_STORE_COMMANDS,
+        `build-node-exe.yml (${stepName})`,
+      );
     }
     const bneWinDownload = bneSteps.find((s) => s.name === 'Download fixed libwebrtc foundation SDK');
     expect(bneWinDownload?.run).toContain('for ($attempt = 1; $attempt -le 3; $attempt++)');
     expect(bneWinDownload?.run).toContain('gh release download');
+
+    // Negative check: comment-only or missing verify-sdk-lock must fail assertOrderedCommands.
+    const commentedOnly = [
+      '# The installer and verify-sdk-lock run below',
+      'bash scripts/ci-libwebrtc-archive-cache.sh fetch foo',
+      'node scripts/install-libwebrtc-sdk.mjs --target linux-x64',
+      'bash scripts/ci-libwebrtc-archive-cache.sh store foo',
+    ].join('\n');
+    expect(() =>
+      assertOrderedCommands(commentedOnly, FETCH_INSTALL_VERIFY_STORE_COMMANDS, 'negative-fixture'),
+    ).toThrow(/missing non-comment command "verify-sdk-lock"/);
   });
 
   it('hits verified local archive cache with zero gh calls and skips re-download', () => {
@@ -265,6 +333,7 @@ describe('CI libwebrtc archive cache and controlled-node upload wiring', () => {
     expect(res.status, res.stderr).toBe(0);
     expect(res.stderr).toContain('sha256 mismatch');
     expect(f.ghCalls()).toHaveLength(3);
+    expect(f.sleepCalls()).toEqual(['5', '15']);
     expect(readFileSync(join(f.downloadDir, ASSET_NAME))).toEqual(f.remotePayload);
 
     // 2. Unset, empty, and nonexistent cache dirs all fall back cleanly to gh
@@ -279,16 +348,27 @@ describe('CI libwebrtc archive cache and controlled-node upload wiring', () => {
       expect(readFileSync(join(targetDir, ASSET_NAME))).toEqual(f.remotePayload);
     }
 
-    // 3. Persistent gh failure exits non-zero after exactly 3 attempts
-    const f2 = setupFixture();
-    writeFileSync(f2.ghFailCountFile, '5');
-    const failed = spawnSync(
-      'bash',
-      [SCRIPT_PATH, 'fetch', f2.lockPath, f2.downloadDir, 'libwebrtc-sdk-test-tag', 'im4codes/imcodes', ASSET_NAME],
-      { env: f2.baseEnv({ IMCODES_LIBWEBRTC_ARCHIVE_CACHE: undefined }), encoding: 'utf8' },
-    );
-    expect(failed.status).not.toBe(0);
-    expect(f2.ghCalls()).toHaveLength(3);
+    // 3. Persistent gh failure exits with gh's exit code after exactly 3 attempts and 5s/15s backoffs,
+    // even when external IMCODES_LIBWEBRTC_DOWNLOAD_RETRIES is set to 4, an overflowing integer, or non-numeric.
+    for (const retryOverride of [undefined, '4', '99999999999999999999', '0', 'not-a-number']) {
+      const f2 = setupFixture();
+      writeFileSync(f2.ghFailCountFile, '5');
+      writeFileSync(f2.ghFailExitFile, '7');
+      const failed = spawnSync(
+        'bash',
+        [SCRIPT_PATH, 'fetch', f2.lockPath, f2.downloadDir, 'libwebrtc-sdk-test-tag', 'im4codes/imcodes', ASSET_NAME],
+        {
+          env: f2.baseEnv({
+            IMCODES_LIBWEBRTC_ARCHIVE_CACHE: undefined,
+            IMCODES_LIBWEBRTC_DOWNLOAD_RETRIES: retryOverride,
+          }),
+          encoding: 'utf8',
+        },
+      );
+      expect(failed.status, `retryOverride=${String(retryOverride)}`).toBe(7);
+      expect(f2.ghCalls(), `retryOverride=${String(retryOverride)}`).toHaveLength(3);
+      expect(f2.sleepCalls(), `retryOverride=${String(retryOverride)}`).toEqual(['5', '15']);
+    }
   });
 
   it('stores verified archives atomically, skips mismatched/unset/read-only safely, and supports concurrent writers', async () => {
@@ -382,7 +462,6 @@ fi
         env: {
           PATH: macBin,
           IMCODES_LIBWEBRTC_ARCHIVE_CACHE: f.cacheDir,
-          IMCODES_LIBWEBRTC_RETRY_SLEEP_OVERRIDE: '0',
         },
         encoding: 'utf8',
       },

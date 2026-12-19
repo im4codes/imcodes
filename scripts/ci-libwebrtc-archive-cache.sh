@@ -6,7 +6,7 @@
 #     1. Validates expected sha256 from <lock-json> and rejects path-unsafe asset names.
 #     2. Reuses <download-dir>/<asset> if already present with matching sha256.
 #     3. Else checks $IMCODES_LIBWEBRTC_ARCHIVE_CACHE/<asset>; copies atomically only on exact sha256 match.
-#     4. Else downloads via `gh release download` with bounded retries (default 3 attempts; backoff 5s, 15s).
+#     4. Else downloads via `gh release download` with bounded retries (3 attempts; backoff 5s, 15s).
 #
 #   store <lock-json> <archive-path> <asset>
 #     Atomically persists a verified archive into $IMCODES_LIBWEBRTC_ARCHIVE_CACHE/<asset>
@@ -127,15 +127,11 @@ cmd_fetch() {
     fi
   fi
 
-  # 3. Remote release download with bounded retries.
-  local max_attempts="${IMCODES_LIBWEBRTC_DOWNLOAD_RETRIES:-3}"
-  if [[ ! "$max_attempts" =~ ^[1-9][0-9]*$ ]]; then
-    echo "::error::invalid IMCODES_LIBWEBRTC_DOWNLOAD_RETRIES: $max_attempts" >&2
-    return 1
-  fi
+  # 3. Remote release download with fixed bounded retries (3 attempts; backoff 5s, 15s).
+  local max_attempts=3
   local backoffs=(5 15)
-  local attempt=1
-  while true; do
+  local attempt
+  for attempt in 1 2 3; do
     echo "libwebrtc-cache: downloading $asset from $repository@$tag (attempt ${attempt}/${max_attempts})"
     local rc=0
     gh release download "$tag" --repo "$repository" --pattern "$asset" \
@@ -143,17 +139,13 @@ cmd_fetch() {
     if [ "$rc" -eq 0 ]; then
       return 0
     fi
-    if [ "$attempt" -ge "$max_attempts" ]; then
+    if [ "$attempt" -eq "$max_attempts" ]; then
       echo "::error::gh release download failed for $asset after ${max_attempts} attempts (last exit ${rc})" >&2
       return "$rc"
     fi
-    local delay="${backoffs[$((attempt - 1))]:-15}"
-    if [ "${IMCODES_LIBWEBRTC_RETRY_SLEEP_OVERRIDE+x}" = "x" ]; then
-      delay="$IMCODES_LIBWEBRTC_RETRY_SLEEP_OVERRIDE"
-    fi
+    local delay="${backoffs[$((attempt - 1))]}"
     echo "::warning::gh release download failed for $asset (exit ${rc}); retrying in ${delay}s" >&2
     sleep "$delay"
-    attempt=$((attempt + 1))
   done
 }
 
