@@ -8,7 +8,22 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+const lstatCtimeOverrideNs = vi.hoisted(() => new Map<string, bigint>());
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      const st = await actual.lstat(...args);
+      const override = lstatCtimeOverrideNs.get(String(args[0]));
+      if (override !== undefined && args[1] && typeof args[1] === 'object' && 'bigint' in args[1] && args[1].bigint) {
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { ctimeNs: override });
+      }
+      return st;
+    },
+  };
+});
 import {
   ApplyBackAbort,
   applyBackCow,
@@ -337,7 +352,8 @@ describe('changed files and the review (manifest based, no git)', () => {
       return legacy;
     };
 
-    // Case 1: exact auditor counterexample — project-only same-size/same-mtime edit with untouched clone.
+    // Case 1: exact auditor counterexample — project-only same-size/same-mtime edit with untouched clone
+    // inside the 2ms ambiguity window (createdAt pinned to clone ctime so slow clone-to-manifest cannot dodge it).
     const proj1 = join(base, 'legacy-proj-only');
     const dir1 = join(base, 'works', 'legacy-proj-only');
     mkdirSync(proj1, { recursive: true });
@@ -348,7 +364,8 @@ describe('changed files and the review (manifest based, no git)', () => {
       utimesSync(target, oldWholeSec, oldWholeSec);
     };
     expect((await createCowClone(proj1, dir1, { engine: oldTargetEngine })).ok).toBe(true);
-    await stripToV1(dir1);
+    const clone1CtimeMs = Number(statSync(join(dir1, 'only.txt'), { bigint: true }).ctimeNs / 1_000_000n);
+    await stripToV1(dir1, clone1CtimeMs);
     writeFileSync(join(proj1, 'only.txt'), 'user\n');
     utimesSync(join(proj1, 'only.txt'), oldWholeSec, oldWholeSec);
     const res1 = await applyBackCow(dir1);
@@ -358,6 +375,20 @@ describe('changed files and the review (manifest based, no git)', () => {
     ]);
     expect(readFileSync(join(proj1, 'only.txt'), 'utf8')).toBe('user\n');
 
+    // Case 1b: untouched clone strictly outside the 2ms window -> legitimate noop, project preserved.
+    const proj1b = join(base, 'legacy-proj-only-outside');
+    const dir1b = join(base, 'works', 'legacy-proj-only-outside');
+    mkdirSync(proj1b, { recursive: true });
+    writeFileSync(join(proj1b, 'only.txt'), 'abcd\n');
+    utimesSync(join(proj1b, 'only.txt'), oldWholeSec, oldWholeSec);
+    expect((await createCowClone(proj1b, dir1b, { engine: oldTargetEngine })).ok).toBe(true);
+    const clone1bCtimeMs = Number(statSync(join(dir1b, 'only.txt'), { bigint: true }).ctimeNs / 1_000_000n);
+    await stripToV1(dir1b, clone1bCtimeMs + 5_000);
+    writeFileSync(join(proj1b, 'only.txt'), 'user\n');
+    utimesSync(join(proj1b, 'only.txt'), oldWholeSec, oldWholeSec);
+    expect(await applyBackCow(dir1b)).toEqual({ status: 'noop' });
+    expect(readFileSync(join(proj1b, 'only.txt'), 'utf8')).toBe('user\n');
+
     // Case 2: both sides modified on v1 manifest — conflict, project preserved.
     const proj2 = join(base, 'legacy-both');
     const dir2 = join(base, 'works', 'legacy-both');
@@ -365,7 +396,8 @@ describe('changed files and the review (manifest based, no git)', () => {
     writeFileSync(join(proj2, 'both.txt'), 'abcd\n');
     utimesSync(join(proj2, 'both.txt'), oldWholeSec, oldWholeSec);
     expect((await createCowClone(proj2, dir2, { engine: oldTargetEngine })).ok).toBe(true);
-    await stripToV1(dir2);
+    const clone2CtimeMs = Number(statSync(join(dir2, 'both.txt'), { bigint: true }).ctimeNs / 1_000_000n);
+    await stripToV1(dir2, clone2CtimeMs);
     writeFileSync(join(proj2, 'both.txt'), 'user\n');
     utimesSync(join(proj2, 'both.txt'), oldWholeSec, oldWholeSec);
     writeFileSync(join(dir2, 'both.txt'), 'pair\n');
@@ -377,31 +409,32 @@ describe('changed files and the review (manifest based, no git)', () => {
     ]);
     expect(readFileSync(join(proj2, 'both.txt'), 'utf8')).toBe('user\n');
 
-    // Case 3: clone-only edit on real v1 manifest (project ctime < createdAt - 2ms < clone ctime).
+    // Case 3: clone-only edit on real v1 manifest (project ctime < createdAt - 2ms < clone ctime),
+    // deterministically placing ctimeNs on opposite sides of manifest.createdAt with zero timers.
     const proj3 = join(base, 'legacy-clone-only');
     const dir3 = join(base, 'works', 'legacy-clone-only');
     mkdirSync(proj3, { recursive: true });
     writeFileSync(join(proj3, 'only-clone.txt'), 'abcd\n');
     utimesSync(join(proj3, 'only-clone.txt'), oldWholeSec, oldWholeSec);
-    const proj3CtimeMs = Number(statSync(join(proj3, 'only-clone.txt'), { bigint: true }).ctimeNs / 1_000_000n);
     expect((await createCowClone(proj3, dir3, { engine: oldTargetEngine })).ok).toBe(true);
-    const v1CreatedAt = proj3CtimeMs + 4;
+    const v1CreatedAt = Number(statSync(join(dir3, 'only-clone.txt'), { bigint: true }).ctimeNs / 1_000_000n);
     const legacy3 = await stripToV1(dir3, v1CreatedAt);
-    // Advance past v1CreatedAt so kernel ctime on the edited clone is strictly newer than manifest creation.
-    while (Date.now() < v1CreatedAt + 2) await new Promise<void>((r) => setTimeout(r, 1));
     writeFileSync(join(dir3, 'only-clone.txt'), 'edit\n');
     utimesSync(join(dir3, 'only-clone.txt'), oldWholeSec, oldWholeSec);
-    const clone3CtimeMs = Number(statSync(join(dir3, 'only-clone.txt'), { bigint: true }).ctimeNs / 1_000_000n);
-    expect(proj3CtimeMs).toBeLessThan(v1CreatedAt - 2);
-    expect(clone3CtimeMs).toBeGreaterThanOrEqual(v1CreatedAt);
-    const changes3 = await computeCowChanges(dir3, legacy3);
-    expect(changes3!.map((c) => `${c.kind}:${c.path}`)).toEqual(['modified:only-clone.txt']);
-    const review3 = (await buildCowReview(dir3, legacy3, changes3!))!;
-    expect(review3.diff).toContain('-abcd');
-    expect(review3.diff).toContain('+edit');
-    const res3 = await applyBackCow(dir3);
-    expect(res3.status).toBe('applied');
-    expect(readFileSync(join(proj3, 'only-clone.txt'), 'utf8')).toBe('edit\n');
+    lstatCtimeOverrideNs.set(join(proj3, 'only-clone.txt'), BigInt(v1CreatedAt - 5_000) * 1_000_000n);
+    lstatCtimeOverrideNs.set(join(dir3, 'only-clone.txt'), BigInt(v1CreatedAt + 5_000) * 1_000_000n);
+    try {
+      const changes3 = await computeCowChanges(dir3, legacy3);
+      expect(changes3!.map((c) => `${c.kind}:${c.path}`)).toEqual(['modified:only-clone.txt']);
+      const review3 = (await buildCowReview(dir3, legacy3, changes3!))!;
+      expect(review3.diff).toContain('-abcd');
+      expect(review3.diff).toContain('+edit');
+      const res3 = await applyBackCow(dir3);
+      expect(res3.status).toBe('applied');
+      expect(readFileSync(join(proj3, 'only-clone.txt'), 'utf8')).toBe('edit\n');
+    } finally {
+      lstatCtimeOverrideNs.clear();
+    }
   });
 
   it('nothing edited -> no changes; the daemon directories and heavy dirs the pair created are not part of the work', async () => {
