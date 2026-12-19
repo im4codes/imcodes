@@ -222,12 +222,14 @@ jobs:
             download="$RUNNER_TEMP/libwebrtc-sdk-download-$arch"
             sdk="$RUNNER_TEMP/libwebrtc-sdk-$arch"
             mkdir -p "$download"
-            gh release download "$tag" --repo "$repository" --pattern "$asset" \
-              --dir "$download" --clobber
+            bash scripts/ci-libwebrtc-archive-cache.sh fetch \
+              "$lock" "$download" "$tag" "$repository" "$asset"
             node scripts/install-libwebrtc-sdk.mjs --target "macos-$arch" \
               "$download/$asset" "$sdk"
             node scripts/libwebrtc-sdk-artifacts.mjs verify-sdk-lock \
               --target "macos-$arch" "$lock" "$sdk"
+            bash scripts/ci-libwebrtc-archive-cache.sh store \
+              "$lock" "$download/$asset" "$asset"
             # The driver, not the build script: it also signs each component
             # with its own entitlements, notarizes each one, runs the guards the
             # daemon applies on a user's Mac, and writes the manifest.
@@ -266,12 +268,14 @@ jobs:
           download="$RUNNER_TEMP/libwebrtc-sdk-archives-linux"
           sdk="$RUNNER_TEMP/libwebrtc-sdk-linux"
           mkdir -p "$download"
-          gh release download "$tag" --repo "$repository" --pattern "$asset" \
-            --dir "$download" --clobber
+          bash scripts/ci-libwebrtc-archive-cache.sh fetch \
+            "$lock" "$download" "$tag" "$repository" "$asset"
           node scripts/install-libwebrtc-sdk.mjs --target linux-x64 \
             "$download/$asset" "$sdk"
           node scripts/libwebrtc-sdk-artifacts.mjs verify-sdk-lock \
             --target linux-x64 "$lock" "$sdk"
+          bash scripts/ci-libwebrtc-archive-cache.sh store \
+            "$lock" "$download/$asset" "$asset"
           Xvfb :99 -screen 0 1920x1080x24 &
           echo $! > "$RUNNER_TEMP/xvfb.pid"
           export DISPLAY=:99
@@ -319,12 +323,25 @@ jobs:
         run: |
           $download = Join-Path $env:RUNNER_TEMP 'imcodes-libwebrtc-sdk-download'
           New-Item -ItemType Directory -Force -Path $download | Out-Null
-          gh release download '${{ steps.libwebrtc_sdk.outputs.release_tag }}' `
-            --repo '${{ steps.libwebrtc_sdk.outputs.repository }}' `
-            --pattern '${{ steps.libwebrtc_sdk.outputs.asset_name }}' `
-            --dir $download `
-            --clobber
-          if ($LASTEXITCODE -ne 0) { throw 'Fixed libwebrtc SDK download failed.' }
+          $backoffs = @(5, 15)
+          $downloaded = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            gh release download '${{ steps.libwebrtc_sdk.outputs.release_tag }}' `
+              --repo '${{ steps.libwebrtc_sdk.outputs.repository }}' `
+              --pattern '${{ steps.libwebrtc_sdk.outputs.asset_name }}' `
+              --dir $download `
+              --clobber
+            if ($LASTEXITCODE -eq 0) {
+              $downloaded = $true
+              break
+            }
+            if ($attempt -lt 3) {
+              $delay = $backoffs[$attempt - 1]
+              Write-Warning "gh release download failed (exit $LASTEXITCODE); retrying in ${delay}s (attempt $attempt/3)"
+              Start-Sleep -Seconds $delay
+            }
+          }
+          if (-not $downloaded) { throw 'Fixed libwebrtc SDK download failed.' }
           node scripts/install-libwebrtc-sdk.mjs `
             (Join-Path $download '${{ steps.libwebrtc_sdk.outputs.asset_name }}') `
             (Join-Path $env:RUNNER_TEMP 'imcodes-libwebrtc-sdk')

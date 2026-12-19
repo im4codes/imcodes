@@ -305,15 +305,17 @@ jobs:
             download="$RUNNER_TEMP/libwebrtc-sdk-download-$arch"
             sdk="$RUNNER_TEMP/libwebrtc-sdk-$arch"
             mkdir -p "$download"
-            gh release download "$tag" --repo "$repository" --pattern "$asset" \
-              --dir "$download" --clobber
+            bash scripts/ci-libwebrtc-archive-cache.sh fetch \
+              "$lock" "$download" "$tag" "$repository" "$asset"
             # Verifies the lock against the archive before extracting anything,
             # and against every extracted file's digest afterwards.
             node scripts/install-libwebrtc-sdk.mjs --target "macos-$arch" \
               "$download/$asset" "$sdk"
-            rm -rf "$download"
             node scripts/libwebrtc-sdk-artifacts.mjs verify-sdk-lock \
               --target "macos-$arch" "$lock" "$sdk"
+            bash scripts/ci-libwebrtc-archive-cache.sh store \
+              "$lock" "$download/$asset" "$asset"
+            rm -rf "$download"
             bash native/macos-remote-desktop/build-worker-from-sdk.sh \
               --sdk-root "$sdk" \
               --artifact-root "$RUNNER_TEMP/remote-desktop-components-$arch" \
@@ -1717,17 +1719,17 @@ jobs:
             asset="$(node -p "require('./$lock').assetName")"
             repository="$(node -p "require('./$lock').repository")"
             sdk="$RUNNER_TEMP/libwebrtc-sdk-$arch"
-            # Downloaded only on a cache miss. The installer verifies the
-            # archive against the lock's digest either way, so a cached file is
-            # never trusted for being cached.
-            if [ ! -f "$download/$asset" ]; then
-              gh release download "$tag" --repo "$repository" --pattern "$asset" \
-                --dir "$download" --clobber
-            fi
+            # Uses local archive cache (sha256-verified) before falling back to
+            # retrying gh release download. The installer and verify-sdk-lock
+            # still enforce the lock digest unconditionally.
+            bash scripts/ci-libwebrtc-archive-cache.sh fetch \
+              "$lock" "$download" "$tag" "$repository" "$asset"
             node scripts/install-libwebrtc-sdk.mjs --target "macos-$arch" \
               "$download/$asset" "$sdk"
             node scripts/libwebrtc-sdk-artifacts.mjs verify-sdk-lock \
               --target "macos-$arch" "$lock" "$sdk"
+            bash scripts/ci-libwebrtc-archive-cache.sh store \
+              "$lock" "$download/$asset" "$asset"
             node scripts/build-macos-remote-desktop-release.mjs \
               --arch "$arch" \
               --sdk-root "$sdk" \
@@ -1809,17 +1811,17 @@ jobs:
           download="$RUNNER_TEMP/libwebrtc-sdk-archives-linux"
           sdk="$RUNNER_TEMP/libwebrtc-sdk-linux"
           mkdir -p "$download"
-          # Downloaded only on a cache miss. The installer verifies the
-          # archive against the lock's digest either way, so a cached file is
-          # never trusted for being cached.
-          if [ ! -f "$download/$asset" ]; then
-            gh release download "$tag" --repo "$repository" --pattern "$asset" \
-              --dir "$download" --clobber
-          fi
+          # Uses local archive cache (sha256-verified) before falling back to
+          # retrying gh release download. The installer and verify-sdk-lock
+          # still enforce the lock digest unconditionally.
+          bash scripts/ci-libwebrtc-archive-cache.sh fetch \
+            "$lock" "$download" "$tag" "$repository" "$asset"
           node scripts/install-libwebrtc-sdk.mjs --target linux-x64 \
             "$download/$asset" "$sdk"
           node scripts/libwebrtc-sdk-artifacts.mjs verify-sdk-lock \
             --target linux-x64 "$lock" "$sdk"
+          bash scripts/ci-libwebrtc-archive-cache.sh store \
+            "$lock" "$download/$asset" "$asset"
           Xvfb :99 -screen 0 1920x1080x24 &
           echo $! > "$RUNNER_TEMP/xvfb.pid"
           export DISPLAY=:99
@@ -1870,12 +1872,25 @@ jobs:
         run: |
           $download = Join-Path $env:RUNNER_TEMP 'imcodes-libwebrtc-sdk-download'
           New-Item -ItemType Directory -Force -Path $download | Out-Null
-          gh release download '${{ steps.libwebrtc_sdk.outputs.release_tag }}' `
-            --repo '${{ steps.libwebrtc_sdk.outputs.repository }}' `
-            --pattern '${{ steps.libwebrtc_sdk.outputs.asset_name }}' `
-            --dir $download `
-            --clobber
-          if ($LASTEXITCODE -ne 0) { throw 'Fixed libwebrtc SDK download failed.' }
+          $backoffs = @(5, 15)
+          $downloaded = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            gh release download '${{ steps.libwebrtc_sdk.outputs.release_tag }}' `
+              --repo '${{ steps.libwebrtc_sdk.outputs.repository }}' `
+              --pattern '${{ steps.libwebrtc_sdk.outputs.asset_name }}' `
+              --dir $download `
+              --clobber
+            if ($LASTEXITCODE -eq 0) {
+              $downloaded = $true
+              break
+            }
+            if ($attempt -lt 3) {
+              $delay = $backoffs[$attempt - 1]
+              Write-Warning "gh release download failed (exit $LASTEXITCODE); retrying in ${delay}s (attempt $attempt/3)"
+              Start-Sleep -Seconds $delay
+            }
+          }
+          if (-not $downloaded) { throw 'Fixed libwebrtc SDK download failed.' }
           node scripts/install-libwebrtc-sdk.mjs `
             (Join-Path $download '${{ steps.libwebrtc_sdk.outputs.asset_name }}') `
             (Join-Path $env:RUNNER_TEMP 'imcodes-libwebrtc-sdk')
@@ -2492,6 +2507,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: controlled-node-${{ matrix.key }}
+          compression-level: 0
           path: |
             dist-node-exe/${{ matrix.artifact }}
             dist-node-exe/${{ matrix.artifact }}.manifest.json
