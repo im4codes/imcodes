@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
 import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
+import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
+import { peekPendingWebDeepLink, persistPendingWebDeepLink } from '../src/native-deep-link.js';
+import type { SessionInfo } from '../src/types.js';
 
 // These native routing fixtures represent a signed-in device with a saved key.
 vi.mock('../src/biometric-auth.js', async (importOriginal) => ({
@@ -5033,7 +5036,7 @@ describe('App Workspace Aggregate integration', () => {
       document.querySelector('[role="tab"][aria-selected="true"]')?.closest('[data-tab-key]')?.getAttribute('data-tab-key') ?? null;
 
     async function setupTwoServerAggregate(opts: {
-      cachedB?: unknown[];
+      cachedB?: SessionInfo[];
       rccSessionB?: string;
       includeShared?: boolean;
       delayRestB?: boolean;
@@ -5083,7 +5086,10 @@ describe('App Workspace Aggregate integration', () => {
       }));
       serverPrefs.set('tab_order', JSON.stringify({ v: ['deck_imcodes_brain', 'deck_jdzs_brain'], t: now }));
       if (opts.rccSessionB) localStorage.setItem('rcc_session_srv-2', opts.rccSessionB);
-      if (opts.cachedB) localStorage.setItem('rcc_cached_sessions_srv-2', JSON.stringify(opts.cachedB));
+      if (opts.cachedB) {
+        writeCachedServerSessions('srv-2', opts.cachedB);
+        expect(readCachedServerSessions('srv-2').map((s) => s.name)).toEqual(opts.cachedB.map((s) => s.name));
+      }
       const { writeWorkspaceAggregateViewActive, writeWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
       writeWorkspaceAggregateViewActive('user-ws-1', true);
       writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_materials_brain' });
@@ -5318,6 +5324,201 @@ describe('App Workspace Aggregate integration', () => {
       });
       await waitFor(() => expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain'));
       expect(localStorage.getItem('rcc_session_srv-2')).toBe('deck_imcodes_brain');
+    }, 20_000);
+
+    it('cancels a stale buffered session deep link on explicit Workspace tab click while allowing newer links afterward', async () => {
+      nativeState.isNative = true;
+      nativeState.platform = 'ios';
+      nativeState.serverUrl = window.location.origin;
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            addListener: vi.fn(async (eventName: string, fn: (raw?: unknown) => void) => {
+              proEventListeners.set(eventName, fn);
+              return { remove: vi.fn(async () => { proEventListeners.delete(eventName); }) };
+            }),
+          },
+        },
+      };
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      const baseFetch = fetchMock.getMockImplementation();
+      let releaseSrv2Rest: (() => void) | null = null;
+      const srv2RestGate = new Promise<void>((resolve) => {
+        releaseSrv2Rest = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/server/srv-2/sessions')) {
+          await srv2RestGate;
+          return new Response(JSON.stringify({ sessions: srv2SessionsState }), { status: 200 });
+        }
+        return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
+      });
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
+        expect(appUrlListeners.size).toBeGreaterThan(0);
+      });
+
+      // Switch to srv-2::deck_imcodes_brain while srv-2 REST is suspended, then buffer a warm iOS deep link for deck_imcodes_brain.
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_imcodes_brain').closest('[role="tab"]')!);
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-2::deck_imcodes_brain'));
+      act(() => {
+        for (const listener of appUrlListeners) {
+          listener({ url: 'imcodes://open?action=session&serverId=srv-2&session=deck_imcodes_brain' });
+        }
+      });
+
+      // Explicitly click srv-2::deck_jdzs_brain before REST resolves.
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!);
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      // Release REST: tab, active pane content, and hash must ALL stay on deck_jdzs_brain.
+      await act(async () => {
+        releaseSrv2Rest?.();
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-active')).toBe('true');
+      expect(window.location.hash).toBe('#/srv-2/deck_jdzs_brain');
+
+      // A NEW deep link delivered AFTER the explicit click must still navigate normally.
+      act(() => {
+        for (const listener of appUrlListeners) {
+          listener({ url: 'imcodes://open?action=session&serverId=srv-2&session=deck_imcodes_brain' });
+        }
+      });
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-2::deck_imcodes_brain');
+        expect(screen.getByTestId('session-pane-deck_imcodes_brain').getAttribute('data-active')).toBe('true');
+      });
+    }, 20_000);
+
+    it('cancels a stale buffered voice deep link and clears conflicting persisted web deep link on explicit Workspace tab click', async () => {
+      nativeState.isNative = true;
+      nativeState.platform = 'ios';
+      nativeState.serverUrl = window.location.origin;
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            addListener: vi.fn(async (eventName: string, fn: (raw?: unknown) => void) => {
+              proEventListeners.set(eventName, fn);
+              return { remove: vi.fn(async () => { proEventListeners.delete(eventName); }) };
+            }),
+          },
+        },
+      };
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      const baseFetch = fetchMock.getMockImplementation();
+      let releaseSrv2Rest: (() => void) | null = null;
+      const srv2RestGate = new Promise<void>((resolve) => {
+        releaseSrv2Rest = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/server/srv-2/sessions')) {
+          await srv2RestGate;
+          return new Response(JSON.stringify({ sessions: srv2SessionsState }), { status: 200 });
+        }
+        return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
+      });
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
+        expect(appUrlListeners.size).toBeGreaterThan(0);
+      });
+
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_imcodes_brain').closest('[role="tab"]')!);
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-2::deck_imcodes_brain'));
+      act(() => {
+        for (const listener of appUrlListeners) {
+          listener({ url: 'imcodes://open?action=voice&serverId=srv-2&session=deck_imcodes_brain' });
+        }
+      });
+
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!);
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+
+      await act(async () => {
+        releaseSrv2Rest?.();
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-active')).toBe('true');
+      expect(window.location.hash).toBe('#/srv-2/deck_jdzs_brain');
+    }, 20_000);
+
+    it('clears a conflicting persisted web deep link when explicitly clicking a different Workspace tab', async () => {
+      nativeState.isNative = false;
+      nativeState.platform = 'web';
+      nativeState.serverUrl = null;
+      await setupTwoServerAggregate({
+        rccSessionB: 'deck_imcodes_brain',
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      const { writeWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
+      window.location.hash = '#/srv-2/deck_imcodes_brain';
+      writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-2', sessionName: 'deck_imcodes_brain' });
+      persistPendingWebDeepLink(
+        `${window.location.origin}/open?action=session&serverId=srv-2&session=deck_imcodes_brain`,
+        'user-ws-1',
+        window.location.origin,
+      );
+      expect(peekPendingWebDeepLink()).not.toBeNull();
+      const baseFetch = fetchMock.getMockImplementation();
+      let releaseSrv2Rest: (() => void) | null = null;
+      const srv2RestGate = new Promise<void>((resolve) => {
+        releaseSrv2Rest = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/server/srv-2/sessions')) {
+          await srv2RestGate;
+          return new Response(JSON.stringify({ sessions: srv2SessionsState }), { status: 200 });
+        }
+        return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
+      });
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => expect(getActiveTabKey()).toBe('srv-2::deck_imcodes_brain'));
+      // While srv-2 REST is suspended, the persisted web deep link is still buffered in sessionStorage.
+      expect(peekPendingWebDeepLink()).not.toBeNull();
+
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!);
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(peekPendingWebDeepLink()).toBeNull();
+
+      await act(async () => {
+        releaseSrv2Rest?.();
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-active')).toBe('true');
+      expect(window.location.hash).toBe('#/srv-2/deck_jdzs_brain');
     }, 20_000);
   });
 });
