@@ -135,4 +135,311 @@ describe('scripts/ci-npm-ci.sh install environment contract', () => {
       expect(lockPackages[requiredLockKey]?.version).toBeTruthy();
     }
   });
+
+  function setupStampHarness(options?: {
+    withLockfile?: boolean;
+    pkgJson?: Record<string, unknown>;
+    copyScript?: boolean;
+  }) {
+    const root = scratch();
+    const binDir = join(root, 'bin');
+    const workDir = join(root, 'work');
+    const logPath = join(root, 'npm-calls.jsonl');
+    const attemptPath = join(root, 'attempt.txt');
+
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    let scriptPath = SCRIPT_PATH;
+    if (options?.copyScript) {
+      const scriptsDir = join(workDir, 'scripts');
+      mkdirSync(scriptsDir, { recursive: true });
+      scriptPath = join(scriptsDir, 'ci-npm-ci.sh');
+      writeFileSync(scriptPath, readFileSync(SCRIPT_PATH, 'utf8'), 'utf8');
+      chmodSync(scriptPath, 0o755);
+    }
+
+    writeFileSync(
+      join(workDir, 'package.json'),
+      JSON.stringify(options?.pkgJson ?? { name: 'stamp-test', private: true }, null, 2),
+      'utf8',
+    );
+    if (options?.withLockfile !== false) {
+      writeFileSync(
+        join(workDir, 'package-lock.json'),
+        JSON.stringify({ name: 'stamp-test', lockfileVersion: 3, packages: {} }, null, 2),
+        'utf8',
+      );
+    }
+
+    const fakeNpmJs = join(root, 'fake-npm.cjs');
+    writeFileSync(
+      fakeNpmJs,
+      [
+        "const { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');",
+        "const { join } = require('node:path');",
+        "const args = process.argv.slice(2);",
+        "if (args[0] === '-v' || args[0] === '--version') {",
+        "  process.stdout.write((process.env.TEST_NPM_VERSION || '10.9.0') + '\\n');",
+        "  process.exit(0);",
+        "}",
+        "const logFile = process.env.TEST_NPM_LOG;",
+        "const attemptFile = process.env.TEST_ATTEMPT_FILE;",
+        "const prev = existsSync(attemptFile) ? Number(readFileSync(attemptFile, 'utf8')) : 0;",
+        "const callNum = args[0] === 'ci' ? prev + 1 : prev;",
+        "if (args[0] === 'ci') writeFileSync(attemptFile, String(callNum));",
+        "appendFileSync(logFile, JSON.stringify({ args, callNum }) + '\\n');",
+        "if (args[0] === 'ci') {",
+        "  const failCount = Number(process.env.TEST_FAIL_CI_COUNT || '0');",
+        "  if (callNum <= failCount) process.exit(1);",
+        "  mkdirSync(join(process.cwd(), 'node_modules'), { recursive: true });",
+        "  writeFileSync(join(process.cwd(), 'node_modules', '.package-lock.json'), '{}');",
+        "  process.exit(0);",
+        "}",
+        "if (args[0] === 'install' && process.env.TEST_WRITE_REPAIRED_NDC === '1') {",
+        "  const prefixIdx = args.indexOf('--prefix');",
+        "  const targetRoot = prefixIdx >= 0 ? args[prefixIdx + 1] : process.cwd();",
+        "  const depDir = join(targetRoot, 'node_modules', 'node-datachannel');",
+        "  mkdirSync(depDir, { recursive: true });",
+        "  writeFileSync(join(depDir, 'package.json'), JSON.stringify({ name: 'node-datachannel', version: '0.32.3', type: 'module', main: './index.js' }));",
+        "  writeFileSync(join(depDir, 'index.js'), 'export default { ok: true };\\n');",
+        "  process.exit(0);",
+        "}",
+        "process.exit(0);",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const fakeNpm = join(binDir, 'npm');
+    writeFileSync(
+      fakeNpm,
+      `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeNpmJs)} "$@"\n`,
+      'utf8',
+    );
+    chmodSync(fakeNpm, 0o755);
+
+    const baseEnv: Record<string, string | undefined> = {
+      ...process.env,
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+      CI_NPM_CI_MAX_ATTEMPTS: '1',
+      IMCODES_NPM_CLI: fakeNpmJs,
+      TEST_NPM_LOG: logPath,
+      TEST_ATTEMPT_FILE: attemptPath,
+    };
+    delete baseEnv.QODER_SKIP_DOWNLOAD;
+    delete baseEnv.npm_config_onnxruntime_node_install_cuda;
+    delete baseEnv.CI_NPM_CI_FORCE;
+
+    const readCalls = (): Array<{ args: string[]; callNum: number }> => (
+      existsSync(logPath)
+        ? readFileSync(logPath, 'utf8')
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as { args: string[]; callNum: number })
+        : []
+    );
+
+    const resetAttemptCounter = () => {
+      rmSync(attemptPath, { force: true });
+    };
+
+    return { root, workDir, scriptPath, baseEnv, readCalls, resetAttemptCounter };
+  }
+
+  it.skipIf(!BASH_BIN)(
+    'passes --prefer-offline --no-audit --no-fund on attempt 1 and drops --prefer-offline on retry attempts',
+    async () => {
+      const { workDir, scriptPath, baseEnv, readCalls } = setupStampHarness();
+      const { stdout } = await execFileAsync(BASH_BIN!, [scriptPath, workDir], {
+        env: {
+          ...baseEnv,
+          CI_NPM_CI_MAX_ATTEMPTS: '2',
+          TEST_FAIL_CI_COUNT: '1',
+        },
+      });
+      expect(stdout).toContain('npm ci attempt 1/2');
+      expect(stdout).toContain('npm ci attempt 2/2');
+
+      const ciCalls = readCalls().filter((call) => call.args[0] === 'ci');
+      expect(ciCalls).toHaveLength(2);
+      expect(ciCalls[0]!.args).toContain('--prefer-offline');
+      expect(ciCalls[0]!.args).toContain('--no-audit');
+      expect(ciCalls[0]!.args).toContain('--no-fund');
+
+      expect(ciCalls[1]!.args).not.toContain('--prefer-offline');
+      expect(ciCalls[1]!.args).toContain('--no-audit');
+      expect(ciCalls[1]!.args).toContain('--no-fund');
+
+      expect(existsSync(join(workDir, 'node_modules', '.imcodes-ci-npm-stamp'))).toBe(true);
+    },
+    15_000,
+  );
+
+  it.skipIf(!BASH_BIN)(
+    'skips npm ci when stamp matches and invalidates on lock, package, env, npm version, script, missing marker, or CI_NPM_CI_FORCE=1',
+    async () => {
+      const { workDir, scriptPath, baseEnv, readCalls, resetAttemptCounter } = setupStampHarness({ copyScript: true });
+      const stampPath = join(workDir, 'node_modules', '.imcodes-ci-npm-stamp');
+      const ciCount = () => readCalls().filter((call) => call.args[0] === 'ci').length;
+
+      // 1. Cold install writes stamp.
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(1);
+      expect(existsSync(stampPath)).toBe(true);
+      const firstStamp = readFileSync(stampPath, 'utf8').trim();
+      expect(firstStamp).toMatch(/^[a-f0-9]{64}$/);
+
+      // 2. Second identical run skips npm ci cleanly.
+      const second = await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(second.stdout).toContain('Skipping npm ci');
+      expect(ciCount()).toBe(1);
+
+      // 3. Changing package-lock.json triggers reinstall and updates stamp.
+      writeFileSync(
+        join(workDir, 'package-lock.json'),
+        JSON.stringify({ name: 'stamp-test', lockfileVersion: 3, packages: { a: {} } }, null, 2),
+        'utf8',
+      );
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(2);
+      const secondStamp = readFileSync(stampPath, 'utf8').trim();
+      expect(secondStamp).not.toBe(firstStamp);
+
+      // 4. Changing package.json triggers reinstall.
+      writeFileSync(
+        join(workDir, 'package.json'),
+        JSON.stringify({ name: 'stamp-test', private: true, version: '1.0.1' }, null, 2),
+        'utf8',
+      );
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(3);
+
+      // 5. Changing QODER_SKIP_DOWNLOAD triggers reinstall.
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], {
+        env: { ...baseEnv, QODER_SKIP_DOWNLOAD: '0' },
+      });
+      expect(ciCount()).toBe(4);
+
+      // 6. Changing npm_config_onnxruntime_node_install_cuda triggers reinstall.
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], {
+        env: { ...baseEnv, QODER_SKIP_DOWNLOAD: '0', npm_config_onnxruntime_node_install_cuda: 'force' },
+      });
+      expect(ciCount()).toBe(5);
+
+      // 7. Changing npm -v triggers reinstall.
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], {
+        env: {
+          ...baseEnv,
+          QODER_SKIP_DOWNLOAD: '0',
+          npm_config_onnxruntime_node_install_cuda: 'force',
+          TEST_NPM_VERSION: '11.0.0',
+        },
+      });
+      expect(ciCount()).toBe(6);
+
+      // 8. Deleting node_modules/.package-lock.json triggers reinstall even if stamp remains.
+      rmSync(join(workDir, 'node_modules', '.package-lock.json'), { force: true });
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], {
+        env: {
+          ...baseEnv,
+          QODER_SKIP_DOWNLOAD: '0',
+          npm_config_onnxruntime_node_install_cuda: 'force',
+          TEST_NPM_VERSION: '11.0.0',
+        },
+      });
+      expect(ciCount()).toBe(7);
+
+      // 9. CI_NPM_CI_FORCE=1 always triggers reinstall even when stamp matches.
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], {
+        env: {
+          ...baseEnv,
+          QODER_SKIP_DOWNLOAD: '0',
+          npm_config_onnxruntime_node_install_cuda: 'force',
+          TEST_NPM_VERSION: '11.0.0',
+          CI_NPM_CI_FORCE: '1',
+        },
+      });
+      expect(ciCount()).toBe(8);
+
+      // 10. Modifying scripts/ci-npm-ci.sh itself invalidates the stamp.
+      writeFileSync(scriptPath, `${readFileSync(scriptPath, 'utf8')}\n# trigger stamp invalidation\n`, 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], {
+        env: {
+          ...baseEnv,
+          QODER_SKIP_DOWNLOAD: '0',
+          npm_config_onnxruntime_node_install_cuda: 'force',
+          TEST_NPM_VERSION: '11.0.0',
+        },
+      });
+      expect(ciCount()).toBe(9);
+
+      // 11. Failed npm ci never leaves a valid stamp behind (even if a stale stamp existed).
+      resetAttemptCounter();
+      writeFileSync(stampPath, 'stale-stamp-value\n', 'utf8');
+      writeFileSync(
+        join(workDir, 'package-lock.json'),
+        JSON.stringify({ name: 'stamp-test', lockfileVersion: 3, packages: { b: {} } }, null, 2),
+        'utf8',
+      );
+      await expect(
+        execFileAsync(BASH_BIN!, [scriptPath, workDir], {
+          env: { ...baseEnv, TEST_FAIL_CI_COUNT: '1' },
+        }),
+      ).rejects.toThrow();
+      expect(existsSync(stampPath)).toBe(false);
+    },
+    15_000,
+  );
+
+  it.skipIf(!BASH_BIN)(
+    'never writes a stamp or skips npm ci when package-lock.json is missing',
+    async () => {
+      const { workDir, scriptPath, baseEnv, readCalls } = setupStampHarness({ withLockfile: false });
+      const stampPath = join(workDir, 'node_modules', '.imcodes-ci-npm-stamp');
+
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(readCalls().filter((call) => call.args[0] === 'ci')).toHaveLength(1);
+      expect(existsSync(stampPath)).toBe(false);
+
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(readCalls().filter((call) => call.args[0] === 'ci')).toHaveLength(2);
+      expect(existsSync(stampPath)).toBe(false);
+    },
+  );
+
+  it.skipIf(!BASH_BIN)(
+    'still triggers node-datachannel repair on a matching stamp hit when node-datachannel is missing',
+    async () => {
+      const { workDir, scriptPath, baseEnv, readCalls } = setupStampHarness({
+        pkgJson: {
+          name: 'stamp-ndc-test',
+          private: true,
+          optionalDependencies: { 'node-datachannel': '^0.32.3' },
+        },
+      });
+      mkdirSync(join(workDir, 'src', 'util'), { recursive: true });
+      writeFileSync(
+        join(workDir, 'src', 'util', 'node-datachannel-repair.mjs'),
+        readFileSync(join(REPO_ROOT, 'src', 'util', 'node-datachannel-repair.mjs'), 'utf8'),
+        'utf8',
+      );
+      const env = { ...baseEnv, TEST_WRITE_REPAIRED_NDC: '1' };
+
+      // 1. Initial install repairs missing node-datachannel and saves stamp.
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env });
+      expect(readCalls().filter((call) => call.args[0] === 'ci')).toHaveLength(1);
+      expect(existsSync(join(workDir, 'node_modules', 'node-datachannel', 'package.json'))).toBe(true);
+
+      // 2. Remove node-datachannel while keeping stamp + .package-lock.json -> skips npm ci but still repairs.
+      rmSync(join(workDir, 'node_modules', 'node-datachannel'), { recursive: true, force: true });
+      const second = await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env });
+      expect(second.stdout).toContain('Skipping npm ci');
+      expect(second.stderr).toContain('WARNING: optional dependency node-datachannel is missing with matching ci stamp');
+      expect(second.stdout).toContain('node-datachannel repair succeeded on attempt 1');
+      expect(readCalls().filter((call) => call.args[0] === 'ci')).toHaveLength(1);
+      expect(existsSync(join(workDir, 'node_modules', 'node-datachannel', 'package.json'))).toBe(true);
+    },
+    15_000,
+  );
 });
