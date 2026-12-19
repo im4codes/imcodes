@@ -8222,6 +8222,110 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     });
   });
 
+  it('redacts multi-line JSON array Cookie/Set-Cookie values across stderr/RPC/warn logs and ignores JSON INFO and TLS startup logs', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn');
+    try {
+      // 1. Multi-line JSON Cookie & Set-Cookie arrays in stderr alongside a real network error.
+      const multiLineArrayDump = `${JSON.stringify({
+        Cookie: ['sid=DEMO_COOKIE', 'pref=DEMO_PREF_ARRAY'],
+        'Set-Cookie': ['token=DEMO_SET_COOKIE; HttpOnly'],
+        nested: { Authorization: ['Bearer DEMO_NESTED_AUTH'] },
+      }, null, 2)}\nERROR dial tcp 10.0.0.9:443: connection refused\n`;
+      const arrCase = await setup(
+        'empty-catalog-always',
+        {
+          AGY_ACP_FIXTURE_STDERR_ON_NEW: multiLineArrayDump,
+          AGY_ACP_FIXTURE_STDERR_ON_RESUME: multiLineArrayDump,
+        },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const arrId = 'deck_test_agy_empty_catalog_json_array_cookie';
+      await arrCase.provider.createSession({ sessionKey: arrId, sessionName: arrId, cwd: process.cwd(), agentId: 'model-b' });
+      const arrErr = await arrCase.provider.send(arrId, 'hello-json-array').catch((e: unknown) => e as { message: string });
+      const arrWarnCalls = warnSpy.mock.calls.filter((call) => JSON.stringify(call).includes(arrId));
+      expect(arrWarnCalls).toHaveLength(2);
+      for (const text of [(arrErr as { message: string }).message, ...arrWarnCalls.map((c) => JSON.stringify(c))]) {
+        expect(text).toContain('ERROR dial tcp 10.0.0.9:443: connection refused');
+        for (const leaked of ['DEMO_COOKIE', 'DEMO_PREF_ARRAY', 'DEMO_SET_COOKIE', 'DEMO_NESTED_AUTH']) {
+          expect(text).not.toContain(leaked);
+        }
+      }
+
+      // 2. Multi-line JSON Cookie array in RPC data.details never leaks and falls back cleanly.
+      const rpcArrCase = await setup(
+        'empty-catalog-always',
+        {
+          AGY_ACP_FIXTURE_SET_MODEL_ERROR: 'Unknown model',
+          AGY_ACP_FIXTURE_SET_MODEL_DATA: JSON.stringify({
+            details: JSON.stringify({ Cookie: ['sid=DEMO_RPC_COOKIE'] }, null, 2),
+          }),
+        },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const rpcArrId = 'deck_test_agy_empty_catalog_rpc_array_cookie';
+      await rpcArrCase.provider.createSession({ sessionKey: rpcArrId, sessionName: rpcArrId, cwd: process.cwd(), agentId: 'model-b' });
+      const rpcArrErr = await rpcArrCase.provider.send(rpcArrId, 'hello-rpc-array').catch((e: unknown) => e as { message: string });
+      const rpcArrWarns = warnSpy.mock.calls.filter((call) => JSON.stringify(call).includes(rpcArrId));
+      expect(rpcArrWarns).toHaveLength(2);
+      for (const text of [(rpcArrErr as { message: string }).message, ...rpcArrWarns.map((c) => JSON.stringify(c))]) {
+        expect(text).not.toContain('DEMO_RPC_COOKIE');
+      }
+      expect((rpcArrErr as { message: string }).message).toContain('session/resume returned no available models');
+
+      // 3. Attempt 1 real network error + retry with structured JSON INFO (any field order) and "INFO TLS enabled" preserves attempt 1 error.
+      const jsonInfoCase = await setup(
+        'empty-catalog-always',
+        {
+          AGY_ACP_FIXTURE_STDERR_ON_NEW: 'dial tcp 10.0.0.1:443: i/o timeout\n',
+          AGY_ACP_FIXTURE_STDERR_ON_RESUME: '{"level":"info","msg":"starting client"}\n{"msg":"ready","level":"info"}\nINFO TLS enabled\n',
+        },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const jsonInfoId = 'deck_test_agy_empty_catalog_json_info_preserve';
+      await jsonInfoCase.provider.createSession({ sessionKey: jsonInfoId, sessionName: jsonInfoId, cwd: process.cwd(), agentId: 'model-b' });
+      await expect(jsonInfoCase.provider.send(jsonInfoId, 'hello-json-info')).rejects.toSatisfy((err: unknown) => {
+        const m = (err as { message: string }).message;
+        return m.includes('dial tcp 10.0.0.1:443: i/o timeout')
+          && !m.includes('starting client')
+          && !m.includes('TLS enabled');
+      });
+
+      // 4. Both attempts only JSON INFO + INFO TLS enabled -> explicit RPC stage empty-catalog fallback.
+      const bothJsonInfoCase = await setup(
+        'empty-catalog-always',
+        {
+          AGY_ACP_FIXTURE_STDERR_ON_NEW: '{"level":"info","msg":"starting client"}\n',
+          AGY_ACP_FIXTURE_STDERR_ON_RESUME: '{"msg":"starting","level":"info"}\nINFO TLS enabled\n',
+        },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const bothJsonInfoId = 'deck_test_agy_empty_catalog_both_json_info';
+      await bothJsonInfoCase.provider.createSession({ sessionKey: bothJsonInfoId, sessionName: bothJsonInfoId, cwd: process.cwd(), agentId: 'model-b' });
+      await expect(bothJsonInfoCase.provider.send(bothJsonInfoId, 'hello-both-json-info')).rejects.toSatisfy((err: unknown) => {
+        const m = (err as { message: string }).message;
+        return m.includes('session/resume returned no available models')
+          && !m.includes('starting client')
+          && !m.includes('TLS enabled');
+      });
+
+      // 5. INFO TLS handshake failed and INFO ENOTFOUND are still surfaced as valid diagnostics.
+      const tlsFailCase = await setup(
+        'empty-catalog-always',
+        {
+          AGY_ACP_FIXTURE_STDERR_ON_RESUME: 'INFO TLS handshake failed\n',
+        },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const tlsFailId = 'deck_test_agy_empty_catalog_info_tls_fail';
+      await tlsFailCase.provider.createSession({ sessionKey: tlsFailId, sessionName: tlsFailId, cwd: process.cwd(), agentId: 'model-b' });
+      await expect(tlsFailCase.provider.send(tlsFailId, 'hello-tls-fail')).rejects.toSatisfy((err: unknown) => {
+        return (err as { message: string }).message.includes('INFO TLS handshake failed');
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it('aborts cold-start empty-catalog retry backoff immediately on cancel without spawning a retry child', async () => {
     const { provider, requests } = await setup('empty-catalog-always', {}, { coldStartCatalogRetryDelayMs: 5_000 });
     const id = 'deck_test_agy_empty_catalog_cancel';

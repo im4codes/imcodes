@@ -585,18 +585,105 @@ const acpModelErrorCauses = new WeakMap<object, unknown>();
 
 const GENERIC_UNAVAILABLE_MODEL_RE = /Selected .+ model is unavailable/i;
 const BARE_UNAVAILABLE_MODEL_MSG_RE = /^(?:unknown model|unsupported model|model(?: [^\s]+)? not supported)$/i;
-const ACP_MODEL_CATALOG_SIGNAL_LINE_RE = /(?:\b(?:error|err|fatal|panic|crit(?:ical)?|warn(?:ing)?|exception|fail(?:ed|ure|s)?|timeout|timed out|deadline exceeded|context deadline|unreachable|refused|reset|aborted|denied|rejected|invalid|expired|revoked|missing|unavailable|corrupt|mismatch|dial tcp|proxyconnect|econn(?:refused|reset|aborted)|etimedout|enotfound|eai_again|ehostunreach|enetunreach|ssl|tls|x509|certificate|handshake|no such host|unauthorized|forbidden|unauthenticated|bad gateway|service unavailable|gateway timeout|rate[- ]?limit(?:ed)?|too many requests|quota exceeded|401|403|429|50[0234])\b|\bhttp\s*[45]\d{2}\b|\bstatus(?:\s+code)?\s*[=:]?\s*[45]\d{2}\b)/i;
-const ACP_MODEL_CATALOG_NOISE_LINE_RE = /^(?:\[?(?:info|debug|trace)\]?(?:\s|:|$)|\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}\S*\s+\[?(?:info|debug|trace)\]?(?:\s|:|$)|I\d{4}\s+\d{2}:\d{2}:\d{2}\b|\{\s*"level"\s*:\s*"(?:info|debug|trace)"\b|(?:\S+\s+){0,2}level=(?:info|debug|trace)\b)/i;
+const BARE_UNAVAILABLE_MODEL_PREFIX_RE = /^(?:unknown model|unsupported model|model(?: [^\s]+)? not supported)(?:\s+|:\s*)/i;
+const ACP_MODEL_CATALOG_SIGNAL_LINE_RE = /(?:\b(?:error|err|fatal|panic|crit(?:ical)?|warn(?:ing)?|exception|fail(?:ed|ure|s)?|timeout|timed out|deadline exceeded|context deadline|unreachable|refused|reset|aborted|denied|rejected|invalid|expired|revoked|unavailable|corrupt|mismatch|dial tcp|proxyconnect|econn(?:refused|reset|aborted)|etimedout|enotfound|eai_again|ehostunreach|enetunreach|no such host|bad certificate|unknown authority|unauthorized|forbidden|unauthenticated|bad gateway|service unavailable|gateway timeout|rate[- ]?limit(?:ed)?|too many requests|quota exceeded|401|403|429|50[0234])\b|\b(?:tls|ssl|x509|cert(?:ificate)?|handshake)\b.{0,30}\b(?:fail(?:ed|ure|s)?|error|err|timeout|timed out|expired|invalid|unknown|untrusted|mismatch|verify|rejected|refused|reset|bad|eof)\b|\bx509:|\bhttp\s*[45]\d{2}\b|\bstatus(?:\s+code)?\s*[=:]?\s*[45]\d{2}\b)/i;
+const ACP_MODEL_CATALOG_NOISE_LINE_RE = /^(?:\[?(?:info|debug|trace|verbose)\]?(?:\s|:|$)|\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}\S*\s+\[?(?:info|debug|trace|verbose)\]?(?:\s|:|$)|I\d{4}\s+\d{2}:\d{2}:\d{2}\b|(?:\S+\s+){0,2}(?:level|severity)=(?:info|debug|trace|verbose)\b)/i;
+const ACP_MODEL_CATALOG_JSON_NOISE_LEVEL_RE = /"(?:level|severity|lvl)"\s*:\s*"(?:info|debug|trace|verbose)"/i;
 const ACP_MODEL_CATALOG_JSON_PUNCT_RE = /^[\s{}\[\],]+$/;
+const ACP_MODEL_CATALOG_ORPHAN_JSON_LINE_RE = /^(?:[\s\]\},]+|"(?:\\.|[^"\\])*"\s*,?)$/;
 const ACP_URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/gi;
 const ACP_AUTH_SCHEME_RE = /\b(Bearer|Basic|Digest)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;)}]+)/gi;
-const ACP_SENSITIVE_JSON_FIELD_RE = /("(?:authorization|proxy[-_]?authorization|cookie|set[-_]?cookie|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|api[-_]?key|apiKey|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|auth[-_]?token|authToken|session[-_]?token|sessionToken|client[-_]?secret|clientSecret|private[-_]?key|privateKey|proxy[-_]?password|proxyPassword|password|passwd|pwd|secret|token|credential|session[-_]?id|sessionId)"\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n,}\]]+)/gi;
+const ACP_SENSITIVE_KEY_NAME_RE = /^(?:authorization|proxy[-_]?authorization|cookie|set[-_]?cookie|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|api[-_]?key|apiKey|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|auth[-_]?token|authToken|session[-_]?token|sessionToken|client[-_]?secret|clientSecret|private[-_]?key|privateKey|proxy[-_]?password|proxyPassword|password|passwd|pwd|secret|token|credential|session[-_]?id|sessionId)$/i;
 const ACP_SENSITIVE_HEADER_RE = /(^|[\s;,|])(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/gi;
 const ACP_SENSITIVE_KV_FIELD_RE = /(\b(?:api[-_]?key|apiKey|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|auth[-_]?token|authToken|session[-_]?token|sessionToken|client[-_]?secret|clientSecret|private[-_]?key|privateKey|proxy[-_]?password|proxyPassword|password|passwd|pwd|secret|token|credential|cookie|set[-_]?cookie)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}"']+)/gi;
 const ACP_CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const ACP_PEM_BEGIN_RE = /---BEGIN\s+PRIVATE\s+KEY---/;
 const ACP_PEM_END_RE = /---END\s+PRIVATE\s+KEY---/;
 const ACP_MODEL_CATALOG_RPC_RESERVED_CHARS = 120;
+const ACP_NOISE_LEVEL_NAMES = new Set(['info', 'debug', 'trace', 'verbose']);
+
+function scanQuotedStringEnd(input: string, start: number, quote: '"' | "'"): number {
+  let i = start + 1;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return input.length;
+}
+
+function scanJsonValueEnd(input: string, start: number): number {
+  const ch = input[start];
+  if (ch === '"' || ch === "'") {
+    return scanQuotedStringEnd(input, start, ch);
+  }
+  if (ch === '{' || ch === '[') {
+    let depth = 1;
+    let i = start + 1;
+    while (i < input.length && depth > 0) {
+      const curr = input[i]!;
+      if (curr === '"' || curr === "'") {
+        i = scanQuotedStringEnd(input, i, curr);
+        continue;
+      }
+      if (curr === '{' || curr === '[') {
+        depth += 1;
+      } else if (curr === '}' || curr === ']') {
+        depth -= 1;
+      }
+      i += 1;
+    }
+    return i;
+  }
+  let i = start;
+  while (i < input.length) {
+    const curr = input[i]!;
+    if (curr === ',' || curr === '}' || curr === ']' || curr === '\n' || curr === '\r') break;
+    i += 1;
+  }
+  return i;
+}
+
+/** Single-pass O(n) redactor for JSON sensitive keys, including multi-line nested arrays/objects and unclosed truncated containers. */
+function redactSensitiveJsonValues(input: string): string {
+  if (!input.includes('"') || !input.includes(':')) return input;
+  let out = '';
+  let lastEmit = 0;
+  let i = 0;
+  while (i < input.length) {
+    if (input[i] !== '"') {
+      i += 1;
+      continue;
+    }
+    const keyEnd = scanQuotedStringEnd(input, i, '"');
+    if (keyEnd > input.length || input[keyEnd - 1] !== '"') break;
+    const keyText = input.slice(i + 1, keyEnd - 1);
+    let cursor = keyEnd;
+    while (cursor < input.length && (input[cursor] === ' ' || input[cursor] === '\t' || input[cursor] === '\r' || input[cursor] === '\n')) {
+      cursor += 1;
+    }
+    if (cursor < input.length && input[cursor] === ':' && ACP_SENSITIVE_KEY_NAME_RE.test(keyText)) {
+      let valStart = cursor + 1;
+      while (valStart < input.length && (input[valStart] === ' ' || input[valStart] === '\t' || input[valStart] === '\r' || input[valStart] === '\n')) {
+        valStart += 1;
+      }
+      const valEnd = valStart < input.length ? scanJsonValueEnd(input, valStart) : valStart;
+      out += `${input.slice(lastEmit, cursor + 1)} [REDACTED]`;
+      lastEmit = valEnd;
+      i = valEnd;
+      continue;
+    }
+    i = keyEnd;
+  }
+  if (lastEmit === 0) return input;
+  return out + input.slice(lastEmit);
+}
 
 function stripOrphanTruncatedPemPrefix(raw: string): string {
   const endMatch = ACP_PEM_END_RE.exec(raw);
@@ -610,9 +697,8 @@ function sanitizeModelCatalogDiagnosticText(raw: string): string {
   const withoutAnsi = stripAnsi(raw).replace(ACP_CONTROL_CHARS_RE, '');
   const withoutOrphanPem = stripOrphanTruncatedPemPrefix(withoutAnsi);
   const baseRedacted = scrubSensitiveQueryParams(redactSensitiveText(withoutOrphanPem));
-  return baseRedacted
+  return redactSensitiveJsonValues(baseRedacted)
     .replace(ACP_URL_USERINFO_RE, '$1[REDACTED]@')
-    .replace(ACP_SENSITIVE_JSON_FIELD_RE, '$1[REDACTED]')
     .replace(ACP_SENSITIVE_HEADER_RE, '$1$2: [REDACTED]')
     .replace(ACP_AUTH_SCHEME_RE, '$1 [REDACTED]')
     .replace(ACP_SENSITIVE_KV_FIELD_RE, '$1[REDACTED]');
@@ -625,6 +711,25 @@ function isRedactedDumpOnlyLine(line: string): boolean {
     .replace(/(?:"?[a-zA-Z0-9_-]+"?\s*[:=]\s*)/g, '')
     .replace(/[\s{}[\],;:"'`]+/g, '');
   return remainder.length === 0;
+}
+
+function isNoiseLogLine(line: string): boolean {
+  if (ACP_MODEL_CATALOG_NOISE_LINE_RE.test(line)) return true;
+  if (line.startsWith('{') && line.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        const rawLevel = parsed.level ?? parsed.severity ?? parsed.lvl;
+        if (typeof rawLevel === 'string' && ACP_NOISE_LEVEL_NAMES.has(rawLevel.trim().toLowerCase())) {
+          return true;
+        }
+      }
+    } catch {
+      // Fall through to substring check for partially redacted/non-strict JSON log lines.
+    }
+    if (ACP_MODEL_CATALOG_JSON_NOISE_LEVEL_RE.test(line)) return true;
+  }
+  return false;
 }
 
 function truncateDiagnosticDetail(text: string, maxChars = ACP_MODEL_CATALOG_DETAIL_MAX_CHARS): string {
@@ -650,27 +755,33 @@ function pickModelCatalogStderrLine(stderrTail: string, stderrTruncated = false)
     windowText = windowText.slice(firstNewline + 1);
   }
   const sanitized = sanitizeModelCatalogDiagnosticText(windowText);
-  const lines = sanitized
-    .split(/\r?\n/)
-    .map((line) => line.replace(/\s+/g, ' ').trim())
-    .filter((line) => (
-      line.length > 0
-      && !ACP_MODEL_CATALOG_JSON_PUNCT_RE.test(line)
-      && !GENERIC_UNAVAILABLE_MODEL_RE.test(line)
-      && !isRedactedDumpOnlyLine(line)
-    ));
+  let rawLines = sanitized.split(/\r?\n/).map((line) => line.replace(/\s+/g, ' ').trim());
+  if (stderrTruncated) {
+    // Drop orphan JSON container value/closer fragments whose opening key line was truncated away.
+    let dropIdx = 0;
+    while (dropIdx < rawLines.length && (!rawLines[dropIdx] || ACP_MODEL_CATALOG_ORPHAN_JSON_LINE_RE.test(rawLines[dropIdx]!))) {
+      dropIdx += 1;
+    }
+    rawLines = rawLines.slice(dropIdx);
+  }
+  const lines = rawLines.filter((line) => (
+    line.length > 0
+    && !ACP_MODEL_CATALOG_JSON_PUNCT_RE.test(line)
+    && !GENERIC_UNAVAILABLE_MODEL_RE.test(line)
+    && !isRedactedDumpOnlyLine(line)
+  ));
   if (lines.length === 0) return undefined;
   // Tier 1: non-noise line with an explicit failure signal.
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]!;
-    if (!ACP_MODEL_CATALOG_NOISE_LINE_RE.test(line) && ACP_MODEL_CATALOG_SIGNAL_LINE_RE.test(line)) {
+    if (!isNoiseLogLine(line) && ACP_MODEL_CATALOG_SIGNAL_LINE_RE.test(line)) {
       return line;
     }
   }
-  // Tier 2: non-noise line (ignore pure INFO/DEBUG/TRACE lines).
+  // Tier 2: non-noise line (ignore pure INFO/DEBUG/TRACE/verbose lines).
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]!;
-    if (!ACP_MODEL_CATALOG_NOISE_LINE_RE.test(line)) {
+    if (!isNoiseLogLine(line)) {
       return line;
     }
   }
@@ -717,7 +828,14 @@ function extractRawCatalogErrorText(err: unknown): string | undefined {
   }
   if (!raw) return undefined;
   const cleaned = truncateDiagnosticDetail(sanitizeModelCatalogDiagnosticText(raw));
-  if (!cleaned || GENERIC_UNAVAILABLE_MODEL_RE.test(cleaned) || BARE_UNAVAILABLE_MODEL_MSG_RE.test(cleaned) || isRedactedDumpOnlyLine(cleaned)) {
+  const withoutBarePrefix = cleaned.replace(BARE_UNAVAILABLE_MODEL_PREFIX_RE, '').trim();
+  if (
+    !cleaned
+    || GENERIC_UNAVAILABLE_MODEL_RE.test(cleaned)
+    || BARE_UNAVAILABLE_MODEL_MSG_RE.test(cleaned)
+    || isRedactedDumpOnlyLine(cleaned)
+    || (withoutBarePrefix !== cleaned && (!withoutBarePrefix || isRedactedDumpOnlyLine(withoutBarePrefix)))
+  ) {
     return undefined;
   }
   return cleaned;
