@@ -53,8 +53,69 @@ compute_stamp() {
   uname_sm="$(uname -sm 2>/dev/null | tr -d '\r\n' || printf '%s %s' "${OS:-unknown}" "${PROCESSOR_ARCHITECTURE:-unknown}")"
   node -e '
     const fs = require("node:fs");
+    const path = require("node:path");
     const crypto = require("node:crypto");
     const [scriptPath, npmVer, unameSm, cudaCfg, qoderSkip] = process.argv.slice(1);
+    const UNSAFE_TRUTHY_KEYS = new Set([
+      "npm_config_global",
+      "npm_config_dry_run",
+      "npm_config_package_lock_only",
+    ]);
+    const RC_ENV_KEYS = new Set([
+      "npm_config_userconfig",
+      "npm_config_globalconfig",
+    ]);
+    const INSTALL_ENV_KEYS = new Set([
+      "node_env",
+      "qoder_skip_download",
+      "npm_config_onnxruntime_node_install_cuda",
+      "npm_config_omit",
+      "npm_config_include",
+      "npm_config_only",
+      "npm_config_production",
+      "npm_config_dev",
+      "npm_config_optional",
+      "npm_config_ignore_scripts",
+      "npm_config_legacy_peer_deps",
+      "npm_config_strict_peer_deps",
+      "npm_config_os",
+      "npm_config_cpu",
+      "npm_config_libc",
+      "npm_config_engine_strict",
+      "npm_config_bin_links",
+      "npm_config_save_optional",
+      "npm_config_workspaces",
+      "npm_config_workspace",
+      "npm_config_include_workspace_root",
+    ]);
+
+    const installEnvEntries = [];
+    const rcEnvEntries = [];
+    for (const [rawKey, rawVal] of Object.entries(process.env)) {
+      const lower = rawKey.toLowerCase();
+      const val = rawVal ?? "";
+      if (lower === "npm_config_location" && val.trim().toLowerCase() === "global") {
+        process.exit(1);
+      }
+      if (UNSAFE_TRUTHY_KEYS.has(lower)) {
+        const norm = val.trim().toLowerCase();
+        if (norm !== "" && norm !== "false" && norm !== "0") {
+          process.exit(1);
+        }
+      }
+      if (RC_ENV_KEYS.has(lower) && val !== "") {
+        rcEnvEntries.push([lower, rawKey, val]);
+      }
+      if (INSTALL_ENV_KEYS.has(lower)) {
+        installEnvEntries.push([lower, rawKey, val]);
+      }
+    }
+    const sortEntries = (a, b) => (
+      a[0] !== b[0] ? (a[0] < b[0] ? -1 : 1) : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)
+    );
+    installEnvEntries.sort(sortEntries);
+    rcEnvEntries.sort(sortEntries);
+
     const hash = crypto.createHash("sha256");
     const addField = (label, value) => {
       const buf = Buffer.isBuffer(value) ? value : Buffer.from(String(value), "utf8");
@@ -65,15 +126,74 @@ compute_stamp() {
       hash.update(buf);
       hash.update("\0");
     };
-    addField("v", "1");
+    const addRegularFile = (label, filePath) => {
+      let stat;
+      try {
+        stat = fs.lstatSync(filePath);
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          addField(label, "<missing>");
+          return;
+        }
+        throw err;
+      }
+      if (!stat.isFile()) {
+        throw new Error(`Unsupported non-regular file: ${filePath}`);
+      }
+      addField(label, "file");
+      addField(`${label}:data`, fs.readFileSync(filePath));
+    };
+    const addDirectoryTree = (label, dirPath) => {
+      let stat;
+      try {
+        stat = fs.lstatSync(dirPath);
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          addField(label, "<missing>");
+          return;
+        }
+        throw err;
+      }
+      if (!stat.isDirectory()) {
+        throw new Error(`Unsupported non-directory path: ${dirPath}`);
+      }
+      addField(label, "dir");
+      const walk = (absDir, relPrefix) => {
+        const names = fs.readdirSync(absDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        for (const name of names) {
+          const absChild = path.join(absDir, name);
+          const relChild = relPrefix ? `${relPrefix}/${name}` : name;
+          const childStat = fs.lstatSync(absChild);
+          if (childStat.isDirectory()) {
+            addField(`${label}:d:${relChild}`, "dir");
+            walk(absChild, relChild);
+          } else if (childStat.isFile()) {
+            addField(`${label}:f:${relChild}`, fs.readFileSync(absChild));
+          } else {
+            throw new Error(`Unsupported non-regular entry in ${label}: ${relChild}`);
+          }
+        }
+      };
+      walk(dirPath, "");
+    };
+
+    addField("v", "2");
     addField("lock", fs.readFileSync("package-lock.json"));
-    addField("pkg", fs.existsSync("package.json") ? fs.readFileSync("package.json") : "<missing>");
+    addRegularFile("pkg", "package.json");
+    addRegularFile("npmrc", ".npmrc");
+    for (const [lower, , val] of rcEnvEntries) {
+      addRegularFile(`rc:${lower}`, val);
+    }
+    addDirectoryTree("patches", "patches");
     addField("node", process.version);
     addField("npm", npmVer);
     addField("uname", unameSm);
     addField("cuda", cudaCfg);
     addField("qoder", qoderSkip);
-    addField("script", fs.readFileSync(scriptPath));
+    for (const [, rawKey, val] of installEnvEntries) {
+      addField(`env:${rawKey}`, val);
+    }
+    addRegularFile("script", scriptPath);
     process.stdout.write(hash.digest("hex"));
   ' "$SCRIPT_PATH_FOR_NODE" "$npm_ver" "$uname_sm" "$npm_config_onnxruntime_node_install_cuda" "$QODER_SKIP_DOWNLOAD"
 }

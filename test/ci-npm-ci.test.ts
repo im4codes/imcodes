@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -439,6 +439,150 @@ describe('scripts/ci-npm-ci.sh install environment contract', () => {
       expect(second.stdout).toContain('node-datachannel repair succeeded on attempt 1');
       expect(readCalls().filter((call) => call.args[0] === 'ci')).toHaveLength(1);
       expect(existsSync(join(workDir, 'node_modules', 'node-datachannel', 'package.json'))).toBe(true);
+    },
+    15_000,
+  );
+
+  it.skipIf(!BASH_BIN)(
+    'invalidates stamp when patches/ files are added, modified, nested-modified, or deleted, and when .npmrc changes',
+    async () => {
+      const { workDir, scriptPath, baseEnv, readCalls } = setupStampHarness();
+      const ciCount = () => readCalls().filter((call) => call.args[0] === 'ci').length;
+      const patchesDir = join(workDir, 'patches');
+      const patchFile = join(patchesDir, '@capgo+capacitor-speech-recognition+8.0.10.patch');
+      const nestedDir = join(patchesDir, 'nested');
+      const nestedPatch = join(nestedDir, 'extra.patch');
+      const npmrcPath = join(workDir, '.npmrc');
+
+      // 1. Initial install (no patches/, no .npmrc).
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(1);
+
+      // 2. Adding a patch file invalidates stamp; repeating skips.
+      mkdirSync(patchesDir, { recursive: true });
+      writeFileSync(patchFile, 'patch v1\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(2);
+      const afterAdd = await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(afterAdd.stdout).toContain('Skipping npm ci');
+      expect(ciCount()).toBe(2);
+
+      // 3. Modifying the patch file without touching package.json or package-lock.json invalidates stamp.
+      writeFileSync(patchFile, 'patch v2\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(3);
+
+      // 4. Adding and modifying a nested patch file invalidates stamp.
+      mkdirSync(nestedDir, { recursive: true });
+      writeFileSync(nestedPatch, 'nested v1\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(4);
+      writeFileSync(nestedPatch, 'nested v2\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(5);
+
+      // 5. Deleting a patch file invalidates stamp.
+      rmSync(patchFile, { force: true });
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(6);
+
+      // 6. Adding, modifying, and removing project .npmrc invalidates stamp; unchanged repeat skips.
+      writeFileSync(npmrcPath, 'omit=dev\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(7);
+      const afterNpmrc = await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(afterNpmrc.stdout).toContain('Skipping npm ci');
+      expect(ciCount()).toBe(7);
+      writeFileSync(npmrcPath, 'legacy-peer-deps=true\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(8);
+      rmSync(npmrcPath, { force: true });
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(9);
+    },
+    15_000,
+  );
+
+  it.skipIf(!BASH_BIN)(
+    'tracks install-affecting env overrides, ignores cache/proxy env, and fails closed on unsafe config or symlinks',
+    async () => {
+      const { root, workDir, scriptPath, baseEnv, readCalls } = setupStampHarness();
+      const stampPath = join(workDir, 'node_modules', '.imcodes-ci-npm-stamp');
+      const ciCount = () => readCalls().filter((call) => call.args[0] === 'ci').length;
+
+      // 1. Baseline install.
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(1);
+
+      // 2. Changing cache dir or proxy must NOT cause unnecessary reinstalls.
+      const proxyRun = await execFileAsync(BASH_BIN!, [scriptPath, workDir], {
+        env: {
+          ...baseEnv,
+          npm_config_cache: join(root, 'alt-cache'),
+          HTTP_PROXY: 'http://127.0.0.1:7890',
+          HTTPS_PROXY: 'http://127.0.0.1:7890',
+          npm_config_global: 'false',
+        },
+      });
+      expect(proxyRun.stdout).toContain('Skipping npm ci');
+      expect(ciCount()).toBe(1);
+
+      // 3. Install-affecting env vars (including case-variant NPM_CONFIG_OMIT) invalidate stamp.
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: { ...baseEnv, NODE_ENV: 'production' } });
+      expect(ciCount()).toBe(2);
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: { ...baseEnv, npm_config_omit: 'dev' } });
+      expect(ciCount()).toBe(3);
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: { ...baseEnv, NPM_CONFIG_OMIT: 'dev' } });
+      expect(ciCount()).toBe(4);
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: { ...baseEnv, npm_config_include: 'optional' } });
+      expect(ciCount()).toBe(5);
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: { ...baseEnv, npm_config_ignore_scripts: 'true' } });
+      expect(ciCount()).toBe(6);
+
+      // 4. Custom npm_config_userconfig file content invalidates stamp (and never leaks contents).
+      const customNpmrc = join(root, 'custom.npmrc');
+      writeFileSync(customNpmrc, 'omit=dev\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], {
+        env: { ...baseEnv, npm_config_userconfig: customNpmrc },
+      });
+      expect(ciCount()).toBe(7);
+
+      // 5. Unsupported/unsafe config overrides fail closed: run npm ci and leave no stamp.
+      for (const extraEnv of [
+        { npm_config_location: 'global' },
+        { npm_config_global: 'true' },
+        { npm_config_dry_run: 'true' },
+        { npm_config_package_lock_only: 'true' },
+      ]) {
+        await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: { ...baseEnv, ...extraEnv } });
+        expect(existsSync(stampPath)).toBe(false);
+      }
+      expect(ciCount()).toBe(11);
+
+      // 6. Re-establish clean stamp, then place a symlink inside patches/ -> fails closed (no reuse, no stamp).
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+      expect(ciCount()).toBe(12);
+      expect(existsSync(stampPath)).toBe(true);
+
+      if (process.platform !== 'win32') {
+        const patchesDir = join(workDir, 'patches');
+        const extTarget = join(root, 'external.patch');
+        mkdirSync(patchesDir, { recursive: true });
+        writeFileSync(extTarget, 'external\n', 'utf8');
+        symlinkSync(extTarget, join(patchesDir, 'linked.patch'));
+        await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+        expect(ciCount()).toBe(13);
+        expect(existsSync(stampPath)).toBe(false);
+        rmSync(patchesDir, { recursive: true, force: true });
+
+        // Same fail-closed check when .npmrc is a symlink.
+        const extNpmrc = join(root, 'external.npmrc');
+        writeFileSync(extNpmrc, 'omit=dev\n', 'utf8');
+        symlinkSync(extNpmrc, join(workDir, '.npmrc'));
+        await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
+        expect(ciCount()).toBe(14);
+        expect(existsSync(stampPath)).toBe(false);
+      }
     },
     15_000,
   );
