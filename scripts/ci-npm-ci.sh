@@ -45,9 +45,13 @@ compute_stamp() {
   if [ ! -f package-lock.json ]; then
     return 1
   fi
-  local npm_ver uname_sm
+  local npm_ver npm_rc_paths uname_sm
   npm_ver="$(npm -v 2>/dev/null | tr -d '\r\n' || true)"
   if [ -z "$npm_ver" ]; then
+    return 1
+  fi
+  npm_rc_paths="$(npm config get userconfig globalconfig 2>/dev/null | tr -d '\r' || true)"
+  if [ -z "$npm_rc_paths" ]; then
     return 1
   fi
   uname_sm="$(uname -sm 2>/dev/null | tr -d '\r\n' || printf '%s %s' "${OS:-unknown}" "${PROCESSOR_ARCHITECTURE:-unknown}")"
@@ -55,7 +59,21 @@ compute_stamp() {
     const fs = require("node:fs");
     const path = require("node:path");
     const crypto = require("node:crypto");
-    const [scriptPath, npmVer, unameSm, cudaCfg, qoderSkip] = process.argv.slice(1);
+    const [scriptPath, npmVer, npmRcPathsRaw, unameSm, cudaCfg, qoderSkip] = process.argv.slice(1);
+    const parsedRcPaths = {};
+    for (const rawLine of npmRcPathsRaw.split(/\r?\n/)) {
+      const eqIdx = rawLine.indexOf("=");
+      if (eqIdx <= 0) continue;
+      const key = rawLine.slice(0, eqIdx).trim();
+      const val = rawLine.slice(eqIdx + 1);
+      if ((key === "userconfig" || key === "globalconfig") && val && val !== "undefined" && val !== "null") {
+        parsedRcPaths[key] = val;
+      }
+    }
+    if (!parsedRcPaths.userconfig || !parsedRcPaths.globalconfig) {
+      process.exit(1);
+    }
+
     const UNSAFE_TRUTHY_KEYS = new Set([
       "npm_config_global",
       "npm_config_dry_run",
@@ -177,10 +195,12 @@ compute_stamp() {
       walk(dirPath, "");
     };
 
-    addField("v", "2");
+    addField("v", "3");
     addField("lock", fs.readFileSync("package-lock.json"));
     addRegularFile("pkg", "package.json");
     addRegularFile("npmrc", ".npmrc");
+    addRegularFile("effective:userconfig", parsedRcPaths.userconfig);
+    addRegularFile("effective:globalconfig", parsedRcPaths.globalconfig);
     for (const [lower, , val] of rcEnvEntries) {
       addRegularFile(`rc:${lower}`, val);
     }
@@ -195,7 +215,7 @@ compute_stamp() {
     }
     addRegularFile("script", scriptPath);
     process.stdout.write(hash.digest("hex"));
-  ' "$SCRIPT_PATH_FOR_NODE" "$npm_ver" "$uname_sm" "$npm_config_onnxruntime_node_install_cuda" "$QODER_SKIP_DOWNLOAD"
+  ' "$SCRIPT_PATH_FOR_NODE" "$npm_ver" "$npm_rc_paths" "$uname_sm" "$npm_config_onnxruntime_node_install_cuda" "$QODER_SKIP_DOWNLOAD"
 }
 
 STAMP_HASH=""

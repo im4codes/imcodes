@@ -183,6 +183,15 @@ describe('scripts/ci-npm-ci.sh install environment contract', () => {
         "  process.stdout.write((process.env.TEST_NPM_VERSION || '10.9.0') + '\\n');",
         "  process.exit(0);",
         "}",
+        "if (args[0] === 'config' && args[1] === 'get') {",
+        "  if (process.env.TEST_NPM_CONFIG_FAIL === '1') process.exit(1);",
+        "  if (process.env.TEST_NPM_CONFIG_EMPTY === '1') process.exit(0);",
+        "  const home = process.env.HOME || process.env.USERPROFILE || '';",
+        "  const userconfig = process.env.npm_config_userconfig || process.env.NPM_CONFIG_USERCONFIG || (home ? join(home, '.npmrc') : '');",
+        "  const globalconfig = process.env.npm_config_globalconfig || process.env.NPM_CONFIG_GLOBALCONFIG || process.env.TEST_GLOBAL_NPMRC || join(process.cwd(), '.fake-global-npmrc');",
+        "  process.stdout.write('userconfig=' + userconfig + '\\nglobalconfig=' + globalconfig + '\\n');",
+        "  process.exit(0);",
+        "}",
         "const logFile = process.env.TEST_NPM_LOG;",
         "const attemptFile = process.env.TEST_ATTEMPT_FILE;",
         "const prev = existsSync(attemptFile) ? Number(readFileSync(attemptFile, 'utf8')) : 0;",
@@ -539,13 +548,18 @@ describe('scripts/ci-npm-ci.sh install environment contract', () => {
       await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: { ...baseEnv, npm_config_ignore_scripts: 'true' } });
       expect(ciCount()).toBe(6);
 
-      // 4. Custom npm_config_userconfig file content invalidates stamp (and never leaks contents).
+      // 4. Custom npm_config_userconfig at the SAME path: initial, content change, and unchanged repeat.
       const customNpmrc = join(root, 'custom.npmrc');
       writeFileSync(customNpmrc, 'omit=dev\n', 'utf8');
-      await execFileAsync(BASH_BIN!, [scriptPath, workDir], {
-        env: { ...baseEnv, npm_config_userconfig: customNpmrc },
-      });
+      const customEnv = { ...baseEnv, npm_config_userconfig: customNpmrc };
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: customEnv });
       expect(ciCount()).toBe(7);
+      const customRepeat = await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: customEnv });
+      expect(customRepeat.stdout).toContain('Skipping npm ci');
+      expect(ciCount()).toBe(7);
+      writeFileSync(customNpmrc, 'legacy-peer-deps=true\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: customEnv });
+      expect(ciCount()).toBe(8);
 
       // 5. Unsupported/unsafe config overrides fail closed: run npm ci and leave no stamp.
       for (const extraEnv of [
@@ -553,15 +567,17 @@ describe('scripts/ci-npm-ci.sh install environment contract', () => {
         { npm_config_global: 'true' },
         { npm_config_dry_run: 'true' },
         { npm_config_package_lock_only: 'true' },
+        { TEST_NPM_CONFIG_FAIL: '1' },
+        { TEST_NPM_CONFIG_EMPTY: '1' },
       ]) {
         await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: { ...baseEnv, ...extraEnv } });
         expect(existsSync(stampPath)).toBe(false);
       }
-      expect(ciCount()).toBe(11);
+      expect(ciCount()).toBe(14);
 
       // 6. Re-establish clean stamp, then place a symlink inside patches/ -> fails closed (no reuse, no stamp).
       await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
-      expect(ciCount()).toBe(12);
+      expect(ciCount()).toBe(15);
       expect(existsSync(stampPath)).toBe(true);
 
       if (process.platform !== 'win32') {
@@ -571,7 +587,7 @@ describe('scripts/ci-npm-ci.sh install environment contract', () => {
         writeFileSync(extTarget, 'external\n', 'utf8');
         symlinkSync(extTarget, join(patchesDir, 'linked.patch'));
         await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
-        expect(ciCount()).toBe(13);
+        expect(ciCount()).toBe(16);
         expect(existsSync(stampPath)).toBe(false);
         rmSync(patchesDir, { recursive: true, force: true });
 
@@ -580,9 +596,67 @@ describe('scripts/ci-npm-ci.sh install environment contract', () => {
         writeFileSync(extNpmrc, 'omit=dev\n', 'utf8');
         symlinkSync(extNpmrc, join(workDir, '.npmrc'));
         await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: baseEnv });
-        expect(ciCount()).toBe(14);
+        expect(ciCount()).toBe(17);
         expect(existsSync(stampPath)).toBe(false);
       }
+    },
+    15_000,
+  );
+
+  it.skipIf(!BASH_BIN)(
+    'invalidates stamp when default HOME .npmrc or effective globalconfig changes without explicit rc env vars',
+    async () => {
+      const { root, workDir, scriptPath, baseEnv, readCalls } = setupStampHarness();
+      const ciCount = () => readCalls().filter((call) => call.args[0] === 'ci').length;
+      const fakeHome = join(root, 'home');
+      const defaultUserNpmrc = join(fakeHome, '.npmrc');
+      const defaultGlobalNpmrc = join(root, 'global-npmrc');
+      mkdirSync(fakeHome, { recursive: true });
+
+      const cleanEnv: Record<string, string | undefined> = {
+        ...baseEnv,
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        TEST_GLOBAL_NPMRC: defaultGlobalNpmrc,
+      };
+      for (const key of Object.keys(cleanEnv)) {
+        if (/^npm_config_(userconfig|globalconfig)$/i.test(key)) {
+          delete cleanEnv[key];
+        }
+      }
+
+      // 1. Initial install with no user or global rc files.
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: cleanEnv });
+      expect(ciCount()).toBe(1);
+      const repeat1 = await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: cleanEnv });
+      expect(repeat1.stdout).toContain('Skipping npm ci');
+      expect(ciCount()).toBe(1);
+
+      // 2. Add omit=dev to default HOME/.npmrc -> must reinstall; unchanged repeat skips.
+      writeFileSync(defaultUserNpmrc, 'omit=dev\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: cleanEnv });
+      expect(ciCount()).toBe(2);
+      const repeat2 = await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: cleanEnv });
+      expect(repeat2.stdout).toContain('Skipping npm ci');
+      expect(ciCount()).toBe(2);
+
+      // 3. Modify default HOME/.npmrc -> must reinstall.
+      writeFileSync(defaultUserNpmrc, 'legacy-peer-deps=true\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: cleanEnv });
+      expect(ciCount()).toBe(3);
+
+      // 4. Remove default HOME/.npmrc -> must reinstall.
+      rmSync(defaultUserNpmrc, { force: true });
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: cleanEnv });
+      expect(ciCount()).toBe(4);
+
+      // 5. Modify effective globalconfig -> must reinstall; unchanged repeat skips.
+      writeFileSync(defaultGlobalNpmrc, 'omit=dev\n', 'utf8');
+      await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: cleanEnv });
+      expect(ciCount()).toBe(5);
+      const repeat5 = await execFileAsync(BASH_BIN!, [scriptPath, workDir], { env: cleanEnv });
+      expect(repeat5.stdout).toContain('Skipping npm ci');
+      expect(ciCount()).toBe(5);
     },
     15_000,
   );
