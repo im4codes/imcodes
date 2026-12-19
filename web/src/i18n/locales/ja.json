@@ -5812,6 +5812,7 @@
       "history_outcome_cancelled": "キャンセル",
       "history_outcome_device_offline": "オフライン",
       "history_outcome_unavailable": "利用不可",
+      "history_outcome_failed": "失敗",
       "rename": "名前を変更",
       "rename_placeholder": "名前を入力（空欄で既定に戻す）",
       "rename_save": "保存",

@@ -5812,6 +5812,7 @@
       "history_outcome_cancelled": "Cancelled",
       "history_outcome_device_offline": "Offline",
       "history_outcome_unavailable": "Unavailable",
+      "history_outcome_failed": "Failed",
       "rename": "Rename",
       "rename_placeholder": "Enter a name (blank to reset)",
       "rename_save": "Save",

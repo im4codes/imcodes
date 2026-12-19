@@ -18,6 +18,7 @@ const VALID_OUTCOMES = new Set<RemoteDesktopConnectHistoryOutcome>([
   'cancelled',
   'device_offline',
   'unavailable',
+  'failed',
 ]);
 
 export type RemoteDesktopConnectHistoryMode = 'consent' | 'password' | 'invite';
@@ -29,7 +30,8 @@ export type RemoteDesktopConnectHistoryOutcome =
   | 'timeout'
   | 'cancelled'
   | 'device_offline'
-  | 'unavailable';
+  | 'unavailable'
+  | 'failed';
 
 export interface RemoteDesktopConnectHistoryScope {
   serverUrl?: string | null;

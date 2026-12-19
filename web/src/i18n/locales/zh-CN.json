@@ -5812,6 +5812,7 @@
       "history_outcome_cancelled": "已取消",
       "history_outcome_device_offline": "离线",
       "history_outcome_unavailable": "不可用",
+      "history_outcome_failed": "失败",
       "rename": "重命名",
       "rename_placeholder": "输入名称（留空恢复默认）",
       "rename_save": "保存",

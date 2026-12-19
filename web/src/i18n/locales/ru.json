@@ -5812,6 +5812,7 @@
       "history_outcome_cancelled": "Отменено",
       "history_outcome_device_offline": "Офлайн",
       "history_outcome_unavailable": "Недоступно",
+      "history_outcome_failed": "Ошибка",
       "rename": "Переименовать",
       "rename_placeholder": "Введите имя (пусто — сброс)",
       "rename_save": "Сохранить",

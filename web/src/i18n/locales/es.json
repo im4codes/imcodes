@@ -5812,6 +5812,7 @@
       "history_outcome_cancelled": "Cancelado",
       "history_outcome_device_offline": "Sin conexión",
       "history_outcome_unavailable": "No disponible",
+      "history_outcome_failed": "Fallido",
       "rename": "Renombrar",
       "rename_placeholder": "Introduce un nombre (vacío para restablecer)",
       "rename_save": "Guardar",
