@@ -590,7 +590,7 @@ const ACP_MODEL_CATALOG_SIGNAL_LINE_RE = /(?:\b(?:error|err|fatal|panic|crit(?:i
 const ACP_MODEL_CATALOG_NOISE_LINE_RE = /^(?:\[?(?:info|debug|trace|verbose)\]?(?:\s|:|$)|\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}\S*\s+\[?(?:info|debug|trace|verbose)\]?(?:\s|:|$)|I\d{4}\s+\d{2}:\d{2}:\d{2}\b|(?:\S+\s+){0,2}(?:level|severity)=(?:info|debug|trace|verbose)\b)/i;
 const ACP_MODEL_CATALOG_JSON_NOISE_LEVEL_RE = /"(?:level|severity|lvl)"\s*:\s*"(?:info|debug|trace|verbose)"/i;
 const ACP_MODEL_CATALOG_JSON_PUNCT_RE = /^[\s{}\[\],]+$/;
-const ACP_MODEL_CATALOG_ORPHAN_JSON_LINE_RE = /^(?:[\s\]\},]+|"(?:\\.|[^"\\])*"\s*,?)$/;
+const ACP_MODEL_CATALOG_ORPHAN_JSON_LINE_RE = /^(?:[\s\]\},]+|"(?:\\.|[^"\\])*"\s*,?$|"(?:\\.|[^"\\])*"\s*:)/;
 const ACP_URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/gi;
 const ACP_AUTH_SCHEME_RE = /\b(Bearer|Basic|Digest)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;)}]+)/gi;
 const ACP_SENSITIVE_KEY_NAME_RE = /^(?:authorization|proxy[-_]?authorization|cookie|set[-_]?cookie|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|api[-_]?key|apiKey|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|auth[-_]?token|authToken|session[-_]?token|sessionToken|client[-_]?secret|clientSecret|private[-_]?key|privateKey|proxy[-_]?password|proxyPassword|password|passwd|pwd|secret|token|credential|session[-_]?id|sessionId)$/i;
@@ -739,6 +739,49 @@ function truncateDiagnosticDetail(text: string, maxChars = ACP_MODEL_CATALOG_DET
   return `${singleLine.slice(0, maxChars - 3).trimEnd()}...`;
 }
 
+function dropTruncatedJsonFragmentLines(rawLines: string[]): string[] {
+  // 1. Track brace/bracket balance (ignoring strings) and drop everything up to and including
+  //    the last JSON-shaped line whose unmatched '}' or ']' closes a container opened before the truncation window.
+  let depth = 0;
+  let lastUnmatchedCloseIdx = -1;
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx += 1) {
+    const line = rawLines[lineIdx]!;
+    if (!line) continue;
+    const isJsonShapedLine = /^[\s{}[\],"]/.test(line);
+    let lineWentNegative = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i]!;
+      if (ch === '"' || ch === "'") {
+        i = scanQuotedStringEnd(line, i, ch) - 1;
+        continue;
+      }
+      if (ch === '{' || ch === '[') {
+        depth += 1;
+      } else if (ch === '}' || ch === ']') {
+        if (depth === 0) {
+          if (isJsonShapedLine) {
+            lineWentNegative = true;
+          }
+        } else {
+          depth -= 1;
+        }
+      }
+    }
+    if (lineWentNegative) {
+      lastUnmatchedCloseIdx = lineIdx;
+      depth = 0;
+    }
+  }
+  const afterUnmatched = lastUnmatchedCloseIdx >= 0 ? rawLines.slice(lastUnmatchedCloseIdx + 1) : rawLines;
+  // 2. Also drop any leading orphan JSON closers, quoted array elements, or bare object member lines
+  //    whose parent key was truncated away (covers containers still unclosed at the end of the tail).
+  let dropIdx = 0;
+  while (dropIdx < afterUnmatched.length && (!afterUnmatched[dropIdx] || ACP_MODEL_CATALOG_ORPHAN_JSON_LINE_RE.test(afterUnmatched[dropIdx]!))) {
+    dropIdx += 1;
+  }
+  return afterUnmatched.slice(dropIdx);
+}
+
 function pickModelCatalogStderrLine(stderrTail: string, stderrTruncated = false): string | undefined {
   if (!stderrTail.trim()) return undefined;
   let windowText = stderrTail;
@@ -757,12 +800,7 @@ function pickModelCatalogStderrLine(stderrTail: string, stderrTruncated = false)
   const sanitized = sanitizeModelCatalogDiagnosticText(windowText);
   let rawLines = sanitized.split(/\r?\n/).map((line) => line.replace(/\s+/g, ' ').trim());
   if (stderrTruncated) {
-    // Drop orphan JSON container value/closer fragments whose opening key line was truncated away.
-    let dropIdx = 0;
-    while (dropIdx < rawLines.length && (!rawLines[dropIdx] || ACP_MODEL_CATALOG_ORPHAN_JSON_LINE_RE.test(rawLines[dropIdx]!))) {
-      dropIdx += 1;
-    }
-    rawLines = rawLines.slice(dropIdx);
+    rawLines = dropTruncatedJsonFragmentLines(rawLines);
   }
   const lines = rawLines.filter((line) => (
     line.length > 0

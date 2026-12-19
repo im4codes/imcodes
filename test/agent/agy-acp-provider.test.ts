@@ -8321,6 +8321,54 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
       await expect(tlsFailCase.provider.send(tlsFailId, 'hello-tls-fail')).rejects.toSatisfy((err: unknown) => {
         return (err as { message: string }).message.includes('INFO TLS handshake failed');
       });
+
+      // 6. 4096-char truncation inside a Cookie object drops orphan member values (message + both warn logs)
+      //    and still preserves a subsequent independent network error line.
+      const truncatedCookieObj = JSON.stringify({
+        Cookie: {
+          server: 'x'.repeat(5000),
+          nested: { auth: 'DEMO_NESTED_TRUNC_VAL' },
+          sid: 'DEMO_COOKIE',
+        },
+      }, null, 2);
+      const truncObjOnlyCase = await setup(
+        'empty-catalog-always',
+        {
+          AGY_ACP_FIXTURE_STDERR_ON_NEW: truncatedCookieObj,
+          AGY_ACP_FIXTURE_STDERR_ON_RESUME: truncatedCookieObj,
+        },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const truncObjOnlyId = 'deck_test_agy_empty_catalog_trunc_cookie_obj';
+      await truncObjOnlyCase.provider.createSession({ sessionKey: truncObjOnlyId, sessionName: truncObjOnlyId, cwd: process.cwd(), agentId: 'model-b' });
+      const truncObjErr = await truncObjOnlyCase.provider.send(truncObjOnlyId, 'hello-trunc-obj').catch((e: unknown) => e as { message: string });
+      const truncObjWarns = warnSpy.mock.calls.filter((call) => JSON.stringify(call).includes(truncObjOnlyId));
+      expect(truncObjWarns).toHaveLength(2);
+      for (const text of [(truncObjErr as { message: string }).message, ...truncObjWarns.map((c) => JSON.stringify(c))]) {
+        expect(text).not.toContain('DEMO_COOKIE');
+        expect(text).not.toContain('DEMO_NESTED_TRUNC_VAL');
+      }
+      expect((truncObjErr as { message: string }).message).toContain('session/resume returned no available models');
+
+      const truncObjThenErr = `${truncatedCookieObj}\nERROR dial tcp 10.0.0.3:443: connection refused\n`;
+      const truncObjErrCase = await setup(
+        'empty-catalog-always',
+        {
+          AGY_ACP_FIXTURE_STDERR_ON_NEW: truncObjThenErr,
+          AGY_ACP_FIXTURE_STDERR_ON_RESUME: truncObjThenErr,
+        },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const truncObjErrId = 'deck_test_agy_empty_catalog_trunc_cookie_obj_then_err';
+      await truncObjErrCase.provider.createSession({ sessionKey: truncObjErrId, sessionName: truncObjErrId, cwd: process.cwd(), agentId: 'model-b' });
+      const truncObjFollowedErr = await truncObjErrCase.provider.send(truncObjErrId, 'hello-trunc-obj-err').catch((e: unknown) => e as { message: string });
+      const truncObjFollowedWarns = warnSpy.mock.calls.filter((call) => JSON.stringify(call).includes(truncObjErrId));
+      expect(truncObjFollowedWarns).toHaveLength(2);
+      for (const text of [(truncObjFollowedErr as { message: string }).message, ...truncObjFollowedWarns.map((c) => JSON.stringify(c))]) {
+        expect(text).toContain('ERROR dial tcp 10.0.0.3:443: connection refused');
+        expect(text).not.toContain('DEMO_COOKIE');
+        expect(text).not.toContain('DEMO_NESTED_TRUNC_VAL');
+      }
     } finally {
       warnSpy.mockRestore();
     }
