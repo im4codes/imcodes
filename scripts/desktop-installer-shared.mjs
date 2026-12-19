@@ -803,17 +803,24 @@ resolve_target_unix_user() {
       return 0
     fi
   fi
+  if [ -d "$EFF_HOME" ]; then
+    owner="$(stat -c '%U' "$EFF_HOME" 2>/dev/null || stat -f '%Su' "$EFF_HOME" 2>/dev/null || true)"
+    if [ -n "$owner" ] && [ "$owner" != "root" ] && [ "$owner" != "UNKNOWN" ] && [ "$owner" != "_unknown" ]; then
+      printf '%s\\n' "$owner"
+      return 0
+    fi
+  fi
+  if [ "$(id -u 2>/dev/null || echo 0)" -ne 0 ]; then
+    cur_u="$(id -un 2>/dev/null || true)"
+    if [ -n "$cur_u" ] && [ "$cur_u" != "root" ]; then
+      printf '%s\\n' "$cur_u"
+      return 0
+    fi
+  fi
   if [ "$PLATFORM" = "darwin" ]; then
     cu="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
     if [ -n "$cu" ] && [ "$cu" != "root" ] && [ "$cu" != "loginwindow" ]; then
       printf '%s\\n' "$cu"
-      return 0
-    fi
-  fi
-  if [ -d "$EFF_HOME" ]; then
-    owner="$(stat -c '%U' "$EFF_HOME" 2>/dev/null || stat -f '%Su' "$EFF_HOME" 2>/dev/null || true)"
-    if [ -n "$owner" ] && [ "$owner" != "root" ]; then
-      printf '%s\\n' "$owner"
       return 0
     fi
   fi

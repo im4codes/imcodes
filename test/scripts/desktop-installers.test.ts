@@ -2246,6 +2246,141 @@ exit 0
     expect(readFileSync(launchLogFile, 'utf8')).toContain(`bootout ${daemonLabel}`);
   }, 60_000);
 
+  it('prefers target home owner and non-root caller UID over unrelated macOS /dev/console user while keeping root/SUDO_USER semantics', async () => {
+    const root = makeTempDir('macos-target-user-');
+    const macRt = createFakeRuntimeDir(root, 'darwin', '0.9.5');
+    const nodeBin = join(root, 'imcodes-node');
+    writeFileSync(nodeBin, '#!/bin/sh\necho node\n', { mode: 0o755 });
+    const macStage = await buildMacosInstaller({
+      arch: 'arm64',
+      version: '0.9.5',
+      runtimeDir: macRt,
+      nodeExe: nodeBin,
+      stageDir: join(root, 'mac-uid-stage'),
+      emitStageOnly: true,
+    });
+    const macRunner = join(macStage.scriptsDir, 'phase-a-runner.sh');
+    const callerUid = typeof process.getuid === 'function' ? process.getuid() : 501;
+    const fakeConsoleUid = callerUid === 501 ? 502 : 501;
+    const fakeBin = join(root, 'fake-bin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(
+      join(fakeBin, 'stat'),
+      `#!/bin/sh
+if [ "$1" = "-f" ] && [ "$2" = "%Su" ] && [ "$3" = "/dev/console" ]; then
+  echo consoleowner
+  exit 0
+fi
+if [ -n "\${FAKE_STAT_HOME:-}" ] && [ "$3" = "$FAKE_STAT_HOME" ]; then
+  echo "\${FAKE_STAT_HOME_OWNER:-root}"
+  exit 0
+fi
+exec /usr/bin/stat "$@"
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(fakeBin, 'id'),
+      `#!/bin/sh
+if [ "$1" = "-u" ] && [ "$2" = "consoleowner" ]; then
+  echo ${fakeConsoleUid}
+  exit 0
+fi
+if [ "$1" = "-u" ] && [ -z "$2" ] && [ -n "\${FAKE_ID_UID:-}" ]; then
+  echo "$FAKE_ID_UID"
+  exit 0
+fi
+if [ "$1" = "-un" ] && [ -n "\${FAKE_ID_USER:-}" ]; then
+  echo "$FAKE_ID_USER"
+  exit 0
+fi
+exec /usr/bin/id "$@"
+`,
+      { mode: 0o755 },
+    );
+    const shEnv = { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ''}` };
+
+    // 1. End-to-end phase-a-runner.sh as non-root caller with unrelated /dev/console user.
+    const daemonLabel = `gui/${callerUid}/imcodes.daemon`;
+    const launchStateFile = join(root, 'launchctl-state.txt');
+    const launchLogFile = join(root, 'launchctl-log.txt');
+    const fakeLaunchctl = createFakeLaunchctl(root, launchStateFile, launchLogFile, {
+      [daemonLabel]: { loaded: true, active: true, plist: '' },
+    });
+    const isoMac = join(root, 'iso-mac-console');
+    const homeMac = join(root, 'home-mac-console');
+    const macPlistDir = join(homeMac, 'Library', 'LaunchAgents');
+    mkdirSync(macPlistDir, { recursive: true });
+    writeFileSync(
+      join(macPlistDir, 'imcodes.daemon.plist'),
+      '<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>imcodes.daemon</string></dict></plist>\n',
+    );
+    execFileSync(
+      macRunner,
+      ['--isolated-root', isoMac, '--home', homeMac, '--confirm-fda-switch', '--force-takeover', '--apply-services'],
+      { env: { ...shEnv, IMCODES_LAUNCHCTL_BIN: fakeLaunchctl }, encoding: 'utf8' },
+    );
+    execFileSync(
+      macRunner,
+      ['--isolated-root', isoMac, '--home', homeMac, '--rollback'],
+      { env: { ...shEnv, IMCODES_LAUNCHCTL_BIN: fakeLaunchctl }, encoding: 'utf8' },
+    );
+    const log = readFileSync(launchLogFile, 'utf8');
+    expect(log).toContain(`bootout ${daemonLabel}`);
+    expect(log).not.toContain(`gui/${fakeConsoleUid}/imcodes.daemon`);
+
+    // 2. Direct unit matrix for resolve_target_unix_user extracted from the generated runner.
+    const runnerSrc = readFileSync(macRunner, 'utf8');
+    const fnMatch = runnerSrc.match(/resolve_target_unix_user\(\) \{[\s\S]*?\n\}/);
+    expect(fnMatch).not.toBeNull();
+    const probe = (vars: Record<string, string>) => execFileSync(
+      '/bin/sh',
+      ['-c', `${fnMatch![0]}\nresolve_target_unix_user`],
+      { env: { ...shEnv, PLATFORM: 'darwin', ...vars }, encoding: 'utf8' },
+    ).trim();
+
+    const rootOwnedHome = join(root, 'root-owned-home');
+    mkdirSync(rootOwnedHome, { recursive: true });
+    // Root with SUDO_USER still targets SUDO_USER.
+    expect(probe({
+      FAKE_ID_UID: '0',
+      SUDO_USER: 'sudouser',
+      EFF_HOME: rootOwnedHome,
+      FAKE_STAT_HOME: rootOwnedHome,
+      FAKE_STAT_HOME_OWNER: 'root',
+    })).toBe('sudouser');
+    // Root without SUDO_USER and root-owned EFF_HOME falls back to /dev/console.
+    expect(probe({
+      FAKE_ID_UID: '0',
+      SUDO_USER: '',
+      DOAS_USER: '',
+      PKEXEC_UID: '',
+      EFF_HOME: rootOwnedHome,
+      FAKE_STAT_HOME: rootOwnedHome,
+      FAKE_STAT_HOME_OWNER: 'root',
+    })).toBe('consoleowner');
+    // Non-root caller with missing EFF_HOME still targets itself, never /dev/console.
+    expect(probe({
+      FAKE_ID_UID: '550',
+      FAKE_ID_USER: 'ci-runner',
+      SUDO_USER: '',
+      DOAS_USER: '',
+      PKEXEC_UID: '',
+      EFF_HOME: join(root, 'does-not-exist'),
+    })).toBe('ci-runner');
+    // Existing EFF_HOME owned by UNKNOWN falls through to non-root caller, not UNKNOWN.
+    expect(probe({
+      FAKE_ID_UID: '550',
+      FAKE_ID_USER: 'ci-runner',
+      SUDO_USER: '',
+      DOAS_USER: '',
+      PKEXEC_UID: '',
+      EFF_HOME: rootOwnedHome,
+      FAKE_STAT_HOME: rootOwnedHome,
+      FAKE_STAT_HOME_OWNER: 'UNKNOWN',
+    })).toBe('ci-runner');
+  }, 60_000);
+
   it('rejects POSIX ancestor/leaf symlink cycles and ..-after-symlink escapes cleanly without hanging on Linux and macOS runners (F6-R3)', async () => {
     const root = makeTempDir('imcodes-f6-r3-');
     const linuxRt = createFakeRuntimeDir(root, 'linux', '0.9.5');

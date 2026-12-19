@@ -274,15 +274,26 @@ describe('autofix branch-manager git operations & injection guards', () => {
   });
 
   it('never invokes a shell when valid git branch names contain metacharacters ($(...), backticks, ;, ")', async () => {
-    const { repoDir, remoteDir, markerPath } = makeTempRepo(true);
+    const { repoDir, remoteDir } = makeTempRepo(true);
+    // Keep the marker filename relative and dot-free so the ref stays valid under
+    // dot-prefixed TMPDIRs (e.g. /Users/ci-runner/.ci-cache/tmp) while still
+    // executing via /bin/sh -c if a shell were ever invoked.
+    const markerName = 'pwn-marker';
+    const repoMarkerPath = join(repoDir, markerName);
+
+    // Sanity check: passing the payload through /bin/sh genuinely creates the marker.
+    const probeDir = mkdtempSync(join(repoDir, '..', 'probe-'));
+    const probeMarker = join(probeDir, markerName);
+    execFileSync('/bin/sh', ['-c', `echo 42$(touch>${markerName})`], { cwd: probeDir });
+    expect(existsSync(probeMarker)).toBe(true);
 
     // Non-whitespace metacharacters that git check-ref-format allows as literal ref names;
     // under child_process.exec these would expand in /bin/sh (including inside -m "...").
     const nonWhitespacePayloads = [
-      `42$(touch>${markerPath})`,
-      `43\`touch>${markerPath}\``,
-      `44;touch>${markerPath}`,
-      `45"$(touch>${markerPath})"`,
+      `42$(touch>${markerName})`,
+      `43\`touch>${markerName}\``,
+      `44;touch>${markerName}`,
+      `45"$(touch>${markerName})"`,
     ];
 
     for (const issueId of nonWhitespacePayloads) {
@@ -293,7 +304,7 @@ describe('autofix branch-manager git operations & injection guards', () => {
         cwd: repoDir,
       });
       expect(info.created).toBe(true);
-      expect(existsSync(markerPath)).toBe(false);
+      expect(existsSync(repoMarkerPath)).toBe(false);
 
       const safeFile = `file-${nonWhitespacePayloads.indexOf(issueId)}.txt`;
       writeFileSync(join(repoDir, safeFile), 'ok\n', 'utf8');
@@ -301,11 +312,11 @@ describe('autofix branch-manager git operations & injection guards', () => {
       gitSync(repoDir, 'commit', '-m', 'Add file');
 
       await pushBranch(info.name, repoDir);
-      expect(existsSync(markerPath)).toBe(false);
+      expect(existsSync(repoMarkerPath)).toBe(false);
       expect(gitSync(remoteDir!, 'rev-parse', `refs/heads/${info.name}`)).toBe(await getCurrentSha(repoDir));
 
       await mergeBranch({ branchName: info.name, baseBranch: 'main', cwd: repoDir });
-      expect(existsSync(markerPath)).toBe(false);
+      expect(existsSync(repoMarkerPath)).toBe(false);
       expect(gitSync(repoDir, 'log', '-1', '--pretty=%s')).toBe(`Auto-fix: merge ${info.name}`);
     }
   });
