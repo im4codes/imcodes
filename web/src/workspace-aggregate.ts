@@ -94,6 +94,23 @@ export function workspaceAggregateItemKey(serverId: string, sessionName: string)
   return `${serverId}\0${sessionName}`;
 }
 
+/** Returns true when a Workspace Aggregate tab cannot be selected or delivered to for sharing. */
+export function isWorkspaceAggregateTabUnavailableForShare(
+  tab: ResolvedWorkspaceAggregateTab | null | undefined,
+  failedTarget?: { serverId: string; sessionName: string } | null,
+): boolean {
+  if (!tab) return true;
+  if (tab.serverMissing || tab.sessionMissing) return true;
+  if (
+    failedTarget
+    && failedTarget.serverId === tab.serverId
+    && failedTarget.sessionName === tab.sessionName
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** Reversible DOM-safe composite tab identifier for aggregate tab rendering & pointer drag. */
 export function encodeWorkspaceAggregateTabId(serverId: string, sessionName: string): string {
   return `${encodeURIComponent(serverId)}::${encodeURIComponent(sessionName)}`;

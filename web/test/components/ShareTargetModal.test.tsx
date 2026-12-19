@@ -14,6 +14,8 @@ const {
   uploadFileWithDirectFallbackMock,
   apiFetchMock,
   fetchMeMock,
+  discoverSharedEntriesMock,
+  openSharedEntryMock,
   shareReceiverProbe,
   composerHydrationGate,
   wsSendSessionCommandMock,
@@ -23,6 +25,8 @@ const {
   uploadFileWithDirectFallbackMock: vi.fn(),
   apiFetchMock: vi.fn(),
   fetchMeMock: vi.fn(),
+  discoverSharedEntriesMock: vi.fn(async () => [] as Array<Record<string, unknown>>),
+  openSharedEntryMock: vi.fn(),
   shareReceiverProbe: {
     listener: null as ((payload: SharedPayload) => void) | null,
   },
@@ -100,7 +104,7 @@ vi.mock('../../src/api.js', () => {
     }),
     configureExpectedUserId: vi.fn(),
     configureApiKey: vi.fn(),
-    discoverSharedEntries: vi.fn(async () => []),
+    discoverSharedEntries: (...args: unknown[]) => discoverSharedEntriesMock(...args),
     fetchMe: (...args: unknown[]) => fetchMeMock(...args),
     getApiKey: vi.fn(() => 'api-key-1'),
     getApiBaseUrl: vi.fn(() => apiBaseUrlState.current),
@@ -125,7 +129,7 @@ vi.mock('../../src/api.js', () => {
     syncWebCookieUserMarker: vi.fn(),
     listP2pRuns: vi.fn(async () => []),
     normalizeLocalWebPreviewPath: (p: string) => (p.startsWith('/') ? p : `/${p}`),
-    openSharedEntry: vi.fn(),
+    openSharedEntry: (...args: unknown[]) => openSharedEntryMock(...args),
     onAuthExpired: vi.fn(),
     refreshSessionIfStale: vi.fn(),
     startProactiveRefresh: vi.fn(),
@@ -283,17 +287,36 @@ vi.mock('../../src/hooks/usePref.js', () => ({
 }));
 
 const seededSyncedPrefs = new Map<string, unknown>();
+const syncedPrefSetters = new Map<string, Set<(value: unknown) => void>>();
 vi.mock('../../src/hooks/useSyncedPreference.js', async () => {
-  const { useState } = await vi.importActual<typeof import('preact/hooks')>('preact/hooks');
+  const { useState, useEffect } = await vi.importActual<typeof import('preact/hooks')>('preact/hooks');
   return {
     useSyncedPreference: (key: string, initial: unknown) => {
       const [value, setValue] = useState(
         seededSyncedPrefs.has(key) ? seededSyncedPrefs.get(key) : initial,
       );
+      useEffect(() => {
+        let listeners = syncedPrefSetters.get(key);
+        if (!listeners) {
+          listeners = new Set();
+          syncedPrefSetters.set(key, listeners);
+        }
+        listeners.add(setValue);
+        return () => {
+          listeners?.delete(setValue);
+        };
+      }, [key]);
       return [value, setValue, true];
     },
   };
 });
+
+function updateSeededSyncedPref(key: string, nextValue: unknown): void {
+  seededSyncedPrefs.set(key, nextValue);
+  for (const setter of syncedPrefSetters.get(key) ?? []) {
+    setter(nextValue);
+  }
+}
 
 vi.mock('../../src/git-status-store.js', () => ({
   requestSharedChanges: vi.fn(),
@@ -480,9 +503,14 @@ describe('ShareTargetModal & shared session attachment upload', () => {
   beforeEach(() => {
     apiBaseUrlState.current = 'http://localhost';
     uploadFileWithDirectFallbackMock.mockReset();
+    discoverSharedEntriesMock.mockReset();
+    discoverSharedEntriesMock.mockResolvedValue([]);
+    openSharedEntryMock.mockReset();
     sessionStorage.clear();
     localStorage.clear();
     seededSyncedPrefs.clear();
+    syncedPrefSetters.clear();
+    window.history.replaceState(null, '', '/');
   });
 
   afterEach(() => {
@@ -1306,6 +1334,90 @@ describe('ShareTargetModal & shared session attachment upload', () => {
     );
     expect((screen.getByTestId(`share-target-workspace-tab-${wsTabs[0]!.tabId}`) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByTestId(`share-target-workspace-tab-${wsTabs[1]!.tabId}`) as HTMLButtonElement).disabled).toBe(true);
+
+    // P0 #3: Error payload WITH caption text or residual files MUST still disable Workspace tab buttons
+    onSelectWorkspaceTab.mockClear();
+    rerender(
+      <ShareTargetModal
+        payload={{ id: 'share-ws-err-text', files: [], text: 'caption text', error: 'read_failed' }}
+        servers={[{ id: 'srv-1', name: 'Alpha Server' }]}
+        selectedServerId="srv-1"
+        sessions={[]}
+        activeSession={null}
+        workspaceTabs={wsTabs}
+        workspaceActive={true}
+        workspaceActiveTab={{ serverId: 'srv-shared', sessionName: 'deck_shared_brain' }}
+        workspaceSelected={true}
+        onSelectWorkspace={onSelectWorkspace}
+        onSelectWorkspaceTab={onSelectWorkspaceTab}
+        onSelectServer={onSelectServer}
+        onSelectSession={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const errTextBtn = screen.getByTestId(`share-target-workspace-tab-${wsTabs[0]!.tabId}`) as HTMLButtonElement;
+    expect(errTextBtn.disabled).toBe(true);
+    fireEvent.click(errTextBtn);
+    expect(onSelectWorkspaceTab).not.toHaveBeenCalled();
+
+    rerender(
+      <ShareTargetModal
+        payload={{ id: 'share-ws-err-file', files: [file], error: 'file_too_large' }}
+        servers={[{ id: 'srv-1', name: 'Alpha Server' }]}
+        selectedServerId="srv-1"
+        sessions={[]}
+        activeSession={null}
+        workspaceTabs={wsTabs}
+        workspaceActive={true}
+        workspaceActiveTab={{ serverId: 'srv-shared', sessionName: 'deck_shared_brain' }}
+        workspaceSelected={true}
+        onSelectWorkspace={onSelectWorkspace}
+        onSelectWorkspaceTab={onSelectWorkspaceTab}
+        onSelectServer={onSelectServer}
+        onSelectSession={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const errFileBtn = screen.getByTestId(`share-target-workspace-tab-${wsTabs[0]!.tabId}`) as HTMLButtonElement;
+    expect(errFileBtn.disabled).toBe(true);
+    fireEvent.click(errFileBtn);
+    expect(onSelectWorkspaceTab).not.toHaveBeenCalled();
+
+    // P0 #2: sessionMissing and workspaceFailedTarget disable Workspace tab buttons and show session_missing subtitle
+    const tabsWithMissing = [
+      ...wsTabs,
+      makeTab({ serverId: 'srv-1', sessionName: 'deck_missing_brain', serverName: 'Alpha Server', displayLabel: 'Missing Brain', sessionMissing: true }),
+    ];
+    rerender(
+      <ShareTargetModal
+        payload={payload}
+        servers={[{ id: 'srv-1', name: 'Alpha Server' }]}
+        selectedServerId="srv-1"
+        sessions={[]}
+        activeSession={null}
+        workspaceTabs={tabsWithMissing}
+        workspaceActive={true}
+        workspaceActiveTab={{ serverId: 'srv-1', sessionName: 'deck_alpha_brain' }}
+        workspaceFailedTarget={{ serverId: 'srv-shared', sessionName: 'deck_shared_brain' }}
+        workspaceSelected={true}
+        onSelectWorkspace={onSelectWorkspace}
+        onSelectWorkspaceTab={onSelectWorkspaceTab}
+        onSelectServer={onSelectServer}
+        onSelectSession={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const sessionMissingBtn = screen.getByTestId(`share-target-workspace-tab-${tabsWithMissing[3]!.tabId}`) as HTMLButtonElement;
+    expect(sessionMissingBtn.disabled).toBe(true);
+    expect(sessionMissingBtn.textContent).toContain('workspace.session_missing');
+    fireEvent.click(sessionMissingBtn);
+    expect(onSelectWorkspaceTab).not.toHaveBeenCalled();
+
+    const failedTargetBtn = screen.getByTestId(`share-target-workspace-tab-${tabsWithMissing[1]!.tabId}`) as HTMLButtonElement;
+    expect(failedTargetBtn.disabled).toBe(true);
+    expect(failedTargetBtn.textContent).toContain('workspace.session_missing');
+    fireEvent.click(failedTargetBtn);
+    expect(onSelectWorkspaceTab).not.toHaveBeenCalled();
   });
 
   it('defaults to Workspace Aggregate in App when active, resets source per payload, preserves aggregate view and single-server memory', async () => {
@@ -1459,5 +1571,549 @@ describe('ShareTargetModal & shared session attachment upload', () => {
     expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
     expect(readServerSession('srv-1')).toBe('deck_beta_brain');
     expect(readServerSession('srv-2')).toBe('deck_other_brain');
+  });
+
+  it('exits Workspace Aggregate cleanly when confirming a non-Workspace same-server session, preserves Workspace on browse-cancel, and handles mixed queue', async () => {
+    composerHydrationGate.ready = true;
+    shareReceiverProbe.listener = null;
+    wsSendSessionCommandMock.mockReset();
+    wsSendMock.mockReset();
+
+    uploadFileWithDirectFallbackMock.mockImplementation(async ({ file, serverId }: { file: File; serverId: string }) => ({
+      attachment: {
+        id: `att-${serverId}-${file.name}`,
+        daemonPath: `/tmp/uploads/${serverId}/${file.name}`,
+        serverId,
+      },
+      mode: 'relay',
+    }));
+
+    fetchMeMock.mockResolvedValue({
+      id: 'user-1',
+      is_admin: true,
+      display_name: 'Ada',
+      username: 'ada',
+      has_password: true,
+    });
+
+    const now = Date.now();
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'Alpha Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+            { id: 'srv-2', name: 'Gamma Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'Alpha', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/alpha', runtime_type: 'transport', label: 'Alpha Brain' },
+            { name: 'deck_beta_brain', project_name: 'Beta', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/beta', runtime_type: 'transport', label: 'Beta Brain' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_gamma_brain', project_name: 'Gamma', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/gamma', runtime_type: 'transport', label: 'Gamma Brain' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    writeServerSession('srv-1', 'deck_alpha_brain');
+    localStorage.setItem('rcc_workspace_aggregate_active_v1:user-1', '1');
+    localStorage.setItem(
+      'rcc_workspace_aggregate_target_v1:user-1',
+      JSON.stringify({ serverId: 'srv-1', sessionName: 'deck_alpha_brain' }),
+    );
+    seededSyncedPrefs.set('workspace_aggregate_v1', {
+      version: 1,
+      items: [
+        { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha Brain', project: 'Alpha', agentType: 'codex-sdk', addedAt: now },
+        { serverId: 'srv-2', sessionName: 'deck_gamma_brain', serverName: 'Gamma Server', label: 'Gamma Brain', project: 'Gamma', agentType: 'codex-sdk', addedAt: now },
+      ],
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(shareReceiverProbe.listener).toBeTypeOf('function');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeDefined();
+    });
+
+    const browseFile = new File(['browse'], 'browse.txt', { type: 'text/plain' });
+    const betaFile = new File(['beta'], 'beta.txt', { type: 'text/plain' });
+
+    // 1. Browsing another server (srv-2) and cancelling must NOT exit Workspace Aggregate or bounce mid-modal
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-browse-cancel', files: [browseFile], text: 'cancel me' });
+    });
+    const browseSel = (await screen.findByTestId('share-target-server-select')) as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(browseSel, { target: { value: 'srv-2' } });
+    });
+    await screen.findByTestId('share-target-session-deck_gamma_brain');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    expect((screen.getByTestId('share-target-server-select') as HTMLSelectElement).value).toBe('srv-2');
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('share-target-cancel'));
+    });
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
+    expect(uploadFileWithDirectFallbackMock).not.toHaveBeenCalled();
+
+    // 2. Confirming non-Workspace same-server session Beta exits Workspace Aggregate cleanly and uploads ONCE with no bounce
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeDefined();
+    });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-to-beta', files: [betaFile], text: 'to beta' });
+    });
+    const selBeta = (await screen.findByTestId('share-target-server-select')) as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(selBeta, { target: { value: 'srv-1' } });
+    });
+    const betaBtn = await screen.findByTestId('share-target-session-deck_beta_brain');
+    await act(async () => {
+      fireEvent.click(betaBtn);
+    });
+
+    await waitFor(() => {
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[0]?.[0]).toMatchObject({
+      serverId: 'srv-1',
+      file: betaFile,
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    });
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBeNull();
+    expect(screen.getByTestId('session-pane-deck_beta_brain')).toBeDefined();
+    expect(readServerSession('srv-1')).toBe('deck_beta_brain');
+    expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(1);
+
+    // 3. Mixed queue: single-server payload #1 queued behind gated hydration, then Workspace payload #2 on srv-2/Gamma
+    composerHydrationGate.ready = false;
+    const mixedOne = new File(['m1'], 'mixed-1.txt', { type: 'text/plain' });
+    const mixedTwo = new File(['m2'], 'mixed-2.txt', { type: 'text/plain' });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'mixed-single', files: [mixedOne], text: 'single first' });
+      shareReceiverProbe.listener?.({ id: 'mixed-ws', files: [mixedTwo], text: 'ws second' });
+    });
+    const mixedBtn1 = await screen.findByTestId('share-target-session-deck_beta_brain');
+    await act(async () => {
+      fireEvent.click(mixedBtn1);
+    });
+    const mixedSel2 = (await screen.findByTestId('share-target-server-select')) as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(mixedSel2, { target: { value: WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID } });
+    });
+    const gammaTabId = `${encodeURIComponent('srv-2')}::${encodeURIComponent('deck_gamma_brain')}`;
+    const gammaWsBtn = await screen.findByTestId(`share-target-workspace-tab-${gammaTabId}`);
+    await act(async () => {
+      fireEvent.click(gammaWsBtn);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('hydrate-deck_beta_brain'));
+    });
+
+    await waitFor(() => {
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(3);
+    });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[1]?.[0]).toMatchObject({ serverId: 'srv-1', file: mixedOne });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[2]?.[0]).toMatchObject({ serverId: 'srv-2', file: mixedTwo });
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
+  });
+
+  it('delivers to a real shared-in Workspace Aggregate tab via openSharedEntry without touching single-server memory', async () => {
+    composerHydrationGate.ready = true;
+    shareReceiverProbe.listener = null;
+    wsSendSessionCommandMock.mockReset();
+    wsSendMock.mockReset();
+
+    const now = Date.now();
+    const sharedEntry = {
+      id: 'share-x',
+      serverId: 'srv-shared-x',
+      serverName: 'Shared Server X',
+      role: 'participant',
+      status: 'active',
+      targetLabel: 'Shared Tab X',
+      target: { kind: 'main', serverId: 'srv-shared-x', sessionName: 'deck_x_brain' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([sharedEntry]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'srv-shared-x', name: 'Shared Server X', status: 'online', lastHeartbeatAt: now },
+      target: sharedEntry.target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-x'],
+        primaryShareId: 'share-x',
+        authorizedAt: now,
+      },
+      sessions: [{
+        sessionName: 'deck_x_brain',
+        title: 'Shared Tab X',
+        state: 'idle',
+        agentType: 'codex-sdk',
+        activeDispatchId: 'dispatch-open-x',
+        supervisionMode: 'supervised_audit',
+      }],
+      subSessions: [],
+    });
+
+    uploadFileWithDirectFallbackMock.mockImplementation(async ({ file, serverId }: { file: File; serverId: string }) => ({
+      attachment: {
+        id: `att-${serverId}-${file.name}`,
+        daemonPath: `/tmp/uploads/${serverId}/${file.name}`,
+        serverId,
+      },
+      mode: 'relay',
+    }));
+
+    fetchMeMock.mockResolvedValue({ id: 'user-1', is_admin: true, display_name: 'Ada', username: 'ada', has_password: true });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'Alpha Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'Alpha', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/alpha', runtime_type: 'transport', label: 'Alpha Brain' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    writeServerSession('srv-1', 'deck_alpha_single');
+    localStorage.setItem('rcc_workspace_aggregate_active_v1:user-1', '1');
+    localStorage.setItem(
+      'rcc_workspace_aggregate_target_v1:user-1',
+      JSON.stringify({ serverId: 'srv-1', sessionName: 'deck_alpha_brain' }),
+    );
+    seededSyncedPrefs.set('workspace_aggregate_v1', {
+      version: 1,
+      items: [
+        { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha Brain', project: 'Alpha', agentType: 'codex-sdk', addedAt: now },
+        { serverId: 'srv-shared-x', sessionName: 'deck_x_brain', serverName: 'Shared Server X', label: 'Shared Tab X', project: 'Shared', agentType: 'codex-sdk', addedAt: now },
+      ],
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(shareReceiverProbe.listener).toBeTypeOf('function');
+      expect(discoverSharedEntriesMock).toHaveBeenCalled();
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeDefined();
+    });
+
+    const sharedFile = new File(['shared-ws'], 'shared-ws.txt', { type: 'text/plain' });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-shared-delivery', files: [sharedFile], text: 'hello shared ws' });
+    });
+
+    const sharedTabId = `${encodeURIComponent('srv-shared-x')}::${encodeURIComponent('deck_x_brain')}`;
+    const sharedBtn = await screen.findByTestId(`share-target-workspace-tab-${sharedTabId}`);
+    await act(async () => {
+      fireEvent.click(sharedBtn);
+    });
+
+    await waitFor(() => {
+      expect(openSharedEntryMock).toHaveBeenCalledWith(
+        {
+          kind: 'main',
+          serverId: 'srv-shared-x',
+          sessionName: 'deck_x_brain',
+        },
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[0]?.[0]).toMatchObject({
+      serverId: 'srv-shared-x',
+      file: sharedFile,
+    });
+    expect(sessionStorage.getItem('rcc_draft_session:deck_x_brain')).toBe('hello shared ws');
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
+    expect(readServerSession('srv-1')).toBe('deck_alpha_single');
+  });
+
+  it('recovers queued Workspace uploads on async 403 or removed target with staged files intact and lets subsequent valid uploads proceed', async () => {
+    composerHydrationGate.ready = true;
+    shareReceiverProbe.listener = null;
+    wsSendSessionCommandMock.mockReset();
+    wsSendMock.mockReset();
+
+    const now = Date.now();
+    const sharedEntry = {
+      id: 'share-deny',
+      serverId: 'srv-shared-deny',
+      serverName: 'Denied Shared Server',
+      role: 'participant',
+      status: 'active',
+      targetLabel: 'Denied Tab',
+      target: { kind: 'main', serverId: 'srv-shared-deny', sessionName: 'deck_deny_brain' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([sharedEntry]);
+    const apiMod = await import('../../src/api.js');
+    openSharedEntryMock.mockRejectedValue(new (apiMod.ApiError)(403, { error: 'forbidden' }));
+
+    uploadFileWithDirectFallbackMock.mockImplementation(async ({ file, serverId }: { file: File; serverId: string }) => ({
+      attachment: {
+        id: `att-${serverId}-${file.name}`,
+        daemonPath: `/tmp/uploads/${serverId}/${file.name}`,
+        serverId,
+      },
+      mode: 'relay',
+    }));
+
+    fetchMeMock.mockResolvedValue({ id: 'user-1', is_admin: true, display_name: 'Ada', username: 'ada', has_password: true });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'Alpha Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+            { id: 'srv-2', name: 'Gamma Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'Alpha', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/alpha', runtime_type: 'transport', label: 'Alpha Brain' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_gamma_brain', project_name: 'Gamma', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/gamma', runtime_type: 'transport', label: 'Gamma Brain' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_workspace_aggregate_active_v1:user-1', '1');
+    localStorage.setItem(
+      'rcc_workspace_aggregate_target_v1:user-1',
+      JSON.stringify({ serverId: 'srv-1', sessionName: 'deck_alpha_brain' }),
+    );
+    seededSyncedPrefs.set('workspace_aggregate_v1', {
+      version: 1,
+      items: [
+        { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha Brain', project: 'Alpha', agentType: 'codex-sdk', addedAt: now },
+        { serverId: 'srv-shared-deny', sessionName: 'deck_deny_brain', serverName: 'Denied Shared Server', label: 'Denied Tab', project: 'Shared', agentType: 'codex-sdk', addedAt: now },
+        { serverId: 'srv-2', sessionName: 'deck_gamma_brain', serverName: 'Gamma Server', label: 'Gamma Brain', project: 'Gamma', agentType: 'codex-sdk', addedAt: now },
+      ],
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(shareReceiverProbe.listener).toBeTypeOf('function');
+      expect(discoverSharedEntriesMock).toHaveBeenCalled();
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeDefined();
+    });
+
+    // 1. Async 403 recovery: payload #1 targets denied shared tab behind valid payload #2 on Gamma
+    const denyFile = new File(['deny-bytes'], 'deny-keep.txt', { type: 'text/plain' });
+    const gammaFile = new File(['gamma-bytes'], 'gamma-next.txt', { type: 'text/plain' });
+    const releaseMock = vi.fn(async () => ({ released: 1 }));
+    const denyPlugin: ShareReceiverPluginContract = {
+      consumePendingShares: vi.fn(async () => ({ items: [] })),
+      addListener: vi.fn(async () => ({ remove: async () => {} })),
+      releaseSharedFiles: releaseMock,
+      readSharedFileChunk: vi.fn(async () => ({ base64: Buffer.from('ok').toString('base64'), bytesRead: 2, eof: true })),
+    };
+    const stagedDeny = createStagedSharedFile({
+      fileId: 'cccccccc-1111-4111-8111-111111111111',
+      name: 'deny-keep.txt',
+      mimeType: 'text/plain',
+      size: denyFile.size,
+    }, denyPlugin)!;
+
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-403-pay', files: [stagedDeny], text: 'keep me' });
+      shareReceiverProbe.listener?.({ id: 'ws-gamma-next', files: [gammaFile], text: 'deliver gamma' });
+    });
+
+    const denyTabId = `${encodeURIComponent('srv-shared-deny')}::${encodeURIComponent('deck_deny_brain')}`;
+    const gammaTabId = `${encodeURIComponent('srv-2')}::${encodeURIComponent('deck_gamma_brain')}`;
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId(`share-target-workspace-tab-${denyTabId}`));
+    });
+    // Also confirm payload #2 for valid Gamma while payload #1's 403 is settling (or right after)
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId(`share-target-workspace-tab-${gammaTabId}`));
+    });
+
+    // After 403, payload #1 is ejected and restored to the modal with staged file intact (releaseMock NOT called!)
+    const recoveredModal = await screen.findByTestId('share-target-modal');
+    expect(recoveredModal.textContent).toContain('deny-keep.txt');
+    expect(recoveredModal.textContent).toContain('keep me');
+    expect(releaseMock).not.toHaveBeenCalled();
+    expect(uploadFileWithDirectFallbackMock).not.toHaveBeenCalled();
+
+    // Denied tab is now disabled in the recovered modal
+    expect((screen.getByTestId(`share-target-workspace-tab-${denyTabId}`) as HTMLButtonElement).disabled).toBe(true);
+
+    // Dismissing recovered payload #1 releases its staged file and lets queued valid payload #2 proceed to Gamma
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('share-target-cancel'));
+    });
+
+    await waitFor(() => {
+      expect(releaseMock).toHaveBeenCalledWith({ fileIds: ['cccccccc-1111-4111-8111-111111111111'] });
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[0]?.[0]).toMatchObject({
+      serverId: 'srv-2',
+      file: gammaFile,
+    });
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
+
+    // 2. Removed target while queued (hydration gated): ejects and restores payload with staged file intact
+    composerHydrationGate.ready = false;
+    const removedFile = new File(['rm'], 'removed-target.txt', { type: 'text/plain' });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-removed-queued', files: [removedFile], text: 'target removed' });
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId(`share-target-workspace-tab-${gammaTabId}`));
+    });
+    expect(screen.queryByTestId('share-target-modal')).toBeNull();
+
+    // Remove Gamma from workspace_aggregate_v1 while upload is still queued
+    await act(async () => {
+      updateSeededSyncedPref('workspace_aggregate_v1', {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha Brain', project: 'Alpha', agentType: 'codex-sdk', addedAt: now },
+        ],
+      });
+    });
+
+    const restoredRemoved = await screen.findByTestId('share-target-modal');
+    expect(restoredRemoved.textContent).toContain('removed-target.txt');
+    expect(restoredRemoved.textContent).toContain('target removed');
+    expect((screen.getByTestId('share-target-server-select') as HTMLSelectElement).value).toBe(WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID);
+  });
+
+  it('closes Task Mode when confirming the currently-active Workspace tab and disables online sessionMissing tabs in App', async () => {
+    composerHydrationGate.ready = true;
+    shareReceiverProbe.listener = null;
+    wsSendSessionCommandMock.mockReset();
+    wsSendMock.mockReset();
+
+    uploadFileWithDirectFallbackMock.mockImplementation(async ({ file, serverId }: { file: File; serverId: string }) => ({
+      attachment: { id: `att-${serverId}-${file.name}`, daemonPath: `/tmp/uploads/${serverId}/${file.name}`, serverId },
+      mode: 'relay',
+    }));
+
+    const now = Date.now();
+    fetchMeMock.mockResolvedValue({ id: 'user-1', is_admin: true, display_name: 'Ada', username: 'ada', has_password: true });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'Alpha Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'Alpha', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/alpha', runtime_type: 'transport', label: 'Alpha Brain' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_workspace_aggregate_active_v1:user-1', '1');
+    localStorage.setItem(
+      'rcc_workspace_aggregate_target_v1:user-1',
+      JSON.stringify({ serverId: 'srv-1', sessionName: 'deck_alpha_brain' }),
+    );
+    seededSyncedPrefs.set('workspace_aggregate_v1', {
+      version: 1,
+      items: [
+        { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha Brain', project: 'Alpha', agentType: 'codex-sdk', addedAt: now },
+        { serverId: 'srv-1', sessionName: 'deck_gone_brain', serverName: 'Alpha Server', label: 'Gone Brain', project: 'Gone', agentType: 'codex-sdk', addedAt: now },
+      ],
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(shareReceiverProbe.listener).toBeTypeOf('function');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeDefined();
+    });
+
+    // Open Task Mode overlay
+    const taskModeBtn = await screen.findByTestId('desktop-task-mode-btn');
+    await act(async () => {
+      fireEvent.click(taskModeBtn);
+    });
+    expect(taskModeBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Receive share: online sessionMissing tab is disabled; confirming active tab closes Task Mode and uploads
+    const f = new File(['tm'], 'from-task-mode.txt', { type: 'text/plain' });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-task-mode', files: [f], text: 'task mode note' });
+    });
+
+    const goneTabId = `${encodeURIComponent('srv-1')}::${encodeURIComponent('deck_gone_brain')}`;
+    const alphaTabId = `${encodeURIComponent('srv-1')}::${encodeURIComponent('deck_alpha_brain')}`;
+    const goneBtn = (await screen.findByTestId(`share-target-workspace-tab-${goneTabId}`)) as HTMLButtonElement;
+    expect(goneBtn.disabled).toBe(true);
+    expect(goneBtn.textContent).toContain('workspace.session_missing');
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId(`share-target-workspace-tab-${alphaTabId}`));
+    });
+
+    await waitFor(() => {
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[0]?.[0]).toMatchObject({ serverId: 'srv-1', file: f });
+    expect(screen.getByTestId('desktop-task-mode-btn').getAttribute('aria-pressed')).toBe('false');
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
   });
 });

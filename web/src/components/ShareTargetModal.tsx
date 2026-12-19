@@ -5,7 +5,10 @@ import { FILE_TRANSFER_LIMITS } from '@shared/transport/file-transfer.js';
 import { WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID } from '@shared/workspace-aggregate.js';
 import type { SessionInfo } from '../types.js';
 import type { SharedPayload } from '../services/share-receiver.js';
-import type { ResolvedWorkspaceAggregateTab } from '../workspace-aggregate.js';
+import {
+  isWorkspaceAggregateTabUnavailableForShare,
+  type ResolvedWorkspaceAggregateTab,
+} from '../workspace-aggregate.js';
 import { formatLabel } from '../format-label.js';
 import { formatTransferBytes } from '../util/transfer-format.js';
 import { isNavigableMainSession } from '../session-list-merge.js';
@@ -25,6 +28,7 @@ export interface ShareTargetModalProps {
   workspaceTabs?: readonly ResolvedWorkspaceAggregateTab[];
   workspaceActive?: boolean;
   workspaceActiveTab?: { serverId: string; sessionName: string } | null;
+  workspaceFailedTarget?: { serverId: string; sessionName: string } | null;
   workspaceSelected?: boolean;
   onSelectWorkspace?: () => void;
   onSelectWorkspaceTab?: (tab: ResolvedWorkspaceAggregateTab) => void;
@@ -43,6 +47,7 @@ export function ShareTargetModal({
   workspaceTabs,
   workspaceActive = false,
   workspaceActiveTab = null,
+  workspaceFailedTarget = null,
   workspaceSelected = false,
   onSelectWorkspace,
   onSelectWorkspaceTab,
@@ -98,6 +103,9 @@ export function ShareTargetModal({
   };
 
   const hasUsableContent = payload.files.length > 0 || Boolean(payload.text && payload.text.trim());
+  const hasPayloadError = Boolean(payload.error);
+  // Workspace targets strictly fail closed on any error payload even if caption text or residual files exist.
+  const canSelectWorkspacePayload = hasUsableContent && !hasPayloadError;
 
   const errorMessage = useMemo(() => {
     if (!payload.error) return null;
@@ -365,7 +373,8 @@ export function ShareTargetModal({
                     && tab.serverId === workspaceActiveTab.serverId
                     && tab.sessionName === workspaceActiveTab.sessionName,
                   );
-                  const canSelect = hasUsableContent && !tab.serverMissing;
+                  const isUnavailable = isWorkspaceAggregateTabUnavailableForShare(tab, workspaceFailedTarget);
+                  const canSelect = canSelectWorkspacePayload && !isUnavailable;
                   const displayTitle = tab.displayLabel || tab.sessionName;
                   return (
                     <button
@@ -476,7 +485,9 @@ export function ShareTargetModal({
                         >
                           {tab.serverMissing
                             ? t('workspace.server_missing')
-                            : `${tab.project ? `${tab.project} · ` : ''}${tab.agentType}`}
+                            : isUnavailable
+                              ? t('workspace.session_missing')
+                              : `${tab.project ? `${tab.project} · ` : ''}${tab.agentType}`}
                         </div>
                       </div>
                       <span style={{ fontSize: 12, color: 'var(--light-info, #60a5fa)', flexShrink: 0 }}>
