@@ -95,19 +95,45 @@ bool BoundsMatchFocusedWindow(CGRect a, CGRect b) {
          std::fabs(a.size.height - b.size.height) <= 2.0;
 }
 
-bool QueryAxFocusedWindowHint(pid_t activePid, CGRect* outFrame, NSString** outTitle) {
+bool QueryAxFocusedWindowHint(pid_t activePid,
+                              std::chrono::steady_clock::time_point deadline,
+                              CGRect* outFrame,
+                              NSString** outTitle,
+                              bool* outTimedOut) {
   *outFrame = CGRectZero;
   if (outTitle) *outTitle = nil;
+  if (outTimedOut) *outTimedOut = false;
   if (activePid <= 0 || !AXIsProcessTrusted()) return false;
+  auto remHintTimeoutSec = [&]() -> float {
+    auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     deadline - std::chrono::steady_clock::now())
+                     .count();
+    if (remMs <= 0) return 0.0f;
+    return std::clamp(static_cast<float>(remMs) / 1000.0f, 0.01f, 0.05f);
+  };
+  float timeoutSec = remHintTimeoutSec();
+  if (timeoutSec <= 0.0f) {
+    if (outTimedOut) *outTimedOut = true;
+    return false;
+  }
   AXUIElementRef rawApp = AXUIElementCreateApplication(activePid);
   if (!rawApp) return false;
   id appObj = CFBridgingRelease(rawApp);
   AXUIElementRef appAx = (__bridge AXUIElementRef)appObj;
-  AXUIElementSetMessagingTimeout(appAx, 0.05f);
+  AXUIElementSetMessagingTimeout(appAx, timeoutSec);
   id focusedWin = CopyAxAttr(appAx, kAXFocusedWindowAttribute);
+  if (std::chrono::steady_clock::now() >= deadline) {
+    if (outTimedOut) *outTimedOut = true;
+    return false;
+  }
   if (!focusedWin) return false;
+  timeoutSec = remHintTimeoutSec();
+  if (timeoutSec <= 0.0f) {
+    if (outTimedOut) *outTimedOut = true;
+    return false;
+  }
   AXUIElementRef winAx = (__bridge AXUIElementRef)focusedWin;
-  AXUIElementSetMessagingTimeout(winAx, 0.05f);
+  AXUIElementSetMessagingTimeout(winAx, timeoutSec);
   NSArray* attrs = @[
     (__bridge id)kAXPositionAttribute,
     (__bridge id)kAXSizeAttribute,
@@ -116,6 +142,11 @@ bool QueryAxFocusedWindowHint(pid_t activePid, CGRect* outFrame, NSString** outT
   CFArrayRef rawVals = nullptr;
   AXError err = AXUIElementCopyMultipleAttributeValues(
       winAx, (__bridge CFArrayRef)attrs, 0, &rawVals);
+  if (std::chrono::steady_clock::now() >= deadline) {
+    if (rawVals) CFRelease(rawVals);
+    if (outTimedOut) *outTimedOut = true;
+    return false;
+  }
   if (err != kAXErrorSuccess || !rawVals) return false;
   NSArray* vals = CFBridgingRelease(rawVals);
   auto safeAt = [&](NSUInteger idx) -> id {
@@ -138,7 +169,67 @@ bool QueryAxFocusedWindowHint(pid_t activePid, CGRect* outFrame, NSString** outT
   return true;
 }
 
-bool QueryFrontWindowInfo(FrontWindowInfo* out) {
+bool WindowSelectionIsAmbiguous(NSArray* arr, pid_t activePid) {
+  if (activePid <= 0 || !arr || arr.count == 0) return false;
+  int interactiveCount = 0;
+  int normalCount = 0;
+  int elevatedCount = 0;
+  int nonInteractiveCount = 0;
+  bool firstSet = false;
+  bool firstIsNormal = false;
+  bool firstIsUniqueModal = false;
+  bool firstHasTitle = false;
+  bool anyNormalHasTitle = false;
+
+  for (NSDictionary* entry in arr) {
+    NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
+    if (!pidNum || pidNum.intValue != activePid) continue;
+    NSNumber* layer = entry[(id)kCGWindowLayer];
+    int lv = layer ? layer.intValue : -1;
+    if (lv < 0 || lv == 20 || lv == 24 || lv == 25) continue;
+    NSNumber* alpha = entry[(id)kCGWindowAlpha];
+    if (alpha && alpha.doubleValue <= 0.01) continue;
+    NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
+    CGRect bounds = CGRectZero;
+    if (!boundsDict ||
+        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+      continue;
+    }
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
+
+    if (!IsInteractiveAppWindowLayer(lv)) {
+      nonInteractiveCount++;
+      continue;
+    }
+    interactiveCount++;
+    NSString* cgTitle = SanitizeInlineText(entry[(id)kCGWindowName], 160);
+    bool hasTitle = cgTitle.length > 0;
+    if (!firstSet) {
+      firstSet = true;
+      firstIsNormal = (lv == 0);
+      firstIsUniqueModal = (lv == 8);
+      firstHasTitle = hasTitle;
+    }
+    if (lv == 0) {
+      normalCount++;
+      if (hasTitle) anyNormalHasTitle = true;
+    } else {
+      elevatedCount++;
+    }
+  }
+
+  if (interactiveCount == 0 && nonInteractiveCount == 0) return false;
+  if (nonInteractiveCount > 0) return true;
+  if (interactiveCount == 1) return false;
+  if (elevatedCount == 0 && firstIsNormal && (firstHasTitle || !anyNormalHasTitle)) return false;
+  if (elevatedCount == 1 && firstIsUniqueModal) return false;
+  return true;
+}
+
+bool QueryFrontWindowInfo(FrontWindowInfo* out,
+                          std::chrono::steady_clock::time_point deadline,
+                          bool* outTimedOut) {
+  if (outTimedOut) *outTimedOut = false;
   NSRunningApplication* activeApp = [NSWorkspace sharedWorkspace].frontmostApplication;
   if (!activeApp || activeApp.processIdentifier <= 0) return false;
   pid_t activePid = activeApp.processIdentifier;
@@ -149,20 +240,25 @@ bool QueryFrontWindowInfo(FrontWindowInfo* out) {
   out->window_id = 0;
   out->window_title = nil;
 
-  CGRect focusedRect = CGRectZero;
-  NSString* focusedTitle = nil;
-  BOOL hasFocusedRect = QueryAxFocusedWindowHint(activePid, &focusedRect, &focusedTitle);
-
+  // Always query CGWindowList first so normal and unique modal windows complete without AX IPC.
   CFArrayRef list = CGWindowListCopyWindowInfo(
       kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
       kCGNullWindowID);
   if (!list) {
-    if (hasFocusedRect && focusedTitle.length > 0) {
-      out->window_title = focusedTitle;
-    }
     return out->app_name.length > 0;
   }
   NSArray* arr = CFBridgingRelease(list);
+  BOOL hasFocusedRect = NO;
+  CGRect focusedRect = CGRectZero;
+  NSString* focusedTitle = nil;
+  if (WindowSelectionIsAmbiguous(arr, activePid)) {
+    bool axTimedOut = false;
+    hasFocusedRect = QueryAxFocusedWindowHint(activePid, deadline, &focusedRect, &focusedTitle, &axTimedOut);
+    if (axTimedOut) {
+      if (outTimedOut) *outTimedOut = true;
+      return false;
+    }
+  }
   if (hasFocusedRect) {
     NSDictionary* fallbackMatch = nil;
     for (NSDictionary* entry in arr) {
@@ -240,14 +336,17 @@ bool QueryFrontWindowInfo(FrontWindowInfo* out) {
   return out->app_name.length > 0;
 }
 
-pid_t ResolveTargetAppPid(NSString* targetApp, NSString** resolvedAppName) {
+pid_t ResolveTargetAppPid(NSString* targetApp,
+                          NSString** resolvedAppName,
+                          std::chrono::steady_clock::time_point deadline) {
   CFArrayRef list = CGWindowListCopyWindowInfo(
       kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
       kCGNullWindowID);
   NSArray* arr = list ? CFBridgingRelease(list) : @[];
   if (!targetApp.length) {
     FrontWindowInfo front;
-    if (QueryFrontWindowInfo(&front) && front.pid > 0) {
+    bool timedOut = false;
+    if (QueryFrontWindowInfo(&front, deadline, &timedOut) && front.pid > 0) {
       if (resolvedAppName) *resolvedAppName = front.app_name;
       return front.pid;
     }
@@ -383,18 +482,34 @@ void WriteJsonLine(NSDictionary* dict) {
   std::cout << out << "\n" << std::flush;
 }
 
-void HandleForeground(id reqId) {
+void HandleForeground(NSDictionary* req) {
+  id reqId = req[@"id"] ?: @(0);
+  int64_t timeoutMs = [req[@"timeoutMs"] respondsToSelector:@selector(longLongValue)]
+                          ? [req[@"timeoutMs"] longLongValue]
+                          : 5000;
+  if (timeoutMs <= 0) timeoutMs = 5000;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
   FrontWindowInfo front;
-  if (!QueryFrontWindowInfo(&front)) {
+  bool timedOut = false;
+  if (!QueryFrontWindowInfo(&front, deadline, &timedOut)) {
+    if (timedOut) {
+      WriteJsonLine(@{
+        @"id" : reqId,
+        @"ok" : @(false),
+        @"code" : @"deadline_exceeded",
+        @"timedOut" : @(true),
+      });
+      return;
+    }
     WriteJsonLine(@{
-      @"id" : reqId ?: @(0),
+      @"id" : reqId,
       @"ok" : @(true),
       @"found" : @(false),
     });
     return;
   }
   NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
-    @"id" : reqId ?: @(0),
+    @"id" : reqId,
     @"ok" : @(true),
     @"found" : @(true),
     @"app" : front.app_name ?: @"",
@@ -418,7 +533,7 @@ void HandleListApps(id reqId) {
   BOOL hasFrontWin = NO;
   for (NSDictionary* entry in arr) {
     NSNumber* layer = entry[(id)kCGWindowLayer];
-    if (!layer || layer.intValue != 0) continue;
+    if (!layer || !IsInteractiveAppWindowLayer(layer.intValue)) continue;
     NSNumber* alpha = entry[(id)kCGWindowAlpha];
     if (alpha && alpha.doubleValue <= 0.01) continue;
     NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
@@ -502,7 +617,13 @@ void HandleAxTree(
   }
   NSString* reqApp = [req[@"app"] isKindOfClass:[NSString class]] ? req[@"app"] : nil;
   NSString* resolvedApp = reqApp;
-  pid_t pid = ResolveTargetAppPid(reqApp, &resolvedApp);
+  int64_t timeoutMs = [req[@"timeoutMs"] respondsToSelector:@selector(longLongValue)]
+                          ? [req[@"timeoutMs"] longLongValue]
+                          : 5000;
+  if (timeoutMs <= 0) timeoutMs = 5000;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+
+  pid_t pid = ResolveTargetAppPid(reqApp, &resolvedApp, deadline);
   if (pid <= 0) {
     WriteJsonLine(@{
       @"id" : reqId,
@@ -520,11 +641,6 @@ void HandleAxTree(
                      ? [req[@"maxDepth"] intValue]
                      : kDefaultMaxDepth;
   maxDepth = std::clamp(maxDepth, 1, kMaxAllowedDepth);
-  int64_t timeoutMs = [req[@"timeoutMs"] respondsToSelector:@selector(longLongValue)]
-                          ? [req[@"timeoutMs"] longLongValue]
-                          : 5000;
-  if (timeoutMs <= 0) timeoutMs = 5000;
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 
   AXUIElementRef rawAppAx = AXUIElementCreateApplication(pid);
   if (!rawAppAx) {
@@ -628,6 +744,7 @@ void HandleAxTree(
   }
 
   NSMutableArray* capturedEls = [NSMutableArray array];
+  NSMutableArray* skippedChildrenEls = [NSMutableArray array];
   NSMutableArray<NSString*>* nodeLines = [NSMutableArray array];
   size_t totalLineBytes = 0;
   size_t omittedCount = 0;
@@ -671,7 +788,8 @@ void HandleAxTree(
     int depth = queueDepths[qIdx].intValue;
     qIdx++;
 
-    BOOL skipChildrenFetch = (static_cast<int>(capturedEls.count) + 1 +
+    BOOL skipChildrenFetch = (depth >= maxDepth) ||
+                             (static_cast<int>(capturedEls.count) + 1 +
                               static_cast<int>(queueEls.count - qIdx)) >= maxNodes;
     AXUIElementRef el = (__bridge AXUIElementRef)elObj;
     AXUIElementSetMessagingTimeout(el, remTimeoutSec());
@@ -760,8 +878,11 @@ void HandleAxTree(
     [capturedEls addObject:elObj];
     [nodeLines addObject:line];
     totalLineBytes += lineBytes;
+    if (skipChildrenFetch) {
+      [skippedChildrenEls addObject:elObj];
+    }
 
-    if ([childrenVal isKindOfClass:[NSArray class]]) {
+    if (!skipChildrenFetch && [childrenVal isKindOfClass:[NSArray class]]) {
       NSArray* children = (NSArray*)childrenVal;
       if (depth >= maxDepth) {
         omittedCount += children.count;
@@ -773,6 +894,27 @@ void HandleAxTree(
             [queueDepths addObject:@(depth + 1)];
           }
         }
+      }
+    }
+  }
+
+  if (!timedOut && omittedCount == 0 && skippedChildrenEls.count > 0) {
+    for (id skippedObj in skippedChildrenEls) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        timedOut = YES;
+        break;
+      }
+      AXUIElementRef sel = (__bridge AXUIElementRef)skippedObj;
+      AXUIElementSetMessagingTimeout(sel, remTimeoutSec());
+      CFIndex childCount = 0;
+      AXError cntErr = AXUIElementGetAttributeValueCount(sel, kAXChildrenAttribute, &childCount);
+      if (std::chrono::steady_clock::now() >= deadline) {
+        timedOut = YES;
+        break;
+      }
+      if (cntErr == kAXErrorSuccess && childCount > 0) {
+        omittedCount += static_cast<size_t>(childCount);
+        break;
       }
     }
   }
@@ -817,11 +959,14 @@ void HandleAxTree(
 
   if (!winTitle.length) {
     FrontWindowInfo front;
-    if (QueryFrontWindowInfo(&front) && front.pid == pid && front.window_title.length > 0) {
+    bool frontTimedOut = false;
+    if (QueryFrontWindowInfo(&front, deadline, &frontTimedOut) && front.pid == pid &&
+        front.window_title.length > 0) {
       winTitle = front.window_title;
     }
   }
 
+  NSString* resolvedBundleId = BundleIdForPid(pid);
   NSMutableArray<NSString*>* outputLines = [NSMutableArray array];
   [outputLines addObject:[NSString stringWithFormat:@"App: %@ (pid %d)", resolvedApp ?: @"Unknown", pid]];
   if (winTitle.length > 0) {
@@ -845,6 +990,7 @@ void HandleAxTree(
     @"count" : @(capturedEls.count),
     @"text" : [outputLines componentsJoinedByString:@"\n"],
   }];
+  if (resolvedBundleId.length > 0) resp[@"appId"] = resolvedBundleId;
   if (winTitle.length > 0) resp[@"windowTitle"] = winTitle;
   WriteJsonLine(resp);
 }
@@ -1088,7 +1234,7 @@ int CuServerMain(int argc, char* argv[]) {
       NSDictionary* req = (NSDictionary*)parsed;
       NSString* op = [req[@"op"] isKindOfClass:[NSString class]] ? req[@"op"] : @"";
       if ([op isEqualToString:@"foreground"]) {
-        HandleForeground(req[@"id"]);
+        HandleForeground(req);
       } else if ([op isEqualToString:@"list_apps"]) {
         HandleListApps(req[@"id"]);
       } else if ([op isEqualToString:@"ax_tree"]) {
