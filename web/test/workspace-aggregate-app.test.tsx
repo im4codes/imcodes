@@ -4924,6 +4924,13 @@ describe('App Workspace Aggregate integration', () => {
         sessionName: 'deck_alpha_brain',
       });
 
+      // Clicking Workspace AGAIN while hydration is still pending MUST NOT overwrite lastTarget with srv-2:deck_beta_brain.
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+      });
+
       releasePref();
       await waitFor(() => {
         expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
@@ -4933,6 +4940,91 @@ describe('App Workspace Aggregate integration', () => {
         sessionName: 'deck_alpha_brain',
       });
       expect(now).toBeGreaterThan(0);
+    }, 20_000);
+
+    it('does not overwrite lastTarget on repeated Workspace clicks while shared discovery is still pending', async () => {
+      const now = Date.now();
+      let releaseShares!: () => void;
+      const sharesGate = new Promise<void>((resolve) => { releaseShares = resolve; });
+      sharedEntriesState.length = 0;
+      sharedEntriesState.push({
+        id: 'share-entry-b',
+        ownerId: 'owner-2',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        target: { kind: 'main', sessionName: 'deck_shared_b' },
+        targetLabel: 'Shared B',
+        status: 'active',
+        role: 'participant',
+        createdAt: now,
+        updatedAt: now,
+      });
+      serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+        v: {
+          version: 1,
+          items: [
+            { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', isSharedIn: true, addedAt: 1 },
+            { serverId: 'srv-2', sessionName: 'deck_beta_brain', serverName: 'mini', label: 'Beta', project: 'beta', agentType: 'codex-sdk', addedAt: 2 },
+          ],
+        },
+        t: now,
+      }));
+      const baseFetch = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/api/shares')) {
+          await sharesGate;
+        }
+        return baseFetch(input, init);
+      });
+      const {
+        readWorkspaceAggregateLastTarget,
+        writeWorkspaceAggregateLastTarget,
+      } = await import('../src/workspace-aggregate.js');
+      const { readServerSession } = await import('../src/server-tab-state.js');
+      writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-shared', sessionName: 'deck_shared_b' });
+      localStorage.setItem('rcc_server', 'srv-2');
+      localStorage.setItem('rcc_session', 'deck_beta_brain');
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+      });
+      // Explicitly select Beta on srv-2 so single-server memory is recorded as deck_beta_brain.
+      fireEvent.click(screen.getByRole('tab', { name: /Beta/i }));
+      await waitFor(() => {
+        expect(readServerSession('srv-2')).toBe('deck_beta_brain');
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace-count').textContent).toBe('2');
+      });
+
+      // Click Workspace twice while /api/shares discovery is still blocked.
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      });
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-shared',
+        sessionName: 'deck_shared_b',
+      });
+      fireEvent.click(screen.getByTestId('server-icon-workspace'));
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-shared',
+        sessionName: 'deck_shared_b',
+      });
+
+      // Release /api/shares -> must restore deck_shared_b and leave srv-2 memory as deck_beta_brain.
+      releaseShares();
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+      });
+      expect(readWorkspaceAggregateLastTarget('user-ws-1')).toEqual({
+        serverId: 'srv-shared',
+        sessionName: 'deck_shared_b',
+      });
+      expect(readServerSession('srv-2')).toBe('deck_beta_brain');
     }, 20_000);
   });
 });

@@ -20448,11 +20448,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const currentMatched = curServer && curSession
       ? tabs.find((t) => t.serverId === curServer && t.sessionName === curSession && !t.serverMissing)
       : undefined;
-    // When returning from a single server / dashboard / task mode, NEVER let
-    // the single server's active session overwrite the Workspace's own saved
-    // tab memory. Only when already inside Workspace do we keep the currently
-    // displayed Workspace tab on a repeated click.
-    if (wasAggregateView && currentMatched) {
+    // When returning from a single server / dashboard / task mode, OR while an
+    // earlier Workspace restore/selection is still pending (hydration, discovery,
+    // cross-server switch, or shared open in flight), NEVER let a still-visible
+    // single-server session overwrite the Workspace's own saved tab memory.
+    if (
+      wasAggregateView
+      && (pendingAggregateTargetRef.current !== null || workspaceOpenInFlightRef.current !== null)
+    ) {
+      return;
+    }
+    const hasPendingRestoreIntent = Boolean(
+      !workspaceAggregateHydratedRef.current
+      || pendingWorkspaceDiscoveryTargetRef.current !== null
+      || (wasAggregateView && restoredAggregateScopeRef.current !== serverPreferenceScopeRef.current),
+    );
+    if (wasAggregateView && currentMatched && !hasPendingRestoreIntent) {
       setPendingWorkspaceDiscoveryTarget(null);
       setRememberedAggregateTarget({ serverId: currentMatched.serverId, sessionName: currentMatched.sessionName });
       return;
