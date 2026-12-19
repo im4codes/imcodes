@@ -20559,7 +20559,8 @@ export class WsBridge {
       || !this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN
       || this.remoteDesktopAuthorityReadyGeneration !== this.daemonGeneration
       || !this.hasDaemonCapability(REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY)) return false;
-    if (parsed.value.type === REMOTE_DESKTOP_CONSENT_MSG.REQUEST) {
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && parsed.value.type === REMOTE_DESKTOP_CONSENT_MSG.REQUEST) {
       const delivered = this.remoteDesktopNodeContextDelivered;
       if (this.controlledNodeHeartbeatAckedGeneration !== this.daemonGeneration
         || !delivered

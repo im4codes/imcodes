@@ -729,6 +729,24 @@ describe('WsBridge', () => {
     expect(daemon.sentStrings.map((value) => JSON.parse(value))).toEqual([message]);
     expect(internals.trySendRemoteDesktopConsent({ ...command, daemonGeneration: 3 })).toBe(false);
     expect(daemon.sent).toHaveLength(1);
+
+    // Non-controlled (FULL) node with local consent capability and ready authority retains prior REQUEST behavior.
+    const fullInternals = internals as unknown as {
+      daemonNodeRole: 'controlled' | 'full';
+      daemonP2pWorkflowCapabilities: { capabilities: string[]; updatedAt: number; daemonId: string; helloEpoch: number } | null;
+    };
+    daemon.sent.length = 0;
+    fullInternals.daemonNodeRole = 'full';
+    fullInternals.daemonP2pWorkflowCapabilities = {
+      capabilities: [REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY],
+      updatedAt: Date.now(),
+      daemonId: 'd-full-1',
+      helloEpoch: 1,
+    };
+    internals.controlledNodeHeartbeatAckedGeneration = 0;
+    internals.remoteDesktopNodeContextDelivered = null;
+    expect(internals.trySendRemoteDesktopConsent(command)).toBe(true);
+    expect(daemon.sentStrings.map((value) => JSON.parse(value))).toEqual([message]);
   });
 
   describe('daemon auth', () => {

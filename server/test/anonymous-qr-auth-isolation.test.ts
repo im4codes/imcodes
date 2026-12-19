@@ -11,8 +11,8 @@ import {
   parseQrAuthPayload,
 } from '../../shared/anonymous-qr-auth.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
-import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
-import { REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY } from '../../shared/remote-desktop-access.js';
+import { REMOTE_DESKTOP_ACCESS_MODE, REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
+import { REMOTE_DESKTOP_CONSENT_MSG, REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY } from '../../shared/remote-desktop-access.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import { sha256Hex } from '../src/security/crypto.js';
@@ -293,6 +293,38 @@ describe('Shared QR payload helpers & WsBridge unclaimed isolation', () => {
     const postClaimBrowser = new MockWs();
     bridge.handleBrowserConnection(postClaimBrowser as never, 'claimed-owner-user', db);
     expect(postClaimBrowser.closed).toBe(false);
+
+    // Post-claim FULL node with local consent capability and ready authority must still dispatch REQUEST
+    // without requiring CONTROLLED-only heartbeat_ack / node_context.current delivery.
+    const fullGeneration = bridge.daemonConnectionGeneration();
+    const consentRequest = {
+      type: REMOTE_DESKTOP_CONSENT_MSG.REQUEST,
+      approvalId: 'approval-00000000-0000-4000-8000-000000000099',
+      hostId: 'host-00000000-0000-4000-8000-000000000099',
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      requesterLabel: 'Remote guest',
+      createdAt: 1_800_000_000_000,
+      deadlineAt: 1_800_000_030_000,
+      daemonGeneration: fullGeneration,
+    };
+    const internals = bridge as unknown as {
+      remoteDesktopAuthorityReadyGeneration: number | null;
+      remoteDesktopNodeContextDelivered: unknown;
+      controlledNodeHeartbeatAckedGeneration: number;
+      trySendRemoteDesktopConsent(command: {
+        executionServerId: string;
+        daemonGeneration: number;
+        message: typeof consentRequest;
+      }): boolean;
+    };
+    expect(internals.remoteDesktopAuthorityReadyGeneration).toBe(fullGeneration);
+    expect(internals.remoteDesktopNodeContextDelivered).toBeNull();
+    expect(internals.trySendRemoteDesktopConsent({
+      executionServerId: serverId,
+      daemonGeneration: fullGeneration,
+      message: consentRequest,
+    })).toBe(true);
+    expect(daemonWs.parsedMessages()).toContainEqual(consentRequest);
   });
 
   it('reconciles mid-handshake claim transitions deterministically without stale unclaimed snapshot overwrite', async () => {
