@@ -1,5 +1,5 @@
 import type { JSX } from 'preact';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   REMOTE_DESKTOP_ACCESS_LIMITS,
@@ -211,6 +211,15 @@ export function RemoteDesktopGuestAccess({
   const alive = useRef(true);
   const attemptSeq = useRef(0);
   const scopeEpochRef = useRef(0);
+  const identityEpochRef = useRef(0);
+  const remoteScopeSeqRef = useRef(0);
+  const inFlightScopeProbeRef = useRef<{
+    api: RemoteDesktopAccessApi;
+    queryKey: string;
+    seq: number;
+    promise: Promise<{ userId: string | null; serverUrl: string | null }>;
+  } | null>(null);
+  const activeAttemptTargetScopeKeyRef = useRef<string | null>(null);
   const prevScopeKeyRef = useRef<string | null>(null);
   const prevScopeReadyRef = useRef(false);
   const aliasAutoFilledForRef = useRef<string | null>(null);
@@ -222,6 +231,15 @@ export function RemoteDesktopGuestAccess({
   const effectiveServerUrl = serverUrl !== undefined ? serverUrl : fallbackServerUrl;
   const baseServerUrl = effectiveServerUrl ?? getApiBaseUrl();
   const remoteScopeQueryKey = `${baseServerUrl ?? ''}\u0000${authProbeEpoch}`;
+  const identityKey = `${accountUserId === undefined ? 'auto' : `prop:${accountUserId?.trim() || 'anon'}`}\u0000${baseServerUrl ?? ''}\u0000${expectedAuthUserId ?? ''}\u0000${authProbeEpoch}`;
+  const prevIdentityKeyRef = useRef(identityKey);
+  if (prevIdentityKeyRef.current !== identityKey) {
+    prevIdentityKeyRef.current = identityKey;
+    identityEpochRef.current += 1;
+    remoteScopeSeqRef.current += 1;
+    inFlightScopeProbeRef.current = null;
+    activeAttemptTargetScopeKeyRef.current = null;
+  }
   const remoteScopeQueryKeyRef = useRef(remoteScopeQueryKey);
   remoteScopeQueryKeyRef.current = remoteScopeQueryKey;
   const needsRemoteScopeProbe = accountUserId === undefined
@@ -229,6 +247,8 @@ export function RemoteDesktopGuestAccess({
     && typeof api.resolveAccountScope === 'function';
   const hasMatchingRemoteScope = resolvedRemoteScope?.queryKey === remoteScopeQueryKey;
   const scopeReady = !needsRemoteScopeProbe || hasMatchingRemoteScope;
+  const scopeReadyRef = useRef(scopeReady);
+  scopeReadyRef.current = scopeReady;
   const effectiveUserId = accountUserId !== undefined
     ? (accountUserId?.trim() || null)
     : (expectedAuthUserId ?? (hasMatchingRemoteScope ? resolvedRemoteScope.userId : null));
@@ -244,6 +264,65 @@ export function RemoteDesktopGuestAccess({
   const storageScopeRef = useRef(storageScope);
   storageScopeRef.current = storageScope;
   const isScopeVisible = scopeReady && loadedScopeKey === scopeKey;
+
+  const resolveLiveRemoteScope = useCallback(async (
+    queryKey: string,
+    options?: { force?: boolean },
+  ): Promise<{ seq: number; userId: string | null; serverUrl: string | null; stale: boolean }> => {
+    if (typeof api.resolveAccountScope !== 'function') {
+      return { seq: remoteScopeSeqRef.current, userId: null, serverUrl: null, stale: true };
+    }
+    const existing = inFlightScopeProbeRef.current;
+    if (!options?.force && existing && existing.api === api && existing.queryKey === queryKey) {
+      const result = await existing.promise;
+      return {
+        seq: existing.seq,
+        ...result,
+        stale: existing.seq !== remoteScopeSeqRef.current || remoteScopeQueryKeyRef.current !== queryKey,
+      };
+    }
+    const seq = ++remoteScopeSeqRef.current;
+    let rawPromise: Promise<{ userId?: string | null; serverUrl?: string | null } | null>;
+    try {
+      rawPromise = Promise.resolve(api.resolveAccountScope!());
+    } catch {
+      rawPromise = Promise.resolve(null);
+    }
+    const promise = rawPromise
+      .then((liveScope) => ({
+        userId: liveScope?.userId?.trim() ? liveScope.userId.trim() : null,
+        serverUrl: liveScope?.serverUrl?.trim() ? liveScope.serverUrl.trim() : null,
+      }))
+      .catch(() => ({ userId: null, serverUrl: null }))
+      .finally(() => {
+        if (inFlightScopeProbeRef.current?.seq === seq) {
+          inFlightScopeProbeRef.current = null;
+        }
+      });
+    inFlightScopeProbeRef.current = { api, queryKey, seq, promise };
+    const result = await promise;
+    return {
+      seq,
+      ...result,
+      stale: seq !== remoteScopeSeqRef.current || remoteScopeQueryKeyRef.current !== queryKey,
+    };
+  }, [api]);
+
+  const publishResolvedRemoteScope = useCallback((
+    queryKey: string,
+    seq: number,
+    resolved: { userId: string | null; serverUrl: string | null },
+  ): boolean => {
+    if (!alive.current || remoteScopeQueryKeyRef.current !== queryKey || seq !== remoteScopeSeqRef.current) {
+      return false;
+    }
+    setResolvedRemoteScope({
+      queryKey,
+      userId: resolved.userId,
+      serverUrl: resolved.serverUrl,
+    });
+    return true;
+  }, []);
 
   const isCurrentAttempt = (seq: number) => alive.current && attemptSeq.current === seq;
 
@@ -450,21 +529,28 @@ export function RemoteDesktopGuestAccess({
       return;
     }
     const targetNodeId = publicNodeId;
-    const opEpoch = scopeEpochRef.current;
+    const opIdentityEpoch = identityEpochRef.current;
     const opQueryKey = remoteScopeQueryKey;
+    const opScopeEpoch = scopeEpochRef.current;
+    const opWasScopeVisible = isScopeVisible;
     let opScope = storageScopeRef.current;
     setAliasError(null);
     setError(null);
-    if (!scopeReady && typeof api.resolveAccountScope === 'function') {
-      const liveScope = await api.resolveAccountScope().catch(() => null);
-      if (!alive.current || scopeEpochRef.current !== opEpoch || remoteScopeQueryKeyRef.current !== opQueryKey) return;
-      const resolvedUserId = liveScope?.userId?.trim() ? liveScope.userId.trim() : null;
-      const resolvedServerUrl = effectiveServerUrl ?? (liveScope?.serverUrl?.trim() ? liveScope.serverUrl.trim() : null);
-      opScope = { serverUrl: resolvedServerUrl ?? baseServerUrl, userId: resolvedUserId };
-      setResolvedRemoteScope({
-        queryKey: opQueryKey,
-        userId: resolvedUserId,
-        serverUrl: resolvedServerUrl,
+    if (!scopeReadyRef.current && needsRemoteScopeProbe && typeof api.resolveAccountScope === 'function') {
+      const probe = await resolveLiveRemoteScope(opQueryKey);
+      if (
+        !alive.current
+        || identityEpochRef.current !== opIdentityEpoch
+        || remoteScopeQueryKeyRef.current !== opQueryKey
+        || probe.stale
+      ) {
+        return;
+      }
+      const resolvedServerUrl = effectiveServerUrl ?? probe.serverUrl;
+      opScope = { serverUrl: resolvedServerUrl ?? baseServerUrl, userId: probe.userId };
+      publishResolvedRemoteScope(opQueryKey, probe.seq, {
+        userId: probe.userId,
+        serverUrl: probe.serverUrl,
       });
     }
     const opScopeKey = `${opScope.serverUrl ?? ''}\u0000${opScope.userId?.trim() || 'anon'}`;
@@ -475,20 +561,20 @@ export function RemoteDesktopGuestAccess({
     if (scopeKeyRef.current === opScopeKey) {
       setLocalBookmarks(updated);
     }
-    const matchingServer = (isScopeVisible ? serverSavedDevices : []).find((item) => item.publicNodeId === targetNodeId);
+    const matchingServer = (opWasScopeVisible ? serverSavedDevices : []).find((item) => item.publicNodeId === targetNodeId);
     if (matchingServer && typeof api.renameSavedDevice === 'function') {
       try {
         const renamed = await api.renameSavedDevice(matchingServer.id, normalized.value);
-        if (!alive.current || scopeEpochRef.current !== opEpoch) return;
+        if (!alive.current || scopeEpochRef.current !== opScopeEpoch) return;
         setServerSavedDevices((prev) => prev.map((item) => (item.id === renamed.id ? renamed : item)));
       } catch {
-        if (alive.current && scopeEpochRef.current === opEpoch) {
+        if (alive.current && scopeEpochRef.current === opScopeEpoch) {
           setError(t('remote_desktop.guest.rename_error'));
         }
         return;
       }
     }
-    if (alive.current && scopeEpochRef.current === opEpoch) {
+    if (alive.current && identityEpochRef.current === opIdentityEpoch) {
       setBookmarkNotice(t('remote_desktop.guest.bookmark_saved'));
     }
   };
@@ -665,6 +751,10 @@ export function RemoteDesktopGuestAccess({
     setExpectedAuthUserId(getExpectedUserId());
     return subscribeAuthIdentityChange(() => {
       loginUserIdRef.current = null;
+      identityEpochRef.current += 1;
+      remoteScopeSeqRef.current += 1;
+      inFlightScopeProbeRef.current = null;
+      activeAttemptTargetScopeKeyRef.current = null;
       setExpectedAuthUserId(getExpectedUserId());
       setResolvedRemoteScope(null);
       setAuthProbeEpoch((prev) => prev + 1);
@@ -688,23 +778,12 @@ export function RemoteDesktopGuestAccess({
     if (!needsRemoteScopeProbe || typeof api.resolveAccountScope !== 'function') return;
     let active = true;
     const queryKey = remoteScopeQueryKey;
-    void api.resolveAccountScope().then((liveScope) => {
-      if (!active || !alive.current) return;
-      setResolvedRemoteScope({
-        queryKey,
-        userId: liveScope?.userId?.trim() ? liveScope.userId.trim() : null,
-        serverUrl: liveScope?.serverUrl?.trim() ? liveScope.serverUrl.trim() : null,
-      });
-    }).catch(() => {
-      if (!active || !alive.current) return;
-      setResolvedRemoteScope({
-        queryKey,
-        userId: null,
-        serverUrl: null,
-      });
+    void resolveLiveRemoteScope(queryKey).then((probe) => {
+      if (!active || !alive.current || probe.stale) return;
+      publishResolvedRemoteScope(queryKey, probe.seq, probe);
     });
     return () => { active = false; };
-  }, [api, needsRemoteScopeProbe, remoteScopeQueryKey]);
+  }, [api, needsRemoteScopeProbe, remoteScopeQueryKey, resolveLiveRemoteScope, publishResolvedRemoteScope]);
 
   useEffect(() => {
     const myEpoch = ++scopeEpochRef.current;
@@ -714,18 +793,28 @@ export function RemoteDesktopGuestAccess({
     prevScopeKeyRef.current = scopeKey;
     prevScopeReadyRef.current = scopeReady;
 
+    const isPromotingCurrentAttempt = transitioned
+      && activeAttemptTargetScopeKeyRef.current !== null
+      && activeAttemptTargetScopeKeyRef.current === scopeKey;
+    if (isPromotingCurrentAttempt) {
+      activeAttemptTargetScopeKeyRef.current = null;
+    }
+
     setServerSavedDevices([]);
     setLocalBookmarks([]);
     setConnectHistory([]);
     setLoadedScopeKey(null);
-    setEditingNodeId(null);
-    setEditingName('');
-    setEditingBusy(false);
-    setBookmarkNotice(null);
-    setAliasError(null);
+    if (transitioned || !scopeReady) {
+      setEditingNodeId(null);
+      setEditingName('');
+      setEditingBusy(false);
+      setBookmarkNotice(null);
+      setAliasError(null);
+    }
 
-    if (transitioned) {
+    if (transitioned && !isPromotingCurrentAttempt) {
       attemptSeq.current += 1;
+      activeAttemptTargetScopeKeyRef.current = null;
       session.current?.stop(REMOTE_DESKTOP_STOP_ORIGIN.GUEST_RETRY);
       session.current = null;
       saveReady.current = null;
@@ -782,6 +871,9 @@ export function RemoteDesktopGuestAccess({
     setError(null);
     const targetLabel = publicNodeId;
     const opQueryKey = remoteScopeQueryKey;
+    const previousScopeKey = scopeKeyRef.current;
+    const wasAliasAutoFilled = aliasAutoFilledForRef.current !== null;
+    let attemptAlias = alias;
     const isPasswordBlank = password.length === 0;
     try {
       const serverScopeUrl = effectiveServerUrl ?? getApiBaseUrl();
@@ -791,15 +883,23 @@ export function RemoteDesktopGuestAccess({
       let resolvedScopeServerUrl: string | null | undefined = serverScopeUrl;
       if (scopedUserId === null) {
         if (api.resolveAccountScope) {
-          const liveScope = await api.resolveAccountScope().catch(() => null);
-          if (!isCurrentAttempt(seq)) return;
-          scopedUserId = liveScope?.userId?.trim() ? liveScope.userId.trim() : null;
-          if (!effectiveServerUrl && liveScope?.serverUrl) resolvedScopeServerUrl = liveScope.serverUrl;
-          if (accountUserId === undefined && remoteScopeQueryKeyRef.current === opQueryKey) {
-            setResolvedRemoteScope({
-              queryKey: opQueryKey,
-              userId: scopedUserId,
-              serverUrl: !effectiveServerUrl && liveScope?.serverUrl ? liveScope.serverUrl : null,
+          const probe = await resolveLiveRemoteScope(opQueryKey, { force: true });
+          if (!isCurrentAttempt(seq) || probe.stale) return;
+          scopedUserId = probe.userId;
+          if (!effectiveServerUrl && probe.serverUrl) resolvedScopeServerUrl = probe.serverUrl;
+          const resolvedTargetScopeKey = `${resolvedScopeServerUrl ?? ''}\u0000${scopedUserId ?? 'anon'}`;
+          if (
+            wasAliasAutoFilled
+            && previousScopeKey !== resolvedTargetScopeKey
+            && !previousScopeKey.endsWith('\u0000anon')
+          ) {
+            attemptAlias = '';
+          }
+          if (accountUserId === undefined && !probe.stale) {
+            activeAttemptTargetScopeKeyRef.current = resolvedTargetScopeKey;
+            publishResolvedRemoteScope(opQueryKey, probe.seq, {
+              userId: probe.userId,
+              serverUrl: !effectiveServerUrl ? probe.serverUrl : null,
             });
           }
         } else if (loginUserIdRef.current) {
@@ -810,6 +910,7 @@ export function RemoteDesktopGuestAccess({
         serverUrl: resolvedScopeServerUrl,
         userId: scopedUserId,
       };
+      const expectedHistoryScopeKey = `${resolvedScopeServerUrl ?? ''}\u0000${scopedUserId ?? 'anon'}`;
       sessionKeyScopeRef.current = scopedUserId ? keyScope : null;
       const browserKey = await getOrCreateRemoteDesktopSessionBrowserKey(targetLabel, keyScope);
       if (!isCurrentAttempt(seq)) return;
@@ -825,9 +926,9 @@ export function RemoteDesktopGuestAccess({
       if (result.status !== 'ready') {
         if (result.status === 'auth_required') replacePublicNodeIdHistoryState(targetLabel, standalone);
         if (result.status === 'device_offline') {
-          recordHistoryOutcome(keyScope, targetLabel, isPasswordBlank ? 'consent' : 'password', 'device_offline', alias);
+          recordHistoryOutcome(keyScope, targetLabel, isPasswordBlank ? 'consent' : 'password', 'device_offline', attemptAlias, expectedHistoryScopeKey);
         } else if (result.status === 'unavailable') {
-          recordHistoryOutcome(keyScope, targetLabel, isPasswordBlank ? 'consent' : 'password', 'unavailable', alias);
+          recordHistoryOutcome(keyScope, targetLabel, isPasswordBlank ? 'consent' : 'password', 'unavailable', attemptAlias, expectedHistoryScopeKey);
         }
         setState(result.status === 'auth_required'
           ? 'auth_required'
@@ -843,7 +944,7 @@ export function RemoteDesktopGuestAccess({
       await startReady(result, targetLabel, seq, {
         scope: keyScope,
         mode: isPasswordBlank ? 'consent' : 'password',
-        name: alias,
+        name: attemptAlias,
       });
     } catch (reason) {
       if (!isCurrentAttempt(seq)) return;
@@ -853,7 +954,7 @@ export function RemoteDesktopGuestAccess({
         targetLabel,
         isPasswordBlank ? 'consent' : 'password',
         'unavailable',
-        alias,
+        attemptAlias,
       );
       setError(mapRemoteDesktopApiError(reason));
       setState(isPasswordBlank ? 'unavailable' : 'password_unavailable');
@@ -862,6 +963,7 @@ export function RemoteDesktopGuestAccess({
 
   const retryOrReset = () => {
     attemptSeq.current += 1;
+    activeAttemptTargetScopeKeyRef.current = null;
     session.current?.stop(REMOTE_DESKTOP_STOP_ORIGIN.GUEST_RETRY);
     session.current = null;
     setStream(null);
@@ -927,6 +1029,7 @@ export function RemoteDesktopGuestAccess({
   }
 
   const handleExit = () => {
+    activeAttemptTargetScopeKeyRef.current = null;
     void clearRemoteDesktopSessionBrowserKey(publicNodeId, sessionKeyScopeRef.current ?? undefined);
     onExit();
   };

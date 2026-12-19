@@ -1091,7 +1091,9 @@ describe('RemoteDesktopGuestAccess', () => {
     expect(screen.queryByText('Alpha-Local')).toBeNull();
     viewB.unmount();
 
-    // Fast bookmark save before mount resolveAccountScope settles still writes to resolved user-a bucket.
+    // Fast bookmark save(s) before mount resolveAccountScope settles share ONE in-flight probe,
+    // write one deduplicated entry to resolved :user-a (0 in :anon), and keep bookmark_saved notice.
+    localStorage.clear();
     let resolveDelayed!: (value: { userId: string | null; serverUrl: string | null }) => void;
     const delayedScope = vi.fn(() => new Promise<{ userId: string | null; serverUrl: string | null }>((resolve) => {
       resolveDelayed = resolve;
@@ -1106,11 +1108,18 @@ describe('RemoteDesktopGuestAccess', () => {
     fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '6123456789' } });
     fireEvent.input(screen.getByLabelText(/alias_label/), { target: { value: 'Fast-Save' } });
     fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.bookmark_save' }));
-    await waitFor(() => expect(delayedScope.mock.calls.length).toBeGreaterThanOrEqual(2));
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.bookmark_save' }));
+    expect(delayedScope).toHaveBeenCalledTimes(1);
     resolveDelayed({ userId: 'user-a', serverUrl: 'https://srv.example' });
     expect(await screen.findByText('Fast-Save')).toBeTruthy();
-    const fastKeys = Object.keys(localStorage).filter((k) => k.startsWith('imcodes_rd_saved_bookmarks_v1:') && k.endsWith(':anon'));
-    expect(fastKeys).toHaveLength(0);
+    expect(await screen.findByText('remote_desktop.guest.bookmark_saved')).toBeTruthy();
+    expect(listSavedFast).toHaveBeenCalledTimes(1);
+    const fastAnonKeys = Object.keys(localStorage).filter((k) => k.startsWith('imcodes_rd_saved_bookmarks_v1:') && k.endsWith(':anon'));
+    expect(fastAnonKeys).toHaveLength(0);
+    const fastAKey = `imcodes_rd_saved_bookmarks_v1:${encodeURIComponent('https://srv.example')}:user-a`;
+    const fastAEntries = JSON.parse(localStorage.getItem(fastAKey) ?? '[]') as Array<{ publicNodeId: string; name: string }>;
+    expect(fastAEntries).toHaveLength(1);
+    expect(fastAEntries[0]).toMatchObject({ publicNodeId: '6123456789', name: 'Fast-Save' });
     viewFast.unmount();
 
     // Truly anonymous or failed scope probe still connects cleanly without calling listSavedDevices.
@@ -1130,6 +1139,100 @@ describe('RemoteDesktopGuestAccess', () => {
     fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
     expect(await screen.findByText('remote_desktop.guest.state_device_offline')).toBeTruthy();
     expect(listSavedAnon).not.toHaveBeenCalled();
+  });
+
+  it('ignores stale mount scope resolution arriving after a newer forced probe and preserves connect attempts promoting scope', async () => {
+    // (1) Stale mount probe resolving A AFTER newer forced submit probe resolves B must NOT leak Private-A into B.
+    localStorage.setItem(
+      `imcodes_rd_saved_bookmarks_v1:${encodeURIComponent('https://srv.example')}:user-a`,
+      JSON.stringify([{ publicNodeId: '4668926325', name: 'Private-A', savedAt: 1000, updatedAt: 1000 }]),
+    );
+    let resolveMountA!: (v: { userId: string | null; serverUrl: string | null }) => void;
+    let resolveSubmitB!: (v: { userId: string | null; serverUrl: string | null }) => void;
+    const staleRaceScope = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveMountA = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSubmitB = resolve; }));
+    const staleRaceRequest = vi.fn(async () => ({ status: 'device_offline' as const }));
+    const staleRaceList = vi.fn(async () => []);
+    const raceView = render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{
+          resolveAccountScope: staleRaceScope,
+          listSavedDevices: staleRaceList,
+          requestAttendedAccess: staleRaceRequest,
+        } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(staleRaceScope).toHaveBeenCalledTimes(2));
+
+    // Newer B resolves first, then older mount A resolves late.
+    resolveSubmitB({ userId: 'user-b', serverUrl: 'https://srv.example' });
+    expect(await screen.findByText('remote_desktop.guest.state_device_offline')).toBeTruthy();
+    resolveMountA({ userId: 'user-a', serverUrl: 'https://srv.example' });
+    await Promise.resolve();
+    await Promise.resolve();
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.try_again' }));
+    await waitFor(() => expect(staleRaceList).toHaveBeenCalled());
+    expect(screen.queryByText('Private-A')).toBeNull();
+    raceView.unmount();
+
+    // (2) Mount returns { userId: null }; submit recovers user-a -> device_offline MUST NOT be cancelled.
+    localStorage.clear();
+    const recoverOfflineScope = vi.fn()
+      .mockResolvedValueOnce({ userId: null, serverUrl: 'https://srv.example' })
+      .mockResolvedValueOnce({ userId: 'user-a', serverUrl: 'https://srv.example' });
+    const recoverOfflineRequest = vi.fn(async () => ({ status: 'device_offline' as const }));
+    const recoverOfflineList = vi.fn(async () => []);
+    const offlineView = render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{
+          resolveAccountScope: recoverOfflineScope,
+          listSavedDevices: recoverOfflineList,
+          requestAttendedAccess: recoverOfflineRequest,
+        } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    await waitFor(() => expect(recoverOfflineScope).toHaveBeenCalledTimes(1));
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '6123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    expect(await screen.findByText('remote_desktop.guest.state_device_offline')).toBeTruthy();
+    expect(recoverOfflineRequest).toHaveBeenCalledTimes(1);
+    const offlineHistoryKey = `imcodes_rd_connect_history_v1:${encodeURIComponent('https://srv.example')}:user-a`;
+    expect(localStorage.getItem(offlineHistoryKey)).toContain('6123456789');
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.try_again' }));
+    expect((await screen.findByLabelText('remote_desktop.guest.history_title')).textContent).toContain('6123456789');
+    offlineView.unmount();
+
+    // (3) Mount rejects transiently; submit recovers user-a and gets ready -> MUST enter waiting_for_consent and record :user-a history.
+    localStorage.clear();
+    const recoverReadyScope = vi.fn()
+      .mockRejectedValueOnce(new Error('503'))
+      .mockResolvedValueOnce({ userId: 'user-a', serverUrl: 'https://srv.example' });
+    const recoverReadyRequest = vi.fn(async () => ready());
+    const starter: RemoteDesktopGuestSessionStarter = { start: vi.fn(async () => ({ stop: vi.fn() })) };
+    render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{
+          resolveAccountScope: recoverReadyScope,
+          listSavedDevices: vi.fn(async () => []),
+          requestAttendedAccess: recoverReadyRequest,
+        } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+      />,
+    );
+    await waitFor(() => expect(recoverReadyScope).toHaveBeenCalledTimes(1));
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '7123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    expect(await screen.findByText(/waiting_for_consent/)).toBeTruthy();
+    expect(recoverReadyRequest).toHaveBeenCalledTimes(1);
+    expect(starter.start).toHaveBeenCalledTimes(1);
+    const readyHistoryKey = `imcodes_rd_connect_history_v1:${encodeURIComponent('https://srv.example')}:user-a`;
+    expect(localStorage.getItem(readyHistoryKey)).toContain('7123456789');
   });
 
   it('isolates lists, form fields, and late async callbacks on in-place account/server switches while preserving auth_required target', async () => {
