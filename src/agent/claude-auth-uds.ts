@@ -1,7 +1,7 @@
 import { lstat, access } from 'node:fs/promises';
 import { constants as fsConstants, lstatSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { basename } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
 
 /** Claude Code's documented child-process variable for its local inbox. */
 export const CLAUDE_CODE_MESSAGING_SOCKET = 'CLAUDE_CODE_MESSAGING_SOCKET' as const;
@@ -11,7 +11,6 @@ export const CLAUDE_CODE_MESSAGING_TOKEN = 'CLAUDE_CODE_MESSAGING_TOKEN' as cons
 export const IMCODES_CLAUDE_AUTH_UDS = 'IMCODES_CLAUDE_AUTH_UDS' as const;
 
 const UDS_ROOT = '/tmp/cc-socks/';
-const UDS_ADDRESS_PREFIX = `uds:${UDS_ROOT}`;
 const SOCKET_NAME = /^[A-Za-z0-9._-]+\.sock$/;
 const PROBE_TIMEOUT_MS = 750;
 
@@ -27,21 +26,42 @@ export interface ClaudeAuthUdsCheck {
   reason?: string;
 }
 
-function socketPathFromValue(raw: string): string | undefined {
+export interface ClaudeAuthUdsOptions {
+  /** Test-only directory override; production callers always use `/tmp/cc-socks/`. */
+  udsRoot?: string;
+}
+
+function normalizeUdsRoot(rawRoot: string | undefined): string | undefined {
+  if (rawRoot === undefined) return UDS_ROOT;
+  if (typeof rawRoot !== 'string') return undefined;
+  const trimmed = rawRoot.trim();
+  if (!trimmed || trimmed.includes('\\') || trimmed.includes('\0')) return undefined;
+  if (!isAbsolute(trimmed)) return undefined;
+  const segments = trimmed.split('/');
+  if (segments.some((seg) => seg === '.' || seg === '..')) return undefined;
+  const normalized = trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+  if (normalized === '/') return undefined;
+  return normalized;
+}
+
+function socketPathFromValue(raw: string, udsRoot: string): string | undefined {
   const value = raw.trim();
-  const path = value.startsWith(UDS_ADDRESS_PREFIX) ? value.slice('uds:'.length) : value;
-  if (!path.startsWith(UDS_ROOT) || !SOCKET_NAME.test(basename(path))) return undefined;
+  const addressPrefix = `uds:${udsRoot}`;
+  const path = value.startsWith(addressPrefix) ? value.slice('uds:'.length) : value;
+  if (!path.startsWith(udsRoot) || !SOCKET_NAME.test(basename(path))) return undefined;
   // Reject nested paths, traversal and alternate spellings. The auth contract is
   // deliberately narrower than Claude's general peer-address parser.
-  if (path.slice(UDS_ROOT.length).includes('/')) return undefined;
+  if (path.slice(udsRoot.length).includes('/')) return undefined;
   return path;
 }
 
-function contextFromEnv(env: NodeJS.ProcessEnv): ClaudeAuthUdsCheck {
+function contextFromEnv(env: NodeJS.ProcessEnv, options?: ClaudeAuthUdsOptions): ClaudeAuthUdsCheck {
+  const udsRoot = normalizeUdsRoot(options?.udsRoot);
+  if (!udsRoot) return { reason: 'Claude auth UDS root override is invalid' };
   const raw = env[IMCODES_CLAUDE_AUTH_UDS] ?? env[CLAUDE_CODE_MESSAGING_SOCKET];
   if (!raw?.trim()) return { reason: `${CLAUDE_CODE_MESSAGING_SOCKET} is not set` };
-  const socketPath = socketPathFromValue(raw);
-  if (!socketPath) return { reason: 'Claude auth UDS must match uds:/tmp/cc-socks/<name>.sock' };
+  const socketPath = socketPathFromValue(raw, udsRoot);
+  if (!socketPath) return { reason: `Claude auth UDS must match uds:${udsRoot}<name>.sock` };
   try {
     const stat = lstatSync(socketPath);
     if (!stat.isSocket()) return { reason: `Claude auth UDS is not a socket: ${socketPath}` };
@@ -70,8 +90,11 @@ function contextFromEnv(env: NodeJS.ProcessEnv): ClaudeAuthUdsCheck {
  * Resolve the only auth context this provider is allowed to reuse. This is a
  * reachability/auth-socket check, not a credentials-file or API-key probe.
  */
-export async function checkClaudeAuthUds(env: NodeJS.ProcessEnv = process.env): Promise<ClaudeAuthUdsCheck> {
-  const parsed = contextFromEnv(env);
+export async function checkClaudeAuthUds(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: ClaudeAuthUdsOptions,
+): Promise<ClaudeAuthUdsCheck> {
+  const parsed = contextFromEnv(env, options);
   if (!parsed.context) return parsed;
   try {
     await lstat(parsed.context.socketPath);
@@ -129,6 +152,9 @@ export async function checkClaudeAuthUds(env: NodeJS.ProcessEnv = process.env): 
 }
 
 /** Synchronous child-env projection used on every SDK query and CLI/tmux launch. */
-export function claudeAuthUdsEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  return contextFromEnv(env).context?.env ?? {};
+export function claudeAuthUdsEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: ClaudeAuthUdsOptions,
+): Record<string, string> {
+  return contextFromEnv(env, options).context?.env ?? {};
 }
