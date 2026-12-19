@@ -80,6 +80,7 @@ import fs, { realpathSync, statSync } from 'node:fs';
 import { once } from 'node:events';
 import { homedir } from 'node:os';
 import { Readable, Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -481,6 +482,7 @@ interface AcpTransportSlot {
   sessionListSupported: boolean;
   systemPromptMetaAppendSupported: boolean;
   stderrTail: string;
+  stderrTruncated: boolean;
 }
 
 interface IsolatedAcpTransport extends AcpTransportSlot {
@@ -583,53 +585,117 @@ const acpModelErrorCauses = new WeakMap<object, unknown>();
 
 const GENERIC_UNAVAILABLE_MODEL_RE = /Selected .+ model is unavailable/i;
 const BARE_UNAVAILABLE_MODEL_MSG_RE = /^(?:unknown model|unsupported model|model(?: [^\s]+)? not supported)$/i;
-const ACP_MODEL_CATALOG_SIGNAL_LINE_RE = /(?:error|err|warn|fail(?:ed|ure)?|timeout|timed out|deadline|dial tcp|proxyconnect|connect(?:ion)?\s+(?:refused|reset|failed|closed|aborted)|econn(?:refused|reset|aborted)|etimedout|enotfound|eai_again|dns|tls|ssl|x509|certificate|http\s*[45]\d{2}|status(?:\s+code)?\s*[=:]?\s*[45]\d{2}|unauthorized|forbidden|unauthenticated|401|403|429|5\d{2}|network|unreachable|proxy|auth|login|credential|quota|rate[- ]?limit)/i;
-const ACP_MODEL_CATALOG_NOISE_LINE_RE = /^(?:\[?(?:info|debug|trace)\]?|\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}\S*\s+\[?(?:info|debug|trace)\]?)\b/i;
+const ACP_MODEL_CATALOG_SIGNAL_LINE_RE = /(?:\b(?:error|err|fatal|panic|crit(?:ical)?|warn(?:ing)?|exception|fail(?:ed|ure|s)?|timeout|timed out|deadline exceeded|context deadline|unreachable|refused|reset|aborted|denied|rejected|invalid|expired|revoked|missing|unavailable|corrupt|mismatch|dial tcp|proxyconnect|econn(?:refused|reset|aborted)|etimedout|enotfound|eai_again|ehostunreach|enetunreach|ssl|tls|x509|certificate|handshake|no such host|unauthorized|forbidden|unauthenticated|bad gateway|service unavailable|gateway timeout|rate[- ]?limit(?:ed)?|too many requests|quota exceeded|401|403|429|50[0234])\b|\bhttp\s*[45]\d{2}\b|\bstatus(?:\s+code)?\s*[=:]?\s*[45]\d{2}\b)/i;
+const ACP_MODEL_CATALOG_NOISE_LINE_RE = /^(?:\[?(?:info|debug|trace)\]?(?:\s|:|$)|\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}\S*\s+\[?(?:info|debug|trace)\]?(?:\s|:|$)|I\d{4}\s+\d{2}:\d{2}:\d{2}\b|\{\s*"level"\s*:\s*"(?:info|debug|trace)"\b|(?:\S+\s+){0,2}level=(?:info|debug|trace)\b)/i;
 const ACP_MODEL_CATALOG_JSON_PUNCT_RE = /^[\s{}\[\],]+$/;
 const ACP_URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/gi;
-const ACP_AUTH_SCHEME_RE = /\b(Bearer|Basic|Digest)\s+[^\s"',;)]+/gi;
-const ACP_SENSITIVE_HEADER_RE = /\b(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token)\s*:\s*[^\r\n}"']+/gi;
-const ACP_SENSITIVE_FIELD_RE = /("?\b(?:api[-_]?key|apiKey|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|auth[-_]?token|authToken|session[-_]?token|sessionToken|client[-_]?secret|clientSecret|cookie|set[-_]?cookie|password|passwd|pwd|secret|token|credential)\b"?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&,;}"']+)/gi;
+const ACP_AUTH_SCHEME_RE = /\b(Bearer|Basic|Digest)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;)}]+)/gi;
+const ACP_SENSITIVE_JSON_FIELD_RE = /("(?:authorization|proxy[-_]?authorization|cookie|set[-_]?cookie|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|api[-_]?key|apiKey|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|auth[-_]?token|authToken|session[-_]?token|sessionToken|client[-_]?secret|clientSecret|private[-_]?key|privateKey|proxy[-_]?password|proxyPassword|password|passwd|pwd|secret|token|credential|session[-_]?id|sessionId)"\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n,}\]]+)/gi;
+const ACP_SENSITIVE_HEADER_RE = /(^|[\s;,|])(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/gi;
+const ACP_SENSITIVE_KV_FIELD_RE = /(\b(?:api[-_]?key|apiKey|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|auth[-_]?token|authToken|session[-_]?token|sessionToken|client[-_]?secret|clientSecret|private[-_]?key|privateKey|proxy[-_]?password|proxyPassword|password|passwd|pwd|secret|token|credential|cookie|set[-_]?cookie)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}"']+)/gi;
 const ACP_CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const ACP_PEM_BEGIN_RE = /---BEGIN\s+PRIVATE\s+KEY---/;
+const ACP_PEM_END_RE = /---END\s+PRIVATE\s+KEY---/;
+const ACP_MODEL_CATALOG_RPC_RESERVED_CHARS = 120;
+
+function stripOrphanTruncatedPemPrefix(raw: string): string {
+  const endMatch = ACP_PEM_END_RE.exec(raw);
+  if (!endMatch) return raw;
+  const beforeEnd = raw.slice(0, endMatch.index);
+  if (ACP_PEM_BEGIN_RE.test(beforeEnd)) return raw;
+  return raw.slice(endMatch.index + endMatch[0].length);
+}
 
 function sanitizeModelCatalogDiagnosticText(raw: string): string {
   const withoutAnsi = stripAnsi(raw).replace(ACP_CONTROL_CHARS_RE, '');
-  const baseRedacted = scrubSensitiveQueryParams(redactSensitiveText(withoutAnsi));
+  const withoutOrphanPem = stripOrphanTruncatedPemPrefix(withoutAnsi);
+  const baseRedacted = scrubSensitiveQueryParams(redactSensitiveText(withoutOrphanPem));
   return baseRedacted
     .replace(ACP_URL_USERINFO_RE, '$1[REDACTED]@')
+    .replace(ACP_SENSITIVE_JSON_FIELD_RE, '$1[REDACTED]')
+    .replace(ACP_SENSITIVE_HEADER_RE, '$1$2: [REDACTED]')
     .replace(ACP_AUTH_SCHEME_RE, '$1 [REDACTED]')
-    .replace(ACP_SENSITIVE_HEADER_RE, '$1: [REDACTED]')
-    .replace(ACP_SENSITIVE_FIELD_RE, '$1[REDACTED]');
+    .replace(ACP_SENSITIVE_KV_FIELD_RE, '$1[REDACTED]');
+}
+
+function isRedactedDumpOnlyLine(line: string): boolean {
+  if (!line.includes('[REDACTED')) return false;
+  const remainder = line
+    .replace(/\[REDACTED(?::[a-z0-9_]+)?\]/gi, '')
+    .replace(/(?:"?[a-zA-Z0-9_-]+"?\s*[:=]\s*)/g, '')
+    .replace(/[\s{}[\],;:"'`]+/g, '');
+  return remainder.length === 0;
 }
 
 function truncateDiagnosticDetail(text: string, maxChars = ACP_MODEL_CATALOG_DETAIL_MAX_CHARS): string {
   const singleLine = text.replace(/\s+/g, ' ').trim();
   if (singleLine.length <= maxChars) return singleLine;
+  if (maxChars <= 3) return singleLine.slice(0, maxChars);
   return `${singleLine.slice(0, maxChars - 3).trimEnd()}...`;
 }
 
-function pickModelCatalogStderrLine(stderrTail: string): string | undefined {
+function pickModelCatalogStderrLine(stderrTail: string, stderrTruncated = false): string | undefined {
   if (!stderrTail.trim()) return undefined;
-  const sanitized = sanitizeModelCatalogDiagnosticText(stderrTail.slice(-ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS));
+  let windowText = stderrTail;
+  if (windowText.length > ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS) {
+    windowText = windowText.slice(-ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS);
+    stderrTruncated = true;
+  }
+  if (stderrTruncated) {
+    const firstNewline = windowText.indexOf('\n');
+    if (firstNewline === -1) {
+      // Single unbroken line whose leading context was truncated; fail closed.
+      return undefined;
+    }
+    windowText = windowText.slice(firstNewline + 1);
+  }
+  const sanitized = sanitizeModelCatalogDiagnosticText(windowText);
   const lines = sanitized
     .split(/\r?\n/)
     .map((line) => line.replace(/\s+/g, ' ').trim())
-    .filter((line) => line.length > 0 && !ACP_MODEL_CATALOG_JSON_PUNCT_RE.test(line));
+    .filter((line) => (
+      line.length > 0
+      && !ACP_MODEL_CATALOG_JSON_PUNCT_RE.test(line)
+      && !GENERIC_UNAVAILABLE_MODEL_RE.test(line)
+      && !isRedactedDumpOnlyLine(line)
+    ));
   if (lines.length === 0) return undefined;
+  // Tier 1: non-noise line with an explicit failure signal.
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]!;
-    if (ACP_MODEL_CATALOG_SIGNAL_LINE_RE.test(line) && !GENERIC_UNAVAILABLE_MODEL_RE.test(line)) {
+    if (!ACP_MODEL_CATALOG_NOISE_LINE_RE.test(line) && ACP_MODEL_CATALOG_SIGNAL_LINE_RE.test(line)) {
       return line;
     }
   }
+  // Tier 2: non-noise line (ignore pure INFO/DEBUG/TRACE lines).
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]!;
-    if (!ACP_MODEL_CATALOG_NOISE_LINE_RE.test(line) && !GENERIC_UNAVAILABLE_MODEL_RE.test(line)) {
+    if (!ACP_MODEL_CATALOG_NOISE_LINE_RE.test(line)) {
       return line;
     }
   }
-  const last = lines[lines.length - 1]!;
-  return GENERIC_UNAVAILABLE_MODEL_RE.test(last) ? undefined : last;
+  // Tier 3: low-level log line only if it carries an explicit failure signal.
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    if (ACP_MODEL_CATALOG_SIGNAL_LINE_RE.test(line)) {
+      return line;
+    }
+  }
+  return undefined;
+}
+
+function combineCatalogFailureParts(stderrLine: string, rpcError: string): string {
+  const sep = '; ';
+  const usable = ACP_MODEL_CATALOG_DETAIL_MAX_CHARS - sep.length;
+  if (stderrLine.length + rpcError.length <= usable) {
+    return `${stderrLine}${sep}${rpcError}`;
+  }
+  const reservedRpc = Math.min(rpcError.length, ACP_MODEL_CATALOG_RPC_RESERVED_CHARS);
+  const stderrBudget = Math.max(40, usable - reservedRpc);
+  const actualStderr = truncateDiagnosticDetail(stderrLine, stderrBudget);
+  const rpcBudget = Math.max(40, usable - actualStderr.length);
+  const actualRpc = truncateDiagnosticDetail(rpcError, rpcBudget);
+  return truncateDiagnosticDetail(`${actualStderr}${sep}${actualRpc}`);
 }
 
 function extractRawCatalogErrorText(err: unknown): string | undefined {
@@ -651,7 +717,7 @@ function extractRawCatalogErrorText(err: unknown): string | undefined {
   }
   if (!raw) return undefined;
   const cleaned = truncateDiagnosticDetail(sanitizeModelCatalogDiagnosticText(raw));
-  if (!cleaned || GENERIC_UNAVAILABLE_MODEL_RE.test(cleaned) || BARE_UNAVAILABLE_MODEL_MSG_RE.test(cleaned)) {
+  if (!cleaned || GENERIC_UNAVAILABLE_MODEL_RE.test(cleaned) || BARE_UNAVAILABLE_MODEL_MSG_RE.test(cleaned) || isRedactedDumpOnlyLine(cleaned)) {
     return undefined;
   }
   return cleaned;
@@ -659,10 +725,11 @@ function extractRawCatalogErrorText(err: unknown): string | undefined {
 
 function formatModelCatalogFailureDetail(input: {
   stderrTail: string;
+  stderrTruncated?: boolean;
   error: unknown;
   catalogInfo?: AcpCatalogLoadInfo;
 }): { detail: string; specific: boolean } {
-  const stderrLine = pickModelCatalogStderrLine(input.stderrTail);
+  const stderrLine = pickModelCatalogStderrLine(input.stderrTail, input.stderrTruncated);
   const rpcError = extractRawCatalogErrorText(input.error);
   if (stderrLine && rpcError) {
     if (stderrLine.includes(rpcError)) {
@@ -671,7 +738,7 @@ function formatModelCatalogFailureDetail(input: {
     if (rpcError.includes(stderrLine)) {
       return { detail: truncateDiagnosticDetail(rpcError), specific: true };
     }
-    return { detail: truncateDiagnosticDetail(`${stderrLine}; ${rpcError}`), specific: true };
+    return { detail: combineCatalogFailureParts(stderrLine, rpcError), specific: true };
   }
   if (stderrLine) {
     return { detail: truncateDiagnosticDetail(stderrLine), specific: true };
@@ -885,6 +952,7 @@ export class KimiSdkProvider implements TransportProvider {
   private systemPromptMetaAppendSupported = false;
   /** Bounded stderr tail from the active shared ACP child process. */
   private sharedStderrTail = '';
+  private sharedStderrTruncated = false;
   private isDisconnecting = false;
   private sharedConnectInFlight: Promise<void> | null = null;
   private sharedRecycleInFlight: Promise<void> | null = null;
@@ -1374,6 +1442,7 @@ export class KimiSdkProvider implements TransportProvider {
           sessionListSupported: false,
           systemPromptMetaAppendSupported: false,
           stderrTail: '',
+          stderrTruncated: false,
           sourceHome: baseSourceHome,
         },
       } : this.profile.perSessionTransport && !config.fresh && existing?.isolatedTransport ? {
@@ -3232,6 +3301,7 @@ export class KimiSdkProvider implements TransportProvider {
       sessionListSupported: false,
       systemPromptMetaAppendSupported: false,
       stderrTail: '',
+      stderrTruncated: false,
     };
     state.isolatedTransport = transport;
     try {
@@ -3285,6 +3355,7 @@ export class KimiSdkProvider implements TransportProvider {
       sessionListSupported: false,
       systemPromptMetaAppendSupported: false,
       stderrTail: '',
+      stderrTruncated: false,
       incognitoEnv,
       sourceHome,
     };
@@ -3334,6 +3405,8 @@ export class KimiSdkProvider implements TransportProvider {
       const setSystemPromptMetaAppendSupported = (value: boolean) => { this.systemPromptMetaAppendSupported = value; };
       const getStderrTail = () => this.sharedStderrTail;
       const setStderrTail = (value: string) => { this.sharedStderrTail = value; };
+      const getStderrTruncated = () => this.sharedStderrTruncated;
+      const setStderrTruncated = (value: boolean) => { this.sharedStderrTruncated = value; };
       return {
         get child() { return getChild(); },
         set child(value) { setChild(value); },
@@ -3347,6 +3420,8 @@ export class KimiSdkProvider implements TransportProvider {
         set systemPromptMetaAppendSupported(value) { setSystemPromptMetaAppendSupported(value); },
         get stderrTail() { return getStderrTail(); },
         set stderrTail(value) { setStderrTail(value); },
+        get stderrTruncated() { return getStderrTruncated(); },
+        set stderrTruncated(value) { setStderrTruncated(value); },
       };
     };
     const transport: AcpTransportSlot = isolatedFor
@@ -3408,19 +3483,39 @@ export class KimiSdkProvider implements TransportProvider {
       child.once('error', reject);
     });
 
+    const stderrDecoder = new StringDecoder('utf8');
     let stderrTail = '';
+    let stderrTruncated = false;
     transport.stderrTail = '';
-    child.stderr.on('data', (chunk: Buffer | string) => {
-      const text = chunk.toString().trim();
-      if (!text) return;
-      const bounded = text.length > ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS
-        ? text.slice(-ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS)
-        : text;
-      stderrTail = (stderrTail ? `${stderrTail}\n${bounded}` : bounded).slice(-ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS);
+    transport.stderrTruncated = false;
+    const appendStderrText = (decoded: string): void => {
+      if (!decoded) return;
+      if (decoded.length >= ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS) {
+        stderrTruncated = true;
+        stderrTail = decoded.slice(-ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS);
+      } else {
+        const combined = `${stderrTail}${decoded}`;
+        if (combined.length > ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS) {
+          stderrTruncated = true;
+          stderrTail = combined.slice(-ACP_MODEL_CATALOG_STDERR_TAIL_MAX_CHARS);
+        } else {
+          stderrTail = combined;
+        }
+      }
       transport.stderrTail = stderrTail;
+      transport.stderrTruncated = stderrTruncated;
+    };
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      const decoded = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+      if (!decoded) return;
+      appendStderrText(decoded);
       // Kimi CLI writes verbose startup noise to stderr. Keep it at debug to
       // avoid polluting normal daemon logs.
-      logger.debug({ provider: this.id, stderrBytes: Buffer.byteLength(text) }, `${this.profile.displayName} ACP stderr`);
+      logger.debug({ provider: this.id, stderrBytes: Buffer.byteLength(chunk) }, `${this.profile.displayName} ACP stderr`);
+    });
+    child.stderr.once('end', () => {
+      const flushed = stderrDecoder.end();
+      if (flushed) appendStderrText(flushed);
     });
 
     const handleChildFailure = (err: Error, isSpawnError: boolean, errorCode?: string): void => {
@@ -4413,8 +4508,12 @@ export class KimiSdkProvider implements TransportProvider {
             const stderrTail = (this.usesIsolatedTransport(state)
               ? state.isolatedTransport?.stderrTail
               : this.sharedStderrTail) ?? '';
+            const stderrTruncated = (this.usesIsolatedTransport(state)
+              ? state.isolatedTransport?.stderrTruncated
+              : this.sharedStderrTruncated) ?? false;
             const attemptFailure = formatModelCatalogFailureDetail({
               stderrTail,
+              stderrTruncated,
               error: err,
               catalogInfo: state.lastCatalogLoadInfo,
             });

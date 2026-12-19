@@ -8042,6 +8042,186 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     });
   });
 
+  it('redacts quoted cookies, JSON Authorization headers, cross-chunk split secrets, and truncated tail fragments across message and both warn logs', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn');
+    try {
+      // 1. Quoted Cookie + multi-line JSON Authorization header (both message and both logger.warn calls).
+      const quotedAndJson = [
+        '{',
+        '  "Authorization": "DEMO_AUTH_VALUE",',
+        '  "Cookie": "sid=\\"DEMO_JSON_COOKIE\\"; pref=DEMO_JSON_PREF"',
+        '}',
+        'ERROR HTTP 401 Cookie: sid="DEMO_VALUE"; pref=DEMO_PREFERENCE',
+      ].join('\n');
+      const quotedCase = await setup(
+        'empty-catalog-always',
+        {
+          AGY_ACP_FIXTURE_STDERR_ON_NEW: quotedAndJson,
+          AGY_ACP_FIXTURE_STDERR_ON_RESUME: quotedAndJson,
+        },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const quotedId = 'deck_test_agy_empty_catalog_quoted_cookie';
+      await quotedCase.provider.createSession({ sessionKey: quotedId, sessionName: quotedId, cwd: process.cwd(), agentId: 'model-b' });
+      const quotedErr = await quotedCase.provider.send(quotedId, 'hello-quoted-cookie').catch((e: unknown) => e as { message: string });
+      const quotedWarnCalls = warnSpy.mock.calls.filter((call) => JSON.stringify(call).includes(quotedId));
+      expect(quotedWarnCalls).toHaveLength(2);
+      const quotedTargets = [quotedErr && (quotedErr as { message: string }).message, ...quotedWarnCalls.map((c) => JSON.stringify(c))];
+      for (const text of quotedTargets) {
+        expect(text).toContain('ERROR HTTP 401 Cookie: [REDACTED]');
+        for (const leaked of ['DEMO_VALUE', 'DEMO_PREFERENCE', 'DEMO_AUTH_VALUE', 'DEMO_JSON_COOKIE', 'DEMO_JSON_PREF']) {
+          expect(text).not.toContain(leaked);
+        }
+      }
+
+      // 2. Pure multi-line JSON with quoted Authorization header yields safe empty-catalog fallback.
+      const jsonOnly = [
+        '{',
+        '  "Authorization": "DEMO_JSON_ONLY_AUTH",',
+        '  "access_token": "DEMO_JSON_ONLY_TOKEN"',
+        '}',
+      ].join('\n');
+      const jsonOnlyCase = await setup(
+        'empty-catalog-always',
+        { AGY_ACP_FIXTURE_STDERR_ON_RESUME: jsonOnly },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const jsonOnlyId = 'deck_test_agy_empty_catalog_json_only_auth';
+      await jsonOnlyCase.provider.createSession({ sessionKey: jsonOnlyId, sessionName: jsonOnlyId, cwd: process.cwd(), agentId: 'model-b' });
+      await expect(jsonOnlyCase.provider.send(jsonOnlyId, 'hello-json-only')).rejects.toSatisfy((err: unknown) => {
+        const m = (err as { message: string }).message;
+        return m.includes('session/resume returned no available models')
+          && !m.includes('DEMO_JSON_ONLY_AUTH')
+          && !m.includes('DEMO_JSON_ONLY_TOKEN');
+      });
+
+      // 3. Cross-chunk split credential (`api_key=prefix` then `DEMO_VALUE` without newline) never leaks in message or warn logs.
+      const chunkCase = await setup(
+        'empty-catalog-always',
+        {
+          AGY_ACP_FIXTURE_STDERR_CHUNKS_ON_RESUME: JSON.stringify(['api_key=prefix', 'DEMO_SPLIT_SECRET']),
+        },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const chunkId = 'deck_test_agy_empty_catalog_split_chunk';
+      await chunkCase.provider.createSession({ sessionKey: chunkId, sessionName: chunkId, cwd: process.cwd(), agentId: 'model-b' });
+      const chunkErr = await chunkCase.provider.send(chunkId, 'hello-split').catch((e: unknown) => e as { message: string });
+      const chunkWarnCalls = warnSpy.mock.calls.filter((call) => JSON.stringify(call).includes(chunkId));
+      expect(chunkWarnCalls).toHaveLength(2);
+      for (const text of [(chunkErr as { message: string }).message, ...chunkWarnCalls.map((c) => JSON.stringify(c))]) {
+        expect(text).not.toContain('DEMO_SPLIT_SECRET');
+        expect(text).not.toContain('prefix');
+      }
+      expect((chunkErr as { message: string }).message).toContain('session/resume returned no available models');
+
+      // 4. Truncated tail boundary drops context-less leading partial line while preserving subsequent complete error lines.
+      const truncatedWithError = `${'z'.repeat(5000)}SECRET_AFTER_CUT\nERROR dial tcp 10.0.0.2:443: connection refused\n`;
+      const truncCase = await setup(
+        'empty-catalog-always',
+        { AGY_ACP_FIXTURE_STDERR_ON_RESUME: truncatedWithError },
+        { coldStartCatalogRetryDelayMs: 20 },
+      );
+      const truncId = 'deck_test_agy_empty_catalog_truncated_boundary';
+      await truncCase.provider.createSession({ sessionKey: truncId, sessionName: truncId, cwd: process.cwd(), agentId: 'model-b' });
+      await expect(truncCase.provider.send(truncId, 'hello-trunc')).rejects.toSatisfy((err: unknown) => {
+        const m = (err as { message: string }).message;
+        return m.includes('ERROR dial tcp 10.0.0.2:443: connection refused')
+          && !m.includes('SECRET_AFTER_CUT');
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('ignores normal INFO startup logs so they never override first real errors, empty-catalog fallback, or RPC details', async () => {
+    // 1. Attempt 1 real network error + retry only INFO starting client -> preserves attempt 1 error.
+    const retryInfoCase = await setup(
+      'empty-catalog-always',
+      {
+        AGY_ACP_FIXTURE_STDERR_ON_NEW: 'dial tcp 10.0.0.1:443: i/o timeout\n',
+        AGY_ACP_FIXTURE_STDERR_ON_RESUME: 'INFO starting client\n',
+      },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const retryInfoId = 'deck_test_agy_empty_catalog_retry_info';
+    await retryInfoCase.provider.createSession({ sessionKey: retryInfoId, sessionName: retryInfoId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(retryInfoCase.provider.send(retryInfoId, 'hello-retry-info')).rejects.toSatisfy((err: unknown) => {
+      const m = (err as { message: string }).message;
+      return m.includes('dial tcp 10.0.0.1:443: i/o timeout') && !m.includes('INFO starting client');
+    });
+
+    // 2. Pure INFO logs with empty catalog -> explicit RPC stage fallback, never INFO startup text.
+    const infoOnlyCase = await setup(
+      'empty-catalog-always',
+      {
+        AGY_ACP_FIXTURE_STDERR_ON_RESUME: 'INFO starting client\nINFO auth initialized\nINFO proxy configured\n',
+      },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const infoOnlyId = 'deck_test_agy_empty_catalog_info_only';
+    await infoOnlyCase.provider.createSession({ sessionKey: infoOnlyId, sessionName: infoOnlyId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(infoOnlyCase.provider.send(infoOnlyId, 'hello-info-only')).rejects.toSatisfy((err: unknown) => {
+      const m = (err as { message: string }).message;
+      return m.includes('session/resume returned no available models')
+        && !m.includes('INFO starting client')
+        && !m.includes('auth initialized')
+        && !m.includes('proxy configured');
+    });
+
+    // 3. ERROR dial tcp followed by INFO auth initialized -> keeps ERROR dial tcp.
+    const errThenInfoCase = await setup(
+      'empty-catalog-always',
+      {
+        AGY_ACP_FIXTURE_STDERR_ON_RESUME: 'ERROR dial tcp: connection refused\nINFO auth initialized\n',
+      },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const errThenInfoId = 'deck_test_agy_empty_catalog_err_then_info';
+    await errThenInfoCase.provider.createSession({ sessionKey: errThenInfoId, sessionName: errThenInfoId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(errThenInfoCase.provider.send(errThenInfoId, 'hello-err-then-info')).rejects.toSatisfy((err: unknown) => {
+      const m = (err as { message: string }).message;
+      return m.includes('ERROR dial tcp: connection refused') && !m.includes('auth initialized');
+    });
+
+    // 4. Long INFO noise + RPC data.details -> surfaces RPC detail completely untruncated.
+    const infoAndRpcCase = await setup(
+      'empty-catalog-always',
+      {
+        AGY_ACP_FIXTURE_STDERR_ON_RESUME: `${'INFO loading\n'.repeat(50)}`,
+        AGY_ACP_FIXTURE_SET_MODEL_ERROR: 'Unknown model',
+        AGY_ACP_FIXTURE_SET_MODEL_DATA: JSON.stringify({ details: 'upstream HTTP 503' }),
+      },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const infoAndRpcId = 'deck_test_agy_empty_catalog_info_and_rpc';
+    await infoAndRpcCase.provider.createSession({ sessionKey: infoAndRpcId, sessionName: infoAndRpcId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(infoAndRpcCase.provider.send(infoAndRpcId, 'hello-info-and-rpc')).rejects.toSatisfy((err: unknown) => {
+      const m = (err as { message: string }).message;
+      return m.includes('upstream HTTP 503') && !m.includes('INFO loading');
+    });
+
+    // 5. Long real ERROR line + RPC data.details -> reserves budget so BOTH stderr error and RPC reason remain visible.
+    const longErrAndRpcCase = await setup(
+      'empty-catalog-always',
+      {
+        AGY_ACP_FIXTURE_STDERR_ON_RESUME: `ERROR gateway failure: ${'detail '.repeat(60)}\n`,
+        AGY_ACP_FIXTURE_SET_MODEL_ERROR: 'Unknown model',
+        AGY_ACP_FIXTURE_SET_MODEL_DATA: JSON.stringify({ details: 'upstream HTTP 503' }),
+      },
+      { coldStartCatalogRetryDelayMs: 20 },
+    );
+    const longErrAndRpcId = 'deck_test_agy_empty_catalog_long_err_and_rpc';
+    await longErrAndRpcCase.provider.createSession({ sessionKey: longErrAndRpcId, sessionName: longErrAndRpcId, cwd: process.cwd(), agentId: 'model-b' });
+    await expect(longErrAndRpcCase.provider.send(longErrAndRpcId, 'hello-long-err-and-rpc')).rejects.toSatisfy((err: unknown) => {
+      const m = (err as { message: string }).message;
+      const match = /could not load its model catalog \((.*)\); please retry\./.exec(m);
+      return Boolean(match)
+        && match![1]!.length <= 280
+        && match![1]!.includes('ERROR gateway failure')
+        && match![1]!.includes('upstream HTTP 503');
+    });
+  });
+
   it('aborts cold-start empty-catalog retry backoff immediately on cancel without spawning a retry child', async () => {
     const { provider, requests } = await setup('empty-catalog-always', {}, { coldStartCatalogRetryDelayMs: 5_000 });
     const id = 'deck_test_agy_empty_catalog_cancel';

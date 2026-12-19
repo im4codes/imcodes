@@ -151,6 +151,24 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           setTimeout(respondResume, 10);
           return;
         }
+        if (process.env.AGY_ACP_FIXTURE_STDERR_CHUNKS_ON_RESUME) {
+          const chunks = JSON.parse(process.env.AGY_ACP_FIXTURE_STDERR_CHUNKS_ON_RESUME);
+          for (let i = 0; i < chunks.length; i++) {
+            setTimeout(() => process.stderr.write(chunks[i]), i * 10);
+          }
+          setTimeout(() => {
+            if (scenario === 'resume-history') note(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD_ERROR from history' } });
+            if (scenario === 'resume-empty-metadata') return ok(req.id, {});
+            if (process.env.AGY_ACP_FIXTURE_OMIT_MODELS === '1' && scenario === 'empty-catalog-always') {
+              return ok(req.id, { sessionId: p.sessionId });
+            }
+            const sessionModels = scenario === 'empty-catalog-always'
+              ? { availableModels: [] }
+              : models;
+            return ok(req.id, { sessionId: p.sessionId, models: sessionModels });
+          }, chunks.length * 10 + 10);
+          return;
+        }
         if (process.env.AGY_ACP_FIXTURE_STDERR_ON_RESUME) {
           process.stderr.write(process.env.AGY_ACP_FIXTURE_STDERR_ON_RESUME);
         }
