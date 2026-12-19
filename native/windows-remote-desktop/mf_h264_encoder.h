@@ -75,6 +75,18 @@ struct MfH264RuntimeDiagnostics {
   uint32_t reserved_bitrate_bps = 0;
   uint32_t preference_minimum_bitrate_bps = 0;
   bool preference_enforce_bitrate_floor = false;
+  bool has_uncapped_selection = false;
+  std::string uncapped_preset;
+  int uncapped_width = 0;
+  int uncapped_height = 0;
+  int uncapped_fps = 0;
+  uint32_t uncapped_bitrate_bps = 0;
+  bool has_expected_capped_selection = false;
+  std::string expected_capped_preset;
+  int expected_capped_width = 0;
+  int expected_capped_height = 0;
+  int expected_capped_fps = 0;
+  uint32_t expected_capped_bitrate_bps = 0;
 };
 
 struct MfH264PerformanceDiagnostics {

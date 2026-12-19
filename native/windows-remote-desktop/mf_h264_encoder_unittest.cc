@@ -740,6 +740,83 @@ TEST_F(MfH264EncoderTest, SinglePeerStillRejectsAnActualQualityMismatch) {
       EvaluateMfH264QualityDecision(sw_capped, sw_bad_bitrate, 1, false);
   EXPECT_FALSE(rejected_sw_bitrate.accepted);
   EXPECT_FALSE(rejected_sw_bitrate.deferred);
+
+  // SW bitrate ceiling (50M -> 25M): matches exact pre-cap/post-cap pair ->
+  // deferred; misses expected 25M cap (10M) -> rejected.
+  MfH264RuntimeDiagnostics sw_br_cap;
+  sw_br_cap.initialized = true;
+  sw_br_cap.hardware = false;
+  sw_br_cap.preset = "1080p30";
+  sw_br_cap.width = 1920;
+  sw_br_cap.height = 1080;
+  sw_br_cap.fps = 30;
+  sw_br_cap.bitrate_bps = 25'000'000;
+  sw_br_cap.reserved_bitrate_bps = 50'000'000;
+  sw_br_cap.effective_max_fps = 60;
+  sw_br_cap.has_uncapped_selection = true;
+  sw_br_cap.uncapped_preset = "1080p30";
+  sw_br_cap.uncapped_width = 1920;
+  sw_br_cap.uncapped_height = 1080;
+  sw_br_cap.uncapped_fps = 30;
+  sw_br_cap.uncapped_bitrate_bps = 50'000'000;
+  sw_br_cap.has_expected_capped_selection = true;
+  sw_br_cap.expected_capped_preset = "1080p30";
+  sw_br_cap.expected_capped_width = 1920;
+  sw_br_cap.expected_capped_height = 1080;
+  sw_br_cap.expected_capped_fps = 30;
+  sw_br_cap.expected_capped_bitrate_bps = 25'000'000;
+  const imcodes::remote_desktop::common::QualitySelection sel_50m{
+      "1080p30", {1920, 1080}, 30, 50'000'000, 50'000'000};
+  const MfH264QualityDecision deferred_sw_br_cap =
+      EvaluateMfH264QualityDecision(sw_br_cap, sel_50m, 1, false);
+  EXPECT_FALSE(deferred_sw_br_cap.accepted);
+  EXPECT_TRUE(deferred_sw_br_cap.deferred);
+
+  MfH264RuntimeDiagnostics sw_br_missed = sw_br_cap;
+  sw_br_missed.bitrate_bps = 10'000'000;
+  const MfH264QualityDecision rejected_sw_br_missed =
+      EvaluateMfH264QualityDecision(sw_br_missed, sel_50m, 1, false);
+  EXPECT_FALSE(rejected_sw_br_missed.accepted);
+  EXPECT_FALSE(rejected_sw_br_missed.deferred);
+
+  // SW height cap coupled with FPS shift (2160p30 -> 1080p60 at 16 Mbps):
+  // exact pair defers; missing the expected 1080p60 rung still rejects.
+  MfH264RuntimeDiagnostics sw_coupled;
+  sw_coupled.initialized = true;
+  sw_coupled.hardware = false;
+  sw_coupled.preset = "1080p60";
+  sw_coupled.width = 1920;
+  sw_coupled.height = 1080;
+  sw_coupled.fps = 60;
+  sw_coupled.bitrate_bps = 16'000'000;
+  sw_coupled.reserved_bitrate_bps = 16'000'000;
+  sw_coupled.effective_max_fps = 60;
+  sw_coupled.has_uncapped_selection = true;
+  sw_coupled.uncapped_preset = "2160p30";
+  sw_coupled.uncapped_width = 3840;
+  sw_coupled.uncapped_height = 2160;
+  sw_coupled.uncapped_fps = 30;
+  sw_coupled.uncapped_bitrate_bps = 16'000'000;
+  sw_coupled.has_expected_capped_selection = true;
+  sw_coupled.expected_capped_preset = "1080p60";
+  sw_coupled.expected_capped_width = 1920;
+  sw_coupled.expected_capped_height = 1080;
+  sw_coupled.expected_capped_fps = 60;
+  sw_coupled.expected_capped_bitrate_bps = 16'000'000;
+  const imcodes::remote_desktop::common::QualitySelection sel_2160p30{
+      "2160p30", {3840, 2160}, 30, 16'000'000, 16'000'000};
+  const MfH264QualityDecision deferred_sw_coupled =
+      EvaluateMfH264QualityDecision(sw_coupled, sel_2160p30, 1, false);
+  EXPECT_FALSE(deferred_sw_coupled.accepted);
+  EXPECT_TRUE(deferred_sw_coupled.deferred);
+
+  MfH264RuntimeDiagnostics sw_coupled_missed = sw_coupled;
+  sw_coupled_missed.preset = "1080p30";
+  sw_coupled_missed.fps = 30;
+  const MfH264QualityDecision rejected_sw_coupled_missed =
+      EvaluateMfH264QualityDecision(sw_coupled_missed, sel_2160p30, 1, false);
+  EXPECT_FALSE(rejected_sw_coupled_missed.accepted);
+  EXPECT_FALSE(rejected_sw_coupled_missed.deferred);
 }
 
 TEST_F(MfH264EncoderTest, SustainsPacedProductionLadder) {

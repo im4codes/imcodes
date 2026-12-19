@@ -541,40 +541,53 @@ MfH264QualityDecision EvaluateMfH264QualityDecision(
       bitrate_match;
   decision.accepted = exact || (active_encoder_count > 1 && !closed);
   if (!decision.accepted && !closed) {
-    // Expected asynchronous or policy-capped mismatches defer silently while
-    // genuine steady-state mismatches (including on legacy Intel) still
-    // surface quality_rejected.
+    // 1. Exact pre-cap / post-cap pair match from SelectQuality vs
+    //    SelectEffectiveQualityLocked handles coupled dimension/FPS/bitrate
+    //    shifts (e.g. 2160p30 -> 1080p60 under SW maxHeight=1080, or
+    //    50M -> 25M under SW maxBitrate) while rejecting an encoder that did
+    //    not actually reach the expected capped rung.
+    const bool matches_expected_cap_pair =
+        own->has_uncapped_selection && own->has_expected_capped_selection &&
+        own->uncapped_preset == selection.preset_id &&
+        own->uncapped_width ==
+            static_cast<int>(selection.encoded_pixels.width) &&
+        own->uncapped_height ==
+            static_cast<int>(selection.encoded_pixels.height) &&
+        own->uncapped_fps == static_cast<int>(selection.frame_rate) &&
+        own->uncapped_bitrate_bps == selection.bitrate_bps &&
+        own->preset == own->expected_capped_preset &&
+        own->width == own->expected_capped_width &&
+        own->height == own->expected_capped_height &&
+        own->fps == own->expected_capped_fps &&
+        own->bitrate_bps == own->expected_capped_bitrate_bps;
+    // 2. Transport proactively probes up to viewer_preference_.minimum_bitrate_bps
+    //    before network BWE / SetRates catches up to own->reserved_bitrate_bps.
     const bool bitrate_probe_lag =
         own->preference_enforce_bitrate_floor &&
         own->reserved_bitrate_bps > 0 &&
         own->bitrate_bps == own->reserved_bitrate_bps &&
         own->preference_minimum_bitrate_bps > own->reserved_bitrate_bps &&
         selection.bitrate_bps == own->preference_minimum_bitrate_bps;
+    // 3. Effective FPS cap (legacy Intel <= 60, hardware_max_fps_, or
+    //    software_max_fps_ / kSoftwareEncoderMaxFps) intentionally clamps FPS.
     const bool fps_capped_mismatch =
         own->effective_max_fps > 0 &&
         static_cast<int>(selection.frame_rate) > own->effective_max_fps &&
         own->fps <= own->effective_max_fps;
-    const bool hw_res_capped =
-        own->hardware && own->hardware_resolution_capped &&
-        static_cast<int>(selection.encoded_pixels.height) >
-            kSoftwareEncoderMaxHeight;
-    const bool sw_ceiling_capped =
-        !own->hardware &&
-        (static_cast<int>(selection.encoded_pixels.height) >
-             kSoftwareEncoderMaxHeight ||
-         selection.bitrate_bps > kSoftwareEncoderMaxBitrateBps);
     const bool bitrate_ok = bitrate_match || bitrate_probe_lag;
-    const bool fps_ok = fps_match || fps_capped_mismatch;
-    const bool dims_ok = dims_match || hw_res_capped || sw_ceiling_capped ||
-                         fps_capped_mismatch;
+    // 4. Legacy Intel (< 7.0) keeps active dimensions in place across viewer
+    //    quality switches; only defer mismatches explained by retained
+    //    dimensions, FPS cap, or bitrate probe lag (never swallow unrelated
+    //    steady-state bitrate faults like 6 Mbps vs 4 Mbps).
     const bool legacy_in_place_mismatch =
         own->legacy_intel_in_place && bitrate_ok &&
         (!dims_match || fps_capped_mismatch);
-    const bool cap_or_probe_explained =
-        bitrate_ok && fps_ok && dims_ok &&
-        (fps_capped_mismatch || hw_res_capped || sw_ceiling_capped);
-    decision.deferred = own->reconfigure_pending || bitrate_probe_lag ||
-                        legacy_in_place_mismatch || cap_or_probe_explained;
+    const bool standalone_fps_cap_mismatch =
+        !own->has_expected_capped_selection &&
+        bitrate_ok && fps_capped_mismatch && dims_match;
+    decision.deferred = own->reconfigure_pending || matches_expected_cap_pair ||
+                        bitrate_probe_lag || legacy_in_place_mismatch ||
+                        standalone_fps_cap_mismatch;
   }
   return decision;
 }
@@ -2958,8 +2971,25 @@ void MfH264Encoder::PublishDiagnostics() const {
   } else if (hardware_max_fps_ > 0) {
     effective_max_fps = hardware_max_fps_;
   }
+  const QualityPreference raw_pref =
+      session_id_.empty() ? g_quality_preference.load() : preference_;
   const QualityPreference effective_pref = NormalizeQualityPreference(
       EffectiveQualityPreferenceLocked(initialized_ && !hardware_));
+  bool has_cap_pair = false;
+  QualitySelection uncapped{};
+  QualitySelection capped{};
+  if (initialized_ && !reconfigure_pending_ && source_width_ > 0 &&
+      source_height_ > 0) {
+    const uint32_t target_bps =
+        reserved_bitrate_bps_ > 0 ? reserved_bitrate_bps_ : bitrate_bps_;
+    uncapped = SelectQuality(target_bps, source_width_, source_height_, raw_pref);
+    capped = SelectEffectiveQualityLocked(target_bps, !hardware_);
+    has_cap_pair =
+        std::string_view(uncapped.id) != std::string_view(capped.id) ||
+        uncapped.width != capped.width ||
+        uncapped.height != capped.height || uncapped.fps != capped.fps ||
+        uncapped.bitrate_bps != capped.bitrate_bps;
+  }
   diagnostics_ = {
       initialized_,
       hardware_,
@@ -2980,6 +3010,18 @@ void MfH264Encoder::PublishDiagnostics() const {
       reserved_bitrate_bps_,
       effective_pref.minimum_bitrate_bps,
       effective_pref.enforce_bitrate_floor,
+      has_cap_pair,
+      has_cap_pair ? uncapped.id : std::string(),
+      has_cap_pair ? uncapped.width : 0,
+      has_cap_pair ? uncapped.height : 0,
+      has_cap_pair ? uncapped.fps : 0,
+      has_cap_pair ? uncapped.bitrate_bps : 0u,
+      has_cap_pair,
+      has_cap_pair ? capped.id : std::string(),
+      has_cap_pair ? capped.width : 0,
+      has_cap_pair ? capped.height : 0,
+      has_cap_pair ? capped.fps : 0,
+      has_cap_pair ? capped.bitrate_bps : 0u,
   };
   std::lock_guard lock(g_diagnostics_mutex);
   g_diagnostics = diagnostics_;
