@@ -9,7 +9,7 @@
  * TASK_PAIR_STALE_RESIDUAL_WORK_MS stop holding a pair back, and the wait
  * reason now says WHY the session is busy.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionRecord } from '../../../src/store/session-store.js';
 import type { TransportRuntimeDiagnosticSnapshot } from '../../../src/agent/transport-session-runtime.js';
@@ -82,8 +82,10 @@ describe('busy source for queue admission', () => {
     // No isBusy override: the real predicate over the (mocked) transport runtimes.
     automation = new TaskPairAutomation({ importLegacy: () => undefined, poolOf: () => 'primary', busyProbe: probe });
     taskPairService.setScheduler(automation);
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
   afterEach(async () => {
+    vi.restoreAllMocks();
     await flush();
     clearSupervisionHeartbeatProjectionsForTests();
     taskPairService.setScheduler(undefined);

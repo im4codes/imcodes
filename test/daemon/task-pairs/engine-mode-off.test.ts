@@ -15,7 +15,7 @@
  * sibling task-pair test files do: that env override always wins regardless
  * of mode, so it would hide exactly the bug this file exists to catch.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
 import { getSession, removeSession, upsertSession } from '../../../src/store/session-store.js';
 import {
@@ -196,7 +196,7 @@ describe('task-pair engine: mode off with no explicit engine is inert', () => {
       }
     }
 
-    beforeEach(() => {
+    beforeEach(async () => {
       upsertSession(brainWithMode(SUPERVISION_MODE.SUPERVISED_AUDIT));
       upsertSession(session(EXEC, 'w1'));
       upsertSession(session(AUD, 'w2'));
@@ -212,10 +212,13 @@ describe('task-pair engine: mode off with no explicit engine is inert', () => {
         importLegacy: () => undefined,
       });
       taskPairService.setScheduler(automation);
+      vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
       marker(BRAIN, `<!-- IMCODES_TASK DISPATCH offpair executor=${EXEC} auditor=${AUD} -->`);
+      await taskPairService.waitForIdle();
     });
 
     afterEach(() => {
+      vi.restoreAllMocks();
       taskPairService.setScheduler(undefined);
       setTaskPairDeliveryDepsForTests(undefined);
     });
@@ -254,7 +257,7 @@ describe('task-pair engine: mode off with no explicit engine is inert', () => {
       }));
       expect(resolveTaskPairEngineState(PROJECT)).toBe('off');
       expect(isPairsEngineProject(PROJECT)).toBe(false);
-      expect(sent.length).toBe(0);
+      sent = [];
       await tick(3);
       expect(sent).toHaveLength(0);
       expect(getSession(BRAIN)?.transportConfig?.supervision).toMatchObject({

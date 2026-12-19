@@ -82,6 +82,7 @@ describe('manual pairs in supervision mode off', () => {
     upsertSession(brainWithMode(SUPERVISION_MODE.OFF));
     upsertSession(session(EXEC, 'w1', { parentSession: BRAIN }));
     upsertSession(session(AUD, 'w2', { parentSession: BRAIN }));
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
   afterEach(() => {
     vi.restoreAllMocks();

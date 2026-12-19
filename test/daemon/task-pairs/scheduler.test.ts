@@ -159,9 +159,11 @@ describe('task-pair heartbeat, replacement and queue', () => {
       importLegacy: () => undefined,
     });
     taskPairService.setScheduler(automation);
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     clearSupervisionHeartbeatProjectionsForTests();
     taskPairService.setScheduler(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
@@ -740,6 +742,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
 
   it('does not nudge a side that flagged itself blocked', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T3 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK BLOCKED T3 note="need DB creds" -->');
     await flush();
     sent = [];
@@ -1075,6 +1078,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
 
   it('nudges whoever holds the ball when both sides are idle (in_audit with a real auditor: the auditor), but stands down when either side has activity', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH BOTH_IDLE executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT BOTH_IDLE -->');
     await flush();
     sent = [];
@@ -1132,6 +1136,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
 
     it("nudges the auditor when it is clearly the auditor's turn (in_audit, material delivered)", async () => {
       marker(BRAIN, `<!-- IMCODES_TASK DISPATCH FAST2 executor=${EXEC} auditor=${AUD} -->`);
+      await flush();
       marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT FAST2 -->');
       await flush();
       sent = [];
@@ -1233,6 +1238,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
 
     it('the awaiting-decision exemption applies to the whole class of states with no acting side, and a passed pair (executor owes its DONE) is still nudged', async () => {
       marker(BRAIN, `<!-- IMCODES_TASK DISPATCH AWAIT_PASSED executor=${EXEC} auditor=${AUD} -->`);
+      await flush();
       marker(EXEC, `<!-- IMCODES_TASK READY_FOR_AUDIT AWAIT_PASSED worktree=/ws/AWAIT_PASSED head=${'1'.repeat(40)} -->`);
       await flush();
       marker(AUD, '<!-- IMCODES_TASK PASS AWAIT_PASSED blocking=P0 -->');
@@ -1284,6 +1290,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
 
   it('judges liveness per side: a busy executor does not mask a silent auditor, which is replaced', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T5 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T5 -->');
     await flush();
     sent = [];
@@ -1303,6 +1310,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
 
   it('replaces a usage-limited auditor at once', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T6 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T6 -->');
     await flush();
     limited.add(AUD);
@@ -1313,6 +1321,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
   it('asks Brain exactly once when no candidate exists and provisioning fails', async () => {
     candidates = [];
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T7 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T7 -->');
     await flush();
     limited.add(AUD);
@@ -1328,6 +1337,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
     candidates = [];
     provisioned = SPARE2;
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T8 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T8 -->');
     await flush();
     limited.add(AUD);
@@ -1559,6 +1569,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
 
   it('does not replace a healthy auditor while the executor is waiting for an owner decision', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH WAIT_DECISION executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT WAIT_DECISION -->');
     await flush();
     marker(EXEC, '<!-- IMCODES_TASK BLOCKED WAIT_DECISION about=auditor note="waiting for Brain decision" -->');
@@ -1570,6 +1581,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
 
   it('pins a Brain-selected auditor against healthy automatic replacement', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH PINNED executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(BRAIN, `<!-- IMCODES_TASK REASSIGN PINNED auditor=${SPARE} -->`);
     await flush();
     expect(pair('PINNED')).toMatchObject({ auditor: SPARE, auditorPinned: SPARE });
@@ -1580,6 +1592,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
 
   it('retains an in-audit pair when the only replacement candidate is busy', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH BUSY_REPL executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT BUSY_REPL -->');
     await flush();
     candidates = [SPARE];
@@ -1591,6 +1604,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
 
   it('still replaces an auditor that is genuinely errored', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH ERR_AUD executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT ERR_AUD -->');
     await flush();
     upsertSession(session(AUD, 'w2', { state: 'error', error: 'provider exited' }));
@@ -1675,6 +1689,7 @@ describe('task-pair heartbeat, replacement and queue', () => {
     const queuedAt = pair('BOUND_STARTED').createdAt;
     now += 5_000;
     marker(EXEC, '<!-- IMCODES_TASK STARTED BOUND_STARTED -->');
+    await flush();
     expect(pair('BOUND_STARTED').status).toBe('working');
     expect(pair('BOUND_STARTED').startedAt).toBe(now);
     expect(pair('BOUND_STARTED').startedAt).toBeGreaterThan(queuedAt);
@@ -2384,8 +2399,10 @@ describe('no execution pool configured: ask the user instead of guessing (owner 
     // therefore the real no-pool-configured gate) runs for these tests.
     npAutomation = new TaskPairAutomation({ now: () => npNow, importLegacy: () => undefined });
     taskPairService.setScheduler(npAutomation);
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     taskPairService.setScheduler(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
     setTaskPairStoreForTests(undefined);
@@ -2526,6 +2543,7 @@ describe('TaskPairAutomation provision exclude forwarding', () => {
     provisionCalls = [];
     provisionHandler = async () => undefined;
     upsertSession(brainWithBothPool());
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
     // Real pool picker (`listTaskPairCandidates`) runs with no pickCandidate override.
     automation = new TaskPairAutomation({
       now: () => now,

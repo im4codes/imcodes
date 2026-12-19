@@ -31,6 +31,7 @@ import {
   TASK_PAIR_BOTH_IDLE_NUDGE_MS,
   TASK_PAIR_BRAIN_HEARTBEAT_REASON,
   TASK_PAIR_NUDGE_REASON_PREFIX,
+  TASK_PAIR_WORKSPACE_NONE,
   hasTaskPairNeedsDecisionMarker,
   resolveTaskPairBrainReminderInterval,
   TASK_PAIR_BRAIN_MIN_GAP_MS,
@@ -2566,7 +2567,34 @@ export class TaskPairAutomation implements TaskPairScheduler {
         this.#logQueueSkip(project, pair, detail);
         continue;
       }
+      const expectedEpoch = pair.scheduling?.epoch ?? 0;
       if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expectedRevision) continue;
+      // Prepare the workspace BEFORE flipping the pair to `working` or sending
+      // any brief. `this.#queueRuns` serializes admission per (project, brain),
+      // so the pair remains `queued` (retaining its participant reservation and
+      // retrying cleanly on failure) without ever exposing a working-without-
+      // workspace state.
+      const needsAsyncWorkspace = pair.workspaceKind !== TASK_PAIR_WORKSPACE_NONE
+        && (!pair.workspace || pair.workspace.status !== 'active');
+      let prepared: Awaited<ReturnType<typeof taskPairService.prepareWorkspace>> = { ok: true, workspace: pair.workspace };
+      if (needsAsyncWorkspace) {
+        prepared = await taskPairService.prepareWorkspace(project, pair.taskId, { executor, auditor });
+        if (!prepared.ok) {
+          const detail = `workspace preparation failed: ${prepared.detail}`;
+          this.#flagQuiet(project, pair.taskId, 'waiting_for_capacity', detail);
+          this.#logQueueSkip(project, pair, detail);
+          continue;
+        }
+        const afterPrepare = store.getPair(project, pair.taskId);
+        if (!afterPrepare
+          || afterPrepare.revision !== expectedRevision
+          || afterPrepare.state.status !== 'queued'
+          || isTaskPairSuspended(afterPrepare.state)
+          || (afterPrepare.state.scheduling?.epoch ?? 0) !== expectedEpoch
+          || !this.#scheduleStillCurrent(project, afterPrepare.state)) {
+          continue;
+        }
+      }
       const result = taskPairService.applyMarker({
         project,
         writer: 'daemon',
@@ -2574,22 +2602,25 @@ export class TaskPairAutomation implements TaskPairScheduler {
         source: 'queue',
         now: this.#now(),
         eventId: `queue:${project}:${pair.taskId}:dispatch:${this.#now()}`,
+        ...(prepared.workspace ? { preparedWorkspace: prepared.workspace } : {}),
       });
       const dispatchedStored = this.#healStaleCapacityFlags(project, pair.taskId) ?? store.getPair(project, pair.taskId);
       const dispatched = dispatchedStored?.state;
       if (!dispatched || !result.pair) continue;
       const cleaned = dispatched;
       open += 1;
+      if (prepared.created && prepared.nonGit) {
+        await taskPairService.notifyNonGitWorkspaceProvisioned(project, cleaned, prepared.nonGit, prepared.brainNotice);
+      }
       if (opts?.beforeDeliverBriefs) {
         await opts.beforeDeliverBriefs(cleaned);
       } else {
         await refreshPairIdentityForParticipants(cleaned);
       }
       if (pair.brief !== undefined) {
-        // The executor's worktree exists before the brief that names it is sent.
-        const withWorkspace = await taskPairService.ensureWorkspace(project, pair.taskId) ?? cleaned;
-        await sendTaskPairMessage(executor, pair.taskId, 'dispatch', `${pair.brief}${buildDispatchTrailer(withWorkspace)}`, undefined, [{ project, taskId: pair.taskId, epoch: pair.scheduling?.epoch ?? 0 }]);
-        if (auditor !== TASK_PAIR_NO_AUDITOR) await sendTaskPairMessage(auditor, pair.taskId, 'auditor-assigned', buildAuditorAssignmentMessage(cleaned), undefined, [{ project, taskId: pair.taskId, epoch: pair.scheduling?.epoch ?? 0 }]);
+        // The executor's worktree was already committed atomically with `working`.
+        await sendTaskPairMessage(executor, pair.taskId, 'dispatch', `${pair.brief}${buildDispatchTrailer(cleaned)}`, undefined, [{ project, taskId: pair.taskId, epoch: expectedEpoch }]);
+        if (auditor !== TASK_PAIR_NO_AUDITOR) await sendTaskPairMessage(auditor, pair.taskId, 'auditor-assigned', buildAuditorAssignmentMessage(cleaned), undefined, [{ project, taskId: pair.taskId, epoch: expectedEpoch }]);
       } else {
         // DISPATCH never required a brief (unlike QUEUE); a queued pair that
         // reached here without one -- a bare DISPATCH the queue could not

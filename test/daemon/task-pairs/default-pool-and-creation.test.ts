@@ -140,8 +140,10 @@ describe('queue admission with no pool uses the default, with distinct sessions 
     upsertSession(brainRecord());
     automation = new TaskPairAutomation({ now: () => now, importLegacy: () => undefined });
     taskPairService.setScheduler(automation);
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     taskPairService.setScheduler(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
     setTaskPairStoreForTests(undefined);
@@ -558,6 +560,7 @@ describe('pair_create end to end with no pool', () => {
     setTaskPairStoreForTests(new TaskPairStore(':memory:'));
     setTaskPairDeliveryDepsForTests({ send: async () => undefined });
     upsertSession(brainRecord());
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
     let launches = 0;
     setPairSessionCreationDepsForTests({
       createSession: async (request) => {
@@ -572,6 +575,7 @@ describe('pair_create end to end with no pool', () => {
     });
   });
   afterEach(async () => {
+    vi.restoreAllMocks();
     await taskPairService.waitForIdle();
     setPairSessionCreationDepsForTests(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
@@ -707,6 +711,7 @@ describe('configured execution pool auto-expansion, economy pool, diagnostics, a
     setTaskPairStoreForTests(new TaskPairStore(':memory:'));
     setTaskPairDeliveryDepsForTests({ send: async () => undefined });
     upsertSession(configuredBrain());
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
     let launches = 0;
     setPairSessionCreationDepsForTests({
       createSession: async (request) => {
@@ -734,6 +739,7 @@ describe('configured execution pool auto-expansion, economy pool, diagnostics, a
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await taskPairService.waitForIdle();
     setPairSessionCreationDepsForTests(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
@@ -975,6 +981,7 @@ describe('unconfigured pool regression guard: skipped pool config with dependsOn
     setTaskPairStoreForTests(new TaskPairStore(':memory:'));
     setTaskPairDeliveryDepsForTests({ send: async () => undefined });
     upsertSession(brainRecord());
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
     automation = new TaskPairAutomation({
       now: () => 1_700_000_000_000,
       importLegacy: () => undefined,
@@ -1014,6 +1021,7 @@ describe('unconfigured pool regression guard: skipped pool config with dependsOn
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await taskPairService.waitForIdle();
     taskPairService.setScheduler(undefined);
     setPairSessionCreationDepsForTests(undefined);

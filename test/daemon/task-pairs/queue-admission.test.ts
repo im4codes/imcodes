@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
 import { removeSession, upsertSession } from '../../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
@@ -47,8 +47,10 @@ describe('queued pair admission', () => {
     for (const record of [session(BRAIN, 'brain'), session(EXEC, 'w1'), session(EXEC2, 'w2'), session(AUD, 'w3')]) upsertSession(record);
     automation = new TaskPairAutomation({ now: () => now, isBusy: (name) => busy.has(name), importLegacy: () => undefined, poolOf: () => 'primary' });
     taskPairService.setScheduler(automation);
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
   afterEach(async () => {
+    vi.restoreAllMocks();
     await flush();
     clearSupervisionHeartbeatProjectionsForTests();
     taskPairService.setScheduler(undefined);

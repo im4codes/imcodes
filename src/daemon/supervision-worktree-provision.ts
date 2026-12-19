@@ -68,9 +68,7 @@ function within(root: string, candidate: string): boolean {
   return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..');
 }
 
-export const SUPERVISION_GIT_TIMEOUT_MS = 20_000;
-
-async function git(cwd: string, args: string[], timeout = SUPERVISION_GIT_TIMEOUT_MS): Promise<string> {
+async function git(cwd: string, args: string[], timeout = 20_000): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd, timeout, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
   });
@@ -238,11 +236,11 @@ async function inspectExistingWorktree(input: {
         detail: 'existing assignment worktree index is locked',
       };
     }
-    const head = (await git(actualRoot, ['rev-parse', 'HEAD'], SUPERVISION_GIT_TIMEOUT_MS)).trim().toLowerCase();
+    const head = (await git(actualRoot, ['rev-parse', 'HEAD'], 5_000)).trim().toLowerCase();
     if (head !== input.baseRevision) {
       return { ok: false, reason: SUPERVISION_WORKTREE_PROVISION_REASONS.BASE_MISMATCH, detail: `existing HEAD ${head} does not match ${input.baseRevision}` };
     }
-    const dirty = (await git(actualRoot, ['status', '--porcelain=v1', '--untracked-files=all'], SUPERVISION_GIT_TIMEOUT_MS)).trim();
+    const dirty = (await git(actualRoot, ['status', '--porcelain=v1', '--untracked-files=all'], 5_000)).trim();
     if (await exists(join(actualGitDir, 'index.lock'))) {
       return {
         ok: false,
@@ -414,7 +412,7 @@ export async function resolveSupervisionWorktreeBase(input: {
 }): Promise<{ ok: true; baseRevision: string } | { ok: false; reason: SupervisionWorktreeProvisionReason; detail: string }> {
   try {
     const root = await realpath(resolve(input.projectRoot));
-    if ((await git(root, ['rev-parse', '--is-inside-work-tree'], SUPERVISION_GIT_TIMEOUT_MS).catch(() => '')).trim() !== 'true') {
+    if ((await git(root, ['rev-parse', '--is-inside-work-tree'], 5_000).catch(() => '')).trim() !== 'true') {
       // A project the supervision system has never seen as a Git repo (or one
       // an implementer's edits landed in before anyone ran `git init`) has no
       // commit to diff, freeze, or audit against -- the whole worktree/bundle
@@ -426,7 +424,7 @@ export async function resolveSupervisionWorktreeBase(input: {
       await ensureSupervisionProjectGitRepo(root);
     }
     const requested = input.requestedBaseRevision?.trim() || 'HEAD';
-    const baseRevision = (await git(root, ['rev-parse', '--verify', '--end-of-options', `${requested}^{commit}`], SUPERVISION_GIT_TIMEOUT_MS)).trim().toLowerCase();
+    const baseRevision = (await git(root, ['rev-parse', '--verify', '--end-of-options', `${requested}^{commit}`], 5_000)).trim().toLowerCase();
     if (!COMMIT_RE.test(baseRevision)) throw new Error('resolved base is not a commit');
     return { ok: true, baseRevision };
   } catch (error) {
@@ -570,7 +568,7 @@ async function ensureSupervisionAssignmentWorktreeOnce(input: {
       'worktree', 'add', ...(registered ? ['--force'] : []),
       '--detach', '--', worktreePath, input.baseRevision,
     ]);
-    const head = (await git(worktreePath, ['rev-parse', 'HEAD'], SUPERVISION_GIT_TIMEOUT_MS)).trim().toLowerCase();
+    const head = (await git(worktreePath, ['rev-parse', 'HEAD'], 5_000)).trim().toLowerCase();
     const createdGitDir = await gitDir(worktreePath);
     if (head !== input.baseRevision || await commonDir(worktreePath) !== sourceCommonDir
       || await exists(join(createdGitDir, 'index.lock'))) {

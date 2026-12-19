@@ -187,60 +187,136 @@ describe('changed files and the review (manifest based, no git)', () => {
     expect(changes!.find((c) => c.path === 'src/a.ts')).toMatchObject({ sizeBefore: 20, sizeAfter: 22 });
   });
 
-  it('CAUSAL: same-size edits with identical mtime (fresh racy window, old file via ctimeNs/ino, and legacy manifest) are always detected', async () => {
-    makeProject();
-    // Make src/deep/b.ts and README.md strictly older than the 2s racy-clean window before cloning.
-    const oldTime = new Date(Date.now() - 60_000);
-    utimesSync(join(project, 'src', 'deep', 'b.ts'), oldTime, oldTime);
-    utimesSync(join(project, 'README.md'), oldTime, oldTime);
-    utimesSync(join(project, 'crlf.txt'), oldTime, oldTime);
-    await clone();
+  it('CAUSAL: same-size edits with identical mtime (new manifest, old whole-second target outside 2s window, legacy manifest, and project-side isolation) are always handled safely', async () => {
+    const oldWholeSec = new Date(Math.floor((Date.now() - 60_000) / 1000) * 1000);
+    const oldTargetEngine: CloneFile = async (from, to) => {
+      await copyFile(from, to);
+      utimesSync(to, oldWholeSec, oldWholeSec);
+    };
+    mkdirSync(join(project, 'src'), { recursive: true });
+    writeFileSync(join(project, 'in-place.txt'), 'user\n');
+    writeFileSync(join(project, 'rename.txt'), 'user\n');
+    writeFileSync(join(project, 'only-proj.txt'), 'abcd\n');
+    writeFileSync(join(project, 'both.txt'), 'abcd\n');
+    writeFileSync(join(project, 'untouched.txt'), 'same\n');
+    utimesSync(join(project, 'only-proj.txt'), oldWholeSec, oldWholeSec);
+    utimesSync(join(project, 'both.txt'), oldWholeSec, oldWholeSec);
+
+    const cloned = await createCowClone(project, taskDir, { engine: oldTargetEngine });
+    expect(cloned.ok).toBe(true);
     const manifest = (await readCowManifest(taskDir))!;
-    expect(manifest.entries['src/a.ts']?.cloneMtimeNs).toMatch(/^\d+$/);
-    expect(manifest.entries['src/a.ts']?.cloneCtimeNs).toMatch(/^\d+$/);
-    expect(manifest.entries['src/a.ts']?.cloneIno).toMatch(/^\d+$/);
+    expect(manifest.entries['in-place.txt']?.cloneMtimeNs).toMatch(/^\d+$/);
+    expect(manifest.entries['in-place.txt']?.cloneCtimeNs).toMatch(/^\d+$/);
+    expect(manifest.entries['in-place.txt']?.cloneIno).toMatch(/^\d+$/);
+    expect(manifest.entries['only-proj.txt']?.mtimeNs).toMatch(/^\d+$/);
+    expect(manifest.entries['only-proj.txt']?.ctimeNs).toMatch(/^\d+$/);
+    expect(manifest.entries['only-proj.txt']?.ino).toMatch(/^\d+$/);
+    // Strictly outside any 2s racy-clean window.
+    expect(Math.abs(manifest.createdAt - manifest.entries['in-place.txt']!.cloneMtimeMs!)).toBeGreaterThan(50_000);
 
-    // 1. Fresh file inside racy window: same byte length, forced identical mtime.
-    const freshClonePath = join(taskDir, 'src', 'a.ts');
-    const freshStat = statSync(freshClonePath);
-    writeFileSync(freshClonePath, 'export const a = 2;\n');
-    utimesSync(freshClonePath, freshStat.atime, freshStat.mtime);
+    // 1. In-place edit on clone with exact identical mtimeNs.
+    const inPlacePath = join(taskDir, 'in-place.txt');
+    const inPlaceBefore = statSync(inPlacePath, { bigint: true });
+    writeFileSync(inPlacePath, 'edit\n');
+    utimesSync(inPlacePath, oldWholeSec, oldWholeSec);
+    const inPlaceAfter = statSync(inPlacePath, { bigint: true });
+    expect(inPlaceAfter.mtimeNs).toBe(inPlaceBefore.mtimeNs);
+    expect(inPlaceAfter.size).toBe(inPlaceBefore.size);
 
-    // 2. Old file outside racy window (in-place write): same byte length, forced identical mtime.
-    const oldInPlacePath = join(taskDir, 'src', 'deep', 'b.ts');
-    const oldInPlaceStat = statSync(oldInPlacePath);
-    writeFileSync(oldInPlacePath, 'export const b = 3;\n');
-    utimesSync(oldInPlacePath, oldInPlaceStat.atime, oldInPlaceStat.mtime);
+    // 2. Atomic temp+rename edit on clone with exact identical mtimeNs.
+    const renamePath = join(taskDir, 'rename.txt');
+    const renameBefore = statSync(renamePath, { bigint: true });
+    const tmpPath = join(taskDir, 'rename.txt.tmp');
+    writeFileSync(tmpPath, 'edit\n');
+    renameSync(tmpPath, renamePath);
+    utimesSync(renamePath, oldWholeSec, oldWholeSec);
+    const renameAfter = statSync(renamePath, { bigint: true });
+    expect(renameAfter.mtimeNs).toBe(renameBefore.mtimeNs);
+    expect(renameAfter.size).toBe(renameBefore.size);
 
-    // 3. Old file outside racy window (atomic temp+rename): same byte length, forced identical mtime.
-    const oldRenamePath = join(taskDir, 'README.md');
-    const oldRenameStat = statSync(oldRenamePath);
-    const oldRenameContent = readFileSync(oldRenamePath, 'utf8');
-    const tmpPath = join(taskDir, 'README.md.tmp');
-    writeFileSync(tmpPath, oldRenameContent.slice(0, -1).replace(/./, (ch) => (ch === 'x' ? 'y' : 'x')) + oldRenameContent.slice(-1));
-    renameSync(tmpPath, oldRenamePath);
-    utimesSync(oldRenamePath, oldRenameStat.atime, oldRenameStat.mtime);
+    // 3. Project-only edit (same size, exact restored mtime) while clone is untouched: MUST NOT be reported or overwritten.
+    writeFileSync(join(project, 'only-proj.txt'), 'user\n');
+    utimesSync(join(project, 'only-proj.txt'), oldWholeSec, oldWholeSec);
 
-    // crlf.txt stays untouched (old file): must NOT be reported.
+    // 4. Both clone AND project edited (same size, exact restored mtime): MUST be detected as conflict.
+    writeFileSync(join(taskDir, 'both.txt'), 'pair\n');
+    utimesSync(join(taskDir, 'both.txt'), oldWholeSec, oldWholeSec);
+    writeFileSync(join(project, 'both.txt'), 'user\n');
+    utimesSync(join(project, 'both.txt'), oldWholeSec, oldWholeSec);
+
     const changes = await computeCowChanges(taskDir, manifest);
     expect(changes!.map((c) => `${c.kind}:${c.path}`)).toEqual([
-      'modified:README.md',
-      'modified:src/a.ts',
-      'modified:src/deep/b.ts',
+      'modified:both.txt',
+      'modified:in-place.txt',
+      'modified:rename.txt',
     ]);
+    const review = (await buildCowReview(taskDir, manifest, changes))!;
+    expect(review.diff).toContain('diff --git a/in-place.txt b/in-place.txt');
+    expect(review.diff).toContain('-user');
+    expect(review.diff).toContain('+edit');
 
-    // 4. Legacy manifest without nanosecond/inode fields still catches fresh same-size same-mtime edit via racy-clean check.
+    // applyBackCow refuses because both.txt changed in project, AND leaves only-proj.txt as 'user'.
+    const applied = await applyBackCow(taskDir);
+    expect(applied.status).toBe('conflict');
+    expect((applied as { conflicts: Array<{ path: string; reason: string }> }).conflicts).toEqual([
+      { path: 'both.txt', reason: 'changed_in_project' },
+    ]);
+    expect(readFileSync(join(project, 'only-proj.txt'), 'utf8')).toBe('user\n');
+    expect(readFileSync(join(project, 'both.txt'), 'utf8')).toBe('user\n');
+
+    // 5. Legacy manifest (missing nanosecond/inode fields) outside the 2s window still detects same-size same-mtime clone edits.
     const legacyManifest = {
       ...manifest,
       entries: Object.fromEntries(
         Object.entries(manifest.entries).map(([rel, entry]) => {
-          const { cloneMtimeNs: _m, cloneCtimeNs: _c, cloneIno: _i, ...legacy } = entry;
+          const { mtimeNs: _pm, ctimeNs: _pc, ino: _pi, cloneMtimeNs: _cm, cloneCtimeNs: _cc, cloneIno: _ci, ...legacy } = entry;
           return [rel, legacy];
         }),
       ),
     };
     const legacyChanges = await computeCowChanges(taskDir, legacyManifest);
-    expect(legacyChanges!.map((c) => c.path)).toContain('src/a.ts');
+    expect(legacyChanges!.map((c) => c.path)).toContain('in-place.txt');
+    expect(legacyChanges!.map((c) => c.path)).toContain('rename.txt');
+  });
+
+  it('project-only edit with untouched clone is noop; chunked comparison detects tail-byte diff on >128KB file', async () => {
+    const oldWholeSec = new Date(Math.floor((Date.now() - 60_000) / 1000) * 1000);
+    const big = Buffer.alloc(200 * 1024, 0x61);
+    writeFileSync(join(project, 'only.txt'), 'abcd\n');
+    writeFileSync(join(project, 'big.bin'), big);
+    utimesSync(join(project, 'only.txt'), oldWholeSec, oldWholeSec);
+    await clone();
+
+    // Touch project file only with same size and exact restored mtime -> clone is untouched -> noop, never overwritten.
+    writeFileSync(join(project, 'only.txt'), 'user\n');
+    utimesSync(join(project, 'only.txt'), oldWholeSec, oldWholeSec);
+    expect(await computeCowChanges(taskDir)).toEqual([]);
+    expect(await applyBackCow(taskDir)).toEqual({ status: 'noop' });
+    expect(readFileSync(join(project, 'only.txt'), 'utf8')).toBe('user\n');
+
+    // Flip only the very last byte of the 200 KiB clone file (beyond the 64 KiB chunk size).
+    const bigEdited = Buffer.from(big);
+    bigEdited[bigEdited.length - 1] = 0x62;
+    writeFileSync(join(taskDir, 'big.bin'), bigEdited);
+    const changes = await computeCowChanges(taskDir);
+    expect(changes!.map((c) => `${c.kind}:${c.path}`)).toEqual(['modified:big.bin']);
+
+    // Verify undo does not clobber a same-size same-mtime user edit made after apply.
+    writeFileSync(join(taskDir, 'only.txt'), 'pair\n');
+    // Restore project/only.txt to original content only in a fresh pair below for clean undo test.
+    const dir2 = join(base, 'works', 'task-undo');
+    const p2 = join(base, 'project-undo');
+    mkdirSync(p2, { recursive: true });
+    writeFileSync(join(p2, 'f.txt'), 'abcd\n');
+    expect((await createCowClone(p2, dir2, { engine: plainCopy })).ok).toBe(true);
+    writeFileSync(join(dir2, 'f.txt'), 'pair\n');
+    expect((await applyBackCow(dir2)).status).toBe('applied');
+    const writtenStat = statSync(join(p2, 'f.txt'));
+    writeFileSync(join(p2, 'f.txt'), 'user\n');
+    utimesSync(join(p2, 'f.txt'), writtenStat.atime, writtenStat.mtime);
+    const undone = await undoApplyBack(dir2);
+    expect(undone.skipped).toEqual([{ path: 'f.txt', reason: 'changed_since_apply' }]);
+    expect(readFileSync(join(p2, 'f.txt'), 'utf8')).toBe('user\n');
   });
 
   it('nothing edited -> no changes; the daemon directories and heavy dirs the pair created are not part of the work', async () => {
@@ -412,9 +488,10 @@ describe('applyBackCow', () => {
 
   it('UNDO restores exactly: bytes, permissions, deleted files, links; added files and created directories are removed', async () => {
     makeProject();
-    await editedClone();
     chmodSync(join(project, 'src', 'a.ts'), 0o640);
-    // chmod changes ctime, not mtime: the base fingerprint still matches.
+    await editedClone();
+    // Clone changes permissions to 0o644; UNDO must restore the project's pre-apply 0o640.
+    chmodSync(join(taskDir, 'src', 'a.ts'), 0o644);
     const before = tree(project, [], true);
     expect((await applyBackCow(taskDir)).status).toBe('applied');
     expect(tree(project, [], true)).not.toEqual(before);

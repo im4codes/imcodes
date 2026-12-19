@@ -124,9 +124,11 @@ describe('Brain work dispatch opens driven pairs', () => {
       importLegacy: () => undefined,
     });
     taskPairService.setScheduler(automation);
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     taskPairService.setScheduler(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
     setTaskPairStoreForTests(undefined);
@@ -451,8 +453,10 @@ describe('a pool with no auditor-role entry (jdzj)', () => {
     // pick, matching every pre-existing assertion in this file.
     process.env.IMCODES_IMPLICIT_AUDITOR_GRACE_MS = '0';
     setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     setTaskPairStoreForTests(undefined);
     delete process.env.IMCODES_SUPERVISION_ENGINE;
     delete process.env.IMCODES_IMPLICIT_AUDITOR_GRACE_MS;

@@ -9,7 +9,7 @@ import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
  * for a BLOCKED participant states the real cause instead of the generic
  * no-auditor text.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
 import { removeSession, upsertSession } from '../../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
@@ -147,9 +147,11 @@ describe('scheduler: limit-triggered failover, needs_auditor invariant, and real
       session(AUD, 'w2', { agentType: 'claude-code-sdk', providerId: 'anthropic', activeModel: ANTHROPIC_AUDITOR_MODEL }),
     ]) upsertSession(record);
     taskPairService.init();
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await taskPairService.dispose();
     taskPairService.setScheduler(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
@@ -166,6 +168,7 @@ describe('scheduler: limit-triggered failover, needs_auditor invariant, and real
     taskPairService.setScheduler(automation);
 
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T1 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T1 -->');
     await flush();
     sent = [];
@@ -190,6 +193,7 @@ describe('scheduler: limit-triggered failover, needs_auditor invariant, and real
     taskPairService.setScheduler(automation);
 
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T2 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T2 -->');
     await flush();
     sent = [];
@@ -215,6 +219,7 @@ describe('scheduler: limit-triggered failover, needs_auditor invariant, and real
     taskPairService.setScheduler(automation);
 
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T3 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T3 -->');
     await flush();
     // Simulate the stale state the owner reported: a real, idle, unlimited
@@ -239,6 +244,7 @@ describe('scheduler: limit-triggered failover, needs_auditor invariant, and real
     taskPairService.setScheduler(automation);
 
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T4 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T4 -->');
     await flush();
     sent = [];
@@ -267,6 +273,7 @@ describe('scheduler: limit-triggered failover, needs_auditor invariant, and real
     }, { source: 'daemon', confidence: 'high', ts: now });
 
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T5 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T5 -->');
     await flush();
     sent = [];
@@ -290,6 +297,7 @@ describe('scheduler: limit-triggered failover, needs_auditor invariant, and real
     taskPairService.setScheduler(automation);
 
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH T6 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T6 -->');
     await flush();
     sent = [];

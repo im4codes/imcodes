@@ -176,6 +176,83 @@ describe('a queued pair starts only through admission', () => {
     expect(brief[0]!.text).toContain(pair('D2').workspace!.path);
   });
 
+  it('CAUSAL: a failed workspace preparation keeps a queued pair queued with zero dispatch, and retries cleanly to working with one dispatch', async () => {
+    await queuedBehindCapacity();
+    const realPrepare = taskPairService.prepareWorkspace.bind(taskPairService);
+    let failNext = true;
+    const spy = vi.spyOn(taskPairService, 'prepareWorkspace').mockImplementation(async (project, taskId, overrides) => {
+      if (taskId === 'D2' && failNext) {
+        failNext = false;
+        return { ok: false, detail: 'simulated git worktree add failure' };
+      }
+      return realPrepare(project, taskId, overrides);
+    });
+    try {
+      marker(BRAIN, '<!-- IMCODES_TASK DONE D1 force=true -->');
+      await flush();
+      expect(pair('D2').status).toBe('queued');
+      expect(pair('D2').workspace).toBeUndefined();
+      expect(sentTo(EXEC2, 'dispatch')).toHaveLength(0);
+
+      await automation.runQueue(PROJECT, BRAIN);
+      await flush();
+      expect(pair('D2').status).toBe('working');
+      expect(pair('D2').workspace).toMatchObject({ kind: 'worktree', status: 'active' });
+      expect(existsSync(pair('D2').workspace!.path)).toBe(true);
+      expect(sentTo(EXEC2, 'dispatch')).toHaveLength(1);
+      expect(sentTo(EXEC2, 'dispatch')[0]!.text).toContain(pair('D2').workspace!.path);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('CAUSAL: while workspace preparation is suspended the pair stays queued with zero dispatch, and cancelling aborts commit', async () => {
+    await queuedBehindCapacity();
+    const realPrepare = taskPairService.prepareWorkspace.bind(taskPairService);
+    let releasePrep!: () => void;
+    let enteredPrep!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredPrep = resolve; });
+    const gate = new Promise<void>((resolve) => { releasePrep = resolve; });
+    const spy = vi.spyOn(taskPairService, 'prepareWorkspace').mockImplementation(async (project, taskId, overrides) => {
+      if (taskId === 'D2') {
+        const result = await realPrepare(project, taskId, overrides);
+        enteredPrep();
+        await gate;
+        return result;
+      }
+      return realPrepare(project, taskId, overrides);
+    });
+    try {
+      marker(BRAIN, '<!-- IMCODES_TASK DONE D1 force=true -->');
+      await entered;
+      expect(pair('D2').status).toBe('queued');
+      expect(pair('D2').workspace).toBeUndefined();
+      expect(sentTo(EXEC2, 'dispatch')).toHaveLength(0);
+
+      marker(BRAIN, '<!-- IMCODES_TASK CANCEL D2 -->');
+      releasePrep();
+      await flush();
+      expect(pair('D2').status).toBe('cancelled');
+      expect(sentTo(EXEC2, 'dispatch')).toHaveLength(0);
+    } finally {
+      releasePrep();
+      spy.mockRestore();
+    }
+  });
+
+  it('workspace=none queued pair admits cleanly with no workspace and one dispatch', async () => {
+    marker(BRAIN, '<!-- IMCODES_TASK QUEUE - max=1 -->');
+    marker(BRAIN, `<!-- IMCODES_TASK DISPATCH W1 title="First" executor=${EXEC} auditor=${AUD} -->\nfirst\n<!-- IMCODES_TASK_END W1 -->`);
+    await flush();
+    marker(BRAIN, `<!-- IMCODES_TASK DISPATCH W2 title="NoneWs" executor=${EXEC2} auditor=${AUD2} workspace=none -->\nnone brief\n<!-- IMCODES_TASK_END W2 -->`);
+    await flush();
+    marker(BRAIN, '<!-- IMCODES_TASK DONE W1 force=true -->');
+    await flush();
+    expect(pair('W2').status).toBe('working');
+    expect(pair('W2').workspace).toBeUndefined();
+    expect(sentTo(EXEC2, 'dispatch')).toHaveLength(1);
+  });
+
   it('an urgent queued pair on a full queue is also left to admission by a Brain send', async () => {
     await queuedBehindCapacity(' urgent=true');
     brainSends('D2', EXEC2, 'brain-send-urgent');

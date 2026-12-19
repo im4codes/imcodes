@@ -91,7 +91,9 @@ import {
   type TaskPairEventSource,
   type TaskPairIntent,
   type TaskPairMarker,
+  type TaskPairNonGitInfo,
   type TaskPairState,
+  type TaskPairWorkspace,
   type TaskPairWorkspaceRequest,
   type TaskPairResourceMode,
   type TaskPairResourceClaim,
@@ -240,6 +242,8 @@ export interface ApplyMarkerInput {
   structuredAuditDetails?: import('../../../shared/task-pair.js').TaskPairAuditDetails;
   /** Internal non-marker provenance attrs supplied only by trusted daemon handlers (never scanned from text markers). */
   trustedEventAttrs?: Record<string, string>;
+  /** Internal pre-provisioned workspace committed atomically with a queue admission DISPATCH. */
+  preparedWorkspace?: TaskPairWorkspace;
 }
 
 export interface TaskPairBriefDelivery {
@@ -1169,12 +1173,15 @@ export class TaskPairService {
         && transition.toStatus !== undefined
         && !isTerminalTaskPairStatus(transition.toStatus);
       const workspace = transition.pair.workspace;
+      const withPrepared = input.preparedWorkspace && (!workspace || workspace.status === 'removed')
+        ? { ...transition.pair, workspace: input.preparedWorkspace }
+        : transition.pair;
       const pairToSave = reopensWorkspace && workspace
         ? {
-            ...transition.pair,
+            ...withPrepared,
             workspace: { ...workspace, status: 'active' as const, endedAt: undefined, keptReason: undefined, strippedAt: undefined },
           }
-        : transition.pair;
+        : withPrepared;
       stored = store.savePair(input.project, redirectMaterialToCurrentWorkspace(pairToSave), {
         expectedRevision: existing?.revision,
         event,
@@ -1270,7 +1277,9 @@ export class TaskPairService {
     // A terminal transition always frees its named participant and must wake
     // queue admission immediately, even when the transition's slot_changed
     // intent was suppressed because this pair had observed a stale binding.
-    if (stored && transition.toStatus && isTerminalTaskPairStatus(transition.toStatus)
+    const hasImmediateSlotWake = immediateIntents.some((intent) => intent.kind === 'slot_changed');
+    if (stored && !hasImmediateSlotWake
+      && transition.toStatus && isTerminalTaskPairStatus(transition.toStatus)
       && transition.fromStatus && !isTerminalTaskPairStatus(transition.fromStatus)) {
       if (this.#scheduler?.runQueue) this.#track(Promise.resolve(this.#scheduler.runQueue(input.project, stored.state.brain)));
     }
@@ -2420,6 +2429,91 @@ export class TaskPairService {
    * pair takes its ended workspace back. Returns the pair as stored afterwards
    * (re-read: markers may have landed while git ran).
    */
+  async notifyNonGitWorkspaceProvisioned(
+    project: string,
+    pair: TaskPairState,
+    nonGit: TaskPairNonGitInfo,
+    brainNotice?: string,
+  ): Promise<void> {
+    this.#recordWorkspaceEvent(
+      project,
+      pair,
+      TASK_PAIR_WORKSPACE_EFFECTS.NON_GIT_MODE,
+      { mode: nonGit.mode, ...(nonGit.fallbackReason ? { reason: nonGit.fallbackReason } : {}) },
+      {},
+      false,
+    );
+    const line = brainNotice ?? buildNonGitModeLine(pair, nonGit);
+    if (line) await sendTaskPairMessage(pair.brain, pair.taskId, 'brain-non-git-mode', line);
+  }
+
+  /**
+   * Prepare a workspace for a pair BEFORE committing its externally visible
+   * `working` transition (used by queue admission so a failed provision never
+   * leaves a pair `working` without a workspace or dispatches a brief for it).
+   */
+  async prepareWorkspace(
+    project: string,
+    taskId: string,
+    overrides: { executor?: string; auditor?: string } = {},
+  ): Promise<
+    | { ok: true; workspace?: TaskPairWorkspace; created?: boolean; nonGit?: TaskPairNonGitInfo; brainNotice?: string }
+    | { ok: false; detail: string }
+  > {
+    const store = getTaskPairStore();
+    const current = store.getPair(project, taskId)?.state;
+    if (!current || isTerminalTaskPairStatus(current.status)) {
+      return { ok: false, detail: 'pair is not active' };
+    }
+    const candidate: TaskPairState = {
+      ...current,
+      ...(overrides.executor ? { executor: overrides.executor } : {}),
+      ...(overrides.auditor ? { auditor: overrides.auditor } : {}),
+    };
+    if (!candidate.executor) return { ok: false, detail: 'no executor yet' };
+    if (candidate.workspaceKind === TASK_PAIR_WORKSPACE_NONE) {
+      return { ok: true, workspace: undefined };
+    }
+    if (candidate.workspace && candidate.workspace.status !== 'removed') {
+      if (candidate.workspace.status === 'active') {
+        return { ok: true, workspace: candidate.workspace };
+      }
+      const workspace: TaskPairWorkspace = { ...candidate.workspace, status: 'active' };
+      delete workspace.endedAt;
+      delete workspace.keptReason;
+      delete workspace.strippedAt;
+      return {
+        ok: true,
+        workspace,
+      };
+    }
+    await this.checkDiskPressure(Date.now(), { force: true, waitMs: DISK_PREFLIGHT_WAIT_MS }).catch(() => undefined);
+    const provision = await provisionTaskPairWorkspace(project, candidate).catch((error: unknown) => ({
+      ok: false as const,
+      detail: error instanceof Error ? error.message : 'workspace provisioning failed',
+    }));
+    if (!provision.ok) {
+      logger.warn({ taskId, detail: provision.detail }, 'task-pair: executor workspace not created');
+      return { ok: false, detail: provision.detail };
+    }
+    return {
+      ok: true,
+      created: true,
+      workspace: {
+        kind: provision.kind,
+        path: provision.path,
+        ...(provision.base ? { base: provision.base } : {}),
+        ...(provision.branch ? { branch: provision.branch } : {}),
+        ...(provision.nonGit ? { nonGit: provision.nonGit } : {}),
+        ...(provision.workingDir ? { workingDir: provision.workingDir } : {}),
+        createdAt: Date.now(),
+        status: 'active',
+      },
+      ...(provision.nonGit ? { nonGit: provision.nonGit } : {}),
+      ...(provision.brainNotice ? { brainNotice: provision.brainNotice } : {}),
+    };
+  }
+
   async ensureWorkspace(project: string, taskId: string): Promise<TaskPairState | undefined> {
     const store = getTaskPairStore();
     const currentStored = store.getPair(project, taskId);
@@ -2447,36 +2541,19 @@ export class TaskPairService {
     }
     // Before a new worktree is created: make room from finished pairs if the
     // volume is short. Never blocks provisioning for long or fails it.
-    await this.checkDiskPressure(Date.now(), { force: true, waitMs: DISK_PREFLIGHT_WAIT_MS }).catch(() => undefined);
-    const provision = await provisionTaskPairWorkspace(project, current).catch((error: unknown) => ({
-      ok: false as const, detail: error instanceof Error ? error.message : 'workspace provisioning failed',
-    }));
+    const prepared = await this.prepareWorkspace(project, taskId);
     const latest = store.getPair(project, taskId);
     if (!latest) return undefined;
     if (latest.state.executor !== current.executor || isTerminalTaskPairStatus(latest.state.status)
       || (latest.state.workspace && latest.state.workspace.status !== 'removed')) return latest.state;
-    if (!provision.ok) {
-      logger.warn({ taskId, detail: provision.detail }, 'task-pair: executor workspace not created');
-      return latest.state;
-    }
+    if (!prepared.ok || !prepared.workspace) return latest.state;
     const next: TaskPairState = {
       ...latest.state,
-      workspace: {
-        kind: provision.kind,
-        path: provision.path,
-        ...(provision.base ? { base: provision.base } : {}),
-        ...(provision.branch ? { branch: provision.branch } : {}),
-        ...(provision.nonGit ? { nonGit: provision.nonGit } : {}),
-        ...(provision.workingDir ? { workingDir: provision.workingDir } : {}),
-        createdAt: Date.now(),
-        status: 'active',
-      },
+      workspace: prepared.workspace,
     };
     store.savePair(project, next, { expectedRevision: latest.revision });
-    if (provision.nonGit) {
-      this.#recordWorkspaceEvent(project, next, TASK_PAIR_WORKSPACE_EFFECTS.NON_GIT_MODE, { mode: provision.nonGit.mode, ...(provision.nonGit.fallbackReason ? { reason: provision.nonGit.fallbackReason } : {}) }, {}, false);
-      const line = provision.brainNotice ?? buildNonGitModeLine(next, provision.nonGit);
-      if (line) await sendTaskPairMessage(next.brain, taskId, 'brain-non-git-mode', line);
+    if (prepared.created && prepared.nonGit) {
+      await this.notifyNonGitWorkspaceProvisioned(project, next, prepared.nonGit, prepared.brainNotice);
     }
     return next;
   }

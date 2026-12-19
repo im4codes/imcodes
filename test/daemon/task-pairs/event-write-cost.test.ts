@@ -14,7 +14,7 @@ import {
   setTaskPairStoreForTests,
 } from '../../../src/daemon/task-pairs/store.js';
 import { setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/delivery.js';
-import { TaskPairService } from '../../../src/daemon/task-pairs/service.js';
+import { TaskPairService, taskPairService } from '../../../src/daemon/task-pairs/service.js';
 import { TaskPairAutomation } from '../../../src/daemon/task-pairs/scheduler.js';
 import { TASK_PAIR_IDEMPOTENT_STARTED_EFFECT, type TaskPairState } from '../../../shared/task-pair.js';
 
@@ -91,11 +91,13 @@ describe('per-event pair write cost', () => {
     const realPublish = automation.publishBadges.bind(automation);
     (automation as unknown as { publishBadges: () => void }).publishBadges = () => { badgePublishes += 1; realPublish(); };
     service.setScheduler(automation);
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
     saved = 0;
     unsubscribe = getTaskPairStore().onPairSaved(() => { saved += 1; });
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     unsubscribe();
     await service.dispose();
@@ -142,6 +144,7 @@ describe('per-event pair write cost', () => {
       const store = getTaskPairStore();
       const queued = pairState(1, 'queued');
       putTaskPairFixture(store, PROJECT, queued);
+      admit(queued, 5_000_000);
       started(queued.executor!, queued.taskId, 'first', 5_000_000);
       const stamp = 5_000_000 + 7 * 60_000;
       started(queued.executor!, queued.taskId, 'repeat', stamp);

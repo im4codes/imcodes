@@ -7,7 +7,7 @@
  * that case either (see tsk_cd_pairs_no_pool_ask). Pool roles govern only an
  * automatic pick, when neither a session nor a model is named.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
 import { upsertSession } from '../../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
@@ -173,8 +173,10 @@ describe('owner rule: scheduler wires an explicit executormodel=/auditormodel= t
     sent = [];
     setTaskPairDeliveryDepsForTests({ send: async (target, text) => { sent.push({ target, text }); } });
     for (const record of [session(BRAIN, 'brain'), session(EXEC, 'w1')]) upsertSession(record);
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
   async function cleanupFixture(): Promise<void> {
+    vi.restoreAllMocks();
     // Stop producers, then drain their tracked work before replacing any
     // process-wide dependency used by asynchronous delivery continuations.
     automation?.stop();
@@ -187,7 +189,7 @@ describe('owner rule: scheduler wires an explicit executormodel=/auditormodel= t
   }
   afterEach(cleanupFixture);
 
-  it('picks the auditor purely by the requested model, never consulting the allowlist mock', () => {
+  it('picks the auditor purely by the requested model, never consulting the allowlist mock', async () => {
     let seenRequestedModel: string | undefined;
     automation = new TaskPairAutomation({
       now: () => now,
@@ -209,6 +211,7 @@ describe('owner rule: scheduler wires an explicit executormodel=/auditormodel= t
       `<!-- IMCODES_TASK DISPATCH T60 executor=${EXEC} auditormodel=claude-sonnet-5 -->`,
       'owner-rule-turn-1', now,
     );
+    await taskPairService.waitForIdle();
 
     expect(seenRequestedModel).toBe('claude-sonnet-5');
     const pair = getTaskPairStore().getPair(PROJECT, 'T60')!.state;

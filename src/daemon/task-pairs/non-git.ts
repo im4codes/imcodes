@@ -14,8 +14,9 @@
  */
 import { execFileOffMainCallback as execFile } from '../../util/exec-helper.js';
 import { createHash, randomBytes } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import {
-  chmod, constants as fsConstants, copyFile, lstat, lutimes, mkdir, readFile, readdir, readlink, rename, rm, rmdir, statfs, symlink, unlink, utimes, writeFile,
+  chmod, constants as fsConstants, copyFile, lstat, lutimes, mkdir, open, readFile, readdir, readlink, rename, rm, rmdir, statfs, symlink, unlink, utimes, writeFile,
 } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
@@ -35,12 +36,11 @@ const MANIFEST_VERSION = 1;
 const JOURNAL_VERSION = 2;
 /** File times of a cloned file and its source can differ by filesystem rounding: within this they are "unchanged". */
 const MTIME_TOLERANCE_MS = 2;
-/** Classic racy-clean window: a file whose mtime is close to when the manifest was taken is verified by content. */
-const RACY_CLEAN_WINDOW_MS = 2_000;
 /** More files than this and the project is not cloned (in-place instead): the walk itself would be the cost. */
 export const COW_CLONE_MAX_FILES = 400_000;
 const REVIEW_FILE_MAX_BYTES = 8 * 1024 * 1024;
 const BINARY_SNIFF_BYTES = 8000;
+const COMPARE_CHUNK_BYTES = 64 * 1024;
 
 const sameMtime = (a: number, b: number): boolean => Math.abs(a - b) <= MTIME_TOLERANCE_MS;
 const isInside = (parent: string, child: string): boolean => {
@@ -56,6 +56,9 @@ export interface CowManifestEntry {
   /** Project side at clone time: the identity the project file must still have at apply-back. */
   size: number;
   mtimeMs: number;
+  mtimeNs?: string;
+  ctimeNs?: string;
+  ino?: string;
   mode: number;
   /** Symlink target (links only). */
   target?: string;
@@ -271,7 +274,7 @@ export async function createCowClone(
   const clock = options.now ?? Date.now;
   const started = clock();
   const freeBefore = await freeBytes(target);
-  const walked = await walk(root, isInside(root, target) ? target : undefined, options.maxFiles ?? COW_CLONE_MAX_FILES, false)
+  const walked = await walk(root, isInside(root, target) ? target : undefined, options.maxFiles ?? COW_CLONE_MAX_FILES, false, true)
     .catch((error: unknown) => ({ error: (error as Error).message }));
   if ('error' in walked) return { ok: false, reason: 'read_failed', detail: `reading the project failed: ${walked.error}` };
   if ('tooMany' in walked) return { ok: false, reason: 'too_many_files', detail: `the project has more than ${options.maxFiles ?? COW_CLONE_MAX_FILES} files` };
@@ -332,6 +335,9 @@ export async function createCowClone(
           kind: 'file',
           size: entry.size,
           mtimeMs: entry.mtimeMs,
+          ...(entry.mtimeNs !== undefined ? { mtimeNs: entry.mtimeNs } : {}),
+          ...(entry.ctimeNs !== undefined ? { ctimeNs: entry.ctimeNs } : {}),
+          ...(entry.ino !== undefined ? { ino: entry.ino } : {}),
           mode: entry.mode,
           cloneSize: Number(cloned.size),
           cloneMtimeMs: Number(cloned.mtimeNs) / 1_000_000,
@@ -370,24 +376,88 @@ export interface CowChange {
   modeOnly?: boolean;
 }
 
+/** Bounded-memory chunked byte comparison with early exit on the first differing chunk. */
 async function sameBytes(a: string, b: string): Promise<boolean> {
   const [sa, sb] = await Promise.all([lstat(a).catch(() => undefined), lstat(b).catch(() => undefined)]);
-  if (!sa || !sb || sa.size !== sb.size) return false;
-  const [ba, bb] = await Promise.all([readFile(a).catch(() => undefined), readFile(b).catch(() => undefined)]);
-  return Boolean(ba && bb && ba.equals(bb));
+  if (!sa || !sb || !sa.isFile() || !sb.isFile() || sa.size !== sb.size) return false;
+  if (sa.size === 0) return true;
+  let fa: Awaited<ReturnType<typeof open>> | undefined;
+  let fb: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    [fa, fb] = await Promise.all([open(a, 'r'), open(b, 'r')]);
+    const bufA = Buffer.allocUnsafe(COMPARE_CHUNK_BYTES);
+    const bufB = Buffer.allocUnsafe(COMPARE_CHUNK_BYTES);
+    let offset = 0;
+    while (offset < sa.size) {
+      const toRead = Math.min(COMPARE_CHUNK_BYTES, sa.size - offset);
+      const [ra, rb] = await Promise.all([
+        fa.read(bufA, 0, toRead, offset),
+        fb.read(bufB, 0, toRead, offset),
+      ]);
+      if (ra.bytesRead !== rb.bytesRead || ra.bytesRead === 0) return false;
+      if (!bufA.subarray(0, ra.bytesRead).equals(bufB.subarray(0, rb.bytesRead))) return false;
+      offset += ra.bytesRead;
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await Promise.all([fa?.close().catch(() => undefined), fb?.close().catch(() => undefined)]);
+  }
 }
 
-/** The project file still has the size and mtime it had when the clone was made. */
-async function projectMatchesBase(abs: string, entry: CowManifestEntry): Promise<boolean> {
+async function sha256Short(abs: string): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const h = createHash('sha256');
+    const stream = createReadStream(abs);
+    stream.on('data', (chunk) => h.update(chunk));
+    stream.on('end', () => resolvePromise(h.digest('hex').slice(0, 12)));
+    stream.on('error', reject);
+  });
+}
+
+async function fileLooksBinary(abs: string, size: number): Promise<boolean> {
+  if (size <= 0) return false;
+  const fh = await open(abs, 'r').catch(() => undefined);
+  if (!fh) return false;
+  try {
+    const len = Math.min(BINARY_SNIFF_BYTES, size);
+    const buf = Buffer.allocUnsafe(len);
+    const { bytesRead } = await fh.read(buf, 0, len, 0);
+    return buf.subarray(0, bytesRead).includes(0);
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+}
+
+/** The project file still matches the exact identity captured when the clone was made (strict when nanosecond/inode fingerprints exist). */
+async function projectMatchesBase(abs: string, entry: Pick<CowManifestEntry, 'kind' | 'size' | 'mtimeMs' | 'mtimeNs' | 'ctimeNs' | 'ino' | 'target'>): Promise<boolean> {
+  if (entry.kind === 'link') {
+    const info = await lstat(abs).catch(() => undefined);
+    return Boolean(info?.isSymbolicLink() && (await readlink(abs).catch(() => undefined)) === entry.target);
+  }
+  const hasStrict = entry.mtimeNs !== undefined && entry.ctimeNs !== undefined && entry.ino !== undefined;
+  if (hasStrict) {
+    const info = await lstat(abs, { bigint: true }).catch(() => undefined);
+    return Boolean(
+      info?.isFile()
+      && Number(info.size) === entry.size
+      && info.ino.toString() === entry.ino
+      && info.mtimeNs.toString() === entry.mtimeNs
+      && info.ctimeNs.toString() === entry.ctimeNs,
+    );
+  }
   const info = await lstat(abs).catch(() => undefined);
-  if (!info) return false;
-  if (entry.kind === 'link') return info.isSymbolicLink() && (await readlink(abs).catch(() => undefined)) === entry.target;
-  return info.isFile() && info.size === entry.size && sameMtime(info.mtimeMs, entry.mtimeMs);
+  return Boolean(info?.isFile() && info.size === entry.size && sameMtime(info.mtimeMs, entry.mtimeMs));
 }
 
 /**
  * Files added, modified or deleted in the clone since it was made, judged against the manifest. A file whose
- * clone-side fingerprint changed but whose bytes still equal the project original (a `touch`) is not a change.
+ * clone-side fingerprint changed but whose bytes still equal an unmodified project original (a `touch`) is not a change.
+ *
+ * New manifests carry exact nanosecond mtime/ctime + inode fingerprints for both sides, so untouched clones require
+ * zero content reads even right after cloning. Legacy manifests lacking those fields conservatively verify files
+ * whose ctime is at or after manifest creation (bounded chunked compare) so same-size same-mtime edits are never missed.
  */
 export async function computeCowChanges(taskDir: string, manifest?: CowManifest): Promise<CowChange[] | undefined> {
   const base = manifest ?? await readCowManifest(taskDir);
@@ -411,13 +481,16 @@ export async function computeCowChanges(taskDir: string, manifest?: CowManifest)
     const exactTimeAvailable = before.cloneMtimeNs !== undefined && before.cloneCtimeNs !== undefined;
     const timeSame = exactTimeAvailable
       ? entry.mtimeNs === before.cloneMtimeNs && entry.ctimeNs === before.cloneCtimeNs
-      : before.cloneMtimeMs !== undefined && sameMtime(entry.mtimeMs, before.cloneMtimeMs);
-    const racy = before.cloneMtimeMs !== undefined && Math.abs(base.createdAt - before.cloneMtimeMs) <= RACY_CLEAN_WINDOW_MS;
-    const untouched = sizeSame && inoSame && timeSame && !racy;
+      : before.cloneMtimeMs !== undefined
+        && sameMtime(entry.mtimeMs, before.cloneMtimeMs)
+        && entry.ctimeNs !== undefined
+        && Number(BigInt(entry.ctimeNs) / 1_000_000n) < base.createdAt - MTIME_TOLERANCE_MS;
+    const untouched = sizeSame && inoSame && timeSame;
     const modeChanged = before.cloneMode !== undefined && entry.mode !== before.cloneMode;
     if (untouched && !modeChanged) continue;
     const original = join(base.projectRoot, ...parts(entry.rel));
-    const contentSame = untouched || (await projectMatchesBase(original, before) && await sameBytes(original, join(taskDir, ...parts(entry.rel))));
+    const cloneFile = join(taskDir, ...parts(entry.rel));
+    const contentSame = untouched || (await projectMatchesBase(original, before) && await sameBytes(original, cloneFile));
     if (contentSame && !modeChanged) continue;
     changes.push({ path: entry.rel, kind: 'modified', sizeBefore: before.size, sizeAfter: entry.size, ...(contentSame ? { modeOnly: true } : {}) });
   }
@@ -448,8 +521,6 @@ function run(file: string, args: readonly string[]): Promise<{ stdout: string; m
     });
   });
 }
-
-const isBinary = (buffer: Buffer): boolean => buffer.subarray(0, BINARY_SNIFF_BYTES).includes(0);
 
 /** A unified diff of two files labelled a/<rel> b/<rel>: `git diff --no-index` (stateless, stores nothing) or `diff -u`. */
 async function unifiedDiff(rel: string, before: string | undefined, after: string | undefined): Promise<string | undefined> {
@@ -491,16 +562,23 @@ export async function buildCowReview(taskDir: string, manifest?: CowManifest, pr
     const clone = join(taskDir, ...parts(change.path));
     if (change.isLink) { summaries.push(`${change.kind} link ${change.path}`); continue; }
     if (change.modeOnly) { summaries.push(`mode changed ${change.path}`); continue; }
-    const before = change.kind === 'added' ? undefined : await readFile(original).catch(() => undefined);
-    const after = change.kind === 'deleted' ? undefined : await readFile(clone).catch(() => undefined);
-    if ((change.kind !== 'added' && !before) || (change.kind !== 'deleted' && !after)) { summaries.push(`${change.kind} ${change.path} (unreadable)`); continue; }
-    const hash = (buffer: Buffer | undefined) => buffer ? createHash('sha256').update(buffer).digest('hex').slice(0, 12) : '-';
-    if ((before && isBinary(before)) || (after && isBinary(after)) || (before?.length ?? 0) > REVIEW_FILE_MAX_BYTES || (after?.length ?? 0) > REVIEW_FILE_MAX_BYTES) {
-      summaries.push(`${change.kind} binary/large ${change.path}: ${before?.length ?? 0} -> ${after?.length ?? 0} bytes, sha256 ${hash(before)} -> ${hash(after)}`);
+    const beforeStat = change.kind === 'added' ? undefined : await lstat(original).catch(() => undefined);
+    const afterStat = change.kind === 'deleted' ? undefined : await lstat(clone).catch(() => undefined);
+    if ((change.kind !== 'added' && !beforeStat?.isFile()) || (change.kind !== 'deleted' && !afterStat?.isFile())) { summaries.push(`${change.kind} ${change.path} (unreadable)`); continue; }
+    const beforeSize = beforeStat?.size ?? 0;
+    const afterSize = afterStat?.size ?? 0;
+    const isLarge = beforeSize > REVIEW_FILE_MAX_BYTES || afterSize > REVIEW_FILE_MAX_BYTES;
+    const isBin = isLarge
+      || (beforeStat ? await fileLooksBinary(original, beforeSize) : false)
+      || (afterStat ? await fileLooksBinary(clone, afterSize) : false);
+    if (isBin) {
+      const beforeHash = beforeStat ? await sha256Short(original).catch(() => '-') : '-';
+      const afterHash = afterStat ? await sha256Short(clone).catch(() => '-') : '-';
+      summaries.push(`${change.kind} binary/large ${change.path}: ${beforeSize} -> ${afterSize} bytes, sha256 ${beforeHash} -> ${afterHash}`);
       continue;
     }
-    const diff = await unifiedDiff(change.path, before ? original : undefined, after ? clone : undefined);
-    if (diff === undefined) { summaries.push(`${change.kind} ${change.path}: ${before?.length ?? 0} -> ${after?.length ?? 0} bytes (no diff tool available)`); continue; }
+    const diff = await unifiedDiff(change.path, beforeStat ? original : undefined, afterStat ? clone : undefined);
+    if (diff === undefined) { summaries.push(`${change.kind} ${change.path}: ${beforeSize} -> ${afterSize} bytes (no diff tool available)`); continue; }
     if (diff.trim()) chunks.push(diff.endsWith('\n') ? diff : `${diff}\n`);
   }
   const full = chunks.join('');
@@ -530,11 +608,11 @@ interface JournalEntry {
   /** The project had this path (a backup of it exists). */
   hadOld: boolean;
   /** What the project file was at the base (manifest), for a modify/delete. */
-  base?: Pick<CowManifestEntry, 'kind' | 'size' | 'mtimeMs' | 'target'>;
+  base?: Pick<CowManifestEntry, 'kind' | 'size' | 'mtimeMs' | 'mtimeNs' | 'ctimeNs' | 'ino' | 'target'>;
   /** The new link target (links). */
   newTarget?: string;
-  /** Size/mtime of the project file right after the apply wrote it. */
-  written?: { size: number; mtimeMs: number };
+  /** Identity of the project file right after the apply wrote it. */
+  written?: { size: number; mtimeMs: number; mtimeNs?: string; ctimeNs?: string; ino?: string };
   done: boolean;
 }
 
@@ -678,7 +756,17 @@ export async function applyBackCow(
         op: change.kind === 'added' ? 'add' : change.kind === 'deleted' ? 'delete' : 'modify',
         isLink: Boolean(change.isLink),
         hadOld: Boolean(existing),
-        ...(base ? { base: { kind: base.kind, size: base.size, mtimeMs: base.mtimeMs, ...(base.target !== undefined ? { target: base.target } : {}) } } : {}),
+        ...(base ? {
+          base: {
+            kind: base.kind,
+            size: base.size,
+            mtimeMs: base.mtimeMs,
+            ...(base.mtimeNs !== undefined ? { mtimeNs: base.mtimeNs } : {}),
+            ...(base.ctimeNs !== undefined ? { ctimeNs: base.ctimeNs } : {}),
+            ...(base.ino !== undefined ? { ino: base.ino } : {}),
+            ...(base.target !== undefined ? { target: base.target } : {}),
+          },
+        } : {}),
         done: false,
       };
       if (change.isLink && change.kind !== 'deleted') entry.newTarget = await readlink(join(taskDir, ...parts(change.path)));
@@ -709,8 +797,14 @@ export async function applyBackCow(
         }
         await rename(temporary, safe.abs);
         journal.tempFiles = journal.tempFiles.filter((name) => name !== temporary);
-        const written = await lstat(safe.abs);
-        entry.written = { size: written.size, mtimeMs: written.mtimeMs };
+        const written = await lstat(safe.abs, { bigint: true });
+        entry.written = {
+          size: Number(written.size),
+          mtimeMs: Number(written.mtimeNs) / 1_000_000,
+          mtimeNs: written.mtimeNs.toString(),
+          ctimeNs: written.ctimeNs.toString(),
+          ino: written.ino.toString(),
+        };
       }
       entry.done = true;
       await writeJournal(taskDir, journal);
@@ -747,6 +841,8 @@ export async function rollbackApplyBack(
   const journal = options.journal ?? await readApplyBackJournal(taskDir);
   const result: RollbackResult = { ok: true, restored: [], removed: [], skipped: [] };
   if (!journal) return result;
+  const manifest = await readCowManifest(taskDir);
+  let manifestDirty = false;
   const projectRoot = journal.projectRoot;
   for (const temporary of journal.tempFiles) await rm(temporary, { force: true }).catch(() => undefined);
   journal.tempFiles = [];
@@ -757,8 +853,8 @@ export async function rollbackApplyBack(
     const present = Boolean(info && !info.isDirectory());
     const holdsNew = entry.op !== 'delete' && present && info !== undefined && (entry.isLink
       ? info.isSymbolicLink() && (await readlink(safe.abs).catch(() => undefined)) === entry.newTarget
-      : Boolean(entry.written && info.size === entry.written.size && sameMtime(info.mtimeMs, entry.written.mtimeMs)));
-    const holdsOld = entry.hadOld && present && entry.base !== undefined && await projectMatchesBase(safe.abs, { ...entry.base, mode: 0 });
+      : Boolean(entry.written && await projectMatchesBase(safe.abs, { kind: 'file', ...entry.written })));
+    const holdsOld = entry.hadOld && present && entry.base !== undefined && await projectMatchesBase(safe.abs, entry.base);
     if (entry.hadOld) {
       if (holdsOld && !holdsNew) continue; // never written (or already restored)
       // Only what the apply wrote, or a deletion the apply made, is restored over.
@@ -770,12 +866,30 @@ export async function rollbackApplyBack(
       await copyPreserving(backup, temporary);
       await rename(temporary, safe.abs);
       result.restored.push(entry.path);
+      // Restoring from our verified backup creates a new inode/ctime; refresh the
+      // manifest's project-side fingerprint so a subsequent retry apply still
+      // validates strictly against what rollback placed on disk.
+      const baseEntry = manifest?.entries[entry.path];
+      if (manifest && baseEntry && baseEntry.kind === 'file' && !entry.isLink) {
+        const restored = await lstat(safe.abs, { bigint: true }).catch(() => undefined);
+        if (restored?.isFile()) {
+          baseEntry.size = Number(restored.size);
+          baseEntry.mtimeMs = Number(restored.mtimeNs) / 1_000_000;
+          baseEntry.mtimeNs = restored.mtimeNs.toString();
+          baseEntry.ctimeNs = restored.ctimeNs.toString();
+          baseEntry.ino = restored.ino.toString();
+          manifestDirty = true;
+        }
+      }
     } else if (holdsNew) {
       await unlink(safe.abs);
       result.removed.push(entry.path);
     } else if (present) {
       result.skipped.push({ path: entry.path, reason: 'changed_since_apply' });
     }
+  }
+  if (manifest && manifestDirty) {
+    await writeAtomic(manifestPath(taskDir), JSON.stringify(manifest)).catch(() => undefined);
   }
   for (const dir of [...journal.createdDirs].reverse()) await rmdir(dir).catch(() => undefined);
   journal.status = options.finalStatus ?? 'rolled_back';

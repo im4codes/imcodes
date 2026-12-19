@@ -125,9 +125,11 @@ describe('pairs run without legacy supervision artifacts', () => {
     taskPairService.init();
     // Material and wording only here; pair workspaces are covered in pairs-workspace.test.ts.
     setTaskPairWorkspaceDepsForTests({ projectRootOf: () => undefined });
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await taskPairService.dispose();
     taskPairService.setScheduler(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
@@ -179,6 +181,7 @@ describe('pairs run without legacy supervision artifacts', () => {
     // directly, which would be exactly the checkout fallback removed for
     // the "never send the auditor the project checkout" fix.
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH M2 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT M2 -->');
     await flush();
     await new Promise((resolve) => setTimeout(resolve, 300));
@@ -194,6 +197,7 @@ describe('pairs run without legacy supervision artifacts', () => {
 
   it('answers every legacy tool on a pairs task with the pairs view and a role-appropriate marker, never a legacy demand', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH M3 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT M3 worktree=/w head=1234567 -->');
     // An auditor trained on peer_audit_reply: its verdict is recorded and it is shown the marker.
     const reply = await handleLegacyToolOnPairs(MEMORY_MCP_TOOL_NAMES.PEER_AUDIT_REPLY, AUD, {
@@ -434,6 +438,7 @@ describe('pairs run without legacy supervision artifacts', () => {
 
   it('replaces a REAL rate-limited auditor at once, unlike a mere capacity error', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH M6 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT M6 worktree=/w head=abc1234 -->');
     await flush();
     sent = [];

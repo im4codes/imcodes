@@ -11,7 +11,7 @@ import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
  *  5. The one-time correction of the pairs already mis-imported.
  */
 import { createRequire } from 'node:module';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
 import { removeSession, upsertSession } from '../../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
@@ -141,9 +141,11 @@ describe('pairs that stopped driving themselves (215 / jdzj)', () => {
     });
     taskPairService.setScheduler(automation);
     taskPairService.init();
+    vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await taskPairService.dispose();
     taskPairService.setScheduler(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
@@ -246,6 +248,7 @@ describe('pairs that stopped driving themselves (215 / jdzj)', () => {
     // already held stays queued (and a participant's marker no longer starts it), so the
     // other six open pairs of the same executor are seeded as copies, as the Q2 case below does.
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH ${ids[0]} executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     // Owner rule: an auditor verdict requires material from READY_FOR_AUDIT.
     marker(EXEC, `<!-- IMCODES_TASK READY_FOR_AUDIT ${ids[0]} path=/workspace -->`);
     marker(AUD, `<!-- IMCODES_TASK PASS ${ids[0]} blocking=P0 -->`);
@@ -340,6 +343,7 @@ describe('pairs that stopped driving themselves (215 / jdzj)', () => {
 
   it('reassigns a REAL rate-limited executor to a spare at once (owner correction: failover, not a hold)', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH L1 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     // Owner rule: a PASS must close a material-backed audit round.
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT L1 path=/workspace -->');
     marker(AUD, '<!-- IMCODES_TASK PASS L1 blocking=P0 -->');
@@ -357,6 +361,7 @@ describe('pairs that stopped driving themselves (215 / jdzj)', () => {
 
   it('holds a merely capacity-limited executor without nudging, escalates only after the silence limit, and resumes after the limit clears', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH L1b executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     // Owner rule: a PASS must close a material-backed audit round.
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT L1b path=/workspace -->');
     marker(AUD, '<!-- IMCODES_TASK PASS L1b blocking=P0 -->');
@@ -398,6 +403,7 @@ describe('pairs that stopped driving themselves (215 / jdzj)', () => {
 
   it('still replaces a usage-limited auditor at once', async () => {
     marker(BRAIN, `<!-- IMCODES_TASK DISPATCH L2 executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
     // Owner rule: a verdict applies only to a material-backed audit round.
     marker(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT L2 path=/workspace -->');
     await flush();
