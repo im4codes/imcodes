@@ -201,6 +201,11 @@ export function RemoteDesktopGuestAccess({
     userId: string | null;
     serverUrl: string | null;
   } | null>(null);
+  const resolvedRemoteScopeRef = useRef<{
+    queryKey: string;
+    userId: string | null;
+    serverUrl: string | null;
+  } | null>(null);
   const [loadedScopeKey, setLoadedScopeKey] = useState<string | null>(null);
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
@@ -218,6 +223,13 @@ export function RemoteDesktopGuestAccess({
     queryKey: string;
     seq: number;
     promise: Promise<{ userId: string | null; serverUrl: string | null }>;
+  } | null>(null);
+  const lastSettledScopeProbeRef = useRef<{
+    api: RemoteDesktopAccessApi;
+    queryKey: string;
+    seq: number;
+    userId: string | null;
+    serverUrl: string | null;
   } | null>(null);
   const activeAttemptTargetScopeKeyRef = useRef<string | null>(null);
   const prevScopeKeyRef = useRef<string | null>(null);
@@ -238,6 +250,8 @@ export function RemoteDesktopGuestAccess({
     identityEpochRef.current += 1;
     remoteScopeSeqRef.current += 1;
     inFlightScopeProbeRef.current = null;
+    lastSettledScopeProbeRef.current = null;
+    resolvedRemoteScopeRef.current = null;
     activeAttemptTargetScopeKeyRef.current = null;
   }
   const remoteScopeQueryKeyRef = useRef(remoteScopeQueryKey);
@@ -294,6 +308,12 @@ export function RemoteDesktopGuestAccess({
         serverUrl: liveScope?.serverUrl?.trim() ? liveScope.serverUrl.trim() : null,
       }))
       .catch(() => ({ userId: null, serverUrl: null }))
+      .then((settled) => {
+        if (seq === remoteScopeSeqRef.current && remoteScopeQueryKeyRef.current === queryKey) {
+          lastSettledScopeProbeRef.current = { api, queryKey, seq, ...settled };
+        }
+        return settled;
+      })
       .finally(() => {
         if (inFlightScopeProbeRef.current?.seq === seq) {
           inFlightScopeProbeRef.current = null;
@@ -316,11 +336,13 @@ export function RemoteDesktopGuestAccess({
     if (!alive.current || remoteScopeQueryKeyRef.current !== queryKey || seq !== remoteScopeSeqRef.current) {
       return false;
     }
-    setResolvedRemoteScope({
+    const next = {
       queryKey,
       userId: resolved.userId,
       serverUrl: resolved.serverUrl,
-    });
+    };
+    resolvedRemoteScopeRef.current = next;
+    setResolvedRemoteScope(next);
     return true;
   }, []);
 
@@ -397,14 +419,15 @@ export function RemoteDesktopGuestAccess({
     expectedScopeKey?: string,
   ) => {
     if (!isCanonicalRemoteDesktopConnectNodeIdString(nodeId)) return;
-    const resolvedName = explicitName?.trim() || savedNameByNodeIdRef.current.get(nodeId) || undefined;
+    const targetKey = expectedScopeKey ?? `${scope.serverUrl ?? ''}\u0000${scope.userId?.trim() || 'anon'}`;
+    const fallbackName = scopeKeyRef.current === targetKey ? savedNameByNodeIdRef.current.get(nodeId) : undefined;
+    const resolvedName = explicitName?.trim() || fallbackName || undefined;
     const updated = recordRemoteDesktopConnectHistory(scope, {
       publicNodeId: nodeId,
       name: resolvedName,
       mode,
       lastOutcome,
     });
-    const targetKey = expectedScopeKey ?? `${scope.serverUrl ?? ''}\u0000${scope.userId?.trim() || 'anon'}`;
     if (
       alive.current
       && scopeKeyRef.current === targetKey
@@ -423,7 +446,12 @@ export function RemoteDesktopGuestAccess({
     ready: RemoteDesktopGuestReady,
     targetLabel: string,
     seq: number,
-    historyContext?: { scope: RemoteDesktopConnectHistoryScope; mode: RemoteDesktopConnectHistoryMode; name?: string | null },
+    historyContext?: {
+      scope: RemoteDesktopConnectHistoryScope;
+      mode: RemoteDesktopConnectHistoryMode;
+      name?: string | null;
+      expectedScopeKey?: string;
+    },
   ) => {
     const proof = await createRemoteDesktopBootstrapProof(ready);
     if (!isCurrentAttempt(seq)) return;
@@ -431,11 +459,17 @@ export function RemoteDesktopGuestAccess({
     session.current = null;
     setTarget(targetLabel);
     const attended = ready.source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK;
-    const attended = ready.source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK;
     let latestSessionState: RemoteDesktopGuestSessionState = attended ? 'waiting_for_consent' : 'approved';
     setState(latestSessionState);
     if (historyContext) {
-      recordHistoryOutcome(historyContext.scope, targetLabel, historyContext.mode, latestSessionState, historyContext.name);
+      recordHistoryOutcome(
+        historyContext.scope,
+        targetLabel,
+        historyContext.mode,
+        latestSessionState,
+        historyContext.name,
+        historyContext.expectedScopeKey,
+      );
     }
     try {
       const started = await sessionStarter.start({
@@ -453,7 +487,14 @@ export function RemoteDesktopGuestAccess({
         if (!isCurrentAttempt(seq)) return;
         setState(next);
         if (historyContext) {
-          recordHistoryOutcome(historyContext.scope, targetLabel, historyContext.mode, next, historyContext.name);
+          recordHistoryOutcome(
+            historyContext.scope,
+            targetLabel,
+            historyContext.mode,
+            next,
+            historyContext.name,
+            historyContext.expectedScopeKey,
+          );
         }
       });
       if (!isCurrentAttempt(seq)) {
@@ -467,7 +508,14 @@ export function RemoteDesktopGuestAccess({
       if (latestSessionState === 'waiting_for_consent' || latestSessionState === 'approved') {
         setState('failed');
         if (historyContext) {
-          recordHistoryOutcome(historyContext.scope, targetLabel, historyContext.mode, 'failed', historyContext.name);
+          recordHistoryOutcome(
+            historyContext.scope,
+            targetLabel,
+            historyContext.mode,
+            'failed',
+            historyContext.name,
+            historyContext.expectedScopeKey,
+          );
         }
       }
     }
@@ -502,7 +550,12 @@ export function RemoteDesktopGuestAccess({
     }
   };
 
-  const captureSaveContext = (ready: RemoteDesktopGuestReady, targetLabel: string) => {
+  const captureSaveContext = (
+    ready: RemoteDesktopGuestReady,
+    targetLabel: string,
+    explicitName?: string | null,
+    expectedScopeKey?: string,
+  ) => {
     if (ready.source !== REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD) {
       saveReady.current = null;
       setSaveAvailable(false);
@@ -514,7 +567,10 @@ export function RemoteDesktopGuestAccess({
       bootstrapTicket: ready.bootstrapTicket,
       browserKeyThumbprint: ready.browserKey.thumbprint,
     };
-    setSaveCustomName(alias.trim() || savedNameByNodeIdRef.current.get(targetLabel) || '');
+    const fallbackName = (!expectedScopeKey || scopeKeyRef.current === expectedScopeKey)
+      ? (savedNameByNodeIdRef.current.get(targetLabel) || '')
+      : '';
+    setSaveCustomName((explicitName ?? '').trim() || fallbackName);
     setSaveAvailable(true);
   };
 
@@ -537,12 +593,59 @@ export function RemoteDesktopGuestAccess({
     setAliasError(null);
     setError(null);
     if (!scopeReadyRef.current && needsRemoteScopeProbe && typeof api.resolveAccountScope === 'function') {
-      const probe = await resolveLiveRemoteScope(opQueryKey);
+      let probe = await resolveLiveRemoteScope(opQueryKey);
+      let firstConfirmedUserId: string | null = probe.userId;
+      let firstConfirmedServerUrl: string | null = probe.serverUrl;
+      while (
+        probe.stale
+        && alive.current
+        && identityEpochRef.current === opIdentityEpoch
+        && remoteScopeQueryKeyRef.current === opQueryKey
+      ) {
+        const latest = inFlightScopeProbeRef.current;
+        if (latest && latest.api === api && latest.queryKey === opQueryKey) {
+          const latestResult = await latest.promise;
+          probe = {
+            seq: latest.seq,
+            ...latestResult,
+            stale: latest.seq !== remoteScopeSeqRef.current || remoteScopeQueryKeyRef.current !== opQueryKey,
+          };
+        } else if (
+          lastSettledScopeProbeRef.current
+          && lastSettledScopeProbeRef.current.api === api
+          && lastSettledScopeProbeRef.current.queryKey === opQueryKey
+          && lastSettledScopeProbeRef.current.seq === remoteScopeSeqRef.current
+        ) {
+          probe = {
+            seq: lastSettledScopeProbeRef.current.seq,
+            userId: lastSettledScopeProbeRef.current.userId,
+            serverUrl: lastSettledScopeProbeRef.current.serverUrl,
+            stale: false,
+          };
+        } else if (resolvedRemoteScopeRef.current?.queryKey === opQueryKey) {
+          probe = {
+            seq: remoteScopeSeqRef.current,
+            userId: resolvedRemoteScopeRef.current.userId,
+            serverUrl: resolvedRemoteScopeRef.current.serverUrl,
+            stale: false,
+          };
+        } else {
+          return;
+        }
+        if (firstConfirmedUserId === null) firstConfirmedUserId = probe.userId;
+        if (firstConfirmedServerUrl === null) firstConfirmedServerUrl = probe.serverUrl;
+      }
       if (
         !alive.current
         || identityEpochRef.current !== opIdentityEpoch
         || remoteScopeQueryKeyRef.current !== opQueryKey
         || probe.stale
+      ) {
+        return;
+      }
+      if (
+        (firstConfirmedUserId !== null && firstConfirmedUserId !== probe.userId)
+        || (firstConfirmedServerUrl !== null && probe.serverUrl !== null && firstConfirmedServerUrl !== probe.serverUrl)
       ) {
         return;
       }
@@ -754,8 +857,10 @@ export function RemoteDesktopGuestAccess({
       identityEpochRef.current += 1;
       remoteScopeSeqRef.current += 1;
       inFlightScopeProbeRef.current = null;
+      lastSettledScopeProbeRef.current = null;
       activeAttemptTargetScopeKeyRef.current = null;
       setExpectedAuthUserId(getExpectedUserId());
+      resolvedRemoteScopeRef.current = null;
       setResolvedRemoteScope(null);
       setAuthProbeEpoch((prev) => prev + 1);
     });
@@ -872,8 +977,7 @@ export function RemoteDesktopGuestAccess({
     const targetLabel = publicNodeId;
     const opQueryKey = remoteScopeQueryKey;
     const previousScopeKey = scopeKeyRef.current;
-    const wasAliasAutoFilled = aliasAutoFilledForRef.current !== null;
-    let attemptAlias = alias;
+    const attemptAlias = alias;
     const isPasswordBlank = password.length === 0;
     try {
       const serverScopeUrl = effectiveServerUrl ?? getApiBaseUrl();
@@ -888,15 +992,31 @@ export function RemoteDesktopGuestAccess({
           scopedUserId = probe.userId;
           if (!effectiveServerUrl && probe.serverUrl) resolvedScopeServerUrl = probe.serverUrl;
           const resolvedTargetScopeKey = `${resolvedScopeServerUrl ?? ''}\u0000${scopedUserId ?? 'anon'}`;
-          if (
-            wasAliasAutoFilled
-            && previousScopeKey !== resolvedTargetScopeKey
-            && !previousScopeKey.endsWith('\u0000anon')
-          ) {
-            attemptAlias = '';
+          const prevSep = previousScopeKey.indexOf('\u0000');
+          const prevUser = prevSep === -1 ? 'anon' : previousScopeKey.slice(prevSep + 1);
+          const nextUser = scopedUserId ?? 'anon';
+          const hadConfirmedScope = scopeReadyRef.current;
+          const isAnonRecovery = prevUser === 'anon' && nextUser !== 'anon';
+          const isRealScopeSwitch = hadConfirmedScope && previousScopeKey !== resolvedTargetScopeKey && !isAnonRecovery;
+          if (accountUserId === undefined && isRealScopeSwitch) {
+            // Discovered A -> B, A -> anon, or cross-server switch on submit:
+            // cancel this stale attempt and clear old-account form/bookmark state.
+            activeAttemptTargetScopeKeyRef.current = null;
+            setPassword('');
+            setPublicNodeId(normalizePublicNodeId(initialPublicNodeIdRef.current));
+            setAlias('');
+            aliasAutoFilledForRef.current = null;
+            setState('idle');
+            publishResolvedRemoteScope(opQueryKey, probe.seq, {
+              userId: probe.userId,
+              serverUrl: !effectiveServerUrl ? probe.serverUrl : null,
+            });
+            return;
           }
-          if (accountUserId === undefined && !probe.stale) {
-            activeAttemptTargetScopeKeyRef.current = resolvedTargetScopeKey;
+          if (accountUserId === undefined) {
+            if (isAnonRecovery) {
+              activeAttemptTargetScopeKeyRef.current = resolvedTargetScopeKey;
+            }
             publishResolvedRemoteScope(opQueryKey, probe.seq, {
               userId: probe.userId,
               serverUrl: !effectiveServerUrl ? probe.serverUrl : null,
@@ -939,12 +1059,13 @@ export function RemoteDesktopGuestAccess({
         return;
       }
       replacePublicNodeIdHistoryState(null, standalone);
-      captureSaveContext(result, targetLabel);
+      captureSaveContext(result, targetLabel, attemptAlias, expectedHistoryScopeKey);
       setSaved(false);
       await startReady(result, targetLabel, seq, {
         scope: keyScope,
         mode: isPasswordBlank ? 'consent' : 'password',
         name: attemptAlias,
+        expectedScopeKey: expectedHistoryScopeKey,
       });
     } catch (reason) {
       if (!isCurrentAttempt(seq)) return;

@@ -1235,6 +1235,197 @@ describe('RemoteDesktopGuestAccess', () => {
     expect(localStorage.getItem(readyHistoryKey)).toContain('7123456789');
   });
 
+  it('cancels stale submit and clears A bookmark alias when submit discovers A->B or A->anon switch', async () => {
+    const bookmarkKeyA = `imcodes_rd_saved_bookmarks_v1:${encodeURIComponent('https://srv.example')}:user-a`;
+    const bookmarkKeyB = `imcodes_rd_saved_bookmarks_v1:${encodeURIComponent('https://srv.example')}:user-b`;
+    localStorage.setItem(
+      bookmarkKeyA,
+      JSON.stringify([{ publicNodeId: '4668926325', name: 'Alpha-Office', savedAt: 1000, updatedAt: 1000 }]),
+    );
+
+    // (1) Attended consent submit discovers cookie switched A -> B.
+    const scopeAB = vi.fn()
+      .mockResolvedValueOnce({ userId: 'user-a', serverUrl: 'https://srv.example' })
+      .mockResolvedValueOnce({ userId: 'user-b', serverUrl: 'https://srv.example' });
+    const attendedAB = vi.fn(async () => ({ status: 'device_offline' as const }));
+    const listAB = vi.fn(async () => []);
+    const viewAB = render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{
+          resolveAccountScope: scopeAB,
+          listSavedDevices: listAB,
+          requestAttendedAccess: attendedAB,
+        } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /Alpha-Office/ }));
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('Alpha-Office');
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(scopeAB).toHaveBeenCalledTimes(2));
+    const resetIdAB = await screen.findByLabelText(/public_id/) as HTMLInputElement;
+    expect(screen.queryByText('Alpha-Office')).toBeNull();
+    expect(attendedAB).not.toHaveBeenCalled();
+    expect(resetIdAB.value).toBe('');
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('');
+    expect(localStorage.getItem(bookmarkKeyB)).toBeNull();
+    viewAB.unmount();
+
+    // (2) Password proof submit discovers cookie switched A -> B (must not invoke provePassword or saveDevice with Alpha-Office).
+    const scopePwAB = vi.fn()
+      .mockResolvedValueOnce({ userId: 'user-a', serverUrl: 'https://srv.example' })
+      .mockResolvedValueOnce({ userId: 'user-b', serverUrl: 'https://srv.example' });
+    const provePwAB = vi.fn(async () => ({
+      status: 'ready' as const,
+      hostId: 'host-pw',
+      serverId: 'srv-pw',
+      bootstrapTicket: 'B'.repeat(43),
+      expiresAt: Date.now() + 60_000,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD,
+      browserKey: await generateRemoteDesktopBrowserKeyPair(),
+    }));
+    const savePwAB = vi.fn(async () => ({ id: 'saved-b', publicNodeId: '4668926325', displayName: '4668926325', customName: null, savedAt: 2000 }));
+    const viewPwAB = render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{
+          resolveAccountScope: scopePwAB,
+          listSavedDevices: vi.fn(async () => []),
+          provePassword: provePwAB,
+          saveDevice: savePwAB,
+        } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={{ start: vi.fn(async () => ({ stop: vi.fn() })) }}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /Alpha-Office/ }));
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'secret-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await waitFor(() => expect(scopePwAB).toHaveBeenCalledTimes(2));
+    const resetIdPwAB = await screen.findByLabelText(/public_id/) as HTMLInputElement;
+    expect(screen.queryByText('Alpha-Office')).toBeNull();
+    expect(provePwAB).not.toHaveBeenCalled();
+    expect(savePwAB).not.toHaveBeenCalled();
+    expect(resetIdPwAB.value).toBe('');
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText(/password/) as HTMLInputElement).value).toBe('');
+    viewPwAB.unmount();
+
+    // (3) Attended consent submit discovers logout A -> anon.
+    const scopeAnon = vi.fn()
+      .mockResolvedValueOnce({ userId: 'user-a', serverUrl: 'https://srv.example' })
+      .mockResolvedValueOnce({ userId: null, serverUrl: 'https://srv.example' });
+    const attendedAnon = vi.fn(async () => ({ status: 'device_offline' as const }));
+    render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{
+          resolveAccountScope: scopeAnon,
+          listSavedDevices: vi.fn(async () => []),
+          requestAttendedAccess: attendedAnon,
+        } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /Alpha-Office/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(scopeAnon).toHaveBeenCalledTimes(2));
+    const resetIdAnon = await screen.findByLabelText(/public_id/) as HTMLInputElement;
+    expect(screen.queryByText('Alpha-Office')).toBeNull();
+    expect(attendedAnon).not.toHaveBeenCalled();
+    expect(resetIdAnon.value).toBe('');
+    expect((screen.getByLabelText(/alias_label/) as HTMLInputElement).value).toBe('');
+  });
+
+  it('completes a pending bookmark save followed immediately by connect on the same account without cross-account writes', async () => {
+    const bookmarkKeyA = `imcodes_rd_saved_bookmarks_v1:${encodeURIComponent('https://srv.example')}:user-a`;
+    const bookmarkKeyB = `imcodes_rd_saved_bookmarks_v1:${encodeURIComponent('https://srv.example')}:user-b`;
+
+    // Order 1: mount/save probe1 resolves A, then forced connect probe2 resolves A.
+    let resolve1!: (v: { userId: string | null; serverUrl: string | null }) => void;
+    let resolve2!: (v: { userId: string | null; serverUrl: string | null }) => void;
+    const scopeOrder1 = vi.fn()
+      .mockImplementationOnce(() => new Promise((r) => { resolve1 = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolve2 = r; }));
+    const view1 = render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{
+          resolveAccountScope: scopeOrder1,
+          listSavedDevices: vi.fn(async () => []),
+          requestAttendedAccess: vi.fn(async () => ({ status: 'device_offline' as const })),
+        } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '4668926325' } });
+    fireEvent.input(screen.getByLabelText(/alias_label/), { target: { value: 'Alpha-Office' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.bookmark_save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    expect(scopeOrder1).toHaveBeenCalledTimes(2);
+    resolve1({ userId: 'user-a', serverUrl: 'https://srv.example' });
+    await Promise.resolve();
+    resolve2({ userId: 'user-a', serverUrl: 'https://srv.example' });
+    expect(await screen.findByText('remote_desktop.guest.state_device_offline')).toBeTruthy();
+    await waitFor(() => expect(localStorage.getItem(bookmarkKeyA)).toContain('Alpha-Office'));
+    view1.unmount();
+
+    // Order 2: forced connect probe2 resolves A FIRST, then probe1 resolves A.
+    localStorage.clear();
+    let resolve2First!: (v: { userId: string | null; serverUrl: string | null }) => void;
+    let resolve1Second!: (v: { userId: string | null; serverUrl: string | null }) => void;
+    const scopeOrder2 = vi.fn()
+      .mockImplementationOnce(() => new Promise((r) => { resolve1Second = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolve2First = r; }));
+    const view2 = render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{
+          resolveAccountScope: scopeOrder2,
+          listSavedDevices: vi.fn(async () => []),
+          requestAttendedAccess: vi.fn(async () => ({ status: 'device_offline' as const })),
+        } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '4668926325' } });
+    fireEvent.input(screen.getByLabelText(/alias_label/), { target: { value: 'Alpha-Office' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.bookmark_save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    resolve2First({ userId: 'user-a', serverUrl: 'https://srv.example' });
+    await Promise.resolve();
+    resolve1Second({ userId: 'user-a', serverUrl: 'https://srv.example' });
+    expect(await screen.findByText('remote_desktop.guest.state_device_offline')).toBeTruthy();
+    await waitFor(() => expect(localStorage.getItem(bookmarkKeyA)).toContain('Alpha-Office'));
+    expect(Object.keys(localStorage).filter((k) => k.startsWith('imcodes_rd_saved_bookmarks_v1:') && k.endsWith(':anon'))).toHaveLength(0);
+    view2.unmount();
+
+    // Order 3: conflicting A vs B across probe1 and forced probe2 -> MUST NOT write Alpha-Office into B or A.
+    localStorage.clear();
+    let resolveConflictA!: (v: { userId: string | null; serverUrl: string | null }) => void;
+    let resolveConflictB!: (v: { userId: string | null; serverUrl: string | null }) => void;
+    const scopeConflict = vi.fn()
+      .mockImplementationOnce(() => new Promise((r) => { resolveConflictA = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveConflictB = r; }));
+    render(
+      <RemoteDesktopGuestAccess
+        standalone
+        api={{
+          resolveAccountScope: scopeConflict,
+          listSavedDevices: vi.fn(async () => []),
+          requestAttendedAccess: vi.fn(async () => ({ status: 'device_offline' as const })),
+        } as unknown as RemoteDesktopAccessApi}
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '4668926325' } });
+    fireEvent.input(screen.getByLabelText(/alias_label/), { target: { value: 'Alpha-Office' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.bookmark_save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    resolveConflictA({ userId: 'user-a', serverUrl: 'https://srv.example' });
+    await Promise.resolve();
+    resolveConflictB({ userId: 'user-b', serverUrl: 'https://srv.example' });
+    expect(await screen.findByText('remote_desktop.guest.state_device_offline')).toBeTruthy();
+    expect(localStorage.getItem(bookmarkKeyA)).toBeNull();
+    expect(localStorage.getItem(bookmarkKeyB)).toBeNull();
+  });
+
   it('isolates lists, form fields, and late async callbacks on in-place account/server switches while preserving auth_required target', async () => {
     let resolveListB!: (devices: Array<{ id: string; publicNodeId: string; displayName: string; customName: string | null; savedAt: number }>) => void;
     let resolveRenameA!: (device: { id: string; publicNodeId: string; displayName: string; customName: string | null; savedAt: number }) => void;
