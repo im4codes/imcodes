@@ -2116,4 +2116,361 @@ describe('ShareTargetModal & shared session attachment upload', () => {
     expect(screen.getByTestId('desktop-task-mode-btn').getAttribute('aria-pressed')).toBe('false');
     expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
   });
+
+  it('recovers a single share on shared-in 403 after opening once (no retry loop) and preserves staged files', async () => {
+    composerHydrationGate.ready = true;
+    shareReceiverProbe.listener = null;
+    wsSendSessionCommandMock.mockReset();
+    wsSendMock.mockReset();
+
+    const now = Date.now();
+    const sharedEntry = {
+      id: 'share-single-deny',
+      serverId: 'srv-shared-deny',
+      serverName: 'Denied Shared Server',
+      role: 'participant',
+      status: 'active',
+      targetLabel: 'Denied Tab',
+      target: { kind: 'main', serverId: 'srv-shared-deny', sessionName: 'deck_deny_brain' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([sharedEntry]);
+    const apiMod = await import('../../src/api.js');
+    openSharedEntryMock.mockRejectedValue(new (apiMod.ApiError)(403, { error: 'forbidden' }));
+
+    uploadFileWithDirectFallbackMock.mockImplementation(async ({ file, serverId }: { file: File; serverId: string }) => ({
+      attachment: { id: `att-${serverId}-${file.name}`, daemonPath: `/tmp/uploads/${serverId}/${file.name}`, serverId },
+      mode: 'relay',
+    }));
+
+    fetchMeMock.mockResolvedValue({ id: 'user-1', is_admin: true, display_name: 'Ada', username: 'ada', has_password: true });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'Alpha Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+            { id: 'srv-2', name: 'Gamma Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'Alpha', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/alpha', runtime_type: 'transport', label: 'Alpha Brain' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_gamma_brain', project_name: 'Gamma', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/gamma', runtime_type: 'transport', label: 'Gamma Brain' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_workspace_aggregate_active_v1:user-1', '1');
+    localStorage.setItem(
+      'rcc_workspace_aggregate_target_v1:user-1',
+      JSON.stringify({ serverId: 'srv-1', sessionName: 'deck_alpha_brain' }),
+    );
+    seededSyncedPrefs.set('workspace_aggregate_v1', {
+      version: 1,
+      items: [
+        { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha Brain', project: 'Alpha', agentType: 'codex-sdk', addedAt: now },
+        { serverId: 'srv-shared-deny', sessionName: 'deck_deny_brain', serverName: 'Denied Shared Server', label: 'Denied Tab', project: 'Shared', agentType: 'codex-sdk', addedAt: now },
+        { serverId: 'srv-2', sessionName: 'deck_gamma_brain', serverName: 'Gamma Server', label: 'Gamma Brain', project: 'Gamma', agentType: 'codex-sdk', addedAt: now },
+      ],
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(shareReceiverProbe.listener).toBeTypeOf('function');
+      expect(discoverSharedEntriesMock).toHaveBeenCalled();
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeDefined();
+    });
+
+    const releaseMock = vi.fn(async () => ({ released: 1 }));
+    const plugin: ShareReceiverPluginContract = {
+      consumePendingShares: vi.fn(async () => ({ items: [] })),
+      addListener: vi.fn(async () => ({ remove: async () => {} })),
+      releaseSharedFiles: releaseMock,
+      readSharedFileChunk: vi.fn(async () => ({ base64: Buffer.from('ok').toString('base64'), bytesRead: 2, eof: true })),
+    };
+    const stagedSingle = createStagedSharedFile({
+      fileId: 'dddddddd-1111-4111-8111-111111111111',
+      name: 'deny-single.txt',
+      mimeType: 'text/plain',
+      size: 6,
+    }, plugin)!;
+
+    // Only ONE share in flight (no second modal to suppress effect re-entry!)
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-single-403', files: [stagedSingle], text: 'single 403' });
+    });
+
+    const denyTabId = `${encodeURIComponent('srv-shared-deny')}::${encodeURIComponent('deck_deny_brain')}`;
+    const gammaTabId = `${encodeURIComponent('srv-2')}::${encodeURIComponent('deck_gamma_brain')}`;
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId(`share-target-workspace-tab-${denyTabId}`));
+    });
+
+    const recoveredModal = await screen.findByTestId('share-target-modal');
+    expect(recoveredModal.textContent).toContain('deny-single.txt');
+    expect(recoveredModal.textContent).toContain('single 403');
+    // Settle briefly and verify openSharedEntry was called EXACTLY ONCE (no retry loop!)
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    expect(openSharedEntryMock).toHaveBeenCalledTimes(1);
+    expect(releaseMock).not.toHaveBeenCalled();
+    expect(uploadFileWithDirectFallbackMock).not.toHaveBeenCalled();
+    expect((screen.getByTestId(`share-target-workspace-tab-${denyTabId}`) as HTMLButtonElement).disabled).toBe(true);
+
+    // Re-pick valid Gamma tab -> uploads cleanly once and releases staged file
+    await act(async () => {
+      fireEvent.click(screen.getByTestId(`share-target-workspace-tab-${gammaTabId}`));
+    });
+    await waitFor(() => {
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[0]?.[0]).toMatchObject({
+      serverId: 'srv-2',
+      file: stagedSingle,
+    });
+    expect(openSharedEntryMock).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
+  });
+
+  it('clears an unrelated failed Workspace view when re-picking the already-active Alpha tab after 403 recovery', async () => {
+    composerHydrationGate.ready = true;
+    shareReceiverProbe.listener = null;
+    wsSendSessionCommandMock.mockReset();
+    wsSendMock.mockReset();
+
+    const now = Date.now();
+    const sharedEntry = {
+      id: 'share-deny-alpha',
+      serverId: 'srv-shared-deny',
+      serverName: 'Denied Shared Server',
+      role: 'participant',
+      status: 'active',
+      targetLabel: 'Denied Tab',
+      target: { kind: 'main', serverId: 'srv-shared-deny', sessionName: 'deck_deny_brain' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([sharedEntry]);
+    const apiMod = await import('../../src/api.js');
+    openSharedEntryMock.mockRejectedValue(new (apiMod.ApiError)(403, { error: 'forbidden' }));
+
+    uploadFileWithDirectFallbackMock.mockImplementation(async ({ file, serverId }: { file: File; serverId: string }) => ({
+      attachment: { id: `att-${serverId}-${file.name}`, daemonPath: `/tmp/uploads/${serverId}/${file.name}`, serverId },
+      mode: 'relay',
+    }));
+
+    fetchMeMock.mockResolvedValue({ id: 'user-1', is_admin: true, display_name: 'Ada', username: 'ada', has_password: true });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'Alpha Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'Alpha', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/alpha', runtime_type: 'transport', label: 'Alpha Brain' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_workspace_aggregate_active_v1:user-1', '1');
+    localStorage.setItem(
+      'rcc_workspace_aggregate_target_v1:user-1',
+      JSON.stringify({ serverId: 'srv-1', sessionName: 'deck_alpha_brain' }),
+    );
+    seededSyncedPrefs.set('workspace_aggregate_v1', {
+      version: 1,
+      items: [
+        { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha Brain', project: 'Alpha', agentType: 'codex-sdk', addedAt: now },
+        { serverId: 'srv-shared-deny', sessionName: 'deck_deny_brain', serverName: 'Denied Shared Server', label: 'Denied Tab', project: 'Shared', agentType: 'codex-sdk', addedAt: now },
+      ],
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(shareReceiverProbe.listener).toBeTypeOf('function');
+      expect(discoverSharedEntriesMock).toHaveBeenCalled();
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeDefined();
+    });
+
+    const firstFile = new File(['recover-alpha'], 'recover-alpha.txt', { type: 'text/plain' });
+    const secondFile = new File(['second-alpha'], 'second-alpha.txt', { type: 'text/plain' });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'ws-403-alpha', files: [firstFile], text: 'alpha recovered' });
+      shareReceiverProbe.listener?.({ id: 'ws-second-alpha', files: [secondFile], text: 'alpha second' });
+    });
+
+    const denyTabId = `${encodeURIComponent('srv-shared-deny')}::${encodeURIComponent('deck_deny_brain')}`;
+    const alphaTabId = `${encodeURIComponent('srv-1')}::${encodeURIComponent('deck_alpha_brain')}`;
+
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId(`share-target-workspace-tab-${denyTabId}`));
+    });
+    // Re-pick the already-active Alpha tab while workspaceFailedTarget is STILL Deny (and modal #2 is waiting!)
+    await waitFor(() => {
+      expect(openSharedEntryMock).toHaveBeenCalledTimes(1);
+      expect((screen.getByTestId(`share-target-workspace-tab-${denyTabId}`) as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByTestId('share-target-modal').textContent).toContain('recover-alpha.txt');
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId(`share-target-workspace-tab-${alphaTabId}`));
+    });
+    // Close second share
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('share-target-cancel'));
+    });
+
+    await waitFor(() => {
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[0]?.[0]).toMatchObject({
+      serverId: 'srv-1',
+      file: firstFile,
+    });
+    expect(sessionStorage.getItem('rcc_draft_session:deck_alpha_brain')).toBe('alpha recovered');
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
+  });
+
+  it('closes Task Mode when confirming single-server target (immediate and queued replay) so composer mounts and uploads once', async () => {
+    composerHydrationGate.ready = true;
+    shareReceiverProbe.listener = null;
+    wsSendSessionCommandMock.mockReset();
+    wsSendMock.mockReset();
+
+    uploadFileWithDirectFallbackMock.mockImplementation(async ({ file, serverId }: { file: File; serverId: string }) => ({
+      attachment: { id: `att-${serverId}-${file.name}`, daemonPath: `/tmp/uploads/${serverId}/${file.name}`, serverId },
+      mode: 'relay',
+    }));
+
+    const now = Date.now();
+    fetchMeMock.mockResolvedValue({ id: 'user-1', is_admin: true, display_name: 'Ada', username: 'ada', has_password: true });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'Alpha Server', status: 'online', lastHeartbeatAt: now, createdAt: now, daemonVersion: '2026.5.11' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'Alpha', role: 'brain', agent_type: 'codex-sdk', state: 'idle', project_dir: '/work/alpha', runtime_type: 'transport', label: 'Alpha Brain' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_workspace_aggregate_active_v1:user-1', '1');
+    localStorage.setItem(
+      'rcc_workspace_aggregate_target_v1:user-1',
+      JSON.stringify({ serverId: 'srv-1', sessionName: 'deck_alpha_brain' }),
+    );
+    seededSyncedPrefs.set('workspace_aggregate_v1', {
+      version: 1,
+      items: [
+        { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha Brain', project: 'Alpha', agentType: 'codex-sdk', addedAt: now },
+      ],
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(shareReceiverProbe.listener).toBeTypeOf('function');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeDefined();
+    });
+
+    // Open Task Mode overlay
+    const taskModeBtn = await screen.findByTestId('desktop-task-mode-btn');
+    await act(async () => {
+      fireEvent.click(taskModeBtn);
+    });
+    expect(taskModeBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // 1. Immediate single-server confirm from Workspace + Task Mode
+    const srvFile1 = new File(['srv-tm-1'], 'srv-tm-1.txt', { type: 'text/plain' });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'srv-tm-1', files: [srvFile1], text: 'single from tm' });
+    });
+    const sel = (await screen.findByTestId('share-target-server-select')) as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(sel, { target: { value: 'srv-1' } });
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId('share-target-session-deck_alpha_brain'));
+    });
+
+    await waitFor(() => {
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[0]?.[0]).toMatchObject({ serverId: 'srv-1', file: srvFile1 });
+    expect(screen.getByTestId('desktop-task-mode-btn').getAttribute('aria-pressed')).toBe('false');
+    expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBeNull();
+    expect(sessionStorage.getItem('rcc_draft_session:deck_alpha_brain')).toBe('single from tm');
+
+    // 2. Queued single-server replay while Task Mode is reopened before hydration releases
+    composerHydrationGate.ready = false;
+    const queuedOne = new File(['q1'], 'q1.txt', { type: 'text/plain' });
+    const queuedTwo = new File(['q2'], 'q2.txt', { type: 'text/plain' });
+    await act(async () => {
+      shareReceiverProbe.listener?.({ id: 'q-tm-1', files: [queuedOne], text: 'q1' });
+      shareReceiverProbe.listener?.({ id: 'q-tm-2', files: [queuedTwo], text: 'q2' });
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId('share-target-session-deck_alpha_brain'));
+    });
+    // Open Task Mode while q-tm-2's modal is still open (pauses queue replay until confirmed)
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('desktop-task-mode-btn'));
+    });
+    expect(screen.getByTestId('desktop-task-mode-btn').getAttribute('aria-pressed')).toBe('true');
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId('share-target-session-deck_alpha_brain'));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('desktop-task-mode-btn').getAttribute('aria-pressed')).toBe('false');
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('hydrate-deck_alpha_brain'));
+    });
+
+    await waitFor(() => {
+      expect(uploadFileWithDirectFallbackMock).toHaveBeenCalledTimes(3);
+    });
+    expect(screen.getByTestId('desktop-task-mode-btn').getAttribute('aria-pressed')).toBe('false');
+    expect(uploadFileWithDirectFallbackMock.mock.calls[1]?.[0]).toMatchObject({ serverId: 'srv-1', file: queuedOne });
+    expect(uploadFileWithDirectFallbackMock.mock.calls[2]?.[0]).toMatchObject({ serverId: 'srv-1', file: queuedTwo });
+  });
 });
