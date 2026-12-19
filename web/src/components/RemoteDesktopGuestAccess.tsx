@@ -173,23 +173,35 @@ export function RemoteDesktopGuestAccess({
     session.current = null;
     setTarget(targetLabel);
     const attended = ready.source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK;
-    setState(attended ? 'waiting_for_consent' : 'approved');
-    const started = await sessionStarter.start({
-      serverId: ready.serverId,
-      hostId: ready.hostId,
-      mode: ready.mode,
-      source: ready.source,
-      bootstrapProof: proof,
-      expiresAt: ready.expiresAt,
-      onSnapshot: (snapshot) => {
-        if (isCurrentAttempt(seq)) setStream(snapshot.stream);
-      },
-    }, (next) => { if (isCurrentAttempt(seq)) setState(next); });
-    if (!isCurrentAttempt(seq)) {
-      started.stop(alive.current ? REMOTE_DESKTOP_STOP_ORIGIN.GUEST_RETRY : REMOTE_DESKTOP_STOP_ORIGIN.GUEST_UNMOUNT);
-      return;
+    let latestSessionState: RemoteDesktopGuestSessionState = attended ? 'waiting_for_consent' : 'approved';
+    setState(latestSessionState);
+    try {
+      const started = await sessionStarter.start({
+        serverId: ready.serverId,
+        hostId: ready.hostId,
+        mode: ready.mode,
+        source: ready.source,
+        bootstrapProof: proof,
+        expiresAt: ready.expiresAt,
+        onSnapshot: (snapshot) => {
+          if (isCurrentAttempt(seq)) setStream(snapshot.stream);
+        },
+      }, (next) => {
+        latestSessionState = next;
+        if (isCurrentAttempt(seq)) setState(next);
+      });
+      if (!isCurrentAttempt(seq)) {
+        started.stop(alive.current ? REMOTE_DESKTOP_STOP_ORIGIN.GUEST_RETRY : REMOTE_DESKTOP_STOP_ORIGIN.GUEST_UNMOUNT);
+        return;
+      }
+      session.current = started;
+    } catch (reason) {
+      if (!isCurrentAttempt(seq)) return;
+      setError(mapRemoteDesktopApiError(reason));
+      if (latestSessionState === 'waiting_for_consent' || latestSessionState === 'approved') {
+        setState('failed');
+      }
     }
-    session.current = started;
   };
 
   const saveCurrentDevice = async () => {
@@ -528,7 +540,7 @@ export function RemoteDesktopGuestAccess({
           </>}
           {(state === 'unavailable' || state === 'invite_unavailable' || state === 'password_unavailable'
             || state === 'invitation_invalid' || state === 'invitation_expired'
-            || state === 'password_invalid' || state === 'device_offline'
+            || state === 'password_invalid' || state === 'device_offline' || state === 'failed'
             || state === 'cooldown' || state === 'denied' || state === 'timeout' || state === 'cancelled'
             || (!standalone && state === 'auth_required'))
             && <button type="button" onClick={retryOrReset}>{t('remote_desktop.guest.try_again')}</button>}

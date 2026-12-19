@@ -5770,6 +5770,7 @@
       "state_denied": "请求已被拒绝。",
       "state_timeout": "请求已超时。",
       "state_cancelled": "请求已取消。",
+      "state_failed": "连接失败，请重试。",
       "state_cooldown": "尝试次数过多，请稍后再试。",
       "state_unavailable": "此邀请或密码不可用。",
       "state_auth_required": "请先登录或注册账号后继续。",

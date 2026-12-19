@@ -187,6 +187,7 @@ function makeBridgeWithControlledDaemon(input: {
     daemonWs: MockWs;
     authenticated: boolean;
     daemonGeneration: number;
+    controlledNodeHeartbeatAckedGeneration: number;
     daemonNodeRole: string;
     remoteDesktopAuthorityReadyGeneration: number | null;
     localPasswordKdf?: UnattendedPasswordKdf;
@@ -215,6 +216,7 @@ function makeBridgeWithControlledDaemon(input: {
   internals.daemonWs = ws;
   internals.authenticated = input.authenticated ?? true;
   internals.daemonGeneration = input.generation ?? 4;
+  internals.controlledNodeHeartbeatAckedGeneration = input.generation ?? 4;
   internals.daemonNodeRole = input.nodeRole ?? NODE_ROLE.CONTROLLED;
   internals.remoteDesktopAuthorityReadyGeneration = input.generation ?? 4;
   internals.controlledNodeCapabilities = new Set([REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY]);

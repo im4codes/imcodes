@@ -2,12 +2,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createRemoteDesktopAccessApi,
+  remoteDesktopGuestSessionStarter,
   remoteDesktopGuestSessionStateFromSnapshot,
   remoteDesktopManagementWebPrivacyCoordinator,
   requestRemoteDesktopAttendedDirectAccess,
+  type RemoteDesktopGuestSessionState,
 } from '../src/api/remote-desktop-access.js';
+import { RemoteDesktopClient } from '../src/remote-desktop-client.js';
 import { REMOTE_DESKTOP_ACTOR_SOURCE } from '../../shared/remote-desktop-access.js';
-import { REMOTE_DESKTOP_ERROR, REMOTE_DESKTOP_STATE } from '../../shared/remote-desktop.js';
+import { REMOTE_DESKTOP_ERROR, REMOTE_DESKTOP_STATE, REMOTE_DESKTOP_TERMINAL_REASON } from '../../shared/remote-desktop.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -29,6 +32,55 @@ describe('remote desktop management Web privacy API', () => {
       state: REMOTE_DESKTOP_STATE.FAILED,
       error: REMOTE_DESKTOP_ERROR.CONSENT_CANCELLED,
     }, source)).toBe('cancelled');
+    expect(remoteDesktopGuestSessionStateFromSnapshot({
+      state: REMOTE_DESKTOP_STATE.FAILED,
+      error: REMOTE_DESKTOP_ERROR.DAEMON_OFFLINE,
+    }, source)).toBe('device_offline');
+    for (const err of [
+      REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE,
+      REMOTE_DESKTOP_ERROR.INTERNAL_ERROR,
+      REMOTE_DESKTOP_TERMINAL_REASON.WORKER_FAILED,
+      REMOTE_DESKTOP_TERMINAL_REASON.MEDIA_UNAVAILABLE,
+      REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED,
+      REMOTE_DESKTOP_TERMINAL_REASON.PROTECTED_DESKTOP,
+      'remote_desktop_bootstrap_failed',
+    ]) {
+      expect(remoteDesktopGuestSessionStateFromSnapshot({
+        state: REMOTE_DESKTOP_STATE.FAILED,
+        error: err,
+      }, source)).toBe('failed');
+    }
+    expect(remoteDesktopGuestSessionStateFromSnapshot({
+      state: REMOTE_DESKTOP_STATE.STOPPED,
+      error: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_LOCAL_USER,
+    }, source)).toBe('cancelled');
+    expect(remoteDesktopGuestSessionStateFromSnapshot({
+      state: REMOTE_DESKTOP_STATE.STOPPED,
+      error: null,
+    }, source)).toBe('cancelled');
+    expect(remoteDesktopGuestSessionStateFromSnapshot({
+      state: REMOTE_DESKTOP_STATE.STOPPED,
+      error: REMOTE_DESKTOP_TERMINAL_REASON.WORKER_FAILED,
+    }, source)).toBe('failed');
+  });
+
+  it('publishes failed instead of cancelled when remoteDesktopGuestSessionStarter client.start rejects without a terminal snapshot', async () => {
+    vi.spyOn(RemoteDesktopClient.prototype, 'start').mockRejectedValueOnce(new Error('remote_desktop_bootstrap_failed'));
+    vi.spyOn(RemoteDesktopClient.prototype, 'stop').mockImplementation(() => {});
+    const states: RemoteDesktopGuestSessionState[] = [];
+    await expect(remoteDesktopGuestSessionStarter.start({
+      serverId: 'srv-boot-fail',
+      hostId: 'host-boot-fail',
+      mode: 'control',
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+      bootstrapProof: {
+        ticket: 'A'.repeat(43),
+        browserKeyThumbprint: 'thumb',
+        signature: 'sig',
+      },
+      expiresAt: Date.now() + 30_000,
+    }, (s) => states.push(s))).rejects.toThrow('remote_desktop_bootstrap_failed');
+    expect(states).toEqual(['failed']);
   });
 
   it('uses the production begin/end routes and carries only the opaque epoch ref', async () => {

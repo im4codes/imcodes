@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WsBridge } from '../src/ws/bridge.js';
 import type { Database } from '../src/db/client.js';
 import { sha256Hex } from '../src/security/crypto.js';
-import { REMOTE_DESKTOP_NODE_CONTEXT_MSG } from '../../shared/remote-desktop-access.js';
+import { REMOTE_DESKTOP_LOCAL_PASSWORD_MSG, REMOTE_DESKTOP_NODE_CONTEXT_MSG } from '../../shared/remote-desktop-access.js';
 import { CONTROLLED_NODE_OS_WIN } from '../../shared/controlled-node-artifacts.js';
 import type { EffectiveCoverage, ShareTarget } from '../src/ws/share-policy.js';
 
@@ -222,14 +222,19 @@ describe('WsBridge Batch B-2: heartbeat throttling, node context cache, ownershi
 
       const gen1 = bridge.daemonConnectionGeneration();
       expect(hostQueries).toBe(1);
-      expect(ws.sentFrames.filter((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE)).toHaveLength(1);
+      // Must NOT send UNAVAILABLE (or CURRENT) before the first heartbeat_ack on this connection.
+      expect(ws.sentFrames.filter((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE)).toHaveLength(0);
 
-      // Recovery: because previous state was unavailable/error, next heartbeat immediately refreshes & caches CURRENT.
+      // Recovery: first heartbeat sends heartbeat_ack FIRST, then refreshes & caches CURRENT.
       throwHostQuery = false;
       currentHostId = 'host-00000000000000000001';
       ws.emit('message', JSON.stringify({ type: 'heartbeat' }));
       await flush();
       expect(hostQueries).toBe(2);
+      const firstHbAckIdx = ws.sentFrames.findIndex((f) => f.type === 'heartbeat_ack');
+      const firstCtxIdx = ws.sentFrames.findIndex((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT);
+      expect(firstHbAckIdx).toBeGreaterThanOrEqual(0);
+      expect(firstCtxIdx).toBeGreaterThan(firstHbAckIdx);
       expect(ws.sentFrames.filter((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT)).toEqual([
         {
           type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
@@ -259,6 +264,147 @@ describe('WsBridge Batch B-2: heartbeat throttling, node context cache, ownershi
       await flush();
       expect(hostQueries).toBe(4);
       expect(ws.sentFrames.filter((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT)).toHaveLength(2);
+    });
+
+    it('gates CURRENT and local_password.state until first heartbeat_ack, sends them in order without duplicate spam, handles slow lookup & reconnect, and gates post-claim refresh', async () => {
+      const serverId = 'srv-rd-ctx-ack-order';
+      let currentHostId: string | null = 'host-00000000-0000-4000-8000-000000000001';
+      let releaseSlowHostQuery: (() => void) | null = null;
+      let slowNextHostQuery = false;
+      let hostQueries = 0;
+
+      const db: Database = {
+        queryOne: async (sql: string) => {
+          if (sql.includes('remote_desktop_host_endpoints')) {
+            hostQueries += 1;
+            if (slowNextHostQuery) {
+              slowNextHostQuery = false;
+              await new Promise<void>((resolve) => { releaseSlowHostQuery = resolve; });
+            }
+            return currentHostId ? { host_id: currentHostId } : null;
+          }
+          if (sql.includes('remote_desktop_local_passwords') || sql.includes('remote_desktop_unattended_passwords')) {
+            return null;
+          }
+          if (sql.includes('FROM servers')) {
+            return {
+              token_hash: tokenHash,
+              user_id: 'owner-1',
+              owner_status: 'active',
+              node_role: 'controlled',
+              revoked_at: null,
+              os: CONTROLLED_NODE_OS_WIN,
+            };
+          }
+          return null;
+        },
+        query: async () => [],
+        execute: async () => ({ changes: 1 }),
+        exec: async () => {},
+        transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db),
+        close: () => {},
+      } as unknown as Database;
+
+      const bridge = WsBridge.get(serverId);
+      const ws1 = new MockWs();
+      bridge.handleDaemonConnection(ws1 as never, db, {} as never);
+      ws1.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'test-token', capabilities: [] }));
+      await flush();
+
+      const gen1 = bridge.daemonConnectionGeneration();
+      expect(hostQueries).toBe(1);
+      // Auth completed BEFORE any heartbeat: neither node_context nor local_password.state may be sent yet.
+      expect(ws1.sentFrames.some((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT)).toBe(false);
+      expect(ws1.sentFrames.some((f) => f.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE)).toBe(false);
+
+      // Post-claim refresh BEFORE first heartbeat_ack must also stay deferred until heartbeat_ack.
+      currentHostId = 'host-00000000-0000-4000-8000-000000000002';
+      (bridge as unknown as {
+        dispatchPostClaimFeatures(d: Database, s: MockWs, g: number): void;
+      }).dispatchPostClaimFeatures(db, ws1, gen1);
+      await flush();
+      expect(hostQueries).toBe(2);
+      expect(ws1.sentFrames.some((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT)).toBe(false);
+      expect(ws1.sentFrames.some((f) => f.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE)).toBe(false);
+
+      // First heartbeat sends heartbeat_ack -> CURRENT -> local_password.state in strict order with zero extra host query.
+      ws1.emit('message', JSON.stringify({ type: 'heartbeat' }));
+      await flush();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(hostQueries).toBe(2);
+      const ackIdx = ws1.sentFrames.findIndex((f) => f.type === 'heartbeat_ack');
+      const ctxIdx = ws1.sentFrames.findIndex((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT);
+      const lpIdx = ws1.sentFrames.findIndex((f) => f.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE);
+      expect(ackIdx).toBeGreaterThanOrEqual(0);
+      expect(ctxIdx).toBeGreaterThan(ackIdx);
+      expect(lpIdx).toBeGreaterThan(ctxIdx);
+      expect(ws1.sentFrames[ctxIdx]).toEqual({
+        type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
+        hostId: 'host-00000000-0000-4000-8000-000000000002',
+        daemonGeneration: gen1,
+      });
+
+      // Second heartbeat on same generation must NOT resend CURRENT.
+      ws1.emit('message', JSON.stringify({ type: 'heartbeat' }));
+      await flush();
+      expect(ws1.sentFrames.filter((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT)).toHaveLength(1);
+
+      // Post-claim refresh AFTER heartbeat_ack delivers updated hostId + local_password.state immediately.
+      currentHostId = 'host-00000000-0000-4000-8000-000000000003';
+      (bridge as unknown as {
+        dispatchPostClaimFeatures(d: Database, s: MockWs, g: number): void;
+      }).dispatchPostClaimFeatures(db, ws1, gen1);
+      await flush();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(ws1.sentFrames.filter((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT)).toEqual([
+        {
+          type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
+          hostId: 'host-00000000-0000-4000-8000-000000000002',
+          daemonGeneration: gen1,
+        },
+        {
+          type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
+          hostId: 'host-00000000-0000-4000-8000-000000000003',
+          daemonGeneration: gen1,
+        },
+      ]);
+
+      // Reconnect (gen2) with a slow host DB lookup racing the first heartbeat (early heartbeat ack path).
+      slowNextHostQuery = true;
+      const ws2 = new MockWs();
+      bridge.handleDaemonConnection(ws2 as never, db, {} as never);
+      ws2.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'test-token', capabilities: [] }));
+      await flush();
+      const gen2 = bridge.daemonConnectionGeneration();
+      expect(gen2).toBeGreaterThan(gen1);
+      expect(releaseSlowHostQuery).toBeTypeOf('function');
+
+      // Heartbeat arrives while DB lookup is still in flight: heartbeat_ack is sent now, CURRENT waits for lookup.
+      ws2.emit('message', JSON.stringify({ type: 'heartbeat' }));
+      await flush();
+      expect(ws2.sentFrames.some((f) => f.type === 'heartbeat_ack')).toBe(true);
+      expect(ws2.sentFrames.some((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT)).toBe(false);
+
+      // Releasing the slow DB lookup emits exactly one CURRENT + local_password.state for gen2 strictly after heartbeat_ack.
+      releaseSlowHostQuery!();
+      releaseSlowHostQuery = null;
+      await flush();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const gen2Ack = ws2.sentFrames.findIndex((f) => f.type === 'heartbeat_ack');
+      const gen2Ctx = ws2.sentFrames.findIndex((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT);
+      const gen2Lp = ws2.sentFrames.findIndex((f) => f.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE);
+      expect(gen2Ack).toBeGreaterThanOrEqual(0);
+      expect(gen2Ctx).toBeGreaterThan(gen2Ack);
+      expect(gen2Lp).toBeGreaterThan(gen2Ctx);
+      expect(ws2.sentFrames.filter((f) => f.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT)).toEqual([
+        {
+          type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
+          hostId: 'host-00000000-0000-4000-8000-000000000003',
+          daemonGeneration: gen2,
+        },
+      ]);
+      // No stale frames leaked onto ws1.
+      expect(ws1.sentFrames.filter((f) => f.daemonGeneration === gen2)).toHaveLength(0);
     });
   });
 

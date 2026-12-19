@@ -2789,7 +2789,7 @@ export class WsBridge {
   private dispatchPostClaimFeatures(db: Database, ws: WebSocket, generation: number): void {
     if (this.daemonWs !== ws || this.daemonGeneration !== generation || !this.authenticated) return;
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
-      this.remoteDesktopNodeContextCache = null;
+      this.resetRemoteDesktopNodeContextState();
       void this.sendRemoteDesktopNodeContext(db, ws, generation);
     } else {
       void this.sendCapabilitySnapshot(db, ws, generation).catch((err) => {
@@ -2822,7 +2822,7 @@ export class WsBridge {
     if (typeof input.serverName === 'string' && input.serverName.trim()) {
       this.serverName = input.serverName.trim();
     }
-    this.remoteDesktopNodeContextCache = null;
+    this.resetRemoteDesktopNodeContextState();
 
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       this.pendingClaimTransition = null;
@@ -2925,7 +2925,13 @@ export class WsBridge {
     hostId: string;
     checkedAt: number;
   } | null = null;
+  private remoteDesktopNodeContextDelivered: {
+    generation: number;
+    kind: 'current' | 'unavailable';
+    hostId: string | null;
+  } | null = null;
   private remoteDesktopNodeContextLastUnavailableGeneration: number | null = null;
+  private remoteDesktopNodeContextEpoch = 0;
   private remoteDesktopPublicIdCheckedGeneration: number | null = null;
   private remoteDesktopNodeContextInFlight: {
     generation: number;
@@ -3322,10 +3328,21 @@ export class WsBridge {
     );
   }
 
-  invalidateRemoteDesktopNodeContext(): void {
+  private resetRemoteDesktopNodeContextState(options?: { clearInFlight?: boolean; clearPublicIdCheck?: boolean }): void {
+    this.remoteDesktopNodeContextEpoch += 1;
     this.remoteDesktopNodeContextCache = null;
+    this.remoteDesktopNodeContextDelivered = null;
     this.remoteDesktopNodeContextLastUnavailableGeneration = null;
-    this.remoteDesktopPublicIdCheckedGeneration = null;
+    if (options?.clearPublicIdCheck) {
+      this.remoteDesktopPublicIdCheckedGeneration = null;
+    }
+    if (options?.clearInFlight) {
+      this.remoteDesktopNodeContextInFlight = null;
+    }
+  }
+
+  invalidateRemoteDesktopNodeContext(): void {
+    this.resetRemoteDesktopNodeContextState({ clearPublicIdCheck: true });
   }
 
   static invalidateRemoteDesktopNodeContext(serverId?: string): void {
@@ -3344,142 +3361,217 @@ export class WsBridge {
    * generation. Absence is fail closed -- the node may stay online, but it
    * cannot answer attended-consent requests against a guessed identity.
    */
+  private sendRemoteDesktopNodeContextIfAcked(
+    db: Database,
+    ws: WebSocket,
+    connectionGeneration: number,
+    outcome: { kind: 'current'; hostId: string } | { kind: 'unavailable' },
+  ): void {
+    if (this.daemonWs !== ws
+      || this.daemonGeneration !== connectionGeneration
+      || !this.authenticated
+      || this.controlledNodeHeartbeatAckedGeneration !== connectionGeneration) {
+      return;
+    }
+    const delivered = this.remoteDesktopNodeContextDelivered;
+    if (outcome.kind === 'current') {
+      this.remoteDesktopNodeContextLastUnavailableGeneration = null;
+      if (delivered?.generation === connectionGeneration
+        && delivered.kind === 'current'
+        && delivered.hostId === outcome.hostId) {
+        return;
+      }
+      const context = validateRemoteDesktopNodeAuthorityContext({
+        type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
+        hostId: outcome.hostId,
+        daemonGeneration: connectionGeneration,
+      });
+      if (!context.ok || context.value.type !== REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT) {
+        return;
+      }
+      try {
+        ws.send(JSON.stringify(context.value));
+      } catch {
+        return;
+      }
+      this.remoteDesktopNodeContextDelivered = {
+        generation: connectionGeneration,
+        kind: 'current',
+        hostId: context.value.hostId,
+      };
+      void this.pushRemoteDesktopLocalPasswordState(
+        db,
+        ws,
+        connectionGeneration,
+        context.value.hostId,
+      );
+      return;
+    }
+    if (delivered?.generation === connectionGeneration && delivered.kind === 'unavailable') {
+      return;
+    }
+    if (this.remoteDesktopNodeContextLastUnavailableGeneration === connectionGeneration) {
+      return;
+    }
+    try {
+      ws.send(JSON.stringify({
+        type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE,
+        daemonGeneration: connectionGeneration,
+      }));
+    } catch {
+      return;
+    }
+    this.remoteDesktopNodeContextLastUnavailableGeneration = connectionGeneration;
+    this.remoteDesktopNodeContextDelivered = {
+      generation: connectionGeneration,
+      kind: 'unavailable',
+      hostId: null,
+    };
+  }
+
   private async sendRemoteDesktopNodeContext(
     db: Database,
     ws: WebSocket,
     connectionGeneration: number,
   ): Promise<void> {
-    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED
-      || this.daemonWs !== ws
-      || this.daemonGeneration !== connectionGeneration
-      || !this.authenticated) return;
-    if (this.remoteDesktopNodeContextInFlight?.generation === connectionGeneration) {
-      await this.remoteDesktopNodeContextInFlight.promise;
-      return;
-    }
-    const rdEligible = resolveRemoteDesktopSessionProfile([...this.controlledNodeCapabilities]) !== null;
-    const cached = this.remoteDesktopNodeContextCache;
-    if (cached
-      && cached.generation === connectionGeneration
-      && (Date.now() - cached.checkedAt) < REMOTE_DESKTOP_NODE_CONTEXT_RECHECK_MS
-      && (!rdEligible || this.remoteDesktopPublicIdCheckedGeneration === connectionGeneration)) {
-      return;
-    }
-    const sendUnavailable = () => {
-      if (this.daemonWs !== ws
-        || this.daemonGeneration !== connectionGeneration
-        || !this.authenticated) return;
-      ws.send(JSON.stringify({
-        type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE,
-        daemonGeneration: connectionGeneration,
-      }));
-    };
-    const run = (async () => {
-      try {
-        const hadCachedCurrent = this.remoteDesktopNodeContextCache?.generation === connectionGeneration;
-        let row = await db.queryOne<{ host_id: string }>(
-          'SELECT host_id FROM remote_desktop_host_endpoints WHERE server_id = $1',
-          [this.serverId],
-        );
-        if (this.daemonWs !== ws
-          || this.daemonGeneration !== connectionGeneration
-          || !this.authenticated) return;
-        if (rdEligible && (!hadCachedCurrent || this.remoteDesktopPublicIdCheckedGeneration !== connectionGeneration)) {
-          if (!row) {
-            const provisioned = await provisionCanonicalHostIdentityForServer({
-              db,
-              serverId: this.serverId,
-              now: Date.now(),
-            });
-            if (this.daemonWs !== ws
-              || this.daemonGeneration !== connectionGeneration
-              || !this.authenticated) return;
-            if (provisioned.conflict || !provisioned.publicId) {
-              this.remoteDesktopNodeContextCache = null;
-              if (hadCachedCurrent || this.remoteDesktopNodeContextLastUnavailableGeneration !== connectionGeneration) {
-                this.remoteDesktopNodeContextLastUnavailableGeneration = connectionGeneration;
-                sendUnavailable();
-              }
-              return;
-            }
-            this.remoteDesktopPublicIdCheckedGeneration = connectionGeneration;
-            row = { host_id: provisioned.hostId };
-          } else if (row.host_id && this.remoteDesktopPublicIdCheckedGeneration !== connectionGeneration) {
-            const allocated = await allocateActivePublicNodeId({
-              db,
-              hostId: row.host_id,
-              now: Date.now(),
-            });
-            if (this.daemonWs !== ws
-              || this.daemonGeneration !== connectionGeneration
-              || !this.authenticated) return;
-            if (!allocated.publicId) {
-              this.remoteDesktopNodeContextCache = null;
-              if (hadCachedCurrent || this.remoteDesktopNodeContextLastUnavailableGeneration !== connectionGeneration) {
-                this.remoteDesktopNodeContextLastUnavailableGeneration = connectionGeneration;
-                sendUnavailable();
-              }
-              return;
-            }
-            this.remoteDesktopPublicIdCheckedGeneration = connectionGeneration;
-          }
-        }
-        const context = row ? validateRemoteDesktopNodeAuthorityContext({
-          type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
-          hostId: row.host_id,
-          daemonGeneration: connectionGeneration,
-        }) : null;
-        if (!context?.ok || context.value.type !== REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT) {
-          const hadCachedCurrent = this.remoteDesktopNodeContextCache?.generation === connectionGeneration;
-          this.remoteDesktopNodeContextCache = null;
-          if (hadCachedCurrent || this.remoteDesktopNodeContextLastUnavailableGeneration !== connectionGeneration) {
-            this.remoteDesktopNodeContextLastUnavailableGeneration = connectionGeneration;
-            sendUnavailable();
-          }
+    const isConnectionCurrent = () => (
+      this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.daemonWs === ws
+      && this.daemonGeneration === connectionGeneration
+      && this.authenticated
+    );
+    const rdEligible = () => resolveRemoteDesktopSessionProfile([...this.controlledNodeCapabilities]) !== null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (!isConnectionCurrent()) return;
+      if (this.remoteDesktopNodeContextInFlight?.generation === connectionGeneration) {
+        await this.remoteDesktopNodeContextInFlight.promise;
+        if (!isConnectionCurrent()) return;
+        const cachedAfterWait = this.remoteDesktopNodeContextCache;
+        const needsPublicId = rdEligible() && this.remoteDesktopPublicIdCheckedGeneration !== connectionGeneration;
+        if (cachedAfterWait
+          && cachedAfterWait.generation === connectionGeneration
+          && !needsPublicId) {
+          this.sendRemoteDesktopNodeContextIfAcked(db, ws, connectionGeneration, {
+            kind: 'current',
+            hostId: cachedAfterWait.hostId,
+          });
           return;
         }
-        const previousHostId = this.remoteDesktopNodeContextCache?.generation === connectionGeneration
-          ? this.remoteDesktopNodeContextCache.hostId
-          : null;
-        this.remoteDesktopNodeContextCache = {
-          generation: connectionGeneration,
-          hostId: context.value.hostId,
-          checkedAt: Date.now(),
-        };
-        this.remoteDesktopNodeContextLastUnavailableGeneration = null;
-        if (previousHostId !== context.value.hostId) {
-          ws.send(JSON.stringify(context.value));
-          void this.pushRemoteDesktopLocalPasswordState(
-            db,
-            ws,
-            connectionGeneration,
-            context.value.hostId,
+        if (this.remoteDesktopNodeContextDelivered?.generation === connectionGeneration) {
+          return;
+        }
+        if (this.controlledNodeHeartbeatAckedGeneration !== connectionGeneration) {
+          return;
+        }
+        continue;
+      }
+      const needsPublicIdCheck = rdEligible() && this.remoteDesktopPublicIdCheckedGeneration !== connectionGeneration;
+      const cached = this.remoteDesktopNodeContextCache;
+      if (cached
+        && cached.generation === connectionGeneration
+        && (Date.now() - cached.checkedAt) < REMOTE_DESKTOP_NODE_CONTEXT_RECHECK_MS
+        && !needsPublicIdCheck) {
+        this.sendRemoteDesktopNodeContextIfAcked(db, ws, connectionGeneration, {
+          kind: 'current',
+          hostId: cached.hostId,
+        });
+        return;
+      }
+      const startEpoch = this.remoteDesktopNodeContextEpoch;
+      let epochInvalidated = false;
+      const run = (async () => {
+        try {
+          const hadCachedCurrent = this.remoteDesktopNodeContextCache?.generation === connectionGeneration;
+          let row = await db.queryOne<{ host_id: string }>(
+            'SELECT host_id FROM remote_desktop_host_endpoints WHERE server_id = $1',
+            [this.serverId],
           );
+          if (!isConnectionCurrent()) return;
+          if (this.remoteDesktopNodeContextEpoch !== startEpoch) {
+            epochInvalidated = true;
+            return;
+          }
+          if (rdEligible() && (!hadCachedCurrent || this.remoteDesktopPublicIdCheckedGeneration !== connectionGeneration)) {
+            if (!row) {
+              const provisioned = await provisionCanonicalHostIdentityForServer({
+                db,
+                serverId: this.serverId,
+                now: Date.now(),
+              });
+              if (!isConnectionCurrent()) return;
+              if (this.remoteDesktopNodeContextEpoch !== startEpoch) {
+                epochInvalidated = true;
+                return;
+              }
+              if (provisioned.conflict || !provisioned.publicId) {
+                this.remoteDesktopNodeContextCache = null;
+                this.sendRemoteDesktopNodeContextIfAcked(db, ws, connectionGeneration, { kind: 'unavailable' });
+                return;
+              }
+              this.remoteDesktopPublicIdCheckedGeneration = connectionGeneration;
+              row = { host_id: provisioned.hostId };
+            } else if (row.host_id && this.remoteDesktopPublicIdCheckedGeneration !== connectionGeneration) {
+              const allocated = await allocateActivePublicNodeId({
+                db,
+                hostId: row.host_id,
+                now: Date.now(),
+              });
+              if (!isConnectionCurrent()) return;
+              if (this.remoteDesktopNodeContextEpoch !== startEpoch) {
+                epochInvalidated = true;
+                return;
+              }
+              if (!allocated.publicId) {
+                this.remoteDesktopNodeContextCache = null;
+                this.sendRemoteDesktopNodeContextIfAcked(db, ws, connectionGeneration, { kind: 'unavailable' });
+                return;
+              }
+              this.remoteDesktopPublicIdCheckedGeneration = connectionGeneration;
+            }
+          }
+          const context = row ? validateRemoteDesktopNodeAuthorityContext({
+            type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
+            hostId: row.host_id,
+            daemonGeneration: connectionGeneration,
+          }) : null;
+          if (!context?.ok || context.value.type !== REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT) {
+            this.remoteDesktopNodeContextCache = null;
+            this.sendRemoteDesktopNodeContextIfAcked(db, ws, connectionGeneration, { kind: 'unavailable' });
+            return;
+          }
+          this.remoteDesktopNodeContextCache = {
+            generation: connectionGeneration,
+            hostId: context.value.hostId,
+            checkedAt: Date.now(),
+          };
+          this.sendRemoteDesktopNodeContextIfAcked(db, ws, connectionGeneration, {
+            kind: 'current',
+            hostId: context.value.hostId,
+          });
+        } catch (error) {
+          // Host backfill/migration failure removes consent authority; it must not
+          // take unrelated controlled-node exec/file-transfer liveness down.
+          logger.warn({ error, serverId: this.serverId },
+            'could not publish remote desktop canonical-host context');
+          if (!isConnectionCurrent()) return;
+          if (this.remoteDesktopNodeContextEpoch !== startEpoch) {
+            epochInvalidated = true;
+            return;
+          }
+          this.remoteDesktopNodeContextCache = null;
+          this.sendRemoteDesktopNodeContextIfAcked(db, ws, connectionGeneration, { kind: 'unavailable' });
         }
-      } catch (error) {
-        // Host backfill/migration failure removes consent authority; it must not
-        // take unrelated controlled-node exec/file-transfer liveness down.
-        logger.warn({ error, serverId: this.serverId },
-          'could not publish remote desktop canonical-host context');
-        if (this.daemonWs !== ws
-          || this.daemonGeneration !== connectionGeneration
-          || !this.authenticated) return;
-        const hadCachedCurrent = this.remoteDesktopNodeContextCache?.generation === connectionGeneration;
-        this.remoteDesktopNodeContextCache = null;
-        if (hadCachedCurrent || this.remoteDesktopNodeContextLastUnavailableGeneration !== connectionGeneration) {
-          this.remoteDesktopNodeContextLastUnavailableGeneration = connectionGeneration;
-          sendUnavailable();
+      })();
+      const inFlight = { generation: connectionGeneration, promise: run };
+      this.remoteDesktopNodeContextInFlight = inFlight;
+      try {
+        await run;
+      } finally {
+        if (this.remoteDesktopNodeContextInFlight === inFlight) {
+          this.remoteDesktopNodeContextInFlight = null;
         }
       }
-    })();
-    const inFlight = { generation: connectionGeneration, promise: run };
-    this.remoteDesktopNodeContextInFlight = inFlight;
-    try {
-      await run;
-    } finally {
-      if (this.remoteDesktopNodeContextInFlight === inFlight) {
-        this.remoteDesktopNodeContextInFlight = null;
-      }
+      if (!epochInvalidated) return;
     }
   }
   /**
@@ -5140,7 +5232,8 @@ export class WsBridge {
         || bridge.daemonNodeRole !== NODE_ROLE.CONTROLLED
         || !bridge.authenticated
         || !bridge.daemonWs
-        || bridge.daemonGeneration <= 0) {
+        || bridge.daemonGeneration <= 0
+        || bridge.controlledNodeHeartbeatAckedGeneration !== bridge.daemonGeneration) {
         return;
       }
       await bridge.pushRemoteDesktopLocalPasswordState(
@@ -8000,9 +8093,7 @@ export class WsBridge {
     this.capabilitySyncInitialized = false;
     this.lastCapabilityHeartbeatRefreshAt = 0;
     this.activeCapabilityOperations.clear();
-    this.remoteDesktopNodeContextCache = null;
-    this.remoteDesktopNodeContextLastUnavailableGeneration = null;
-    this.remoteDesktopNodeContextInFlight = null;
+    this.resetRemoteDesktopNodeContextState({ clearInFlight: true });
     this.resetHeartbeatDbPersistenceState(null);
     this.controlledNodeCapabilities.clear();
     // New connection: drop any auth promise from a prior connection so
@@ -9128,7 +9219,7 @@ export class WsBridge {
           if (typeof pendingClaim.serverName === 'string' && pendingClaim.serverName.trim()) {
             this.serverName = pendingClaim.serverName.trim();
           }
-          this.remoteDesktopNodeContextCache = null;
+          this.resetRemoteDesktopNodeContextState();
           if (this.claimUpdatedSentGeneration !== connectionGeneration && ws.readyState === WebSocket.OPEN) {
             try {
               ws.send(JSON.stringify({
@@ -9901,9 +9992,7 @@ export class WsBridge {
         this.serverName = null;
         this.lastCapabilityHeartbeatRefreshAt = 0;
         this.activeCapabilityOperations.clear();
-        this.remoteDesktopNodeContextCache = null;
-        this.remoteDesktopNodeContextLastUnavailableGeneration = null;
-        this.remoteDesktopNodeContextInFlight = null;
+        this.resetRemoteDesktopNodeContextState({ clearInFlight: true });
         const isRebalanceClose = this.rebalanceClosedWs.delete(ws);
         this.resetHeartbeatDbPersistenceState(isRebalanceClose ? null : 'offline');
         if (disconnectedOwnerUserId) {
@@ -25442,9 +25531,7 @@ export class WsBridge {
     this.resetHeartbeatDbPersistenceState(null);
     this.lastCapabilityHeartbeatRefreshAt = 0;
     this.activeCapabilityOperations.clear();
-    this.remoteDesktopNodeContextCache = null;
-    this.remoteDesktopNodeContextLastUnavailableGeneration = null;
-    this.remoteDesktopNodeContextInFlight = null;
+    this.resetRemoteDesktopNodeContextState({ clearInFlight: true });
     this.disposed = true;
     this.invalidateSessionOwnershipCache();
     WsBridge.instances.delete(this.serverId);

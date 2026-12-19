@@ -736,6 +736,13 @@ describe('PG integration: passwordless attended direct & local password expiry /
       ],
     }));
 
+    const authDeadline = Date.now() + 3000;
+    while (!bridge.isDaemonConnected() && Date.now() < authDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(daemonWs.sent.map((s) => JSON.parse(s).type)).not.toContain(REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT);
+    daemonWs.emit('message', JSON.stringify({ type: 'heartbeat' }));
+
     const deadline = Date.now() + 3000;
     let nodeContextFrame: Record<string, unknown> | undefined;
     while (Date.now() < deadline) {
@@ -745,6 +752,9 @@ describe('PG integration: passwordless attended direct & local password expiry /
       if (nodeContextFrame) break;
       await new Promise((r) => setTimeout(r, 15));
     }
+    const frames = daemonWs.sent.map((s) => JSON.parse(s) as Record<string, unknown>);
+    expect(frames.findIndex((m) => m.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT))
+      .toBeGreaterThan(frames.findIndex((m) => m.type === 'heartbeat_ack'));
     expect(nodeContextFrame).toBeDefined();
     const provisionedHostId = String(nodeContextFrame!.hostId);
     expect(await db.queryOne('SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = $2', [provisionedHostId, 'active'])).not.toBeNull();
@@ -878,6 +888,13 @@ describe('PG integration: passwordless attended direct & local password expiry /
         REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
       ],
     }));
+
+    const authDeadline = Date.now() + 3000;
+    while (!bridge.isDaemonConnected() && Date.now() < authDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(daemonWs.sent.map((s) => JSON.parse(s).type)).not.toContain(REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE);
+    daemonWs.emit('message', JSON.stringify({ type: 'heartbeat' }));
 
     const unavailDeadline = Date.now() + 3000;
     while (Date.now() < unavailDeadline) {

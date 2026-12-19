@@ -798,4 +798,53 @@ describe('RemoteDesktopGuestAccess', () => {
       password: 'eight888',
     })));
   });
+
+  it('shows state_failed instead of state_cancelled when sessionStarter.start rejects before cancellation, and preserves explicit cancelled state', async () => {
+    const requestAttendedAccess = vi.fn(async (input: Parameters<RemoteDesktopAccessApi['requestAttendedAccess']>[0]) => ({
+      status: 'ready' as const,
+      hostId: 'host-fail-1',
+      serverId: 'srv-fail-1',
+      bootstrapTicket: 'H'.repeat(43),
+      expiresAt: Date.now() + 60_000,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+      browserKey: input.browserKey,
+    }));
+    const failingStarter: RemoteDesktopGuestSessionStarter = {
+      start: vi.fn(async () => {
+        throw new Error('remote_desktop_bootstrap_failed');
+      }),
+    };
+    const first = render(
+      <RemoteDesktopGuestAccess
+        api={{ requestAttendedAccess } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={failingStarter}
+        accountUserId="user-fail"
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(screen.getByText('remote_desktop.guest.state_failed')).toBeTruthy());
+    expect(screen.queryByText('remote_desktop.guest.state_cancelled')).toBeNull();
+    expect(screen.getByRole('button', { name: 'remote_desktop.guest.try_again' })).toBeTruthy();
+    first.unmount();
+
+    const cancelledStarter: RemoteDesktopGuestSessionStarter = {
+      start: vi.fn(async (_input, onState) => {
+        onState('cancelled');
+        throw new Error('consent_cancelled');
+      }),
+    };
+    render(
+      <RemoteDesktopGuestAccess
+        api={{ requestAttendedAccess } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={cancelledStarter}
+        accountUserId="user-fail"
+      />,
+    );
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '5123456789' } });
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }));
+    await waitFor(() => expect(screen.getByText('remote_desktop.guest.state_cancelled')).toBeTruthy());
+    expect(screen.queryByText('remote_desktop.guest.state_failed')).toBeNull();
+  });
 });

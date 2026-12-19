@@ -1246,6 +1246,12 @@ describe('WsBridge', () => {
       expect(bridge.tryInstallControlledNodeRemoteDesktopWorker(
         bridge.daemonConnectionGeneration() - 1,
       )).toBe('generation_changed');
+      // Must NOT send UNAVAILABLE before first heartbeat_ack on this connection.
+      expect(ws.sentStrings.map((value) => JSON.parse(value)).filter((frame) => (
+        frame.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE
+      ))).toHaveLength(0);
+      ws.emit('message', JSON.stringify({ type: 'heartbeat' }));
+      await flushAsync();
       expect(ws.sentStrings.map((value) => JSON.parse(value))).toContainEqual({
         type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE,
         daemonGeneration: bridge.daemonConnectionGeneration(),
@@ -1397,15 +1403,29 @@ describe('WsBridge', () => {
         }));
         await flushAsync();
         const generation = bridge.daemonConnectionGeneration();
-        expect(ws.sentStrings.map((value) => JSON.parse(value))).toContainEqual({
+        // Must NOT send CURRENT before first heartbeat_ack on this connection.
+        expect(ws.sentStrings.map((value) => JSON.parse(value)).filter((frame) => (
+          frame.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT
+        ))).toHaveLength(0);
+        expect(hostLookupCount).toBe(1);
+
+        hostId = null;
+        // First heartbeat sends heartbeat_ack then flushes cached CURRENT without redundant DB query.
+        ws.emit('message', JSON.stringify({ type: 'heartbeat' }));
+        await flushAsync();
+        const framesAfterFirstHb = ws.sentStrings.map((value) => JSON.parse(value) as Record<string, unknown>);
+        const firstAckIdx = framesAfterFirstHb.findIndex((frame) => frame.type === 'heartbeat_ack');
+        const firstCtxIdx = framesAfterFirstHb.findIndex((frame) => frame.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT);
+        expect(firstAckIdx).toBeGreaterThanOrEqual(0);
+        expect(firstCtxIdx).toBeGreaterThan(firstAckIdx);
+        expect(framesAfterFirstHb[firstCtxIdx]).toEqual({
           type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
           hostId: 'host-00000000000000000001',
           daemonGeneration: generation,
         });
         expect(hostLookupCount).toBe(1);
 
-        hostId = null;
-        // Immediate heartbeat within connection cache window skips redundant DB query & push.
+        // Immediate second heartbeat within connection cache window skips redundant DB query & push.
         ws.emit('message', JSON.stringify({ type: 'heartbeat' }));
         await flushAsync();
         expect(hostLookupCount).toBe(1);

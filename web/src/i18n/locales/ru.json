@@ -5770,6 +5770,7 @@
       "state_denied": "The request was denied.",
       "state_timeout": "The request timed out.",
       "state_cancelled": "The request was cancelled.",
+      "state_failed": "Не удалось подключиться. Повторите попытку.",
       "state_cooldown": "Too many attempts. Wait before trying again.",
       "state_unavailable": "This invite or password is unavailable.",
       "state_auth_required": "Войдите или создайте аккаунт, чтобы продолжить.",

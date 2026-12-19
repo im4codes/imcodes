@@ -5770,6 +5770,7 @@
       "state_denied": "要求已被拒絕。",
       "state_timeout": "要求已逾時。",
       "state_cancelled": "要求已取消。",
+      "state_failed": "連線失敗，請重試。",
       "state_cooldown": "嘗試次數過多，請稍後再試。",
       "state_unavailable": "此邀請或密碼無法使用。",
       "state_auth_required": "請先登入或註冊帳號後繼續。",

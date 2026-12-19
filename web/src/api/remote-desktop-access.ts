@@ -3,6 +3,7 @@ import {
   REMOTE_DESKTOP_ERROR,
   REMOTE_DESKTOP_STATE,
   REMOTE_DESKTOP_STOP_ORIGIN,
+  REMOTE_DESKTOP_TERMINAL_REASON,
   type RemoteDesktopAccessMode,
   type RemoteDesktopStopOrigin,
 } from '@shared/remote-desktop.js';
@@ -206,7 +207,14 @@ export type RemoteDesktopGuestProofResult = RemoteDesktopGuestReady | {
     | typeof REMOTE_DESKTOP_GUEST_REFUSAL_STATUS[keyof typeof REMOTE_DESKTOP_GUEST_REFUSAL_STATUS];
 };
 
-export type RemoteDesktopGuestSessionState = 'waiting_for_consent' | 'approved' | 'denied' | 'timeout' | 'cancelled';
+export type RemoteDesktopGuestSessionState =
+  | 'waiting_for_consent'
+  | 'approved'
+  | 'denied'
+  | 'timeout'
+  | 'cancelled'
+  | 'device_offline'
+  | 'failed';
 
 export interface RemoteDesktopGuestSessionStarter {
   start(input: {
@@ -240,8 +248,17 @@ export function remoteDesktopGuestSessionStateFromSnapshot(
   if (snapshot.state === REMOTE_DESKTOP_STATE.FAILED
     || snapshot.state === REMOTE_DESKTOP_STATE.STOPPED) {
     if (snapshot.error === REMOTE_DESKTOP_ERROR.ACCESS_DENIED) return 'denied';
-    if (snapshot.error === REMOTE_DESKTOP_ERROR.NEGOTIATION_TIMEOUT) return 'timeout';
-    return 'cancelled';
+    if (snapshot.error === REMOTE_DESKTOP_ERROR.NEGOTIATION_TIMEOUT
+      || snapshot.error === REMOTE_DESKTOP_TERMINAL_REASON.NEGOTIATION_TIMEOUT) return 'timeout';
+    if (snapshot.error === REMOTE_DESKTOP_ERROR.CONSENT_CANCELLED) return 'cancelled';
+    if (snapshot.error === REMOTE_DESKTOP_ERROR.DAEMON_OFFLINE) return 'device_offline';
+    if (snapshot.state === REMOTE_DESKTOP_STATE.STOPPED
+      && (!snapshot.error
+        || snapshot.error === REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER
+        || snapshot.error === REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_LOCAL_USER)) {
+      return 'cancelled';
+    }
+    return 'failed';
   }
   return 'approved';
 }
@@ -267,7 +284,9 @@ export const remoteDesktopGuestSessionStarter: RemoteDesktopGuestSessionStarter 
       await client.start();
     } catch (error) {
       client.stop(REMOTE_DESKTOP_STOP_ORIGIN.START_FAILURE);
-      publishState('cancelled');
+      if (lastState === null || lastState === 'waiting_for_consent' || lastState === 'approved') {
+        publishState('failed');
+      }
       throw error;
     }
     return { stop: (origin) => client.stop(origin) };
