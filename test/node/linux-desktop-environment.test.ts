@@ -432,7 +432,7 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     ('maps actual bundled shell exit to provider result (%s)', async (fail) => {
       const fixture = await desktopShellFixture(dirs, { fail });
       const result = await provisionLinuxDesktopEnvironment({
-        supported: () => true, readPasswd: () => PASSWD, pickUser: () => 'ai',
+        supported: () => true, canElevate: async () => true, readPasswd: () => PASSWD, pickUser: () => 'ai',
         run: fixture.run,
       });
       expect(result).toMatchObject(fail
@@ -878,6 +878,7 @@ describe('linux basic desktop environment', () => {
     });
     const result = await provisionLinuxDesktopEnvironment({
       supported: () => true,
+      canElevate: async () => true,
       readPasswd: () => PASSWD,
       pickUser: () => 'ai',
       run,
@@ -893,11 +894,12 @@ describe('linux basic desktop environment', () => {
     await expect(provisionLinuxDesktopEnvironment({ supported: () => false }))
       .resolves.toEqual({ ok: false, reason: LINUX_DESKTOP_PROVISION_FAILURE.UNSUPPORTED_DISTRO });
     await expect(provisionLinuxDesktopEnvironment({
-      supported: () => true, readPasswd: () => PASSWD, pickUser: () => null, run,
+      supported: () => true, canElevate: async () => true, readPasswd: () => PASSWD, pickUser: () => null, run,
     })).resolves.toEqual({ ok: true, user: 'imcodes-desktop' });
     expect(run).toHaveBeenCalledWith(expect.any(String), ['--user', 'imcodes-desktop', '--ensure-user']);
     await expect(provisionLinuxDesktopEnvironment({
       supported: () => true,
+      canElevate: async () => true,
       readPasswd: () => PASSWD,
       pickUser: () => 'ai',
       run: async () => ({ code: 100, output: 'E: Unable to locate package xfce4' }),
@@ -906,6 +908,21 @@ describe('linux basic desktop environment', () => {
       reason: LINUX_DESKTOP_PROVISION_FAILURE.INSTALL_FAILED,
       detail: expect.stringContaining('xfce4'),
     });
+    // Negative guard: non-root without passwordless sudo MUST still fail closed with sudo_required.
+    const unprivilegedRun = vi.fn(async () => ({ code: 0, output: '== done ==' }));
+    await expect(provisionLinuxDesktopEnvironment({
+      supported: () => true,
+      canElevate: async () => false,
+      detectPkgMgr: () => 'apt',
+      readPasswd: () => PASSWD,
+      pickUser: () => 'ai',
+      run: unprivilegedRun,
+    })).resolves.toEqual({
+      ok: false,
+      reason: LINUX_DESKTOP_PROVISION_FAILURE.SUDO_REQUIRED,
+      detail: getLinuxDesktopManualInstallCommand('apt'),
+    });
+    expect(unprivilegedRun).not.toHaveBeenCalled();
     expect(getLinuxDesktopManualInstallCommand('apt')).toContain('mousepad');
     expect(getLinuxDesktopManualInstallCommand('apt')).toContain('at-spi2-core');
     expect(getLinuxDesktopManualInstallCommand('apt')).toContain('libatk-adaptor');

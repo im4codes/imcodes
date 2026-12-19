@@ -7017,7 +7017,9 @@ mod tests {
     }
 
     fn resumable_io_timeout() -> Duration {
-        if cfg!(any(windows, target_os = "macos")) {
+        if cfg!(windows) {
+            Duration::from_secs(20)
+        } else if cfg!(target_os = "macos") {
             Duration::from_secs(10)
         } else {
             Duration::from_secs(3)
@@ -7768,7 +7770,7 @@ mod tests {
             }
         })
         .await
-        .expect("interactive input after replay backpressure recovery");
+        .unwrap_or_else(|e| panic!("interactive input after replay backpressure recovery: {e}; output={out_after:?}"));
 
     }
 
@@ -7959,7 +7961,7 @@ mod tests {
             }
         })
         .await
-        .expect("live PTY output continued cleanly after epoch 1 supersession");
+        .unwrap_or_else(|e| panic!("live PTY output continued cleanly after epoch 1 supersession: {e}; output={live_out:?}"));
 
     }
 

@@ -5292,7 +5292,11 @@ public enum StreamingSpeechBundleProbe {
     public static func inspect() -> [String] {
         guard let url = Bundle.module.resourceURL else { return [] }
         let items = (try? FileManager.default.subpathsOfDirectory(atPath: url.path)) ?? []
-        return items.sorted()
+        return items.filter { rel in
+            let child = url.appendingPathComponent(rel)
+            let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            return !isDir
+        }.sorted()
     }
 }
 `,
