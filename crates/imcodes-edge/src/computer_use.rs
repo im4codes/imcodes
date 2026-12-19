@@ -12944,7 +12944,7 @@ unsafe fn cfstring_to_rust(cf_str: macos_cgevent::CFStringRef) -> Option<String>
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone)]
 struct MacosWindowDetail {
     bounds: WindowBoundsEntry,
@@ -17447,6 +17447,163 @@ where
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn xdotool_delay_ms_for_char(ch: char) -> u32 {
+    if (ch as u32) > 0xFFFF {
+        50
+    } else if !ch.is_ascii() {
+        30
+    } else {
+        0
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn xdotool_delay_ms_for_text(text: &str) -> u32 {
+    text.chars().map(xdotool_delay_ms_for_char).max().unwrap_or(0)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn split_xdotool_text_by_delay_tier(text: &str) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_delay: Option<u32> = None;
+    for ch in text.chars() {
+        let tier = xdotool_delay_ms_for_char(ch);
+        match cur_delay {
+            None => {
+                cur_delay = Some(tier);
+                cur.push(ch);
+            }
+            Some(d) if d == tier => {
+                cur.push(ch);
+            }
+            Some(d) => {
+                out.push((std::mem::take(&mut cur), d));
+                cur_delay = Some(tier);
+                cur.push(ch);
+            }
+        }
+    }
+    if let Some(d) = cur_delay {
+        if !cur.is_empty() {
+            out.push((cur, d));
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn expand_linux_keyboard_segments(
+    backend: &LinuxKeyboardBackend,
+    segments: Vec<KeyboardTextSegment>,
+) -> Vec<KeyboardTextSegment> {
+    if !matches!(backend, LinuxKeyboardBackend::Xdotool(_)) {
+        return segments;
+    }
+    let mut out = Vec::new();
+    for seg in segments {
+        match seg {
+            KeyboardTextSegment::Text(chunk) => {
+                for (run, _delay) in split_xdotool_text_by_delay_tier(&chunk) {
+                    out.push(KeyboardTextSegment::Text(run));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+trait LinuxKeyboardCommandRunner {
+    fn run_cmd<'a>(
+        &'a mut self,
+        prog: PathBuf,
+        argv: Vec<String>,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(bool, String), (&'static str, bool, bool)>>
+                + Send
+                + 'a,
+        >,
+    >;
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn execute_linux_keyboard_segments_with<R>(
+    backend: &LinuxKeyboardBackend,
+    text: &str,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    runner: &mut R,
+) -> DirectInputOutcome
+where
+    R: LinuxKeyboardCommandRunner + Send,
+{
+    let mut dispatched_any = false;
+    let segments = expand_linux_keyboard_segments(backend, tokenize_keyboard_text_segments(text));
+    for seg in segments {
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return DirectInputOutcome::Fatal {
+                error: if dispatched_any {
+                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                } else {
+                    "authority_revoked".to_string()
+                },
+                timed_out: false,
+                cancelled: true,
+            };
+        }
+        if remaining_until(deadline).is_zero() {
+            return DirectInputOutcome::Fatal {
+                error: if dispatched_any {
+                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                } else {
+                    "deadline_exceeded".to_string()
+                },
+                timed_out: true,
+                cancelled: false,
+            };
+        }
+        let (prog, argv) = build_linux_keyboard_command_args(backend, &seg);
+        match runner.run_cmd(prog, argv, cancel_rx).await {
+            Ok((true, _)) => {
+                dispatched_any = true;
+            }
+            Ok((false, _)) => {
+                return if dispatched_any {
+                    DirectInputOutcome::Fatal {
+                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                        timed_out: false,
+                        cancelled: false,
+                    }
+                } else {
+                    DirectInputOutcome::Fallback("linux_keyboard_exit_nonzero".to_string())
+                };
+            }
+            Err((code, timed_out, cancelled)) => {
+                let partial = dispatched_any || timed_out || cancelled;
+                return if partial {
+                    DirectInputOutcome::Fatal {
+                        error: if dispatched_any {
+                            DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                        } else {
+                            code.to_string()
+                        },
+                        timed_out,
+                        cancelled,
+                    }
+                } else {
+                    DirectInputOutcome::Fallback(code.to_string())
+                };
+            }
+        }
+    }
+    DirectInputOutcome::Completed
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn build_linux_keyboard_command_args(
     backend: &LinuxKeyboardBackend,
     seg: &KeyboardTextSegment,
@@ -17458,7 +17615,7 @@ fn build_linux_keyboard_command_args(
                 "type".to_string(),
                 "--clearmodifiers".to_string(),
                 "--delay".to_string(),
-                "0".to_string(),
+                xdotool_delay_ms_for_text(chunk).to_string(),
                 "--".to_string(),
                 chunk.clone(),
             ],
@@ -17721,7 +17878,7 @@ fn linux_xdotool_click_args(
 
 #[cfg(all(target_os = "linux", not(test)))]
 async fn query_linux_installed_locales(
-    ctx: &LinuxOcuSpawnContext,
+    ctx: &LinuxDesktopContext,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<Vec<String>, DirectInputOutcome> {
@@ -17784,7 +17941,7 @@ async fn query_linux_installed_locales(
 
 #[cfg(all(target_os = "linux", not(test)))]
 async fn run_linux_desktop_cmd_output(
-    ctx: &LinuxOcuSpawnContext,
+    ctx: &LinuxDesktopContext,
     prog: &Path,
     argv: &[String],
     utf8_override: Option<&str>,
@@ -17840,6 +17997,41 @@ async fn run_linux_desktop_cmd_output(
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
+struct LiveLinuxKeyboardRunner<'a> {
+    ctx: &'a LinuxDesktopContext,
+    utf8_override: Option<&'a str>,
+    deadline: Instant,
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+impl<'a> LinuxKeyboardCommandRunner for LiveLinuxKeyboardRunner<'a> {
+    fn run_cmd<'b>(
+        &'b mut self,
+        prog: PathBuf,
+        argv: Vec<String>,
+        cancel_rx: &'b mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(bool, String), (&'static str, bool, bool)>>
+                + Send
+                + 'b,
+        >,
+    > {
+        Box::pin(async move {
+            run_linux_desktop_cmd_output(
+                self.ctx,
+                &prog,
+                &argv,
+                self.utf8_override,
+                self.deadline,
+                cancel_rx,
+            )
+            .await
+        })
+    }
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
 async fn run_direct_linux_type_text(
     text: &str,
     bound_user: Option<&str>,
@@ -17878,74 +18070,12 @@ async fn run_direct_linux_type_text(
             utf8_override = Some(loc);
         }
     }
-    let mut dispatched_any = false;
-    for seg in tokenize_keyboard_text_segments(text) {
-        if cancel_rx.has_changed().unwrap_or(false) {
-            return DirectInputOutcome::Fatal {
-                error: if dispatched_any {
-                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
-                } else {
-                    "authority_revoked".to_string()
-                },
-                timed_out: false,
-                cancelled: true,
-            };
-        }
-        if remaining_until(deadline).is_zero() {
-            return DirectInputOutcome::Fatal {
-                error: if dispatched_any {
-                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
-                } else {
-                    "deadline_exceeded".to_string()
-                },
-                timed_out: true,
-                cancelled: false,
-            };
-        }
-        let (prog, argv) = build_linux_keyboard_command_args(&backend, &seg);
-        match run_linux_desktop_cmd_output(
-            &ctx,
-            &prog,
-            &argv,
-            utf8_override.as_deref(),
-            deadline,
-            cancel_rx,
-        )
-        .await
-        {
-            Ok((true, _)) => {
-                dispatched_any = true;
-            }
-            Ok((false, _)) => {
-                return if dispatched_any {
-                    DirectInputOutcome::Fatal {
-                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                        timed_out: false,
-                        cancelled: false,
-                    }
-                } else {
-                    DirectInputOutcome::Fallback("linux_keyboard_exit_nonzero".to_string())
-                };
-            }
-            Err((code, timed_out, cancelled)) => {
-                let partial = dispatched_any || timed_out || cancelled;
-                return if partial {
-                    DirectInputOutcome::Fatal {
-                        error: if dispatched_any {
-                            DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
-                        } else {
-                            code.to_string()
-                        },
-                        timed_out,
-                        cancelled,
-                    }
-                } else {
-                    DirectInputOutcome::Fallback(code.to_string())
-                };
-            }
-        }
-    }
-    DirectInputOutcome::Completed
+    let mut runner = LiveLinuxKeyboardRunner {
+        ctx: &ctx,
+        utf8_override: utf8_override.as_deref(),
+        deadline,
+    };
+    execute_linux_keyboard_segments_with(&backend, text, deadline, cancel_rx, &mut runner).await
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -33127,6 +33257,32 @@ done
             x_args,
             vec!["type", "--clearmodifiers", "--delay", "0", "--", "--flag"]
         );
+        // Script-tier delay selection and segment splitting for xdotool (ASCII=0, BMP non-ASCII=30, non-BMP=50)
+        assert_eq!(
+            build_linux_keyboard_command_args(&x11, &KeyboardTextSegment::Text("中文日本語한국어Привет".into())).1,
+            vec!["type", "--clearmodifiers", "--delay", "30", "--", "中文日本語한국어Привет"]
+        );
+        assert_eq!(
+            build_linux_keyboard_command_args(&x11, &KeyboardTextSegment::Text("🎉".into())).1,
+            vec!["type", "--clearmodifiers", "--delay", "50", "--", "🎉"]
+        );
+        assert_eq!(
+            build_linux_keyboard_command_args(&x11, &KeyboardTextSegment::Text("OK🎉测试".into())).1,
+            vec!["type", "--clearmodifiers", "--delay", "50", "--", "OK🎉测试"]
+        );
+        assert!(split_xdotool_text_by_delay_tier("").is_empty());
+        assert_eq!(split_xdotool_text_by_delay_tier("   "), vec![("   ".to_string(), 0)]);
+        assert_eq!(
+            split_xdotool_text_by_delay_tier("Hello中文123日本語한국어Привет🎉测试"),
+            vec![
+                ("Hello".to_string(), 0),
+                ("中文".to_string(), 30),
+                ("123".to_string(), 0),
+                ("日本語한국어Привет".to_string(), 30),
+                ("🎉".to_string(), 50),
+                ("测试".to_string(), 30),
+            ]
+        );
 
         // Coexistence: DISPLAY + WAYLAND_DISPLAY with both xdotool and wtype installed MUST pick wtype (never xdotool)
         let coexist_env: HashMap<String, String> = [
@@ -38967,5 +39123,126 @@ done
             },
         );
         assert!(store.resolve_native_snapshot(&snap_f, "owner_b", Some("Finder.app")).is_ok());
+
+        // 8. Linux xdotool mixed-script segment execution & partial-delivery no-replay safety
+        let x11_backend = LinuxKeyboardBackend::Xdotool(PathBuf::from("/usr/bin/xdotool"));
+        let wtype_backend = LinuxKeyboardBackend::Wtype(PathBuf::from("/usr/bin/wtype"));
+        assert_eq!(
+            expand_linux_keyboard_segments(
+                &wtype_backend,
+                vec![KeyboardTextSegment::Text("Hello中文🎉".to_string())]
+            ),
+            vec![KeyboardTextSegment::Text("Hello中文🎉".to_string())]
+        );
+        let mixed_text = "Hello中文123日本語한국어Привет🎉测试";
+        struct MockLinuxKbRunner {
+            argvs: Vec<Vec<String>>,
+            fail_on_step: Option<usize>,
+            cancel_after_step: Option<(usize, watch::Sender<u64>)>,
+            step: usize,
+        }
+        impl LinuxKeyboardCommandRunner for MockLinuxKbRunner {
+            fn run_cmd<'a>(
+                &'a mut self,
+                _prog: PathBuf,
+                argv: Vec<String>,
+                cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<(bool, String), (&'static str, bool, bool)>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    self.step += 1;
+                    self.argvs.push(argv);
+                    if self.fail_on_step == Some(self.step) {
+                        return Ok((false, String::new()));
+                    }
+                    if let Some((target_step, ref tx)) = self.cancel_after_step {
+                        if self.step == target_step {
+                            let _ = tx.send(1);
+                            assert!(cancel_rx.has_changed().unwrap_or(false));
+                        }
+                    }
+                    Ok((true, String::new()))
+                })
+            }
+        }
+        let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+        let mut ok_runner = MockLinuxKbRunner {
+            argvs: Vec::new(),
+            fail_on_step: None,
+            cancel_after_step: None,
+            step: 0,
+        };
+        let ok_res = execute_linux_keyboard_segments_with(
+            &x11_backend,
+            mixed_text,
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+            &mut ok_runner,
+        )
+        .await;
+        assert_eq!(ok_res, DirectInputOutcome::Completed);
+        assert_eq!(
+            ok_runner.argvs,
+            vec![
+                vec!["type", "--clearmodifiers", "--delay", "0", "--", "Hello"],
+                vec!["type", "--clearmodifiers", "--delay", "30", "--", "中文"],
+                vec!["type", "--clearmodifiers", "--delay", "0", "--", "123"],
+                vec!["type", "--clearmodifiers", "--delay", "30", "--", "日本語한국어Привет"],
+                vec!["type", "--clearmodifiers", "--delay", "50", "--", "🎉"],
+                vec!["type", "--clearmodifiers", "--delay", "30", "--", "测试"],
+            ]
+        );
+        let mut fail_runner = MockLinuxKbRunner {
+            argvs: Vec::new(),
+            fail_on_step: Some(2),
+            cancel_after_step: None,
+            step: 0,
+        };
+        let partial_res = execute_linux_keyboard_segments_with(
+            &x11_backend,
+            mixed_text,
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+            &mut fail_runner,
+        )
+        .await;
+        assert_eq!(
+            partial_res,
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: false,
+            }
+        );
+        let (mid_cancel_tx, mut mid_cancel_rx) = watch::channel(0u64);
+        let mut cancel_runner = MockLinuxKbRunner {
+            argvs: Vec::new(),
+            fail_on_step: None,
+            cancel_after_step: Some((1, mid_cancel_tx)),
+            step: 0,
+        };
+        let mid_cancel_res = execute_linux_keyboard_segments_with(
+            &x11_backend,
+            mixed_text,
+            Instant::now() + Duration::from_secs(5),
+            &mut mid_cancel_rx,
+            &mut cancel_runner,
+        )
+        .await;
+        assert_eq!(
+            mid_cancel_res,
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: true,
+            }
+        );
+        assert_eq!(cancel_runner.argvs.len(), 1);
     }
 }

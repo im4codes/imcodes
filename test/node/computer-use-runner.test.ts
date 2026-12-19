@@ -18,6 +18,9 @@ import {
   browserAttachEndpointForTest,
   browserLaunchArgsForTest,
   buildLinuxKeyboardCommandArgsForTest,
+  expandLinuxKeyboardSegmentsForTest,
+  splitXdotoolTextByDelayTierForTest,
+  xdotoolDelayMsForTextForTest,
   buildLinuxSmoothMouseMoveStepsForTest,
   buildLinuxXdotoolClickArgsForTest,
   buildWindowsFastPointerLaunchSpecForTest,
@@ -4460,6 +4463,32 @@ done
       binary: '/usr/bin/xdotool',
       args: ['type', '--clearmodifiers', '--delay', '0', '--', '-flag'],
     });
+    expect(buildLinuxKeyboardCommandArgsForTest(x11Backend, { kind: 'text', text: '中文日本語한국어Привет' })).toEqual({
+      binary: '/usr/bin/xdotool',
+      args: ['type', '--clearmodifiers', '--delay', '30', '--', '中文日本語한국어Привет'],
+    });
+    expect(buildLinuxKeyboardCommandArgsForTest(x11Backend, { kind: 'text', text: '🎉' })).toEqual({
+      binary: '/usr/bin/xdotool',
+      args: ['type', '--clearmodifiers', '--delay', '50', '--', '🎉'],
+    });
+    expect(xdotoolDelayMsForTextForTest('')).toBe(0);
+    expect(xdotoolDelayMsForTextForTest('   ')).toBe(0);
+    expect(splitXdotoolTextByDelayTierForTest('')).toEqual([]);
+    expect(splitXdotoolTextByDelayTierForTest('   ')).toEqual([{ text: '   ', delayMs: 0 }]);
+    const mixedPolyglot = 'Hello中文123日本語한국어Привет🎉测试';
+    const splitPolyglot = splitXdotoolTextByDelayTierForTest(mixedPolyglot);
+    expect(splitPolyglot).toEqual([
+      { text: 'Hello', delayMs: 0 },
+      { text: '中文', delayMs: 30 },
+      { text: '123', delayMs: 0 },
+      { text: '日本語한국어Привет', delayMs: 30 },
+      { text: '🎉', delayMs: 50 },
+      { text: '测试', delayMs: 30 },
+    ]);
+    expect(splitPolyglot.map((s) => s.text).join('')).toBe(mixedPolyglot);
+    expect(expandLinuxKeyboardSegmentsForTest({ kind: 'wtype', binary: '/usr/bin/wtype' }, [{ kind: 'text', text: mixedPolyglot }])).toEqual([
+      { kind: 'text', text: mixedPolyglot },
+    ]);
     expect(linuxLocaleIsUtf8ForTest('zh_CN.GBK')).toBe(false);
     expect(resolveLinuxUtf8LocaleOverrideForTest({ LC_CTYPE: 'zh_CN.GBK' }, ['C', 'zh_CN.gbk', 'zh_CN.utf8'])).toBe('zh_CN.utf8');
     expect(resolveLinuxUtf8LocaleOverrideForTest({ LC_CTYPE: 'zh_CN.GBK' }, ['C', 'zh_CN.gbk'])).toBeNull();
@@ -4540,6 +4569,48 @@ done
       expect(df.code).toBe('direct_input_partial_delivery');
       expect(df.opts.partialOrUncertain).toBe(true);
       expect(df.message).not.toContain('SUPER_SECRET_ALPHA');
+
+      // Mixed-script X11 typing splits ASCII/BMP/non-BMP tiers accurately & forbids replay on mid-string failure
+      linuxCalls.length = 0;
+      setLinuxExecRunnerOverrideForTest(async (file, args, timeoutMs) => {
+        linuxCalls.push({ file, args, timeoutMs });
+        return { stdout: '', stderr: '', timedOut: false };
+      });
+      await expect(
+        runDirectLinuxTypeTextForTest('Hello中文123日本語한국어Привет🎉测试', Date.now() + 2000, undefined, {
+          env: { DISPLAY: ':0', LANG: 'C.UTF-8', PATH: '/usr/bin' },
+          findBin: (name) => (name === 'xdotool' ? '/usr/bin/xdotool' : null),
+        }),
+      ).resolves.toBe(true);
+      expect(linuxCalls.map((c) => c.args)).toEqual([
+        ['type', '--clearmodifiers', '--delay', '0', '--', 'Hello'],
+        ['type', '--clearmodifiers', '--delay', '30', '--', '中文'],
+        ['type', '--clearmodifiers', '--delay', '0', '--', '123'],
+        ['type', '--clearmodifiers', '--delay', '30', '--', '日本語한국어Привет'],
+        ['type', '--clearmodifiers', '--delay', '50', '--', '🎉'],
+        ['type', '--clearmodifiers', '--delay', '30', '--', '测试'],
+      ]);
+      // Failure on 2nd split chunk ('中文') after 'Hello' ran MUST return direct_input_partial_delivery (partialOrUncertain=true)
+      let x11Step = 0;
+      setLinuxExecRunnerOverrideForTest(async (file, args) => {
+        x11Step += 1;
+        if (x11Step === 2) {
+          return { stdout: '', stderr: 'xdo failed', timedOut: false, exitCode: 1, error: `Command failed: ${file} ${args.join(' ')}` };
+        }
+        return { stdout: '', stderr: '', timedOut: false };
+      });
+      let caughtSplitFail: unknown = null;
+      try {
+        await runDirectLinuxTypeTextForTest('Hello中文', Date.now() + 2000, undefined, {
+          env: { DISPLAY: ':0', LANG: 'C.UTF-8', PATH: '/usr/bin' },
+          findBin: (name) => (name === 'xdotool' ? '/usr/bin/xdotool' : null),
+        });
+      } catch (e) {
+        caughtSplitFail = e;
+      }
+      expect(caughtSplitFail).toBeInstanceOf(DirectInputFailure);
+      expect((caughtSplitFail as DirectInputFailure).code).toBe('direct_input_partial_delivery');
+      expect((caughtSplitFail as DirectInputFailure).opts.partialOrUncertain).toBe(true);
 
       // Single deadline shared across locale -a and segments (expired locale skips typing segments)
       linuxCalls.length = 0;

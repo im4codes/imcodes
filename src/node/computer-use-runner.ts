@@ -2908,6 +2908,65 @@ export function selectLinuxKeyboardBackendForTest(
   throw new DirectInputFailure('linux_unicode_keyboard_unavailable', { partialOrUncertain: false });
 }
 
+export type XdotoolDelayTier = 0 | 30 | 50;
+
+export function xdotoolDelayMsForTextForTest(text: string): XdotoolDelayTier {
+  let delay: XdotoolDelayTier = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    if (cp > 0xffff) return 50;
+    if (cp > 0x7f) delay = 30;
+  }
+  return delay;
+}
+
+export function splitXdotoolTextByDelayTierForTest(
+  text: string,
+): Array<{ text: string; delayMs: XdotoolDelayTier }> {
+  if (!text) return [];
+  const out: Array<{ text: string; delayMs: XdotoolDelayTier }> = [];
+  let cur = '';
+  let curDelay: XdotoolDelayTier | null = null;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    const tier: XdotoolDelayTier = cp > 0xffff ? 50 : cp > 0x7f ? 30 : 0;
+    if (curDelay === null) {
+      curDelay = tier;
+      cur = ch;
+    } else if (curDelay === tier) {
+      cur += ch;
+    } else {
+      out.push({ text: cur, delayMs: curDelay });
+      curDelay = tier;
+      cur = ch;
+    }
+  }
+  if (curDelay !== null && cur.length > 0) {
+    out.push({ text: cur, delayMs: curDelay });
+  }
+  return out;
+}
+
+export function expandLinuxKeyboardSegmentsForTest(
+  backend: LinuxKeyboardBackendSpec,
+  segments: readonly KeyboardTextSegment[],
+): KeyboardTextSegment[] {
+  if (backend.kind !== 'xdotool') return [...segments];
+  const out: KeyboardTextSegment[] = [];
+  for (const seg of segments) {
+    if (seg.kind !== 'text') {
+      out.push(seg);
+      continue;
+    }
+    for (const run of splitXdotoolTextByDelayTierForTest(seg.text)) {
+      out.push({ kind: 'text', text: run.text });
+    }
+  }
+  return out;
+}
+
 export function buildLinuxKeyboardCommandArgsForTest(
   backend: LinuxKeyboardBackendSpec,
   seg: KeyboardTextSegment,
@@ -2915,7 +2974,8 @@ export function buildLinuxKeyboardCommandArgsForTest(
   if (backend.kind === 'xdotool') {
     if (seg.kind === 'tab') return { binary: backend.binary, args: ['key', '--clearmodifiers', 'Tab'] };
     if (seg.kind === 'return') return { binary: backend.binary, args: ['key', '--clearmodifiers', 'Return'] };
-    return { binary: backend.binary, args: ['type', '--clearmodifiers', '--delay', '0', '--', seg.text] };
+    const delay = xdotoolDelayMsForTextForTest(seg.text);
+    return { binary: backend.binary, args: ['type', '--clearmodifiers', '--delay', String(delay), '--', seg.text] };
   }
   if (backend.kind === 'wtype') {
     if (seg.kind === 'tab') return { binary: backend.binary, args: ['-k', 'Tab'] };
@@ -3128,7 +3188,7 @@ async function runDirectLinuxTypeText(
     }
   }
   let dispatchedAny = false;
-  for (const seg of tokenizeKeyboardTextSegments(text)) {
+  for (const seg of expandLinuxKeyboardSegmentsForTest(backend, tokenizeKeyboardTextSegments(text))) {
     if (signal?.aborted) {
       throw new DirectInputFailure(
         dispatchedAny ? DIRECT_INPUT_PARTIAL_DELIVERY_ERROR : 'aborted',
