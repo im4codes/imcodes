@@ -3,8 +3,10 @@ use super::KVM_ERROR_KVM_UNAVAILABLE;
 use super::{KvmError, KVM_ERROR_TIMEOUT};
 use imcodes_aikvm_bridge::protocol::{
     clamp_tree_limits, decode_frame, encode_frame, extract_foreground_context, normalize_scope,
-    BridgeRequest, BridgeResponse, LineFrameDecoder, TreeLimits, BRIDGE_BINARY_NAME,
-    DEFAULT_REQUEST_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_REQUEST_TIMEOUT_MS, SCOPE_FOREGROUND,
+    validate_type_text, BridgeRequest, BridgeResponse, LineFrameDecoder, TreeLimits,
+    BRIDGE_BINARY_NAME, CAP_TYPE_TEXT, DEFAULT_REQUEST_TIMEOUT_MS, ERR_INPUT_BLOCKED,
+    ERR_PARTIAL_DELIVERY, ERR_UNSUPPORTED_OP, MAX_FRAME_BYTES, MAX_REQUEST_TIMEOUT_MS,
+    SCOPE_FOREGROUND,
 };
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -184,6 +186,8 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
         }
 
         // Write bounded request frame.
+        // Side-effecting type_text frames must NOT return replayable UI_BRIDGE_UNAVAILABLE once byte 0 is written.
+        let is_side_effecting = request_id.starts_with("type-");
         let mut written = 0usize;
         while written < request_frame.len() {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -198,16 +202,23 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
                 Ok(r) => r,
                 Err(e) => {
                     *guard = None;
-                    return Err(KvmError::new(
-                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
-                        format!("poll write failed: {e}"),
-                    ));
+                    let code = if is_side_effecting && written > 0 {
+                        ERR_PARTIAL_DELIVERY
+                    } else {
+                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE
+                    };
+                    return Err(KvmError::new(code, format!("poll write failed: {e}")));
                 }
             };
             if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
                 *guard = None;
+                let code = if is_side_effecting && written > 0 {
+                    ERR_PARTIAL_DELIVERY
+                } else {
+                    KVM_ERROR_UI_BRIDGE_UNAVAILABLE
+                };
                 return Err(KvmError::new(
-                    KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                    code,
                     format!(
                         "USB UIA serial {} closed by host (ensure {BRIDGE_BINARY_NAME} is running on Windows)",
                         path.display()
@@ -220,8 +231,13 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
             match guard.as_mut().unwrap().write(&request_frame[written..]) {
                 Ok(0) => {
                     *guard = None;
+                    let code = if is_side_effecting && written > 0 {
+                        ERR_PARTIAL_DELIVERY
+                    } else {
+                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE
+                    };
                     return Err(KvmError::new(
-                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                        code,
                         format!("USB UIA serial {} returned 0-byte write", path.display()),
                     ));
                 }
@@ -229,8 +245,13 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(e) => {
                     *guard = None;
+                    let code = if is_side_effecting && written > 0 {
+                        ERR_PARTIAL_DELIVERY
+                    } else {
+                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE
+                    };
                     return Err(KvmError::new(
-                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                        code,
                         format!(
                             "USB UIA serial {} write failed ({e}); ensure {BRIDGE_BINARY_NAME} is running",
                             path.display()
@@ -241,6 +262,11 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
         }
 
         // Read response frames until one matches `request_id`.
+        let post_write_err_code = if is_side_effecting {
+            ERR_PARTIAL_DELIVERY
+        } else {
+            KVM_ERROR_UI_BRIDGE_UNAVAILABLE
+        };
         let mut decoder = LineFrameDecoder::new(MAX_FRAME_BYTES);
         let mut read_buf = [0u8; 4096];
         loop {
@@ -260,7 +286,7 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
                 Err(e) => {
                     *guard = None;
                     return Err(KvmError::new(
-                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                        post_write_err_code,
                         format!("poll read failed: {e}"),
                     ));
                 }
@@ -268,7 +294,7 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
             if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
                 *guard = None;
                 return Err(KvmError::new(
-                    KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                    post_write_err_code,
                     format!(
                         "USB UIA serial {} hung up (ensure {BRIDGE_BINARY_NAME} is running on target Windows host)",
                         path.display()
@@ -282,7 +308,7 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
                 Ok(0) => {
                     *guard = None;
                     return Err(KvmError::new(
-                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                        post_write_err_code,
                         format!("USB UIA serial {} closed (EOF)", path.display()),
                     ));
                 }
@@ -291,7 +317,7 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
                 Err(e) => {
                     *guard = None;
                     return Err(KvmError::new(
-                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                        post_write_err_code,
                         format!("USB UIA serial {} read error: {e}", path.display()),
                     ));
                 }
@@ -329,6 +355,7 @@ struct CachedPing {
     at: Instant,
     connected: bool,
     ui_access: bool,
+    supports_type_text: bool,
 }
 
 pub struct UsbUiBridgeClient {
@@ -375,17 +402,46 @@ impl UsbUiBridgeClient {
         format!("{prefix}-{seq}")
     }
 
-    fn record_ping_cache(&self, connected: bool, ui_access: bool) {
+    fn record_ping_cache(&self, connected: bool, ui_access: bool, supports_type_text: bool) {
         if let Ok(mut g) = self.ping_cache.write() {
             *g = Some(CachedPing {
                 at: Instant::now(),
                 connected,
                 ui_access,
+                supports_type_text,
             });
         }
     }
 
-    fn cached_ping(&self) -> Option<(bool, bool)> {
+    fn record_tree_connected(&self, ui_access: bool) {
+        if let Ok(mut g) = self.ping_cache.write() {
+            let prev_type_text = g
+                .as_ref()
+                .filter(|e| e.connected && e.at.elapsed() <= POSITIVE_PING_CACHE_TTL)
+                .map(|e| e.supports_type_text)
+                .unwrap_or(false);
+            *g = Some(CachedPing {
+                at: Instant::now(),
+                connected: true,
+                ui_access,
+                supports_type_text: prev_type_text,
+            });
+        }
+    }
+
+    fn mark_type_text_unsupported(&self) {
+        if let Ok(mut g) = self.ping_cache.write() {
+            let ui_access = g.as_ref().map(|e| e.ui_access).unwrap_or(false);
+            *g = Some(CachedPing {
+                at: Instant::now(),
+                connected: true,
+                ui_access,
+                supports_type_text: false,
+            });
+        }
+    }
+
+    fn cached_ping(&self) -> Option<(bool, bool, bool)> {
         let g = self.ping_cache.read().ok()?;
         let entry = g.as_ref()?;
         let ttl = if entry.connected {
@@ -394,9 +450,19 @@ impl UsbUiBridgeClient {
             NEGATIVE_PROBE_CACHE_TTL
         };
         if entry.at.elapsed() <= ttl {
-            Some((entry.connected, entry.ui_access))
+            Some((entry.connected, entry.ui_access, entry.supports_type_text))
         } else {
             None
+        }
+    }
+
+    pub async fn ensure_type_text_capability(&self, timeout: Duration) -> Result<bool, KvmError> {
+        if let Some((connected, _, supports_type_text)) = self.cached_ping() {
+            return Ok(connected && supports_type_text);
+        }
+        match self.ping(timeout).await {
+            Ok(r) if r.ok => Ok(r.has_capability(CAP_TYPE_TEXT)),
+            _ => Ok(false),
         }
     }
 
@@ -410,10 +476,72 @@ impl UsbUiBridgeClient {
             .await
             .map_err(|e| KvmError::new(KVM_ERROR_UI_BRIDGE_UNAVAILABLE, format!("bridge task failed: {e}")))?;
         match &resp {
-            Ok(r) if r.ok => self.record_ping_cache(true, r.ui_access.unwrap_or(false)),
-            _ => self.record_ping_cache(false, false),
+            Ok(r) if r.ok => self.record_ping_cache(
+                true,
+                r.ui_access.unwrap_or(false),
+                r.has_capability(CAP_TYPE_TEXT),
+            ),
+            _ => self.record_ping_cache(false, false, false),
         }
         resp
+    }
+
+    pub async fn type_text(
+        &self,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<BridgeResponse, KvmError> {
+        validate_type_text(text).map_err(|msg| KvmError::new(super::KVM_ERROR_INVALID_REQUEST, msg))?;
+        if let Some((false, _, _)) = self.cached_ping() {
+            return Err(KvmError::new(
+                KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                format!(
+                    "USB UIA bridge unavailable on {} (install/run {BRIDGE_BINARY_NAME})",
+                    self.device_label()
+                ),
+            ));
+        }
+        let clamped_timeout = timeout.min(Duration::from_millis(MAX_REQUEST_TIMEOUT_MS));
+        let req_id = self.alloc_req_id("type");
+        let req = BridgeRequest::type_text(req_id.clone(), text);
+        let wire = encode_frame(&req)
+            .map_err(|e| KvmError::new(KVM_ERROR_UI_BRIDGE_UNAVAILABLE, e.to_string()))?;
+        let transport = Arc::clone(&self.transport);
+        let res = tokio::task::spawn_blocking(move || transport.roundtrip(&wire, &req_id, clamped_timeout))
+            .await
+            .map_err(|e| KvmError::new(ERR_PARTIAL_DELIVERY, format!("bridge task failed: {e}")))?;
+
+        match res {
+            Ok(resp) if resp.ok => {
+                self.record_ping_cache(true, resp.ui_access.unwrap_or(false), true);
+                Ok(resp)
+            }
+            Ok(resp) => {
+                let code = resp.error.as_deref().unwrap_or(ERR_PARTIAL_DELIVERY);
+                let msg = resp
+                    .message
+                    .unwrap_or_else(|| "Windows UIA bridge type_text failed".to_string());
+                if resp.partial || code == ERR_PARTIAL_DELIVERY || code == "partial_delivery" {
+                    return Err(KvmError::new(ERR_PARTIAL_DELIVERY, msg));
+                }
+                match code {
+                    ERR_UNSUPPORTED_OP => {
+                        self.mark_type_text_unsupported();
+                        Err(KvmError::new(ERR_UNSUPPORTED_OP, msg))
+                    }
+                    ERR_INPUT_BLOCKED => Err(KvmError::new(ERR_INPUT_BLOCKED, msg)),
+                    KVM_ERROR_TIMEOUT => Err(KvmError::new(KVM_ERROR_TIMEOUT, msg)),
+                    other => Err(KvmError::new(
+                        ERR_PARTIAL_DELIVERY,
+                        format!("{other}: {msg}"),
+                    )),
+                }
+            }
+            Err(err) => {
+                self.record_ping_cache(false, false, false);
+                Err(err)
+            }
+        }
     }
 
     pub async fn get_ui_tree(
@@ -450,7 +578,7 @@ impl UsbUiBridgeClient {
 
         match res {
             Ok(resp) if resp.ok => {
-                self.record_ping_cache(true, resp.ui_access.unwrap_or(false));
+                self.record_tree_connected(resp.ui_access.unwrap_or(false));
                 Ok(resp)
             }
             Ok(resp) => {
@@ -468,7 +596,7 @@ impl UsbUiBridgeClient {
                 ))
             }
             Err(err) => {
-                self.record_ping_cache(false, false);
+                self.record_ping_cache(false, false, false);
                 Err(err)
             }
         }
@@ -479,7 +607,7 @@ impl UsbUiBridgeClient {
         timeout: Duration,
     ) -> Result<(String, Option<String>), KvmError> {
         // Avoid stalling every action_batch guard on a missing helper when recently probed absent.
-        if let Some((false, _)) = self.cached_ping() {
+        if let Some((false, _, _)) = self.cached_ping() {
             return Err(KvmError::new(
                 KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
                 format!(
@@ -597,5 +725,96 @@ mod tests {
         assert!(client.probe_foreground_context(Duration::from_secs(1)).await.is_err());
         assert!(client.probe_foreground_context(Duration::from_secs(1)).await.is_err());
         assert_eq!(transport.captured.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn type_text_capability_cache_legacy_compat_and_error_classification() {
+        use imcodes_aikvm_bridge::protocol::{CAP_UI_TREE, OP_TYPE_TEXT};
+
+        // 1. Legacy ping without capabilities -> false (cached, no second ping).
+        let legacy_tx = Arc::new(MockTransport::with_replies(vec![Ok(
+            BridgeResponse::ok_ping("ping-1".into(), "windows", true, false),
+        )]));
+        let legacy_client =
+            UsbUiBridgeClient::from_transport(Arc::clone(&legacy_tx) as Arc<dyn SerialBridgeTransport>);
+        assert_eq!(
+            legacy_client.ensure_type_text_capability(Duration::from_secs(1)).await.unwrap(),
+            false
+        );
+        assert_eq!(
+            legacy_client.ensure_type_text_capability(Duration::from_secs(1)).await.unwrap(),
+            false
+        );
+        assert_eq!(legacy_tx.captured.lock().unwrap().len(), 1);
+
+        // 2. Capable bridge -> cached true, ok send, then ERR_UNSUPPORTED_OP disables only type_text while keeping connected=true.
+        let tx = Arc::new(MockTransport::with_replies(vec![
+            Ok(BridgeResponse::ok_ping_with_caps(
+                "ping-1".into(),
+                "windows",
+                true,
+                false,
+                vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+            )),
+            Ok(BridgeResponse::ok_type_text("type-2".into(), true)),
+            Ok(BridgeResponse::err(
+                "type-3".into(),
+                OP_TYPE_TEXT.into(),
+                ERR_INPUT_BLOCKED,
+                "uipi blocked",
+            )),
+            Ok(BridgeResponse::err_partial(
+                "type-4".into(),
+                OP_TYPE_TEXT.into(),
+                ERR_PARTIAL_DELIVERY,
+                "half sent",
+            )),
+            Ok(BridgeResponse::err(
+                "type-5".into(),
+                OP_TYPE_TEXT.into(),
+                ERR_UNSUPPORTED_OP,
+                "old handler",
+            )),
+            Ok(BridgeResponse::ok_tree(
+                "tree-6".into(),
+                true,
+                Some("notepad.exe".into()),
+                None,
+                Some(1),
+                UiNode {
+                    role: "window".into(),
+                    name: "Doc".into(),
+                    class_name: String::new(),
+                    automation_id: String::new(),
+                    pid: Some(1),
+                    enabled: true,
+                    focused: true,
+                    offscreen: false,
+                    bounds: None,
+                    children: vec![],
+                },
+                TreeLimits::default(),
+                false,
+            )),
+        ]));
+        let client = UsbUiBridgeClient::from_transport(Arc::clone(&tx) as Arc<dyn SerialBridgeTransport>);
+        assert!(client.ensure_type_text_capability(Duration::from_secs(1)).await.unwrap());
+        assert!(client.ensure_type_text_capability(Duration::from_secs(1)).await.unwrap());
+        assert!(client.type_text("中文🎉", Duration::from_secs(1)).await.is_ok());
+
+        let blocked = client.type_text("abc", Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(blocked.code, ERR_INPUT_BLOCKED);
+
+        let partial = client.type_text("abc", Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(partial.code, ERR_PARTIAL_DELIVERY);
+
+        let unsup = client.type_text("abc", Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(unsup.code, ERR_UNSUPPORTED_OP);
+        // type_text capability is now false, but ui_tree remains usable!
+        assert_eq!(
+            client.ensure_type_text_capability(Duration::from_secs(1)).await.unwrap(),
+            false
+        );
+        assert!(client.get_ui_tree(&Map::new(), Duration::from_secs(1)).await.is_ok());
     }
 }

@@ -10,8 +10,9 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 use imcodes_aikvm_bridge::protocol::{
-    truncate_chars, uia_control_type_role, LineFrameDecoder, TreeLimits, UiBounds, UiNode,
-    MAX_FRAME_BYTES, MAX_NODE_STRING_CHARS,
+    encode_type_text_events, send_type_text_events, truncate_chars, uia_control_type_role,
+    LineFrameDecoder, TreeLimits, TypeTextEvent, TypeTextSendError, UiBounds, UiNode,
+    CAP_TYPE_TEXT, CAP_UI_TREE, MAX_FRAME_BYTES, MAX_NODE_STRING_CHARS,
 };
 use imcodes_aikvm_bridge::reconnect::{
     extract_com_port_from_friendly_name, hardware_id_matches_vid_pid, process_raw_frame,
@@ -70,6 +71,51 @@ const TOKEN_ELEVATION: DWORD = 20;
 const TOKEN_UI_ACCESS: DWORD = 26;
 const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 const EVENT_MODIFY_STATE: DWORD = 0x0002;
+
+const INPUT_KEYBOARD: DWORD = 1;
+const KEYEVENTF_KEYUP: DWORD = 0x0002;
+const KEYEVENTF_UNICODE: DWORD = 0x0004;
+const MAX_SEND_INPUT_BATCH: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MOUSEINPUT {
+    dx: i32,
+    dy: i32,
+    mouse_data: DWORD,
+    dw_flags: DWORD,
+    time: DWORD,
+    dw_extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KEYBDINPUT {
+    w_vk: u16,
+    w_scan: u16,
+    dw_flags: DWORD,
+    time: DWORD,
+    dw_extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union INPUT_UNION {
+    mi: MOUSEINPUT,
+    ki: KEYBDINPUT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct INPUT {
+    input_type: DWORD,
+    u: INPUT_UNION,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<INPUT>() == 40);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<INPUT>() == 28);
 
 const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\IM.codes.AIKVM.Bridge";
 const STOP_EVENT_NAME: &str = "Local\\IM.codes.AIKVM.Bridge.Stop";
@@ -227,6 +273,7 @@ extern "system" {
     fn GetForegroundWindow() -> HWND;
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut DWORD) -> DWORD;
     fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max_count: i32) -> i32;
+    fn SendInput(c_inputs: u32, p_inputs: *const INPUT, cb_size: i32) -> u32;
 }
 
 #[link(name = "ole32")]
@@ -712,9 +759,55 @@ impl Drop for WindowsUiaProvider {
     }
 }
 
+fn send_type_text_via_win32(text: &str) -> Result<(), TypeTextSendError> {
+    let events = encode_type_text_events(text);
+    send_type_text_events(&events, MAX_SEND_INPUT_BATCH, |batch| {
+        let mut inputs = Vec::with_capacity(batch.len());
+        for &(ev, is_key_up) in batch {
+            let (w_vk, w_scan, base_flags) = match ev {
+                TypeTextEvent::UnicodeUnit(unit) => (0u16, unit, KEYEVENTF_UNICODE),
+                TypeTextEvent::VirtualKey(vk) => (vk, 0u16, 0u32),
+            };
+            let dw_flags = base_flags | if is_key_up { KEYEVENTF_KEYUP } else { 0 };
+            inputs.push(INPUT {
+                input_type: INPUT_KEYBOARD,
+                u: INPUT_UNION {
+                    ki: KEYBDINPUT {
+                        w_vk,
+                        w_scan,
+                        dw_flags,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            });
+        }
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!("SendInput returned 0 (win32 error {err})"));
+        }
+        Ok(sent as usize)
+    })
+}
+
 impl UiTreeProvider for WindowsUiaProvider {
     fn runtime_info(&self) -> BridgeRuntimeInfo {
         runtime_info()
+    }
+
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[CAP_UI_TREE, CAP_TYPE_TEXT]
+    }
+
+    fn type_text(&self, text: &str) -> Result<(), TypeTextSendError> {
+        send_type_text_via_win32(text)
     }
 
     fn capture_ui_tree(

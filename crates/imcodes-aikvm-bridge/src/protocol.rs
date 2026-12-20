@@ -12,6 +12,14 @@ pub const DEFAULT_USB_PID: u16 = 0x0104;
 
 pub const OP_PING: &str = "ping";
 pub const OP_GET_UI_TREE: &str = "get_ui_tree";
+pub const OP_TYPE_TEXT: &str = "type_text";
+
+pub const CAP_UI_TREE: &str = "ui_tree";
+pub const CAP_TYPE_TEXT: &str = "type_text";
+
+pub const MAX_TYPE_TEXT_BYTES: usize = 4_096;
+pub const VK_TAB: u16 = 0x09;
+pub const VK_RETURN: u16 = 0x0D;
 
 pub const SCOPE_FOREGROUND: &str = "foreground";
 pub const SCOPE_DESKTOP: &str = "desktop";
@@ -42,8 +50,145 @@ pub const ERR_INVALID_REQUEST: &str = "invalid_request";
 pub const ERR_UNSUPPORTED_OP: &str = "unsupported_op";
 pub const ERR_UIA_UNAVAILABLE: &str = "uia_unavailable";
 pub const ERR_UIA_FAILED: &str = "uia_failed";
+pub const ERR_INPUT_BLOCKED: &str = "input_blocked";
+pub const ERR_PARTIAL_DELIVERY: &str = "direct_input_partial_delivery";
 pub const ERR_FRAME_TOO_LARGE: &str = "frame_too_large";
 pub const ERR_TIMEOUT: &str = "timeout";
+
+/// Validates `OP_TYPE_TEXT` payloads (non-empty UTF-8 bounded by `MAX_TYPE_TEXT_BYTES`).
+pub fn validate_type_text(text: &str) -> Result<&str, &'static str> {
+    if text.is_empty() {
+        return Err("type_text payload must not be empty");
+    }
+    if text.len() > MAX_TYPE_TEXT_BYTES {
+        return Err("type_text payload exceeds maximum byte length");
+    }
+    Ok(text)
+}
+
+/// Logical keystroke unit emitted by `encode_type_text_events`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeTextEvent {
+    /// A single UTF-16 code unit sent with `KEYEVENTF_UNICODE`.
+    UnicodeUnit(u16),
+    /// A Windows virtual-key code (`VK_RETURN`, `VK_TAB`).
+    VirtualKey(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeTextSendError {
+    /// Backend does not support `OP_TYPE_TEXT` (safe to fall back to HID).
+    Unsupported(String),
+    /// Rejected before the first event was posted (e.g., UIPI / access denied; safe to fall back to HID).
+    Blocked(String),
+    /// Failed after at least one event was already posted (MUST NOT replay via HID).
+    PartialDelivery(String),
+}
+
+/// Encodes UTF-8 text into Windows `SendInput` units:
+/// - `\r\n`, `\r`, `\n` -> single `VirtualKey(VK_RETURN)`
+/// - `\t` -> `VirtualKey(VK_TAB)`
+/// - all other chars -> UTF-16 code units (preserving surrogate pairs intact)
+pub fn encode_type_text_events(text: &str) -> Vec<TypeTextEvent> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut utf16_buf = [0u16; 2];
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(TypeTextEvent::VirtualKey(VK_RETURN));
+            }
+            '\n' => out.push(TypeTextEvent::VirtualKey(VK_RETURN)),
+            '\t' => out.push(TypeTextEvent::VirtualKey(VK_TAB)),
+            other => {
+                for unit in other.encode_utf16(&mut utf16_buf) {
+                    out.push(TypeTextEvent::UnicodeUnit(*unit));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Sends encoded `TypeTextEvent` pairs in bounded batches without splitting UTF-16 surrogate pairs.
+/// Returns `Blocked` only when zero events have been dispatched; returns `PartialDelivery` once
+/// any event has been posted so callers never replay via HID.
+pub fn send_type_text_events<F>(
+    events: &[TypeTextEvent],
+    max_events_per_batch: usize,
+    mut send_batch: F,
+) -> Result<(), TypeTextSendError>
+where
+    F: FnMut(&[(TypeTextEvent, bool)]) -> Result<usize, String>,
+{
+    if events.is_empty() {
+        return Ok(());
+    }
+    let batch_cap = max_events_per_batch.max(2);
+    let mut idx = 0usize;
+    let mut total_sent = 0usize;
+    let mut batch: Vec<(TypeTextEvent, bool)> = Vec::new();
+    while idx < events.len() {
+        batch.clear();
+        while idx < events.len() {
+            let ev = events[idx];
+            let is_high_surrogate = matches!(ev, TypeTextEvent::UnicodeUnit(u) if (0xD800..=0xDBFF).contains(&u));
+            let need_units = if is_high_surrogate && idx + 1 < events.len() {
+                2
+            } else {
+                1
+            };
+            let need_inputs = need_units * 2;
+            if !batch.is_empty() && batch.len() + need_inputs > batch_cap {
+                break;
+            }
+            batch.push((ev, false));
+            batch.push((ev, true));
+            idx += 1;
+            if need_units == 2 {
+                let lo = events[idx];
+                batch.push((lo, false));
+                batch.push((lo, true));
+                idx += 1;
+            }
+        }
+        match send_batch(&batch) {
+            Ok(sent) if sent == batch.len() => {
+                total_sent += sent;
+            }
+            Ok(sent) => {
+                if total_sent == 0 && sent == 0 {
+                    return Err(TypeTextSendError::Blocked(
+                        "SendInput dispatched 0 events (possibly blocked by UIPI)".to_string(),
+                    ));
+                }
+                // Best-effort release if SendInput stopped right after a key-down.
+                if sent > 0 && sent % 2 == 1 {
+                    if let Some((ev, false)) = batch.get(sent - 1).copied() {
+                        let _ = send_batch(&[(ev, true)]);
+                    }
+                }
+                return Err(TypeTextSendError::PartialDelivery(format!(
+                    "SendInput stopped after {} of {} inputs",
+                    total_sent + sent,
+                    events.len() * 2
+                )));
+            }
+            Err(msg) => {
+                if total_sent == 0 {
+                    return Err(TypeTextSendError::Blocked(msg));
+                }
+                return Err(TypeTextSendError::PartialDelivery(format!(
+                    "SendInput failed after {total_sent} inputs: {msg}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -185,6 +330,8 @@ pub struct BridgeRequest {
     pub max_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 impl BridgeRequest {
@@ -197,6 +344,7 @@ impl BridgeRequest {
             max_nodes: None,
             max_bytes: None,
             scope: None,
+            text: None,
         }
     }
 
@@ -218,6 +366,20 @@ impl BridgeRequest {
             max_nodes: Some(clamped.max_nodes),
             max_bytes: Some(clamped.max_bytes),
             scope: Some(normalize_scope(Some(&scope.into())).to_string()),
+            text: None,
+        }
+    }
+
+    pub fn type_text(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id: truncate_chars(&id.into(), MAX_REQUEST_ID_CHARS),
+            op: OP_TYPE_TEXT.to_string(),
+            max_depth: None,
+            max_nodes: None,
+            max_bytes: None,
+            scope: None,
+            text: Some(text.into()),
         }
     }
 }
@@ -237,6 +399,8 @@ pub struct BridgeResponse {
     pub ui_access: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elevated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,6 +411,8 @@ pub struct BridgeResponse {
     pub node_count: Option<usize>,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default)]
+    pub partial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<UiNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,6 +423,16 @@ pub struct BridgeResponse {
 
 impl BridgeResponse {
     pub fn ok_ping(id: String, os: &str, ui_access: bool, elevated: bool) -> Self {
+        Self::ok_ping_with_caps(id, os, ui_access, elevated, Vec::new())
+    }
+
+    pub fn ok_ping_with_caps(
+        id: String,
+        os: &str,
+        ui_access: bool,
+        elevated: bool,
+        capabilities: Vec<String>,
+    ) -> Self {
         Self {
             v: PROTOCOL_VERSION,
             id,
@@ -266,15 +442,44 @@ impl BridgeResponse {
             os: Some(os.to_string()),
             ui_access: Some(ui_access),
             elevated: Some(elevated),
+            capabilities,
             app: None,
             window_title: None,
             pid: None,
             node_count: None,
             truncated: false,
+            partial: false,
             tree: None,
             error: None,
             message: None,
         }
+    }
+
+    pub fn ok_type_text(id: String, ui_access: bool) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id,
+            ok: true,
+            op: OP_TYPE_TEXT.to_string(),
+            version: Some(BRIDGE_VERSION.to_string()),
+            os: None,
+            ui_access: Some(ui_access),
+            elevated: None,
+            capabilities: Vec::new(),
+            app: None,
+            window_title: None,
+            pid: None,
+            node_count: None,
+            truncated: false,
+            partial: false,
+            tree: None,
+            error: None,
+            message: None,
+        }
+    }
+
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
     }
 
     pub fn ok_tree(
@@ -300,11 +505,13 @@ impl BridgeResponse {
             os: None,
             ui_access: Some(ui_access),
             elevated: None,
+            capabilities: Vec::new(),
             app: app.map(|s| truncate_chars(&s, MAX_NODE_STRING_CHARS)),
             window_title: window_title.map(|s| truncate_chars(&s, MAX_NODE_STRING_CHARS)),
             pid,
             node_count: Some(count),
             truncated,
+            partial: false,
             tree: Some(bounded),
             error: None,
             message: None,
@@ -317,6 +524,25 @@ impl BridgeResponse {
         code: &str,
         message: impl Into<String>,
     ) -> Self {
+        Self::err_inner(id, op, code, message, false)
+    }
+
+    pub fn err_partial(
+        id: String,
+        op: String,
+        code: &str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::err_inner(id, op, code, message, true)
+    }
+
+    fn err_inner(
+        id: String,
+        op: String,
+        code: &str,
+        message: impl Into<String>,
+        partial: bool,
+    ) -> Self {
         Self {
             v: PROTOCOL_VERSION,
             id,
@@ -326,11 +552,13 @@ impl BridgeResponse {
             os: None,
             ui_access: None,
             elevated: None,
+            capabilities: Vec::new(),
             app: None,
             window_title: None,
             pid: None,
             node_count: None,
             truncated: false,
+            partial,
             tree: None,
             error: Some(code.to_string()),
             message: Some(truncate_chars(&message.into(), 512)),
@@ -703,5 +931,90 @@ mod tests {
         assert_eq!(uia_control_type_role(50032), "window");
         assert_eq!(uia_control_type_role(50033), "pane");
         assert_eq!(uia_control_type_role(99999), "unknown");
+    }
+
+    #[test]
+    fn type_text_roundtrip_validation_and_backward_compat_ping() {
+        let req = BridgeRequest::type_text("tt-1", "中文🎉\r\nline2\tcol2");
+        let wire = encode_frame(&req).unwrap();
+        let decoded: BridgeRequest = decode_frame(wire.strip_suffix(b"\n").unwrap()).unwrap();
+        assert_eq!(decoded, req);
+        assert!(validate_type_text("").is_err());
+        assert!(validate_type_text(&"a".repeat(MAX_TYPE_TEXT_BYTES + 1)).is_err());
+        assert!(validate_type_text(&"a".repeat(MAX_TYPE_TEXT_BYTES)).is_ok());
+
+        // Older bridge ping omitting `capabilities` and `partial` deserializes cleanly.
+        let legacy_ping = br#"{"v":1,"id":"p-0","ok":true,"op":"ping","os":"windows","uiAccess":false}"#;
+        let parsed: BridgeResponse = decode_frame(legacy_ping).unwrap();
+        assert!(parsed.ok);
+        assert!(parsed.capabilities.is_empty());
+        assert!(!parsed.has_capability(CAP_TYPE_TEXT));
+        assert!(!parsed.partial);
+    }
+
+    #[test]
+    fn type_text_encodes_cjk_emoji_newlines_tabs_and_handles_uipi_vs_partial() {
+        let events = encode_type_text_events("A中文🎉\r\nB\rC\nD\tE");
+        assert_eq!(
+            events,
+            vec![
+                TypeTextEvent::UnicodeUnit(b'A' as u16),
+                TypeTextEvent::UnicodeUnit(0x4E2D), // 中
+                TypeTextEvent::UnicodeUnit(0x6587), // 文
+                TypeTextEvent::UnicodeUnit(0xD83C), // 🎉 high surrogate
+                TypeTextEvent::UnicodeUnit(0xDF89), // 🎉 low surrogate
+                TypeTextEvent::VirtualKey(VK_RETURN),
+                TypeTextEvent::UnicodeUnit(b'B' as u16),
+                TypeTextEvent::VirtualKey(VK_RETURN),
+                TypeTextEvent::UnicodeUnit(b'C' as u16),
+                TypeTextEvent::VirtualKey(VK_RETURN),
+                TypeTextEvent::UnicodeUnit(b'D' as u16),
+                TypeTextEvent::VirtualKey(VK_TAB),
+                TypeTextEvent::UnicodeUnit(b'E' as u16),
+            ]
+        );
+
+        // Zero events dispatched -> Blocked (safe to fall back to HID).
+        let zero_err = send_type_text_events(&events, 8, |_batch| Ok(0)).unwrap_err();
+        assert!(matches!(zero_err, TypeTextSendError::Blocked(_)));
+
+        // Surrogate pair must never be split across batch boundaries.
+        let emoji = encode_type_text_events("a🎉b");
+        let mut sizes = Vec::new();
+        send_type_text_events(&emoji, 4, |batch| {
+            sizes.push(batch.len());
+            Ok(batch.len())
+        })
+        .unwrap();
+        // 'a' (2), '🎉' (4 - never split), 'b' (2)
+        assert_eq!(sizes, vec![2, 4, 2]);
+
+        // Failure on second batch after >=1 dispatched -> PartialDelivery (no HID replay!).
+        let mut calls = 0usize;
+        let partial_err = send_type_text_events(&emoji, 4, |batch| {
+            calls += 1;
+            if calls == 1 {
+                Ok(batch.len())
+            } else {
+                Ok(0)
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(partial_err, TypeTextSendError::PartialDelivery(_)));
+
+        // Odd partial count inside batch sends compensating key-up and reports PartialDelivery.
+        let mut seen = Vec::new();
+        let odd_err = send_type_text_events(&emoji[..1], 4, |batch| {
+            seen.push(batch.to_vec());
+            if seen.len() == 1 {
+                Ok(1)
+            } else {
+                Ok(batch.len())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(odd_err, TypeTextSendError::PartialDelivery(_)));
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], vec![(emoji[0], true)]);
     }
 }

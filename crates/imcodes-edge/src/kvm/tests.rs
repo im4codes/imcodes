@@ -12681,6 +12681,305 @@ async fn kvm_plugin_routes_accessibility_tree_via_ui_bridge_and_guards_action_ba
 }
 
 #[tokio::test]
+async fn kvm_plugin_routes_type_text_via_ui_bridge_with_safe_hid_fallback_and_no_partial_replay() {
+    use super::driver::{KvmCapturedFrame, KvmMsdRequest};
+    use super::usb_ui_bridge::{
+        SerialBridgeTransport, UsbUiBridgeClient, KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+    };
+    use futures_util::future::BoxFuture;
+    use imcodes_aikvm_bridge::protocol::{
+        decode_frame, BridgeRequest, BridgeResponse, CAP_TYPE_TEXT, CAP_UI_TREE,
+        ERR_INPUT_BLOCKED, ERR_PARTIAL_DELIVERY, ERR_UNSUPPORTED_OP, OP_TYPE_TEXT,
+    };
+    use std::collections::VecDeque;
+    use std::sync::Mutex as StdMutex;
+
+    struct RecordingDriver {
+        res: KvmProbeResult,
+        hid_cmds: Arc<StdMutex<Vec<KvmHidCommand>>>,
+    }
+    impl KvmDriver for RecordingDriver {
+        fn driver_id(&self) -> &'static str {
+            "rec"
+        }
+        fn backend_id(&self) -> String {
+            "rec".to_string()
+        }
+        fn has_explicit_configuration(&self) -> bool {
+            true
+        }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            let r = self.res.clone();
+            Box::pin(async move { r })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            Box::pin(async { Err(KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "no video")) })
+        }
+        fn start_stream(
+            &self,
+            _frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            _stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Err(KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "no stream")) })
+        }
+        fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            self.hid_cmds.lock().unwrap().push(cmd);
+            Box::pin(async { Ok(()) })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    struct SeqTransport {
+        replies: StdMutex<VecDeque<Result<BridgeResponse, KvmError>>>,
+        ops: StdMutex<Vec<String>>,
+        on_roundtrip: Option<Box<dyn Fn(&str) + Send + Sync>>,
+    }
+    impl SerialBridgeTransport for SeqTransport {
+        fn device_label(&self) -> String {
+            "/dev/ttyGS-seq".to_string()
+        }
+        fn roundtrip(
+            &self,
+            request_frame: &[u8],
+            request_id: &str,
+            _timeout: Duration,
+        ) -> Result<BridgeResponse, KvmError> {
+            let line = request_frame.strip_suffix(b"\n").unwrap_or(request_frame);
+            let req: BridgeRequest = decode_frame(line).unwrap();
+            assert_eq!(req.id, request_id);
+            self.ops.lock().unwrap().push(req.op.clone());
+            if let Some(cb) = &self.on_roundtrip {
+                cb(&req.op);
+            }
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(KvmError::new(KVM_ERROR_UI_BRIDGE_UNAVAILABLE, "empty")))
+        }
+    }
+
+    let make_plugin = |hid_cmds: Arc<StdMutex<Vec<KvmHidCommand>>>| {
+        KvmPlugin::from_driver(Arc::new(RecordingDriver {
+            res: KvmProbeResult {
+                available: true,
+                backend: Some("rec".to_string()),
+                hid: true,
+                ..Default::default()
+            },
+            hid_cmds,
+        }))
+    };
+
+    let text_args = |text: &str| {
+        let mut m = Map::new();
+        m.insert("text".to_string(), json!(text));
+        m
+    };
+
+    // 1. Capable bridge handles `type`, `type_text`, and plain `set_value` without touching HID.
+    let hid_cmds = Arc::new(StdMutex::new(Vec::new()));
+    let mut plugin = make_plugin(Arc::clone(&hid_cmds));
+    let tx = Arc::new(SeqTransport {
+        replies: StdMutex::new(
+            vec![
+                Ok(BridgeResponse::ok_ping_with_caps(
+                    "ping-1".into(),
+                    "windows",
+                    true,
+                    false,
+                    vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+                )),
+                Ok(BridgeResponse::ok_type_text("type-2".into(), true)),
+                Ok(BridgeResponse::ok_type_text("type-3".into(), true)),
+                Ok(BridgeResponse::ok_type_text("type-4".into(), true)),
+            ]
+            .into(),
+        ),
+        ops: StdMutex::new(Vec::new()),
+        on_roundtrip: None,
+    });
+    plugin.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(tx)));
+    assert!(plugin.execute_ocu_tool("type_text", &text_args("中文🎉")).await.ok);
+    assert!(plugin.execute_ocu_tool("type", &text_args("hello")).await.ok);
+    assert!(plugin.execute_ocu_tool("set_value", &text_args("world")).await.ok);
+    assert!(hid_cmds.lock().unwrap().is_empty(), "HID must not run when bridge handles text");
+
+    // 2. Element-targeted `set_value` bypasses `ui_bridge.type_text` and goes straight to HID.
+    let mut elem_args = text_args("val");
+    elem_args.insert("elementIndex".to_string(), json!(3));
+    let _ = plugin.execute_ocu_tool("set_value", &elem_args).await;
+    assert!(!hid_cmds.lock().unwrap().is_empty(), "element-targeted set_value must skip ui_bridge.type_text");
+
+    // 3. UIPI block (ERR_INPUT_BLOCKED) falls back cleanly to physical HID.
+    let hid_blocked = Arc::new(StdMutex::new(Vec::new()));
+    let mut plugin = make_plugin(Arc::clone(&hid_blocked));
+    plugin.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        SeqTransport {
+            replies: StdMutex::new(
+                vec![
+                    Ok(BridgeResponse::ok_ping_with_caps(
+                        "ping-1".into(),
+                        "windows",
+                        false,
+                        false,
+                        vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+                    )),
+                    Ok(BridgeResponse::err(
+                        "type-2".into(),
+                        OP_TYPE_TEXT.into(),
+                        ERR_INPUT_BLOCKED,
+                        "uipi blocked",
+                    )),
+                ]
+                .into(),
+            ),
+            ops: StdMutex::new(Vec::new()),
+            on_roundtrip: None,
+        },
+    ))));
+    assert!(plugin.execute_ocu_tool("type_text", &text_args("abc")).await.ok);
+    assert!(!hid_blocked.lock().unwrap().is_empty(), "UIPI zero-dispatch block must fall back to HID");
+
+    // 4. Partial delivery and timeout fail closed without HID replay.
+    let hid_partial = Arc::new(StdMutex::new(Vec::new()));
+    let mut plugin = make_plugin(Arc::clone(&hid_partial));
+    plugin.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        SeqTransport {
+            replies: StdMutex::new(
+                vec![
+                    Ok(BridgeResponse::ok_ping_with_caps(
+                        "ping-1".into(),
+                        "windows",
+                        true,
+                        false,
+                        vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+                    )),
+                    Ok(BridgeResponse::err_partial(
+                        "type-2".into(),
+                        OP_TYPE_TEXT.into(),
+                        ERR_PARTIAL_DELIVERY,
+                        "half sent",
+                    )),
+                    Err(KvmError::new(KVM_ERROR_TIMEOUT, "timed out after write")),
+                ]
+                .into(),
+            ),
+            ops: StdMutex::new(Vec::new()),
+            on_roundtrip: None,
+        },
+    ))));
+    let r_partial = plugin.execute_ocu_tool("type_text", &text_args("abc")).await;
+    assert!(!r_partial.ok);
+    assert!(r_partial.error.as_deref().unwrap_or("").contains(ERR_PARTIAL_DELIVERY));
+    assert!(hid_partial.lock().unwrap().is_empty(), "partial delivery must NEVER replay via HID");
+
+    let r_timeout = plugin.execute_ocu_tool("type_text", &text_args("abc")).await;
+    assert!(!r_timeout.ok);
+    assert!(r_timeout.timed_out);
+    assert!(hid_partial.lock().unwrap().is_empty(), "timeout must NEVER replay via HID");
+
+    // 5. Legacy bridge omitting `capabilities` falls back to HID cleanly without extra pings.
+    let hid_legacy = Arc::new(StdMutex::new(Vec::new()));
+    let mut plugin = make_plugin(Arc::clone(&hid_legacy));
+    let legacy_tx = Arc::new(SeqTransport {
+        replies: StdMutex::new(
+            vec![Ok(BridgeResponse::ok_ping("ping-1".into(), "windows", true, false))].into(),
+        ),
+        ops: StdMutex::new(Vec::new()),
+        on_roundtrip: None,
+    });
+    plugin.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::clone(&legacy_tx) as Arc<dyn SerialBridgeTransport>)));
+    assert!(plugin.execute_ocu_tool("type_text", &text_args("abc")).await.ok);
+    assert!(plugin.execute_ocu_tool("type_text", &text_args("def")).await.ok);
+    assert_eq!(legacy_tx.ops.lock().unwrap().len(), 1);
+    assert!(!hid_legacy.lock().unwrap().is_empty());
+
+    // 6. Cancel or conn_gen change during capability/bridge check aborts without HID fallback.
+    let hid_cancel = Arc::new(StdMutex::new(Vec::new()));
+    let mut plugin = make_plugin(Arc::clone(&hid_cancel));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_clone = Arc::clone(&cancel_flag);
+    plugin.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        SeqTransport {
+            replies: StdMutex::new(
+                vec![
+                    Ok(BridgeResponse::ok_ping_with_caps(
+                        "ping-1".into(),
+                        "windows",
+                        true,
+                        false,
+                        vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+                    )),
+                    Ok(BridgeResponse::err(
+                        "type-2".into(),
+                        OP_TYPE_TEXT.into(),
+                        ERR_UNSUPPORTED_OP,
+                        "unsupported",
+                    )),
+                ]
+                .into(),
+            ),
+            ops: StdMutex::new(Vec::new()),
+            on_roundtrip: Some(Box::new(move |op| {
+                if op == OP_TYPE_TEXT {
+                    cancel_clone.store(true, Ordering::Release);
+                }
+            })),
+        },
+    ))));
+    let cancelled_res = plugin
+        .execute_ocu_tool_cancellable("type_text", &text_args("abc"), Some(cancel_flag), None)
+        .await;
+    assert!(!cancelled_res.ok);
+    assert!(hid_cancel.lock().unwrap().is_empty(), "cancelled op must NEVER fall back to HID");
+
+    // 7. conn_gen change mid-call aborts cleanly without HID fallback.
+    let hid_gen = Arc::new(StdMutex::new(Vec::new()));
+    let mut plugin_gen = make_plugin(Arc::clone(&hid_gen));
+    let conn_gen = Arc::clone(&plugin_gen.conn_gen);
+    let expected_gen = conn_gen.load(Ordering::Acquire);
+    plugin_gen.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        SeqTransport {
+            replies: StdMutex::new(
+                vec![
+                    Ok(BridgeResponse::ok_ping_with_caps(
+                        "ping-1".into(),
+                        "windows",
+                        true,
+                        false,
+                        vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+                    )),
+                    Ok(BridgeResponse::err(
+                        "type-2".into(),
+                        OP_TYPE_TEXT.into(),
+                        ERR_UNSUPPORTED_OP,
+                        "unsupported",
+                    )),
+                ]
+                .into(),
+            ),
+            ops: StdMutex::new(Vec::new()),
+            on_roundtrip: Some(Box::new(move |op| {
+                if op == OP_TYPE_TEXT {
+                    conn_gen.fetch_add(1, Ordering::AcqRel);
+                }
+            })),
+        },
+    ))));
+    let gen_res = plugin_gen
+        .execute_ocu_tool_cancellable("type_text", &text_args("abc"), None, Some(expected_gen))
+        .await;
+    assert!(!gen_res.ok);
+    assert!(hid_gen.lock().unwrap().is_empty(), "conn_gen mismatch must NEVER fall back to HID");
+}
+
+#[tokio::test]
 async fn v4l2_hid_ch9329_fallback_routes_hid_reports_non_otg_msd_and_diagnostics() {
     use super::ch9329::{
         encode_frame, Ch9329Client, Ch9329Transport, CH9329_CMD_SEND_KB_GENERAL_DATA,

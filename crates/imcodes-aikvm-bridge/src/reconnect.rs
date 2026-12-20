@@ -1,7 +1,8 @@
 use crate::protocol::{
-    clamp_tree_limits, decode_frame, encode_frame, normalize_scope, BridgeRequest, BridgeResponse,
-    TreeLimits, UiNode, ERR_INVALID_REQUEST, ERR_UIA_FAILED, ERR_UNSUPPORTED_OP, OP_GET_UI_TREE,
-    OP_PING, PROTOCOL_VERSION,
+    clamp_tree_limits, decode_frame, encode_frame, normalize_scope, validate_type_text,
+    BridgeRequest, BridgeResponse, TreeLimits, TypeTextSendError, UiNode, CAP_UI_TREE,
+    ERR_INPUT_BLOCKED, ERR_INVALID_REQUEST, ERR_PARTIAL_DELIVERY, ERR_UIA_FAILED,
+    ERR_UNSUPPORTED_OP, OP_GET_UI_TREE, OP_PING, OP_TYPE_TEXT, PROTOCOL_VERSION,
 };
 use std::time::Duration;
 
@@ -23,12 +24,20 @@ pub struct BridgeRuntimeInfo {
 
 pub trait UiTreeProvider {
     fn runtime_info(&self) -> BridgeRuntimeInfo;
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[CAP_UI_TREE]
+    }
     fn capture_ui_tree(
         &self,
         limits: TreeLimits,
         scope: &str,
         deadline: Duration,
     ) -> Result<UiTreeSnapshot, String>;
+    fn type_text(&self, _text: &str) -> Result<(), TypeTextSendError> {
+        Err(TypeTextSendError::Unsupported(
+            "type_text is not supported on this backend".to_string(),
+        ))
+    }
 }
 
 /// Pure request dispatcher shared by Windows USB serial mode, `--stdio`, and unit tests.
@@ -43,7 +52,13 @@ pub fn handle_bridge_request(req: &BridgeRequest, provider: &dyn UiTreeProvider)
     }
     let info = provider.runtime_info();
     match req.op.as_str() {
-        OP_PING => BridgeResponse::ok_ping(req.id.clone(), info.os, info.ui_access, info.elevated),
+        OP_PING => BridgeResponse::ok_ping_with_caps(
+            req.id.clone(),
+            info.os,
+            info.ui_access,
+            info.elevated,
+            provider.capabilities().iter().map(|s| (*s).to_string()).collect(),
+        ),
         OP_GET_UI_TREE => {
             let limits = clamp_tree_limits(req.max_depth, req.max_nodes, req.max_bytes);
             let scope = normalize_scope(req.scope.as_deref());
@@ -59,6 +74,34 @@ pub fn handle_bridge_request(req: &BridgeRequest, provider: &dyn UiTreeProvider)
                     snap.truncated,
                 ),
                 Err(msg) => BridgeResponse::err(req.id.clone(), req.op.clone(), ERR_UIA_FAILED, msg),
+            }
+        }
+        OP_TYPE_TEXT => {
+            let text = match req.text.as_deref().ok_or("Missing text field").and_then(validate_type_text) {
+                Ok(t) => t,
+                Err(msg) => {
+                    return BridgeResponse::err(
+                        req.id.clone(),
+                        req.op.clone(),
+                        ERR_INVALID_REQUEST,
+                        msg,
+                    );
+                }
+            };
+            match provider.type_text(text) {
+                Ok(()) => BridgeResponse::ok_type_text(req.id.clone(), info.ui_access),
+                Err(TypeTextSendError::Unsupported(msg)) => {
+                    BridgeResponse::err(req.id.clone(), req.op.clone(), ERR_UNSUPPORTED_OP, msg)
+                }
+                Err(TypeTextSendError::Blocked(msg)) => {
+                    BridgeResponse::err(req.id.clone(), req.op.clone(), ERR_INPUT_BLOCKED, msg)
+                }
+                Err(TypeTextSendError::PartialDelivery(msg)) => BridgeResponse::err_partial(
+                    req.id.clone(),
+                    req.op.clone(),
+                    ERR_PARTIAL_DELIVERY,
+                    msg,
+                ),
             }
         }
         other => BridgeResponse::err(
@@ -210,6 +253,12 @@ mod tests {
         assert!(ping.ok);
         assert_eq!(ping.ui_access, Some(true));
         assert_eq!(ping.elevated, Some(false));
+        assert_eq!(ping.capabilities, vec![CAP_UI_TREE.to_string()]);
+
+        let unsupported_tt =
+            handle_bridge_request(&BridgeRequest::type_text("tt0", "hi"), &ok_provider);
+        assert!(!unsupported_tt.ok);
+        assert_eq!(unsupported_tt.error.as_deref(), Some(ERR_UNSUPPORTED_OP));
 
         let tree = handle_bridge_request(
             &BridgeRequest::get_ui_tree("t1", TreeLimits::default(), "foreground"),
@@ -228,6 +277,7 @@ mod tests {
                 max_nodes: None,
                 max_bytes: None,
                 scope: None,
+                text: None,
             },
             &ok_provider,
         );
@@ -243,6 +293,56 @@ mod tests {
         assert_eq!(failed.error.as_deref(), Some(ERR_UIA_FAILED));
 
         assert!(process_raw_frame(b"garbage usb noise", &ok_provider).is_none());
+    }
+
+    #[test]
+    fn dispatcher_handles_type_text_ok_blocked_partial_and_invalid() {
+        use crate::protocol::CAP_TYPE_TEXT;
+
+        struct TextProvider(Result<(), TypeTextSendError>);
+        impl UiTreeProvider for TextProvider {
+            fn runtime_info(&self) -> BridgeRuntimeInfo {
+                BridgeRuntimeInfo { os: "windows", ui_access: true, elevated: false }
+            }
+            fn capabilities(&self) -> &'static [&'static str] {
+                &[CAP_UI_TREE, CAP_TYPE_TEXT]
+            }
+            fn capture_ui_tree(&self, _: TreeLimits, _: &str, _: Duration) -> Result<UiTreeSnapshot, String> {
+                Err("unused".into())
+            }
+            fn type_text(&self, _text: &str) -> Result<(), TypeTextSendError> {
+                self.0.clone()
+            }
+        }
+
+        let ok_p = TextProvider(Ok(()));
+        let ping = handle_bridge_request(&BridgeRequest::ping("p"), &ok_p);
+        assert!(ping.has_capability(CAP_UI_TREE));
+        assert!(ping.has_capability(CAP_TYPE_TEXT));
+
+        let ok = handle_bridge_request(&BridgeRequest::type_text("1", "你好"), &ok_p);
+        assert!(ok.ok);
+        assert_eq!(ok.op, OP_TYPE_TEXT);
+
+        let empty = handle_bridge_request(&BridgeRequest::type_text("2", ""), &ok_p);
+        assert!(!empty.ok);
+        assert_eq!(empty.error.as_deref(), Some(ERR_INVALID_REQUEST));
+
+        let blocked = handle_bridge_request(
+            &BridgeRequest::type_text("3", "hi"),
+            &TextProvider(Err(TypeTextSendError::Blocked("uipi".into()))),
+        );
+        assert!(!blocked.ok);
+        assert_eq!(blocked.error.as_deref(), Some(ERR_INPUT_BLOCKED));
+        assert!(!blocked.partial);
+
+        let partial = handle_bridge_request(
+            &BridgeRequest::type_text("4", "hi"),
+            &TextProvider(Err(TypeTextSendError::PartialDelivery("half".into()))),
+        );
+        assert!(!partial.ok);
+        assert_eq!(partial.error.as_deref(), Some(ERR_PARTIAL_DELIVERY));
+        assert!(partial.partial);
     }
 
     #[test]

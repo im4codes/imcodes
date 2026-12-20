@@ -73,6 +73,9 @@ pub const KVM_LIMIT_HID_REL_MAX: i32 = 127;
 pub const KVM_LIMIT_HID_WHEEL_MIN: i32 = -127;
 pub const KVM_LIMIT_HID_WHEEL_MAX: i32 = 127;
 pub const KVM_LIMIT_HID_MAX_TYPE_TEXT_BYTES: usize = 4_096;
+const _: () = assert!(
+    KVM_LIMIT_HID_MAX_TYPE_TEXT_BYTES == imcodes_aikvm_bridge::protocol::MAX_TYPE_TEXT_BYTES
+);
 pub const KVM_LIMIT_HID_MAX_KEY_NAME_CHARS: usize = 64;
 pub const KVM_LIMIT_HID_MAX_COMBO_KEYS: usize = 8;
 pub const KVM_LIMIT_MSD_MAX_URL_BYTES: usize = 2_048;
@@ -1148,6 +1151,104 @@ impl KvmPlugin {
                     err.code == KVM_ERROR_TIMEOUT,
                 ),
             };
+        }
+
+        let is_plain_text_tool = matches!(tool, "type" | "type_text")
+            || (tool == "set_value"
+                && !args.contains_key("elementIndex")
+                && !args.contains_key("element_index")
+                && !args.contains_key("index"));
+        if is_plain_text_tool {
+            if let Some(text) = args
+                .get("text")
+                .or_else(|| args.get("value"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && s.len() <= KVM_LIMIT_HID_MAX_TYPE_TEXT_BYTES)
+            {
+                if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                    return ComputerUseResultPayload::failure("cancelled: action cancelled before execution", false);
+                }
+                if let Some(dev) = self.driver.ui_serial_dev() {
+                    self.ui_bridge.set_discovered_dev(Some(dev));
+                }
+                if self
+                    .ui_bridge
+                    .ensure_type_text_capability(Duration::from_millis(800))
+                    .await
+                    .unwrap_or(false)
+                {
+                    if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                        return ComputerUseResultPayload::failure(
+                            "cancelled: action cancelled before execution",
+                            false,
+                        );
+                    }
+                    if expected_conn_gen.is_some_and(|g| self.conn_gen.load(Ordering::Acquire) != g) {
+                        return ComputerUseResultPayload::failure(
+                            format!("{KVM_ERROR_KVM_UNAVAILABLE}: Connection closed before OCU execution"),
+                            false,
+                        );
+                    }
+                    self.video.record_input_activity();
+                    match self
+                        .ui_bridge
+                        .type_text(text, Duration::from_millis(4_500))
+                        .await
+                    {
+                        Ok(_) => {
+                            let want_image =
+                                args.get("includeImage").and_then(|v| v.as_bool()) == Some(true)
+                                    || args.get("returnStateAfter").and_then(|v| v.as_str())
+                                        == Some("snapshot");
+                            let mut content = vec![
+                                json!({ "type": "text", "text": format!("{tool} completed") }),
+                            ];
+                            if want_image {
+                                if let Ok(snap) = self.video.capture_snapshot_base64(Some(0)).await {
+                                    content.push(json!({
+                                        "type": "image",
+                                        "data": snap.base64_jpeg,
+                                        "mimeType": "image/jpeg",
+                                    }));
+                                }
+                            }
+                            return ComputerUseResultPayload::success(content, false);
+                        }
+                        Err(err)
+                            if matches!(
+                                err.code,
+                                usb_ui_bridge::KVM_ERROR_UI_BRIDGE_UNAVAILABLE
+                                    | imcodes_aikvm_bridge::protocol::ERR_UNSUPPORTED_OP
+                                    | imcodes_aikvm_bridge::protocol::ERR_INPUT_BLOCKED
+                            ) =>
+                        {
+                            // Pre-dispatch unavailable/unsupported/UIPI-blocked: fall through to physical HID
+                            // only if the action is still live and connection generation has not changed.
+                            if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                                return ComputerUseResultPayload::failure(
+                                    "cancelled: action cancelled before HID fallback",
+                                    false,
+                                );
+                            }
+                            if expected_conn_gen
+                                .is_some_and(|g| self.conn_gen.load(Ordering::Acquire) != g)
+                            {
+                                return ComputerUseResultPayload::failure(
+                                    format!("{KVM_ERROR_KVM_UNAVAILABLE}: Connection closed before HID fallback"),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            // Fail closed on partial delivery, timeout, or uncertain errors (NEVER replay via HID).
+                            return ComputerUseResultPayload::failure(
+                                format!("{}: {}", err.code, err.message),
+                                err.code == KVM_ERROR_TIMEOUT,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         self.video.record_input_activity();
