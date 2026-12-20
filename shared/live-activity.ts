@@ -572,6 +572,14 @@ export function normalizeLiveActivityTaskState(
   task: Pick<LiveActivityActiveTaskLike, 'status' | 'flags' | 'needsAttention' | 'scheduling'>,
 ): NormalizedLiveActivityTaskState {
   const status = (typeof task.status === 'string' ? task.status : '').trim().toLowerCase();
+  const isQueuedOrPaused = status === 'queued'
+    || status === 'paused'
+    || Boolean(task.scheduling?.manual)
+    || (task.scheduling?.dependsOn?.length ?? 0) > 0
+    || (task.scheduling?.hiddenDependencyCount ?? 0) > 0;
+  if (isQueuedOrPaused) {
+    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_QUEUED, isAbnormal: false, priority: 5 };
+  }
 
   // Task-pair internal Brain-decision wait states and participant blockers (awaiting_brain_decision,
   // blocked, needs_input, needs_decision) are handled internally by Brain, NEVER require human-user
@@ -589,14 +597,6 @@ export function normalizeLiveActivityTaskState(
   }
   if (status === 'in_audit' || status === 'awaiting_audit') {
     return { state: 'running', stage: LIVE_ACTIVITY_STAGE_AUDITING, isAbnormal: false, priority: 3 };
-  }
-  const isQueuedOrPaused = status === 'queued'
-    || status === 'paused'
-    || Boolean(task.scheduling?.manual)
-    || (task.scheduling?.dependsOn?.length ?? 0) > 0
-    || (task.scheduling?.hiddenDependencyCount ?? 0) > 0;
-  if (isQueuedOrPaused) {
-    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_QUEUED, isAbnormal: false, priority: 5 };
   }
   return { state: 'running', stage: LIVE_ACTIVITY_STAGE_WORKING, isAbnormal: false, priority: 4 };
 }

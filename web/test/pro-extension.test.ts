@@ -3258,6 +3258,7 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     const {
       LIVE_ACTIVITY_STAGE_QUEUED,
       VALID_LIVE_ACTIVITY_STAGES,
+      findFirstNonQueuedLiveActivityItem,
       normalizeLiveActivityStage,
       normalizeLiveActivityTaskState,
       sanitizeLiveActivityItem,
@@ -3272,14 +3273,34 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       stage: 'queued',
     });
 
+    const retainedStages = [
+      'in_audit',
+      'awaiting_audit',
+      'rework',
+      'blocked',
+      'needs_input',
+      'needs_decision',
+      'awaiting_brain_decision',
+      'passed',
+      'working',
+    ];
+    const pauseReasons = [
+      { manual: true },
+      { dependsOn: ['tsk_up'] },
+      { hiddenDependencyCount: 1 },
+    ];
     const queuedCases = [
       { status: 'queued', flags: [], needsAttention: false },
       { status: 'queued', flags: ['waiting_for_capacity'], needsAttention: true },
       { status: 'queued', flags: [], needsAttention: false, scheduling: { dependsOn: ['tsk_up'] } },
-      { status: 'working', flags: [], needsAttention: false, scheduling: { dependsOn: ['tsk_up'] } },
-      { status: 'working', flags: [], needsAttention: false, scheduling: { hiddenDependencyCount: 2 } },
       { status: 'paused', flags: [], needsAttention: false },
-      { status: 'working', flags: [], needsAttention: false, scheduling: { manual: true } },
+      { status: 'working', flags: [], needsAttention: false, scheduling: { hiddenDependencyCount: 2 } },
+      ...retainedStages.flatMap((status) => pauseReasons.map((scheduling) => ({
+        status,
+        flags: status === 'blocked' ? ['blocked'] : [],
+        needsAttention: status === 'rework' || status === 'blocked',
+        scheduling,
+      }))),
     ];
     for (const tc of queuedCases) {
       expect(normalizeLiveActivityTaskState(tc)).toEqual({
@@ -3289,6 +3310,19 @@ describe('summarizeTaskSummaryViaNativePro', () => {
         priority: 5,
       });
     }
+
+    // Resumed task (manual: false, empty dependsOn) classifies normally again.
+    expect(normalizeLiveActivityTaskState({
+      status: 'in_audit',
+      flags: [],
+      needsAttention: false,
+      scheduling: { manual: false, dependsOn: [] },
+    })).toEqual({
+      state: 'running',
+      stage: 'auditing',
+      isAbnormal: false,
+      priority: 3,
+    });
 
     // Internal needs_input flags on queued tasks stay stage=queued and never escalate to waiting/abnormal alerts.
     expect(
@@ -3326,6 +3360,14 @@ describe('summarizeTaskSummaryViaNativePro', () => {
         },
         {
           serverId: 'srv-a',
+          taskId: 'tsk_paused_in_audit',
+          title: 'Paused in audit',
+          status: 'in_audit',
+          createdAt: 3_000,
+          scheduling: { manual: true },
+        },
+        {
+          serverId: 'srv-a',
           taskId: 'tsk_work',
           title: 'Upstream auth fix',
           status: 'working',
@@ -3337,14 +3379,40 @@ describe('summarizeTaskSummaryViaNativePro', () => {
 
     expect(projection.runningCount).toBe(1);
     expect(projection.waitingCount).toBe(0);
-    expect(projection.totalCount).toBe(3);
+    expect(projection.totalCount).toBe(4);
     expect(projection.attentionItem).toBeUndefined();
     expect(projection.oldestActiveStartedAt).toBe(50_000);
     expect(projection.activeItems.map((i) => ({ id: i.taskId, state: i.state, stage: i.stage, abnormal: i.isAbnormal }))).toEqual([
       { id: 'tsk_work', state: 'running', stage: 'working', abnormal: undefined },
       { id: 'tsk_dep_wait', state: 'waiting', stage: 'queued', abnormal: undefined },
       { id: 'tsk_paused_manual', state: 'waiting', stage: 'queued', abnormal: undefined },
+      { id: 'tsk_paused_in_audit', state: 'waiting', stage: 'queued', abnormal: undefined },
     ]);
+
+    const pausedOnlyProjection = buildLiveActivityProjection({
+      selectedServerId: 'srv-a',
+      visibleMainSessions: [],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [],
+      activeTasks: [
+        {
+          serverId: 'srv-a',
+          taskId: 'tsk_paused_in_audit_only',
+          title: 'Paused audit only',
+          status: 'in_audit',
+          createdAt: 3_000,
+          scheduling: { manual: true },
+        },
+      ],
+    }, { includeKey: true });
+    expect(pausedOnlyProjection.runningCount).toBe(0);
+    expect(pausedOnlyProjection.waitingCount).toBe(0);
+    expect(pausedOnlyProjection.activeItems.map((i) => ({ id: i.taskId, stage: i.stage, abnormal: i.isAbnormal }))).toEqual([
+      { id: 'tsk_paused_in_audit_only', stage: 'queued', abnormal: undefined },
+    ]);
+    expect(findFirstNonQueuedLiveActivityItem(pausedOnlyProjection.activeItems)).toBeUndefined();
   });
 
   it('excludes suppressedAuto, auto-created pair, and clone sub-session questions/permission states from waitingCount and urgentPrompt even with includeSubSessions=true', () => {

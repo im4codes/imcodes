@@ -8337,6 +8337,47 @@ describe('Live Activity remote push & registration', () => {
     });
     expect(startRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
     expect(calls).toHaveLength(2);
+
+    // 4. Manually paused task retaining status='in_audit' still classifies as stage='queued'
+    //    with runningCount=0, waitingCount=0, and never leaks into activeLabel.
+    const pausedRetainedInAuditSnapshot = {
+      ...pausedOnlySnapshot,
+      tasks: [
+        {
+          ...pausedOnlySnapshot.tasks[0]!,
+          taskId: 'tsk_paused_retained_in_audit',
+          title: 'Paused Audit Job',
+          status: 'in_audit',
+          scheduling: { manual: true },
+        },
+      ],
+    };
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(pausedRetainedInAuditSnapshot);
+    mockDb.query.mockResolvedValueOnce([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1', 'srv-paused'],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      },
+    ]);
+    const retainedRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-paused-retained-audit',
+      nowMs: 1_700_000_065_000,
+    });
+    expect(retainedRes).toEqual({ dispatched: 1, alertDelivered: false });
+    const retainedAps = calls[2]!.body.aps as Record<string, any>;
+    expect(retainedAps['content-state'].runningCount).toBe(0);
+    expect(retainedAps['content-state'].waitingCount).toBe(0);
+    expect(retainedAps['content-state'].activeItems).toEqual([
+      expect.objectContaining({
+        label: 'Paused Audit Job',
+        stage: LIVE_ACTIVITY_STAGE_QUEUED,
+      }),
+    ]);
+    expect(retainedAps['content-state'].activeLabel).toBeUndefined();
   });
 
   it('never attaches aps.alert or fires push_to_start during active in_audit tasks across state/preferences/handoff/push events', async () => {

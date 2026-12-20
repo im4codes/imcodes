@@ -283,6 +283,14 @@ function resolveStageAndPriority(input: {
   scheduling?: { manual?: boolean; dependsOn?: string[]; hiddenDependencyCount?: number };
 }): { stage: PcAppActiveTaskStage; priority: number; needsAttention: boolean } {
   const normalizedStatus = input.status.trim().toLowerCase();
+  const isQueuedOrPaused = normalizedStatus === 'queued'
+    || normalizedStatus === 'paused'
+    || Boolean(input.scheduling?.manual)
+    || (input.scheduling?.dependsOn?.length ?? 0) > 0
+    || (input.scheduling?.hiddenDependencyCount ?? 0) > 0;
+  if (isQueuedOrPaused) {
+    return { stage: 'queued', priority: 7, needsAttention: false };
+  }
   const flags = Array.isArray(input.flags) ? input.flags : [];
   const hasInternalBlocker = normalizedStatus === 'blocked'
     || normalizedStatus === 'needs_input'

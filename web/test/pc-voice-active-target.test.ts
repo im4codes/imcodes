@@ -1395,4 +1395,76 @@ describe('pc-voice-active-target', () => {
     expect(afterProjectUnmuted.taskCounts).toEqual({ all: 0, attention: 0, working: 0, audit: 0, done: 0 });
     expect(afterProjectUnmuted.activeTasks).toEqual([]);
   });
+
+  it('classifies manually paused and dependency-waiting tasks retaining active stages as queued without needsAttention', () => {
+    const retainedStatuses = ['in_audit', 'blocked', 'needs_input', 'awaiting_brain_decision', 'passed'] as const;
+    const schedulings = [
+      { manual: true },
+      { dependsOn: ['tsk_upstream'] },
+      { hiddenDependencyCount: 1 },
+    ];
+    const globalTasks: GlobalTaskSummaryRow[] = retainedStatuses.flatMap((status, si) =>
+      schedulings.map((scheduling, ri) => ({
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_proj_brain',
+        brainLabel: 'Main Brain',
+        taskId: `tsk_paused_${si}_${ri}`,
+        title: `Paused ${status} ${ri}`,
+        status,
+        flags: status === 'blocked' ? ['blocked'] : status === 'needs_input' ? ['needs_input'] : [],
+        scheduling,
+        round: 1,
+        checklist: { total: 2, implemented: 1, audited: 0 },
+        createdAt: 100 + si * 10 + ri,
+        updatedAt: 200 + si * 10 + ri,
+        isTerminal: false,
+        needsAttention: true,
+      })),
+    );
+    const result = resolvePcAppStatusTasksAndCounts({
+      globalTasks,
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+    });
+    expect(result.activeTasks).toHaveLength(retainedStatuses.length * schedulings.length);
+    for (const task of result.activeTasks) {
+      expect(task.stage).toBe('queued');
+      expect(task.needsAttention).toBe(false);
+    }
+
+    // Resumed task (manual: false, empty dependsOn) still resolves its underlying stage.
+    const resumed = resolvePcAppStatusTasksAndCounts({
+      globalTasks: [{
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_proj_brain',
+        brainLabel: 'Main Brain',
+        taskId: 'tsk_resumed',
+        title: 'Resumed audit',
+        status: 'in_audit',
+        flags: [],
+        scheduling: { manual: false, dependsOn: [] },
+        round: 1,
+        checklist: { total: 2, implemented: 1, audited: 0 },
+        createdAt: 300,
+        updatedAt: 300,
+        isTerminal: false,
+        needsAttention: false,
+      }],
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+    });
+    expect(resumed.activeTasks).toHaveLength(1);
+    expect(resumed.activeTasks[0]).toMatchObject({
+      stage: 'in_audit',
+      needsAttention: false,
+    });
+  });
 });
