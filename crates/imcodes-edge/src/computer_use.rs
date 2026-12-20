@@ -17744,13 +17744,17 @@ public static class ImcodesWinFastInput {
   }
   static FastResult Flush(List<INPUT> list, Stopwatch sw, int timeoutMs, ref bool dispatchedAny) {
     if (list.Count == 0) return null;
-    FastResult b = CheckBudget(sw, timeoutMs, dispatchedAny);
-    if (b != null) return b;
     INPUT[] arr = list.ToArray();
-    uint sent = SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT)));
-    if (sent > 0) dispatchedAny = true;
+    uint sent = 0;
+    int err = 0;
+    lock (_heldLock) {
+      FastResult b = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (b != null) return b;
+      sent = SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT)));
+      if (sent > 0) dispatchedAny = true;
+      if (sent != arr.Length) err = Marshal.GetLastWin32Error();
+    }
     if (sent != arr.Length) {
-      int err = Marshal.GetLastWin32Error();
       return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:sendinput_" + err), dispatchedAny, false);
     }
     list.Clear();
@@ -18001,19 +18005,26 @@ public static class ImcodesWinFastInput {
         int stepDelay = Math.Max(1, totalGlideMs / steps);
         if (totalGlideMs >= steps) {
           for (int s = 1; s < steps; s++) {
-            FastResult bg = CheckBudget(sw, timeoutMs, dispatchedAny);
-            if (bg != null) return bg;
             int gx = cur.X + (int)Math.Round((screenX - cur.X) * ((double)s / steps));
             int gy = cur.Y + (int)Math.Round((screenY - cur.Y) * ((double)s / steps));
-            if (SetCursorPos(gx, gy)) dispatchedAny = true;
+            lock (_heldLock) {
+              FastResult bg = CheckBudget(sw, timeoutMs, dispatchedAny);
+              if (bg != null) return bg;
+              if (SetCursorPos(gx, gy)) dispatchedAny = true;
+            }
             Thread.Sleep(stepDelay);
           }
         }
       }
     }
-    FastResult bEnd = CheckBudget(sw, timeoutMs, dispatchedAny);
-    if (bEnd != null) return bEnd;
-    if (!SetCursorPos(screenX, screenY)) {
+    bool finalMoveOk = false;
+    lock (_heldLock) {
+      FastResult bEnd = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (bEnd != null) return bEnd;
+      finalMoveOk = SetCursorPos(screenX, screenY);
+      if (finalMoveOk) dispatchedAny = true;
+    }
+    if (!finalMoveOk) {
       return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : "windows_not_dispatched:set_cursor_pos_failed", dispatchedAny, false);
     }
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
@@ -18028,10 +18039,16 @@ public static class ImcodesWinFastInput {
       int screenY;
       FastResult fv = FocusAndVerifyWindowPoint(targetHwnd, coordX, coordY, isScreenCoords, isDown, sw, timeoutMs, out screenX, out screenY);
       if (fv != null) return fv;
-      if (!SetCursorPos(screenX, screenY)) {
+      bool movedOk = false;
+      lock (_heldLock) {
+        FastResult bMove = CheckBudget(sw, timeoutMs, dispatchedAny);
+        if (bMove != null) return bMove;
+        movedOk = SetCursorPos(screenX, screenY);
+        if (movedOk) dispatchedAny = true;
+      }
+      if (!movedOk) {
         return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
       }
-      dispatchedAny = true;
       if (isDown && targetHwnd != IntPtr.Zero && !VerifyHitTarget(targetHwnd, screenX, screenY)) {
         return MakeErr("direct_input_partial_delivery", true, false);
       }
@@ -18074,10 +18091,16 @@ public static class ImcodesWinFastInput {
       int screenY;
       FastResult fv = FocusAndVerifyWindowPoint(targetHwnd, coordX, coordY, isScreenCoords, true, sw, timeoutMs, out screenX, out screenY);
       if (fv != null) return fv;
-      if (!SetCursorPos(screenX, screenY)) {
+      bool movedOk = false;
+      lock (_heldLock) {
+        FastResult bMove = CheckBudget(sw, timeoutMs, dispatchedAny);
+        if (bMove != null) return bMove;
+        movedOk = SetCursorPos(screenX, screenY);
+        if (movedOk) dispatchedAny = true;
+      }
+      if (!movedOk) {
         return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
       }
-      dispatchedAny = true;
       if (targetHwnd != IntPtr.Zero && !VerifyHitTarget(targetHwnd, screenX, screenY)) {
         return MakeErr("direct_input_partial_delivery", true, false);
       }
@@ -18133,10 +18156,16 @@ public static class ImcodesWinFastInput {
       ex = (int)Math.Round(toX);
       ey = (int)Math.Round(toY);
     }
-    if (!SetCursorPos(sx, sy)) {
+    bool startMoveOk = false;
+    lock (_heldLock) {
+      FastResult bStart = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (bStart != null) return bStart;
+      startMoveOk = SetCursorPos(sx, sy);
+      if (startMoveOk) dispatchedAny = true;
+    }
+    if (!startMoveOk) {
       return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
     }
-    dispatchedAny = true;
     if (targetHwnd != IntPtr.Zero && !VerifyHitTarget(targetHwnd, sx, sy)) {
       return MakeErr("direct_input_partial_delivery", true, false);
     }
@@ -18161,17 +18190,21 @@ public static class ImcodesWinFastInput {
         int steps = Math.Max(2, Math.Min(24, effDur / 16));
         int stepDelay = effDur > 0 ? Math.Max(1, effDur / steps) : 0;
         for (int s = 1; s < steps; s++) {
-          FastResult bs = CheckBudget(sw, timeoutMs, true);
-          if (bs != null) return bs;
           int gx = sx + (int)Math.Round((ex - sx) * ((double)s / steps));
           int gy = sy + (int)Math.Round((ey - sy) * ((double)s / steps));
-          SetCursorPos(gx, gy);
+          lock (_heldLock) {
+            FastResult bs = CheckBudget(sw, timeoutMs, true);
+            if (bs != null) return bs;
+            SetCursorPos(gx, gy);
+          }
           if (stepDelay > 0) Thread.Sleep(stepDelay);
         }
       }
-      FastResult bend = CheckBudget(sw, timeoutMs, true);
-      if (bend != null) return bend;
-      SetCursorPos(ex, ey);
+      lock (_heldLock) {
+        FastResult bend = CheckBudget(sw, timeoutMs, true);
+        if (bend != null) return bend;
+        SetCursorPos(ex, ey);
+      }
       Thread.Sleep(5);
     } finally {
       if (buttonDown) {
@@ -18283,22 +18316,28 @@ public static class ImcodesWinFastInput {
         int stepDelay = steps > 0 ? Math.Max(1, totalGlideMs / steps) : 0;
         if (totalGlideMs >= steps) {
           for (int s = 1; s < steps; s++) {
-            FastResult bg = CheckBudget(sw, timeoutMs, dispatchedAny);
-            if (bg != null) return bg;
             int gx = cur.X + (int)Math.Round((screenX - cur.X) * ((double)s / steps));
             int gy = cur.Y + (int)Math.Round((screenY - cur.Y) * ((double)s / steps));
-            if (SetCursorPos(gx, gy)) dispatchedAny = true;
+            lock (_heldLock) {
+              FastResult bg = CheckBudget(sw, timeoutMs, dispatchedAny);
+              if (bg != null) return bg;
+              if (SetCursorPos(gx, gy)) dispatchedAny = true;
+            }
             Thread.Sleep(stepDelay);
           }
         }
       }
     }
-    FastResult b2 = CheckBudget(sw, timeoutMs, dispatchedAny);
-    if (b2 != null) return b2;
-    if (!SetCursorPos(screenX, screenY)) {
+    bool clickMoveOk = false;
+    lock (_heldLock) {
+      FastResult b2 = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (b2 != null) return b2;
+      clickMoveOk = SetCursorPos(screenX, screenY);
+      if (clickMoveOk) dispatchedAny = true;
+    }
+    if (!clickMoveOk) {
       return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : "windows_not_dispatched:set_cursor_pos_failed", dispatchedAny, false);
     }
-    dispatchedAny = true;
     if (!VerifyHitTarget(targetHwnd, screenX, screenY)) {
       return MakeErr("direct_input_partial_delivery", true, false);
     }
@@ -18309,15 +18348,19 @@ public static class ImcodesWinFastInput {
     int count = Math.Min(Math.Max(clickCount, 1), 3);
     int cb = Marshal.SizeOf(typeof(INPUT));
     for (int i = 0; i < count; i++) {
-      FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
-      if (bi != null) return bi;
       INPUT[] pair = new INPUT[2];
       pair[0] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } };
       pair[1] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } };
-      uint sent = SendInput(2, pair, cb);
-      if (sent > 0) dispatchedAny = true;
+      uint sent = 0;
+      int err = 0;
+      lock (_heldLock) {
+        FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
+        if (bi != null) return bi;
+        sent = SendInput(2, pair, cb);
+        if (sent > 0) dispatchedAny = true;
+        if (sent != 2) err = Marshal.GetLastWin32Error();
+      }
       if (sent != 2) {
-        int err = Marshal.GetLastWin32Error();
         return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:mouse_sendinput_" + err), dispatchedAny, false);
       }
     }
@@ -19136,6 +19179,7 @@ struct WindowsFastInputClient {
     stdin: tokio::net::windows::named_pipe::NamedPipeServer,
     stdout: tokio::io::BufReader<tokio::net::windows::named_pipe::NamedPipeServer>,
     next_id: u64,
+    pending_release_target_id: Option<u64>,
     _ctl_drain: tokio::task::JoinHandle<()>,
     _stderr_drain: tokio::task::JoinHandle<()>,
 }
@@ -19263,6 +19307,7 @@ impl WindowsFastInputClient {
             stdin,
             stdout,
             next_id: 1,
+            pending_release_target_id: None,
             _ctl_drain: ctl_drain,
             _stderr_drain: stderr_drain,
         })
@@ -19317,6 +19362,41 @@ impl WindowsFastInputClient {
             }
         }
         let sid = target_sid.unwrap();
+        if let Some(pending_tid) = guard
+            .as_ref()
+            .and_then(|c| c.client.pending_release_target_id)
+        {
+            let rel = {
+                let c = guard.as_mut().unwrap();
+                Self::send_cancel_release_and_await(&mut c.client, pending_tid).await
+            };
+            match rel {
+                CancelReleaseOutcome::Released => {
+                    if let Some(c) = guard.take() {
+                        c.client.terminate();
+                    }
+                }
+                CancelReleaseOutcome::ReleaseFailedAlive => {
+                    // Keep the only live holder of _activeHeldKeys/_activeHeldMouseUpFlags
+                    // alive in the slot so a subsequent attempt can retry release.
+                    return Err(DirectInputOutcome::Fatal {
+                        error: "direct_input_partial_delivery:release_incomplete".to_string(),
+                        timed_out: false,
+                        cancelled: false,
+                    });
+                }
+                CancelReleaseOutcome::TransportFailed => {
+                    if let Some(c) = guard.take() {
+                        c.client.terminate();
+                    }
+                    return Err(DirectInputOutcome::Fatal {
+                        error: "direct_input_partial_delivery:release_incomplete".to_string(),
+                        timed_out: false,
+                        cancelled: false,
+                    });
+                }
+            }
+        }
         if guard.is_none() {
             match Self::start(sid, deadline, cancel_rx).await {
                 Ok(client) => {
@@ -19410,18 +19490,49 @@ impl WindowsFastInputClient {
             resp_line.clear();
             let read_res = tokio::select! {
                 _ = wait_cancel_changed(cancel_rx) => {
-                    if let Some(mut c) = guard.take() {
-                        if mutating_input {
-                            Self::send_cancel_release_and_await(&mut c.client, id).await;
+                    if mutating_input {
+                        let rel = {
+                            let c = guard.as_mut().unwrap();
+                            Self::send_cancel_release_and_await(&mut c.client, id).await
+                        };
+                        match rel {
+                            CancelReleaseOutcome::Released => {
+                                if let Some(c) = guard.take() {
+                                    c.client.terminate();
+                                }
+                                return Err(DirectInputOutcome::Fatal {
+                                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                                    timed_out: false,
+                                    cancelled: true,
+                                });
+                            }
+                            CancelReleaseOutcome::ReleaseFailedAlive => {
+                                if let Some(c) = guard.as_mut() {
+                                    c.client.pending_release_target_id = Some(id);
+                                }
+                                return Err(DirectInputOutcome::Fatal {
+                                    error: "direct_input_partial_delivery:release_incomplete".to_string(),
+                                    timed_out: false,
+                                    cancelled: true,
+                                });
+                            }
+                            CancelReleaseOutcome::TransportFailed => {
+                                if let Some(c) = guard.take() {
+                                    c.client.terminate();
+                                }
+                                return Err(DirectInputOutcome::Fatal {
+                                    error: "direct_input_partial_delivery:release_incomplete".to_string(),
+                                    timed_out: false,
+                                    cancelled: true,
+                                });
+                            }
                         }
+                    }
+                    if let Some(c) = guard.take() {
                         c.client.terminate();
                     }
                     return Err(DirectInputOutcome::Fatal {
-                        error: if mutating_input {
-                            DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
-                        } else {
-                            "authority_revoked".to_string()
-                        },
+                        error: "authority_revoked".to_string(),
                         timed_out: false,
                         cancelled: true,
                     });
@@ -19456,18 +19567,46 @@ impl WindowsFastInputClient {
                     }
                 }
                 Err(_) => {
-                    if let Some(mut c) = guard.take() {
-                        if mutating_input {
-                            Self::send_cancel_release_and_await(&mut c.client, id).await;
-                        }
-                        c.client.terminate();
-                    }
                     if mutating_input {
-                        return Err(DirectInputOutcome::Fatal {
-                            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                            timed_out: true,
-                            cancelled: false,
-                        });
+                        let rel = {
+                            let c = guard.as_mut().unwrap();
+                            Self::send_cancel_release_and_await(&mut c.client, id).await
+                        };
+                        match rel {
+                            CancelReleaseOutcome::Released => {
+                                if let Some(c) = guard.take() {
+                                    c.client.terminate();
+                                }
+                                return Err(DirectInputOutcome::Fatal {
+                                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                                    timed_out: true,
+                                    cancelled: false,
+                                });
+                            }
+                            CancelReleaseOutcome::ReleaseFailedAlive => {
+                                if let Some(c) = guard.as_mut() {
+                                    c.client.pending_release_target_id = Some(id);
+                                }
+                                return Err(DirectInputOutcome::Fatal {
+                                    error: "direct_input_partial_delivery:release_incomplete".to_string(),
+                                    timed_out: true,
+                                    cancelled: false,
+                                });
+                            }
+                            CancelReleaseOutcome::TransportFailed => {
+                                if let Some(c) = guard.take() {
+                                    c.client.terminate();
+                                }
+                                return Err(DirectInputOutcome::Fatal {
+                                    error: "direct_input_partial_delivery:release_incomplete".to_string(),
+                                    timed_out: true,
+                                    cancelled: false,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(c) = guard.take() {
+                        c.client.terminate();
                     }
                     return Err(DirectInputOutcome::Fatal {
                         error: "deadline_exceeded".to_string(),
@@ -19479,15 +19618,14 @@ impl WindowsFastInputClient {
         }
     }
 
-    async fn send_cancel_release_and_await(client: &mut Self, orig_id: u64) -> bool {
-        let cancel_id = client.next_id;
-        client.next_id = client.next_id.saturating_add(1);
-        await_windows_cancel_release_ack(
+    async fn send_cancel_release_and_await(client: &mut Self, orig_id: u64) -> CancelReleaseOutcome {
+        cancel_release_with_bounded_retry(
             &mut client.stdin,
             &mut client.stdout,
-            cancel_id,
+            &mut client.next_id,
             orig_id,
             Duration::from_millis(350),
+            3,
         )
         .await
     }
@@ -19513,13 +19651,21 @@ impl WindowsFastInputClient {
 }
 
 #[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelReleaseOutcome {
+    Released,
+    ReleaseFailedAlive,
+    TransportFailed,
+}
+
+#[cfg(any(windows, test))]
 async fn await_windows_cancel_release_ack<W, R>(
     writer: &mut W,
     reader: &mut R,
     cancel_id: u64,
     target_id: u64,
     grace: Duration,
-) -> bool
+) -> CancelReleaseOutcome
 where
     W: tokio::io::AsyncWrite + Unpin,
     R: tokio::io::AsyncBufRead + Unpin,
@@ -19535,7 +19681,7 @@ where
     })
     .await;
     if !matches!(write_ok, Ok(Ok(()))) {
-        return false;
+        return CancelReleaseOutcome::TransportFailed;
     }
     let mut buf = String::new();
     loop {
@@ -19548,13 +19694,62 @@ where
                     if val.get("id").and_then(|v| v.as_u64()) == Some(cancel_id)
                         && val.get("released").and_then(|v| v.as_bool()) == Some(true)
                     {
-                        return val.get("ok").and_then(|v| v.as_bool()) == Some(true);
+                        return if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                            CancelReleaseOutcome::Released
+                        } else {
+                            CancelReleaseOutcome::ReleaseFailedAlive
+                        };
                     }
                 }
             }
-            _ => return false,
+            _ => return CancelReleaseOutcome::TransportFailed,
         }
     }
+}
+
+#[cfg(any(windows, test))]
+async fn cancel_release_with_bounded_retry<W, R>(
+    writer: &mut W,
+    reader: &mut R,
+    next_id: &mut u64,
+    target_id: u64,
+    total_grace: Duration,
+    max_attempts: usize,
+) -> CancelReleaseOutcome
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + total_grace;
+    let attempts = max_attempts.max(1);
+    let mut last = CancelReleaseOutcome::TransportFailed;
+    for attempt in 0..attempts {
+        let now = tokio::time::Instant::now();
+        let Some(rem) = deadline.checked_duration_since(now) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let cancel_id = *next_id;
+        *next_id = next_id.saturating_add(1);
+        last = await_windows_cancel_release_ack(writer, reader, cancel_id, target_id, rem).await;
+        match last {
+            CancelReleaseOutcome::Released => return CancelReleaseOutcome::Released,
+            CancelReleaseOutcome::TransportFailed => return CancelReleaseOutcome::TransportFailed,
+            CancelReleaseOutcome::ReleaseFailedAlive => {
+                if attempt + 1 < attempts {
+                    let sleep_rem = deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_millis(20));
+                    if !sleep_rem.is_zero() {
+                        tokio::time::sleep(sleep_rem).await;
+                    }
+                }
+            }
+        }
+    }
+    last
 }
 
 #[cfg(all(windows, not(test)))]
@@ -20378,6 +20573,18 @@ fn missing_geometry_window_ids(
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn is_linux_definitely_not_spawned(
+    res: &Result<(bool, String), (&'static str, bool, bool)>,
+) -> bool {
+    matches!(
+        res,
+        Err(("linux_desktop_tool_spawn_failed", false, false))
+            | Err(("authority_revoked_before_spawn", false, true))
+            | Err(("deadline_exceeded_before_spawn", true, false))
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn classify_linux_mutating_cmd_result(
     res: Result<(bool, String), (&'static str, bool, bool)>,
     dispatched_any: bool,
@@ -20390,14 +20597,29 @@ fn classify_linux_mutating_cmd_result(
             cancelled: false,
         },
         Err((code, timed_out, cancelled)) => {
-            if !dispatched_any && !timed_out && !cancelled && code == "linux_desktop_tool_spawn_failed" {
-                DirectInputOutcome::Fallback(code.to_string())
-            } else {
-                DirectInputOutcome::Fatal {
-                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                    timed_out,
-                    cancelled,
+            if !dispatched_any {
+                if !timed_out && !cancelled && code == "linux_desktop_tool_spawn_failed" {
+                    return DirectInputOutcome::Fallback(code.to_string());
                 }
+                if code == "authority_revoked_before_spawn" {
+                    return DirectInputOutcome::Fatal {
+                        error: "authority_revoked".to_string(),
+                        timed_out: false,
+                        cancelled: true,
+                    };
+                }
+                if code == "deadline_exceeded_before_spawn" {
+                    return DirectInputOutcome::Fatal {
+                        error: "deadline_exceeded".to_string(),
+                        timed_out: true,
+                        cancelled: false,
+                    };
+                }
+            }
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out,
+                cancelled,
             }
         }
     }
@@ -20914,10 +21136,10 @@ async fn run_linux_desktop_cmd_output_bounded(
     }
     apply_unix_pgid_and_drop(&mut cmd, drop_user);
     if cancel_rx.has_changed().unwrap_or(false) {
-        return Err(("authority_revoked", false, true));
+        return Err(("authority_revoked_before_spawn", false, true));
     }
     if remaining_until(deadline).is_zero() {
-        return Err(("deadline_exceeded", true, false));
+        return Err(("deadline_exceeded_before_spawn", true, false));
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -21571,23 +21793,17 @@ where
     if matches!(res, Ok((true, _))) {
         return DirectInputOutcome::Completed;
     }
-    if matches!(
-        res,
-        Err(("linux_desktop_tool_spawn_failed", false, false))
-            | Err(("authority_revoked", false, true))
-            | Err(("deadline_exceeded", true, false))
-    ) && keysyms.len() <= 1
-    {
+    if is_linux_definitely_not_spawned(&res) {
         return classify_linux_mutating_cmd_result(res, false);
     }
-    if !matches!(res, Err(("linux_desktop_tool_spawn_failed", false, false))) {
-        let up_argv = linux_xdotool_keyup_args(keysyms);
-        let (_uncancel_tx, mut uncancel_rx) = watch::channel(0u64);
-        let _ = runner
-            .run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx)
-            .await;
-    }
-    classify_linux_mutating_cmd_result(res, false)
+    // Process was spawned and failed/cancelled/timed out: always send bounded keyup
+    // cleanup for BOTH single-key and multi-key combos, and report partial delivery.
+    let up_argv = linux_xdotool_keyup_args(keysyms);
+    let (_uncancel_tx, mut uncancel_rx) = watch::channel(0u64);
+    let _ = runner
+        .run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx)
+        .await;
+    classify_linux_mutating_cmd_result(res, true)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -21621,10 +21837,11 @@ where
     let (_uncancel_tx, mut uncancel_rx) = watch::channel(0u64);
     let down_res = runner.run_cmd(xdotool.to_path_buf(), down_argv, cancel_rx).await;
     if !matches!(down_res, Ok((true, _))) {
-        if !matches!(down_res, Err(("linux_desktop_tool_spawn_failed", false, false))) {
+        if !is_linux_definitely_not_spawned(&down_res) {
             let _ = runner
                 .run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx)
                 .await;
+            return classify_linux_mutating_cmd_result(down_res, true);
         }
         return classify_linux_mutating_cmd_result(down_res, false);
     }
@@ -21718,8 +21935,8 @@ where
         if matches!(res, Ok((true, _))) {
             return DirectInputOutcome::Completed;
         }
-        if let Err(("linux_desktop_tool_spawn_failed", false, false)) = res {
-            return DirectInputOutcome::Fallback("linux_desktop_tool_spawn_failed".to_string());
+        if is_linux_definitely_not_spawned(&res) {
+            return classify_linux_mutating_cmd_result(res, false);
         }
         let _ = runner
             .run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx)
@@ -21732,10 +21949,11 @@ where
     let (_uncancel_tx, mut uncancel_rx) = watch::channel(0u64);
     let down_res = runner.run_cmd(xdotool.to_path_buf(), down_argv, cancel_rx).await;
     if !matches!(down_res, Ok((true, _))) {
-        if !matches!(down_res, Err(("linux_desktop_tool_spawn_failed", false, false))) {
+        if !is_linux_definitely_not_spawned(&down_res) {
             let _ = runner
                 .run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx)
                 .await;
+            return classify_linux_mutating_cmd_result(down_res, true);
         }
         return classify_linux_mutating_cmd_result(down_res, false);
     }
@@ -43919,7 +44137,8 @@ done
             script[modal_start..modal_end].contains("ClassifyModalPopup"),
             "IsModalDialogElement must delegate to ClassifyModalPopup so WindowPattern.IsModal=false wins"
         );
-        // P0 #1 (round 3): cancelRelease must NOT exit early on target_id response arriving before cancel_id ack.
+        // P0 #1 (round 3 & 4): cancelRelease must NOT exit early on target_id response, must distinguish
+        // Released vs ReleaseFailedAlive vs TransportFailed, and must retry within bounded grace.
         {
             let (mut client_w, mut server_r) = tokio::io::duplex(512);
             let (mut server_w, client_r) = tokio::io::duplex(512);
@@ -43947,16 +44166,124 @@ done
             )
             .await;
             responder.await.unwrap();
-            assert!(ok_ack, "must wait for matching cancel_id released==true ack");
+            assert_eq!(ok_ack, CancelReleaseOutcome::Released);
 
-            // Failure ack (ok: false) must return false
-            let (mut w2, _) = tokio::io::duplex(256);
+            // Failure ack (ok: false, released: true) must return ReleaseFailedAlive (helper still alive!)
+            let (mut w2, _r2_srv) = tokio::io::duplex(256);
             let mut r2 = tokio::io::BufReader::new(
                 &b"{\"id\":9,\"ok\":false,\"released\":true,\"partial\":true}\n"[..],
             );
-            assert!(
-                !await_windows_cancel_release_ack(&mut w2, &mut r2, 9, 7, Duration::from_secs(1)).await
+            assert_eq!(
+                await_windows_cancel_release_ack(&mut w2, &mut r2, 9, 7, Duration::from_secs(1)).await,
+                CancelReleaseOutcome::ReleaseFailedAlive
             );
+
+            // EOF must return TransportFailed
+            let (mut w3, _r3_srv) = tokio::io::duplex(256);
+            let mut r3 = tokio::io::BufReader::new(&b""[..]);
+            assert_eq!(
+                await_windows_cancel_release_ack(&mut w3, &mut r3, 9, 7, Duration::from_secs(1)).await,
+                CancelReleaseOutcome::TransportFailed
+            );
+
+            // Bounded retry: first ack ok:false -> retries with id+1 -> second ack ok:true => Released!
+            let (mut rw, mut rr_srv) = tokio::io::duplex(1024);
+            let (mut rw_srv, rr) = tokio::io::duplex(1024);
+            let mut rr_buf = tokio::io::BufReader::new(rr);
+            let retry_srv = tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                let mut srv_buf = tokio::io::BufReader::new(&mut rr_srv);
+                let mut l1 = String::new();
+                srv_buf.read_line(&mut l1).await.unwrap();
+                assert!(l1.contains("\"id\":10"), "{l1}");
+                rw_srv.write_all(b"{\"id\":10,\"ok\":false,\"released\":true,\"partial\":true}\n").await.unwrap();
+                rw_srv.flush().await.unwrap();
+                let mut l2 = String::new();
+                srv_buf.read_line(&mut l2).await.unwrap();
+                assert!(l2.contains("\"id\":11"), "{l2}");
+                rw_srv.write_all(b"{\"id\":11,\"ok\":true,\"released\":true,\"partial\":true}\n").await.unwrap();
+                rw_srv.flush().await.unwrap();
+            });
+            let mut next_id = 10u64;
+            let retry_out = cancel_release_with_bounded_retry(
+                &mut rw,
+                &mut rr_buf,
+                &mut next_id,
+                7,
+                Duration::from_millis(500),
+                3,
+            )
+            .await;
+            retry_srv.await.unwrap();
+            assert_eq!(retry_out, CancelReleaseOutcome::Released);
+            assert_eq!(next_id, 12);
+
+            // Exhausted retries: all 3 acks ok:false -> returns ReleaseFailedAlive (production keeps helper alive in slot!)
+            let (mut ew, mut er_srv) = tokio::io::duplex(1024);
+            let (mut ew_srv, er) = tokio::io::duplex(1024);
+            let mut er_buf = tokio::io::BufReader::new(er);
+            let fail_srv = tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                let mut srv_buf = tokio::io::BufReader::new(&mut er_srv);
+                for expected_id in [20u64, 21, 22] {
+                    let mut l = String::new();
+                    srv_buf.read_line(&mut l).await.unwrap();
+                    assert!(l.contains(&format!("\"id\":{expected_id}")), "{l}");
+                    ew_srv
+                        .write_all(format!("{{\"id\":{expected_id},\"ok\":false,\"released\":true,\"partial\":true}}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    ew_srv.flush().await.unwrap();
+                }
+            });
+            let mut next_id_fail = 20u64;
+            let fail_out = cancel_release_with_bounded_retry(
+                &mut ew,
+                &mut er_buf,
+                &mut next_id_fail,
+                7,
+                Duration::from_millis(500),
+                3,
+            )
+            .await;
+            fail_srv.await.unwrap();
+            assert_eq!(fail_out, CancelReleaseOutcome::ReleaseFailedAlive);
+            assert_eq!(next_id_fail, 23);
+        }
+        // P0 #1 (round 4): Flush, MoveCoordinate, MouseButtonAction, ScrollCoordinate, DragCoordinate, ClickWindowCoordinate
+        // must all check budget and dispatch under lock (_heldLock).
+        for fn_sig in [
+            "static FastResult Flush(",
+            "public static FastResult MoveCoordinate(",
+            "public static FastResult MouseButtonAction(",
+            "public static FastResult ScrollCoordinate(",
+            "public static FastResult DragCoordinate(",
+            "public static FastResult ClickWindowCoordinate(",
+        ] {
+            let fn_start = script.find(fn_sig).unwrap();
+            let fn_end = script[fn_start + 1..]
+                .find("\n  public static ")
+                .or_else(|| script[fn_start + 1..].find("\n  static "))
+                .map(|o| fn_start + 1 + o)
+                .unwrap_or(script.len());
+            let body = &script[fn_start..fn_end];
+            assert!(
+                body.contains("lock (_heldLock)"),
+                "{fn_sig} must synchronize CheckBudget + dispatch under lock (_heldLock)"
+            );
+            // Every SetCursorPos/SendInput in these functions must follow a lock (_heldLock) containing CheckBudget.
+            for needle in ["SendInput(", "SetCursorPos("] {
+                for (pos, _) in body.match_indices(needle) {
+                    let prefix = &body[..pos];
+                    let last_lock = prefix.rfind("lock (_heldLock)").unwrap_or_else(|| {
+                        panic!("{fn_sig} calls {needle} without lock (_heldLock)")
+                    });
+                    assert!(
+                        prefix[last_lock..].contains("CheckBudget("),
+                        "{fn_sig} must run CheckBudget inside lock (_heldLock) before {needle}"
+                    );
+                }
+            }
         }
         // P0 #1: every Windows cursor-moving mutator must mark dispatchedAny = true after SetCursorPos succeeds
         // and must NEVER return windows_not_dispatched after SetCursorPos moves the cursor.
@@ -44339,6 +44666,132 @@ SCREEN=0
                     vec!["keyup", "c", "keyup", "Control_L"],
                 ]
             );
+
+            // P0 #2 (round 4): single-key PressKey MUST distinguish pre-spawn cancel/timeout (0 cleanup)
+            // from post-spawn cancel/timeout (bounded keyup cleanup + partial delivery)!
+            struct ErrMockLinuxRunner {
+                calls: Vec<Vec<String>>,
+                first_err: Option<(&'static str, bool, bool)>,
+            }
+            impl LinuxKeyboardCommandRunner for ErrMockLinuxRunner {
+                fn run_cmd<'a>(
+                    &'a mut self,
+                    _prog: PathBuf,
+                    argv: Vec<String>,
+                    _cancel_rx: &'a mut watch::Receiver<u64>,
+                ) -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<(bool, String), (&'static str, bool, bool)>> + Send + 'a>,
+                > {
+                    self.calls.push(argv);
+                    let err = self.first_err.take();
+                    Box::pin(async move {
+                        match err {
+                            Some(e) => Err(e),
+                            None => Ok((true, String::new())),
+                        }
+                    })
+                }
+            }
+
+            // (a) Single-key pre-spawn cancel -> 0 cleanup calls, Fatal("authority_revoked")
+            let mut r_pre_single = ErrMockLinuxRunner {
+                calls: Vec::new(),
+                first_err: Some(("authority_revoked_before_spawn", false, true)),
+            };
+            assert_eq!(
+                execute_linux_press_key_with(
+                    Path::new("/usr/bin/xdotool"),
+                    &["Shift_L".into()],
+                    Instant::now() + Duration::from_secs(5),
+                    &mut ok_rx,
+                    &mut r_pre_single,
+                )
+                .await,
+                DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                }
+            );
+            assert_eq!(r_pre_single.calls, vec![vec!["key", "--clearmodifiers", "Shift_L"]]);
+
+            // (b) Single-key POST-spawn cancel -> runs keyup Shift_L + Fatal(partial_delivery)
+            let mut r_post_single_cancel = ErrMockLinuxRunner {
+                calls: Vec::new(),
+                first_err: Some(("authority_revoked", false, true)),
+            };
+            assert_eq!(
+                execute_linux_press_key_with(
+                    Path::new("/usr/bin/xdotool"),
+                    &["Shift_L".into()],
+                    Instant::now() + Duration::from_secs(5),
+                    &mut ok_rx,
+                    &mut r_post_single_cancel,
+                )
+                .await,
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                }
+            );
+            assert_eq!(
+                r_post_single_cancel.calls,
+                vec![
+                    vec!["key", "--clearmodifiers", "Shift_L"],
+                    vec!["keyup", "Shift_L"],
+                ]
+            );
+
+            // (c) Single-key POST-spawn timeout -> runs keyup Shift_L + Fatal(partial_delivery)
+            let mut r_post_single_to = ErrMockLinuxRunner {
+                calls: Vec::new(),
+                first_err: Some(("deadline_exceeded", true, false)),
+            };
+            assert_eq!(
+                execute_linux_press_key_with(
+                    Path::new("/usr/bin/xdotool"),
+                    &["Shift_L".into()],
+                    Instant::now() + Duration::from_secs(5),
+                    &mut ok_rx,
+                    &mut r_post_single_to,
+                )
+                .await,
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                }
+            );
+            assert_eq!(
+                r_post_single_to.calls,
+                vec![
+                    vec!["key", "--clearmodifiers", "Shift_L"],
+                    vec!["keyup", "Shift_L"],
+                ]
+            );
+
+            // (d) Single-key pre-spawn deadline -> 0 cleanup calls, Fatal("deadline_exceeded")
+            let mut r_pre_to = ErrMockLinuxRunner {
+                calls: Vec::new(),
+                first_err: Some(("deadline_exceeded_before_spawn", true, false)),
+            };
+            assert_eq!(
+                execute_linux_press_key_with(
+                    Path::new("/usr/bin/xdotool"),
+                    &["Shift_L".into()],
+                    Instant::now() + Duration::from_secs(5),
+                    &mut ok_rx,
+                    &mut r_pre_to,
+                )
+                .await,
+                DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                }
+            );
+            assert_eq!(r_pre_to.calls, vec![vec!["key", "--clearmodifiers", "Shift_L"]]);
         }
 
         // P0 #5 counterexample: chunking & missing window ID detection + real >128KiB pipe non-deadlock!
