@@ -187,4 +187,39 @@ describe('ChatLocalImagePreview streamed load lifecycle (tsk_5rf R2)', () => {
     expect(remounted.container.querySelector('img')?.getAttribute('src')).toBe('blob:cached-shot');
     expect(loadCount).toHaveBeenCalledTimes(1);
   });
+
+  it('portals ImageLightbox to document.body when opened inside a contained .chat-virtual-item and cleans up on close/unmount', async () => {
+    const loader = vi.fn(async () => ({ dataUrl: STREAM_URL, alt: 'contained.png' }));
+    const { container, unmount } = render(
+      <div class="chat-virtual-item" style={{ contain: 'layout style' }}>
+        <ChatLocalImagePreview path="/repo/contained.png" loadImagePreview={loader} />
+      </div>,
+    );
+
+    const virtualItem = container.querySelector('.chat-virtual-item') as HTMLElement;
+    expect(virtualItem).not.toBeNull();
+
+    await waitFor(() => expect(virtualItem.querySelector('img')).not.toBeNull());
+    const thumb = virtualItem.querySelector('img') as HTMLImageElement;
+    fireEvent.load(thumb);
+    await waitFor(() => expect(virtualItem.querySelector('.chat-local-image-preview-loading')).toBeNull());
+
+    fireEvent.click(thumb);
+
+    await waitFor(() => expect(document.querySelector('[role="dialog"].fb-lightbox')).not.toBeNull());
+    const lightbox = document.querySelector('[role="dialog"].fb-lightbox') as HTMLElement;
+    expect(lightbox.parentElement).toBe(document.body);
+    expect(virtualItem.contains(lightbox)).toBe(false);
+    expect(virtualItem.querySelector('.fb-lightbox')).toBeNull();
+
+    // Closing removes the portal cleanly
+    fireEvent.click(lightbox.querySelector('.fb-lightbox-close')!);
+    await waitFor(() => expect(document.querySelector('[role="dialog"].fb-lightbox')).toBeNull());
+
+    // Reopen and unmount parent -> portal must also be cleanly removed
+    fireEvent.click(thumb);
+    await waitFor(() => expect(document.querySelector('[role="dialog"].fb-lightbox')).not.toBeNull());
+    unmount();
+    expect(document.querySelector('[role="dialog"].fb-lightbox')).toBeNull();
+  });
 });

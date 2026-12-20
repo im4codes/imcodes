@@ -58,8 +58,9 @@ function readTranslate(image: HTMLImageElement): { x: number; y: number } {
  * out everything at 0x0 otherwise.
  */
 function stubLightboxGeometry(container: HTMLElement) {
-  const image = container.querySelector('.fb-lightbox img') as HTMLImageElement;
-  const stage = container.querySelector('.fb-lightbox') as HTMLDivElement;
+  const stages = container.querySelectorAll('.fb-lightbox');
+  const stage = stages[stages.length - 1] as HTMLDivElement;
+  const image = stage.querySelector('img') as HTMLImageElement;
   Object.defineProperty(image, 'offsetWidth', { configurable: true, value: 300 });
   Object.defineProperty(image, 'offsetHeight', { configurable: true, value: 300 });
   Object.defineProperty(stage, 'clientWidth', { configurable: true, value: 400 });
@@ -126,7 +127,7 @@ describe('ImageLightbox', () => {
       value: { write: clipboardWrite },
     });
 
-    const { container } = render(
+    const { baseElement: container } = render(
       <ImageLightbox
         src="data:image/png;base64,aW1n"
         alt="screens/result.png"
@@ -174,7 +175,7 @@ describe('ImageLightbox', () => {
     } as Response);
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
 
-    const { container } = render(
+    const { baseElement: container } = render(
       <ImageLightbox
         src="data:image/png;base64,aW1n"
         alt="result"
@@ -213,7 +214,7 @@ describe('ImageLightbox', () => {
     } as Response);
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
 
-    const { container } = render(
+    const { baseElement: container } = render(
       <ImageLightbox
         src="data:image/webp;base64,aW1n"
         alt="result"
@@ -259,7 +260,7 @@ describe('ImageLightbox', () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue({
       blob: () => Promise.resolve(new Blob(['image'], { type: 'image/png' })),
     } as Response);
-    const { container } = render(
+    const { baseElement: container } = render(
       <ImageLightbox
         src="data:image/png;base64,aW1n"
         alt="result.png"
@@ -280,7 +281,7 @@ describe('ImageLightbox', () => {
 
   it('reveals image actions from the mobile image context menu', () => {
     setMobilePointer();
-    const { container } = render(
+    const { baseElement: container } = render(
       <ImageLightbox
         src="data:image/png;base64,aW1n"
         alt="result.png"
@@ -309,7 +310,7 @@ describe('ImageLightbox', () => {
       value: () => ({ matches: false }),
     });
     const onDownload = vi.fn().mockResolvedValue(undefined);
-    const { container } = render(
+    const { baseElement: container } = render(
       <ImageLightbox
         src="data:image/png;base64,aW1n"
         alt="result.png"
@@ -329,7 +330,7 @@ describe('ImageLightbox', () => {
 
   describe('zoom and pan (tsk_v0v)', () => {
     it('pinch-to-zoom increases scale, anchored around the pinch midpoint', () => {
-      const { container } = render(
+      const { baseElement: container } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={vi.fn()} />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -348,7 +349,7 @@ describe('ImageLightbox', () => {
     });
 
     it('clamps pinch zoom to the 1x-4x range', () => {
-      const { container } = render(
+      const { baseElement: container } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={vi.fn()} />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -367,7 +368,7 @@ describe('ImageLightbox', () => {
     it('a pinch-start cancels a pending long-press timer', () => {
       vi.useFakeTimers();
       setMobilePointer();
-      const { container } = render(
+      const { baseElement: container } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={vi.fn()} />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -395,7 +396,7 @@ describe('ImageLightbox', () => {
       Object.defineProperty(navigator, 'vibrate', { configurable: true, value: vibrate });
 
       try {
-        const { container } = render(
+        const { baseElement: container } = render(
           <ImageLightbox src="data:image/png;base64,aW1n" onClose={vi.fn()} />,
         );
         const { image } = stubLightboxGeometry(container);
@@ -434,7 +435,7 @@ describe('ImageLightbox', () => {
     });
 
     it('mouse wheel zoom changes scale, anchored at the cursor', () => {
-      const { container } = render(
+      const { baseElement: container } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={vi.fn()} />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -446,7 +447,7 @@ describe('ImageLightbox', () => {
 
     it('drag-to-dismiss still works when not zoomed (scale=1)', () => {
       const onClose = vi.fn();
-      const { container } = render(
+      const { baseElement: container } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={onClose} />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -460,7 +461,7 @@ describe('ImageLightbox', () => {
 
     it('does not dismiss on a short vertical drag under the threshold', () => {
       const onClose = vi.fn();
-      const { container } = render(
+      const { baseElement: container } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={onClose} />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -474,7 +475,7 @@ describe('ImageLightbox', () => {
 
     it('drag pans the image within bounds instead of dismissing when zoomed in', () => {
       const onClose = vi.fn();
-      const { container } = render(
+      const { baseElement: container } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={onClose} />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -496,7 +497,7 @@ describe('ImageLightbox', () => {
     });
 
     it('double-tap resets zoom to 1x', () => {
-      const { container } = render(
+      const { baseElement: container } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={vi.fn()} />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -513,7 +514,7 @@ describe('ImageLightbox', () => {
     });
 
     it('a lone tap (no second tap in time) does not reset zoom', () => {
-      const { container } = render(
+      const { baseElement: container } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={vi.fn()} />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -529,7 +530,7 @@ describe('ImageLightbox', () => {
     });
 
     it('double-click resets zoom to 1x', () => {
-      const { container } = render(
+      const { baseElement: container } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={vi.fn()} />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -544,7 +545,7 @@ describe('ImageLightbox', () => {
 
     it('resets scale and pan when the displayed image changes', () => {
       const onClose = vi.fn();
-      const { container, rerender } = render(
+      const { baseElement: container, rerender } = render(
         <ImageLightbox src="data:image/png;base64,aW1n" onClose={onClose} onNavigate={vi.fn()} canNext />,
       );
       const { image } = stubLightboxGeometry(container);
@@ -592,7 +593,7 @@ describe('ImageLightbox', () => {
     } as Response);
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
 
-    const { container } = render(
+    const { baseElement: container } = render(
       <ImageLightbox
         src="data:image/png;base64,UE5HISE="
         fileName="preview.png"
@@ -651,7 +652,7 @@ describe('ImageLightbox', () => {
       blob: () => Promise.resolve(new Blob(['IMG'], { type: 'image/png' })),
     } as Response);
 
-    const { container } = render(
+    const { baseElement: container } = render(
       <ImageLightbox
         src="https://hub.example/assets/photo.png"
         alt="photo"
@@ -706,8 +707,8 @@ describe('ImageLightbox', () => {
     };
 
     const view1 = render(<ImageLightbox src="https://hub.example/pic.png" onClose={vi.fn()} />);
-    fireEvent.contextMenu(view1.container.querySelector('.fb-lightbox img')!);
-    const btn1 = view1.container.querySelector('.fb-lightbox-action') as HTMLButtonElement;
+    fireEvent.contextMenu(view1.baseElement.querySelector('.fb-lightbox img')!);
+    const btn1 = view1.baseElement.querySelector('.fb-lightbox-action') as HTMLButtonElement;
     fireEvent.click(btn1);
     await waitFor(() => expect(getDownloadTransfers()).toHaveLength(1));
     await waitFor(() => expect(typeof rejectPendingFetch).toBe('function'));
@@ -732,8 +733,8 @@ describe('ImageLightbox', () => {
     };
     fetchSpy.mockResolvedValueOnce({ blob: () => Promise.resolve(new Blob(['abc'], { type: 'image/png' })) } as Response);
     const view2 = render(<ImageLightbox src="https://hub.example/q.png" fileName="q.png" onClose={vi.fn()} />);
-    fireEvent.contextMenu(view2.container.querySelector('.fb-lightbox img')!);
-    const btn2 = view2.container.querySelector('.fb-lightbox-action') as HTMLButtonElement;
+    fireEvent.contextMenu(view2.baseElement.querySelector('.fb-lightbox img')!);
+    const btn2 = view2.baseElement.querySelector('.fb-lightbox-action') as HTMLButtonElement;
     fireEvent.click(btn2);
     await waitFor(() => expect(btn2.textContent).toBe('image_download_failed'));
     expect(abortWriter).toHaveBeenCalledWith({ writerId: 'w-q' });
@@ -749,8 +750,8 @@ describe('ImageLightbox', () => {
     }));
     fetchSpy.mockResolvedValueOnce({ blob: () => Promise.resolve(new Blob(['<svg/>'], { type: 'image/svg+xml' })) } as Response);
     const view3 = render(<ImageLightbox src="data:image/svg+xml;base64,PHN2Zy8+" alt="icon" onClose={vi.fn()} />);
-    fireEvent.contextMenu(view3.container.querySelector('.fb-lightbox img')!);
-    const btn3 = view3.container.querySelector('.fb-lightbox-action') as HTMLButtonElement;
+    fireEvent.contextMenu(view3.baseElement.querySelector('.fb-lightbox img')!);
+    const btn3 = view3.baseElement.querySelector('.fb-lightbox-action') as HTMLButtonElement;
     fireEvent.click(btn3);
     await waitFor(() => expect(btn3.textContent).toBe('image_downloaded'));
     expect(anchorClick).toHaveBeenCalledTimes(1);
@@ -774,8 +775,8 @@ describe('ImageLightbox', () => {
     };
     fetchSpy.mockResolvedValueOnce({ blob: () => Promise.resolve(new Blob(['abc'], { type: 'image/png' })) } as Response);
     const view4 = render(<ImageLightbox src="https://hub.example/deny.png" fileName="deny.png" onClose={vi.fn()} />);
-    fireEvent.contextMenu(view4.container.querySelector('.fb-lightbox img')!);
-    const btn4 = view4.container.querySelector('.fb-lightbox-action') as HTMLButtonElement;
+    fireEvent.contextMenu(view4.baseElement.querySelector('.fb-lightbox img')!);
+    const btn4 = view4.baseElement.querySelector('.fb-lightbox-action') as HTMLButtonElement;
     fireEvent.click(btn4);
     await waitFor(() => expect(btn4.textContent).toBe('image_download_failed'));
     expect(anchorClick).toHaveBeenCalledTimes(1);
@@ -795,8 +796,8 @@ describe('ImageLightbox', () => {
     }));
     fetchSpy.mockRejectedValueOnce(new TypeError('Failed to fetch'));
     const view5 = render(<ImageLightbox src="https://hub.example/net-err.png" fileName="net-err.png" onClose={vi.fn()} />);
-    fireEvent.contextMenu(view5.container.querySelector('.fb-lightbox img')!);
-    const btn5 = view5.container.querySelector('.fb-lightbox-action') as HTMLButtonElement;
+    fireEvent.contextMenu(view5.baseElement.querySelector('.fb-lightbox img')!);
+    const btn5 = view5.baseElement.querySelector('.fb-lightbox-action') as HTMLButtonElement;
     fireEvent.click(btn5);
     await waitFor(() => expect(btn5.textContent).toBe('image_download_failed'));
     expect(srcErrWriter.abort).not.toHaveBeenCalled();
@@ -832,8 +833,8 @@ describe('ImageLightbox', () => {
       .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveSecondImgFetch = resolve; }));
 
     const view6 = render(<ImageLightbox src="https://hub.example/retry.png" fileName="retry.png" onClose={vi.fn()} />);
-    fireEvent.contextMenu(view6.container.querySelector('.fb-lightbox img')!);
-    const btn6 = view6.container.querySelector('.fb-lightbox-action') as HTMLButtonElement;
+    fireEvent.contextMenu(view6.baseElement.querySelector('.fb-lightbox img')!);
+    const btn6 = view6.baseElement.querySelector('.fb-lightbox-action') as HTMLButtonElement;
     fireEvent.click(btn6);
     await waitFor(() => expect(btn6.textContent).toBe('image_download_failed'));
     const failedImgRow = getDownloadTransfers()[0]!;
@@ -856,10 +857,11 @@ describe('ImageLightbox', () => {
 });
 
 describe('ImageLightbox: reading a wide or tall picture (100%, drag-pan, zoom range)', () => {
+  afterEach(() => { cleanup(); });
   /** A 1970 x 350 screenshot fitted at 300 px wide (stubLightboxGeometry): 100% is 6.57x the fitted size. */
   function renderLoaded(onClose = vi.fn(), natural = { width: 1970, height: 350 }) {
     const view = render(<ImageLightbox src="data:image/png;base64,aW1n" onClose={onClose} />);
-    const stubbed = stubLightboxGeometry(view.container);
+    const stubbed = stubLightboxGeometry(view.baseElement);
     Object.defineProperty(stubbed.image, 'naturalWidth', { configurable: true, value: natural.width });
     Object.defineProperty(stubbed.image, 'naturalHeight', { configurable: true, value: natural.height });
     act(() => { stubbed.image.dispatchEvent(new Event('load')); });
@@ -868,7 +870,7 @@ describe('ImageLightbox: reading a wide or tall picture (100%, drag-pan, zoom ra
   const zoomButton = (container: HTMLElement) => container.querySelector('.fb-lightbox-zoom') as HTMLButtonElement | null;
 
   it('offers 100% when the picture is shown smaller than its pixels, and "fit" once zoomed', () => {
-    const { container, image } = renderLoaded();
+    const { baseElement: container, image } = renderLoaded();
     const button = zoomButton(container)!;
     expect(button.textContent).toBe('image_zoom_actual');
     expect(button.getAttribute('aria-pressed')).toBe('false');
@@ -913,14 +915,14 @@ describe('ImageLightbox: reading a wide or tall picture (100%, drag-pan, zoom ra
 
   it('a picture shown at (or above) its own size has no 100% button, and a double click still zooms in 2x', () => {
     const view = renderLoaded(vi.fn(), { width: 280, height: 280 });
-    expect(zoomButton(view.container)).toBeNull();
+    expect(zoomButton(view.baseElement)).toBeNull();
     fireEvent.dblClick(view.image, { clientX: 150, clientY: 150 });
     expect(readScale(view.image)).toBe(2);
-    expect(zoomButton(view.container)!.textContent).toBe('image_zoom_fit');
+    expect(zoomButton(view.baseElement)!.textContent).toBe('image_zoom_fit');
   });
 
   it('before the picture has loaded there is nothing to offer: no button, and the ordinary zoom range', () => {
-    const { container } = render(<ImageLightbox src="data:image/png;base64,aW1n" onClose={vi.fn()} />);
+    const { baseElement: container } = render(<ImageLightbox src="data:image/png;base64,aW1n" onClose={vi.fn()} />);
     const { image } = stubLightboxGeometry(container);
     expect(zoomButton(container)).toBeNull();
     fireEvent.wheel(image, { deltaY: -50000, clientX: 200, clientY: 200 });
@@ -928,7 +930,7 @@ describe('ImageLightbox: reading a wide or tall picture (100%, drag-pan, zoom ra
   });
 
   it('a mouse drag pans the zoomed picture, ends without closing the lightbox, and does nothing when not zoomed', () => {
-    const { container, image, onClose } = renderLoaded();
+    const { baseElement: container, image, onClose } = renderLoaded();
     // not zoomed: a drag does not pan
     fireEvent.mouseDown(image, { button: 0, clientX: 200, clientY: 200 });
     fireEvent.mouseMove(window, { clientX: 260, clientY: 230 });
@@ -959,16 +961,16 @@ describe('ImageLightbox: reading a wide or tall picture (100%, drag-pan, zoom ra
   it('a picture that loads from another source starts fit again, and a new source forgets the old size', () => {
     const onClose = vi.fn();
     const view = renderLoaded(onClose);
-    fireEvent.click(zoomButton(view.container)!);
+    fireEvent.click(zoomButton(view.baseElement)!);
     expect(readScale(view.image)).toBeGreaterThan(4);
     view.rerender(<ImageLightbox src="data:image/png;base64,YW5vdGhlcg==" onClose={onClose} />);
-    const next = view.container.querySelector('.fb-lightbox img') as HTMLImageElement;
+    const next = view.baseElement.querySelector('.fb-lightbox img') as HTMLImageElement;
     expect(readScale(next)).toBe(1);
-    expect(zoomButton(view.container)).toBeNull();
+    expect(zoomButton(view.baseElement)).toBeNull();
   });
 
   it('closes with the visible, labelled close button and with Escape; the picture decodes off the main thread', () => {
-    const { container, onClose, image } = renderLoaded();
+    const { baseElement: container, onClose, image } = renderLoaded();
     const close = container.querySelector('.fb-lightbox-close') as HTMLButtonElement;
     expect(close.getAttribute('aria-label')).toBe('close');
     fireEvent.click(close);
@@ -976,5 +978,25 @@ describe('ImageLightbox: reading a wide or tall picture (100%, drag-pan, zoom ra
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(2);
     expect(image.getAttribute('decoding')).toBe('async');
+  });
+
+  it('portals directly to document.body even inside a contained ancestor, keeps overlayClass, and removes the node on unmount', () => {
+    const view = render(
+      <div class="chat-virtual-item" style={{ contain: 'layout style' }}>
+        <ImageLightbox
+          src="data:image/png;base64,aW1n"
+          onClose={vi.fn()}
+          overlayClass="attachment-preview-layer"
+        />
+      </div>,
+    );
+    const virtualItem = view.container.querySelector('.chat-virtual-item') as HTMLElement;
+    const lightbox = document.body.querySelector('[role="dialog"].fb-lightbox') as HTMLElement;
+    expect(lightbox).not.toBeNull();
+    expect(lightbox.parentElement).toBe(document.body);
+    expect(lightbox.classList.contains('attachment-preview-layer')).toBe(true);
+    expect(virtualItem.contains(lightbox)).toBe(false);
+    view.unmount();
+    expect(document.body.querySelector('[role="dialog"].fb-lightbox')).toBeNull();
   });
 });

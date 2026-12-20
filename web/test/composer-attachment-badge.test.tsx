@@ -7,14 +7,20 @@ vi.mock('../src/api.js', () => ({ buildAttachmentDownloadUrl }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string, opts?: Record<string, unknown>) => (opts ? `${key}:${JSON.stringify(opts)}` : key) }),
 }));
-vi.mock('../src/components/ImageLightbox.js', () => ({
-  ImageLightbox: ({ src, onClose, onImageError }: { src: string; onClose(): void; onImageError?: () => void }) => (
-    <div data-testid="lightbox" data-src={src}>
-      <button onClick={onClose}>close</button>
-      <button onClick={() => onImageError?.()}>image-error</button>
-    </div>
-  ),
-}));
+vi.mock('../src/components/ImageLightbox.js', async () => {
+  const { createPortal } = await import('preact/compat');
+  return {
+    ImageLightbox: ({ src, onClose, onImageError, overlayClass }: { src: string; onClose(): void; onImageError?: () => void; overlayClass?: string }) => {
+      const node = (
+        <div data-testid="lightbox" data-src={src} class={overlayClass}>
+          <button onClick={onClose}>close</button>
+          <button onClick={() => onImageError?.()}>image-error</button>
+        </div>
+      );
+      return typeof document !== 'undefined' && document.body ? createPortal(node, document.body) : node;
+    },
+  };
+});
 
 import { ComposerAttachmentBadge } from '../src/components/ComposerAttachmentBadge.js';
 import { forgetAttachmentPreview, rememberAttachmentPreview } from '../src/attachment-preview-cache.js';
@@ -242,6 +248,7 @@ describe('ComposerAttachmentBadge', () => {
       fireEvent.click(getByRole('button', { name: /upload\.preview_attachment/ }));
       const lightbox = document.querySelector('[data-testid="lightbox"]')!;
       expect(lightbox.parentElement).toBe(document.body);
+      expect(lightbox.classList.contains(ATTACHMENT_PREVIEW_LAYER_CLASS)).toBe(true);
       expect(insideChip(lightbox)).toBe(false);
       fireEvent.click(getByRole('button', { name: 'close' }));
       expect(document.querySelector('[data-testid="lightbox"]')).toBeNull();

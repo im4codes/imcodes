@@ -206,7 +206,7 @@ export function ComposerAttachmentBadge({
           </div>
         );
       })())}
-      {lightbox && src && toBody(
+      {lightbox && src && (
         <ImageLightbox
           src={src}
           alt={name}
@@ -214,7 +214,7 @@ export function ComposerAttachmentBadge({
           onClose={() => setLightbox(false)}
           onImageError={onImageError}
           overlayClass={ATTACHMENT_PREVIEW_LAYER_CLASS}
-        />,
+        />
       )}
       {lightbox && !src && toBody(
         <div class={`attachment-lightbox-pending ${ATTACHMENT_PREVIEW_LAYER_CLASS}`} onClick={() => setLightbox(false)} role="presentation">

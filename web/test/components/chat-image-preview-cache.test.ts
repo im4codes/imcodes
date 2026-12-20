@@ -534,7 +534,7 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
     const img = view.container.querySelector('.chat-local-image-preview-img') as HTMLImageElement;
     fireEvent.load(img);
     fireEvent.click(img);
-    await waitFor(() => expect(view.container.querySelector('.fb-lightbox')).not.toBeNull());
+    await waitFor(() => expect(document.querySelector('.fb-lightbox')).not.toBeNull());
     expect(revoked).not.toContain('blob:mock-1');
 
     // Unmount releases thumbnail + lightbox refs -> now evicted URL is revoked cleanly

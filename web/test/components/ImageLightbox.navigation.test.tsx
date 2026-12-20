@@ -17,15 +17,15 @@ afterEach(() => {
 
 describe('ImageLightbox paging', () => {
   it('renders no arrows when the caller supplies no navigation', () => {
-    const { container } = render(
+    const { baseElement } = render(
       <ImageLightbox src="data:image/png;base64,AAA" onClose={() => {}} />,
     );
-    expect(container.querySelectorAll('.fb-lightbox-nav')).toHaveLength(0);
+    expect(baseElement.querySelectorAll('.fb-lightbox-nav')).toHaveLength(0);
   });
 
   it('pages with the arrow buttons', () => {
     const onNavigate = vi.fn();
-    const { container } = render(
+    const { baseElement } = render(
       <ImageLightbox
         src="data:image/png;base64,AAA"
         onClose={() => {}}
@@ -34,9 +34,9 @@ describe('ImageLightbox paging', () => {
         canNext
       />,
     );
-    fireEvent.click(container.querySelector('.fb-lightbox-nav-prev')!);
+    fireEvent.click(baseElement.querySelector('.fb-lightbox-nav-prev')!);
     expect(onNavigate).toHaveBeenCalledWith(-1);
-    fireEvent.click(container.querySelector('.fb-lightbox-nav-next')!);
+    fireEvent.click(baseElement.querySelector('.fb-lightbox-nav-next')!);
     expect(onNavigate).toHaveBeenCalledWith(1);
   });
 
@@ -94,19 +94,19 @@ describe('ImageLightbox drag-to-dismiss', () => {
 
   it('closes on a committed vertical drag', () => {
     const onClose = vi.fn();
-    const { container } = render(
+    const { baseElement } = render(
       <ImageLightbox src="data:image/png;base64,AAA" onClose={onClose} />,
     );
-    drag(container.querySelector('img')!, 0, 160);
+    drag(baseElement.querySelector('.fb-lightbox img')!, 0, 160);
     expect(onClose).toHaveBeenCalled();
   });
 
   it('ignores a vertical drag that stops short of the threshold', () => {
     const onClose = vi.fn();
-    const { container } = render(
+    const { baseElement } = render(
       <ImageLightbox src="data:image/png;base64,AAA" onClose={onClose} />,
     );
-    drag(container.querySelector('img')!, 0, 20);
+    drag(baseElement.querySelector('.fb-lightbox img')!, 0, 20);
     expect(onClose).not.toHaveBeenCalled();
   });
 
@@ -119,19 +119,19 @@ describe('ImageLightbox drag-to-dismiss', () => {
   // actually exercises axis dominance.
   it('does not close on a slanted horizontal swipe that clears the distance threshold', () => {
     const onClose = vi.fn();
-    const { container } = render(
+    const { baseElement } = render(
       <ImageLightbox src="data:image/png;base64,AAA" onClose={onClose} />,
     );
-    drag(container.querySelector('img')!, 320, 130);
+    drag(baseElement.querySelector('.fb-lightbox img')!, 320, 130);
     expect(onClose).not.toHaveBeenCalled();
   });
 
   it('still closes on a slanted drag that is dominantly vertical', () => {
     const onClose = vi.fn();
-    const { container } = render(
+    const { baseElement } = render(
       <ImageLightbox src="data:image/png;base64,AAA" onClose={onClose} />,
     );
-    drag(container.querySelector('img')!, 40, 180);
+    drag(baseElement.querySelector('.fb-lightbox img')!, 40, 180);
     expect(onClose).toHaveBeenCalled();
   });
 });

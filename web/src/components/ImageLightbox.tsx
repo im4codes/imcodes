@@ -1,3 +1,4 @@
+import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { shareBlobOrDownload } from '../browser-download.js';
@@ -645,7 +646,7 @@ export function ImageLightbox({ src, alt = '', fileName, onDownload, onClose, on
         ? t('chat.image_download_failed')
         : t('chat.image_download');
 
-  return (
+  const overlay = (
     <div
       ref={lightboxRef}
       class={overlayClass ? `fb-lightbox ${overlayClass}` : 'fb-lightbox'}
@@ -777,4 +778,10 @@ export function ImageLightbox({ src, alt = '', fileName, onDownload, onClose, on
       <button type="button" class="fb-lightbox-close" aria-label={t('common.close')} title={t('common.close')} onClick={(e) => { e.stopPropagation(); onClose(); }}>✕</button>
     </div>
   );
+  // Portal to <body> so containment/stacking contexts on ancestors such as
+  // `.chat-virtual-item` (`contain: layout style`) or `.attachment-badges`
+  // (`z-index: 1`) cannot trap or clip this `position: fixed` overlay.
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(overlay, document.body)
+    : overlay;
 }

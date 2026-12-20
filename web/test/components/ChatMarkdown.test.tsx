@@ -562,14 +562,16 @@ describe('ChatMarkdown', () => {
     await waitFor(() => expect(container.querySelector('.chat-local-image-preview-loading')).toBeNull());
 
     fireEvent.click(image);
-    expect(container.querySelector('.fb-lightbox')).not.toBeNull();
-    fireEvent.keyDown(container.querySelector('.fb-lightbox') as HTMLDivElement, { key: 'Escape' });
-    expect(container.querySelector('.fb-lightbox')).toBeNull();
+    const lightbox = document.querySelector('.fb-lightbox') as HTMLDivElement | null;
+    expect(lightbox).not.toBeNull();
+    expect(lightbox?.parentElement).toBe(document.body);
+    fireEvent.keyDown(lightbox as HTMLDivElement, { key: 'Escape' });
+    expect(document.querySelector('.fb-lightbox')).toBeNull();
 
     fireEvent.click(image);
-    expect(container.querySelector('.fb-lightbox')).not.toBeNull();
-    fireEvent.click(container.querySelector('.fb-lightbox-close') as HTMLButtonElement);
-    expect(container.querySelector('.fb-lightbox')).toBeNull();
+    expect(document.querySelector('.fb-lightbox')).not.toBeNull();
+    fireEvent.click(document.querySelector('.fb-lightbox-close') as HTMLButtonElement);
+    expect(document.querySelector('.fb-lightbox')).toBeNull();
   });
 
   it('renders local markdown image links through the same inline preview path', async () => {
