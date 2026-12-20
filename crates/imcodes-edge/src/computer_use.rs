@@ -21680,16 +21680,40 @@ where
 
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn collect_matching_linux_pids_from_proc(
+fn collect_matching_linux_pids_from_proc<FCancel>(
     proc_root: &Path,
     app: &str,
     expected_uid: Option<u32>,
     max_pids: usize,
     max_entries: usize,
     deadline: Option<Instant>,
-) -> Vec<u32> {
+    mut is_cancelled: FCancel,
+) -> Result<Vec<u32>, DirectInputOutcome>
+where
+    FCancel: FnMut() -> bool,
+{
+    let check_abort = |cancelled: bool, dl: Option<Instant>| -> Result<(), DirectInputOutcome> {
+        if cancelled {
+            return Err(DirectInputOutcome::Fatal {
+                error: "authority_revoked".to_string(),
+                timed_out: false,
+                cancelled: true,
+            });
+        }
+        if let Some(d) = dl {
+            if remaining_until(d).is_zero() {
+                return Err(DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                });
+            }
+        }
+        Ok(())
+    };
+    check_abort(is_cancelled(), deadline)?;
     if max_pids == 0 || max_entries == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let trimmed_app = app.trim();
     if trimmed_app.is_empty()
@@ -21697,21 +21721,18 @@ fn collect_matching_linux_pids_from_proc(
         || trimmed_app.contains('\\')
         || trimmed_app.contains('\0')
     {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return Vec::new();
+        check_abort(is_cancelled(), deadline)?;
+        return Ok(Vec::new());
     };
     let mut matched = Vec::new();
     let mut scanned = 0usize;
     for entry in entries.flatten() {
+        check_abort(is_cancelled(), deadline)?;
         if scanned >= max_entries || matched.len() >= max_pids {
             break;
-        }
-        if let Some(dl) = deadline {
-            if remaining_until(dl).is_zero() {
-                break;
-            }
         }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -21748,151 +21769,17 @@ fn collect_matching_linux_pids_from_proc(
             matched.push(pid);
         }
     }
-    matched
+    // Always re-check cancel/deadline before returning, even when matched is empty.
+    check_abort(is_cancelled(), deadline)?;
+    Ok(matched)
 }
 
-#[cfg(all(target_os = "linux", not(test)))]
-async fn resolve_linux_x11_window_from_candidates(
-    ctx: &LinuxDesktopContext,
-    xdotool: &Path,
-    ids: &[String],
-    cached_active: &mut Option<Option<String>>,
-    cached_stacking: &mut Option<Vec<i64>>,
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn check_linux_x11_abort(
     deadline: Instant,
-    cancel_rx: &mut watch::Receiver<u64>,
-) -> Result<Option<String>, DirectInputOutcome> {
-    if ids.len() == 1 {
-        return Ok(Some(ids[0].clone()));
-    }
-    if ids.is_empty() {
-        return Ok(None);
-    }
-    if cached_active.is_none() {
-        let active_argv = vec!["getactivewindow".to_string()];
-        let active = match run_linux_desktop_cmd_output(
-            ctx,
-            xdotool,
-            &active_argv,
-            None,
-            deadline,
-            cancel_rx,
-        )
-        .await
-        {
-            Ok((true, active_out)) => {
-                let trimmed = active_out.trim();
-                if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
-                    Some(trimmed.to_string())
-                } else {
-                    None
-                }
-            }
-            Ok((false, _)) => None,
-            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                return Err(DirectInputOutcome::Fatal {
-                    error: code.to_string(),
-                    timed_out,
-                    cancelled,
-                });
-            }
-            Err(_) => None,
-        };
-        *cached_active = Some(active);
-    }
-    let active_ref = cached_active.as_ref().and_then(|o| o.as_deref());
-    if let Some(hit) = select_linux_x11_window_id_from_candidates(ids, active_ref, &[]) {
-        return Ok(Some(hit));
-    }
-    if cached_stacking.is_none() {
-        let path_var = ctx.env.get("PATH").map(|s| s.as_str());
-        let mut stacking = Vec::new();
-        if let Some(xprop) = find_in_path_env(path_var, "xprop") {
-            let xprop_argv = vec!["-root".to_string(), "_NET_CLIENT_LIST_STACKING".to_string()];
-            match run_linux_desktop_cmd_output_bounded(
-                ctx,
-                &xprop,
-                &xprop_argv,
-                None,
-                64 * 1024,
-                deadline,
-                cancel_rx,
-            )
-            .await
-            {
-                Ok((true, stack_out, false)) => {
-                    stacking = parse_x11_client_list_stacking(&stack_out);
-                }
-                Ok((true, _, true)) | Ok((false, _, _)) => {}
-                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                    return Err(DirectInputOutcome::Fatal {
-                        error: code.to_string(),
-                        timed_out,
-                        cancelled,
-                    });
-                }
-                Err(_) => {}
-            }
-        }
-        *cached_stacking = Some(stacking);
-    }
-    let stacking_ref = cached_stacking.as_deref().unwrap_or(&[]);
-    Ok(select_linux_x11_window_id_from_candidates(
-        ids,
-        active_ref,
-        stacking_ref,
-    ))
-}
-
-#[cfg(all(target_os = "linux", not(test)))]
-async fn find_linux_x11_window_id(
-    ctx: &LinuxDesktopContext,
-    xdotool: &Path,
-    app: &str,
-    deadline: Instant,
-    cancel_rx: &mut watch::Receiver<u64>,
-) -> Result<String, DirectInputOutcome> {
-    let pattern = format!("^{}$", xdotool_escape_regex(app));
-    let mut cached_active: Option<Option<String>> = None;
-    let mut cached_stacking: Option<Vec<i64>> = None;
-    for flag in ["--classname", "--class", "--name"] {
-        let argv = vec![
-            "search".to_string(),
-            "--onlyvisible".to_string(),
-            flag.to_string(),
-            "--".to_string(),
-            pattern.clone(),
-        ];
-        match run_linux_desktop_cmd_output(ctx, xdotool, &argv, None, deadline, cancel_rx).await {
-            Ok((true, out)) => {
-                let ids = dedup_linux_x11_window_ids(out.lines().map(ToString::to_string));
-                if let Some(hit) = resolve_linux_x11_window_from_candidates(
-                    ctx,
-                    xdotool,
-                    &ids,
-                    &mut cached_active,
-                    &mut cached_stacking,
-                    deadline,
-                    cancel_rx,
-                )
-                .await?
-                {
-                    return Ok(hit);
-                }
-            }
-            Ok((false, _)) => {}
-            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                return Err(DirectInputOutcome::Fatal {
-                    error: code.to_string(),
-                    timed_out,
-                    cancelled,
-                });
-            }
-            Err(_) => {}
-        }
-    }
-    // Fallback for apps whose AT-SPI name differs from X11 WM_CLASS (e.g. LibreOffice reports
-    // AT-SPI "soffice", comm "soffice.bin", WM_CLASS "libreoffice"): only scan /proc after all
-    // three fast xdotool searches miss.
+    cancel_rx: &watch::Receiver<u64>,
+) -> Result<(), DirectInputOutcome> {
     if cancel_rx.has_changed().unwrap_or(false) {
         return Err(DirectInputOutcome::Fatal {
             error: "authority_revoked".to_string(),
@@ -21907,44 +21794,247 @@ async fn find_linux_x11_window_id(
             cancelled: false,
         });
     }
-    let expected_uid = ctx.user.as_ref().map(|u| u.uid);
-    let pids = collect_matching_linux_pids_from_proc(
-        Path::new("/proc"),
-        app,
-        expected_uid,
-        LINUX_PROC_MATCH_MAX_PIDS,
-        LINUX_PROC_SCAN_MAX_ENTRIES,
-        Some(deadline),
-    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+trait LinuxX11WindowOps {
+    async fn search_flag(
+        &mut self,
+        flag: &str,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Vec<String>, DirectInputOutcome>;
+
+    async fn query_active(
+        &mut self,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Option<String>, DirectInputOutcome>;
+
+    async fn query_stacking(
+        &mut self,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Vec<i64>, DirectInputOutcome>;
+
+    fn scan_pids(
+        &mut self,
+        app: &str,
+        deadline: Instant,
+        cancel_rx: &watch::Receiver<u64>,
+    ) -> Result<Vec<u32>, DirectInputOutcome>;
+
+    async fn search_pid(
+        &mut self,
+        pid: u32,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Vec<String>, DirectInputOutcome>;
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+async fn resolve_linux_x11_window_from_candidates_with<O: LinuxX11WindowOps>(
+    ids: &[String],
+    cached_active: &mut Option<Option<String>>,
+    cached_stacking: &mut Option<Vec<i64>>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    ops: &mut O,
+) -> Result<Option<String>, DirectInputOutcome> {
+    if ids.len() == 1 {
+        return Ok(Some(ids[0].clone()));
+    }
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    if cached_active.is_none() {
+        let active = ops.query_active(deadline, cancel_rx).await?;
+        *cached_active = Some(active);
+    }
+    let active_ref = cached_active.as_ref().and_then(|o| o.as_deref());
+    if let Some(hit) = select_linux_x11_window_id_from_candidates(ids, active_ref, &[]) {
+        return Ok(Some(hit));
+    }
+    if cached_stacking.is_none() {
+        let stacking = ops.query_stacking(deadline, cancel_rx).await?;
+        *cached_stacking = Some(stacking);
+    }
+    let stacking_ref = cached_stacking.as_deref().unwrap_or(&[]);
+    Ok(select_linux_x11_window_id_from_candidates(
+        ids,
+        active_ref,
+        stacking_ref,
+    ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+async fn find_linux_x11_window_id_with<O: LinuxX11WindowOps>(
+    app: &str,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    ops: &mut O,
+) -> Result<String, DirectInputOutcome> {
+    let mut cached_active: Option<Option<String>> = None;
+    let mut cached_stacking: Option<Vec<i64>> = None;
+    let mut saw_x11_candidates = false;
+    for flag in ["--classname", "--class", "--name"] {
+        let raw_ids = ops.search_flag(flag, deadline, cancel_rx).await?;
+        let ids = dedup_linux_x11_window_ids(raw_ids);
+        if !ids.is_empty() {
+            saw_x11_candidates = true;
+            if let Some(hit) = resolve_linux_x11_window_from_candidates_with(
+                &ids,
+                &mut cached_active,
+                &mut cached_stacking,
+                deadline,
+                cancel_rx,
+                ops,
+            )
+            .await?
+            {
+                return Ok(hit);
+            }
+        }
+    }
+    check_linux_x11_abort(deadline, cancel_rx)?;
+    // Never scan /proc if any exact X11 search already matched windows (even if ambiguous).
+    if saw_x11_candidates {
+        return Err(DirectInputOutcome::Fallback(
+            "linux_window_origin_unavailable".to_string(),
+        ));
+    }
+    // Fallback for apps whose AT-SPI name differs from X11 WM_CLASS (e.g. LibreOffice reports
+    // AT-SPI "soffice", comm "soffice.bin", WM_CLASS "libreoffice").
+    let pids = ops.scan_pids(app, deadline, cancel_rx)?;
+    check_linux_x11_abort(deadline, cancel_rx)?;
     if !pids.is_empty() {
         let mut raw_ids = Vec::new();
         for pid in pids {
-            if cancel_rx.has_changed().unwrap_or(false) {
-                return Err(DirectInputOutcome::Fatal {
-                    error: "authority_revoked".to_string(),
-                    timed_out: false,
-                    cancelled: true,
-                });
+            check_linux_x11_abort(deadline, cancel_rx)?;
+            raw_ids.extend(ops.search_pid(pid, deadline, cancel_rx).await?);
+        }
+        let ids = dedup_linux_x11_window_ids(raw_ids);
+        if let Some(hit) = resolve_linux_x11_window_from_candidates_with(
+            &ids,
+            &mut cached_active,
+            &mut cached_stacking,
+            deadline,
+            cancel_rx,
+            ops,
+        )
+        .await?
+        {
+            return Ok(hit);
+        }
+    }
+    check_linux_x11_abort(deadline, cancel_rx)?;
+    Err(DirectInputOutcome::Fallback(
+        "linux_window_origin_unavailable".to_string(),
+    ))
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+struct LiveLinuxX11WindowOps<'a> {
+    ctx: &'a LinuxDesktopContext,
+    xdotool: &'a Path,
+    pattern: String,
+    expected_uid: Option<u32>,
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+impl<'a> LinuxX11WindowOps for LiveLinuxX11WindowOps<'a> {
+    async fn search_flag(
+        &mut self,
+        flag: &str,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Vec<String>, DirectInputOutcome> {
+        let argv = vec![
+            "search".to_string(),
+            "--onlyvisible".to_string(),
+            flag.to_string(),
+            "--".to_string(),
+            self.pattern.clone(),
+        ];
+        match run_linux_desktop_cmd_output(self.ctx, self.xdotool, &argv, None, deadline, cancel_rx)
+            .await
+        {
+            Ok((true, out)) => Ok(out.lines().map(ToString::to_string).collect()),
+            Ok((false, _)) => Ok(Vec::new()),
+            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                Err(DirectInputOutcome::Fatal {
+                    error: code.to_string(),
+                    timed_out,
+                    cancelled,
+                })
             }
-            if remaining_until(deadline).is_zero() {
-                return Err(DirectInputOutcome::Fatal {
-                    error: "deadline_exceeded".to_string(),
-                    timed_out: true,
-                    cancelled: false,
-                });
-            }
-            let argv = vec![
-                "search".to_string(),
-                "--onlyvisible".to_string(),
-                "--pid".to_string(),
-                pid.to_string(),
-            ];
-            match run_linux_desktop_cmd_output(ctx, xdotool, &argv, None, deadline, cancel_rx).await
-            {
-                Ok((true, out)) => {
-                    raw_ids.extend(out.lines().map(ToString::to_string));
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    async fn query_active(
+        &mut self,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Option<String>, DirectInputOutcome> {
+        let active_argv = vec!["getactivewindow".to_string()];
+        match run_linux_desktop_cmd_output(
+            self.ctx,
+            self.xdotool,
+            &active_argv,
+            None,
+            deadline,
+            cancel_rx,
+        )
+        .await
+        {
+            Ok((true, active_out)) => {
+                let trimmed = active_out.trim();
+                if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                    Ok(Some(trimmed.to_string()))
+                } else {
+                    Ok(None)
                 }
-                Ok((false, _)) => {}
+            }
+            Ok((false, _)) => Ok(None),
+            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                Err(DirectInputOutcome::Fatal {
+                    error: code.to_string(),
+                    timed_out,
+                    cancelled,
+                })
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn query_stacking(
+        &mut self,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Vec<i64>, DirectInputOutcome> {
+        let path_var = self.ctx.env.get("PATH").map(|s| s.as_str());
+        if let Some(xprop) = find_in_path_env(path_var, "xprop") {
+            let xprop_argv = vec!["-root".to_string(), "_NET_CLIENT_LIST_STACKING".to_string()];
+            match run_linux_desktop_cmd_output_bounded(
+                self.ctx,
+                &xprop,
+                &xprop_argv,
+                None,
+                64 * 1024,
+                deadline,
+                cancel_rx,
+            )
+            .await
+            {
+                Ok((true, stack_out, false)) => {
+                    return Ok(parse_x11_client_list_stacking(&stack_out));
+                }
+                Ok((true, _, true)) | Ok((false, _, _)) => {}
                 Err((code, timed_out, cancelled)) if timed_out || cancelled => {
                     return Err(DirectInputOutcome::Fatal {
                         error: code.to_string(),
@@ -21955,24 +22045,70 @@ async fn find_linux_x11_window_id(
                 Err(_) => {}
             }
         }
-        let ids = dedup_linux_x11_window_ids(raw_ids);
-        if let Some(hit) = resolve_linux_x11_window_from_candidates(
-            ctx,
-            xdotool,
-            &ids,
-            &mut cached_active,
-            &mut cached_stacking,
-            deadline,
-            cancel_rx,
+        Ok(Vec::new())
+    }
+
+    fn scan_pids(
+        &mut self,
+        app: &str,
+        deadline: Instant,
+        cancel_rx: &watch::Receiver<u64>,
+    ) -> Result<Vec<u32>, DirectInputOutcome> {
+        collect_matching_linux_pids_from_proc(
+            Path::new("/proc"),
+            app,
+            self.expected_uid,
+            LINUX_PROC_MATCH_MAX_PIDS,
+            LINUX_PROC_SCAN_MAX_ENTRIES,
+            Some(deadline),
+            || cancel_rx.has_changed().unwrap_or(false),
         )
-        .await?
+    }
+
+    async fn search_pid(
+        &mut self,
+        pid: u32,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Vec<String>, DirectInputOutcome> {
+        let argv = vec![
+            "search".to_string(),
+            "--onlyvisible".to_string(),
+            "--pid".to_string(),
+            pid.to_string(),
+        ];
+        match run_linux_desktop_cmd_output(self.ctx, self.xdotool, &argv, None, deadline, cancel_rx)
+            .await
         {
-            return Ok(hit);
+            Ok((true, out)) => Ok(out.lines().map(ToString::to_string).collect()),
+            Ok((false, _)) => Ok(Vec::new()),
+            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                Err(DirectInputOutcome::Fatal {
+                    error: code.to_string(),
+                    timed_out,
+                    cancelled,
+                })
+            }
+            Err(_) => Ok(Vec::new()),
         }
     }
-    Err(DirectInputOutcome::Fallback(
-        "linux_window_origin_unavailable".to_string(),
-    ))
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn find_linux_x11_window_id(
+    ctx: &LinuxDesktopContext,
+    xdotool: &Path,
+    app: &str,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<String, DirectInputOutcome> {
+    let mut ops = LiveLinuxX11WindowOps {
+        ctx,
+        xdotool,
+        pattern: format!("^{}$", xdotool_escape_regex(app)),
+        expected_uid: ctx.user.as_ref().map(|u| u.uid),
+    };
+    find_linux_x11_window_id_with(app, deadline, cancel_rx, &mut ops).await
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -44899,6 +45035,69 @@ done
         let strip_pos = proc_body.find("GetFileNameWithoutExtension($fileName)").unwrap();
         let title_pos = proc_body.find("$_.MainWindowTitle -like").unwrap();
         assert!(exact_pos < strip_pos && strip_pos < title_pos);
+        // When pwsh/powershell is installed, execute the REAL extracted $resolveTargetProcess block
+        // against mocked soffice/soffice.bin, notepad.exe, full-path, title, and foreground multi-window fixtures.
+        let pwsh_bin = ["pwsh", "powershell"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .arg("-Version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
+        if let Some(bin) = pwsh_bin {
+            let ps_harness = format!(
+                r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+public static class ImcodesWinFastInput {{
+  public static long Fg = 0;
+  public static long FgRoot = 0;
+  public static IntPtr GetForegroundWindow() {{ return new IntPtr(Fg); }}
+  public static IntPtr GetAncestor(IntPtr h, uint f) {{ return new IntPtr(FgRoot); }}
+}}
+'@
+function Get-Process {{
+  return @(
+    [pscustomobject]@{{ ProcessName = 'soffice'; MainWindowHandle = [IntPtr]111; MainWindowTitle = 'Launcher' }},
+    [pscustomobject]@{{ ProcessName = 'soffice.bin'; MainWindowHandle = [IntPtr]222; MainWindowTitle = '未命名 1 — LibreOffice Calc' }},
+    [pscustomobject]@{{ ProcessName = 'notepad'; MainWindowHandle = [IntPtr]333; MainWindowTitle = 'Untitled - Notepad' }},
+    [pscustomobject]@{{ ProcessName = 'calc.exe'; MainWindowHandle = [IntPtr]444; MainWindowTitle = 'CalcDotExe' }},
+    [pscustomobject]@{{ ProcessName = 'multi'; MainWindowHandle = [IntPtr]555; MainWindowTitle = 'Multi 1' }},
+    [pscustomobject]@{{ ProcessName = 'multi'; MainWindowHandle = [IntPtr]666; MainWindowTitle = 'Multi 2' }}
+  )
+}}
+{proc_def}
+function Assert-Handle($app, $expected) {{
+  $p = & $resolveTargetProcess $app
+  $got = if ($null -eq $p) {{ 0 }} else {{ $p.MainWindowHandle.ToInt64() }}
+  if ($got -ne $expected) {{ throw "app=$app expected=$expected got=$got" }}
+}}
+Assert-Handle 'soffice.bin' 222
+Assert-Handle 'C:\Program Files\LibreOffice\program\soffice.bin' 222
+Assert-Handle 'soffice' 111
+Assert-Handle 'notepad.exe' 333
+Assert-Handle 'C:\Windows\System32\notepad.exe' 333
+Assert-Handle 'notepad' 333
+Assert-Handle 'LibreOffice Calc' 222
+Assert-Handle 'calc.exe' 444
+[ImcodesWinFastInput]::Fg = 999
+[ImcodesWinFastInput]::FgRoot = 666
+Assert-Handle 'multi' 666
+Write-Output 'WIN_RESOLVE_OK'
+"#,
+                proc_def = &script[proc_start..=proc_end + 1]
+            );
+            let out = std::process::Command::new(bin)
+                .args(["-NoProfile", "-Command", &ps_harness])
+                .output()
+                .expect("run pwsh harness");
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("WIN_RESOLVE_OK"),
+                "pwsh $resolveTargetProcess failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         let uia_start = script.find("if ([string]$payload.action -eq 'uiaTree')").unwrap();
         let uia_end = script[uia_start..].find("if ([string]$payload.action -eq 'uiaElementAction')").unwrap() + uia_start;
         assert!(
@@ -45617,13 +45816,17 @@ SCREEN=0
             16,
             4096,
             Some(Instant::now() + Duration::from_secs(5)),
-        );
+            || false,
+        )
+        .unwrap();
         found.sort_unstable();
         assert_eq!(found, vec![1001, 1002]);
         // max_pids cap is strictly enforced.
-        let capped = collect_matching_linux_pids_from_proc(&fake_proc, "soffice", None, 1, 4096, None);
+        let capped =
+            collect_matching_linux_pids_from_proc(&fake_proc, "soffice", None, 1, 4096, None, || false)
+                .unwrap();
         assert_eq!(capped.len(), 1);
-        // Expired deadline returns empty immediately.
+        // Expired deadline returns Fatal(deadline_exceeded), NEVER Ok(empty).
         let expired = collect_matching_linux_pids_from_proc(
             &fake_proc,
             "soffice",
@@ -45631,10 +45834,43 @@ SCREEN=0
             16,
             4096,
             Some(Instant::now() - Duration::from_millis(1)),
+            || false,
         );
-        assert!(expired.is_empty());
-        // Invalid app containing '/' returns empty.
-        assert!(collect_matching_linux_pids_from_proc(&fake_proc, "foo/bar", None, 16, 4096, None).is_empty());
+        assert_eq!(
+            expired,
+            Err(DirectInputOutcome::Fatal {
+                error: "deadline_exceeded".to_string(),
+                timed_out: true,
+                cancelled: false,
+            })
+        );
+        // Mid-scan cancellation returns Fatal(authority_revoked), even if 0 PIDs matched.
+        let mut cancel_after = 0usize;
+        let cancelled = collect_matching_linux_pids_from_proc(
+            &fake_proc,
+            "nonexistent_app",
+            None,
+            16,
+            4096,
+            Some(Instant::now() + Duration::from_secs(5)),
+            || {
+                cancel_after += 1;
+                cancel_after >= 2
+            },
+        );
+        assert_eq!(
+            cancelled,
+            Err(DirectInputOutcome::Fatal {
+                error: "authority_revoked".to_string(),
+                timed_out: false,
+                cancelled: true,
+            })
+        );
+        // Invalid app containing '/' returns Ok(empty).
+        assert_eq!(
+            collect_matching_linux_pids_from_proc(&fake_proc, "foo/bar", None, 16, 4096, None, || false),
+            Ok(Vec::new())
+        );
         // UID filtering matches owner and rejects mismatched uid on Unix.
         #[cfg(unix)]
         {
@@ -45646,7 +45882,9 @@ SCREEN=0
                 16,
                 4096,
                 None,
-            );
+                || false,
+            )
+            .unwrap();
             same_uid.sort_unstable();
             assert_eq!(same_uid, vec![1001, 1002]);
             let wrong_uid = cur_uid.wrapping_add(1);
@@ -45657,10 +45895,214 @@ SCREEN=0
                 16,
                 4096,
                 None,
-            );
+                || false,
+            )
+            .unwrap();
             assert!(none_uid.is_empty());
         }
         let _ = std::fs::remove_dir_all(&fake_proc);
+
+        // Orchestration tests exercising real find_linux_x11_window_id_with via FakeOps:
+        struct FakeLinuxX11Ops {
+            classname_ids: Vec<String>,
+            class_ids: Vec<String>,
+            name_ids: Vec<String>,
+            active: Option<String>,
+            stacking: Vec<i64>,
+            scan_result: Result<Vec<u32>, DirectInputOutcome>,
+            cancel_on_scan: Option<watch::Sender<u64>>,
+            cancel_sent: bool,
+            pid_windows: HashMap<u32, Vec<String>>,
+            scan_calls: usize,
+            pid_queries: Vec<u32>,
+        }
+        impl LinuxX11WindowOps for FakeLinuxX11Ops {
+            async fn search_flag(
+                &mut self,
+                flag: &str,
+                _dl: Instant,
+                _crx: &mut watch::Receiver<u64>,
+            ) -> Result<Vec<String>, DirectInputOutcome> {
+                Ok(match flag {
+                    "--classname" => self.classname_ids.clone(),
+                    "--class" => self.class_ids.clone(),
+                    "--name" => self.name_ids.clone(),
+                    _ => Vec::new(),
+                })
+            }
+            async fn query_active(
+                &mut self,
+                _dl: Instant,
+                _crx: &mut watch::Receiver<u64>,
+            ) -> Result<Option<String>, DirectInputOutcome> {
+                Ok(self.active.clone())
+            }
+            async fn query_stacking(
+                &mut self,
+                _dl: Instant,
+                _crx: &mut watch::Receiver<u64>,
+            ) -> Result<Vec<i64>, DirectInputOutcome> {
+                Ok(self.stacking.clone())
+            }
+            fn scan_pids(
+                &mut self,
+                _app: &str,
+                _dl: Instant,
+                _crx: &watch::Receiver<u64>,
+            ) -> Result<Vec<u32>, DirectInputOutcome> {
+                self.scan_calls += 1;
+                if !self.cancel_sent {
+                    if let Some(tx) = self.cancel_on_scan.as_ref() {
+                        let _ = tx.send(1);
+                        self.cancel_sent = true;
+                    }
+                }
+                self.scan_result.clone()
+            }
+            async fn search_pid(
+                &mut self,
+                pid: u32,
+                _dl: Instant,
+                _crx: &mut watch::Receiver<u64>,
+            ) -> Result<Vec<String>, DirectInputOutcome> {
+                self.pid_queries.push(pid);
+                Ok(self.pid_windows.get(&pid).cloned().unwrap_or_default())
+            }
+        }
+
+        let ok_dl = Instant::now() + Duration::from_secs(5);
+        // 1. Fast X11 hit skips /proc scan completely.
+        {
+            let (_tx, mut rx) = watch::channel(0u64);
+            let mut ops = FakeLinuxX11Ops {
+                classname_ids: vec!["501".into()],
+                class_ids: Vec::new(),
+                name_ids: Vec::new(),
+                active: None,
+                stacking: Vec::new(),
+                scan_result: Ok(vec![1638506]),
+                cancel_on_scan: None,
+                cancel_sent: false,
+                pid_windows: HashMap::new(),
+                scan_calls: 0,
+                pid_queries: Vec::new(),
+            };
+            let hit = find_linux_x11_window_id_with("libreoffice", ok_dl, &mut rx, &mut ops)
+                .await
+                .unwrap();
+            assert_eq!(hit, "501");
+            assert_eq!(ops.scan_calls, 0);
+        }
+        // 2. Ambiguous X11 candidates (no active/stacking hit) MUST NOT fall back to /proc scan!
+        {
+            let (_tx, mut rx) = watch::channel(0u64);
+            let mut pid_windows = HashMap::new();
+            pid_windows.insert(1638506, vec!["999".into()]);
+            let mut ops = FakeLinuxX11Ops {
+                classname_ids: Vec::new(),
+                class_ids: vec!["601".into(), "602".into()],
+                name_ids: Vec::new(),
+                active: None,
+                stacking: Vec::new(),
+                scan_result: Ok(vec![1638506]),
+                cancel_on_scan: None,
+                cancel_sent: false,
+                pid_windows,
+                scan_calls: 0,
+                pid_queries: Vec::new(),
+            };
+            let res = find_linux_x11_window_id_with("soffice", ok_dl, &mut rx, &mut ops).await;
+            assert_eq!(
+                res,
+                Err(DirectInputOutcome::Fallback(
+                    "linux_window_origin_unavailable".to_string()
+                ))
+            );
+            assert_eq!(ops.scan_calls, 0, "ambiguous X11 match must never scan /proc");
+        }
+        // 3. All 3 X11 searches empty -> scans /proc, queries --pid, deduplicates, picks stacking winner.
+        {
+            let (_tx, mut rx) = watch::channel(0u64);
+            let mut pid_windows = HashMap::new();
+            pid_windows.insert(1001, vec!["701".into(), "702".into()]);
+            pid_windows.insert(1002, vec!["702".into()]);
+            let mut ops = FakeLinuxX11Ops {
+                classname_ids: Vec::new(),
+                class_ids: Vec::new(),
+                name_ids: Vec::new(),
+                active: None,
+                stacking: vec![701, 702],
+                scan_result: Ok(vec![1001, 1002]),
+                cancel_on_scan: None,
+                cancel_sent: false,
+                pid_windows,
+                scan_calls: 0,
+                pid_queries: Vec::new(),
+            };
+            let hit = find_linux_x11_window_id_with("soffice", ok_dl, &mut rx, &mut ops)
+                .await
+                .unwrap();
+            assert_eq!(hit, "702");
+            assert_eq!(ops.scan_calls, 1);
+            assert_eq!(ops.pid_queries, vec![1001, 1002]);
+        }
+        // 4. Cancel during /proc scan returns Fatal(authority_revoked) with 0 --pid queries.
+        {
+            let (tx, mut rx) = watch::channel(0u64);
+            let mut pid_windows = HashMap::new();
+            pid_windows.insert(1001, vec!["801".into()]);
+            let mut ops = FakeLinuxX11Ops {
+                classname_ids: Vec::new(),
+                class_ids: Vec::new(),
+                name_ids: Vec::new(),
+                active: None,
+                stacking: Vec::new(),
+                scan_result: Ok(vec![]),
+                cancel_on_scan: Some(tx),
+                cancel_sent: false,
+                pid_windows,
+                scan_calls: 0,
+                pid_queries: Vec::new(),
+            };
+            let res = find_linux_x11_window_id_with("soffice", ok_dl, &mut rx, &mut ops).await;
+            assert_eq!(
+                res,
+                Err(DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                })
+            );
+            assert_eq!(ops.pid_queries.len(), 0);
+        }
+        // 5. Empty scan where deadline expired returns Fatal(deadline_exceeded), NEVER Fallback.
+        {
+            let (_tx, mut rx) = watch::channel(0u64);
+            let expired_dl = Instant::now() - Duration::from_millis(5);
+            let mut ops = FakeLinuxX11Ops {
+                classname_ids: Vec::new(),
+                class_ids: Vec::new(),
+                name_ids: Vec::new(),
+                active: None,
+                stacking: Vec::new(),
+                scan_result: Ok(vec![]),
+                cancel_on_scan: None,
+                cancel_sent: false,
+                pid_windows: HashMap::new(),
+                scan_calls: 0,
+                pid_queries: Vec::new(),
+            };
+            let res = find_linux_x11_window_id_with("soffice", expired_dl, &mut rx, &mut ops).await;
+            assert_eq!(
+                res,
+                Err(DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                })
+            );
+            assert_eq!(ops.pid_queries.len(), 0);
+        }
 
         // Linux pre-dispatch occlusion/bounds/activate rejections fail closed; tool/spawn issues stay Fallback.
         for code in [
