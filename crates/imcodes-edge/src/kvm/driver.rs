@@ -196,18 +196,18 @@ try:
     colset = set(cols)
     raw = None
     if "key" in colset and "value" in colset:
-        row = conn.execute(f"SELECT {atx_proj('value', '$')} FROM config WHERE key = 'atx' LIMIT 1").fetchone()
+        row = conn.execute(f"SELECT {atx_proj('value', '$')} FROM config WHERE key = 'atx' AND json_type(value, '$') = 'object' LIMIT 1").fetchone()
         raw = row[0] if row else None
     elif "name" in colset and "value" in colset:
-        row = conn.execute(f"SELECT {atx_proj('value', '$')} FROM config WHERE name = 'atx' LIMIT 1").fetchone()
+        row = conn.execute(f"SELECT {atx_proj('value', '$')} FROM config WHERE name = 'atx' AND json_type(value, '$') = 'object' LIMIT 1").fetchone()
         raw = row[0] if row else None
     elif "atx" in colset:
-        row = conn.execute(f"SELECT {atx_proj('atx', '$')} FROM config LIMIT 1").fetchone()
+        row = conn.execute(f"SELECT {atx_proj('atx', '$')} FROM config WHERE json_type(atx, '$') = 'object' LIMIT 1").fetchone()
         raw = row[0] if row else None
     else:
         for candidate in ("data", "config", "value"):
             if candidate in colset:
-                row = conn.execute(f"SELECT {atx_proj(candidate, '$.atx')} FROM config LIMIT 1").fetchone()
+                row = conn.execute(f"SELECT {atx_proj(candidate, '$.atx')} FROM config WHERE json_type({candidate}, '$.atx') = 'object' LIMIT 1").fetchone()
                 if row and row[0]:
                     raw = row[0]
                     break
@@ -254,7 +254,7 @@ finally:
             'pin', CASE json_type(value, '$.hdd.pin') WHEN 'integer' THEN json_extract(value, '$.hdd.pin') END,\
             'active_level', CASE json_type(value, '$.hdd.active_level') WHEN 'text' THEN json_extract(value, '$.hdd.active_level') END\
         )\
-    ) FROM config WHERE key = 'atx' LIMIT 1;";
+    ) FROM config WHERE key = 'atx' AND json_type(value, '$') = 'object' LIMIT 1;";
     let mut sql_cmd = std::process::Command::new("sqlite3");
     sql_cmd.args(["-readonly", db_arg, SQL_KV_PROJECTION]);
     let raw = run_command_bounded_stdout(sql_cmd, ONEKVM_ATX_QUERY_TIMEOUT, ONEKVM_ATX_MAX_JSON_BYTES)?;

@@ -15256,6 +15256,8 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
     std::fs::create_dir_all(&dir).unwrap();
     let kv_db = dir.join("kv.db");
     let blob_db = dir.join("blob.db");
+    let multi_col_blob_db = dir.join("multi_col_blob.db");
+    let multi_col_disabled_db = dir.join("multi_col_disabled.db");
     let create_script = r#"
 import json, sqlite3, sys
 atx = {
@@ -15287,14 +15289,33 @@ c2 = sqlite3.connect(sys.argv[2])
 c2.execute("CREATE TABLE config (data TEXT)")
 c2.execute("INSERT INTO config VALUES (?)", (json.dumps({"atx": atx, "api_tokens": ["DO_NOT_LEAK_BLOB_TOKEN"]}),))
 c2.commit(); c2.close()
+c3 = sqlite3.connect(sys.argv[3])
+c3.execute("CREATE TABLE config (data TEXT, config TEXT)")
+c3.execute("INSERT INTO config VALUES (?, ?)", (json.dumps({"api_tokens": ["DO_NOT_LEAK_DATA_COL_TOKEN"]}), json.dumps({"atx": atx, "users": ["DO_NOT_LEAK_CONFIG_COL_USER"]})))
+c3.commit(); c3.close()
+c4 = sqlite3.connect(sys.argv[4])
+c4.execute("CREATE TABLE config (data TEXT, config TEXT)")
+c4.execute("INSERT INTO config VALUES (?, ?)", (json.dumps({"atx": {"enabled": False, "driver": "gpio"}, "api_tokens": ["DO_NOT_LEAK_DATA_COL_TOKEN"]}), json.dumps({"atx": atx})))
+c4.commit(); c4.close()
 "#;
     let status = std::process::Command::new("python3")
-        .args(["-c", create_script, kv_db.to_str().unwrap(), blob_db.to_str().unwrap()])
+        .args([
+            "-c",
+            create_script,
+            kv_db.to_str().unwrap(),
+            blob_db.to_str().unwrap(),
+            multi_col_blob_db.to_str().unwrap(),
+            multi_col_disabled_db.to_str().unwrap(),
+        ])
         .status()
         .expect("python3 available to create temp sqlite fixtures");
     assert!(status.success());
 
-    for (label, db_path) in [("kv", &kv_db), ("blob", &blob_db)] {
+    for (label, db_path) in [
+        ("kv", &kv_db),
+        ("blob", &blob_db),
+        ("multi_col_blob", &multi_col_blob_db),
+    ] {
         let raw = query_onekvm_atx_raw_json_from_db(db_path).expect("raw projection query");
         for forbidden in [
             "DO_NOT_LEAK_NESTED_ATX_SECRET",
@@ -15302,6 +15323,8 @@ c2.commit(); c2.close()
             "DO_NOT_LEAK_OBJ_SECRET",
             "DO_NOT_LEAK_KV_USER",
             "DO_NOT_LEAK_BLOB_TOKEN",
+            "DO_NOT_LEAK_DATA_COL_TOKEN",
+            "DO_NOT_LEAK_CONFIG_COL_USER",
             "api_tokens",
             "users",
         ] {
@@ -15314,6 +15337,12 @@ c2.commit(); c2.close()
         assert_eq!(parsed_db.power.as_deref(), Some("gpiochip:/dev/gpiochip1:7:low"));
         assert_eq!(parsed_db.reset, None);
     }
+
+    // Explicit disabled ATX object in earlier candidate column preserves precedence (does not fall through).
+    let disabled_raw =
+        query_onekvm_atx_raw_json_from_db(&multi_col_disabled_db).expect("disabled atx object returned");
+    assert!(!disabled_raw.contains("DO_NOT_LEAK_DATA_COL_TOKEN"));
+    assert!(read_onekvm_atx_config_from_db(&multi_col_disabled_db).is_none());
 
     // Auto-discovery populates when explicit fields are all unset.
     let auto_cfg = KvmConfig::load_with_onekvm_db_paths(Some(&dir), std::slice::from_ref(&kv_db));
