@@ -197,6 +197,13 @@ const DEFAULT_THRESHOLDS: MaterializationThresholds = {
 const MAX_SDK_RETRY_ATTEMPTS = 3;
 const MAX_SKILL_REVIEW_EVIDENCE_TARGETS = 256;
 export const DEFAULT_MATERIALIZATION_INSTANCE_ID = `${process.pid}:${randomUUID()}`;
+const startupRecoveredInstanceIds = new Set<string>();
+
+/** Record that startup orphan-claim recovery succeeded for `instanceId`. */
+export function markOrphanedClaimsRecoveredForInstance(instanceId: string): void {
+  const trimmed = instanceId.trim();
+  if (trimmed.length > 0) startupRecoveredInstanceIds.add(trimmed);
+}
 
 export class MaterializationCoordinator {
   readonly thresholds: MaterializationThresholds;
@@ -217,6 +224,7 @@ export class MaterializationCoordinator {
   private readonly _sourceServerId?: string;
   private readonly _bucketWindowMs: number;
   private readonly _instanceId: string;
+  private orphanedClaimsRecovered = false;
   private readonly skillReviewEvidenceByTarget = new Map<string, SkillReviewTriggerEvidence>();
   private readonly pausedClaimedJobs = new Map<string, string>();
 
@@ -408,6 +416,22 @@ export class MaterializationCoordinator {
     return { replicationQueued: false, disabled: true };
   }
 
+  private async ensureOrphanedClaimsRecovered(): Promise<boolean> {
+    if (this.orphanedClaimsRecovered || startupRecoveredInstanceIds.has(this._instanceId)) return true;
+    if (!isMemoryDaemonEnabled()) return false;
+    try {
+      await getContextStoreClient().run<number>(
+        'releaseOrphanedRunningContextJobs',
+        [[this._instanceId], Date.now()],
+      );
+      this.orphanedClaimsRecovered = true;
+      return true;
+    } catch {
+      // Leave unrecovered so the next enabled poll retries automatically.
+      return false;
+    }
+  }
+
   private async releasePausedClaimedJobs(now = Date.now()): Promise<void> {
     if (this.pausedClaimedJobs.size === 0 || !isMemoryDaemonEnabled()) return;
     const client = getContextStoreClient();
@@ -446,7 +470,8 @@ export class MaterializationCoordinator {
     );
     if (!isMemoryDaemonEnabled() || isCancelled?.()) return { replicationQueued: false, disabled: true };
     const claimOwner = `${this._instanceId}:${randomUUID()}`;
-    const claimed = await client.run<boolean>('claimContextJob', [job.id, now, claimOwner]);
+    // Always stamp lease `updated_at` with wall-clock claim time (never historical event `now`).
+    const claimed = await client.run<boolean>('claimContextJob', [job.id, Date.now(), claimOwner]);
     if (!claimed) {
       // Another overlapping poll pass already owns this exact job. Returning
       // before the staged-event read is essential: compressor inputs capture
@@ -457,7 +482,7 @@ export class MaterializationCoordinator {
     options?.onClaimed?.(job.id, claimOwner);
     if (!isMemoryDaemonEnabled() || isCancelled?.()) {
       return isCancelled?.()
-        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
         : this.pauseClaimedMaterializationJob(job.id, claimOwner);
     }
     // Heavy reads run in the worker when warm (staged events can be large), off
@@ -467,7 +492,7 @@ export class MaterializationCoordinator {
     );
     if (!isMemoryDaemonEnabled() || isCancelled?.()) {
       return isCancelled?.()
-        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
         : this.pauseClaimedMaterializationJob(job.id, claimOwner);
     }
     // Only memory-eligible events are used for summary generation.
@@ -511,7 +536,7 @@ export class MaterializationCoordinator {
     );
     if (!isMemoryDaemonEnabled() || isCancelled?.()) {
       return isCancelled?.()
-        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
         : this.pauseClaimedMaterializationJob(job.id, claimOwner);
     }
     const hadPreviousSummary = previousProjections.length > 0;
@@ -627,7 +652,7 @@ export class MaterializationCoordinator {
 
     if (!isMemoryDaemonEnabled() || isCancelled?.()) {
       return isCancelled?.()
-        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
         : this.pauseClaimedMaterializationJob(job.id, claimOwner);
     }
 
@@ -768,7 +793,7 @@ export class MaterializationCoordinator {
     const priorFailures = await client.run<number>('countConsecutiveFailedJobs', [target]);
     if (!isMemoryDaemonEnabled() || isCancelled?.()) {
       return isCancelled?.()
-        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
         : this.pauseClaimedMaterializationJob(job.id, claimOwner);
     }
     const sdkFailed = !compression.fromSdk;
@@ -884,7 +909,7 @@ export class MaterializationCoordinator {
     );
     if (!isMemoryDaemonEnabled() || isCancelled?.()) {
       return isCancelled?.()
-        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
         : this.pauseClaimedMaterializationJob(job.id, claimOwner);
     }
 
@@ -969,6 +994,8 @@ export class MaterializationCoordinator {
   async scheduleDueTargets(now = Date.now()): Promise<ContextJobRecord[]> {
     if (!isMemoryDaemonEnabled()) return [];
     await this.releasePausedClaimedJobs(now);
+    if (!isMemoryDaemonEnabled()) return [];
+    await this.ensureOrphanedClaimsRecovered();
     if (!isMemoryDaemonEnabled()) return [];
     const client = getContextStoreClient();
     // Best-effort archive prune (a prune failure must never block scheduling).

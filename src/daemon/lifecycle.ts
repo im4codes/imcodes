@@ -1070,12 +1070,16 @@ export async function startup(): Promise<DaemonContext> {
   void (async () => {
     if (useContextStoreWorker) await getContextStoreClient().whenReady();
     if (isMemoryDaemonEnabled()) {
-      const { DEFAULT_MATERIALIZATION_INSTANCE_ID } = await import('../context/materialization-coordinator.js');
-      const released = await getContextStoreClient()
-        .run<number>('releaseOrphanedRunningContextJobs', [[DEFAULT_MATERIALIZATION_INSTANCE_ID], Date.now()])
-        .catch(() => 0);
-      if (released > 0) {
-        logger.info({ released }, 'Released orphaned materialization job claims from prior daemon instance');
+      const { DEFAULT_MATERIALIZATION_INSTANCE_ID, markOrphanedClaimsRecoveredForInstance } = await import('../context/materialization-coordinator.js');
+      try {
+        const released = await getContextStoreClient()
+          .run<number>('releaseOrphanedRunningContextJobs', [[DEFAULT_MATERIALIZATION_INSTANCE_ID], Date.now()]);
+        markOrphanedClaimsRecoveredForInstance(DEFAULT_MATERIALIZATION_INSTANCE_ID);
+        if (released > 0) {
+          logger.info({ released }, 'Released orphaned materialization job claims from prior daemon instance');
+        }
+      } catch (err) {
+        logger.warn({ err }, 'Startup orphan materialization claim recovery failed — will retry on next enabled poll');
       }
     }
     const loaded = await loadMemoryShortRefsFromStore();

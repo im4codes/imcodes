@@ -965,6 +965,7 @@ function ensureDb(): DatabaseSyncInstance {
       now: Date.now(),
       pollutedScanLimit: 256,
       dirtyReferenceScanLimit: 256,
+      onlyUnownedStaleRunning: true,
     });
     materializationRepairRanForPath = dbPath;
   }
@@ -1892,6 +1893,8 @@ export interface MaterializationRepairOptions {
   activeClaimOwnerPrefixes?: readonly string[];
   /** Reset owner-stamped running jobs not matching active prefixes back to `pending` (daemon startup only). */
   releaseClaimedOnOpen?: boolean;
+  /** When true, time-based stale-running cleanup only resets legacy unowned (`claim_owner IS NULL`) rows. */
+  onlyUnownedStaleRunning?: boolean;
 }
 
 export interface MaterializationRepairStats {
@@ -1968,6 +1971,9 @@ function repairMaterializationStateForDb(
     'updated_at < ?',
   ];
   const staleParams: Array<string | number> = [now, staleCutoff];
+  if (options.onlyUnownedStaleRunning) {
+    staleConditions.push('claim_owner IS NULL');
+  }
   if (options.activeClaimOwner) {
     staleConditions.push('(claim_owner IS NULL OR claim_owner <> ?)');
     staleParams.push(options.activeClaimOwner);

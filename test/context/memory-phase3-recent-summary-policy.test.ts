@@ -15,6 +15,7 @@ import { MaterializationCoordinator } from '../../src/context/materialization-co
 import { LiveContextIngestion, registerActiveLiveContextIngestion } from '../../src/context/live-context-ingestion.js';
 import { closeSingleSession } from '../../src/agent/session-close.js';
 import { setContextModelRuntimeConfig } from '../../src/context/context-model-config.js';
+import { setMemoryDaemonEnabled } from '../../src/store/memory-daemon-switch.js';
 import {
   replicatePendingProcessedContext,
   replicateProcessedProjectionDirect,
@@ -23,6 +24,7 @@ import {
 } from '../../src/context/processed-context-replication.js';
 import {
   archiveMemory,
+  addPendingForceFlushTargets,
   claimContextJob,
   commitMaterialization,
   countStagedTokens,
@@ -1373,5 +1375,175 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
     expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tStaged.sessionName })).toHaveLength(1);
     expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: retrySession.name })).toHaveLength(1);
     expect(listPendingForceFlushTargets()).toEqual([]);
+  });
+
+  it('R4-P0-1: preserves active historical backfill claim across worker DB reopen and stamps wall-clock lease updated_at', async () => {
+    const wallNow = Date.now();
+    const oldEventTs = wallNow - 15 * 60_000;
+    const histSession: SessionRecord = {
+      name: 'deck_cd_r4_hist',
+      projectName: 'cd',
+      role: 'w1',
+      agentType: 'claude-code',
+      runtimeType: 'transport',
+      projectDir: '/tmp/cd',
+      state: 'idle',
+      restarts: 0,
+      createdAt: oldEventTs,
+      updatedAt: oldEventTs,
+    };
+    const liveTarget: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_r4_live' };
+    let histCalls = 0;
+    let liveCalls = 0;
+    let releaseHist!: () => void;
+    let releaseLive!: () => void;
+    let startedHist!: () => void;
+    let startedLive!: () => void;
+    const histGate = new Promise<void>((r) => { releaseHist = r; });
+    const liveGate = new Promise<void>((r) => { releaseLive = r; });
+    const histStarted = new Promise<void>((r) => { startedHist = r; });
+    const liveStarted = new Promise<void>((r) => { startedLive = r; });
+
+    const ingestion = new LiveContextIngestion({
+      sessionLookup: (name) => (name === histSession.name ? histSession : undefined),
+      resolveBootstrap: async () => ({ namespace, diagnostics: [] }),
+      sourceServerId: 'srv-r4-p1',
+      instanceId: 'inst-r4-live',
+      thresholds: { minEventCount: 1, minIntervalMs: 0 },
+      compressor: async (input) => {
+        if (input.watchdogSessionName === histSession.name) {
+          histCalls += 1;
+          startedHist();
+          await histGate;
+        } else {
+          liveCalls += 1;
+          startedLive();
+          await liveGate;
+        }
+        return {
+          summary: `## Done\n${input.watchdogSessionName}`,
+          model: 'm',
+          backend: 'b',
+          usedBackup: false,
+          fromSdk: true,
+          inputTokens: 10,
+          outputTokens: 10,
+          targetTokens: 50,
+          durationMs: 1,
+        };
+      },
+    });
+
+    const histRun = ingestion.backfillSessionFromEvents(histSession.name, [
+      {
+        sessionId: histSession.name,
+        eventId: 'evt-r4-hist-1',
+        type: 'user.message',
+        ts: oldEventTs,
+        seq: 1,
+        epoch: 1,
+        payload: { text: '15m old backfill message' },
+      },
+    ]);
+    await ingestion.coordinator.ingestEvent({
+      id: 'evt-r4-live-1',
+      target: liveTarget,
+      eventType: 'assistant.text',
+      content: 'current live event',
+      createdAt: wallNow,
+    });
+    const liveRun = ingestion.coordinator.materializeTarget(liveTarget, 'manual', wallNow);
+    await Promise.all([histStarted, liveStarted]);
+
+    // Check claim updated_at is wall-clock, not 15m-old event timestamp.
+    const dbCheck = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    const histRow = dbCheck.prepare('SELECT status, claim_owner, updated_at FROM context_jobs WHERE session_name = ?').get(histSession.name) as { status: string; claim_owner: string | null; updated_at: number };
+    expect(histRow.status).toBe('running');
+    expect(histRow.claim_owner?.startsWith('inst-r4-live:')).toBe(true);
+    expect(histRow.updated_at).toBeGreaterThanOrEqual(wallNow - 5_000);
+    dbCheck.close();
+
+    // Simulate worker reopen while BOTH historical backfill and live job are active.
+    resetContextStoreClientForTests();
+    resetContextStoreForTests();
+    expect(getContextMeta('__context_store_worker_warmup__')).toBeUndefined();
+
+    // Neither job should be reset; follow-up scheduleDueTargets must NOT double-compress.
+    const dbAfter = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    const statuses = dbAfter.prepare('SELECT session_name, status FROM context_jobs ORDER BY session_name').all() as Array<{ session_name: string; status: string }>;
+    dbAfter.close();
+    expect(statuses).toEqual([
+      { session_name: histSession.name, status: 'running' },
+      { session_name: liveTarget.sessionName, status: 'running' },
+    ]);
+    const dueAfter = await ingestion.coordinator.scheduleDueTargets(wallNow + 100);
+    for (const job of dueAfter) {
+      await ingestion.coordinator.materializeTarget(job.target, job.trigger, wallNow + 100);
+    }
+    expect(histCalls).toBe(1);
+    expect(liveCalls).toBe(1);
+
+    releaseHist();
+    releaseLive();
+    await Promise.all([histRun, liveRun]);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: histSession.name })).toHaveLength(1);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: liveTarget.sessionName })).toHaveLength(1);
+  });
+
+  it('R4-P0-2: retries dead-instance orphan claim recovery on first enabled poll after disabled startup or RPC failure', async () => {
+    const t0 = Date.now();
+    const tOrphan: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_r4_orphan' };
+    const event = await enqueueContextJob(tOrphan, 'materialize_session', 'manual', t0);
+    const coordSeed = new MaterializationCoordinator({ sourceServerId: 'srv-r4-p2', instanceId: 'inst-dead-seed' });
+    await coordSeed.ingestEvent({ id: 'evt-r4p2-1', target: tOrphan, eventType: 'assistant.text', content: 'orphan short turn', createdAt: t0 });
+    expect(claimContextJob(event.id, t0, 'inst-dead-seed:att1')).toBe(true);
+    addPendingForceFlushTargets([serializeContextTarget(tOrphan)]);
+
+    // Simulate disabled startup & DB reopen (startup recovery skipped).
+    resetContextStoreClientForTests();
+    resetContextStoreForTests();
+    setMemoryDaemonEnabled(false);
+    try {
+      const ingestion = new LiveContextIngestion({
+        sessionLookup: () => undefined,
+        resolveBootstrap: async () => ({ namespace, diagnostics: [] }),
+        sourceServerId: 'srv-r4-p2',
+        instanceId: 'inst-r4-recovered',
+        compressor: makeOkCompressor('## Done\nrecovered after disabled boot'),
+      });
+      await ingestion.flushDueTargets(t0 + 5_000);
+      expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tOrphan.sessionName })).toHaveLength(0);
+
+      // Re-enable memory, but fail the FIRST recovery RPC so retry is required.
+      setMemoryDaemonEnabled(true);
+      const client = getContextStoreClient();
+      const realRun = client.run.bind(client);
+      let recoveryCalls = 0;
+      const runSpy = vi.spyOn(client, 'run').mockImplementation((op, args, opts) => {
+        if (op === 'releaseOrphanedRunningContextJobs') {
+          recoveryCalls += 1;
+          if (recoveryCalls === 1) return Promise.reject(new Error('transient worker error'));
+        }
+        return realRun(op, args, opts);
+      });
+
+      await ingestion.flushDueTargets(t0 + 6_000);
+      expect(recoveryCalls).toBe(1);
+      expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tOrphan.sessionName })).toHaveLength(0);
+
+      // Next enabled poll retries, succeeds, recovers exactly once, and clears marker.
+      await ingestion.flushDueTargets(t0 + 7_000);
+      expect(recoveryCalls).toBe(2);
+      expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tOrphan.sessionName })).toHaveLength(1);
+      expect(listPendingForceFlushTargets()).toEqual([]);
+
+      // Subsequent poll MUST NOT repeat recovery RPC (already marked recovered).
+      await ingestion.flushDueTargets(t0 + 750_000);
+      expect(recoveryCalls).toBe(2);
+      expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tOrphan.sessionName })).toHaveLength(1);
+      runSpy.mockRestore();
+    } finally {
+      setMemoryDaemonEnabled(true);
+    }
   });
 });
