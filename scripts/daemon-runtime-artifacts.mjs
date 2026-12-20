@@ -49,6 +49,7 @@ const SHA256_RE = /^[a-f0-9]{64}$/;
 const NODE_VERSION_RE = /^v\d+\.\d+\.\d+$/;
 const ARCHIVE_FORMATS = new Set(['tar.gz', 'zip']);
 const PERMISSION_RETRY_ERRORS = new Set(['EACCES', 'EPERM', 'ENOTEMPTY']);
+export const ARCHIVE_COMMAND_MAX_BUFFER = 64 * 1024 * 1024;
 
 /**
  * Force-remove a directory tree even if Windows `.zip` extraction or tool caches
@@ -1177,8 +1178,9 @@ export function extractArchiveToDir(archivePath, format, destDir, options = {}) 
   const run = options.execFileSyncImpl ?? execFileSync;
   const env = options.env ?? process.env;
   const stdio = options.stdio ?? 'pipe';
+  const maxBuffer = options.maxBuffer ?? ARCHIVE_COMMAND_MAX_BUFFER;
   if (format === 'tar.gz') {
-    run('tar', ['-xzf', archivePath, '-C', destDir], { stdio });
+    run('tar', ['-xzf', archivePath, '-C', destDir], { stdio, maxBuffer });
     return;
   }
   if (format === 'zip') {
@@ -1188,9 +1190,9 @@ export function extractArchiveToDir(archivePath, format, destDir, options = {}) 
         platform,
         scriptPath: options.scriptPath,
       });
-      run(psExe, args, { stdio });
+      run(psExe, args, { stdio, maxBuffer });
     } else {
-      run('unzip', ['-q', archivePath, '-d', destDir], { stdio });
+      run('unzip', ['-q', archivePath, '-d', destDir], { stdio, maxBuffer });
     }
     return;
   }
@@ -1205,10 +1207,12 @@ export function createArchiveFromDir(stageDir, archivePath, format, options = {}
   const run = options.execFileSyncImpl ?? execFileSync;
   const env = options.env ?? process.env;
   const stdio = options.stdio ?? 'pipe';
+  const maxBuffer = options.maxBuffer ?? ARCHIVE_COMMAND_MAX_BUFFER;
   if (format === 'tar.gz') {
     const entries = options.topEntries ?? readdirSync(stageDir).sort();
     run('tar', ['-czf', archivePath, '-C', stageDir, ...entries], {
       stdio,
+      maxBuffer,
       env: { ...env, COPYFILE_DISABLE: '1' },
     });
     return;
@@ -1220,10 +1224,10 @@ export function createArchiveFromDir(stageDir, archivePath, format, options = {}
         platform,
         scriptPath: options.scriptPath,
       });
-      run(psExe, args, { stdio });
+      run(psExe, args, { stdio, maxBuffer });
     } else {
       const entries = options.topEntries ?? readdirSync(stageDir).sort();
-      run('zip', ['-q', '-r', archivePath, ...entries], { cwd: stageDir, stdio });
+      run('zip', ['-q', '-r', archivePath, ...entries], { cwd: stageDir, stdio, maxBuffer });
     }
     return;
   }

@@ -28,6 +28,7 @@ import {
 import { parseNpmCmdShim } from '../../src/agent/transport-paths.js';
 // @ts-expect-error Plain ESM helper under scripts/
 import {
+  ARCHIVE_COMMAND_MAX_BUFFER,
   DAEMON_RUNTIME_FILES_FILENAME,
   DAEMON_RUNTIME_SUPPORTED_TARGETS,
   WINDOWS_ZIP_SCRIPT_PATH,
@@ -2147,5 +2148,73 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
     } finally {
       platformSpy.mockRestore();
     }
+  });
+
+  it('forwards ARCHIVE_COMMAND_MAX_BUFFER (64 MB) and explicit maxBuffer overrides across all archive commands, and survives >1.5 MB stderr without ENOBUFS', () => {
+    expect(ARCHIVE_COMMAND_MAX_BUFFER).toBe(64 * 1024 * 1024);
+
+    const calls: Array<{ cmd: string; args: string[]; opts: Record<string, unknown> }> = [];
+    const mockExec = (cmd: string, args: string[], opts: Record<string, unknown>) => {
+      calls.push({ cmd, args, opts });
+      return Buffer.alloc(0);
+    };
+
+    const env = { SystemRoot: 'C:\\Windows' };
+    const topEntries = ['bin', 'package'];
+
+    // Default maxBuffer = 64 MB across all 6 command paths
+    extractArchiveToDir('/a.tar.gz', 'tar.gz', '/dest', { execFileSyncImpl: mockExec, env });
+    extractArchiveToDir('/a.zip', 'zip', '/dest', { platform: 'linux', execFileSyncImpl: mockExec, env });
+    extractArchiveToDir('C:\\a.zip', 'zip', 'C:\\dest', { platform: 'win32', execFileSyncImpl: mockExec, env });
+    createArchiveFromDir('/stage', '/a.tar.gz', 'tar.gz', { topEntries, execFileSyncImpl: mockExec, env });
+    createArchiveFromDir('/stage', '/a.zip', 'zip', { platform: 'linux', topEntries, execFileSyncImpl: mockExec, env });
+    createArchiveFromDir('C:\\stage', 'C:\\a.zip', 'zip', { platform: 'win32', execFileSyncImpl: mockExec, env });
+
+    expect(calls).toHaveLength(6);
+    for (const call of calls) {
+      expect(call.opts.maxBuffer).toBe(ARCHIVE_COMMAND_MAX_BUFFER);
+      expect(call.opts.stdio).toBe('pipe');
+    }
+    expect(calls[3]!.opts.env).toMatchObject({ COPYFILE_DISABLE: '1' });
+
+    // Explicit maxBuffer override is honored across both extract and create
+    calls.length = 0;
+    const customMaxBuffer = 128 * 1024 * 1024;
+    extractArchiveToDir('/a.tar.gz', 'tar.gz', '/dest', {
+      execFileSyncImpl: mockExec,
+      env,
+      maxBuffer: customMaxBuffer,
+    });
+    createArchiveFromDir('/stage', '/a.tar.gz', 'tar.gz', {
+      topEntries,
+      execFileSyncImpl: mockExec,
+      env,
+      maxBuffer: customMaxBuffer,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.opts.maxBuffer).toBe(customMaxBuffer);
+    expect(calls[1]!.opts.maxBuffer).toBe(customMaxBuffer);
+
+    // Real child-process counterexample: >1.5 MB stderr fails with ENOBUFS at default 1 MB maxBuffer,
+    // while extractArchiveToDir (with ARCHIVE_COMMAND_MAX_BUFFER) succeeds cleanly.
+    const emitLargeStderr = "process.stderr.write('x'.repeat(1600 * 1024))";
+    expect(() =>
+      execFileSync(process.execPath, ['-e', emitLargeStderr], { stdio: 'pipe' }),
+    ).toThrow(/ENOBUFS/);
+
+    expect(() =>
+      extractArchiveToDir('/a.tar.gz', 'tar.gz', '/dest', {
+        execFileSyncImpl: (_cmd: string, _args: string[], opts: Record<string, unknown>) =>
+          execFileSync(process.execPath, ['-e', emitLargeStderr], opts),
+      }),
+    ).not.toThrow();
+
+    // Non-zero exit still fails closed (never swallowed)
+    expect(() =>
+      extractArchiveToDir('/a.tar.gz', 'tar.gz', '/dest', {
+        execFileSyncImpl: (_cmd: string, _args: string[], opts: Record<string, unknown>) =>
+          execFileSync(process.execPath, ['-e', "process.stderr.write('boom'); process.exit(2)"], opts),
+      }),
+    ).toThrow();
   });
 });
