@@ -1,3 +1,12 @@
+import {
+  KVM_TARGET_OS,
+  KVM_TARGET_OS_VALUES,
+  isKvmTargetOs,
+  type KvmTargetOs,
+} from './remote-desktop-contract-primitives.js';
+
+export { KVM_TARGET_OS, KVM_TARGET_OS_VALUES, isKvmTargetOs, type KvmTargetOs };
+
 /**
  * Shared generic AIKVM wire protocol, capability constants, backend identifiers,
  * bounds, and validation helpers shared by edge nodes, server, and web UI.
@@ -180,20 +189,6 @@ export type KvmPerformanceTier = typeof KVM_PERFORMANCE_TIER[keyof typeof KVM_PE
 export const KVM_PERFORMANCE_TIERS = [
   KVM_PERFORMANCE_TIER.CONSTRAINED,
   KVM_PERFORMANCE_TIER.STANDARD,
-] as const;
-
-export const KVM_TARGET_OS = {
-  WINDOWS: 'windows',
-  MACOS: 'macos',
-  LINUX: 'linux',
-} as const;
-
-export type KvmTargetOs = typeof KVM_TARGET_OS[keyof typeof KVM_TARGET_OS];
-
-export const KVM_TARGET_OS_VALUES = [
-  KVM_TARGET_OS.WINDOWS,
-  KVM_TARGET_OS.MACOS,
-  KVM_TARGET_OS.LINUX,
 ] as const;
 
 export const KVM_HID_EVENT = {
@@ -608,7 +603,6 @@ const VALID_VIDEO_CODECS = new Set<string>(KVM_VIDEO_CODECS);
 const VALID_FRAME_MIME_TYPES = new Set<string>(KVM_FRAME_MIME_TYPES);
 const VALID_ENCODER_BACKENDS = new Set<string>(KVM_ENCODER_BACKENDS);
 const VALID_PERFORMANCE_TIERS = new Set<string>(KVM_PERFORMANCE_TIERS);
-const VALID_TARGET_OS = new Set<string>(KVM_TARGET_OS_VALUES);
 const VALID_STREAM_STATES = new Set<string>(Object.values(KVM_STREAM_STATE));
 const VALID_ERRORS = new Set<string>(Object.values(KVM_ERROR));
 const VALID_DIAG_STATUSES = new Set<string>(Object.values(KVM_DIAG_STATUS));
@@ -723,10 +717,6 @@ export function isKvmEncoderBackend(value: unknown): value is KvmEncoderBackend 
 
 export function isKvmPerformanceTier(value: unknown): value is KvmPerformanceTier {
   return typeof value === 'string' && VALID_PERFORMANCE_TIERS.has(value);
-}
-
-export function isKvmTargetOs(value: unknown): value is KvmTargetOs {
-  return typeof value === 'string' && VALID_TARGET_OS.has(value);
 }
 
 /**

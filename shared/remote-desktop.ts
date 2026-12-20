@@ -4,16 +4,14 @@ import {
   type DirectFileTransferIceServerConfig,
 } from './direct-file-transfer.js';
 import {
-  isKvmTargetOs,
-  type KvmTargetOs,
-} from './kvm.js';
-import {
   hasExactRemoteDesktopKeys,
   isBoundedRemoteDesktopString,
+  isKvmTargetOs,
   isRemoteDesktopId,
   isRemoteDesktopRecord,
   isSafeNonNegativeRemoteDesktopInteger,
   remoteDesktopUtf8Bytes,
+  type KvmTargetOs,
 } from './remote-desktop-contract-primitives.js';
 
 export const REMOTE_DESKTOP_CAPABILITY = 'remote.desktop.windows.h264.v2' as const;

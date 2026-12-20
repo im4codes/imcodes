@@ -33,17 +33,41 @@ os.execv("${ZIG_BIN}", ["${ZIG_BIN}", "cc", "-target", "arm-linux-musleabihf"] +
 EOF
 chmod +x "${WRAPPER_DIR}/arm-musl-cc"
 
+cat > "${WRAPPER_DIR}/arm-musl-c++" <<EOF
+#!/usr/bin/env python3
+import os, sys
+filtered = [a for a in sys.argv[1:] if not a.startswith("--target=")]
+os.execv("${ZIG_BIN}", ["${ZIG_BIN}", "c++", "-target", "arm-linux-musleabihf"] + filtered)
+EOF
+chmod +x "${WRAPPER_DIR}/arm-musl-c++"
+
 cat > "${WRAPPER_DIR}/arm-musl-ar" <<EOF
 #!/bin/sh
 exec "${ZIG_BIN}" ar "\$@"
 EOF
 chmod +x "${WRAPPER_DIR}/arm-musl-ar"
 
+TOOLCHAIN_FILE="${WORK_ROOT}/arm-musl-toolchain.cmake"
+cat > "${TOOLCHAIN_FILE}" <<EOF
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+set(CMAKE_C_COMPILER "${WRAPPER_DIR}/arm-musl-cc")
+set(CMAKE_CXX_COMPILER "${WRAPPER_DIR}/arm-musl-c++")
+set(CMAKE_ASM_COMPILER "${WRAPPER_DIR}/arm-musl-cc")
+set(CMAKE_AR "${WRAPPER_DIR}/arm-musl-ar")
+set(CMAKE_SIZEOF_VOID_P 4)
+set(CMAKE_C_SIZEOF_DATA_PTR 4)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+EOF
+
 if [ -n "${GITHUB_ENV:-}" ]; then
   {
     echo "CC_armv7_unknown_linux_musleabihf=${WRAPPER_DIR}/arm-musl-cc"
+    echo "CXX_armv7_unknown_linux_musleabihf=${WRAPPER_DIR}/arm-musl-c++"
     echo "AR_armv7_unknown_linux_musleabihf=${WRAPPER_DIR}/arm-musl-ar"
     echo "CFLAGS_armv7_unknown_linux_musleabihf=-mcpu=cortex_a5"
+    echo "CXXFLAGS_armv7_unknown_linux_musleabihf=-mcpu=cortex_a5"
+    echo "CMAKE_TOOLCHAIN_FILE_armv7_unknown_linux_musleabihf=${TOOLCHAIN_FILE}"
     echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=${WRAPPER_DIR}/arm-musl-cc"
     echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS=-C link-self-contained=no"
   } >> "${GITHUB_ENV}"

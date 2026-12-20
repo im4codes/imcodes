@@ -2158,9 +2158,11 @@ TEST(PeerSessionTest,
     std::condition_variable cv;
     bool done = false;
     bool ok = false;
+    std::string error_message;
     void OnSetLocalDescriptionComplete(webrtc::RTCError err) override {
       std::lock_guard<std::mutex> lock(mu);
       ok = err.ok();
+      error_message = err.ok() ? std::string() : std::string(err.message());
       done = true;
       cv.notify_all();
     }
@@ -2170,9 +2172,11 @@ TEST(PeerSessionTest,
     std::condition_variable cv;
     bool done = false;
     bool ok = false;
+    std::string error_message;
     void OnSetRemoteDescriptionComplete(webrtc::RTCError err) override {
       std::lock_guard<std::mutex> lock(mu);
       ok = err.ok();
+      error_message = err.ok() ? std::string() : std::string(err.message());
       done = true;
       cv.notify_all();
     }
@@ -2194,30 +2198,10 @@ TEST(PeerSessionTest,
     viewer_obs.remote = worker.value().get();
     worker_obs.remote = viewer.value().get();
 
-    webrtc::RtpTransceiverInit recvonly_init;
-    recvonly_init.direction = webrtc::RtpTransceiverDirection::kRecvOnly;
-    ASSERT_TRUE(viewer.value()
-                    ->AddTransceiver(webrtc::MediaType::VIDEO, recvonly_init)
-                    .ok());
-
-    DisplayInfo display;
-    display.id = "display-1";
-    display.label = "Primary";
-    display.primary = true;
-    display.width = 1920;
-    display.height = 1080;
-    display.dpi_scale = 1.0;
-    display.rotation_degrees = 0;
-    auto video_source = DxgiDesktopSource::Create(display);
-    ASSERT_NE(video_source, nullptr);
-    webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> track_source(
-        video_source.get());
-    auto video_track =
-        factory->CreateVideoTrack(track_source, "imcodes-remote-desktop");
-    ASSERT_NE(video_track, nullptr);
-    ASSERT_TRUE(
-        worker.value()->AddTrack(video_track, {"imcodes-remote-desktop"}).ok());
-
+    // Negotiate DataChannels only so headless Windows CI never rejects m=video
+    // due to mismatched viewer (builtin VP8/VP9/AV1) vs worker (MF H.264) codecs.
+    // The video sender track is attached below once all 3 channels are kOpen so
+    // ActivateVideoIfReady() / VideoActivatedForTest() remain covered.
     webrtc::DataChannelInit ordered_init;
     ordered_init.ordered = true;
     webrtc::DataChannelInit pointer_init;
@@ -2255,7 +2239,7 @@ TEST(PeerSessionTest,
       std::unique_lock<std::mutex> lock(v_local_cb->mu);
       ASSERT_TRUE(v_local_cb->cv.wait_for(lock, std::chrono::seconds(5),
                                           [&] { return v_local_cb->done; }));
-      ASSERT_TRUE(v_local_cb->ok);
+      ASSERT_TRUE(v_local_cb->ok) << v_local_cb->error_message;
     }
 
     webrtc::SdpParseError parse_err;
@@ -2268,7 +2252,7 @@ TEST(PeerSessionTest,
       std::unique_lock<std::mutex> lock(w_remote_cb->mu);
       ASSERT_TRUE(w_remote_cb->cv.wait_for(lock, std::chrono::seconds(5),
                                            [&] { return w_remote_cb->done; }));
-      ASSERT_TRUE(w_remote_cb->ok);
+      ASSERT_TRUE(w_remote_cb->ok) << w_remote_cb->error_message;
     }
 
     auto answer_cb = webrtc::make_ref_counted<CreateDescCb>();
@@ -2290,7 +2274,7 @@ TEST(PeerSessionTest,
       std::unique_lock<std::mutex> lock(w_local_cb->mu);
       ASSERT_TRUE(w_local_cb->cv.wait_for(lock, std::chrono::seconds(5),
                                           [&] { return w_local_cb->done; }));
-      ASSERT_TRUE(w_local_cb->ok);
+      ASSERT_TRUE(w_local_cb->ok) << w_local_cb->error_message;
     }
 
     auto viewer_answer = webrtc::CreateSessionDescription(
@@ -2302,7 +2286,7 @@ TEST(PeerSessionTest,
       std::unique_lock<std::mutex> lock(v_remote_cb->mu);
       ASSERT_TRUE(v_remote_cb->cv.wait_for(lock, std::chrono::seconds(5),
                                            [&] { return v_remote_cb->done; }));
-      ASSERT_TRUE(v_remote_cb->ok);
+      ASSERT_TRUE(v_remote_cb->ok) << v_remote_cb->error_message;
     }
 
     // Wait until all 3 channels arrive on worker and are ALREADY kOpen.
@@ -2329,6 +2313,24 @@ TEST(PeerSessionTest,
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ASSERT_EQ(open_dcs.size(), 3u);
+
+    DisplayInfo display;
+    display.id = "display-1";
+    display.label = "Primary";
+    display.primary = true;
+    display.width = 1920;
+    display.height = 1080;
+    display.dpi_scale = 1.0;
+    display.rotation_degrees = 0;
+    auto video_source = DxgiDesktopSource::Create(display);
+    ASSERT_NE(video_source, nullptr);
+    webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> track_source(
+        video_source.get());
+    auto video_track =
+        factory->CreateVideoTrack(track_source, "imcodes-remote-desktop");
+    ASSERT_NE(video_track, nullptr);
+    ASSERT_TRUE(
+        worker.value()->AddTrack(video_track, {"imcodes-remote-desktop"}).ok());
 
     InputArbiter input([](UINT count, LPINPUT, int) { return count; },
                        []() { return true; });

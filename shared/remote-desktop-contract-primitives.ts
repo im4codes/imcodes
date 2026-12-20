@@ -64,3 +64,29 @@ export function isSafeNonNegativeRemoteDesktopInteger(value: unknown): value is 
 export function isRemoteDesktopId(value: unknown): value is string {
   return typeof value === 'string' && REMOTE_DESKTOP_ID_PATTERN.test(value);
 }
+
+/**
+ * Target OS identifiers shared by AIKVM and remote-desktop wire contracts.
+ * Kept in this dependency-free primitives module so `shared/remote-desktop.ts`
+ * does not pull in `shared/kvm.ts` (which initializes a top-level `TextEncoder`
+ * and would break bare VM bundles that evaluate `shared/remote-desktop.ts`).
+ */
+export const KVM_TARGET_OS = {
+  WINDOWS: 'windows',
+  MACOS: 'macos',
+  LINUX: 'linux',
+} as const;
+
+export type KvmTargetOs = typeof KVM_TARGET_OS[keyof typeof KVM_TARGET_OS];
+
+export const KVM_TARGET_OS_VALUES = [
+  KVM_TARGET_OS.WINDOWS,
+  KVM_TARGET_OS.MACOS,
+  KVM_TARGET_OS.LINUX,
+] as const;
+
+const VALID_KVM_TARGET_OS: ReadonlySet<string> = new Set(KVM_TARGET_OS_VALUES);
+
+export function isKvmTargetOs(value: unknown): value is KvmTargetOs {
+  return typeof value === 'string' && VALID_KVM_TARGET_OS.has(value);
+}
