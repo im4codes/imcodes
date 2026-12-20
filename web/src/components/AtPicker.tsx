@@ -69,7 +69,7 @@ interface AtPickerProps {
   /** Insert the `;;(name)` marker for the chosen alias (never the value). */
   onSelectAlias?: (name: string) => void;
   /** Insert the canonical nodeId marker plus its human-readable display note. */
-  onSelectMachine?: (nodeId: string, displayName: string) => void;
+  onSelectMachine?: (nodeId: string, displayName: string, capabilities?: readonly unknown[]) => void;
   onSelectSkill?: (skill: AgentSkillEntry) => void;
   serverId?: string;
   onSelectAllConfig?: (config: P2pSavedConfig, rounds: number, modeOverride: string) => void;
@@ -508,7 +508,9 @@ export function AtPicker({
         if ((e.key === 'Enter' || e.key === 'Tab') && count > 0) {
           e.preventDefault(); e.stopPropagation();
           const entry = machineResults[activeNavigationIndex];
-          if (entry?.machine.nodeId) onSelectMachine?.(entry.machine.nodeId, entry.machine.displayName);
+          if (entry?.machine.nodeId) {
+            onSelectMachine?.(entry.machine.nodeId, entry.machine.displayName, entry.machine.capabilities);
+          }
           return;
         }
         return;
@@ -691,7 +693,7 @@ export function AtPicker({
                 data-hl={hl ? 'true' : undefined}
                 data-other-group={isOtherGroup ? 'true' : undefined}
                 style={hl ? itemHighlightStyle : itemStyle}
-                onClick={() => { if (m.nodeId) onSelectMachine?.(m.nodeId, m.displayName); }}
+                onClick={() => { if (m.nodeId) onSelectMachine?.(m.nodeId, m.displayName, m.capabilities); }}
                 onMouseEnter={() => setHighlightIdx(idx)}
               >
                 <span

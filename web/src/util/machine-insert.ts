@@ -10,6 +10,7 @@
 import {
   buildMachineComposerReference,
   buildResolvedMachines as buildResolvedMachinesPure,
+  type MachineComposerReferenceOptions,
   type MachineRef,
   type SendMachineResolution,
 } from '@shared/machine-reference.js';
@@ -23,11 +24,15 @@ import {
  * @returns `true` if the insert command was issued, `false` when unavailable
  *   (e.g. SSR / no `document`).
  */
-export function insertMachineMarkerAtCaret(nodeId: string, displayName?: string): boolean {
+export function insertMachineMarkerAtCaret(
+  nodeId: string,
+  displayName?: string,
+  options?: MachineComposerReferenceOptions,
+): boolean {
   if (typeof document === 'undefined' || typeof document.execCommand !== 'function') {
     return false;
   }
-  return document.execCommand('insertText', false, buildMachineComposerReference(nodeId, displayName));
+  return document.execCommand('insertText', false, buildMachineComposerReference(nodeId, displayName, options));
 }
 
 /**

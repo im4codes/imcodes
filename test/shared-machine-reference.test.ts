@@ -20,6 +20,9 @@ import {
   MACHINE_NAME_PATTERN,
   type MachineRef,
 } from '../shared/machine-reference.js';
+import { REMOTE_DESKTOP_CAPABILITY } from '../shared/remote-desktop.js';
+import { REMOTE_DESKTOP_CAPTURE_CAPABILITY, REMOTE_DESKTOP_SESSION_CAPABILITY } from '../shared/remote-desktop-platform.js';
+import { KVM_CAPABILITY } from '../shared/kvm.js';
 import { formatRemoteDesktopCitation } from '../shared/remote-desktop-reference.js';
 
 describe('machine markers', () => {
@@ -294,5 +297,42 @@ describe('unified composer & citation machine references', () => {
     });
     expect(resolved.ambiguous).toEqual(['shared-alias']);
     expect(resolved.unresolved).toEqual(['unknown-x']);
+  });
+
+  it('appends [AIKVM] / [RemoteDesktop] mode tags idempotently and round-trips through scan/parse', () => {
+    const aikvmCaps = [KVM_CAPABILITY.AIKVM, REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM, KVM_CAPABILITY.ATX];
+    const rdCaps = [REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_SESSION_CAPABILITY];
+    const headlessCaps = ['file.transfer.directory.v1'];
+
+    const aikvmRef = buildMachineComposerReference('9789066679', 'onecloud (linux)', { capabilities: aikvmCaps });
+    expect(aikvmRef).toBe('^^(9789066679)-(onecloud (linux) [AIKVM])');
+    expect(parseMachineReferenceTag(aikvmRef)).toEqual({
+      targetId: '9789066679',
+      name: 'onecloud (linux) [AIKVM]',
+    });
+
+    const rdRef = formatMachineComposerReference('7454097385', '办公室调试机 (win)', { capabilities: rdCaps });
+    expect(rdRef).toBe('^^(7454097385)-(办公室调试机 (win) [RemoteDesktop])');
+    expect(parseMachineReferenceTag(rdRef)).toEqual({
+      targetId: '7454097385',
+      name: '办公室调试机 (win) [RemoteDesktop]',
+    });
+
+    // Headless and omitted capabilities keep exact legacy format.
+    expect(buildMachineComposerReference('1234567890', 'srv-1', { capabilities: headlessCaps }))
+      .toBe('^^(1234567890)-(srv-1)');
+    expect(buildMachineComposerReference('1234567890', 'srv-1')).toBe('^^(1234567890)-(srv-1)');
+
+    // Missing displayName with known control mode emits mode-only note.
+    expect(formatMachineComposerReference('9789066679', undefined, { capabilities: aikvmCaps }))
+      .toBe('^^(9789066679)-([AIKVM])');
+    expect(formatMachineComposerReference('7454097385', '7454097385', { capabilities: rdCaps }))
+      .toBe('^^(7454097385)-([RemoteDesktop])');
+
+    // Duplicate-tag idempotency (case-insensitive).
+    expect(buildMachineComposerReference('9789066679', 'onecloud [aikvm]', { capabilities: aikvmCaps }))
+      .toBe('^^(9789066679)-(onecloud [aikvm])');
+    expect(buildMachineComposerReference('7454097385', 'Office [RemoteDesktop]', { capabilities: rdCaps }))
+      .toBe('^^(7454097385)-(Office [RemoteDesktop])');
   });
 });

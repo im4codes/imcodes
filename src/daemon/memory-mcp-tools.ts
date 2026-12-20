@@ -1,3 +1,9 @@
+import {
+  MACHINE_CONTROL_MODES,
+  MACHINE_KVM_FEATURES,
+  type MachineControlMode,
+  type MachineKvmFeature,
+} from '../../shared/controlled-node-capabilities.js';
 import { parseMcpAskUserInput } from '../../shared/ask-question-normalize.js';
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
 import { isKnownTestSessionLike } from '../../shared/test-session-guard.js';
@@ -654,6 +660,8 @@ export interface MachineSummaryForTool {
   execEnabled: boolean;
   /** Node role — always `controlled` for controllable machines (spec: list returns role). */
   role: typeof NODE_ROLE.CONTROLLED;
+  controlMode?: MachineControlMode;
+  kvmFeatures?: MachineKvmFeature[];
   teamIds?: string[];
   teamNames?: string[];
 }
@@ -871,6 +879,8 @@ const machineSummaryShape = {
   online: z.boolean(),
   execEnabled: z.boolean(),
   role: z.literal(NODE_ROLE.CONTROLLED),
+  controlMode: z.enum(MACHINE_CONTROL_MODES).optional(),
+  kvmFeatures: z.array(z.enum(MACHINE_KVM_FEATURES)).optional(),
   teamIds: z.array(z.string()).optional(),
   teamNames: z.array(z.string()).optional(),
 } as const;

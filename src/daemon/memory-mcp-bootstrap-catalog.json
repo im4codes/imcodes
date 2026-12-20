@@ -4701,7 +4701,7 @@
     },
     {
       "name": "list_machines",
-      "description": "Discover canonical controlled-node nodeIds or advisory availability; do not call it as a preflight if nodeId known. FULL only.",
+      "description": "Discover canonical controlled-node nodeIds, availability, controlMode (aikvm|remote_desktop|headless), and kvmFeatures; do not call it as a preflight if nodeId known. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4748,6 +4748,27 @@
                 "role": {
                   "type": "string",
                   "const": "controlled"
+                },
+                "controlMode": {
+                  "type": "string",
+                  "enum": [
+                    "aikvm",
+                    "remote_desktop",
+                    "headless"
+                  ]
+                },
+                "kvmFeatures": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "video_h264",
+                      "video_mjpeg",
+                      "hid",
+                      "msd",
+                      "atx"
+                    ]
+                  }
                 },
                 "teamIds": {
                   "type": "array",

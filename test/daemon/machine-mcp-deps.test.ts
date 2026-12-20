@@ -8,6 +8,9 @@ import {
   setMachineGroupMembership as clientSetMachineGroupMembership,
 } from '../../src/daemon/controlled-node-manage-client.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
+import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
+import { REMOTE_DESKTOP_SESSION_CAPABILITY } from '../../shared/remote-desktop-platform.js';
+import { KVM_CAPABILITY } from '../../shared/kvm.js';
 import { CONTROLLED_NODE_ID_MIN, CONTROLLED_NODE_ID_MAX } from '../../shared/controlled-node-identity.js';
 
 const creds = { serverUrl: 'https://relay.example', serverId: 's1', token: 't1' };
@@ -1460,5 +1463,116 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
       targetServerId: 'srv-win',
       tool: 'unlock_screen',
     }));
+  });
+
+  it('classifies AIKVM, Remote Desktop, headless, and unknown capabilities in listMachines and validates listMachines URL/capabilities forward-compatibly', async () => {
+    const { listMachines: clientListMachines } = await import('../../src/daemon/machine-exec-client.js');
+    const seenUrls: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      seenUrls.push(String(input));
+      return new Response(JSON.stringify({
+        machines: [
+          {
+            serverId: 'srv-kvm',
+            nodeId: '9789066679',
+            name: 'onecloud',
+            refName: 'onecloud',
+            displayName: 'onecloud (linux)',
+            os: 'linux',
+            online: true,
+            nodeRole: 'controlled',
+            execEnabled: true,
+            capabilities: [
+              KVM_CAPABILITY.AIKVM,
+              KVM_CAPABILITY.VIDEO_H264,
+              KVM_CAPABILITY.HID,
+              KVM_CAPABILITY.MSD,
+              KVM_CAPABILITY.ATX,
+              'future.unknown.cap.v99',
+            ],
+          },
+          {
+            serverId: 'srv-rd',
+            nodeId: '7454097385',
+            name: 'office',
+            refName: 'office',
+            displayName: 'Office PC (win)',
+            os: 'win',
+            online: true,
+            nodeRole: 'controlled',
+            execEnabled: true,
+            capabilities: [REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_SESSION_CAPABILITY],
+          },
+          {
+            serverId: 'srv-headless',
+            nodeId: '1000000003',
+            name: 'build',
+            refName: 'build',
+            displayName: 'Build Server',
+            os: 'linux',
+            online: true,
+            nodeRole: 'controlled',
+            execEnabled: true,
+            capabilities: ['file.transfer.directory.v1'],
+          },
+          {
+            serverId: 'srv-legacy',
+            nodeId: '1000000004',
+            name: 'legacy',
+            refName: 'legacy',
+            displayName: 'Legacy Node',
+            os: 'linux',
+            online: true,
+            nodeRole: 'controlled',
+            execEnabled: true,
+          },
+        ],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      listMachines: (opts) => clientListMachines({ ...opts, fetchImpl: fetchImpl as typeof fetch }),
+    });
+    const list = await deps.listMachines({});
+    expect(seenUrls[0]).toContain('/api/machines?serverId=s1&includeCapabilities=1');
+    expect(list).toEqual([
+      {
+        name: '9789066679',
+        displayName: 'onecloud (linux)',
+        os: 'linux',
+        online: true,
+        execEnabled: true,
+        role: 'controlled',
+        controlMode: 'aikvm',
+        kvmFeatures: ['video_h264', 'hid', 'msd', 'atx'],
+      },
+      {
+        name: '7454097385',
+        displayName: 'Office PC (win)',
+        os: 'win',
+        online: true,
+        execEnabled: true,
+        role: 'controlled',
+        controlMode: 'remote_desktop',
+      },
+      {
+        name: '1000000003',
+        displayName: 'Build Server',
+        os: 'linux',
+        online: true,
+        execEnabled: true,
+        role: 'controlled',
+        controlMode: 'headless',
+      },
+      {
+        name: '1000000004',
+        displayName: 'Legacy Node',
+        os: 'linux',
+        online: true,
+        execEnabled: true,
+        role: 'controlled',
+      },
+    ]);
   });
 });

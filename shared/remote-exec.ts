@@ -112,12 +112,21 @@ export const DAEMON_MACHINE_LIST_SENT_KEYS: readonly string[] = [
   'online', 'nodeRole', 'execEnabled', 'os', 'lastSeenMs',
 ];
 
+export const MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY = 'includeCapabilities' as const;
+export const MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE = '1' as const;
+
 /** Build the daemon-facing machine DTO by picking, so new fields cannot leak into it. */
-export function pickDaemonMachineListItem<T extends object>(machine: T): Partial<T> {
+export function pickDaemonMachineListItem<T extends object>(
+  machine: T,
+  options?: { includeCapabilities?: boolean },
+): Partial<T> {
   const source = machine as Record<string, unknown>;
   const picked: Record<string, unknown> = {};
   for (const key of DAEMON_MACHINE_LIST_SENT_KEYS) {
     if (source[key] !== undefined) picked[key] = source[key];
+  }
+  if (options?.includeCapabilities && source.capabilities !== undefined) {
+    picked.capabilities = source.capabilities;
   }
   return picked as Partial<T>;
 }
@@ -125,7 +134,7 @@ export function pickDaemonMachineListItem<T extends object>(machine: T): Partial
 export const DAEMON_MACHINE_LIST_ITEM_KEYS: ReadonlySet<string> = new Set([
   'serverId', 'nodeId', 'name', 'refName', 'displayName', 'online', 'nodeRole', 'execEnabled', 'os', 'lastSeenMs',
   'accessRole', 'daemonVersion', 'updateAvailable', 'autoUnlockConfigured', 'teamIds', 'teamNames', 'hostServerId',
-  'upgradeStatus', 'upgradeTargetVersion', 'upgradeReason',
+  'upgradeStatus', 'upgradeTargetVersion', 'upgradeReason', 'capabilities',
 ]);
 /** Envelope input bounds (server is the trust boundary; both ends validate). */
 export const REMOTE_EXEC_MAX_COMMAND_BYTES = 64 * 1024;

@@ -11,6 +11,8 @@ import { MACHINE_ACTION, MACHINE_DENIAL_REASON, evaluateMachineAction, type Mach
 import { listMachineActionAudit } from '../security/machine-exec-audit.js';
 import {
   NODE_ROLE,
+  MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY,
+  MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE,
   MACHINE_LIST_MAX_ITEMS,
   canonicalMachineOs,
   type MachineAccessRole,
@@ -528,8 +530,10 @@ machinesRoutes.get('/', requireAuth({ allowBindOnlyKey: true }), async (c) => {
   // again against the DB; preserve their legacy DTO during rolling upgrades.
   // Keep the node's switch separate from exec_remote admission: projecting canExecute into execEnabled hides devices from
   // non-EXEC consumers (View, shell, GUI and file tools). Each action revalidates the actor's own DB access at admission.
+  const includeCapabilities = authenticatedDaemon
+    && c.req.query(MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY) === MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE;
   const responseMachines = authenticatedDaemon
-    ? machines.map((machine) => pickDaemonMachineListItem(machine))
+    ? machines.map((machine) => pickDaemonMachineListItem(machine, { includeCapabilities }))
     : machines;
   return c.json({ machines: responseMachines });
 });

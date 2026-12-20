@@ -22,6 +22,7 @@ import {
   REMOTE_DESKTOP_RELAY_CAP_CAPABILITY,
 } from './remote-desktop-access.js';
 import {
+  REMOTE_DESKTOP_CAPTURE_CAPABILITY,
   REMOTE_DESKTOP_SESSION_CAPABILITY,
   REMOTE_DESKTOP_SESSION_PROFILE_CAPABILITIES,
   REMOTE_DESKTOP_UNSUPPORTED_PROFILE_CAPABILITY,
@@ -148,4 +149,85 @@ export function parseAdvertisedControlledNodeCapabilities(value: unknown): Contr
     known.push(REMOTE_DESKTOP_UNSUPPORTED_PROFILE_CAPABILITY);
   }
   return { ok: true, value: [...new Set(known)] };
+}
+
+export const MACHINE_CONTROL_MODE = {
+  AIKVM: 'aikvm',
+  REMOTE_DESKTOP: 'remote_desktop',
+  HEADLESS: 'headless',
+} as const;
+export type MachineControlMode = (typeof MACHINE_CONTROL_MODE)[keyof typeof MACHINE_CONTROL_MODE];
+export const MACHINE_CONTROL_MODES = [
+  MACHINE_CONTROL_MODE.AIKVM,
+  MACHINE_CONTROL_MODE.REMOTE_DESKTOP,
+  MACHINE_CONTROL_MODE.HEADLESS,
+] as const;
+
+export const MACHINE_KVM_FEATURE = {
+  VIDEO_H264: 'video_h264',
+  VIDEO_MJPEG: 'video_mjpeg',
+  HID: 'hid',
+  MSD: 'msd',
+  ATX: 'atx',
+} as const;
+export type MachineKvmFeature = (typeof MACHINE_KVM_FEATURE)[keyof typeof MACHINE_KVM_FEATURE];
+export const MACHINE_KVM_FEATURES = [
+  MACHINE_KVM_FEATURE.VIDEO_H264,
+  MACHINE_KVM_FEATURE.VIDEO_MJPEG,
+  MACHINE_KVM_FEATURE.HID,
+  MACHINE_KVM_FEATURE.MSD,
+  MACHINE_KVM_FEATURE.ATX,
+] as const;
+
+export const MACHINE_COMPOSER_MODE_TAG = {
+  AIKVM: '[AIKVM]',
+  REMOTE_DESKTOP: '[RemoteDesktop]',
+} as const;
+
+const KVM_FEATURE_CAPABILITY_ENTRIES: readonly (readonly [string, MachineKvmFeature])[] = [
+  [KVM_CAPABILITY.VIDEO_H264, MACHINE_KVM_FEATURE.VIDEO_H264],
+  [KVM_CAPABILITY.VIDEO_MJPEG, MACHINE_KVM_FEATURE.VIDEO_MJPEG],
+  [KVM_CAPABILITY.HID, MACHINE_KVM_FEATURE.HID],
+  [KVM_CAPABILITY.MSD, MACHINE_KVM_FEATURE.MSD],
+  [KVM_CAPABILITY.ATX, MACHINE_KVM_FEATURE.ATX],
+];
+
+/**
+ * Classify how a controlled node is operated from its advertised capabilities.
+ * Returns `undefined` when capabilities are absent (older server or unprobed node)
+ * so callers never mislabel an unknown host as headless.
+ */
+export function classifyMachineControlMode(
+  capabilities: readonly unknown[] | undefined | null,
+): MachineControlMode | undefined {
+  if (!Array.isArray(capabilities)) return undefined;
+  if (
+    capabilities.includes(KVM_CAPABILITY.AIKVM)
+    || capabilities.includes(REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM)
+  ) {
+    return MACHINE_CONTROL_MODE.AIKVM;
+  }
+  if (
+    capabilities.includes(REMOTE_DESKTOP_CAPABILITY)
+    || capabilities.includes(REMOTE_DESKTOP_SESSION_CAPABILITY)
+  ) {
+    return MACHINE_CONTROL_MODE.REMOTE_DESKTOP;
+  }
+  return MACHINE_CONTROL_MODE.HEADLESS;
+}
+
+/**
+ * Extract normalized AIKVM hardware features for an AIKVM node.
+ * Returns an empty array for non-AIKVM or unknown-capability nodes.
+ */
+export function extractMachineKvmFeatures(
+  capabilities: readonly unknown[] | undefined | null,
+): MachineKvmFeature[] {
+  if (classifyMachineControlMode(capabilities) !== MACHINE_CONTROL_MODE.AIKVM) return [];
+  const caps = capabilities as readonly unknown[];
+  const out: MachineKvmFeature[] = [];
+  for (const [cap, feature] of KVM_FEATURE_CAPABILITY_ENTRIES) {
+    if (caps.includes(cap)) out.push(feature);
+  }
+  return out;
 }

@@ -2502,7 +2502,9 @@ export function ControlledNodesPanel({
                 <div class="controlled-nodes-machine-meta">
                   <code>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
                   {m.nodeId && (() => {
-                    const nodeRef = formatMachineComposerReference(m.nodeId, m.displayName);
+                    const nodeRef = formatMachineComposerReference(m.nodeId, m.displayName, {
+                      capabilities: m.capabilities,
+                    });
                     const directUrl = tryBuildControlledNodeDirectLink(m.nodeId, 'remote-desktop');
                     const isNodeRefCopied = copiedNodeServerId === m.serverId;
                     const isLinkCopied = copiedLinkServerId === m.serverId;

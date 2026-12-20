@@ -1,3 +1,9 @@
+import {
+  classifyMachineControlMode,
+  MACHINE_COMPOSER_MODE_TAG,
+  MACHINE_CONTROL_MODE,
+  type MachineControlMode,
+} from './controlled-node-capabilities.js';
 import { isControlledNodeId, type ControlledNodeId } from './controlled-node-identity.js';
 import {
   REMOTE_DESKTOP_CITATION_PREFIX,
@@ -146,6 +152,25 @@ function neutralizeUnbalancedParens(input: string): string {
   return out;
 }
 
+export interface MachineComposerReferenceOptions {
+  capabilities?: readonly unknown[] | null;
+  controlMode?: MachineControlMode | null;
+}
+
+function resolveComposerModeTag(options?: MachineComposerReferenceOptions): string | null {
+  if (!options) return null;
+  const mode = options.controlMode ?? classifyMachineControlMode(options.capabilities);
+  if (mode === MACHINE_CONTROL_MODE.AIKVM) return MACHINE_COMPOSER_MODE_TAG.AIKVM;
+  if (mode === MACHINE_CONTROL_MODE.REMOTE_DESKTOP) return MACHINE_COMPOSER_MODE_TAG.REMOTE_DESKTOP;
+  return null;
+}
+
+function appendComposerModeTagIfMissing(note: string, tag: string): string {
+  if (!note) return tag;
+  if (note.toLowerCase().includes(tag.toLowerCase())) return note;
+  return `${note} ${tag}`;
+}
+
 /**
  * Build the human-readable reference inserted by machine pickers.
  *
@@ -155,18 +180,28 @@ function neutralizeUnbalancedParens(input: string): string {
  * display name are normalized to full-width forms so any owner-allowed display
  * name round-trips as a single reference token without forging extra markers.
  */
-export function buildMachineComposerReference(name: string, displayName?: string): string {
+export function buildMachineComposerReference(
+  name: string,
+  displayName?: string,
+  options?: MachineComposerReferenceOptions,
+): string {
   const marker = buildMachineMarker(name);
-  if (displayName == null) return marker;
+  const modeTag = resolveComposerModeTag(options);
+  if (displayName == null) {
+    return modeTag ? `${marker}-(${modeTag})` : marker;
+  }
   const normalized = normalizeMachineDisplayName(displayName);
-  if (!normalized) return marker;
+  if (!normalized) {
+    return modeTag ? `${marker}-(${modeTag})` : marker;
+  }
   const safeNote = neutralizeUnbalancedParens(
     normalized
       .split('^^(').join('＾＾(')
       .split(';;(').join('；；(')
       .split('@@').join('＠＠'),
   );
-  return `${marker}-(${safeNote})`;
+  const finalNote = modeTag ? appendComposerModeTagIfMissing(safeNote, modeTag) : safeNote;
+  return `${marker}-(${finalNote})`;
 }
 
 /**
@@ -177,13 +212,14 @@ export function buildMachineComposerReference(name: string, displayName?: string
 export function formatMachineComposerReference(
   targetId: string,
   rawDisplayName?: string | null,
+  options?: MachineComposerReferenceOptions,
 ): string {
-  if (typeof rawDisplayName !== 'string') return buildMachineComposerReference(targetId);
+  if (typeof rawDisplayName !== 'string') return buildMachineComposerReference(targetId, undefined, options);
   const cleaned = nfc(rawDisplayName).replace(CONTROL_BIDI_GLOBAL_RE, ' ').trim();
-  if (!cleaned || cleaned === targetId) return buildMachineComposerReference(targetId);
+  if (!cleaned || cleaned === targetId) return buildMachineComposerReference(targetId, undefined, options);
   const clamped = [...cleaned].slice(0, MACHINE_DISPLAY_NAME_MAX).join('').trim();
-  if (!clamped || clamped === targetId) return buildMachineComposerReference(targetId);
-  return buildMachineComposerReference(targetId, clamped);
+  if (!clamped || clamped === targetId) return buildMachineComposerReference(targetId, undefined, options);
+  return buildMachineComposerReference(targetId, clamped, options);
 }
 
 /**

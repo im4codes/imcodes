@@ -2510,7 +2510,7 @@ interface Props {
   /** Controlled nodes shown in the optional machine tab. */
   machines?: readonly MachineListItem[];
   /** Insert a canonical nodeId marker plus its human-readable display note. */
-  onInsertMachine?: (nodeId: string, displayName: string) => void;
+  onInsertMachine?: (nodeId: string, displayName: string, capabilities?: readonly unknown[]) => void;
   /** Stable project identity used to include project-scoped verification machines. */
   projectKey?: string;
   /** Insert one long-lived verification-machine reference into the composer. */
@@ -4352,7 +4352,7 @@ export function QuickInputPanel({
                       ? (machine.remark ? `${machine.displayName} — ${machine.remark}` : machine.displayName)
                       : t('machine.offline_hint')}
                     onClick={() => {
-                      if (machine.nodeId) onInsertMachine?.(machine.nodeId, machine.displayName);
+                      if (machine.nodeId) onInsertMachine?.(machine.nodeId, machine.displayName, machine.capabilities);
                       onClose();
                     }}
                   >

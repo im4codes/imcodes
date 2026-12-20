@@ -10,6 +10,10 @@ import { MEMORY_MCP_SOURCE_FIELDS } from './memory-mcp-provenance.js';
 import { PREFERENCE_MAX_BYTES } from './preference-ingest.js';
 import { EXECUTION_CLONE_KIND, EXECUTION_CLONE_PARENT_STAGES } from './execution-clone.js';
 import {
+  MACHINE_CONTROL_MODES,
+  MACHINE_KVM_FEATURES,
+} from './controlled-node-capabilities.js';
+import {
   NODE_ROLE,
   ENROLLMENT_OSES,
   type NodeRole,
@@ -1552,7 +1556,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: {
     name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES,
     description:
-      'Discover canonical controlled-node nodeIds or advisory availability; do not call it as a preflight if nodeId known. FULL only.',
+      'Discover canonical controlled-node nodeIds, availability, controlMode (aikvm|remote_desktop|headless), and kvmFeatures; do not call it as a preflight if nodeId known. FULL only.',
     inputSchema: objectSchema({
       includeOffline: booleanSchema('Include offline/exec-disabled machines (default false).'),
     }),
@@ -1569,6 +1573,8 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
           online: booleanSchema('Advisory online flag.'),
           execEnabled: booleanSchema('Exec enabled flag.'),
           role: stringSchema('Node role.', { enum: [NODE_ROLE.CONTROLLED] }),
+          controlMode: stringSchema('Control mode (aikvm | remote_desktop | headless).', { enum: [...MACHINE_CONTROL_MODES] }),
+          kvmFeatures: { type: 'array', description: 'AIKVM hardware features.', items: stringSchema('', { enum: [...MACHINE_KVM_FEATURES] }) },
           teamIds: { type: 'array', description: 'Group ids.', items: stringSchema('') },
           teamNames: { type: 'array', description: 'Group names.', items: stringSchema('') },
         }, ['name', 'online', 'execEnabled', 'role']),

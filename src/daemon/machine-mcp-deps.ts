@@ -22,6 +22,10 @@ import {
 } from '../../shared/shared-machine-authority.js';
 import type { RefreshSharedMachineAuthorityFn, RefreshSharedMachineAuthorityResult } from './shared-machine-authority.js';
 import { MACHINE_DENIAL_REASON, machineActionForComputerUseTool, machineActionRequiresExecute } from '../../shared/machine-access-policy.js';
+import {
+  classifyMachineControlMode,
+  extractMachineKvmFeatures,
+} from '../../shared/controlled-node-capabilities.js';
 import { NODE_ROLE, defaultRemoteExecShellForOs, type MachineExecHttpReason } from '../../shared/remote-exec.js';
 import { COMPUTER_USE_UNLOCK_SCREEN_TOOL, type ComputerUseHttpReason } from '../../shared/computer-use.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
@@ -350,18 +354,24 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     }
   };
 
-  const toSummary = (m: Awaited<ReturnType<typeof clientListMachines>>[number]): MachineSummaryForTool => ({
-    name: m.nodeId,
-    displayName: m.displayName,
-    ...(m.os ? { os: m.os } : {}),
-    online: m.online,
-    execEnabled: m.execEnabled,
-    // /api/machines returns only controlled nodes by definition; publish the
-    // literal role the spec/output-schema require.
-    role: NODE_ROLE.CONTROLLED,
-    ...(Array.isArray(m.teamIds) && m.teamIds.length > 0 ? { teamIds: m.teamIds } : {}),
-    ...(Array.isArray(m.teamNames) && m.teamNames.length > 0 ? { teamNames: m.teamNames } : {}),
-  });
+  const toSummary = (m: Awaited<ReturnType<typeof clientListMachines>>[number]): MachineSummaryForTool => {
+    const controlMode = classifyMachineControlMode(m.capabilities);
+    const kvmFeatures = extractMachineKvmFeatures(m.capabilities);
+    return {
+      name: m.nodeId,
+      displayName: m.displayName,
+      ...(m.os ? { os: m.os } : {}),
+      online: m.online,
+      execEnabled: m.execEnabled,
+      // /api/machines returns only controlled nodes by definition; publish the
+      // literal role the spec/output-schema require.
+      role: NODE_ROLE.CONTROLLED,
+      ...(controlMode ? { controlMode } : {}),
+      ...(kvmFeatures.length > 0 ? { kvmFeatures } : {}),
+      ...(Array.isArray(m.teamIds) && m.teamIds.length > 0 ? { teamIds: m.teamIds } : {}),
+      ...(Array.isArray(m.teamNames) && m.teamNames.length > 0 ? { teamNames: m.teamNames } : {}),
+    };
+  };
 
   const formatControlPlaneFailure = (
     err: MachineControlPlaneError,

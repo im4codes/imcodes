@@ -8383,13 +8383,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     displayName: string,
     savedButtonSelection?: SavedPickerSelection | null,
     recordedRange?: RecordedInlineTriggerRange | null,
+    capabilities?: readonly unknown[],
   ) => {
+    const refOptions = capabilities !== undefined ? { capabilities } : undefined;
     if (recordedRange) {
       const el = divRef.current;
       const current = el ? readComposerElementText(el, { preserveEditingLines: true }) : '';
       if (current !== recordedRange.textSnapshot) return;
       if (recordedRange.end < recordedRange.textSnapshot.length) {
-        replaceComposerRange(recordedRange.symbolStart, recordedRange.end, buildMachineComposerReference(nodeId, displayName), {
+        replaceComposerRange(recordedRange.symbolStart, recordedRange.end, buildMachineComposerReference(nodeId, displayName, refOptions), {
           trailingSpace: true,
           leadingSpaceIfNeeded: false,
         });
@@ -8397,7 +8399,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     }
     if (savedButtonSelection) {
-      applyButtonPickerInsertion(buildMachineComposerReference(nodeId, displayName), savedButtonSelection);
+      applyButtonPickerInsertion(buildMachineComposerReference(nodeId, displayName, refOptions), savedButtonSelection);
       return;
     }
     const el = divRef.current;
@@ -8410,7 +8412,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
-    insertMachineMarkerAtCaret(nodeId, displayName);
+    insertMachineMarkerAtCaret(nodeId, displayName, refOptions);
     const nextText = el ? readComposerElementText(el) : '';
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
@@ -8422,9 +8424,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     displayName: string,
     savedButtonSelection?: SavedPickerSelection | null,
     recordedRange?: RecordedInlineTriggerRange | null,
+    capabilities?: readonly unknown[],
   ) => {
     invalidatePendingLocalNodeActivation();
-    applyComposerMachineInsert(nodeId, displayName, savedButtonSelection, recordedRange);
+    applyComposerMachineInsert(nodeId, displayName, savedButtonSelection, recordedRange, capabilities);
   }, [applyComposerMachineInsert, invalidatePendingLocalNodeActivation]);
 
   const insertAgentHostLabel = useCallback((
@@ -8729,7 +8732,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const recordedRange = consumeInlineTriggerRange('machine', ['machine']);
       setMachinePickerOpen(false);
       setMachineQuery('');
-      insertMachineMarker(entry.nodeId, entry.displayName || label, savedButtonSelection, recordedRange);
+      insertMachineMarker(
+        entry.nodeId,
+        entry.displayName || label,
+        savedButtonSelection,
+        recordedRange,
+        entry.machine?.capabilities,
+      );
       return true;
     }
     if ((isAgent || isMerged) && entry.agentServerName) {
@@ -13314,7 +13323,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           const recordedRange = consumeInlineTriggerRange('machine', ['machine']);
           setMachinePickerOpen(false);
           setMachineQuery('');
-          if (chosen?.nodeId) insertMachineMarker(chosen.nodeId, chosen.displayName, savedButtonSelection, recordedRange);
+          if (chosen?.nodeId) {
+            insertMachineMarker(chosen.nodeId, chosen.displayName, savedButtonSelection, recordedRange, chosen.capabilities);
+          }
         }
         return;
       }
@@ -17663,7 +17674,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onAppendPaths={appendToInput}
             onInsertAlias={insertAliasMarker}
             machines={machineAll}
-            onInsertMachine={insertMachineMarker}
+            onInsertMachine={(nodeId, displayName, capabilities) => {
+              insertMachineMarker(nodeId, displayName, undefined, undefined, capabilities);
+            }}
             projectKey={activeSession?.contextNamespace?.projectId || activeSession?.project}
             onInsertVerificationMachine={(machine) => appendToInput([
               t('quick_input.verification_reference', {
@@ -17983,7 +17996,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               }
               insertAliasMarker(name, savedButtonSelection);
             }}
-            onSelectMachine={(refName, displayName) => {
+            onSelectMachine={(refName, displayName, capabilities) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
               const activeTrigger = consumeActiveButtonTrigger('at');
               const recordedRange = consumeInlineTriggerRange('at', ['at']);
@@ -17995,10 +18008,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               if (range?.stale) return;
               if (range && (activeTrigger || range.end < range.text.length)) {
                 invalidatePendingLocalNodeActivation();
-                replaceComposerRange(range.start, range.end, buildMachineComposerReference(refName, displayName), {
-                  trailingSpace: true,
-                  leadingSpaceIfNeeded: false,
-                });
+                replaceComposerRange(
+                  range.start,
+                  range.end,
+                  buildMachineComposerReference(refName, displayName, capabilities !== undefined ? { capabilities } : undefined),
+                  {
+                    trailingSpace: true,
+                    leadingSpaceIfNeeded: false,
+                  },
+                );
                 return;
               }
               if (!savedButtonSelection) {
@@ -18016,7 +18034,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   sel?.addRange(range);
                 } catch { /* jsdom lacks Selection API */ }
               }
-              insertMachineMarker(refName, displayName, savedButtonSelection);
+              insertMachineMarker(refName, displayName, savedButtonSelection, undefined, capabilities);
             }}
             onSelectSkill={(skill) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
@@ -18355,7 +18373,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                       const recordedRange = consumeInlineTriggerRange('machine', ['machine']);
                       setMachinePickerOpen(false);
                       setMachineQuery('');
-                      if (m.nodeId) insertMachineMarker(m.nodeId, m.displayName, savedButtonSelection, recordedRange);
+                      if (m.nodeId) {
+                        insertMachineMarker(m.nodeId, m.displayName, savedButtonSelection, recordedRange, m.capabilities);
+                      }
                     }}
                     onMouseEnter={() => setMachineHighlightIdx(itemIdx)}
                   >

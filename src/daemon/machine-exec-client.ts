@@ -27,6 +27,8 @@ import {
   MACHINE_EXEC_HTTP_RESPONSE_MAX_BYTES,
   MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE,
   MACHINE_EXEC_HTTP_STREAM_MAX_BYTES,
+  MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY,
+  MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE,
   MACHINE_LIST_MAX_ITEMS,
   NODE_ROLE,
   REMOTE_EXEC_DEFAULT_TIMEOUT_MS,
@@ -44,6 +46,10 @@ import {
   type MachineSummary,
   DAEMON_MACHINE_LIST_ITEM_KEYS,
 } from '../../shared/remote-exec.js';
+import {
+  CONTROLLED_NODE_CAPABILITY_MAX_ITEMS,
+  CONTROLLED_NODE_CAPABILITY_MAX_LENGTH,
+} from '../../shared/controlled-node-capabilities.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import { isValidMachineName } from '../../shared/machine-reference.js';
 import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
@@ -846,6 +852,18 @@ function isValidMachineListItem(v: unknown): v is MachineListItem {
   const groupList = (value: unknown): boolean =>
     value === undefined || (Array.isArray(value) && value.every((entry) => typeof entry === 'string'));
   if (!groupList(m.teamIds) || !groupList(m.teamNames)) return false;
+  // Forward-compatible: accept bounded string arrays so a newer Server
+  // advertising a future capability token never fails list validation.
+  if (
+    m.capabilities !== undefined
+    && (!Array.isArray(m.capabilities)
+      || m.capabilities.length > CONTROLLED_NODE_CAPABILITY_MAX_ITEMS
+      || !m.capabilities.every(
+        (entry) => typeof entry === 'string' && entry.length <= CONTROLLED_NODE_CAPABILITY_MAX_LENGTH,
+      ))
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -864,7 +882,9 @@ export async function listMachines(opts: {
   const base = opts.serverUrl.replace(/\/+$/, '');
   let res: Response;
   try {
-    res = await doFetch(`${base}/api/machines?serverId=${encodeURIComponent(opts.sourceServerId)}`, {
+    res = await doFetch(
+      `${base}/api/machines?serverId=${encodeURIComponent(opts.sourceServerId)}&${MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY}=${MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE}`,
+      {
       headers: authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });

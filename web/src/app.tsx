@@ -7286,7 +7286,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const handleCiteMachineIntoComposer = useCallback((machine: MachineListItem) => {
     if (!machine.nodeId) return;
-    const marker = buildMachineComposerReference(machine.nodeId, machine.displayName);
+    const marker = buildMachineComposerReference(machine.nodeId, machine.displayName, {
+      capabilities: machine.capabilities,
+    });
     const inputEl = activeSession ? inputRefsMap.current.get(activeSession) : null;
     if (!inputEl) {
       copyToClipboard(marker, () => showSuccessToast(`${trans('common.copied')}: ${marker}`));

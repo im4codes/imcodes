@@ -163,7 +163,9 @@ export function TaskModeQuickCiteBar({
                       disabled={!isCanonicalNode}
                       onClick={() => {
                         if (!isCanonicalNode || !nodeId) return;
-                        onInsertMarker(buildMachineComposerReference(nodeId, m.displayName));
+                        onInsertMarker(buildMachineComposerReference(nodeId, m.displayName, {
+                          capabilities: m.capabilities,
+                        }));
                         setActivePicker(null);
                         setQuery('');
                       }}

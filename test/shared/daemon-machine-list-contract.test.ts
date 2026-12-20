@@ -80,4 +80,28 @@ describe('daemon machine-list contract', () => {
     const picked = pickDaemonMachineListItem({ serverId: 's1', online: true });
     expect(Object.keys(picked).sort()).toEqual(['online', 'serverId']);
   });
+
+  it('includes capabilities only when explicitly opted in for newer daemons', () => {
+    const input = {
+      serverId: 's1',
+      nodeId: '1234567890',
+      name: 'n',
+      refName: 'r',
+      displayName: 'onecloud (linux)',
+      online: true,
+      nodeRole: 'controlled',
+      execEnabled: true,
+      capabilities: ['kvm.aikvm.v1', 'kvm.atx.v1'],
+      teamIds: ['t1'],
+    };
+    expect(pickDaemonMachineListItem(input)).not.toHaveProperty('capabilities');
+    expect(pickDaemonMachineListItem(input, { includeCapabilities: true })).toMatchObject({
+      serverId: 's1',
+      nodeId: '1234567890',
+      capabilities: ['kvm.aikvm.v1', 'kvm.atx.v1'],
+    });
+    expect(pickDaemonMachineListItem(input, { includeCapabilities: true })).not.toHaveProperty('teamIds');
+    expect(pickDaemonMachineListItem({ serverId: 's1', online: true }, { includeCapabilities: true }))
+      .not.toHaveProperty('capabilities');
+  });
 });

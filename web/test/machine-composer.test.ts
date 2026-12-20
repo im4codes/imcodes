@@ -1,3 +1,5 @@
+import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
+import { KVM_CAPABILITY } from '@shared/kvm.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   isInlineMachineQueryPaste,
@@ -352,5 +354,23 @@ describe('round-trip & multi-identity send resolution', () => {
         'alias-cn-1': 'srv-cn-1',
       },
     });
+  });
+
+  it('inserts [AIKVM] / [RemoteDesktop] tags via insertMachineMarkerAtCaret when capabilities are provided', () => {
+    const execCommand = vi.fn(() => true);
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = { execCommand };
+    try {
+      expect(insertMachineMarkerAtCaret('9789066679', 'onecloud (linux)', { capabilities: [KVM_CAPABILITY.AIKVM] })).toBe(true);
+      expect(execCommand).toHaveBeenLastCalledWith('insertText', false, '^^(9789066679)-(onecloud (linux) [AIKVM])');
+
+      expect(insertMachineMarkerAtCaret('7454097385', 'Office PC (win)', { capabilities: [REMOTE_DESKTOP_CAPABILITY] })).toBe(true);
+      expect(execCommand).toHaveBeenLastCalledWith('insertText', false, '^^(7454097385)-(Office PC (win) [RemoteDesktop])');
+
+      expect(insertMachineMarkerAtCaret('1000000003', 'Build Box', { capabilities: ['file.transfer.directory.v1'] })).toBe(true);
+      expect(execCommand).toHaveBeenLastCalledWith('insertText', false, '^^(1000000003)-(Build Box)');
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
   });
 });
