@@ -837,11 +837,19 @@ describe('auth nonce exchange API', () => {
   it('distinguishes failed preference reads from missing values for strict reconciliation', async () => {
     const fetchMock = vi.mocked(fetch);
     fetchMock.mockResolvedValue(jsonResponse({ error: 'unavailable' }, 503));
-    const { getUserPref } = await import('../src/api.js');
+    const { getUserPref, ApiError } = await import('../src/api.js');
     await expect(getUserPref('server_pinned')).resolves.toBeNull();
     await expect(getUserPref('server_pinned', { strict: true })).rejects.toMatchObject({ status: 503 });
     fetchMock.mockResolvedValue(jsonResponse({ value: null }));
     await expect(getUserPref('server_pinned', { strict: true })).resolves.toBeNull();
+
+    // ApiError omits trailing ": " when body/code is empty or whitespace.
+    expect(new ApiError(502, '').message).toBe('API 502');
+    expect(new ApiError(502, '   \n\t ').message).toBe('API 502');
+    expect(new ApiError(502, JSON.stringify({ error: '' })).message).toBe('API 502');
+    expect(new ApiError(502, JSON.stringify({ error: '   ' })).message).toBe('API 502');
+    expect(new ApiError(502, JSON.stringify({ error: 'bad_gateway' })).message).toBe('API 502: bad_gateway');
+    expect(new ApiError(502, 'Bad Gateway').message).toBe('API 502: Bad Gateway');
   });
 
   it('keeps current user, admin, and preference wrappers on stable contracts', async () => {

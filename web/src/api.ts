@@ -3126,7 +3126,8 @@ export class ApiError extends Error {
 
   constructor(public status: number, public body: string) {
     const { code, errorCode } = parseApiErrorDetails(body);
-    super(`API ${status}: ${code ?? body}`);
+    const detail = (code ?? body ?? '').trim();
+    super(detail ? `API ${status}: ${detail}` : `API ${status}`);
     this.name = 'ApiError';
     this.code = code;
     this.errorCode = errorCode;

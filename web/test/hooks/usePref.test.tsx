@@ -148,8 +148,8 @@ describe('usePref', () => {
     await screen.findByText('a:value-a');
     await act(async () => { screen.getByTestId('switch-key').click(); await Promise.resolve(); });
     await screen.findByText('b:value-b');
-    expect(getUserPrefMock).toHaveBeenCalledWith('a');
-    expect(getUserPrefMock).toHaveBeenCalledWith('b');
+    expect(getUserPrefMock).toHaveBeenCalledWith('a', { strict: true });
+    expect(getUserPrefMock).toHaveBeenCalledWith('b', { strict: true });
   });
 
   it('detaches the single dispatcher on reset so a later cache installs a fresh one', async () => {
@@ -172,12 +172,12 @@ describe('usePref', () => {
     });
     const view = render(<Probe prefKey="primary" />);
     await screen.findByText(':true');
-    expect(getUserPrefMock).toHaveBeenCalledWith('primary');
-    expect(getUserPrefMock).not.toHaveBeenCalledWith('legacy');
+    expect(getUserPrefMock).toHaveBeenCalledWith('primary', { strict: true });
+    expect(getUserPrefMock).not.toHaveBeenCalledWith('legacy', { strict: true });
 
     view.rerender(<Probe prefKey="primary" legacyKey="legacy" />);
     await screen.findByText('legacy-late:true');
-    expect(getUserPrefMock).toHaveBeenCalledWith('legacy');
+    expect(getUserPrefMock).toHaveBeenCalledWith('legacy', { strict: true });
     expect(saveUserPrefMock).toHaveBeenCalledWith('primary', 'legacy-late');
   });
 
@@ -211,7 +211,7 @@ describe('usePref', () => {
 
     view.rerender(<Probe prefKey="primary" legacyKey="legacy" />);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(getUserPrefMock).not.toHaveBeenCalledWith('legacy');
+    expect(getUserPrefMock).not.toHaveBeenCalledWith('legacy', { strict: true });
     expect(saveUserPrefMock).not.toHaveBeenCalledWith('primary', 'legacy-value');
     expect(screen.getByTestId('value').textContent).toBe('primary-value:true');
   });
@@ -318,7 +318,7 @@ describe('usePref', () => {
       );
     }
     render(<Burst />);
-    await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith('k'));
+    await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith('k', { strict: true }));
     await act(async () => { screen.getByTestId('burst').click(); await Promise.resolve(); });
     expect(screen.getByTestId('burst-value').textContent).toBe('new-24');
     emitPrefChanged('k', 'old');
@@ -335,7 +335,7 @@ describe('usePref', () => {
     expect(saveUserPrefMock).not.toHaveBeenCalled();
     primary.resolve(null);
     await screen.findByText(':true');
-    expect(getUserPrefMock).not.toHaveBeenCalledWith('legacy');
+    expect(getUserPrefMock).not.toHaveBeenCalledWith('legacy', { strict: true });
     expect(screen.getByTestId('value').textContent).toBe(':true');
   });
 
@@ -392,5 +392,160 @@ describe('usePref', () => {
     expect(parseBooleanish(true)).toBe(true);
     expect(parseBooleanish('true')).toBe(true);
     expect(parseBooleanish(false)).toBe(false);
+  });
+
+  it('keeps loaded:false and sets error when initial load fails with 502 or network error', async () => {
+    function ErrorProbe({ prefKey }: { prefKey: string }) {
+      const pref = usePref<boolean>(prefKey, { parse: parseBooleanish });
+      return <div data-testid="err-probe">{String(pref.value)}:{String(pref.loaded)}:{pref.error ? 'err' : 'ok'}</div>;
+    }
+
+    const err502 = Object.assign(new Error('API 502'), { status: 502 });
+    getUserPrefMock.mockRejectedValueOnce(err502);
+    const v1 = render(<ErrorProbe prefKey="show_tool_calls" />);
+    await waitFor(() => {
+      expect(screen.getByTestId('err-probe').textContent).toBe('null:false:err');
+    });
+    expect(getUserPrefMock).toHaveBeenCalledWith('show_tool_calls', { strict: true });
+    v1.unmount();
+
+    __resetPrefCacheForTests();
+    getUserPrefMock.mockReset();
+    getUserPrefMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    render(<ErrorProbe prefKey="show_tool_calls" />);
+    await waitFor(() => {
+      expect(screen.getByTestId('err-probe').textContent).toBe('null:false:err');
+    });
+  });
+
+  it('preserves previously loaded preference value when a subsequent reload hits 502', async () => {
+    getUserPrefMock.mockResolvedValueOnce('persisted');
+    render(<Probe prefKey="k" />);
+    await screen.findByText('persisted:true');
+
+    getUserPrefMock.mockRejectedValueOnce(Object.assign(new Error('API 502'), { status: 502 }));
+    await act(async () => {
+      screen.getByTestId('value-reload').click();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId('value').textContent).toBe('persisted:true');
+  });
+
+  it('does not latch migrationAttempted when a legacy key fetch fails transiently with 502', async () => {
+    let legacyCalls = 0;
+    getUserPrefMock.mockImplementation(async (key: string) => {
+      if (key === 'primary') return null;
+      if (key === 'legacy') {
+        legacyCalls += 1;
+        if (legacyCalls === 1) throw Object.assign(new Error('API 502'), { status: 502 });
+        return 'migrated-after-502';
+      }
+      return null;
+    });
+    render(<Probe prefKey="primary" legacyKey="legacy" />);
+    await waitFor(() => expect(legacyCalls).toBe(1));
+    expect(screen.getByTestId('value').textContent).toBe(':false');
+
+    await act(async () => {
+      screen.getByTestId('value-reload').click();
+      await Promise.resolve();
+    });
+    await screen.findByText('migrated-after-502:true');
+    expect(legacyCalls).toBe(2);
+    expect(saveUserPrefMock).toHaveBeenCalledWith('primary', 'migrated-after-502');
+  });
+
+  it('retries transient 5xx failures with bounded backoff, recovers on 200, and cleans up on unmount', async () => {
+    vi.useFakeTimers();
+    try {
+      const err502 = Object.assign(new Error('API 502'), { status: 502 });
+      getUserPrefMock
+        .mockRejectedValueOnce(err502)
+        .mockResolvedValueOnce('recovered');
+
+      render(<Probe prefKey="retry-k" />);
+      await act(async () => { await Promise.resolve(); });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('value').textContent).toBe(':false');
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('value').textContent).toBe('recovered:true');
+
+      // Ensure no further retries fire after success.
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(2);
+
+      // Bounded cap: permanent 502 stops after 1 initial + 5 retries (6 total calls).
+      __resetPrefCacheForTests();
+      getUserPrefMock.mockReset();
+      getUserPrefMock.mockRejectedValue(err502);
+      const view = render(<Probe prefKey="cap-k" />);
+      await act(async () => { await Promise.resolve(); });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      for (const delay of [1_000, 2_000, 4_000, 8_000, 15_000]) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(delay); });
+      }
+      expect(getUserPrefMock).toHaveBeenCalledTimes(6);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(6);
+
+      // Unmount cleans up pending retry timer and online listener.
+      view.unmount();
+      __resetPrefCacheForTests();
+      getUserPrefMock.mockReset();
+      getUserPrefMock.mockRejectedValue(err502);
+      const unmountedView = render(<Probe prefKey="unmount-k" />);
+      await act(async () => { await Promise.resolve(); });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      unmountedView.unmount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      window.dispatchEvent(new Event('online'));
+      await act(async () => { await Promise.resolve(); });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers on browser online event after transient 5xx and never retries 401/403/400', async () => {
+    vi.useFakeTimers();
+    try {
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      };
+      const err503 = Object.assign(new Error('API 503'), { status: 503 });
+      getUserPrefMock.mockRejectedValueOnce(err503).mockResolvedValueOnce('online-recovered');
+      render(<Probe prefKey="online-k" />);
+      await act(flushMicrotasks);
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('value').textContent).toBe(':false');
+
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+        await flushMicrotasks();
+      });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('value').textContent).toBe('online-recovered:true');
+
+      for (const status of [400, 401, 403]) {
+        __resetPrefCacheForTests();
+        getUserPrefMock.mockReset();
+        getUserPrefMock.mockRejectedValue(Object.assign(new Error(`API ${status}`), { status }));
+        const v = render(<Probe prefKey={`err-${status}`} />);
+        await act(flushMicrotasks);
+        expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+        await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+        await act(async () => {
+          window.dispatchEvent(new Event('online'));
+          await flushMicrotasks();
+        });
+        expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+        v.unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

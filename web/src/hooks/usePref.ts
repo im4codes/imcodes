@@ -31,9 +31,84 @@ type PrefEntry = {
   hasLocalPrimaryWrite: boolean;
   needsLegacyRetry: boolean;
   recentLocalWrites: Array<{ version: number; raw: unknown; source: 'set' | 'save' | 'migration' }>;
+  consumerCount: number;
+  retryAttempt: number;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+  onlineListenerCleanup: (() => void) | null;
+  lastErrorRetryable: boolean;
 };
 
 const MAX_RECENT_LOCAL_WRITES = 20;
+const PREF_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
+
+function isRetryablePrefError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if ('name' in error && (error as { name?: unknown }).name === 'AbortError') return false;
+  if ('status' in error && typeof (error as { status?: unknown }).status === 'number') {
+    const status = (error as { status: number }).status;
+    return status >= 500 && status < 600;
+  }
+  return error instanceof TypeError;
+}
+
+function clearPrefRetry(entry: PrefEntry): void {
+  if (entry.retryTimer !== null) {
+    clearTimeout(entry.retryTimer);
+    entry.retryTimer = null;
+  }
+  if (entry.onlineListenerCleanup) {
+    try { entry.onlineListenerCleanup(); } catch { /* ignore */ }
+    entry.onlineListenerCleanup = null;
+  }
+}
+
+function clearPrefRetryState(entry: PrefEntry): void {
+  clearPrefRetry(entry);
+  entry.retryAttempt = 0;
+  entry.lastErrorRetryable = false;
+}
+
+function ensureOnlineRecoveryListener(entry: PrefEntry): void {
+  if (entry.onlineListenerCleanup || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return;
+  }
+  const onOnline = () => {
+    if (entry.consumerCount <= 0 || !entry.lastErrorRetryable) return;
+    const snap = entry.resource.peek();
+    if (snap.loading || !snap.error) return;
+    clearPrefRetry(entry);
+    entry.retryAttempt = 0;
+    void entry.resource.reload().catch(() => undefined);
+  };
+  window.addEventListener('online', onOnline);
+  entry.onlineListenerCleanup = () => {
+    window.removeEventListener('online', onOnline);
+  };
+}
+
+function schedulePrefRetry(entry: PrefEntry, error: unknown): void {
+  if (!isRetryablePrefError(error)) {
+    clearPrefRetryState(entry);
+    return;
+  }
+  entry.lastErrorRetryable = true;
+  if (entry.consumerCount <= 0) return;
+  ensureOnlineRecoveryListener(entry);
+  if (entry.retryTimer !== null) return;
+  if (entry.retryAttempt >= PREF_RETRY_DELAYS_MS.length) return;
+  const delayMs = PREF_RETRY_DELAYS_MS[entry.retryAttempt]!;
+  entry.retryAttempt += 1;
+  entry.retryTimer = setTimeout(() => {
+    entry.retryTimer = null;
+    if (entry.consumerCount <= 0) {
+      clearPrefRetry(entry);
+      return;
+    }
+    const snap = entry.resource.peek();
+    if (snap.loading || !snap.error) return;
+    void entry.resource.reload().catch(() => undefined);
+  }, delayMs);
+}
 
 const prefEntries = new Map<string, PrefEntry>();
 let prefDispatcherUnsubscribe: (() => void) | null = null;
@@ -129,6 +204,7 @@ function applyPrimaryEvent(entry: PrefEntry, rawValue: unknown, meta?: UserPrefC
     }
   }
   entry.primaryAuthoritative = true;
+  clearPrefRetryState(entry);
   entry.resource.mutate(rawValue);
 }
 
@@ -167,27 +243,49 @@ function createPrefEntry(key: string, legacyKeys: string[]): PrefEntry {
     hasLocalPrimaryWrite: false,
     needsLegacyRetry: false,
     recentLocalWrites: [],
+    consumerCount: 0,
+    retryAttempt: 0,
+    retryTimer: null,
+    onlineListenerCleanup: null,
+    lastErrorRetryable: false,
   };
   entry.resource = createSharedResource<unknown>({
     fetcher: async () => {
-      const primary = await getUserPref(key);
-      if (primary !== null) {
-        entry.primaryAuthoritative = true;
-        return primary;
-      }
-      if (entry.legacyKeys.length === 0 || entry.migrationAttempted) return null;
-      entry.migrationAttempted = true;
-      for (const legacyKey of entry.legacyKeys) {
-        const legacy = await getUserPref(legacyKey);
-        if (entry.primaryAuthoritative || entry.hasLocalPrimaryWrite) return entry.resource.peek().value ?? null;
-        if (legacy !== null) {
-          recordLocalWrite(entry, legacy, 'migration');
+      try {
+        const primary = await getUserPref(key, { strict: true });
+        if (primary !== null) {
           entry.primaryAuthoritative = true;
-          void saveUserPref(key, legacy).catch(() => undefined);
-          return legacy;
+          clearPrefRetryState(entry);
+          return primary;
         }
+        if (entry.legacyKeys.length === 0 || entry.migrationAttempted) {
+          clearPrefRetryState(entry);
+          return null;
+        }
+        for (const legacyKey of entry.legacyKeys) {
+          const legacy = await getUserPref(legacyKey, { strict: true });
+          if (entry.primaryAuthoritative || entry.hasLocalPrimaryWrite) {
+            clearPrefRetryState(entry);
+            return entry.resource.peek().value ?? null;
+          }
+          if (legacy !== null) {
+            entry.migrationAttempted = true;
+            recordLocalWrite(entry, legacy, 'migration');
+            entry.primaryAuthoritative = true;
+            clearPrefRetryState(entry);
+            void saveUserPref(key, legacy).catch(() => undefined);
+            return legacy;
+          }
+        }
+        entry.migrationAttempted = true;
+        clearPrefRetryState(entry);
+        return null;
+      } catch (error) {
+        if (prefEntries.get(key) === entry) {
+          schedulePrefRetry(entry, error);
+        }
+        throw error;
       }
-      return null;
     },
   });
   return entry;
@@ -241,6 +339,7 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
     useEffect(() => undefined, []);
     useMemo(() => null, []);
     useEffect(() => undefined, []);
+    useEffect(() => undefined, []);
     return {
       value: null,
       rawValue: null,
@@ -261,6 +360,19 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
     [snapshot.value, opts?.parse],
   );
   useEffect(() => {
+    entry.consumerCount += 1;
+    const latest = entry.resource.peek();
+    if (latest.error && isRetryablePrefError(latest.error)) {
+      schedulePrefRetry(entry, latest.error);
+    }
+    return () => {
+      entry.consumerCount = Math.max(0, entry.consumerCount - 1);
+      if (entry.consumerCount === 0) {
+        clearPrefRetry(entry);
+      }
+    };
+  }, [entry]);
+  useEffect(() => {
     if (!entry.needsLegacyRetry) return;
     entry.needsLegacyRetry = false;
     void entry.resource.reload().catch(() => undefined);
@@ -273,6 +385,7 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
       entry.primaryAuthoritative = true;
       entry.hasLocalPrimaryWrite = true;
     }
+    clearPrefRetryState(entry);
     entry.resource.mutate(raw);
   };
 
@@ -283,6 +396,7 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
     recordLocalWrite(entry, raw, 'save');
     entry.primaryAuthoritative = true;
     entry.hasLocalPrimaryWrite = true;
+    clearPrefRetryState(entry);
     entry.resource.mutate(raw);
     try {
       await saveUserPref(key, raw);
@@ -294,6 +408,7 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
   };
 
   const reload = async () => {
+    clearPrefRetryState(entry);
     const raw = await entry.resource.reload();
     return parseForConsumer(raw, opts?.parse);
   };
@@ -312,7 +427,11 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
 }
 
 export function __resetPrefCacheForTests(): void {
-  for (const entry of prefEntries.values()) entry.resource.disposeForTests();
+  for (const entry of prefEntries.values()) {
+    clearPrefRetryState(entry);
+    entry.consumerCount = 0;
+    entry.resource.disposeForTests();
+  }
   prefEntries.clear();
   try { prefDispatcherUnsubscribe?.(); } catch { /* ignore */ }
   prefDispatcherUnsubscribe = null;

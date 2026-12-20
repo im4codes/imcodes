@@ -925,7 +925,7 @@ describe('P2pConfigPanel', () => {
     // Session 1
     const { unmount: u1 } = renderPanel({ activeSession: 'deck_proj_brain', onSave: onSave1 });
     await flush();
-    expect(getUserPrefMock).toHaveBeenCalledWith('p2p_session_config:srv-main:deck_proj_brain');
+    expect(getUserPrefMock).toHaveBeenCalledWith('p2p_session_config:srv-main:deck_proj_brain', { strict: true });
     u1();
     cleanup();
 
@@ -936,13 +936,13 @@ describe('P2pConfigPanel', () => {
     // Session 2 — different key
     renderPanel({ activeSession: 'deck_other_brain', onSave: onSave2 });
     await flush();
-    expect(getUserPrefMock).toHaveBeenCalledWith('p2p_session_config:srv-main:deck_other_brain');
+    expect(getUserPrefMock).toHaveBeenCalledWith('p2p_session_config:srv-main:deck_other_brain', { strict: true });
   });
 
   it('uses separate P2P config keys for the same session name on different servers', async () => {
     const { unmount } = renderPanel({ activeSession: 'deck_proj_brain', serverId: 'srv-one' });
     await flush();
-    expect(getUserPrefMock).toHaveBeenCalledWith('p2p_session_config:srv-one:deck_proj_brain');
+    expect(getUserPrefMock).toHaveBeenCalledWith('p2p_session_config:srv-one:deck_proj_brain', { strict: true });
     unmount();
     cleanup();
 
@@ -952,8 +952,8 @@ describe('P2pConfigPanel', () => {
 
     renderPanel({ activeSession: 'deck_proj_brain', serverId: 'srv-two' });
     await flush();
-    expect(getUserPrefMock).toHaveBeenCalledWith('p2p_session_config:srv-two:deck_proj_brain');
-    expect(getUserPrefMock).not.toHaveBeenCalledWith('p2p_session_config:srv-one:deck_proj_brain');
+    expect(getUserPrefMock).toHaveBeenCalledWith('p2p_session_config:srv-two:deck_proj_brain', { strict: true });
+    expect(getUserPrefMock).not.toHaveBeenCalledWith('p2p_session_config:srv-one:deck_proj_brain', { strict: true });
   });
 
   it('loads saved config from server for the active session', async () => {

@@ -7,6 +7,8 @@ import { h } from 'preact';
 
 const toolPref = vi.hoisted(() => ({
   value: true as boolean | null,
+  loaded: true,
+  error: null as unknown | null,
   save: vi.fn(async (_value: boolean) => undefined),
 }));
 
@@ -47,10 +49,10 @@ vi.mock('../src/hooks/usePref.js', () => ({
   usePref: (key?: string) => ({
     value: key === 'show_tool_calls' ? toolPref.value : false,
     rawValue: key === 'show_tool_calls' ? toolPref.value : false,
-    loaded: true,
+    loaded: key === 'show_tool_calls' ? toolPref.loaded : true,
     loading: false,
     stale: false,
-    error: null,
+    error: key === 'show_tool_calls' ? toolPref.error : null,
     save: key === 'show_tool_calls' ? toolPref.save : vi.fn(async () => undefined),
     set: () => undefined,
     reload: async () => (key === 'show_tool_calls' ? toolPref.value : false),
@@ -78,6 +80,8 @@ function expectRobotAvatar(root: ParentNode | null | undefined) {
 afterEach(() => {
   cleanup();
   toolPref.value = true;
+  toolPref.loaded = true;
+  toolPref.error = null;
   toolPref.save.mockClear();
 });
 
@@ -929,5 +933,44 @@ describe('UsageFooter', () => {
     expect(idleInline).toBeTruthy();
     expect(idleInline?.getAttribute('aria-label')).toBe('Agent idle — waiting for input');
     expect(idleView.container.querySelector('.session-live-status-text')).toBeNull();
+  });
+
+  it('hides the pick-view prompt when show_tool_calls fails to load with 502 and shows it only when genuinely unset', () => {
+    const sampleUsage = {
+      inputTokens: 100,
+      cacheTokens: 0,
+      contextWindow: 200_000,
+      contextWindowSource: USAGE_CONTEXT_WINDOW_SOURCES.PRESET,
+      model: 'claude-sonnet',
+    };
+    // Transient 502/network error keeps loaded:false, value:null -> must NOT pop onboarding bubble.
+    toolPref.value = null;
+    toolPref.loaded = false;
+    toolPref.error = new Error('API 502');
+    const failedView = render(
+      <UsageFooter
+        usage={sampleUsage}
+        sessionName="deck_test_brain"
+        sessionState="idle"
+        agentType="claude-code"
+      />,
+    );
+    expect(failedView.container.textContent).not.toContain('chat.tool_calls_choose_prompt');
+    failedView.unmount();
+
+    // Genuine 200 { value: null } sets loaded:true, value:null -> shows first-run prompt.
+    toolPref.value = null;
+    toolPref.loaded = true;
+    toolPref.error = null;
+    const unsetView = render(
+      <UsageFooter
+        usage={sampleUsage}
+        sessionName="deck_test_brain"
+        sessionState="idle"
+        agentType="claude-code"
+      />,
+    );
+    expect(unsetView.container.textContent).toContain('chat.tool_calls_choose_prompt');
+    unsetView.unmount();
   });
 });
