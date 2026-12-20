@@ -2191,6 +2191,15 @@ enum FastElementActionResult {
 }
 
 impl ComputerUseManager {
+    #[cfg(target_os = "macos")]
+    fn resolve_macos_native_ocu_binary_for_manager(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if self.test_force_missing_desktop_ocu {
+            return None;
+        }
+        resolve_macos_native_ocu_binary(self.state_dir.as_deref())
+    }
+
     async fn mark_ocu_app_state_with_ids(
         &self,
         owner_key: &str,
@@ -2479,7 +2488,7 @@ impl ComputerUseManager {
                     }
                 }
                 // 2. Otherwise delegate to verified signed aiDesk.to app bundle (`--aidesk-cu-server`).
-                if let Some(bin) = resolve_macos_native_ocu_binary(self.state_dir.as_deref()) {
+                if let Some(bin) = self.resolve_macos_native_ocu_binary_for_manager() {
                     if is_macos_aidesk_ocu_binary(&bin) {
                         let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
                         let mut req = Map::new();
@@ -2910,7 +2919,7 @@ impl ComputerUseManager {
                         false,
                     )));
                 }
-                let Some(bin) = resolve_macos_native_ocu_binary(self.state_dir.as_deref()) else {
+                let Some(bin) = self.resolve_macos_native_ocu_binary_for_manager() else {
                     return Some(Err(("aidesk_cu_binary_missing".to_string(), false)));
                 };
                 let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
@@ -4318,6 +4327,10 @@ impl ComputerUseManager {
         has_test_ocu_hook: bool,
         allow_headless_linux_test: bool,
     ) -> Result<tokio::sync::MutexGuard<'a, Option<OcuMcpClient>>, (String, bool)> {
+        #[cfg(test)]
+        if self.test_force_missing_desktop_ocu && !has_test_ocu_hook {
+            return Err(("open_computer_use_helper_unavailable".to_string(), false));
+        }
         #[cfg(target_os = "linux")]
         let (binary, pre_resolved_linux_ctx) = if has_test_ocu_hook {
             (PathBuf::from("/test/mock-ocu"), None)

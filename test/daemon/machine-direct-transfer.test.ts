@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readFile, readdir, rm, stat, unlink, utimes, writeFile, type FileHandle } from 'node:fs/promises';
 import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect, createServer, type Server, type Socket } from 'node:net';
@@ -851,6 +851,19 @@ describe('machine direct encrypted TCP transfer', () => {
     } as const;
     let mutatedMidStream = false;
     let receivedFrames = 0;
+    let resolveMutationDone!: () => void;
+    let rejectMutationDone!: (error: unknown) => void;
+    const mutationDone = new Promise<void>((resolve, reject) => {
+      resolveMutationDone = resolve;
+      rejectMutationDone = reject;
+    });
+    const mutationDoneWithTimeout = () => Promise.race([
+      mutationDone,
+      new Promise<void>((_, reject) => {
+        const timer = setTimeout(() => reject(new Error('mid-stream mutation timed out')), 5_000);
+        timer.unref?.();
+      }),
+    ]);
     const midStreamServer = createServer((socket) => {
       void (async () => {
         const targetNonce = randomBytes(MACHINE_DIRECT_FILE_TRANSFER_LIMITS.NONCE_BYTES).toString('base64url');
@@ -865,10 +878,18 @@ describe('machine direct encrypted TCP transfer', () => {
           receivedFrames += 1;
           if (!mutatedMidStream) {
             mutatedMidStream = true;
+            socket.pause();
             void (async () => {
-              await writeFile(sourcePath, Buffer.alloc(200_000, 'B'));
-              const nextDate = new Date(largeStat.mtimeMs + 2_000);
-              await utimes(sourcePath, nextDate, nextDate);
+              try {
+                await writeFile(sourcePath, Buffer.alloc(200_000, 'B'));
+                const nextDate = new Date(largeStat.mtimeMs + 2_000);
+                await utimes(sourcePath, nextDate, nextDate);
+                resolveMutationDone();
+              } catch (error) {
+                rejectMutationDone(error);
+              } finally {
+                socket.resume();
+              }
             })();
           }
         });
@@ -877,11 +898,43 @@ describe('machine direct encrypted TCP transfer', () => {
     servers.push(midStreamServer);
     await new Promise<void>((resolve, reject) => { midStreamServer.once('error', reject); midStreamServer.listen({ host: '0.0.0.0', port: 0 }, resolve); });
     const port2 = (midStreamServer.address() as { port: number }).port;
-    const res2 = await sendMachineDirectFetch({
-      ...req2,
-      sourcePath,
-      candidates: [{ host: privateIpv4Host(), port: port2 }],
-    });
+    const probeHandle = await open(sourcePath, 'r');
+    const fileHandleProto = Object.getPrototypeOf(probeHandle) as { stat: FileHandle['stat'] };
+    await probeHandle.close();
+    const originalStat = fileHandleProto.stat;
+    const targetIno = BigInt(largeStat.ino);
+    let targetHandle: FileHandle | null = null;
+    let targetBigintCalls = 0;
+    // Deterministically wait for the peer-triggered mid-stream overwrite before the sender's
+    // post-DATA/pre-FINISH stat check so fast loopback kernel buffers cannot race past it.
+    fileHandleProto.stat = async function (this: FileHandle, options?: Parameters<FileHandle['stat']>[0]) {
+      const isBigint = Boolean(options && typeof options === 'object' && options.bigint);
+      if (this === targetHandle && targetBigintCalls >= 2) {
+        await mutationDoneWithTimeout();
+      }
+      const result = await originalStat.call(this, options as never);
+      if (isBigint) {
+        const ino = (result as { ino?: bigint }).ino;
+        if (targetHandle === null && ino === targetIno) {
+          targetHandle = this;
+          targetBigintCalls = 1;
+        } else if (this === targetHandle) {
+          targetBigintCalls += 1;
+        }
+      }
+      return result;
+    } as FileHandle['stat'];
+    let res2: Awaited<ReturnType<typeof sendMachineDirectFetch>>;
+    try {
+      res2 = await sendMachineDirectFetch({
+        ...req2,
+        sourcePath,
+        candidates: [{ host: privateIpv4Host(), port: port2 }],
+      });
+    } finally {
+      fileHandleProto.stat = originalStat;
+    }
+    expect(mutatedMidStream).toBe(true);
     expect(receivedFrames).toBeGreaterThan(0);
     expect(res2).toEqual({
       type: MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_ERROR,

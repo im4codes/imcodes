@@ -818,6 +818,88 @@ describe('Target Machine button & pinned entries', () => {
     expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).not.toContain('Late Local PC');
   });
 
+  it('does not reset or starve the 1200ms pending local-node online poll on unrelated re-renders', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const offlineSelf: MachineListItem = {
+      serverId: 'srv-self',
+      nodeId: '1000000099',
+      refName: 'this-pc',
+      displayName: 'Late Local PC',
+      os: 'darwin',
+      online: false,
+      execEnabled: true,
+    };
+    activeMachines = [...groupedMachines, offlineSelf];
+    refetchMachinesSpy = vi.fn(async () => activeMachines);
+
+    const installThisComputer = vi.fn(async () => ({ ok: true as const, nodeId: '1000000099', localBoundServerId: 'srv-self' }));
+    (window as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      localNode: {
+        getStatus: vi.fn(async () => ({
+          currentOrigin: 'https://im.example',
+          nodeId: null,
+          identityServerOrigin: null,
+          boundToDifferentServer: false,
+          localBoundServerId: 'srv-agent-other',
+          canInstallThisComputer: true,
+          installing: false,
+        })),
+        installThisComputer,
+        onChanged: () => () => {},
+      },
+    };
+
+    const { container, rerender, ws, onSend } = renderControls({
+      activeSession: { name: 'deck_nostarve', runtimeType: 'transport', agentType: 'claude-code' },
+      serverId: 'srv-1',
+      serverName: 'Remote Agent',
+    });
+
+    fireEvent.click(container.querySelector('[data-testid="target-machine-btn"]')!);
+    fireEvent.click(await waitFor(() => {
+      const btn = document.querySelector('[data-testid="target-machine-pinned-this_computer"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="target-machine-waiting-online"]')).toBeTruthy();
+    });
+
+    const baselinePolls = refetchMachinesSpy.mock.calls.length;
+    const activeSession = {
+      name: 'deck_nostarve',
+      project: 'app',
+      role: 'brain',
+      agentType: 'claude-code',
+      state: 'idle',
+      projectDir: '/work/app',
+      runtimeType: 'transport',
+    };
+    // Trigger unrelated re-renders (new t identity + new machineAll array reference) every 500ms.
+    for (let step = 0; step < 3; step += 1) {
+      await vi.advanceTimersByTimeAsync(500);
+      activeMachines = [...activeMachines];
+      await act(async () => {
+        rerender(
+          <SessionControls
+            ws={ws}
+            connected={true}
+            activeSession={activeSession as any}
+            quickData={quickData}
+            serverId="srv-1"
+            serverName="Remote Agent"
+            sessions={[]}
+            subSessions={[]}
+            onSend={onSend}
+          />,
+        );
+      });
+    }
+    // After 1500ms total, the 1200ms poll interval must have fired despite the 500ms re-renders.
+    expect(refetchMachinesSpy.mock.calls.length).toBeGreaterThanOrEqual(baselinePolls + 1);
+  });
+
   it('does not insert a machine into a new draft when inline ^ picker is closed with Escape, trigger disappears, or draft is sent while activation is pending', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const selfOnlineMachine: MachineListItem = {

@@ -812,4 +812,57 @@ describe('usePref', () => {
       vi.useRealTimers();
     }
   });
+
+  it('does not retry invalid-URL TypeErrors while continuing to retry real network TypeErrors', async () => {
+    vi.useFakeTimers();
+    try {
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      };
+
+      const invalidUrlError = new TypeError('Failed to parse URL from /api/preferences/test-key');
+      Object.assign(invalidUrlError, {
+        cause: Object.assign(new TypeError('Invalid URL'), { code: 'ERR_INVALID_URL' }),
+      });
+      getUserPrefMock.mockRejectedValue(invalidUrlError);
+      const v1 = render(<Probe prefKey="invalid-url-key" />);
+      await act(flushMicrotasks);
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      v1.unmount();
+
+      // Bare ERR_INVALID_URL TypeError without "Failed to parse URL" message
+      __resetPrefCacheForTests();
+      getUserPrefMock.mockReset();
+      const bareInvalidUrl = Object.assign(new TypeError('bad endpoint'), { code: 'ERR_INVALID_URL' });
+      getUserPrefMock.mockRejectedValue(bareInvalidUrl);
+      const v2 = render(<Probe prefKey="bare-invalid-url-key" />);
+      await act(flushMicrotasks);
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      v2.unmount();
+
+      // Real browser network TypeErrors must still retry on the 1s backoff
+      for (const message of [
+        'Failed to fetch',
+        'Load failed',
+        'NetworkError when attempting to fetch resource.',
+      ]) {
+        __resetPrefCacheForTests();
+        getUserPrefMock.mockReset();
+        getUserPrefMock.mockRejectedValue(new TypeError(message));
+        const vNet = render(<Probe prefKey={`net-${message}`} />);
+        await act(flushMicrotasks);
+        expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(1);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        expect(getUserPrefMock).toHaveBeenCalledTimes(2);
+        vNet.unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

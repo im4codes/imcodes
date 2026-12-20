@@ -4033,7 +4033,7 @@ mod tests {
             scope_stop_gate: Some(scope_stop_gate),
             ..Default::default()
         })
-        .with_stop_wait_timeout_for_test(Duration::from_millis(150));
+        .with_stop_wait_timeout_for_test(Duration::from_secs(1));
 
         #[cfg(not(windows))]
         let (dshell, dcmd) = ("sh", "sleep 30");

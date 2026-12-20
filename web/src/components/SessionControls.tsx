@@ -8625,6 +8625,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     targetMachineSessionKey,
   ]);
 
+  const pendingLocalNodeActivationHandlersRef = useRef({
+    completeLocalNodeActivation,
+    invalidatePendingLocalNodeActivation,
+    isLocalNodeActivationContextValid,
+    localNodeStatus,
+    refetchMachines,
+    refreshLocalNodeStatus,
+    t,
+  });
+  pendingLocalNodeActivationHandlersRef.current = {
+    completeLocalNodeActivation,
+    invalidatePendingLocalNodeActivation,
+    isLocalNodeActivationContextValid,
+    localNodeStatus,
+    refetchMachines,
+    refreshLocalNodeStatus,
+    t,
+  };
+
   useEffect(() => {
     if (!pendingLocalNodeActivation) return;
     if (!isLocalNodeActivationContextValid(pendingLocalNodeActivation.epoch, pendingLocalNodeActivation)) {
@@ -8647,31 +8666,45 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (Date.now() >= pendingLocalNodeActivation.deadlineAt) {
       invalidatePendingLocalNodeActivation();
       setLocalNodeInstallError(t('target_machine.error.online_timeout'));
-      return;
     }
+  }, [
+    completeLocalNodeActivation,
+    invalidatePendingLocalNodeActivation,
+    isLocalNodeActivationContextValid,
+    localNodeStatus?.localBoundServerId,
+    localNodeStatus?.nodeId,
+    machineAll,
+    pendingLocalNodeActivation,
+    t,
+  ]);
+
+  useEffect(() => {
+    if (!pendingLocalNodeActivation) return;
     const pendingSnapshot = pendingLocalNodeActivation;
     const timer = window.setInterval(() => {
-      if (!isLocalNodeActivationContextValid(pendingSnapshot.epoch, pendingSnapshot)) {
+      const h = pendingLocalNodeActivationHandlersRef.current;
+      if (!h.isLocalNodeActivationContextValid(pendingSnapshot.epoch, pendingSnapshot)) {
         setPendingLocalNodeActivation(null);
         return;
       }
       if (Date.now() >= pendingSnapshot.deadlineAt) {
-        invalidatePendingLocalNodeActivation();
-        setLocalNodeInstallError(t('target_machine.error.online_timeout'));
+        h.invalidatePendingLocalNodeActivation();
+        setLocalNodeInstallError(h.t('target_machine.error.online_timeout'));
         return;
       }
-      refreshLocalNodeStatus();
-      void refetchMachines().then((nextList) => {
+      h.refreshLocalNodeStatus();
+      void h.refetchMachines().then((nextList) => {
         if (!nextList) return;
-        if (!isLocalNodeActivationContextValid(pendingSnapshot.epoch, pendingSnapshot)) {
+        const latest = pendingLocalNodeActivationHandlersRef.current;
+        if (!latest.isLocalNodeActivationContextValid(pendingSnapshot.epoch, pendingSnapshot)) {
           return;
         }
-        const pollNodeId = pendingSnapshot.nodeId ?? localNodeStatus?.nodeId ?? null;
-        const pollBoundServerId = pendingSnapshot.localBoundServerId ?? localNodeStatus?.localBoundServerId ?? null;
+        const pollNodeId = pendingSnapshot.nodeId ?? latest.localNodeStatus?.nodeId ?? null;
+        const pollBoundServerId = pendingSnapshot.localBoundServerId ?? latest.localNodeStatus?.localBoundServerId ?? null;
         const onlineMatch = (pollNodeId ? nextList.find((m) => m.nodeId === pollNodeId) : undefined)
           ?? (pollBoundServerId ? nextList.find((m) => m.hostServerId === pollBoundServerId) : undefined);
         if (onlineMatch?.nodeId && onlineMatch.online === true) {
-          completeLocalNodeActivation(
+          latest.completeLocalNodeActivation(
             pendingSnapshot.epoch,
             pendingSnapshot,
             pendingSnapshot.mode,
@@ -8681,18 +8714,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }).catch(() => {});
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [
-    completeLocalNodeActivation,
-    invalidatePendingLocalNodeActivation,
-    isLocalNodeActivationContextValid,
-    localNodeStatus?.localBoundServerId,
-    localNodeStatus?.nodeId,
-    machineAll,
-    pendingLocalNodeActivation,
-    refetchMachines,
-    refreshLocalNodeStatus,
-    t,
-  ]);
+  }, [pendingLocalNodeActivation]);
 
   const activateInlinePinnedEntry = useCallback((entry: PinnedMachineEntry): boolean => {
     const isMerged = entry.kind === 'this_computer_agent_node';

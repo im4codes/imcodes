@@ -43,6 +43,23 @@ type PrefEntry = {
 const MAX_RECENT_LOCAL_WRITES = 20;
 const PREF_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
 
+function isInvalidUrlTypeError(error: TypeError): boolean {
+  const code = 'code' in error ? (error as { code?: unknown }).code : undefined;
+  if (code === 'ERR_INVALID_URL') return true;
+  const message = typeof error.message === 'string' ? error.message : '';
+  if (/failed to parse url|invalid url/i.test(message)) return true;
+  const cause = 'cause' in error ? (error as { cause?: unknown }).cause : undefined;
+  if (cause && typeof cause === 'object') {
+    const causeCode = 'code' in cause ? (cause as { code?: unknown }).code : undefined;
+    if (causeCode === 'ERR_INVALID_URL') return true;
+    const causeMessage = 'message' in cause && typeof (cause as { message?: unknown }).message === 'string'
+      ? (cause as { message: string }).message
+      : '';
+    if (/failed to parse url|invalid url/i.test(causeMessage)) return true;
+  }
+  return false;
+}
+
 function isRetryablePrefError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   if ('name' in error && (error as { name?: unknown }).name === 'AbortError') return false;
@@ -54,7 +71,7 @@ function isRetryablePrefError(error: unknown): boolean {
     }
     return false;
   }
-  return error instanceof TypeError;
+  return error instanceof TypeError && !isInvalidUrlTypeError(error);
 }
 
 function clearPrefRetry(entry: PrefEntry): void {
