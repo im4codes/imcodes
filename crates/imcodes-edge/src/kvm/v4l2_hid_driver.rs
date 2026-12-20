@@ -50,7 +50,7 @@ const DEFAULT_DEV_ROOT: &str = "/dev";
 const DEFAULT_MSD_DIR: &str = "/var/lib/imcodes/kvm-msd";
 const MSD_MAX_REMOTE_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
 const HID_WRITE_POLL_TIMEOUT_MS: i32 = 150;
-const ATX_PULSE_SHORT_MS: u64 = 300;
+const ATX_PULSE_SHORT_MS: u64 = 500;
 const ATX_PULSE_LONG_MS: u64 = 5_000;
 const ATX_GPIO_RECLAIM_MAX_WAIT_MS: u64 = 800;
 const ATX_GPIO_RECLAIM_POLL_MS: u64 = 50;
@@ -2194,7 +2194,23 @@ async fn pulse_atx_gpio_pin_with_reclaim_flag(
     match spec {
         AtxGpioSpec::Sysfs(p) => {
             let label = format!("ATX GPIO {}", p.display());
-            pulse_gpio_guard(SysfsLineOps { path: p }, duration, &label, tokio::time::sleep).await
+            let res = pulse_gpio_guard(SysfsLineOps { path: p.clone() }, duration, &label, tokio::time::sleep).await;
+            match &res {
+                Ok(()) => eprintln!(
+                    "imcodes-edge: kvm atx pulse spec={} path={} duration_ms={} result=ok",
+                    spec_raw,
+                    p.display(),
+                    duration.as_millis()
+                ),
+                Err(e) => eprintln!(
+                    "imcodes-edge: kvm atx pulse spec={} path={} duration_ms={} result=err({})",
+                    spec_raw,
+                    p.display(),
+                    duration.as_millis(),
+                    e.message
+                ),
+            }
+            res
         }
         AtxGpioSpec::Chardev {
             device,
@@ -2203,7 +2219,7 @@ async fn pulse_atx_gpio_pin_with_reclaim_flag(
         } => {
             #[cfg(target_os = "linux")]
             {
-                let guard = open_gpiochip_line_with_reclaim(
+                let guard = match open_gpiochip_line_with_reclaim(
                     &device,
                     line,
                     || open_gpiochip_line_raw(&device, line, active_level, true),
@@ -2218,9 +2234,48 @@ async fn pulse_atx_gpio_pin_with_reclaim_flag(
                     },
                     tokio::time::sleep,
                 )
-                .await?;
+                .await
+                {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let did_reclaim =
+                            reclaimed_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
+                        eprintln!(
+                            "imcodes-edge: kvm atx pulse device={} line={} active_level={:?} duration_ms={} reclaimed={} result=err(open:{})",
+                            device.display(),
+                            line,
+                            active_level,
+                            duration.as_millis(),
+                            did_reclaim,
+                            e.message
+                        );
+                        return Err(e);
+                    }
+                };
                 let label = format!("GPIO {} line {line}", device.display());
-                pulse_gpio_guard(guard, duration, &label, tokio::time::sleep).await
+                let res = pulse_gpio_guard(guard, duration, &label, tokio::time::sleep).await;
+                let did_reclaim =
+                    reclaimed_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
+                match &res {
+                    Ok(()) => eprintln!(
+                        "imcodes-edge: kvm atx pulse device={} line={} active_level={:?} duration_ms={} reclaimed={} result=ok",
+                        device.display(),
+                        line,
+                        active_level,
+                        duration.as_millis(),
+                        did_reclaim
+                    ),
+                    Err(e) => eprintln!(
+                        "imcodes-edge: kvm atx pulse device={} line={} active_level={:?} duration_ms={} reclaimed={} result=err({})",
+                        device.display(),
+                        line,
+                        active_level,
+                        duration.as_millis(),
+                        did_reclaim,
+                        e.message
+                    ),
+                }
+                res
             }
             #[cfg(not(target_os = "linux"))]
             {

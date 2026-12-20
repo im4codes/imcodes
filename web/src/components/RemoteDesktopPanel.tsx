@@ -606,11 +606,9 @@ function WebRtcRemoteDesktopPanel({
   }, [machine.serverId]);
   const kvmSessionConnected = snapshot.state === REMOTE_DESKTOP_STATE.DIRECT
     || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED;
-  const kvmSurfaceOperable = Boolean(
-    isSurfaceVisible
-    && inputActive
-    && kvmSessionConnected,
-  );
+  // ATX/MSD talk over the box HTTP control channel and must remain usable when
+  // the target host is powered off or WebRTC video is reconnecting/disconnected.
+  const kvmDeviceControlsOperable = Boolean(isSurfaceVisible && inputActive);
   const [kvmToastText, setKvmToastText] = useState<string | null>(null);
   useEffect(() => {
     if (!kvmToastText) return;
@@ -621,8 +619,8 @@ function WebRtcRemoteDesktopPanel({
     serverId: machine.serverId,
     msdAllowedByDevice: aikvmCaps.aikvm && aikvmCaps.msd,
     atxAllowedByDevice: aikvmCaps.aikvm && aikvmCaps.atx,
-    surfaceOperable: kvmSurfaceOperable,
-    connected: snapshot.state === REMOTE_DESKTOP_STATE.DIRECT || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED,
+    surfaceOperable: kvmDeviceControlsOperable,
+    connected: true,
     connectionGeneration: snapshot.reconnectCount ?? 0,
     sendMsdAction: (params) => kvmMsdRequest(machine.serverId, params),
     sendAtxAction: (action) => kvmAtxRequest(machine.serverId, action),
@@ -4729,8 +4727,8 @@ function WebRtcRemoteDesktopPanel({
                 ref={kvmControls.atxTriggerRef}
                 type="button"
                 class="remote-desktop-files-trigger kvm-atx-trigger"
-                disabled={!kvmSurfaceOperable}
-                aria-expanded={kvmControls.atxMenuOpen && kvmSurfaceOperable}
+                disabled={!kvmDeviceControlsOperable}
+                aria-expanded={kvmControls.atxMenuOpen && kvmDeviceControlsOperable}
                 onClick={() => {
                   setToolsTrayOpen(false);
                   setFilePanelOpen(false);
@@ -5977,7 +5975,7 @@ function WebRtcRemoteDesktopPanel({
           <>
             <KvmAtxPopover
               open={kvmControls.atxMenuOpen}
-              surfaceOperable={kvmSurfaceOperable}
+              surfaceOperable={kvmDeviceControlsOperable}
               atxAllowedByDevice={aikvmCaps.aikvm && aikvmCaps.atx}
               atxTriggerRef={kvmControls.atxTriggerRef}
               atxState={kvmControls.atxState}
@@ -5996,7 +5994,7 @@ function WebRtcRemoteDesktopPanel({
               mobileDevice={mobileDevice}
               displayName={machine.displayName}
               msdAllowedByDevice={aikvmCaps.aikvm && aikvmCaps.msd}
-              surfaceOperable={kvmSurfaceOperable}
+              surfaceOperable={kvmDeviceControlsOperable}
               msdState={kvmControls.msdState}
               msdBusy={kvmControls.msdBusy}
               msdError={kvmControls.msdError}

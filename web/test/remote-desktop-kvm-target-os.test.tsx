@@ -23,13 +23,30 @@ import {
 import type { MachineListItem } from '../src/api/machines.js';
 import type { RemoteDesktopSnapshot } from '../src/remote-desktop-client.js';
 
-const { clientRegistry } = vi.hoisted(() => ({
+const { clientRegistry, kvmAtxRequestMock, kvmMsdRequestMock } = vi.hoisted(() => ({
   clientRegistry: {
     latestHooks: null as null | { onSnapshot(value: RemoteDesktopSnapshot): void },
     latestSnapshot: null as null | RemoteDesktopSnapshot,
     releaseAll: vi.fn(),
   },
+  kvmAtxRequestMock: vi.fn(async (_serverId: string, _action: string) => ({
+    ok: true,
+    result: { enabled: true, wired: { power: true, reset: true }, leds: { power: false, hdd: false } },
+  })),
+  kvmMsdRequestMock: vi.fn(async (_serverId: string, _params: unknown) => ({
+    ok: true,
+    result: { enabled: true, connected: false, images: [] },
+  })),
 }));
+
+vi.mock('../src/api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/api.js')>();
+  return {
+    ...actual,
+    kvmAtxRequest: kvmAtxRequestMock,
+    kvmMsdRequest: kvmMsdRequestMock,
+  };
+});
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
@@ -341,5 +358,46 @@ describe('RemoteDesktopPanel WebRTC AIKVM target OS resolution and UI', () => {
     expect(rendered.queryByTestId('kvm-target-os-selector')).toBeNull();
     expect(rendered.queryByTestId('kvm-target-os-prompt')).toBeNull();
     rendered.unmount();
+  });
+
+  it('keeps ATX trigger and popover operable while WebRTC is reconnecting, preparing, or disconnected', async () => {
+    for (const videoState of [
+      REMOTE_DESKTOP_STATE.RECONNECTING,
+      REMOTE_DESKTOP_STATE.PREPARING,
+      REMOTE_DESKTOP_STATE.DISCONNECTED,
+    ]) {
+      kvmAtxRequestMock.mockClear();
+      clientRegistry.latestSnapshot = makeSnapshot({ state: videoState, inputEnabled: false });
+      const rendered = render(
+        <RemoteDesktopPanel
+          machine={makeKvmWebRtcMachine('kvm-off')}
+          standalone
+          active
+        />,
+      );
+      await waitFor(() => {
+        expect(rendered.container.querySelector('button.kvm-atx-trigger')).toBeTruthy();
+      });
+      const atxBtn = rendered.container.querySelector('button.kvm-atx-trigger') as HTMLButtonElement;
+      expect(atxBtn.disabled).toBe(false);
+      fireEvent.click(atxBtn);
+      await waitFor(() => {
+        expect(kvmAtxRequestMock).toHaveBeenCalledWith('kvm-off', 'status');
+      });
+      rendered.unmount();
+    }
+
+    // Hidden/inactive tab still disables ATX trigger.
+    clientRegistry.latestSnapshot = makeSnapshot({ state: REMOTE_DESKTOP_STATE.DIRECT });
+    const hidden = render(
+      <RemoteDesktopPanel
+        machine={makeKvmWebRtcMachine('kvm-hidden')}
+        standalone
+        active={false}
+      />,
+    );
+    const hiddenBtn = hidden.container.querySelector('button.kvm-atx-trigger') as HTMLButtonElement;
+    expect(hiddenBtn.disabled).toBe(true);
+    hidden.unmount();
   });
 });

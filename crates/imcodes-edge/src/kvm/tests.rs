@@ -15243,7 +15243,7 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
 
     let pulses = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
     for (action, expected_ms) in [
-        (KVM_ATX_ACTION_POWER, 300u64),
+        (KVM_ATX_ACTION_POWER, 500u64),
         (KVM_ATX_ACTION_POWER_LONG, 5_000u64),
     ] {
         let p_ref = std::sync::Arc::clone(&pulses);
