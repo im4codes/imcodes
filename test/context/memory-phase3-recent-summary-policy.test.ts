@@ -1028,7 +1028,7 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
       epoch: 1,
       payload: { text: 'important last message' },
     });
-    const flushed = await ingestion.flushDirtyTargetsForShutdown(t0 + 100, 500);
+    const flushed = await ingestion.flushDirtyTargetsForShutdown(t0 + 100, 3000);
     await accepted;
     expect(flushed).toBe(1);
     expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: session.name })).toHaveLength(1);

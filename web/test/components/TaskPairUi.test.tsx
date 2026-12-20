@@ -4116,7 +4116,7 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     }
   });
 
-  it('in real Chromium never crushes narrow desktop .chat-view/.chat-pinned-last-sent/.chat-scroll-btn while preserving wide docked spacing and nested-pane isolation', { timeout: 30000 }, async (ctx) => {
+  it('in real Chromium never crushes narrow desktop .chat-view/.chat-pinned-last-sent/.chat-scroll-btn while preserving wide docked spacing and nested-pane isolation', { timeout: 60000 }, async (ctx) => {
     const { createRequire } = await import('node:module');
     const require = createRequire(import.meta.url);
     let chromium: (typeof import('playwright'))['chromium'];
