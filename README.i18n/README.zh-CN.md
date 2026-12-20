@@ -18,7 +18,7 @@ IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工�
 |---|---|
 | **Task Pairs 与跨厂商执行池（Pair）** | 旗舰 Brain 拆解需求为依赖 Brief 与编号清单，从跨厂商执行池调度隔离的 `Executor × Auditor` 配对（原生 Split View），消除单模型盲点，跨供应商分散使用量、遇限额按执行池配置切换，通过结构化 `PASS` / `REWORK` 收敛。 |
 | **受控节点与 AI Computer Use（OCU）** | 无需公网 IP、VPN 或端口映射，把内网 Linux、Windows、macOS 机器接入为 AI 可操作节点；支持有作用域的 `exec_remote`、直连/中继文件传输及 `computer_use_call` 类型化 GUI/CDP 浏览器自动化（`^^(nodeId)`）。 |
-| **内置 4K 远程桌面（远桌）** | 直接内置于 IM.codes，在许可范围内使用无需额外购买第三方远程桌面服务。浏览器或手机随时连接 Windows、macOS、Linux 桌面，支持多机桌面墙（最多同时监控 16 台主机），人类始终拥有最终控制权。 |
+| **内置 4K 远程桌面（`AIDesk`）× `AIKVM`** | 直接内置于 IM.codes，在许可范围内免费使用。浏览器或手机随时连接 Windows、macOS、Linux 桌面（多机桌面墙最多 **16** 台），并配合 **AIKVM（~$15 AIKVMbox）** 覆盖 BIOS→OS 全链路控机。 |
 | **AIKVM（约 $15 AIKVMbox IP-KVM）** | 基于约 $15 **AIKVMbox**（参考硬件：二手玩客云 + MS2109 采集卡）与 `imcodes-edge` 的 BIOS 级 AI 与人工 IP-KVM：支持 `V4L2 M2M` H.264 硬编及 MJPEG 回退、Virtual Media (MSD)、ATX GPIO、免驱 CDC-ACM `imcodes-aikvm-bridge` 及多后端兼容。独立仓：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
 | **云文档与协同编辑（ONLYOFFICE）** | 内置云文档 + ONLYOFFICE + DocBuilder。统一存放规范、Runbook 与 AI Skills，用 `&` 选择器直接注入对话，协同创建、转换、编辑与分享 DOCX/XLSX/PPTX/Markdown。 |
 | **电脑/桌面实时协作** | 按人或分组在团队开发机、受控节点、实时会话/子会话与云文档上实时协作（`viewer` 或 `participant`），支持一键撤销；私有分组可将个人与家庭设备彻底隔离。 |
@@ -85,9 +85,9 @@ IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工�
 - **原生 Split View（Executor × Auditor）。** 左侧实现、右侧审计实时同屏可见，配合实时清单勾选与结构化 `PASS` / `REWORK` 收敛（`pair_verdict`）。
 - **Global Task Mode 与零绑定。** 跨服务器编排多阶段任务流水线，随时自由切换模型与供应商。
 
-## 受控节点与内置 4K 远程桌面
+## 受控节点与内置 4K 远程桌面（`AIDesk` × `AIKVM`）
 
-把内网 Linux、Windows 和 macOS 电脑变成 AI 可直接操作、人类随时可接管的节点——无需公网 IP、VPN 或端口映射。
+把内网 Linux、Windows 和 macOS 电脑变成 AI 可直接操作、人类随时可接管的节点——无需公网 IP、VPN 或端口映射。**AIDesk**（OS 层 4K 远桌）与紧随其后的 **AIKVM**（BIOS 层 `~$15 AIKVMbox`）配合，覆盖从 BIOS 救砖到桌面自动化的全链路控机。
 
 - **一支 AI Force，掌控多台机器。** 输入 `^`（或 `^^(nodeId)`）即可在对话中指定目标机器，执行有作用域的 `exec_remote` 命令、直连/中继传输文件，并通过 `computer_use_call` 与 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)（Leo, MIT）操作桌面软件或 CDP 浏览器。
 - **内置 4K 远程桌面。** 从浏览器或手机直接打开 Windows、macOS、Linux 远程桌面，支持触控手势、虚拟鼠标与画质切换。
@@ -107,12 +107,12 @@ IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工�
 
 静态 musl ARMv7 单文件（**7.5 MB**，零系统 `.so` 依赖；未引入 `libyuv`），`1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M 硬编 H.264：
 
-| 指标 | 优化前（`zune-jpeg`） | 优化后（`libjpeg-turbo` NEON） |
-|---|---:|---:|
-| `decode_ms`（1080p 单核） | 206–421 ms | **49.0–67.4 ms**（快约 4.5×；4 核并行约 12–17 ms/帧） |
-| `pack_ms`（YUV→NV12） | 32.6–79.0 ms | **16.3–23.8 ms** |
-| `hw_ms`（Meson V4L2 M2M 硬编） | — | **19.0–21.4 ms** |
-| 降帧 / CPU / 内存 | — | **0 降帧** · 约 15.5% CPU（61.9%/400%）· 活跃 **39.8 MB**（待机 **7.5 MB**） |
+| 指标 | 实测结果 |
+|---|---:|
+| `decode_ms`（1080p 单核） | **49.0–67.4 ms**（4 核约 12–17 ms/帧，`libjpeg-turbo` NEON） |
+| `pack_ms`（YUV→NV12） | **16.3–23.8 ms** |
+| `hw_ms`（Meson V4L2 M2M 硬编） | **19.0–21.4 ms** |
+| 降帧 / CPU / 内存 | **0 降帧** · 约 15.5% CPU（61.9%/400%）· 活跃 **39.8 MB**（待机 **7.5 MB**） |
 
 *说明：采集卡原生支持最高 **60Hz**（`1080p`/`720p`）；直连不设人为帧率上限，TURN 中转按带宽控流（`relayBitrateCapBps`）。*
 

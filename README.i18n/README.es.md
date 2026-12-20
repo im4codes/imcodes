@@ -18,7 +18,7 @@ IM.codes unifica tus agentes de IA, máquinas remotas y documentación del equip
 |---|---|
 | **Task Pairs y Execution Pool (`Pair`)** | Un Brain insignia descompone objetivos en Briefs con dependencias y checklists numerados, despacha pares aislados `Executor × Auditor` en Split View nativo, cubre puntos ciegos de un solo modelo , distribuye el uso entre proveedores y cambia según tu Execution Pool ante límites de cuota con convergencia `PASS` / `REWORK`. |
 | **Nodos Controlados y AI Computer Use (`OCU`)** | Convierte máquinas Linux, Windows y macOS detrás de NAT en nodos operados por IA sin IP pública, VPN ni puertos abiertos. Ejecución `exec_remote` acotada, transferencia directa/relé y automatización GUI/CDP mediante `computer_use_call` (`^^(nodeId)`). |
-| **Escritorio Remoto 4K integrado** | Integrado directamente en IM.codes sin cuotas adicionales de escritorio remoto bajo tu licencia de IM.codes. Abre escritorios 4K de Windows, macOS y Linux desde navegador o móvil, supervisa hasta 16 equipos en el Muro Desktop (captura con 4 mosaicos) y mantén siempre el control humano final. |
+| **Escritorio Remoto 4K integrado (`AIDesk`) × `AIKVM`** | Integrado en IM.codes sin cuotas adicionales bajo tu licencia. Supervisa hasta **16** equipos en el Muro Desktop (captura con 4 mosaicos) y combínalo con **AIKVM (~$15 AIKVMbox)** para control completo BIOS→SO. |
 | **AIKVM (IP-KVM AIKVMbox ~$15)** | IP-KVM a nivel BIOS para IA y humanos gestionado por `imcodes-edge` en **AIKVMbox** (~$15; hardware de referencia: OneCloud + MS2109): `V4L2 M2M` H.264 con fallback MJPEG, Virtual Media (MSD), ATX GPIO, puente CDC-ACM `imcodes-aikvm-bridge` y compatibilidad multi-backend. Repos: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
 | **Cloud Docs y edición colaborativa (`ONLYOFFICE`)** | Cloud Docs + ONLYOFFICE + DocBuilder integrados. Guarda especificaciones, runbooks y AI Skills, inyecta cualquier documento con `&` en el chat y crea, convierte y edita DOCX/XLSX/PPTX/Markdown en equipo. |
 | **Colaboración en tiempo real y control de acceso** | Colabora en tiempo real en ordenadores de desarrollo del equipo, Nodos Controlados, sesiones/sub-sesiones y Cloud Docs por usuario o grupo (`viewer` o `participant`) con revocación en un clic; grupos privados aíslan tus equipos personales y familiares. |
@@ -85,9 +85,9 @@ Coordina múltiples modelos de IA como un equipo de ingeniería disciplinado en 
 - **Split View nativo (`Executor × Auditor`).** Supervisa implementación y auditoría en paralelo con actualización de checklist y convergencia estructurada `PASS` / `REWORK`.
 - **Global Task Mode sin ataduras.** Orquesta flujos multifase entre servidores y cambia de modelo o proveedor en cualquier momento.
 
-## Nodos Controlados y Escritorio Remoto 4K integrado
+## Nodos Controlados y Escritorio Remoto 4K integrado (`AIDesk` × `AIKVM`)
 
-Convierte equipos Linux, Windows y macOS detrás de NAT en nodos operados por IA y escritorios remotos accesibles para humanos sin IP pública, VPN ni redirección de puertos.
+Convierte equipos Linux, Windows y macOS detrás de NAT en nodos operados por IA y escritorios remotos accesibles para humanos sin IP pública, VPN ni redirección de puertos. Combina **AIDesk** (4K a nivel SO) con **AIKVM** (`~$15 AIKVMbox`, justo debajo) para cubrir desde recuperación BIOS hasta el escritorio.
 
 - **Una AI Force, múltiples máquinas.** Escribe `^` (o `^^(nodeId)`) para ejecutar `exec_remote`, transferir archivos o automatizar GUI y navegador CDP con `computer_use_call` y [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) (Leo, MIT).
 - **Escritorio Remoto 4K integrado.** Abre escritorios Windows, macOS y Linux en navegador o móvil con navegación táctil y ratón virtual.
@@ -107,12 +107,12 @@ Convierte un **AIKVMbox** de ~$15 (hardware de referencia: Amlogic S805 usado + 
 
 Binario estático musl ARMv7 (**7.5 MB**, 0 dependencias `.so`; sin `libyuv`), `1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264:
 
-| Métrica | Antes (`zune-jpeg`) | Después (`libjpeg-turbo` NEON) |
-|---|---:|---:|
-| `decode_ms` (1080p, 1 núcleo) | 206–421 ms | **49.0–67.4 ms** (~4.5×; ~12–17 ms/frame en 4 núcleos) |
-| `pack_ms` (YUV→NV12) | 32.6–79.0 ms | **16.3–23.8 ms** |
-| `hw_ms` (Meson V4L2 M2M) | — | **19.0–21.4 ms** |
-| Caídas / CPU / RAM | — | **0 caídas** · ~15.5% CPU (61.9%/400%) · **39.8 MB** activo (**7.5 MB** en reposo) |
+| Métrica | Resultado medido |
+|---|---:|
+| `decode_ms` (1080p, 1 núcleo) | **49.0–67.4 ms** (~12–17 ms/frame en 4 núcleos, `libjpeg-turbo` NEON) |
+| `pack_ms` (YUV→NV12) | **16.3–23.8 ms** |
+| `hw_ms` (Meson V4L2 M2M) | **19.0–21.4 ms** |
+| Caídas / CPU / RAM | **0 caídas** · ~15.5% CPU (61.9%/400%) · **39.8 MB** activo (**7.5 MB** en reposo) |
 
 *Nota: La capturadora soporta nativamente hasta **60Hz** (`1080p`/`720p`); sin límite artificial de FPS en P2P directo y limitación de banda en TURN (`relayBitrateCapBps`).*
 

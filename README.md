@@ -18,7 +18,7 @@ IM.codes unifies your AI agents, computers, and team documents in one real-time 
 |---|---|
 | **Task Pairs & Cross-Vendor Execution Pool (`Pair`)** | Flagship Brain decomposes goals into dependent Briefs & checklists, dispatches isolated `Executor × Auditor` pairs in native Split View, eliminates single-model blind spots, and spreads usage across providers and switches within your configured Execution Pool when rate limits occur with structured `PASS` / `REWORK` convergence. |
 | **Controlled Nodes & AI Computer Use (`OCU`)** | Turn behind-NAT Linux, Windows, and macOS machines into AI-operated nodes — no public IP, VPN, or port forwarding. Scoped `exec_remote`, direct/relay file transfers, and typed GUI/CDP browser automation via `computer_use_call` (`^^(nodeId)`). |
-| **Built-in 4K Remote Desktop** | Built directly into IM.codes with no separate remote-desktop add-on fees under your IM.codes license. Open live 4K desktops across Windows, macOS, and Linux from any browser or phone, monitor up to 16 hosts on the Desktop Wall (4-tile demo shown), and stay in ultimate human control anytime. |
+| **Built-in 4K Remote Desktop (`AIDesk`) × `AIKVM`** | Built directly into IM.codes with no separate add-on fees under your license. Open live 4K desktops across Windows, macOS, and Linux (Desktop Wall up to **16** hosts, 4-tile demo shown), and pair with [**AIKVM** (`~$15 AIKVMbox`)](#aikvm--bios-level-ip-kvm-15-aikvmbox) for BIOS-to-OS full-stack control. |
 | **AIKVM (~$15 AIKVMbox IP-KVM)** | BIOS-level AI & human IP-KVM powered by `imcodes-edge` on ~$15 AIKVMbox hardware (reference: OneCloud + MS2109): `V4L2 M2M` H.264 + MJPEG fallback, Virtual Media (MSD), ATX GPIO, driverless CDC-ACM `imcodes-aikvm-bridge`, and multi-backend compatibility. Showcase: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
 | **Cloud Docs & Collaborative Editing** | Built-in Cloud Docs + ONLYOFFICE + DocBuilder. Store specs, runbooks, and AI Skills, inject any doc straight into chat with `&`, and collaboratively create, convert, and edit DOCX/XLSX/PPTX/Markdown. |
 | **Real-Time Team Collaboration** | Collaborate in real time on team dev computers, Controlled Nodes, live sessions/sub-sessions, and Cloud Docs per user or group (`viewer` or `participant`) with one-click revoke; private groups keep personal and family machines isolated. |
@@ -85,9 +85,9 @@ Command multiple AI models as a disciplined engineering team rather than relying
 - **Native Split View (`Executor × Auditor`).** Watch the Executor implement and the independent Auditor verify side-by-side with live checklist ticks and structured `PASS` / `REWORK` convergence (`pair_verdict`).
 - **Global Task Mode & zero lock-in.** Orchestrate multi-phase pipelines across servers and swap models or providers whenever you want.
 
-## Controlled Nodes & Built-in 4K Remote Desktop
+## Controlled Nodes & Built-in 4K Remote Desktop (`AIDesk` × `AIKVM`)
 
-Turn Linux, Windows, and macOS computers behind NAT into AI-operated nodes and human-accessible remote desktops — no public IP, no VPN, and no port forwarding.
+Turn Linux, Windows, and macOS computers behind NAT into AI-operated nodes and human-accessible remote desktops — no public IP, no VPN, and no port forwarding. Pair **AIDesk** (OS-level 4K remote desktop) with **AIKVM** (`~$15 AIKVMbox`, right below) for unified BIOS-to-OS control and bare-metal recovery.
 
 - **One AI Force, many machines.** Type `^` (or insert `^^(nodeId)`) to target enrolled nodes from any conversation. Agents run scoped `exec_remote` commands, transfer files directly or via relay, and automate desktop apps or CDP browsers via `computer_use_call` and [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) (Leo, MIT).
 - **Built-in 4K Remote Desktop.** Open live remote desktops across Windows, macOS, and Linux right from your browser or phone with touch navigation, virtual mouse, and display/quality controls.
@@ -107,12 +107,12 @@ Turn a ~$15 **AIKVMbox** (DIY reference hardware: secondhand Amlogic S805 + MS21
 
 Static musl ARMv7 binary (**7.5 MB**, zero system `.so` deps; no `libyuv`), `1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264:
 
-| Metric | Before (`zune-jpeg`) | After (`libjpeg-turbo` NEON) |
-|---|---:|---:|
-| `decode_ms` (1080p, 1-core) | 206–421 ms | **49.0–67.4 ms** (~4.5×; ~12–17 ms/frame on 4 cores) |
-| `pack_ms` (YUV→NV12) | 32.6–79.0 ms | **16.3–23.8 ms** |
-| `hw_ms` (Meson V4L2 M2M) | — | **19.0–21.4 ms** |
-| Drops / CPU / RSS | — | **0 drops** · ~15.5% CPU (61.9%/400%) · **39.8 MB** active (**7.5 MB** idle) |
+| Metric | Measured Result |
+|---|---:|
+| `decode_ms` (1080p, 1-core) | **49.0–67.4 ms** (~12–17 ms/frame on 4 cores, `libjpeg-turbo` NEON) |
+| `pack_ms` (YUV→NV12) | **16.3–23.8 ms** |
+| `hw_ms` (Meson V4L2 M2M) | **19.0–21.4 ms** |
+| Drops / CPU / RSS | **0 drops** · ~15.5% CPU (61.9%/400%) · **39.8 MB** active (**7.5 MB** idle) |
 
 *Note: The capture card natively supports up to **60Hz** (`1080p`/`720p`); direct P2P has no artificial FPS cap, while TURN relay is capped by bandwidth (`relayBitrateCapBps`).*
 

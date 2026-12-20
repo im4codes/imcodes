@@ -18,7 +18,7 @@ IM.codes は AI エージェント、リモートマシン、チームドキュ�
 |---|---|
 | **Task Pairs & クロスベンダー Execution Pool（Pair）** | フラッグシップ Brain が要件を依存 Brief とチェックリストに分解し、ネイティブ Split View で独立した `Executor × Auditor` ペアを配車。単一モデルの盲点を補い、プロバイダー間で利用量を分散しレート制限時は実行プール設定に沿って切り替え、構造化 `PASS` / `REWORK` で収束させます。 |
 | **制御対象ノード & AI Computer Use（OCU）** | パブリック IP・VPN・ポート開放なしで、NAT 配下の Linux / Windows / macOS マシンを AI 操作ノード化。スコープ付き `exec_remote`、直接/リレーファイル転送、`computer_use_call` による GUI・CDP ブラウザ自動化（`^^(nodeId)`）。 |
-| **内蔵 4K リモートデスクトップ** | 別途リモートデスクトップ課金なしで標準内蔵。ブラウザやスマートフォンから Windows / macOS / Linux デスクトップを 4K 表示・操作でき、最大 16 台同時監視できるマルチホスト Desktop Wall を備え、最終制御権は常に人間が保持します。 |
+| **内蔵 4K リモートデスクトップ（`AIDesk`）× `AIKVM`** | 別途課金なしで標準内蔵。最大 **16** 台同時監視のマルチホスト Desktop Wall に加え、**AIKVM（約 $15 AIKVMbox）** 連携で BIOS→OS 全層をカバーします。 |
 | **AIKVM（約 $15 AIKVMbox IP-KVM）** | 約 $15 の **AIKVMbox**（参考ハードウェア：中古 OneCloud + MS2109）上で `imcodes-edge` が管理する BIOS レベル AI・人間 IP-KVM：`V4L2 M2M` H.264 + MJPEG 自動フォールバック、Virtual Media (MSD)、ATX GPIO、ドライバレス CDC-ACM `imcodes-aikvm-bridge`、マルチバックエンド対応。リポジトリ：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
 | **Cloud Docs & 共同編集（ONLYOFFICE）** | Cloud Docs + ONLYOFFICE + DocBuilder を内蔵。仕様書・手順書・AI Skills を管理し、`&` ピッカーでチャットへ直接注入し、DOCX/XLSX/PPTX/Markdown を共同編集・変換・共有します。 |
 | **リアルタイムチーム共同作業** | チーム専用の開発PC、制御対象ノード、ライブセッション/サブセッション、Cloud Docs 上でユーザーやグループ単位にリアルタイム共同作業（`viewer` / `participant`）、ワンクリックで取り消し可能。プライベートグループで個人・自宅マシンを分離します。 |
@@ -85,9 +85,9 @@ Apple Watch ではセッションの素早い確認、未読件数、プッシ�
 - **ネイティブ Split View（Executor × Auditor）。** 実装と独立監査を左右で同時に確認でき、チェックリスト更新と `PASS` / `REWORK` 判定で収束します。
 - **Global Task Mode & ロックインなし。** サーバー横断のパイプラインを統括し、モデルやプロバイダーをいつでも自由に切り替えられます。
 
-## 制御対象ノード & 内蔵 4K リモートデスクトップ
+## 制御対象ノード & 内蔵 4K リモートデスクトップ（`AIDesk` × `AIKVM`）
 
-パブリック IP・VPN・ポート開放不要で、NAT 配下の Linux / Windows / macOS を AI 操作ノードかつ人間向けリモートデスクトップにします。
+パブリック IP・VPN・ポート開放不要で、NAT 配下の Linux / Windows / macOS を AI 操作ノードかつ人間向けリモートデスクトップにします。**AIDesk**（OS 層 4K）と直下の **AIKVM**（BIOS 層 `~$15 AIKVMbox`）で BIOS 復旧からデスクトップ操作まで一貫対応します。
 
 - **1つの AI Force で複数マシンを操作。** 会話中で `^`（または `^^(nodeId)`）を指定し、`exec_remote` コマンド、ファイル転送、`computer_use_call` + [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)（Leo, MIT）による GUI・CDP 操作を実行します。
 - **内蔵 4K リモートデスクトップ。** ブラウザやスマートフォンから Windows / macOS / Linux デスクトップを 4K で操作可能。
@@ -107,12 +107,12 @@ Apple Watch ではセッションの素早い確認、未読件数、プッシ�
 
 静的 musl ARMv7 単一バイナリ（**7.5 MB**、`.so` 依存ゼロ、`libyuv` 不使用）、`1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264：
 
-| 指標 | 改善前（`zune-jpeg`） | 改善後（`libjpeg-turbo` NEON） |
-|---|---:|---:|
-| `decode_ms`（1080p 単コア） | 206–421 ms | **49.0–67.4 ms**（約 4.5×；4 コア約 12–17 ms/フレーム） |
-| `pack_ms`（YUV→NV12） | 32.6–79.0 ms | **16.3–23.8 ms** |
-| `hw_ms`（Meson V4L2 M2M） | — | **19.0–21.4 ms** |
-| ドロップ / CPU / メモリ | — | **0 ドロップ** · 約 15.5% CPU（61.9%/400%）· 稼働 **39.8 MB**（待機 **7.5 MB**） |
+| 指標 | 実測結果 |
+|---|---:|
+| `decode_ms`（1080p 単コア） | **49.0–67.4 ms**（4 コア約 12–17 ms/フレーム、`libjpeg-turbo` NEON） |
+| `pack_ms`（YUV→NV12） | **16.3–23.8 ms** |
+| `hw_ms`（Meson V4L2 M2M） | **19.0–21.4 ms** |
+| ドロップ / CPU / メモリ | **0 ドロップ** · 約 15.5% CPU（61.9%/400%）· 稼働 **39.8 MB**（待機 **7.5 MB**） |
 
 *注記：キャプチャカードは最大 **60Hz**（`1080p`/`720p`）ネイティブ対応。直接 P2P に人為的 FPS 上限はなく、TURN リレーは帯域制御（`relayBitrateCapBps`）を行います。*
 
