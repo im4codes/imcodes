@@ -5,6 +5,7 @@ import {
   SupervisorDefaultsAuthorityError,
   SupervisorDefaultsUnsupportedScopeError,
   getCachedNonDeveloperMode,
+  type ScopedSupervisorDefaultsReadResult,
   type SupervisorDefaultsMetadata,
   type SupervisorDefaultsMutation,
   type SupervisorDefaultsUpdateResult,
@@ -74,16 +75,21 @@ export type ExecutionPoolTurnAccess =
 export interface ExecutionPoolMcpToolDeps {
   getDefaults?: (caller: McpRuntimeCaller) => Promise<SupervisorDefaultConfig | null> | SupervisorDefaultConfig | null;
   getDefaultsMeta?: (caller: McpRuntimeCaller) => SupervisorDefaultsMetadata | null;
+  /** Read-only target-scope defaults resolver used by dryRun so preview matches apply's authorized scope. */
+  getScopedDefaults?: (
+    caller: McpRuntimeCaller,
+    scope: SupervisorDefaultsWritableScope,
+  ) => Promise<ScopedSupervisorDefaultsReadResult | null> | ScopedSupervisorDefaultsReadResult | null;
   /** Must serialize read → mutate → persist across handler instances. */
   setDefaults?: (
     caller: McpRuntimeCaller,
     mutate: SupervisorDefaultsMutation,
-    options?: { scope?: SupervisorDefaultsWritableScope; auditSource?: SupervisionDefaultsAuditSource },
+    options?: { scope?: SupervisorDefaultsWritableScope; auditSource?: SupervisionDefaultsAuditSource; skipPutIfUnchanged?: boolean },
   ) => Promise<SupervisorDefaultConfig | null> | SupervisorDefaultConfig | null;
   setDefaultsWithResult?: (
     caller: McpRuntimeCaller,
     mutate: SupervisorDefaultsMutation,
-    options?: { scope?: SupervisorDefaultsWritableScope; auditSource?: SupervisionDefaultsAuditSource },
+    options?: { scope?: SupervisorDefaultsWritableScope; auditSource?: SupervisionDefaultsAuditSource; skipPutIfUnchanged?: boolean },
   ) => Promise<SupervisorDefaultsUpdateResult | null> | SupervisorDefaultsUpdateResult | null;
   isProjectBrain?: (caller: McpRuntimeCaller) => boolean;
   probeSdks?: (caller: McpRuntimeCaller) => Promise<ExecutionPoolSdkProbeResult> | ExecutionPoolSdkProbeResult;
@@ -761,7 +767,14 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     };
 
     if (parsed.dryRun) {
-      const current = await getDefaults(caller);
+      let current: SupervisorDefaultConfig | null = null;
+      let scopedRead: ScopedSupervisorDefaultsReadResult | null = null;
+      if (deps.getScopedDefaults) {
+        scopedRead = await deps.getScopedDefaults(caller, targetScope);
+        current = scopedRead?.defaults ?? null;
+      } else {
+        current = await getDefaults(caller);
+      }
       if (!current) {
         return error('execution pool defaults are not loaded yet', MCP_ERROR_REASONS.INTERNAL_ERROR);
       }
@@ -773,7 +786,28 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
         throw err;
       }
       const { sessionResults, sessionSwitchError } = await runLiveSwitch(applied.matchedEntries, true);
-      const meta = deps.getDefaultsMeta?.(caller) ?? null;
+      const meta = scopedRead ? null : (deps.getDefaultsMeta?.(caller) ?? null);
+      const effectiveScope = scopedRead?.effectiveScope ?? meta?.scope;
+      const resolvedWritable = turnAccess.kind === 'participant'
+        ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+        : ((scopedRead?.writableScope ?? meta?.writableScope) === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+          ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+          : SUPERVISION_DEFAULTS_SCOPE.DEVICE);
+      const resolvedScope = scopedRead?.resolvedScope ?? targetScope;
+      const downgradedFromAccount = Boolean(
+        participantDowngradedFromAccount
+        || scopedRead?.downgradedFromAccount
+        || (parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && resolvedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE),
+      );
+      const accountUpdateFailureReason = scopedRead?.accountUpdateFailureReason
+        ?? (downgradedFromAccount
+          ? (turnAccess.kind === 'participant'
+            ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+            : SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON)
+          : undefined);
+      const notice = downgradedFromAccount
+        ? formatAccountDefaultsDowngradeNotice(accountUpdateFailureReason)
+        : undefined;
       return {
         status: 'ok',
         dryRun: true,
@@ -784,10 +818,20 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
         matchedEntries: applied.matchedEntries,
         sessionResults,
         ...(sessionSwitchError ? { sessionSwitchError } : {}),
-        ...(meta?.scope ? { scope: meta.scope } : {}),
-        writableScope: turnAccess.kind === 'participant'
-          ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
-          : (meta?.writableScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE),
+        scope: resolvedScope,
+        ...(effectiveScope ? { effectiveScope } : {}),
+        ...(scopedRead?.deviceOverrideEnabled !== undefined
+          ? { deviceOverrideEnabled: scopedRead.deviceOverrideEnabled }
+          : (meta?.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: meta.deviceOverrideEnabled } : {})),
+        writableScope: resolvedWritable,
+        ...(downgradedFromAccount
+          ? {
+              accountUpdateFailed: true,
+              downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+              ...(accountUpdateFailureReason ? { accountUpdateFailureReason } : {}),
+            }
+          : {}),
+        ...(notice ? { notice } : {}),
       };
     }
 
@@ -799,6 +843,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     const writeOpts = {
       scope: targetScope,
       ...(auditSource ? { auditSource } : {}),
+      skipPutIfUnchanged: true,
     };
     let capturedApply: Extract<ExecutionPoolModelSwitchApplyResult, { ok: true }> | null = null;
     const mutate: SupervisorDefaultsMutation = (current) => {
@@ -826,7 +871,8 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       return error('execution pool batch switch could not be confirmed; read execution_pool_get before retrying', MCP_ERROR_REASONS.INTERNAL_ERROR);
     }
     const finalApply: Extract<ExecutionPoolModelSwitchApplyResult, { ok: true }> = capturedApply;
-    const { sessionResults, sessionSwitchError } = finalApply.changed
+    const didPersist = finalApply.changed && writeResult?.skippedWrite !== true;
+    const { sessionResults, sessionSwitchError } = didPersist
       ? await runLiveSwitch(finalApply.matchedEntries, false)
       : { sessionResults: [] as ExecutionPoolSessionSwitchResult[], sessionSwitchError: undefined as string | undefined };
 
@@ -838,11 +884,13 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
           ...(writeResult.writableScope ? { writableScope: writeResult.writableScope } : {}),
         }
       : (deps.getDefaultsMeta?.(caller) ?? null);
-    const savedScope = writeResult?.savedScope ?? meta?.savedScope ?? targetScope;
+    const savedScope = didPersist
+      ? (writeResult?.savedScope ?? meta?.savedScope ?? targetScope)
+      : writeResult?.savedScope;
     const downgradedFromAccount = Boolean(
       participantDowngradedFromAccount
       || writeResult?.accountUpdateFailed
-      || (parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE),
+      || (didPersist && parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE),
     );
     const accountUpdateFailureReason = writeResult?.accountUpdateFailureReason
       ?? (downgradedFromAccount
@@ -857,15 +905,14 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     return {
       status: 'ok',
       dryRun: false,
-      configUpdated: finalApply.changed,
-      changed: finalApply.changed,
+      configUpdated: didPersist,
+      changed: didPersist,
       updatedEntries: finalApply.updatedEntries,
       unchangedEntries: finalApply.unchangedEntries,
       matchedEntries: finalApply.matchedEntries,
       sessionResults,
       ...(sessionSwitchError ? { sessionSwitchError } : {}),
-      scope: savedScope,
-      savedScope,
+      ...(savedScope ? { scope: savedScope, savedScope } : (meta?.scope ? { scope: meta.scope } : {})),
       ...(meta?.scope ? { effectiveScope: meta.scope } : {}),
       ...(meta?.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: meta.deviceOverrideEnabled } : {}),
       writableScope: turnAccess.kind === 'participant'

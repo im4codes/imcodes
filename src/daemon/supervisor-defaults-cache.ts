@@ -199,6 +199,84 @@ export interface SupervisorDefaultsUpdateResult {
   downgradedFromScope?: SupervisorDefaultsWritableScope;
   accountUpdateFailureReason?: string;
   notice?: string;
+  /** True when skipPutIfUnchanged short-circuited the PUT because mutate returned the base snapshot unchanged. */
+  skippedWrite?: boolean;
+}
+
+export interface ScopedSupervisorDefaultsReadResult {
+  defaults: SupervisorDefaultConfig;
+  resolvedScope: SupervisorDefaultsWritableScope;
+  effectiveScope?: SupervisorDefaultsEffectiveScope;
+  deviceOverrideEnabled?: boolean;
+  writableScope?: SupervisorDefaultsWritableScope;
+  supportedScopes?: readonly SupervisorDefaultsWritableScope[];
+  downgradedFromAccount?: boolean;
+  accountUpdateFailureReason?: string;
+}
+
+interface DaemonSupervisorDefaultsGetBody {
+  defaults?: Partial<SupervisorDefaultConfig> | null;
+  accountDefaults?: Partial<SupervisorDefaultConfig> | null;
+  deviceDefaults?: Partial<SupervisorDefaultConfig> | null;
+  deviceOverrideEnabled?: unknown;
+  revision?: unknown;
+  scope?: unknown;
+  writableScope?: unknown;
+  supportedScopes?: unknown;
+}
+
+function resolveAttemptScopeFromGetBody(
+  body: DaemonSupervisorDefaultsGetBody,
+  requestedScope: SupervisorDefaultsWritableScope,
+): { attemptScope: SupervisorDefaultsWritableScope; downgradedReason?: string } {
+  const supportedScopes = parseSupportedWritableScopes(body.supportedScopes);
+  if (!supportedScopes) {
+    throw new SupervisorDefaultsUnsupportedScopeError(
+      `server does not support explicit scope="${requestedScope}" supervision defaults updates; upgrade the server or omit scope`,
+    );
+  }
+  if (!supportedScopes.includes(requestedScope)) {
+    if (
+      requestedScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+      && supportedScopes.includes(SUPERVISION_DEFAULTS_SCOPE.DEVICE)
+    ) {
+      return {
+        attemptScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+        downgradedReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+      };
+    }
+    throw new SupervisorDefaultsAuthorityError(
+      `supervision defaults scope="${requestedScope}" is not permitted for this session`,
+    );
+  }
+  return { attemptScope: requestedScope };
+}
+
+function selectSupervisorDefaultsBaseForScope(
+  body: DaemonSupervisorDefaultsGetBody,
+  attemptScope: SupervisorDefaultsWritableScope | undefined,
+): Partial<SupervisorDefaultConfig> | null | undefined {
+  if (attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
+    if (Object.prototype.hasOwnProperty.call(body, 'accountDefaults')) {
+      return body.accountDefaults ?? null;
+    }
+    if (body.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled !== true) {
+      return body.defaults ?? null;
+    }
+    if (body.scope === SUPERVISION_DEFAULTS_SCOPE.NONE && body.deviceOverrideEnabled !== true) {
+      return null;
+    }
+    throw new SupervisorDefaultsUnsupportedScopeError(
+      'server did not provide accountDefaults for explicit scope="account" update',
+    );
+  }
+  if (attemptScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
+    return Object.prototype.hasOwnProperty.call(body, 'deviceDefaults')
+      && body.deviceOverrideEnabled === true
+      ? (body.deviceDefaults ?? body.defaults ?? null)
+      : (body.defaults ?? null);
+  }
+  return body.defaults ?? null;
 }
 
 function parseSupportedWritableScopes(raw: unknown): SupervisorDefaultsWritableScope[] | undefined {
@@ -289,6 +367,8 @@ interface SupervisorDefaultsRequestOptions {
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   scope?: SupervisorDefaultsWritableScope;
   auditSource?: SupervisionDefaultsAuditSource;
+  /** When true and a mutation callback returns the exact same base reference, skip PUT/audit/push. */
+  skipPutIfUnchanged?: boolean;
 }
 
 export class SupervisorDefaultsAuthorityError extends Error {}
@@ -418,6 +498,60 @@ export async function refreshSupervisorDefaultsCache(options: SupervisorDefaults
 export type SupervisorDefaultsMutation = (current: SupervisorDefaultConfig) => SupervisorDefaultConfig;
 
 /**
+ * Read-only target-scope resolution mirroring updateSupervisorDefaultsCacheWithResult.
+ * Performs GET + supportedScopes downgrade + base selection with zero PUT, audit, push,
+ * or cache mutation so dry-run previews always evaluate the exact same scope as applies.
+ */
+export async function readSupervisorDefaultsForScope(
+  requestedScope: SupervisorDefaultsWritableScope,
+  options: SupervisorDefaultsRequestOptions = {},
+): Promise<ScopedSupervisorDefaultsReadResult | null> {
+  const currentAuthority = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
+  const creds = await loadCredentials();
+  if (!creds) return null;
+  const endpoint = `${creds.workerUrl}/api/server/${creds.serverId}/supervision/user-defaults/daemon`;
+  const signal = AbortSignal.timeout(SUPERVISOR_DEFAULTS_UPDATE_TIMEOUT_MS);
+  const getResponse = await withSharedMachineAuthorityRetry(
+    {
+      initialAuthority: currentAuthority,
+      loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+      refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+    },
+    async (authority) => {
+      const res = await fetch(endpoint, {
+        method: 'GET',
+        signal,
+        headers: daemonServerAuthHeaders({ ...creds, sharedMachineAuthority: authority }),
+      });
+      return {
+        result: res,
+        authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+      };
+    },
+  );
+  rejectScopeRefusal(getResponse);
+  if (!getResponse.ok) return null;
+  const body = await getResponse.json() as DaemonSupervisorDefaultsGetBody;
+  const { attemptScope, downgradedReason } = resolveAttemptScopeFromGetBody(body, requestedScope);
+  const mergeBase = selectSupervisorDefaultsBaseForScope(body, attemptScope);
+  const meta = parseSupervisorDefaultsMetadata(body);
+  return {
+    defaults: normalizeSupervisorDefaultConfig(mergeBase),
+    resolvedScope: attemptScope,
+    ...(meta?.scope ? { effectiveScope: meta.scope } : {}),
+    ...(meta?.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: meta.deviceOverrideEnabled } : {}),
+    ...(meta?.writableScope ? { writableScope: meta.writableScope } : {}),
+    ...(meta?.supportedScopes ? { supportedScopes: meta.supportedScopes } : {}),
+    ...(downgradedReason
+      ? {
+          downgradedFromAccount: true,
+          accountUpdateFailureReason: downgradedReason,
+        }
+      : {}),
+  };
+}
+
+/**
  * Serialize complete mutations, not snapshots merged before entering the queue.
  * The callback reads current server authority when its turn starts, so another
  * MCP handler's independent pool/policy patch cannot resurrect an old role.
@@ -477,62 +611,45 @@ export async function updateSupervisorDefaultsCacheWithResult(
         );
         rejectScopeRefusal(getResponse);
         if (!getResponse.ok) return null;
-        const body = await getResponse.json() as {
-          defaults?: Partial<SupervisorDefaultConfig> | null;
-          accountDefaults?: Partial<SupervisorDefaultConfig> | null;
-          deviceDefaults?: Partial<SupervisorDefaultConfig> | null;
-          deviceOverrideEnabled?: unknown;
-          revision?: unknown;
-          scope?: unknown;
-          supportedScopes?: unknown;
-        };
+        const body = await getResponse.json() as DaemonSupervisorDefaultsGetBody;
         if (attemptScope !== undefined) {
-          const supportedScopes = parseSupportedWritableScopes(body.supportedScopes);
-          if (!supportedScopes) {
-            throw new SupervisorDefaultsUnsupportedScopeError(
-              `server does not support explicit scope="${attemptScope}" supervision defaults updates; upgrade the server or omit scope`,
-            );
-          }
-          if (!supportedScopes.includes(attemptScope)) {
-            if (
-              attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
-              && supportedScopes.includes(SUPERVISION_DEFAULTS_SCOPE.DEVICE)
-            ) {
-              attemptScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
-              effectiveRequestScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
-              downgradedReason = downgradedReason ?? SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
-            } else {
-              throw new SupervisorDefaultsAuthorityError(
-                `supervision defaults scope="${attemptScope}" is not permitted for this session`,
-              );
-            }
+          const resolved = resolveAttemptScopeFromGetBody(body, attemptScope);
+          attemptScope = resolved.attemptScope;
+          if (resolved.downgradedReason) {
+            effectiveRequestScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+            downgradedReason = downgradedReason ?? resolved.downgradedReason;
           }
         }
         expectedRevision = parseRevision(body.revision);
         expectedScope = body.scope === 'account' || body.scope === 'device' ? body.scope : null;
         if (typeof update === 'function') {
-          let mergeBase: Partial<SupervisorDefaultConfig> | null | undefined;
-          if (attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
-            if (Object.prototype.hasOwnProperty.call(body, 'accountDefaults')) {
-              mergeBase = body.accountDefaults ?? null;
-            } else if (body.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled !== true) {
-              mergeBase = body.defaults ?? null;
-            } else if (body.scope === SUPERVISION_DEFAULTS_SCOPE.NONE && body.deviceOverrideEnabled !== true) {
-              mergeBase = null;
-            } else {
-              throw new SupervisorDefaultsUnsupportedScopeError(
-                'server did not provide accountDefaults for explicit scope="account" update',
-              );
-            }
-          } else if (attemptScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
-            mergeBase = Object.prototype.hasOwnProperty.call(body, 'deviceDefaults')
-              && body.deviceOverrideEnabled === true
-              ? (body.deviceDefaults ?? body.defaults ?? null)
-              : (body.defaults ?? null);
-          } else {
-            mergeBase = body.defaults ?? null;
+          const mergeBase = selectSupervisorDefaultsBaseForScope(body, attemptScope);
+          const normalizedBase = normalizeSupervisorDefaultConfig(mergeBase);
+          value = update(normalizedBase);
+          if (options.skipPutIfUnchanged && value === normalizedBase) {
+            const getMeta = parseSupervisorDefaultsMetadata(body);
+            const downgradedFromAccount = Boolean(
+              options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+              && attemptScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
+              && downgradedReason,
+            );
+            return {
+              defaults: normalizedBase,
+              ...(getMeta?.scope ? { scope: getMeta.scope } : {}),
+              ...(getMeta?.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: getMeta.deviceOverrideEnabled } : {}),
+              ...(getMeta?.writableScope ? { writableScope: getMeta.writableScope } : {}),
+              ...(getMeta?.supportedScopes ? { supportedScopes: getMeta.supportedScopes } : {}),
+              skippedWrite: true,
+              ...(downgradedFromAccount
+                ? {
+                    accountUpdateFailed: true,
+                    downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+                    ...(downgradedReason ? { accountUpdateFailureReason: downgradedReason } : {}),
+                    notice: formatAccountDefaultsDowngradeNotice(downgradedReason),
+                  }
+                : {}),
+            };
           }
-          value = update(normalizeSupervisorDefaultConfig(mergeBase));
         } else {
           value = update;
         }

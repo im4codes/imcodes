@@ -15,6 +15,7 @@ import type { SessionSupervisorDefaultsState } from '../../src/api.js';
 const patchSessionMock = vi.fn();
 const fetchDefaultsStateMock = vi.fn();
 const saveDefaultsStateMock = vi.fn();
+const switchExecutionPoolModelsMock = vi.fn();
 const fetchExecutionPoolCatalogMock = vi.fn();
 
 vi.mock('react-i18next', () => ({
@@ -30,7 +31,7 @@ vi.mock('../../src/api.js', () => ({
   saveSessionSupervisorDefaultsState: (...args: unknown[]) => saveDefaultsStateMock(...args),
   fetchSessionSupervisorDefaults: vi.fn(),
   saveSessionSupervisorDefaults: vi.fn(),
-  switchExecutionPoolModels: vi.fn(),
+  switchExecutionPoolModels: (...args: unknown[]) => switchExecutionPoolModelsMock(...args),
   fetchSessionSupervisorExecutionPoolCatalog: (...args: unknown[]) => fetchExecutionPoolCatalogMock(...args),
   getUserPref: () => Promise.resolve(null),
   saveUserPref: () => Promise.resolve(),
@@ -915,5 +916,143 @@ describe('SessionSettingsDialog device-level execution pool override', () => {
     await waitFor(() => expect(screen.getByText('network_boom')).toBeTruthy());
     expect(screen.queryByTestId('supervision-copy-device-success')).toBeNull();
     expect((screen.getByTestId(`supervision-execution-pool-role-${capabilityId}`) as HTMLSelectElement).value).toBe('auditor');
+  });
+
+  it('aligns batch switch scope with device default vs explicit account, blocks unsaved override toggles, and locks drafts during in-flight apply', async () => {
+    switchExecutionPoolModelsMock.mockReset();
+    const accountDefaults = makeDefaults('gpt-5.0', 'executor');
+    const deviceDefaults = makeDefaults('gpt-5.4', 'auditor');
+    const deviceCapId = deviceDefaults.executionPools.primaryDevelopmentPool.configs[0]!.capabilityId;
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState);
+    fetchExecutionPoolCatalogMock.mockResolvedValue([]);
+
+    let resolveApply!: (val: unknown) => void;
+    const pendingApply = new Promise((resolve) => { resolveApply = resolve; });
+    switchExecutionPoolModelsMock
+      .mockResolvedValueOnce({
+        ok: true, dryRun: true, configUpdated: false, changed: true,
+        updatedEntries: [], unchangedEntries: [], matchedEntries: [], sessionResults: [],
+      })
+      .mockResolvedValueOnce({
+        ok: true, dryRun: true, configUpdated: false, changed: true,
+        updatedEntries: [], unchangedEntries: [], matchedEntries: [], sessionResults: [],
+      })
+      .mockImplementationOnce(() => pendingApply);
+
+    render(
+      <SupervisionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.4"
+        peerAuditSessions={[]}
+        canControlAutomaticSupervision
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggleBtn = await screen.findByTestId('execution-pool-batch-switch-toggle');
+    fireEvent.click(toggleBtn);
+    fireEvent.input(screen.getByTestId('batch-switch-to-model'), { target: { value: 'gpt-5.5' } });
+
+    // Default (device override active, explicit account unchecked) -> scope='device'
+    fireEvent.click(screen.getByTestId('batch-switch-preview-btn'));
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1));
+    expect(switchExecutionPoolModelsMock.mock.calls[0]?.[2]).toMatchObject({ dryRun: true, scope: 'device' });
+
+    // Explicit global checked -> scope='account'
+    const accountToggle = screen.getByTestId('edit-account-defaults-toggle') as HTMLInputElement;
+    fireEvent.click(accountToggle);
+    fireEvent.click(screen.getByTestId('batch-switch-preview-btn'));
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2));
+    expect(switchExecutionPoolModelsMock.mock.calls[1]?.[2]).toMatchObject({ dryRun: true, scope: 'account' });
+
+    // Unsaved device override toggle changes baseline -> blocks batch switch with warning
+    const overrideToggle = screen.getByTestId('device-override-toggle') as HTMLInputElement;
+    fireEvent.click(overrideToggle);
+    expect(screen.getByTestId('execution-pool-batch-switch-unsaved')).toBeTruthy();
+    expect((screen.getByTestId('batch-switch-apply-btn') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(overrideToggle);
+    expect((screen.getByTestId('batch-switch-apply-btn') as HTMLButtonElement).disabled).toBe(false);
+
+    // Start in-flight Apply: pool editor, scope toggles, and save button must stay locked until reload completes
+    fireEvent.click(screen.getByTestId('batch-switch-apply-btn'));
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(3));
+    expect(switchExecutionPoolModelsMock.mock.calls[2]?.[2]).toMatchObject({ dryRun: false, scope: 'device' });
+    const roleSelect = screen.getByTestId(`supervision-execution-pool-role-${deviceCapId}`) as HTMLSelectElement;
+    expect(roleSelect.disabled).toBe(true);
+    expect((screen.getByTestId('device-override-toggle') as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByTestId('edit-account-defaults-toggle') as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'save' }) as HTMLButtonElement).disabled).toBe(true);
+
+    resolveApply({
+      ok: true, dryRun: false, configUpdated: true, changed: true,
+      updatedEntries: [{ pool: 'primary', ruleIndex: 0 }], unchangedEntries: [],
+      matchedEntries: [{ pool: 'primary', ruleIndex: 0 }], sessionResults: [],
+    });
+    expect(await screen.findByTestId('batch-switch-result')).toBeTruthy();
+    await waitFor(() => {
+      expect((screen.getByTestId('device-override-toggle') as HTMLInputElement).disabled).toBe(false);
+    });
+  });
+
+  it('defaults batch switch scope to device when no override exists and switches to account only when explicit global is checked', async () => {
+    switchExecutionPoolModelsMock.mockReset();
+    const accountDefaults = makeDefaults('gpt-5.0', 'executor');
+    fetchDefaultsStateMock.mockResolvedValue({
+      defaults: accountDefaults,
+      accountDefaults,
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState);
+    fetchExecutionPoolCatalogMock.mockResolvedValue([]);
+    switchExecutionPoolModelsMock.mockResolvedValue({
+      ok: true, dryRun: true, configUpdated: false, changed: true,
+      updatedEntries: [], unchangedEntries: [], matchedEntries: [], sessionResults: [],
+    });
+
+    render(
+      <SupervisionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.0"
+        peerAuditSessions={[]}
+        canControlAutomaticSupervision
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggleBtn = await screen.findByTestId('execution-pool-batch-switch-toggle');
+    fireEvent.click(toggleBtn);
+    fireEvent.input(screen.getByTestId('batch-switch-to-model'), { target: { value: 'gpt-5.5' } });
+
+    fireEvent.click(screen.getByTestId('batch-switch-preview-btn'));
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1));
+    expect(switchExecutionPoolModelsMock.mock.calls[0]?.[2]).toMatchObject({ dryRun: true, scope: 'device' });
+
+    fireEvent.click(screen.getByTestId('edit-account-defaults-toggle'));
+    fireEvent.click(screen.getByTestId('batch-switch-preview-btn'));
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2));
+    expect(switchExecutionPoolModelsMock.mock.calls[1]?.[2]).toMatchObject({ dryRun: true, scope: 'account' });
   });
 });

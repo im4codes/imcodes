@@ -462,30 +462,40 @@ export function validateExecutionPoolBatchSwitchRequest(
 }
 
 function mergePoolConfigsByCapability(configs: readonly SupervisionExecutionConfig[]): SupervisionExecutionConfig[] {
-  const byCapability = new Map<string, SupervisionExecutionConfig>();
+  const byCapability = new Map<
+    string,
+    { config: SupervisionExecutionConfig; roles: Set<'executor' | 'auditor'>; hasBoth: boolean }
+  >();
   for (const item of configs) {
-    const previous = byCapability.get(item.capabilityId);
-    if (!previous) {
-      byCapability.set(item.capabilityId, item);
+    const itemRole = supervisionExecutionConfigRole(item);
+    const existing = byCapability.get(item.capabilityId);
+    if (!existing) {
+      const roles = new Set<'executor' | 'auditor'>();
+      let hasBoth = false;
+      if (itemRole === 'both') hasBoth = true;
+      else roles.add(itemRole);
+      byCapability.set(item.capabilityId, { config: item, roles, hasBoth });
       continue;
     }
-    const previousRole = previous.role;
-    const itemRole = item.role;
-    const mergedRole = previousRole === undefined
-      ? itemRole
-      : itemRole === undefined
-        ? previousRole
-        : previousRole === itemRole
-          ? previousRole
-          : 'both';
-    if (mergedRole === undefined || mergedRole === 'both') {
-      const { role: _role, ...withoutRole } = item;
-      byCapability.set(item.capabilityId, withoutRole);
-    } else {
-      byCapability.set(item.capabilityId, { ...item, role: mergedRole });
-    }
+    if (itemRole === 'both') existing.hasBoth = true;
+    else existing.roles.add(itemRole);
+    existing.config = item;
   }
-  return [...byCapability.values()];
+  return [...byCapability.values()].map(({ config, roles, hasBoth }) => {
+    if (hasBoth || (roles.has('executor') && roles.has('auditor'))) {
+      const { role: _role, ...withoutRole } = config;
+      return withoutRole;
+    }
+    const onlyRole: 'executor' | 'auditor' = roles.has('executor') ? 'executor' : 'auditor';
+    return { ...config, role: onlyRole };
+  });
+}
+
+function matchesRuleFromModel(agentType: string, fromModel: string, entryModel: string): boolean {
+  if (supervisionExecutionModelMatches(agentType, fromModel, entryModel)) return true;
+  const normalizedFrom = fromModel.trim().toLowerCase();
+  const normalizedEntry = entryModel.trim().toLowerCase();
+  return normalizedFrom.length > 0 && normalizedFrom === normalizedEntry;
 }
 
 function matchesRuleProvider(entry: SupervisionExecutionConfig, filterProvider: string): boolean {
@@ -529,7 +539,7 @@ export function applyExecutionPoolModelSwitches(
           return false;
         }
         if (rule.provider !== undefined && !matchesRuleProvider(entry, rule.provider)) return false;
-        if (rule.fromModel !== undefined && !supervisionExecutionModelMatches(entry.agentType, rule.fromModel, entry.model)) {
+        if (rule.fromModel !== undefined && !matchesRuleFromModel(entry.agentType, rule.fromModel, entry.model)) {
           return false;
         }
         return true;

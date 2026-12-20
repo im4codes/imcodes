@@ -516,6 +516,8 @@ function ExecutionPoolBatchSwitchPanel({
   scope,
   disabled,
   hasUnsavedDraft,
+  running,
+  onRunningChange,
   onApplied,
 }: {
   t: (key: string, params?: Record<string, unknown>) => string;
@@ -525,6 +527,8 @@ function ExecutionPoolBatchSwitchPanel({
   scope: SupervisorDefaultsWritableScope;
   disabled: boolean;
   hasUnsavedDraft: boolean;
+  running: boolean;
+  onRunningChange: (next: boolean) => void;
   onApplied: (result: ExecutionPoolBatchSwitchApiResult) => Promise<void> | void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -535,7 +539,6 @@ function ExecutionPoolBatchSwitchPanel({
   const [toModel, setToModel] = useState('');
   const [switchSessions, setSwitchSessions] = useState(false);
   const [skipBusySessions, setSkipBusySessions] = useState(true);
-  const [running, setRunning] = useState(false);
   const [batchError, setBatchError] = useState('');
   const [batchResult, setBatchResult] = useState<ExecutionPoolBatchSwitchApiResult | null>(null);
 
@@ -573,7 +576,7 @@ function ExecutionPoolBatchSwitchPanel({
 
   const runSwitch = async (dryRun: boolean): Promise<void> => {
     if (actionsDisabled) return;
-    setRunning(true);
+    onRunningChange(true);
     setBatchError('');
     try {
       const rule = {
@@ -597,7 +600,7 @@ function ExecutionPoolBatchSwitchPanel({
     } catch (err) {
       setBatchError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRunning(false);
+      onRunningChange(false);
     }
   };
 
@@ -1112,6 +1115,7 @@ export function SessionSettingsDialog({
   const [downgradeNotice, setDowngradeNotice] = useState('');
   const [copyGlobalNotice, setCopyGlobalNotice] = useState('');
   const [batchSwitchAppliedScope, setBatchSwitchAppliedScope] = useState('');
+  const [batchSwitching, setBatchSwitching] = useState(false);
 
   useEffect(() => {
     setEditedExecutionPools((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
@@ -1120,6 +1124,7 @@ export function SessionSettingsDialog({
     setDowngradeNotice('');
     setCopyGlobalNotice('');
     setBatchSwitchAppliedScope((current) => (current === defaultsScopeKey ? current : ''));
+    setBatchSwitching(false);
     setError('');
   }, [defaultsScopeKey]);
 
@@ -1155,7 +1160,7 @@ export function SessionSettingsDialog({
   ]);
 
   const updateExecutionPoolsFromUser = (executionPools: SupervisionExecutionPoolsConfig): void => {
-    if (!canControlAutomaticSupervision || accountDefaultsReadOnly) return;
+    if (!canControlAutomaticSupervision || accountDefaultsReadOnly || batchSwitching) return;
     setCopyGlobalNotice('');
     setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: executionPools });
   };
@@ -1201,21 +1206,25 @@ export function SessionSettingsDialog({
   }), [brainExecutionModel, parentSession, rawExecutionPools, type]);
 
   const handleToggleDeviceOverride = (nextEnabled: boolean): void => {
-    if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || saving) return;
+    if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || saving || batchSwitching) return;
     setCopyGlobalNotice('');
     setEditedDeviceOverride({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
     setEditedAccountScope(null);
     if (nextEnabled) {
-      const nextPools = supervisorDefaultsPref.deviceDefaults?.executionPools
-        ?? supervisorDefaultsExecutionPools;
-      setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: nextPools });
+      if (nextEnabled === serverDeviceOverrideEnabled) {
+        setEditedExecutionPools(null);
+      } else {
+        const nextPools = supervisorDefaultsPref.deviceDefaults?.executionPools
+          ?? supervisorDefaultsExecutionPools;
+        setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: nextPools });
+      }
     } else {
       setEditedExecutionPools(null);
     }
   };
 
   const handleToggleExplicitAccountScope = (nextEnabled: boolean): void => {
-    if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || !canEditAccountDefaults || saving) return;
+    if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || !canEditAccountDefaults || saving || batchSwitching) return;
     setCopyGlobalNotice('');
     setEditedAccountScope({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
     setEditedExecutionPools(null);
@@ -1388,7 +1397,7 @@ export function SessionSettingsDialog({
   );
 
   const handleCopyDeviceToAccount = async (): Promise<void> => {
-    if (!canEditAccountDefaults || globalDefaultsSaveBlocked || !supervisorDefaultsLoadedOk || !copyDeviceDefaultsSource || !copyDeviceDefaultsValid) {
+    if (!canEditAccountDefaults || globalDefaultsSaveBlocked || batchSwitching || !supervisorDefaultsLoadedOk || !copyDeviceDefaultsSource || !copyDeviceDefaultsValid) {
       if (!supervisorDefaultsLoadedOk) {
         setError(t('session.supervision.defaultsLoadFailed'));
       }
@@ -1422,6 +1431,7 @@ export function SessionSettingsDialog({
   };
 
   const handleSave = async () => {
+    if (batchSwitching) return;
     if (globalDefaultsSaveBlocked) {
       setError(t('session.supervision.defaultsLoadFailed'));
       return;
@@ -1546,12 +1556,12 @@ export function SessionSettingsDialog({
 
         {canControlAutomaticSupervision && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
-            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', cursor: (saving || !supervisorDefaultsLoadedOk) ? 'default' : 'pointer' }}>
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', cursor: (saving || batchSwitching || !supervisorDefaultsLoadedOk) ? 'default' : 'pointer' }}>
               <input
                 type="checkbox"
                 data-testid="device-override-toggle"
                 checked={activeDeviceOverrideEnabled}
-                disabled={saving || !supervisorDefaultsLoadedOk}
+                disabled={saving || batchSwitching || !supervisorDefaultsLoadedOk}
                 onChange={(e) => {
                   const nextEnabled = (e.target as HTMLInputElement).checked;
                   handleToggleDeviceOverride(nextEnabled);
@@ -1569,12 +1579,12 @@ export function SessionSettingsDialog({
               </span>
             </label>
             {canEditAccountDefaults && (
-              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', cursor: (saving || !supervisorDefaultsLoadedOk) ? 'default' : 'pointer' }}>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', cursor: (saving || batchSwitching || !supervisorDefaultsLoadedOk) ? 'default' : 'pointer' }}>
                 <input
                   type="checkbox"
                   data-testid="edit-account-defaults-toggle"
                   checked={explicitAccountScope}
-                  disabled={saving || !supervisorDefaultsLoadedOk}
+                  disabled={saving || batchSwitching || !supervisorDefaultsLoadedOk}
                   onChange={(e) => {
                     const nextEnabled = (e.target as HTMLInputElement).checked;
                     handleToggleExplicitAccountScope(nextEnabled);
@@ -1597,7 +1607,7 @@ export function SessionSettingsDialog({
                     type="button"
                     class="btn btn-secondary btn-sm"
                     data-testid="copy-device-to-account-btn"
-                    disabled={saving || !supervisorDefaultsLoadedOk || !copyDeviceDefaultsValid}
+                    disabled={saving || batchSwitching || !supervisorDefaultsLoadedOk || !copyDeviceDefaultsValid}
                     onClick={() => { void handleCopyDeviceToAccount(); }}
                   >
                     {t('session.supervision.copyDeviceToAccount')}
@@ -1613,7 +1623,7 @@ export function SessionSettingsDialog({
 
         <SupervisionExecutionPoolsEditor
           t={t}
-          saving={saving || !canControlAutomaticSupervision || accountDefaultsReadOnly}
+          saving={saving || batchSwitching || !canControlAutomaticSupervision || accountDefaultsReadOnly}
           pools={supervisorDefaultsExecutionPools}
           candidates={executionPoolCandidates}
           onAddPoolSession={onAddPoolSession}
@@ -1633,20 +1643,23 @@ export function SessionSettingsDialog({
             serverId={serverId}
             sessionName={sessionName}
             pools={supervisorDefaultsExecutionPools}
-            scope={activeDeviceOverrideEnabled ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT}
+            scope={explicitAccountScope ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE}
             disabled={saving || supervisorDefaultsPending}
-            hasUnsavedDraft={activeEditedExecutionPools !== null}
+            hasUnsavedDraft={activeEditedExecutionPools !== null || deviceOverrideChanged}
+            running={batchSwitching}
+            onRunningChange={setBatchSwitching}
             onApplied={async (result) => {
               // Keep the panel mounted across the reload below so the apply
               // summary, per-session results, and sessionSwitchError stay visible.
-              setBatchSwitchAppliedScope(defaultsScopeKey);
-              setEditedExecutionPools(null);
-              setEditedDeviceOverride(null);
-              setEditedAccountScope(null);
+              const submittedScopeKey = defaultsScopeKey;
+              setBatchSwitchAppliedScope(submittedScopeKey);
               if (result.accountUpdateFailed) {
                 setDowngradeNotice(formatAccountDowngradeNotice(result));
               }
               await supervisorDefaultsPref.reload().catch(() => undefined);
+              setEditedExecutionPools((current) => (current?.scopeKey === submittedScopeKey ? null : current));
+              setEditedDeviceOverride((current) => (current?.scopeKey === submittedScopeKey ? null : current));
+              setEditedAccountScope((current) => (current?.scopeKey === submittedScopeKey ? null : current));
             }}
           />
         )}
@@ -1657,7 +1670,7 @@ export function SessionSettingsDialog({
             <button
               type="button"
               class="btn btn-secondary btn-sm"
-              disabled={saving}
+              disabled={saving || batchSwitching}
               onClick={() => { void supervisorDefaultsPref.reload().catch(() => undefined); }}
             >
               {t('common.refresh')}
@@ -1956,8 +1969,8 @@ export function SessionSettingsDialog({
         </div>
 
         <div class="dialog-footer session-settings-footer">
-          <button type="button" class="btn btn-secondary" onClick={onClose} disabled={saving}>{t('common.cancel')}</button>
-          <button type="button" class="btn btn-primary" onClick={handleSave} disabled={saving || !hasChanges || (!nonDeveloperMode && effectiveSurface !== 'session' && (!supervisionValid || !globalDefaultsValid || globalDefaultsSaveBlocked))}>
+          <button type="button" class="btn btn-secondary" onClick={onClose} disabled={saving || batchSwitching}>{t('common.cancel')}</button>
+          <button type="button" class="btn btn-primary" onClick={handleSave} disabled={saving || batchSwitching || !hasChanges || (!nonDeveloperMode && effectiveSurface !== 'session' && (!supervisionValid || !globalDefaultsValid || globalDefaultsSaveBlocked))}>
             {saving ? t('common.loading') : t('common.save')}
           </button>
         </div>

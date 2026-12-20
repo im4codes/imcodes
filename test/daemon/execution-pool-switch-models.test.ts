@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   EXECUTION_POOL_DAEMON_INTERNAL_TOOLS,
   EXECUTION_POOL_MCP_TOOLS,
@@ -15,7 +15,21 @@ import {
 import { DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS } from '../../shared/supervision-execution-pool.js';
 import { createExecutionPoolMcpToolHandlers, registerExecutionPoolMcpTools } from '../../src/daemon/execution-pool-mcp-tools.js';
 import { switchMatchingPoolSubSessions } from '../../src/daemon/execution-pool-session-switch.js';
+import {
+  __resetSupervisorDefaultsCacheForTests,
+  readSupervisorDefaultsForScope,
+  updateSupervisorDefaultsCacheWithResult,
+} from '../../src/daemon/supervisor-defaults-cache.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
+
+vi.mock('../../src/bind/bind-flow.js', () => ({
+  loadCredentials: async () => ({ workerUrl: 'http://pool-switch-fixture', serverId: 'srv-1', token: 'tok-1' }),
+}));
+
+afterEach(() => {
+  __resetSupervisorDefaultsCacheForTests();
+  vi.unstubAllGlobals();
+});
 
 function makeDefaults(
   primaryEntries: Array<{ provider: string; model: string; role?: 'executor' | 'auditor' | 'both'; ccPresetId?: string }>,
@@ -141,6 +155,82 @@ describe('execution pool batch model switching (shared contract)', () => {
     expect(res.nextPools.primaryDevelopmentPool.configs[0]?.role).toBeUndefined();
   });
 
+  it('keeps role=both when 3+ entries collapse in any permutation or merge into an existing target', () => {
+    const permutations: Array<Array<'executor' | 'auditor' | 'both'>> = [
+      ['executor', 'auditor', 'executor'],
+      ['auditor', 'executor', 'auditor'],
+      ['executor', 'both', 'executor'],
+      ['executor', 'executor', 'auditor'],
+    ];
+    for (const roles of permutations) {
+      const defaults = makeDefaults([
+        { provider: 'codex-sdk', model: 'gpt-5.0', role: roles[0] },
+        { provider: 'codex-sdk', model: 'gpt-5.1', role: roles[1] },
+        { provider: 'codex-sdk', model: 'gpt-5.2', role: roles[2] },
+      ]);
+      const res = applyExecutionPoolModelSwitches(defaults.executionPools, [
+        { provider: 'codex-sdk', toModel: 'gpt-5.5' },
+      ]);
+      expect(res.ok).toBe(true);
+      if (!res.ok) continue;
+      expect(res.nextPools.primaryDevelopmentPool.configs).toHaveLength(1);
+      expect(res.nextPools.primaryDevelopmentPool.configs[0]?.model).toBe('gpt-5.5');
+      expect(res.nextPools.primaryDevelopmentPool.configs[0]?.role).toBeUndefined();
+    }
+
+    // Existing target entry participating in merge
+    const withExistingTarget = makeDefaults([
+      { provider: 'codex-sdk', model: 'gpt-5.5', role: 'executor' },
+      { provider: 'codex-sdk', model: 'gpt-5.0', role: 'auditor' },
+      { provider: 'codex-sdk', model: 'gpt-5.1', role: 'executor' },
+    ]);
+    const mergedExisting = applyExecutionPoolModelSwitches(withExistingTarget.executionPools, [
+      { provider: 'codex-sdk', fromModel: 'gpt-5.0', toModel: 'gpt-5.5' },
+      { provider: 'codex-sdk', fromModel: 'gpt-5.1', toModel: 'gpt-5.5' },
+    ]);
+    expect(mergedExisting.ok).toBe(true);
+    if (!mergedExisting.ok) return;
+    expect(mergedExisting.nextPools.primaryDevelopmentPool.configs).toHaveLength(1);
+    expect(mergedExisting.nextPools.primaryDevelopmentPool.configs[0]?.role).toBeUndefined();
+  });
+
+  it('supports case-insensitive exact fromModel fallback without cross-version matching', () => {
+    const codex = makeDefaults([
+      { provider: 'codex-sdk', model: 'gpt-5.0', role: 'executor' },
+      { provider: 'codex-sdk', model: 'gpt-5.1', role: 'auditor' },
+    ]);
+    const ciMatch = applyExecutionPoolModelSwitches(codex.executionPools, [
+      { provider: 'codex-sdk', fromModel: '  GPT-5.0  ', toModel: 'gpt-5.5' },
+    ]);
+    expect(ciMatch.ok).toBe(true);
+    if (!ciMatch.ok) return;
+    expect(ciMatch.changed).toBe(true);
+    expect(ciMatch.nextPools.primaryDevelopmentPool.configs.map((c) => c.model)).toEqual(['gpt-5.5', 'gpt-5.1']);
+
+    const claude = makeDefaults([
+      { provider: 'claude-code-sdk', model: 'claude-sonnet-4-6', role: 'executor' },
+      { provider: 'claude-code-sdk', model: 'claude-sonnet-4-5', role: 'auditor' },
+    ]);
+    const explicitVersion = applyExecutionPoolModelSwitches(claude.executionPools, [
+      { provider: 'claude-code-sdk', fromModel: 'CLAUDE-SONNET-4-5', toModel: 'claude-opus-4-6' },
+    ]);
+    expect(explicitVersion.ok).toBe(true);
+    if (!explicitVersion.ok) return;
+    expect(explicitVersion.nextPools.primaryDevelopmentPool.configs.map((c) => c.model)).toEqual([
+      'claude-sonnet-4-6',
+      'claude-opus-4-6',
+    ]);
+
+    const shorthand = applyExecutionPoolModelSwitches(claude.executionPools, [
+      { provider: 'claude-code-sdk', fromModel: 'sonnet', toModel: 'claude-opus-4-6' },
+    ]);
+    expect(shorthand.ok).toBe(true);
+    if (!shorthand.ok) return;
+    expect(shorthand.changed).toBe(true);
+    expect(shorthand.nextPools.primaryDevelopmentPool.configs).toHaveLength(1);
+    expect(shorthand.nextPools.primaryDevelopmentPool.configs[0]?.model).toBe('claude-opus-4-6');
+  });
+
   it('fails closed on primary excluded models and preset-incompatible backends', () => {
     const primary = makeDefaults([
       { provider: 'claude-code-sdk', model: 'claude-sonnet-4-5', role: 'executor' },
@@ -239,6 +329,83 @@ describe('execution pool live sub-session switching (daemon helper)', () => {
       ['deck_sub_fail', 'failed', 'provider RPC boom'],
       ['deck_sub_cross', 'skipped', 'provider_changed_requires_recreate'],
     ]);
+  });
+
+  it('treats explicit empty sessionNames as empty selection (never all sessions)', async () => {
+    const defaults = makeDefaults([
+      { provider: 'claude-code-sdk', model: 'claude-sonnet-4-5', role: 'executor' },
+    ]);
+    const applied = applyExecutionPoolModelSwitches(defaults.executionPools, [
+      { provider: 'claude-code-sdk', fromModel: 'claude-sonnet-4-5', toModel: 'claude-opus-4-6' },
+    ]);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    const sessions: SessionRecord[] = [
+      makeSubSession({ name: 'deck_sub_1', activeModel: 'claude-sonnet-4-5', requestedModel: 'claude-sonnet-4-5' }),
+      makeSubSession({ name: 'deck_sub_2', activeModel: 'claude-sonnet-4-5', requestedModel: 'claude-sonnet-4-5' }),
+    ];
+    const switchFn = vi.fn(async (name: string) => ({
+      ok: true as const,
+      sessionName: name,
+      agentType: 'claude-code-sdk',
+      model: 'claude-opus-4-6',
+      previousModel: 'claude-sonnet-4-5',
+      applied: 'live' as const,
+    }));
+
+    expect(await switchMatchingPoolSubSessions({
+      brainSessionName: 'deck_proj_brain',
+      matchedEntries: applied.matchedEntries,
+      sessionNames: [],
+      dryRun: true,
+      listSessionsFn: () => sessions,
+      isSessionBusyFn: () => false,
+      switchSessionModelFn: switchFn,
+    })).toEqual([]);
+    expect(await switchMatchingPoolSubSessions({
+      brainSessionName: 'deck_proj_brain',
+      matchedEntries: applied.matchedEntries,
+      sessionNames: [],
+      dryRun: false,
+      listSessionsFn: () => sessions,
+      isSessionBusyFn: () => false,
+      switchSessionModelFn: switchFn,
+    })).toEqual([]);
+    expect(switchFn).not.toHaveBeenCalled();
+
+    expect(await switchMatchingPoolSubSessions({
+      brainSessionName: 'deck_proj_brain',
+      matchedEntries: applied.matchedEntries,
+      sessionNames: ['   '],
+      dryRun: false,
+      listSessionsFn: () => sessions,
+      isSessionBusyFn: () => false,
+      switchSessionModelFn: switchFn,
+    })).toEqual([]);
+    expect(switchFn).not.toHaveBeenCalled();
+
+    const single = await switchMatchingPoolSubSessions({
+      brainSessionName: 'deck_proj_brain',
+      matchedEntries: applied.matchedEntries,
+      sessionNames: ['deck_sub_1'],
+      dryRun: false,
+      listSessionsFn: () => sessions,
+      isSessionBusyFn: () => false,
+      switchSessionModelFn: switchFn,
+    });
+    expect(single.map((r) => r.sessionName)).toEqual(['deck_sub_1']);
+    expect(switchFn).toHaveBeenCalledTimes(1);
+
+    const all = await switchMatchingPoolSubSessions({
+      brainSessionName: 'deck_proj_brain',
+      matchedEntries: applied.matchedEntries,
+      dryRun: false,
+      listSessionsFn: () => sessions,
+      isSessionBusyFn: () => false,
+      switchSessionModelFn: switchFn,
+    });
+    expect(all.map((r) => r.sessionName)).toEqual(['deck_sub_1', 'deck_sub_2']);
+    expect(switchFn).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -347,5 +514,138 @@ describe('execution_pool_switch_models MCP tool', () => {
       accountUpdateFailed: true,
       downgradedFromScope: 'account',
     });
+  });
+
+  it('uses the same authorized scope for dryRun and apply and skips PUT on no-op (including post-409 retry)', async () => {
+    const accountDefaults = makeDefaults([
+      { provider: 'codex-sdk', model: 'gpt-5.0', role: 'executor' },
+    ]);
+    const deviceDefaults = makeDefaults([
+      { provider: 'codex-sdk', model: 'gpt-5.2', role: 'auditor' },
+    ]);
+    let putCount = 0;
+    let getCount = 0;
+    let supportedScopes: Array<'account' | 'device'> = ['account', 'device'];
+    let conflictOnFirstPut = false;
+    let accountSnapshot = accountDefaults;
+    const switchMatchingSessions = vi.fn(async () => []);
+
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT') {
+        putCount += 1;
+        if (conflictOnFirstPut && putCount === 1) {
+          accountSnapshot = makeDefaults([
+            { provider: 'codex-sdk', model: 'gpt-5.5', role: 'executor' },
+          ]);
+          return new Response(JSON.stringify({ revision: 2, defaults: deviceDefaults }), { status: 409 });
+        }
+        const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { defaults: SupervisorDefaultConfig; scope?: string };
+        return new Response(JSON.stringify({
+          defaults: parsedBody.scope === 'account' ? deviceDefaults : parsedBody.defaults,
+          savedDefaults: parsedBody.defaults,
+          savedScope: parsedBody.scope ?? 'device',
+          scope: 'device',
+          deviceOverrideEnabled: true,
+          writableScope: 'account',
+          supportedScopes,
+          revision: 3,
+        }), { status: 200 });
+      }
+      getCount += 1;
+      return new Response(JSON.stringify({
+        defaults: deviceDefaults,
+        accountDefaults: accountSnapshot,
+        deviceDefaults,
+        deviceOverrideEnabled: true,
+        scope: 'device',
+        writableScope: supportedScopes.includes('account') ? 'account' : 'device',
+        supportedScopes,
+        revision: conflictOnFirstPut && getCount > 1 ? 2 : 1,
+      }), { status: 200 });
+    }));
+
+    const handlers = createExecutionPoolMcpToolHandlers(caller, {
+      isProjectBrain: () => true,
+      getScopedDefaults: (_c, scope) => readSupervisorDefaultsForScope(scope),
+      setDefaultsWithResult: (_c, mutate, opts) => updateSupervisorDefaultsCacheWithResult(mutate, opts),
+      switchMatchingSessions,
+    });
+
+    const dryAccount = await handlers[EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS]({
+      switches: [{ provider: 'codex-sdk', fromModel: 'gpt-5.0', toModel: 'gpt-5.5' }],
+      scope: 'account',
+      dryRun: true,
+    });
+    expect(dryAccount).toMatchObject({
+      status: 'ok',
+      dryRun: true,
+      changed: true,
+      scope: 'account',
+      matchedEntries: [expect.objectContaining({ before: expect.objectContaining({ model: 'gpt-5.0' }) })],
+    });
+    expect(putCount).toBe(0);
+
+    supportedScopes = ['device'];
+    const dryDowngraded = await handlers[EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS]({
+      switches: [{ provider: 'codex-sdk', fromModel: 'gpt-5.0', toModel: 'gpt-5.5' }],
+      scope: 'account',
+      dryRun: true,
+    });
+    expect(dryDowngraded).toMatchObject({
+      status: 'ok',
+      dryRun: true,
+      changed: false,
+      scope: 'device',
+      accountUpdateFailed: true,
+      downgradedFromScope: 'account',
+    });
+    expect(putCount).toBe(0);
+
+    supportedScopes = ['account', 'device'];
+    const noMatchApply = await handlers[EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS]({
+      switches: [{ provider: 'codex-sdk', fromModel: 'gpt-9.9', toModel: 'gpt-5.5' }],
+      switchSessions: true,
+    });
+    expect(noMatchApply).toMatchObject({
+      status: 'ok',
+      dryRun: false,
+      configUpdated: false,
+      changed: false,
+      sessionResults: [],
+    });
+    expect(putCount).toBe(0);
+    expect(switchMatchingSessions).not.toHaveBeenCalled();
+
+    const sameTargetApply = await handlers[EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS]({
+      switches: [{ provider: 'codex-sdk', fromModel: 'gpt-5.2', toModel: 'gpt-5.2' }],
+      switchSessions: true,
+    });
+    expect(sameTargetApply).toMatchObject({
+      status: 'ok',
+      dryRun: false,
+      configUpdated: false,
+      changed: false,
+      sessionResults: [],
+    });
+    expect(putCount).toBe(0);
+    expect(switchMatchingSessions).not.toHaveBeenCalled();
+
+    conflictOnFirstPut = true;
+    getCount = 0;
+    const retryNoop = await handlers[EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS]({
+      switches: [{ provider: 'codex-sdk', fromModel: 'gpt-5.0', toModel: 'gpt-5.5' }],
+      scope: 'account',
+      switchSessions: true,
+    });
+    expect(retryNoop).toMatchObject({
+      status: 'ok',
+      dryRun: false,
+      configUpdated: false,
+      changed: false,
+      sessionResults: [],
+    });
+    expect(putCount).toBe(1);
+    expect(switchMatchingSessions).not.toHaveBeenCalled();
   });
 });

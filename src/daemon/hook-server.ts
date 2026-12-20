@@ -1645,6 +1645,7 @@ async function invokeDaemonExecutionPoolMcpTool(
     {
       getCachedSupervisorDefaults,
       getCachedSupervisorDefaultsMeta,
+      readSupervisorDefaultsForScope,
       refreshSupervisorDefaultsCache,
       updateSupervisorDefaultsCache,
       updateSupervisorDefaultsCacheWithResult,
@@ -1667,15 +1668,18 @@ async function invokeDaemonExecutionPoolMcpTool(
       return getCachedSupervisorDefaults();
     },
     getDefaultsMeta: () => getCachedSupervisorDefaultsMeta(),
+    getScopedDefaults: (_runtimeCaller, scope) => readSupervisorDefaultsForScope(scope, defaultsOptions),
     setDefaults: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCache(mutate, {
       ...defaultsOptions,
       ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
       ...(patchOpts?.auditSource ? { auditSource: patchOpts.auditSource } : {}),
+      ...(patchOpts?.skipPutIfUnchanged ? { skipPutIfUnchanged: true } : {}),
     }),
     setDefaultsWithResult: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCacheWithResult(mutate, {
       ...defaultsOptions,
       ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
       ...(patchOpts?.auditSource ? { auditSource: patchOpts.auditSource } : {}),
+      ...(patchOpts?.skipPutIfUnchanged ? { skipPutIfUnchanged: true } : {}),
     }),
     isProjectBrain: supervisionDeps.isProjectBrain,
     probeSdks: (runtimeCaller) => probeExecutionPoolSdks({ callerSessionName: runtimeCaller.sessionName ?? undefined }),

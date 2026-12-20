@@ -61,9 +61,10 @@ export async function switchMatchingPoolSubSessions(
   } = params;
   if (!brainSessionName || matchedEntries.length === 0) return [];
 
-  const filterSet = sessionNames && sessionNames.length > 0
+  const filterSet = sessionNames !== undefined
     ? new Set(sessionNames.map((n) => n.trim()).filter(Boolean))
     : null;
+  if (filterSet && filterSet.size === 0) return [];
   const allSessions = (params.listSessionsFn ?? listSessions)();
   const checkBusy = params.isSessionBusyFn ?? ((name: string) => isSessionBusy(name));
   const ownedSubSessions = allSessions.filter((session) => (

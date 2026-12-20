@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import {
   SUPERVISION_AUDIT_ACTIONS,
@@ -26,12 +27,13 @@ const auditState = {
   failInsert: false,
   actorUserId: 'owner-1',
   shareKind: 'owner' as 'owner' | 'share',
-  shareRole: 'owner' as 'owner' | 'participant',
+  shareRole: 'owner' as 'owner' | 'participant' | 'viewer',
   daemonAuthorityKind: 'owner' as 'owner' | 'participant' | 'absent' | 'invalid',
 };
 const loggerInfoCalls: Array<{ payload: unknown; msg?: string }> = [];
 const loggerErrorCalls: Array<{ payload: unknown; msg?: string }> = [];
 const sendMachineConfigRequestMock = vi.fn();
+const sendToDaemonMock = vi.fn(() => true);
 
 vi.mock('../src/util/logger.js', async () => {
   const actual = await vi.importActual<typeof import('../src/util/logger.js')>('../src/util/logger.js');
@@ -150,11 +152,11 @@ vi.mock('../src/ws/bridge.js', () => ({
     find: vi.fn(() => ({
       isFullDaemonConnected: () => true,
       isDaemonConnected: () => true,
-      sendToDaemon: vi.fn(() => true),
+      sendToDaemon: sendToDaemonMock,
       sendMachineConfigRequest: sendMachineConfigRequestMock,
     })),
     get: vi.fn(() => ({
-      sendToDaemon: vi.fn(() => true),
+      sendToDaemon: sendToDaemonMock,
       sendMachineConfigRequest: sendMachineConfigRequestMock,
       isTaskPairEngineEnvDisabled: () => false,
     })),
@@ -871,6 +873,38 @@ describe('supervision defaults & execution pool server audit logging', () => {
     const baseCfg = makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 });
     prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(baseCfg));
     const initialAudits = auditInserts.length;
+    sendToDaemonMock.mockClear();
+    sendMachineConfigRequestMock.mockClear();
+
+    // 0. Denied share role (viewer) -> 403, zero DB write, zero audit, zero push, zero daemon RPC
+    const savedActor = auditState.actorUserId;
+    const savedShareKind = auditState.shareKind;
+    const savedShareRole = auditState.shareRole;
+    auditState.actorUserId = 'viewer-1';
+    auditState.shareKind = 'share';
+    auditState.shareRole = 'viewer';
+    const beforeDeniedPrefs = prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`);
+    const deniedRes = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{ fromModel: 'claude-sonnet-4-5', toModel: 'claude-opus-4-6' }],
+          switchSessions: true,
+          scope: 'account',
+        }),
+      },
+      { DB: db },
+    );
+    expect(deniedRes.status).toBe(403);
+    expect(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)).toBe(beforeDeniedPrefs);
+    expect(auditInserts).toHaveLength(initialAudits);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+    expect(sendMachineConfigRequestMock).not.toHaveBeenCalled();
+    auditState.actorUserId = savedActor;
+    auditState.shareKind = savedShareKind;
+    auditState.shareRole = savedShareRole;
 
     // 1. Invalid request (removed provider gemini) -> 400
     const badRes = await app.request(
@@ -902,8 +936,10 @@ describe('supervision defaults & execution pool server audit logging', () => {
     );
     expect(dryFailRes.status).toBe(502);
     expect(auditInserts).toHaveLength(initialAudits);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
 
-    // 3. dryRun with switchSessions=false -> 200, no DB/audit mutation
+    // 3. dryRun with switchSessions=false -> 200, no DB/audit/push/session mutation
+    sendMachineConfigRequestMock.mockClear();
     const dryOkRes = await app.request(
       '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
       {
@@ -925,6 +961,8 @@ describe('supervision defaults & execution pool server audit logging', () => {
       changed: true,
     });
     expect(auditInserts).toHaveLength(initialAudits);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+    expect(sendMachineConfigRequestMock).not.toHaveBeenCalled();
 
     // 4. Apply with switchSessions=true when daemon returns results -> persists, audits with toolName, returns sessionResults
     sendMachineConfigRequestMock.mockResolvedValueOnce({
@@ -973,6 +1011,18 @@ describe('supervision defaults & execution pool server audit logging', () => {
         toolName: SUPERVISION_AUDIT_SOURCE_TOOL_NAMES.EXECUTION_POOL_SWITCH_MODELS,
       },
     });
+    expect(sendToDaemonMock).toHaveBeenCalled();
+    const pushedPayloads = sendToDaemonMock.mock.calls.map((c) => JSON.parse(String(c[0])) as {
+      type?: string;
+      revision?: number;
+      defaults?: { executionPools?: { primaryDevelopmentPool?: { configs?: Array<{ model?: string }> } } };
+    });
+    expect(pushedPayloads.some((p) => (
+      p.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED
+      && typeof p.revision === 'number'
+      && p.revision >= 1
+      && p.defaults?.executionPools?.primaryDevelopmentPool?.configs?.[0]?.model === 'claude-opus-4-6'
+    ))).toBe(true);
 
     // 5. Apply with switchSessions=true when daemon is offline -> config persists, sessionSwitchError surfaced explicitly
     sendMachineConfigRequestMock.mockRejectedValueOnce(new Error('daemon_offline'));
@@ -999,6 +1049,7 @@ describe('supervision defaults & execution pool server audit logging', () => {
     });
 
     // 6. Participant requesting account scope downgrades to device override
+    sendToDaemonMock.mockClear();
     auditState.actorUserId = 'part-1';
     auditState.shareKind = 'share';
     auditState.shareRole = 'participant';
@@ -1022,5 +1073,16 @@ describe('supervision defaults & execution pool server audit logging', () => {
       downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
     });
+    const partPushes = sendToDaemonMock.mock.calls.map((c) => JSON.parse(String(c[0])) as {
+      type?: string;
+      revision?: number;
+      defaults?: { executionPools?: { primaryDevelopmentPool?: { configs?: Array<{ model?: string }> } } };
+    });
+    expect(partPushes.some((p) => (
+      p.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED
+      && typeof p.revision === 'number'
+      && p.revision >= 1
+      && p.defaults?.executionPools?.primaryDevelopmentPool?.configs?.[0]?.model === 'claude-sonnet-4-6'
+    ))).toBe(true);
   });
 });
