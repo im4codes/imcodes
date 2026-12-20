@@ -17588,7 +17588,26 @@ public static class ImcodesWinFastInput {
   static readonly AutoResetEvent _cmdSignal = new AutoResetEvent(false);
   static readonly object _heldLock = new object();
   static readonly List<KeySpec> _activeHeldKeys = new List<KeySpec>();
+  static readonly List<INPUT> _activeHeldRawKeyUps = new List<INPUT>();
   static readonly List<uint> _activeHeldMouseUpFlags = new List<uint>();
+  public static Func<uint, INPUT[], int, uint> SendInputHook = null;
+  static uint DispatchRawInput(uint count, INPUT[] arr, int cb) {
+    var hook = SendInputHook;
+    if (hook != null) return hook(count, arr, cb);
+    return SendInput(count, arr, cb);
+  }
+  static bool RecordUnpairedKeyboardUp(INPUT[] arr, int sent) {
+    if (sent <= 0 || sent >= arr.Length || (sent % 2) != 1) return false;
+    INPUT prev = arr[sent - 1];
+    INPUT next = arr[sent];
+    if (prev.type == INPUT_KEYBOARD && next.type == INPUT_KEYBOARD &&
+        (prev.u.ki.dwFlags & KEYEVENTF_KEYUP) == 0 &&
+        (next.u.ki.dwFlags & KEYEVENTF_KEYUP) != 0) {
+      _activeHeldRawKeyUps.Add(next);
+      return true;
+    }
+    return false;
+  }
   static volatile bool _readerStarted = false;
   static volatile bool _stdinEof = false;
   static readonly HashSet<long> _cancelledIds = new HashSet<long>();
@@ -17622,10 +17641,20 @@ public static class ImcodesWinFastInput {
   }
   public static bool ReleaseAllActive() {
     bool allOk = true;
+    int cb = Marshal.SizeOf(typeof(INPUT));
     lock (_heldLock) {
       for (int i = _activeHeldMouseUpFlags.Count - 1; i >= 0; i--) {
         if (SendSingleMouseButton(_activeHeldMouseUpFlags[i])) {
           _activeHeldMouseUpFlags.RemoveAt(i);
+        } else {
+          allOk = false;
+        }
+      }
+      for (int i = _activeHeldRawKeyUps.Count - 1; i >= 0; i--) {
+        INPUT[] one = new INPUT[1];
+        one[0] = _activeHeldRawKeyUps[i];
+        if (DispatchRawInput(1, one, cb) == 1) {
+          _activeHeldRawKeyUps.RemoveAt(i);
         } else {
           allOk = false;
         }
@@ -17748,14 +17777,21 @@ public static class ImcodesWinFastInput {
     INPUT[] arr = list.ToArray();
     uint sent = 0;
     int err = 0;
+    bool pendingRecorded = false;
     lock (_heldLock) {
       FastResult b = CheckBudget(sw, timeoutMs, dispatchedAny);
       if (b != null) return b;
-      sent = SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT)));
+      sent = DispatchRawInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT)));
       if (sent > 0) dispatchedAny = true;
-      if (sent != arr.Length) err = Marshal.GetLastWin32Error();
+      if (sent != arr.Length) {
+        err = Marshal.GetLastWin32Error();
+        pendingRecorded = RecordUnpairedKeyboardUp(arr, (int)sent);
+      }
     }
     if (sent != arr.Length) {
+      if (pendingRecorded) {
+        return new FastResult { ok = false, code = "direct_input_partial_delivery", partial = true, timedOut = false, releasePending = true };
+      }
       return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:sendinput_" + err), dispatchedAny, false);
     }
     list.Clear();
@@ -17777,12 +17813,12 @@ public static class ImcodesWinFastInput {
     uint flags = (ks.Extended ? KEYEVENTF_EXTENDEDKEY : 0) | (keyUp ? KEYEVENTF_KEYUP : 0);
     INPUT[] arr = new INPUT[1];
     arr[0] = new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = ks.Vk, wScan = 0, dwFlags = flags } } };
-    return SendInput(1, arr, Marshal.SizeOf(typeof(INPUT))) == 1;
+    return DispatchRawInput(1, arr, Marshal.SizeOf(typeof(INPUT))) == 1;
   }
   static bool SendSingleMouseButton(uint flag) {
     INPUT[] arr = new INPUT[1];
     arr[0] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = flag } } };
-    return SendInput(1, arr, Marshal.SizeOf(typeof(INPUT))) == 1;
+    return DispatchRawInput(1, arr, Marshal.SizeOf(typeof(INPUT))) == 1;
   }
   static void MouseFlagsForButton(string button, out uint downFlag, out uint upFlag) {
     downFlag = MOUSEEVENTF_LEFTDOWN;
@@ -17977,6 +18013,16 @@ public static class ImcodesWinFastInput {
       }
       if (earlyErr == null) pressed.Clear();
     } finally {
+      if (!keyDown && earlyErr != null) {
+        lock (_heldLock) {
+          for (int i = 0; i < specs.Count; i++) {
+            if (_activeHeldKeys.Contains(specs[i])) {
+              releaseFailed = true;
+              break;
+            }
+          }
+        }
+      }
       for (int i = pressed.Count - 1; i >= 0; i--) {
         lock (_heldLock) {
           int idx = _activeHeldKeys.LastIndexOf(pressed[i]);
@@ -18071,9 +18117,15 @@ public static class ImcodesWinFastInput {
     uint upFlag;
     MouseFlagsForButton(button, out downFlag, out upFlag);
     bool sentOk = false;
+    bool heldStillPending = false;
     lock (_heldLock) {
       FastResult bSend = CheckBudget(sw, timeoutMs, dispatchedAny);
-      if (bSend != null) return bSend;
+      if (bSend != null) {
+        if (!isDown && _activeHeldMouseUpFlags.Contains(upFlag)) {
+          return new FastResult { ok = false, code = "direct_input_partial_delivery", partial = true, timedOut = bSend.timedOut, releasePending = true };
+        }
+        return bSend;
+      }
       if (SendSingleMouseButton(isDown ? downFlag : upFlag)) {
         sentOk = true;
         if (isDown) {
@@ -18082,9 +18134,14 @@ public static class ImcodesWinFastInput {
           int idx = _activeHeldMouseUpFlags.LastIndexOf(upFlag);
           if (idx >= 0) _activeHeldMouseUpFlags.RemoveAt(idx);
         }
+      } else if (!isDown && _activeHeldMouseUpFlags.Contains(upFlag)) {
+        heldStillPending = true;
       }
     }
     if (!sentOk) {
+      if (heldStillPending) {
+        return new FastResult { ok = false, code = "direct_input_partial_delivery", partial = true, timedOut = false, releasePending = true };
+      }
       int err = Marshal.GetLastWin32Error();
       return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:mouse_sendinput_" + err), dispatchedAny, false);
     }
@@ -18361,25 +18418,39 @@ public static class ImcodesWinFastInput {
     if (button == "right") { downFlag = MOUSEEVENTF_RIGHTDOWN; upFlag = MOUSEEVENTF_RIGHTUP; }
     else if (button == "middle") { downFlag = MOUSEEVENTF_MIDDLEDOWN; upFlag = MOUSEEVENTF_MIDDLEUP; }
     int count = Math.Min(Math.Max(clickCount, 1), 3);
-    int cb = Marshal.SizeOf(typeof(INPUT));
     for (int i = 0; i < count; i++) {
-      INPUT[] pair = new INPUT[2];
-      pair[0] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } };
-      pair[1] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } };
-      uint sent = 0;
-      int err = 0;
-      lock (_heldLock) {
-        FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
-        if (bi != null) return bi;
-        sent = SendInput(2, pair, cb);
-        if (sent > 0) dispatchedAny = true;
-        if (sent != 2) err = Marshal.GetLastWin32Error();
-      }
-      if (sent != 2) {
-        return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:mouse_sendinput_" + err), dispatchedAny, false);
-      }
+      FastResult pr = DispatchMouseClickPair(downFlag, upFlag, sw, timeoutMs, ref dispatchedAny);
+      if (pr != null) return pr;
     }
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+  }
+  public static FastResult DispatchMouseClickPair(uint downFlag, uint upFlag, Stopwatch sw, int timeoutMs, ref bool dispatchedAny) {
+    int cb = Marshal.SizeOf(typeof(INPUT));
+    INPUT[] pair = new INPUT[2];
+    pair[0] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } };
+    pair[1] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } };
+    uint sent = 0;
+    int err = 0;
+    bool unpairedDown = false;
+    lock (_heldLock) {
+      FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (bi != null) return bi;
+      sent = DispatchRawInput(2, pair, cb);
+      if (sent > 0) dispatchedAny = true;
+      if (sent == 1) {
+        _activeHeldMouseUpFlags.Add(upFlag);
+        unpairedDown = true;
+      } else if (sent != 2) {
+        err = Marshal.GetLastWin32Error();
+      }
+    }
+    if (sent != 2) {
+      if (unpairedDown) {
+        return new FastResult { ok = false, code = "direct_input_partial_delivery", partial = true, timedOut = false, releasePending = true };
+      }
+      return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:mouse_sendinput_" + err), dispatchedAny, false);
+    }
+    return null;
   }
 }
 '@
@@ -44427,8 +44498,8 @@ done
             assert_eq!(fail_out, CancelReleaseOutcome::ReleaseFailedAlive);
             assert_eq!(next_id_fail, 23);
         }
-        // P0 #1 (round 4): Flush, MoveCoordinate, MouseButtonAction, ScrollCoordinate, DragCoordinate, ClickWindowCoordinate
-        // must all check budget and dispatch under lock (_heldLock).
+        // P0 #1 (round 4 & 6): Flush, MoveCoordinate, MouseButtonAction, ScrollCoordinate, DragCoordinate,
+        // ClickWindowCoordinate, and DispatchMouseClickPair must all check budget and dispatch under lock (_heldLock).
         for fn_sig in [
             "static FastResult Flush(",
             "public static FastResult MoveCoordinate(",
@@ -44436,6 +44507,7 @@ done
             "public static FastResult ScrollCoordinate(",
             "public static FastResult DragCoordinate(",
             "public static FastResult ClickWindowCoordinate(",
+            "public static FastResult DispatchMouseClickPair(",
         ] {
             let fn_start = script.find(fn_sig).unwrap();
             let fn_end = script[fn_start + 1..]
@@ -44448,8 +44520,8 @@ done
                 body.contains("lock (_heldLock)"),
                 "{fn_sig} must synchronize CheckBudget + dispatch under lock (_heldLock)"
             );
-            // Every SetCursorPos/SendInput in these functions must follow a lock (_heldLock) containing CheckBudget.
-            for needle in ["SendInput(", "SetCursorPos("] {
+            // Every DispatchRawInput/SendInput/SetCursorPos in these functions must follow a lock (_heldLock) containing CheckBudget.
+            for needle in ["DispatchRawInput(", "SendInput(", "SetCursorPos("] {
                 for (pos, _) in body.match_indices(needle) {
                     let prefix = &body[..pos];
                     let last_lock = prefix.rfind("lock (_heldLock)").unwrap_or_else(|| {
@@ -44462,6 +44534,10 @@ done
                 }
             }
         }
+        assert!(script.contains("_activeHeldRawKeyUps"));
+        assert!(script.contains("RecordUnpairedKeyboardUp"));
+        assert!(script.contains("heldStillPending"));
+        assert!(script.contains("unpairedDown"));
         // P0 #1: every Windows cursor-moving mutator must mark dispatchedAny = true after SetCursorPos succeeds
         // and must NEVER return windows_not_dispatched after SetCursorPos moves the cursor.
         for (fn_name, move_marker) in [
