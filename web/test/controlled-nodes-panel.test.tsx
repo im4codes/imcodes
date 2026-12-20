@@ -2671,11 +2671,13 @@ it('distinguishes Linux Headless Edition vs Remote Desktop Edition on x64 and sh
     expect(container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(5);
   });
 
-  // Win & macOS advertise RD included; Linux arm64/armv7 advertise headless only; only Linux x64 shows the edition toggle.
+  // Win & macOS advertise RD included; Linux arm64/armv7 advertise AIKVM / AIKVMbox headless badges + hints; only Linux x64 shows the edition toggle.
   expect(view.getByTestId('controlled-nodes-edition-badge-win-x64').textContent).toBe('controlled_nodes.edition_rd_included');
   expect(view.getByTestId('controlled-nodes-edition-badge-mac-universal').textContent).toBe('controlled_nodes.edition_rd_included');
-  expect(view.getByTestId('controlled-nodes-edition-badge-linux-arm64').textContent).toBe('controlled_nodes.edition_headless_only');
-  expect(view.getByTestId('controlled-nodes-edition-badge-linux-armv7').textContent).toBe('controlled_nodes.edition_headless_only');
+  expect(view.getByTestId('controlled-nodes-edition-badge-linux-arm64').textContent).toBe('controlled_nodes.edition_aikvm_arm64');
+  expect(view.getByTestId('controlled-nodes-edition-hint-linux-arm64').textContent).toBe('controlled_nodes.edition_aikvm_arm64_desc');
+  expect(view.getByTestId('controlled-nodes-edition-badge-linux-armv7').textContent).toBe('controlled_nodes.edition_aikvmbox_armv7');
+  expect(view.getByTestId('controlled-nodes-edition-hint-linux-armv7').textContent).toBe('controlled_nodes.edition_aikvmbox_armv7_desc');
   expect(container.querySelectorAll('[data-testid="controlled-nodes-linux-edition-toggle"]')).toHaveLength(1);
 
   const headlessBtn = view.getByTestId('controlled-nodes-linux-edition-headless');

@@ -602,4 +602,32 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
     });
     mixedView.unmount();
   });
+
+  it('labels Linux armv7 as AIKVMbox and Linux arm64 as AIKVM (ARM64) in the setup target list', async () => {
+    const validSha = 'c'.repeat(64);
+    listAvailableExecutablesMock.mockResolvedValueOnce({
+      available: ['linux'],
+      artifacts: [
+        { os: 'linux', arch: 'x64', abiProfile: 'edge', filename: 'imcodes-edge-linux', sizeBytes: 4, sha256: validSha },
+        { os: 'linux', arch: 'arm64', abiProfile: 'edge', filename: 'imcodes-edge-linux-arm64', sizeBytes: 4, sha256: validSha },
+        { os: 'linux', arch: 'armv7', abiProfile: 'edge', filename: 'imcodes-edge-linux-armv7', sizeBytes: 4, sha256: validSha },
+      ],
+    });
+    const view = render(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(document.body.querySelectorAll('.daemon-rd-setup-target')).toHaveLength(3);
+    });
+    expect(document.body.querySelector('[data-testid="daemon-rd-setup-edition-badge-linux-x64"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="daemon-rd-setup-edition-badge-linux-arm64"]')?.textContent).toBe('controlled_nodes.edition_aikvm_arm64');
+    expect(document.body.querySelector('[data-testid="daemon-rd-setup-edition-badge-linux-armv7"]')?.textContent).toBe('controlled_nodes.edition_aikvmbox_armv7');
+    view.unmount();
+  });
 });

@@ -9623,6 +9623,16 @@ html[data-theme="light"] .controlled-nodes-edition-badge.is-headless {
   color: #334155;
 }
 
+html[data-theme="light"] .controlled-nodes-edition-badge.is-aikvm {
+  border-color: rgba(5, 150, 105, 0.38);
+  background: #d1fae5;
+  color: #065f46;
+}
+
+html[data-theme="light"] .controlled-nodes-edition-hint {
+  color: #475569;
+}
+
 html[data-theme="light"] .controlled-nodes-mobile-menu-trigger[aria-expanded="true"] {
   background: #bae6fd !important;
   color: #0369a1 !important;

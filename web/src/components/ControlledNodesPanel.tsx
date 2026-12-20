@@ -2920,8 +2920,8 @@ export function ControlledNodesPanel({
             const linkExpiry = linkExpiryByKey[key];
             const rowBusy = isDownloading || isLinking || isRevokingLink || isCommanding;
             const platform = PLATFORM_PRESENTATION[target.os];
-            const isLinuxArmHeadless = target.os === CONTROLLED_NODE_OS_LINUX
-              && (target.arch === CONTROLLED_NODE_ARCH_ARM64 || target.arch === CONTROLLED_NODE_ARCH_ARMV7);
+            const isAikvmBoxArmv7 = target.os === CONTROLLED_NODE_OS_LINUX && target.arch === CONTROLLED_NODE_ARCH_ARMV7;
+            const isAikvmArm64 = target.os === CONTROLLED_NODE_OS_LINUX && target.arch === CONTROLLED_NODE_ARCH_ARM64;
             const includesRemoteDesktop = target.os === 'win' || target.os === 'mac';
             return (
               <div key={artifactSelectionKey(target)} class={`controlled-nodes-download-item is-${target.os}`}>
@@ -2938,13 +2938,37 @@ export function ControlledNodesPanel({
                         {t('controlled_nodes.edition_rd_included')}
                       </span>
                     )}
-                    {isLinuxArmHeadless && (
-                      <span
-                        class="controlled-nodes-edition-badge is-headless"
-                        data-testid={`controlled-nodes-edition-badge-${target.os}-${target.arch}`}
-                      >
-                        {t('controlled_nodes.edition_headless_only')}
-                      </span>
+                    {isAikvmBoxArmv7 && (
+                      <>
+                        <span
+                          class="controlled-nodes-edition-badge is-aikvm"
+                          data-testid={`controlled-nodes-edition-badge-${target.os}-${target.arch}`}
+                        >
+                          {t('controlled_nodes.edition_aikvmbox_armv7')}
+                        </span>
+                        <span
+                          class="controlled-nodes-edition-hint"
+                          data-testid={`controlled-nodes-edition-hint-${target.os}-${target.arch}`}
+                        >
+                          {t('controlled_nodes.edition_aikvmbox_armv7_desc')}
+                        </span>
+                      </>
+                    )}
+                    {isAikvmArm64 && (
+                      <>
+                        <span
+                          class="controlled-nodes-edition-badge is-aikvm"
+                          data-testid={`controlled-nodes-edition-badge-${target.os}-${target.arch}`}
+                        >
+                          {t('controlled_nodes.edition_aikvm_arm64')}
+                        </span>
+                        <span
+                          class="controlled-nodes-edition-hint"
+                          data-testid={`controlled-nodes-edition-hint-${target.os}-${target.arch}`}
+                        >
+                          {t('controlled_nodes.edition_aikvm_arm64_desc')}
+                        </span>
+                      </>
                     )}
                   </div>
                 </div>

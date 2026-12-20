@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
+import {
+  CONTROLLED_NODE_ARCH_ARM64,
+  CONTROLLED_NODE_ARCH_ARMV7,
+  CONTROLLED_NODE_OS_LINUX,
+} from '@shared/controlled-node-artifacts.js';
 import { MACHINE_HOST_LINK_ERROR } from '@shared/machine-reference.js';
 import {
   REMOTE_DESKTOP_LOGIN_SCREEN_ERROR,
@@ -538,9 +543,21 @@ export function DaemonRemoteDesktopSetup({
                 {targets.map((target) => {
                   const key = artifactSelectionKey(target);
                   const isCopied = copied !== null && artifactSelectionKey(copied) === key;
+                  const isAikvmBox = target.os === CONTROLLED_NODE_OS_LINUX && target.arch === CONTROLLED_NODE_ARCH_ARMV7;
+                  const isAikvmArm64 = target.os === CONTROLLED_NODE_OS_LINUX && target.arch === CONTROLLED_NODE_ARCH_ARM64;
                   return (
                     <div class="daemon-rd-setup-target" key={key}>
-                      <span>{t('controlled_nodes.download_target', { os: t(PLATFORM_KEY[target.os]), arch: target.arch })}</span>
+                      <span class="daemon-rd-setup-target-label">
+                        <span>{t('controlled_nodes.download_target', { os: t(PLATFORM_KEY[target.os]), arch: target.arch })}</span>
+                        {(isAikvmBox || isAikvmArm64) && (
+                          <span
+                            class="controlled-nodes-edition-badge is-aikvm"
+                            data-testid={`daemon-rd-setup-edition-badge-${target.os}-${target.arch}`}
+                          >
+                            {t(isAikvmBox ? 'controlled_nodes.edition_aikvmbox_armv7' : 'controlled_nodes.edition_aikvm_arm64')}
+                          </span>
+                        )}
+                      </span>
                       <button
                         type="button"
                         class="daemon-rd-setup-secondary"

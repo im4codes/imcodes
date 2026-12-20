@@ -8761,6 +8761,28 @@ html.pro-unlocked .login-brand-logo {
   background: rgba(51, 65, 85, 0.35);
   color: #cbd5e1;
 }
+.controlled-nodes-edition-badge.is-aikvm {
+  border: 1px solid rgba(52, 211, 153, 0.38);
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+}
+.controlled-nodes-edition-hint {
+  display: block;
+  margin-top: 4px;
+  color: #94a3b8;
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.daemon-rd-setup-target-label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.daemon-rd-setup-target-label .controlled-nodes-edition-badge {
+  margin-top: 0;
+}
 .controlled-nodes-linux-edition {
   display: flex;
   flex-direction: column;
