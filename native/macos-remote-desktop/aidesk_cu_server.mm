@@ -664,6 +664,8 @@ void HandleAxTree(
   NSArray* appAttrs = @[
     (__bridge id)kAXFocusedWindowAttribute,
     (__bridge id)kAXFocusedUIElementAttribute,
+    (__bridge id)kAXMainWindowAttribute,
+    (__bridge id)kAXWindowsAttribute,
   ];
   CFArrayRef rawAppVals = nullptr;
   AXError appValsErr = AXUIElementCopyMultipleAttributeValues(
@@ -689,17 +691,120 @@ void HandleAxTree(
   };
   id focusedWindow = appSafeAt(0);
   id focusedEl = appSafeAt(1);
-  id mainWindow = nil;
-  id allWindowsObj = nil;
-  if (!focusedWindow) {
-    AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
-    mainWindow = CopyAxAttr(appAx, kAXMainWindowAttribute);
+  id mainWindow = appSafeAt(2);
+  id allWindowsObj = appSafeAt(3);
+
+  auto isModalOrDialogWindow = [&](id winObj, BOOL fromSheets) -> BOOL {
+    if (fromSheets) return YES;
+    if (!winObj || std::chrono::steady_clock::now() >= deadline) return NO;
+    AXUIElementRef winAx = (__bridge AXUIElementRef)winObj;
+    AXUIElementSetMessagingTimeout(winAx, remTimeoutSec());
+    NSArray* winMetaAttrs = @[
+      (__bridge id)kAXModalAttribute,
+      (__bridge id)kAXSubroleAttribute,
+    ];
+    CFArrayRef rawMeta = nullptr;
+    AXError err = AXUIElementCopyMultipleAttributeValues(
+        winAx, (__bridge CFArrayRef)winMetaAttrs, 0, &rawMeta);
     if (std::chrono::steady_clock::now() >= deadline) {
-      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
-      return;
+      if (rawMeta) CFRelease(rawMeta);
+      return NO;
     }
-    AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
-    allWindowsObj = CopyAxAttr(appAx, kAXWindowsAttribute);
+    if (err != kAXErrorSuccess || !rawMeta) return NO;
+    NSArray* meta = CFBridgingRelease(rawMeta);
+    auto metaAt = [&](NSUInteger idx) -> id {
+      if (idx >= meta.count) return nil;
+      id v = meta[idx];
+      if (!v || v == (id)kCFNull) return nil;
+      CFTypeRef ref = (__bridge CFTypeRef)v;
+      if (CFGetTypeID(ref) == AXValueGetTypeID() &&
+          AXValueGetType(static_cast<AXValueRef>(ref)) == kAXValueAXErrorType) {
+        return nil;
+      }
+      return v;
+    };
+    id modalVal = metaAt(0);
+    if ([modalVal isKindOfClass:[NSNumber class]] && [(NSNumber*)modalVal boolValue]) {
+      return YES;
+    }
+    id subroleVal = metaAt(1);
+    if ([subroleVal isKindOfClass:[NSString class]]) {
+      NSString* sr = (NSString*)subroleVal;
+      if ([sr isEqualToString:@"AXDialog"] ||
+          [sr isEqualToString:@"AXSheet"] ||
+          [sr isEqualToString:@"AXSystemDialog"]) {
+        return YES;
+      }
+    }
+    return NO;
+  };
+
+  NSMutableArray* candidateWindows = [NSMutableArray array];
+  NSMutableArray<NSNumber*>* candidateFromSheets = [NSMutableArray array];
+  NSMutableArray<NSNumber*>* candidatePriorityHints = [NSMutableArray array];
+  auto appendCandidate = [&](id winObj, BOOL fromSheets, int baseTier) {
+    if (!winObj) return;
+    for (NSUInteger i = 0; i < candidateWindows.count; ++i) {
+      if (CFEqual((__bridge CFTypeRef)candidateWindows[i], (__bridge CFTypeRef)winObj)) {
+        if (fromSheets) candidateFromSheets[i] = @(YES);
+        if (baseTier < candidatePriorityHints[i].intValue) {
+          candidatePriorityHints[i] = @(baseTier);
+        }
+        return;
+      }
+    }
+    [candidateWindows addObject:winObj];
+    [candidateFromSheets addObject:@(fromSheets)];
+    [candidatePriorityHints addObject:@(baseTier)];
+  };
+  auto appendSheetsOf = [&](id winObj) {
+    if (!winObj || std::chrono::steady_clock::now() >= deadline) return;
+    AXUIElementRef winAx = (__bridge AXUIElementRef)winObj;
+    AXUIElementSetMessagingTimeout(winAx, remTimeoutSec());
+    id sheets = CopyAxAttr(winAx, CFSTR("AXSheets"));
+    if ([sheets isKindOfClass:[NSArray class]]) {
+      for (id s in (NSArray*)sheets) {
+        appendCandidate(s, YES, 0);
+      }
+    }
+  };
+
+  if (focusedWindow) {
+    appendSheetsOf(focusedWindow);
+    appendCandidate(focusedWindow, NO, 1);
+  }
+  if (mainWindow) {
+    appendSheetsOf(mainWindow);
+    appendCandidate(mainWindow, NO, 2);
+  }
+  if ([allWindowsObj isKindOfClass:[NSArray class]]) {
+    for (id w in (NSArray*)allWindowsObj) {
+      appendSheetsOf(w);
+      appendCandidate(w, NO, 3);
+    }
+  }
+  if (std::chrono::steady_clock::now() >= deadline) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
+
+  NSMutableArray* modalRoots = [NSMutableArray array];
+  NSMutableArray* focusedRoots = [NSMutableArray array];
+  NSMutableArray* mainRoots = [NSMutableArray array];
+  NSMutableArray* otherRoots = [NSMutableArray array];
+  for (NSUInteger i = 0; i < candidateWindows.count; ++i) {
+    id w = candidateWindows[i];
+    BOOL fromSheets = candidateFromSheets[i].boolValue;
+    int hint = candidatePriorityHints[i].intValue;
+    if (isModalOrDialogWindow(w, fromSheets)) {
+      [modalRoots addObject:w];
+    } else if (hint == 1) {
+      [focusedRoots addObject:w];
+    } else if (hint == 2) {
+      [mainRoots addObject:w];
+    } else {
+      [otherRoots addObject:w];
+    }
     if (std::chrono::steady_clock::now() >= deadline) {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
       return;
@@ -707,13 +812,10 @@ void HandleAxTree(
   }
 
   NSMutableArray* roots = [NSMutableArray array];
-  if (focusedWindow) [roots addObject:focusedWindow];
-  if (mainWindow && ![roots containsObject:mainWindow]) [roots addObject:mainWindow];
-  if ([allWindowsObj isKindOfClass:[NSArray class]]) {
-    for (id w in (NSArray*)allWindowsObj) {
-      if (![roots containsObject:w]) [roots addObject:w];
-    }
-  }
+  [roots addObjectsFromArray:modalRoots];
+  [roots addObjectsFromArray:focusedRoots];
+  [roots addObjectsFromArray:mainRoots];
+  [roots addObjectsFromArray:otherRoots];
   if (roots.count == 0) [roots addObject:appAxObj];
 
   NSString* winTitle = nil;
@@ -727,11 +829,14 @@ void HandleAxTree(
     (__bridge id)kAXPositionAttribute,
     (__bridge id)kAXSizeAttribute,
     (__bridge id)kAXChildrenAttribute,
+    (__bridge id)kAXExpandedAttribute,
   ];
   CFArrayRef attrsWithChildrenRef = (__bridge CFArrayRef)attrsWithChildren;
 
   NSMutableArray* queueEls = [NSMutableArray array];
   NSMutableArray<NSNumber*>* queueDepths = [NSMutableArray array];
+  NSMutableArray* deferredEls = [NSMutableArray array];
+  NSMutableArray<NSNumber*>* deferredDepths = [NSMutableArray array];
   NSMutableSet* visited = [NSMutableSet set];
   for (id r in roots) {
     if (![visited containsObject:r]) {
@@ -747,47 +852,39 @@ void HandleAxTree(
   size_t omittedCount = 0;
   NSInteger focusedIdx = -1;
   BOOL timedOut = NO;
-  BOOL expandedOtherWindows = !focusedWindow;
   size_t qIdx = 0;
+  size_t dIdx = 0;
 
   while (true) {
+    BOOL fromDeferred = NO;
     if (qIdx >= queueEls.count) {
-      if (!expandedOtherWindows && static_cast<int>(capturedEls.count) < maxNodes) {
-        expandedOtherWindows = YES;
-        AXUIElementSetMessagingTimeout(appAx, remTimeoutSec());
-        id extraWins = CopyAxAttr(appAx, kAXWindowsAttribute);
-        if (std::chrono::steady_clock::now() >= deadline) {
-          timedOut = YES;
-          break;
-        }
-        if ([extraWins isKindOfClass:[NSArray class]]) {
-          for (id w in (NSArray*)extraWins) {
-            if (![visited containsObject:w]) {
-              [visited addObject:w];
-              [queueEls addObject:w];
-              [queueDepths addObject:@(0)];
-            }
-          }
-        }
-      }
-      if (qIdx >= queueEls.count) break;
+      if (dIdx >= deferredEls.count) break;
+      fromDeferred = YES;
     }
+    size_t remainingPrimary = (queueEls.count > qIdx) ? (queueEls.count - qIdx) : 0;
+    size_t remainingDeferred = (deferredEls.count > dIdx) ? (deferredEls.count - dIdx) : 0;
     if (std::chrono::steady_clock::now() >= deadline) {
       timedOut = YES;
-      omittedCount += (queueEls.count - qIdx);
+      omittedCount += remainingPrimary + remainingDeferred;
       break;
     }
     if (static_cast<int>(capturedEls.count) >= maxNodes) {
-      omittedCount += (queueEls.count - qIdx);
+      omittedCount += remainingPrimary + remainingDeferred;
       break;
     }
-    id elObj = queueEls[qIdx];
-    int depth = queueDepths[qIdx].intValue;
-    qIdx++;
+    id elObj = fromDeferred ? deferredEls[dIdx] : queueEls[qIdx];
+    int depth = fromDeferred ? deferredDepths[dIdx].intValue : queueDepths[qIdx].intValue;
+    if (fromDeferred) {
+      dIdx++;
+    } else {
+      qIdx++;
+    }
 
+    size_t primaryQueuedAfterPop = (queueEls.count > qIdx) ? (queueEls.count - qIdx) : 0;
     BOOL skipChildrenEnqueue = (depth >= maxDepth) ||
                                (static_cast<int>(capturedEls.count) + 1 +
-                                static_cast<int>(queueEls.count - qIdx)) >= maxNodes;
+                                static_cast<int>(fromDeferred ? (deferredEls.count - dIdx)
+                                                              : primaryQueuedAfterPop)) >= maxNodes;
     AXUIElementRef el = (__bridge AXUIElementRef)elObj;
     AXUIElementSetMessagingTimeout(el, remTimeoutSec());
     CFArrayRef rawValues = nullptr;
@@ -830,12 +927,22 @@ void HandleAxTree(
     id posVal = safeAt(6);
     id sizeVal = safeAt(7);
     id childrenVal = safeAt(8);
+    id expandedVal = safeAt(9);
 
     if (focusedEl && focusedIdx < 0 && CFEqual((__bridge CFTypeRef)elObj, (__bridge CFTypeRef)focusedEl)) {
       focusedIdx = static_cast<NSInteger>(capturedEls.count);
     }
 
-    NSString* roleStr = ShortAxRole([roleVal isKindOfClass:[NSString class]] ? roleVal : nil);
+    NSString* rawRole = [roleVal isKindOfClass:[NSString class]] ? (NSString*)roleVal : @"";
+    BOOL isMenuBarRole =
+        [rawRole isEqualToString:@"AXMenuBar"] || [rawRole isEqualToString:@"AXExtrasMenuBar"];
+    if (isMenuBarRole && !fromDeferred && queueEls.count > qIdx) {
+      [deferredEls addObject:elObj];
+      [deferredDepths addObject:@(depth)];
+      continue;
+    }
+
+    NSString* roleStr = ShortAxRole(rawRole.length > 0 ? rawRole : nil);
     NSString* titleStr = SanitizeInlineText(titleVal, 100);
     if (!winTitle.length && capturedEls.count == 0) {
       winTitle = SanitizeInlineText(titleVal, 160);
@@ -860,14 +967,17 @@ void HandleAxTree(
       [line appendString:@" disabled"];
     }
     CGRect frame = CGRectZero;
-    if (ExtractAxFrame(posVal, sizeVal, &frame)) {
+    BOOL hasFrame = ExtractAxFrame(posVal, sizeVal, &frame);
+    if (hasFrame) {
       [line appendFormat:@" (%.0f,%.0f %.0fx%.0f)", frame.origin.x, frame.origin.y,
                          frame.size.width, frame.size.height];
     }
 
     size_t lineBytes = [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding] + 1;
     if (totalLineBytes + lineBytes + 256 > kMaxTextBytes) {
-      omittedCount += 1 + (queueEls.count - qIdx);
+      size_t remAfter = ((queueEls.count > qIdx) ? (queueEls.count - qIdx) : 0) +
+                        ((deferredEls.count > dIdx) ? (deferredEls.count - dIdx) : 0);
+      omittedCount += 1 + remAfter;
       break;
     }
 
@@ -875,16 +985,28 @@ void HandleAxTree(
     [nodeLines addObject:line];
     totalLineBytes += lineBytes;
 
+    BOOL isExpanded = [expandedVal isKindOfClass:[NSNumber class]] && [(NSNumber*)expandedVal boolValue];
+    BOOL isMenuRole = [rawRole isEqualToString:@"AXMenu"] || [rawRole isEqualToString:@"AXMenuItem"];
+    BOOL skipCollapsedMenuChildren =
+        isMenuRole && !isExpanded && hasFrame && (frame.size.width <= 0 || frame.size.height <= 0);
+
     if ([childrenVal isKindOfClass:[NSArray class]]) {
       NSArray* children = (NSArray*)childrenVal;
-      if (skipChildrenEnqueue) {
+      if (skipCollapsedMenuChildren) {
+        omittedCount += children.count;
+      } else if (skipChildrenEnqueue) {
         omittedCount += children.count;
       } else {
         for (id child in children) {
           if (![visited containsObject:child]) {
             [visited addObject:child];
-            [queueEls addObject:child];
-            [queueDepths addObject:@(depth + 1)];
+            if (isMenuBarRole || fromDeferred) {
+              [deferredEls addObject:child];
+              [deferredDepths addObject:@(depth + 1)];
+            } else {
+              [queueEls addObject:child];
+              [queueDepths addObject:@(depth + 1)];
+            }
           }
         }
       }
@@ -1172,6 +1294,1044 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
   WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_element_action"});
 }
 
+// ---------- Fast Native CGEvent Input Handlers ----------
+
+constexpr size_t kMaxUtf16ChunkUnits = 20;
+constexpr int64_t kDefaultInputTimeoutMs = 5000;
+constexpr int64_t kMaxHoldKeyDurationMs = 10000;
+
+std::chrono::steady_clock::time_point ComputeInputDeadline(NSDictionary* req) {
+  int64_t timeoutMs = [req[@"timeoutMs"] respondsToSelector:@selector(longLongValue)]
+                          ? [req[@"timeoutMs"] longLongValue]
+                          : kDefaultInputTimeoutMs;
+  if (timeoutMs <= 0) timeoutMs = kDefaultInputTimeoutMs;
+  return std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+}
+
+bool IsRealNumber(id val) {
+  if (![val isKindOfClass:[NSNumber class]]) return false;
+  return CFGetTypeID((__bridge CFTypeRef)val) != CFBooleanGetTypeID();
+}
+
+bool ExtractFiniteDouble(id val, double* out) {
+  if (!IsRealNumber(val)) return false;
+  double d = [(NSNumber*)val doubleValue];
+  if (!std::isfinite(d)) return false;
+  *out = d;
+  return true;
+}
+
+bool ParseMouseButtonSpec(
+    id btnObj,
+    CGMouseButton* outBtn,
+    CGEventType* outDown,
+    CGEventType* outUp,
+    CGEventType* outDrag) {
+  NSString* s = @"left";
+  if (btnObj && btnObj != (id)kCFNull) {
+    if (![btnObj isKindOfClass:[NSString class]]) return false;
+    s = [(NSString*)btnObj lowercaseString];
+  }
+  if ([s isEqualToString:@"left"]) {
+    *outBtn = kCGMouseButtonLeft;
+    *outDown = kCGEventLeftMouseDown;
+    *outUp = kCGEventLeftMouseUp;
+    *outDrag = kCGEventLeftMouseDragged;
+    return true;
+  }
+  if ([s isEqualToString:@"right"]) {
+    *outBtn = kCGMouseButtonRight;
+    *outDown = kCGEventRightMouseDown;
+    *outUp = kCGEventRightMouseUp;
+    *outDrag = kCGEventRightMouseDragged;
+    return true;
+  }
+  if ([s isEqualToString:@"middle"]) {
+    *outBtn = kCGMouseButtonCenter;
+    *outDown = kCGEventOtherMouseDown;
+    *outUp = kCGEventOtherMouseUp;
+    *outDrag = kCGEventOtherMouseDragged;
+    return true;
+  }
+  return false;
+}
+
+bool CheckInputPreflightAndDeadline(
+    id reqId,
+    std::chrono::steady_clock::time_point deadline) {
+  if (!CGPreflightPostEventAccess()) {
+    WriteJsonLine(@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : @"macos_post_event_access_denied",
+    });
+    return false;
+  }
+  if (std::chrono::steady_clock::now() >= deadline) {
+    WriteJsonLine(@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : @"deadline_exceeded",
+      @"timedOut" : @(true),
+    });
+    return false;
+  }
+  return true;
+}
+
+bool CurrentCursorLocation(CGPoint* outPt) {
+  CGEventRef ev = CGEventCreate(nullptr);
+  if (!ev) return false;
+  *outPt = CGEventGetLocation(ev);
+  CFRelease(ev);
+  return std::isfinite(outPt->x) && std::isfinite(outPt->y);
+}
+
+bool ResolveScreenPointForRequest(
+    NSDictionary* req,
+    NSString* xKey,
+    NSString* yKey,
+    bool checkOcclusion,
+    CGPoint* outPt,
+    NSString** outErrCode) {
+  double x = 0.0;
+  double y = 0.0;
+  if (!ExtractFiniteDouble(req[xKey], &x) || !ExtractFiniteDouble(req[yKey], &y)) {
+    if (outErrCode) *outErrCode = @"invalid_coordinates";
+    return false;
+  }
+  BOOL screenCoords = [req[@"screenCoords"] isKindOfClass:[NSNumber class]] &&
+                      [(NSNumber*)req[@"screenCoords"] boolValue];
+  NSString* app = [req[@"app"] isKindOfClass:[NSString class]]
+                      ? [(NSString*)req[@"app"] stringByTrimmingCharactersInSet:
+                                                     [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                      : @"";
+  if (screenCoords || app.length == 0) {
+    if (x < 0.0 || y < 0.0) {
+      if (!screenCoords) {
+        if (outErrCode) *outErrCode = @"invalid_coordinates";
+        return false;
+      }
+    }
+    *outPt = CGPointMake(x, y);
+    return true;
+  }
+  if (x < 0.0 || y < 0.0) {
+    if (outErrCode) *outErrCode = @"coords_out_of_window";
+    return false;
+  }
+  CFArrayRef list = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID);
+  if (!list) {
+    if (outErrCode) *outErrCode = @"macos_window_list_unavailable";
+    return false;
+  }
+  NSArray* arr = CFBridgingRelease(list);
+  pid_t bundlePid = 0;
+  if ([app containsString:@"."]) {
+    NSArray<NSRunningApplication*>* apps =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:app];
+    if (apps.count > 0 && apps.firstObject.processIdentifier > 0) {
+      bundlePid = apps.firstObject.processIdentifier;
+    }
+  }
+  NSDictionary* matched = nil;
+  NSUInteger matchedIdx = NSNotFound;
+  for (NSUInteger i = 0; i < arr.count; ++i) {
+    NSDictionary* entry = arr[i];
+    NSNumber* layer = entry[(id)kCGWindowLayer];
+    if (!layer || layer.intValue != 0) continue;
+    NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
+    CGRect bounds = CGRectZero;
+    if (!boundsDict ||
+        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+      continue;
+    }
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
+    NSString* owner = entry[(id)kCGWindowOwnerName];
+    if ([owner isKindOfClass:[NSString class]] && AppMatchesTarget(owner, app)) {
+      matched = entry;
+      matchedIdx = i;
+      break;
+    }
+  }
+  if (!matched && bundlePid > 0) {
+    for (NSUInteger i = 0; i < arr.count; ++i) {
+      NSDictionary* entry = arr[i];
+      NSNumber* layer = entry[(id)kCGWindowLayer];
+      if (!layer || layer.intValue != 0) continue;
+      NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
+      if (!pidNum || pidNum.intValue != bundlePid) continue;
+      NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
+      CGRect bounds = CGRectZero;
+      if (!boundsDict ||
+          !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+        continue;
+      }
+      if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
+      matched = entry;
+      matchedIdx = i;
+      break;
+    }
+  }
+  if (!matched) {
+    if (outErrCode) *outErrCode = @"window_not_found";
+    return false;
+  }
+  CGRect bounds = CGRectZero;
+  CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)matched[(id)kCGWindowBounds], &bounds);
+  if (x > bounds.size.width || y > bounds.size.height) {
+    if (outErrCode) *outErrCode = @"coords_out_of_window";
+    return false;
+  }
+  double sx = bounds.origin.x + x;
+  double sy = bounds.origin.y + y;
+  if (checkOcclusion) {
+    for (NSUInteger i = 0; i < matchedIdx; ++i) {
+      NSDictionary* front = arr[i];
+      NSNumber* layer = front[(id)kCGWindowLayer];
+      if (!layer || layer.intValue < 0) continue;
+      NSNumber* alpha = front[(id)kCGWindowAlpha];
+      if (alpha && alpha.doubleValue <= 0.01) continue;
+      NSDictionary* fBoundsDict = front[(id)kCGWindowBounds];
+      CGRect fb = CGRectZero;
+      if (!fBoundsDict ||
+          !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)fBoundsDict, &fb)) {
+        continue;
+      }
+      if (fb.size.width <= 0 || fb.size.height <= 0) continue;
+      if (sx >= fb.origin.x && sx <= fb.origin.x + fb.size.width &&
+          sy >= fb.origin.y && sy <= fb.origin.y + fb.size.height) {
+        if (outErrCode) *outErrCode = @"window_occluded";
+        return false;
+      }
+    }
+  }
+  *outPt = CGPointMake(sx, sy);
+  return true;
+}
+
+bool PostKeyCodeWithFlags(CGEventSourceRef src, CGKeyCode keyCode, bool down, CGEventFlags flags) {
+  CGEventRef ev = CGEventCreateKeyboardEvent(src, keyCode, down);
+  if (!ev) return false;
+  CGEventSetFlags(ev, flags);
+  CGEventPost(kCGHIDEventTap, ev);
+  CFRelease(ev);
+  return true;
+}
+
+bool PostUnicodeChunk(CGEventSourceRef src, const UniChar* units, UniCharCount count) {
+  if (count == 0) return true;
+  CGEventRef down = CGEventCreateKeyboardEvent(src, 0, true);
+  CGEventRef up = CGEventCreateKeyboardEvent(src, 0, false);
+  if (!down || !up) {
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    return false;
+  }
+  CGEventSetFlags(down, 0);
+  CGEventSetFlags(up, 0);
+  CGEventKeyboardSetUnicodeString(down, count, units);
+  CGEventKeyboardSetUnicodeString(up, count, units);
+  CGEventPost(kCGHIDEventTap, down);
+  CGEventPost(kCGHIDEventTap, up);
+  CFRelease(down);
+  CFRelease(up);
+  return true;
+}
+
+bool MapKeyNameToMacKeyCode(NSString* rawName, CGKeyCode* outCode, bool* outNeedsShift) {
+  if (!rawName.length) return false;
+  *outNeedsShift = false;
+  if ([rawName isEqualToString:@"\n"] || [rawName isEqualToString:@"\r"]) {
+    *outCode = 36;
+    return true;
+  }
+  if ([rawName isEqualToString:@"\t"]) {
+    *outCode = 48;
+    return true;
+  }
+  if ([rawName isEqualToString:@" "]) {
+    *outCode = 49;
+    return true;
+  }
+  NSString* lower = [rawName lowercaseString];
+  if ([lower isEqualToString:@"return"] || [lower isEqualToString:@"enter"] ||
+      [lower isEqualToString:@"kp_enter"]) {
+    *outCode = 36;
+    return true;
+  }
+  if ([lower isEqualToString:@"tab"]) { *outCode = 48; return true; }
+  if ([lower isEqualToString:@"escape"] || [lower isEqualToString:@"esc"]) { *outCode = 53; return true; }
+  if ([lower isEqualToString:@"space"] || [lower isEqualToString:@"spacebar"]) { *outCode = 49; return true; }
+  if ([lower isEqualToString:@"backspace"] || [lower isEqualToString:@"delete"] ||
+      [lower isEqualToString:@"del"] || [lower isEqualToString:@"bs"]) {
+    *outCode = 51;
+    return true;
+  }
+  if ([lower isEqualToString:@"forwarddelete"] || [lower isEqualToString:@"forward_delete"] ||
+      [lower isEqualToString:@"fwd_delete"]) {
+    *outCode = 117;
+    return true;
+  }
+  if ([lower isEqualToString:@"left"] || [lower isEqualToString:@"arrowleft"] ||
+      [lower isEqualToString:@"arrow_left"]) { *outCode = 123; return true; }
+  if ([lower isEqualToString:@"right"] || [lower isEqualToString:@"arrowright"] ||
+      [lower isEqualToString:@"arrow_right"]) { *outCode = 124; return true; }
+  if ([lower isEqualToString:@"down"] || [lower isEqualToString:@"arrowdown"] ||
+      [lower isEqualToString:@"arrow_down"]) { *outCode = 125; return true; }
+  if ([lower isEqualToString:@"up"] || [lower isEqualToString:@"arrowup"] ||
+      [lower isEqualToString:@"arrow_up"]) { *outCode = 126; return true; }
+  if ([lower isEqualToString:@"home"]) { *outCode = 115; return true; }
+  if ([lower isEqualToString:@"end"]) { *outCode = 119; return true; }
+  if ([lower isEqualToString:@"pageup"] || [lower isEqualToString:@"page_up"] ||
+      [lower isEqualToString:@"pgup"]) { *outCode = 116; return true; }
+  if ([lower isEqualToString:@"pagedown"] || [lower isEqualToString:@"page_down"] ||
+      [lower isEqualToString:@"pgdn"]) { *outCode = 121; return true; }
+  if ([lower isEqualToString:@"capslock"] || [lower isEqualToString:@"caps_lock"]) {
+    *outCode = 57;
+    return true;
+  }
+  static const CGKeyCode kFuncCodes[20] = {
+      122, 120, 99, 118, 96, 97, 98, 100, 101, 109,
+      103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
+  };
+  if (lower.length >= 2 && lower.length <= 3 && [lower characterAtIndex:0] == 'f') {
+    int fnum = [[lower substringFromIndex:1] intValue];
+    NSString* formatted = [NSString stringWithFormat:@"f%d", fnum];
+    if (fnum >= 1 && fnum <= 20 && [formatted isEqualToString:lower]) {
+      *outCode = kFuncCodes[fnum - 1];
+      return true;
+    }
+  }
+  if (rawName.length == 1) {
+    unichar ch = [rawName characterAtIndex:0];
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<unichar>(ch + ('a' - 'A'));
+    }
+    switch (ch) {
+      case 'a': *outCode = 0; return true;
+      case 's': *outCode = 1; return true;
+      case 'd': *outCode = 2; return true;
+      case 'f': *outCode = 3; return true;
+      case 'h': *outCode = 4; return true;
+      case 'g': *outCode = 5; return true;
+      case 'z': *outCode = 6; return true;
+      case 'x': *outCode = 7; return true;
+      case 'c': *outCode = 8; return true;
+      case 'v': *outCode = 9; return true;
+      case 'b': *outCode = 11; return true;
+      case 'q': *outCode = 12; return true;
+      case 'w': *outCode = 13; return true;
+      case 'e': *outCode = 14; return true;
+      case 'r': *outCode = 15; return true;
+      case 'y': *outCode = 16; return true;
+      case 't': *outCode = 17; return true;
+      case '1': *outCode = 18; return true;
+      case '2': *outCode = 19; return true;
+      case '3': *outCode = 20; return true;
+      case '4': *outCode = 21; return true;
+      case '6': *outCode = 22; return true;
+      case '5': *outCode = 23; return true;
+      case '=': *outCode = 24; return true;
+      case '9': *outCode = 25; return true;
+      case '7': *outCode = 26; return true;
+      case '-': *outCode = 27; return true;
+      case '8': *outCode = 28; return true;
+      case '0': *outCode = 29; return true;
+      case ']': *outCode = 30; return true;
+      case 'o': *outCode = 31; return true;
+      case 'u': *outCode = 32; return true;
+      case '[': *outCode = 33; return true;
+      case 'i': *outCode = 34; return true;
+      case 'p': *outCode = 35; return true;
+      case 'l': *outCode = 37; return true;
+      case 'j': *outCode = 38; return true;
+      case '\'': *outCode = 39; return true;
+      case 'k': *outCode = 40; return true;
+      case ';': *outCode = 41; return true;
+      case '\\': *outCode = 42; return true;
+      case ',': *outCode = 43; return true;
+      case '/': *outCode = 44; return true;
+      case 'n': *outCode = 45; return true;
+      case 'm': *outCode = 46; return true;
+      case '.': *outCode = 47; return true;
+      case '`': *outCode = 50; return true;
+      case '!': *outCode = 18; *outNeedsShift = true; return true;
+      case '@': *outCode = 19; *outNeedsShift = true; return true;
+      case '#': *outCode = 20; *outNeedsShift = true; return true;
+      case '$': *outCode = 21; *outNeedsShift = true; return true;
+      case '%': *outCode = 23; *outNeedsShift = true; return true;
+      case '^': *outCode = 22; *outNeedsShift = true; return true;
+      case '&': *outCode = 26; *outNeedsShift = true; return true;
+      case '*': *outCode = 28; *outNeedsShift = true; return true;
+      case '(': *outCode = 25; *outNeedsShift = true; return true;
+      case ')': *outCode = 29; *outNeedsShift = true; return true;
+      case '_': *outCode = 27; *outNeedsShift = true; return true;
+      case '+': *outCode = 24; *outNeedsShift = true; return true;
+      case '{': *outCode = 33; *outNeedsShift = true; return true;
+      case '}': *outCode = 30; *outNeedsShift = true; return true;
+      case '|': *outCode = 42; *outNeedsShift = true; return true;
+      case ':': *outCode = 41; *outNeedsShift = true; return true;
+      case '"': *outCode = 39; *outNeedsShift = true; return true;
+      case '<': *outCode = 43; *outNeedsShift = true; return true;
+      case '>': *outCode = 47; *outNeedsShift = true; return true;
+      case '?': *outCode = 44; *outNeedsShift = true; return true;
+      case '~': *outCode = 50; *outNeedsShift = true; return true;
+      default: break;
+    }
+  }
+  return false;
+}
+
+bool MapModifierToken(NSString* raw, CGEventFlags* outFlag, CGKeyCode* outKeyCode) {
+  NSString* lower = [[raw stringByTrimmingCharactersInSet:
+                              [NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+  if ([lower isEqualToString:@"cmd"] || [lower isEqualToString:@"command"] ||
+      [lower isEqualToString:@"super"] || [lower isEqualToString:@"meta"] ||
+      [lower isEqualToString:@"win"]) {
+    *outFlag = kCGEventFlagMaskCommand;
+    *outKeyCode = 55;
+    return true;
+  }
+  if ([lower isEqualToString:@"ctrl"] || [lower isEqualToString:@"control"]) {
+    *outFlag = kCGEventFlagMaskControl;
+    *outKeyCode = 59;
+    return true;
+  }
+  if ([lower isEqualToString:@"alt"] || [lower isEqualToString:@"option"] ||
+      [lower isEqualToString:@"opt"]) {
+    *outFlag = kCGEventFlagMaskAlternate;
+    *outKeyCode = 58;
+    return true;
+  }
+  if ([lower isEqualToString:@"shift"]) {
+    *outFlag = kCGEventFlagMaskShift;
+    *outKeyCode = 56;
+    return true;
+  }
+  return false;
+}
+
+void HandleClick(NSDictionary* req) {
+  id reqId = req[@"id"] ?: @(0);
+  auto deadline = ComputeInputDeadline(req);
+  if ([req[@"smooth"] isKindOfClass:[NSNumber class]] && [(NSNumber*)req[@"smooth"] boolValue]) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"macos_smooth_uses_ocu"});
+    return;
+  }
+  if (!CheckInputPreflightAndDeadline(reqId, deadline)) return;
+
+  CGMouseButton btn = kCGMouseButtonLeft;
+  CGEventType downType = kCGEventLeftMouseDown;
+  CGEventType upType = kCGEventLeftMouseUp;
+  CGEventType dragType = kCGEventLeftMouseDragged;
+  id rawBtn = req[@"button"] ?: req[@"mouse_button"];
+  if (!ParseMouseButtonSpec(rawBtn, &btn, &downType, &upType, &dragType)) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_mouse_button"});
+    return;
+  }
+  int clicks = 1;
+  id rawClicks = req[@"clicks"] ?: req[@"click_count"];
+  if (rawClicks && rawClicks != (id)kCFNull) {
+    double c = 0.0;
+    if (!ExtractFiniteDouble(rawClicks, &c) || c < 1.0 || c > 3.0) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_click_count"});
+      return;
+    }
+    clicks = static_cast<int>(std::llround(c));
+  }
+  CGPoint pt = CGPointZero;
+  NSString* coordErr = nil;
+  if (!ResolveScreenPointForRequest(req, @"x", @"y", true, &pt, &coordErr)) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : coordErr ?: @"invalid_coordinates"});
+    return;
+  }
+
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  bool dispatchedAny = false;
+  CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+  if (moveEv) {
+    CGEventSetFlags(moveEv, 0);
+    CGEventPost(kCGHIDEventTap, moveEv);
+    CFRelease(moveEv);
+  }
+  for (int state = 1; state <= clicks; ++state) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      if (src) CFRelease(src);
+      WriteJsonLine(@{
+        @"id" : reqId,
+        @"ok" : @(false),
+        @"code" : dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded",
+        @"timedOut" : @(true),
+      });
+      return;
+    }
+    CGEventRef down = CGEventCreateMouseEvent(src, downType, pt, btn);
+    CGEventRef up = CGEventCreateMouseEvent(src, upType, pt, btn);
+    if (!down || !up) {
+      if (down) CFRelease(down);
+      if (up) CFRelease(up);
+      if (src) CFRelease(src);
+      WriteJsonLine(@{
+        @"id" : reqId,
+        @"ok" : @(false),
+        @"code" : dispatchedAny ? @"direct_input_partial_delivery" : @"cgevent_mouse_create_failed",
+      });
+      return;
+    }
+    CGEventSetFlags(down, 0);
+    CGEventSetFlags(up, 0);
+    CGEventSetIntegerValueField(down, kCGMouseEventClickState, state);
+    CGEventSetIntegerValueField(up, kCGMouseEventClickState, state);
+    CGEventPost(kCGHIDEventTap, down);
+    CGEventPost(kCGHIDEventTap, up);
+    dispatchedAny = true;
+    CFRelease(down);
+    CFRelease(up);
+  }
+  if (src) CFRelease(src);
+  WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
+}
+
+void HandleTypeText(NSDictionary* req) {
+  id reqId = req[@"id"] ?: @(0);
+  auto deadline = ComputeInputDeadline(req);
+  NSString* text = [req[@"text"] isKindOfClass:[NSString class]] ? req[@"text"] : nil;
+  if (!text) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_type_text_args"});
+    return;
+  }
+  if (text.length == 0) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
+    return;
+  }
+  if (!CheckInputPreflightAndDeadline(reqId, deadline)) return;
+
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  bool dispatchedAny = false;
+  std::vector<UniChar> chunk;
+  chunk.reserve(kMaxUtf16ChunkUnits);
+
+  auto flushChunk = [&]() -> NSString* {
+    if (chunk.empty()) return nil;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded";
+    }
+    if (!PostUnicodeChunk(src, chunk.data(), chunk.size())) {
+      return dispatchedAny ? @"direct_input_partial_delivery" : @"cgevent_key_create_failed";
+    }
+    dispatchedAny = true;
+    chunk.clear();
+    return nil;
+  };
+
+  auto emitSpecialKey = [&](CGKeyCode code) -> NSString* {
+    if (NSString* err = flushChunk()) return err;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded";
+    }
+    if (!PostKeyCodeWithFlags(src, code, true, 0)) {
+      return dispatchedAny ? @"direct_input_partial_delivery" : @"cgevent_key_create_failed";
+    }
+    dispatchedAny = true;
+    (void)PostKeyCodeWithFlags(src, code, false, 0);
+    return nil;
+  };
+
+  NSUInteger len = text.length;
+  NSUInteger i = 0;
+  NSString* failCode = nil;
+  while (i < len && !failCode) {
+    unichar ch = [text characterAtIndex:i];
+    if (ch == '\r') {
+      if (i + 1 < len && [text characterAtIndex:i + 1] == '\n') i++;
+      failCode = emitSpecialKey(36);
+      i++;
+      continue;
+    }
+    if (ch == '\n') {
+      failCode = emitSpecialKey(36);
+      i++;
+      continue;
+    }
+    if (ch == '\t') {
+      failCode = emitSpecialKey(48);
+      i++;
+      continue;
+    }
+    // Never split UTF-16 surrogate pairs across chunks.
+    if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < len) {
+      unichar lo = [text characterAtIndex:i + 1];
+      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+        if (chunk.size() + 2 > kMaxUtf16ChunkUnits) {
+          failCode = flushChunk();
+          if (failCode) break;
+        }
+        chunk.push_back(ch);
+        chunk.push_back(lo);
+        i += 2;
+        continue;
+      }
+    }
+    if (chunk.size() + 1 > kMaxUtf16ChunkUnits) {
+      failCode = flushChunk();
+      if (failCode) break;
+    }
+    chunk.push_back(ch);
+    i++;
+  }
+  if (!failCode) failCode = flushChunk();
+  if (src) CFRelease(src);
+  if (failCode) {
+    NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : failCode,
+    }];
+    if ([failCode isEqualToString:@"deadline_exceeded"] ||
+        std::chrono::steady_clock::now() >= deadline) {
+      resp[@"timedOut"] = @(true);
+    }
+    WriteJsonLine(resp);
+    return;
+  }
+  WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
+}
+
+void HandlePressOrHoldKey(NSDictionary* req, bool isHold) {
+  id reqId = req[@"id"] ?: @(0);
+  auto deadline = ComputeInputDeadline(req);
+  if (!CheckInputPreflightAndDeadline(reqId, deadline)) return;
+
+  NSString* keySpec = [req[@"key"] isKindOfClass:[NSString class]] ? req[@"key"] : nil;
+  NSMutableArray<NSString*>* rawMods = [NSMutableArray array];
+  if ([req[@"modifiers"] isKindOfClass:[NSArray class]]) {
+    for (id m in (NSArray*)req[@"modifiers"]) {
+      if (![m isKindOfClass:[NSString class]]) {
+        WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
+        return;
+      }
+      [rawMods addObject:(NSString*)m];
+    }
+  }
+  if (!keySpec && [req[@"keys"] isKindOfClass:[NSArray class]]) {
+    NSArray* arr = (NSArray*)req[@"keys"];
+    if (arr.count == 0) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
+      return;
+    }
+    for (NSUInteger idx = 0; idx + 1 < arr.count; ++idx) {
+      if (![arr[idx] isKindOfClass:[NSString class]]) {
+        WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
+        return;
+      }
+      [rawMods addObject:(NSString*)arr[idx]];
+    }
+    id last = arr.lastObject;
+    if (![last isKindOfClass:[NSString class]]) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
+      return;
+    }
+    keySpec = (NSString*)last;
+  }
+  if (!keySpec.length) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
+    return;
+  }
+
+  // Split combo strings like "cmd+shift+s" (leaving literal "+" untouched).
+  NSString* mainKey = keySpec;
+  if (keySpec.length > 1 && [keySpec containsString:@"+"]) {
+    NSArray<NSString*>* parts = [keySpec componentsSeparatedByString:@"+"];
+    if (parts.count >= 2 && parts.lastObject.length > 0) {
+      bool allModsValid = true;
+      for (NSUInteger idx = 0; idx + 1 < parts.count; ++idx) {
+        CGEventFlags tmpFlag = 0;
+        CGKeyCode tmpCode = 0;
+        if (!MapModifierToken(parts[idx], &tmpFlag, &tmpCode)) {
+          allModsValid = false;
+          break;
+        }
+      }
+      if (allModsValid) {
+        for (NSUInteger idx = 0; idx + 1 < parts.count; ++idx) {
+          [rawMods addObject:parts[idx]];
+        }
+        mainKey = [parts.lastObject stringByTrimmingCharactersInSet:
+                                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+      }
+    }
+  }
+
+  int64_t holdMs = 0;
+  if (isHold) {
+    id rawDur = req[@"holdMs"] ?: req[@"duration_ms"] ?: req[@"durationMs"] ?: req[@"ms"];
+    if (rawDur && rawDur != (id)kCFNull) {
+      double d = 0.0;
+      if (!ExtractFiniteDouble(rawDur, &d) || d < 0.0 || d > static_cast<double>(kMaxHoldKeyDurationMs)) {
+        WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_hold_duration"});
+        return;
+      }
+      holdMs = static_cast<int64_t>(std::llround(d));
+    } else {
+      holdMs = 100;
+    }
+    auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     deadline - std::chrono::steady_clock::now())
+                     .count();
+    if (holdMs >= remMs) {
+      WriteJsonLine(@{
+        @"id" : reqId,
+        @"ok" : @(false),
+        @"code" : @"deadline_exceeded",
+        @"timedOut" : @(true),
+      });
+      return;
+    }
+  }
+
+  std::vector<std::pair<CGEventFlags, CGKeyCode>> mods;
+  CGEventFlags combinedFlags = 0;
+  for (NSString* m in rawMods) {
+    CGEventFlags f = 0;
+    CGKeyCode c = 0;
+    if (!MapModifierToken(m, &f, &c)) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
+      return;
+    }
+    if ((combinedFlags & f) == 0) {
+      combinedFlags |= f;
+      mods.emplace_back(f, c);
+    }
+  }
+
+  CGKeyCode mainCode = 0;
+  bool needsShift = false;
+  if (!MapKeyNameToMacKeyCode(mainKey, &mainCode, &needsShift)) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
+    return;
+  }
+  if (needsShift && (combinedFlags & kCGEventFlagMaskShift) == 0) {
+    combinedFlags |= kCGEventFlagMaskShift;
+    mods.emplace_back(kCGEventFlagMaskShift, 56);
+  }
+
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  std::vector<std::pair<CGEventFlags, CGKeyCode>> postedMods;
+  CGEventFlags activeFlags = 0;
+  bool dispatchedAny = false;
+  bool mainDownPosted = false;
+  NSString* failCode = nil;
+
+  for (const auto& [f, c] : mods) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      failCode = dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded";
+      break;
+    }
+    activeFlags |= f;
+    if (!PostKeyCodeWithFlags(src, c, true, activeFlags)) {
+      failCode = dispatchedAny ? @"direct_input_partial_delivery" : @"cgevent_key_create_failed";
+      break;
+    }
+    dispatchedAny = true;
+    postedMods.emplace_back(f, c);
+  }
+
+  if (!failCode) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      failCode = dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded";
+    } else if (!PostKeyCodeWithFlags(src, mainCode, true, activeFlags)) {
+      failCode = dispatchedAny ? @"direct_input_partial_delivery" : @"cgevent_key_create_failed";
+    } else {
+      dispatchedAny = true;
+      mainDownPosted = true;
+    }
+  }
+
+  if (!failCode && isHold && holdMs > 0) {
+    auto waitUntil = std::min(
+        deadline,
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(holdMs));
+    while (std::chrono::steady_clock::now() < waitUntil) {
+      auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     waitUntil - std::chrono::steady_clock::now())
+                     .count();
+      if (rem <= 0) break;
+      useconds_t sleepUs = static_cast<useconds_t>(std::min<int64_t>(rem, 20) * 1000);
+      usleep(sleepUs);
+    }
+  }
+
+  // Always release main key and modifiers in reverse order so no key stays stuck.
+  if (mainDownPosted) {
+    (void)PostKeyCodeWithFlags(src, mainCode, false, activeFlags);
+  }
+  for (auto it = postedMods.rbegin(); it != postedMods.rend(); ++it) {
+    activeFlags &= ~(it->first);
+    (void)PostKeyCodeWithFlags(src, it->second, false, activeFlags);
+  }
+  if (src) CFRelease(src);
+
+  if (failCode) {
+    NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : failCode,
+    }];
+    if ([failCode isEqualToString:@"deadline_exceeded"] ||
+        std::chrono::steady_clock::now() >= deadline) {
+      resp[@"timedOut"] = @(true);
+    }
+    WriteJsonLine(resp);
+    return;
+  }
+  WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
+}
+
+void HandleMove(NSDictionary* req) {
+  id reqId = req[@"id"] ?: @(0);
+  auto deadline = ComputeInputDeadline(req);
+  if (!CheckInputPreflightAndDeadline(reqId, deadline)) return;
+  CGPoint pt = CGPointZero;
+  NSString* coordErr = nil;
+  if (!ResolveScreenPointForRequest(req, @"x", @"y", false, &pt, &coordErr)) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : coordErr ?: @"invalid_coordinates"});
+    return;
+  }
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  CGEventRef ev = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+  if (src) CFRelease(src);
+  if (!ev) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_mouse_create_failed"});
+    return;
+  }
+  CGEventSetFlags(ev, 0);
+  CGEventPost(kCGHIDEventTap, ev);
+  CFRelease(ev);
+  WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
+}
+
+void HandleMouseButtonEdge(NSDictionary* req, bool isDown) {
+  id reqId = req[@"id"] ?: @(0);
+  auto deadline = ComputeInputDeadline(req);
+  if (!CheckInputPreflightAndDeadline(reqId, deadline)) return;
+  CGMouseButton btn = kCGMouseButtonLeft;
+  CGEventType downType = kCGEventLeftMouseDown;
+  CGEventType upType = kCGEventLeftMouseUp;
+  CGEventType dragType = kCGEventLeftMouseDragged;
+  if (!ParseMouseButtonSpec(req[@"button"] ?: req[@"mouse_button"], &btn, &downType, &upType, &dragType)) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_mouse_button"});
+    return;
+  }
+  CGPoint pt = CGPointZero;
+  if ((req[@"x"] && req[@"x"] != (id)kCFNull) || (req[@"y"] && req[@"y"] != (id)kCFNull)) {
+    NSString* coordErr = nil;
+    if (!ResolveScreenPointForRequest(req, @"x", @"y", isDown, &pt, &coordErr)) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : coordErr ?: @"invalid_coordinates"});
+      return;
+    }
+  } else if (!CurrentCursorLocation(&pt)) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cursor_position_unavailable"});
+    return;
+  }
+  int clickState = 1;
+  id rawState = req[@"clickState"] ?: req[@"clicks"];
+  if (rawState && rawState != (id)kCFNull) {
+    double s = 1.0;
+    if (!ExtractFiniteDouble(rawState, &s) || s < 1.0 || s > 3.0) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_click_count"});
+      return;
+    }
+    clickState = static_cast<int>(std::llround(s));
+  }
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  CGEventRef ev = CGEventCreateMouseEvent(src, isDown ? downType : upType, pt, btn);
+  if (src) CFRelease(src);
+  if (!ev) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_mouse_create_failed"});
+    return;
+  }
+  CGEventSetFlags(ev, 0);
+  CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clickState);
+  CGEventPost(kCGHIDEventTap, ev);
+  CFRelease(ev);
+  WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
+}
+
+void HandleScroll(NSDictionary* req) {
+  id reqId = req[@"id"] ?: @(0);
+  auto deadline = ComputeInputDeadline(req);
+  if (!CheckInputPreflightAndDeadline(reqId, deadline)) return;
+
+  bool hasPt = (req[@"x"] && req[@"x"] != (id)kCFNull) || (req[@"y"] && req[@"y"] != (id)kCFNull);
+  CGPoint pt = CGPointZero;
+  if (hasPt) {
+    NSString* coordErr = nil;
+    if (!ResolveScreenPointForRequest(req, @"x", @"y", false, &pt, &coordErr)) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : coordErr ?: @"invalid_coordinates"});
+      return;
+    }
+  }
+
+  double dx = 0.0;
+  double dy = 0.0;
+  id rawDx = req[@"deltaX"] ?: req[@"dx"];
+  id rawDy = req[@"deltaY"] ?: req[@"dy"];
+  if ((rawDx && rawDx != (id)kCFNull) || (rawDy && rawDy != (id)kCFNull)) {
+    if (rawDx && rawDx != (id)kCFNull && !ExtractFiniteDouble(rawDx, &dx)) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_scroll_args"});
+      return;
+    }
+    if (rawDy && rawDy != (id)kCFNull && !ExtractFiniteDouble(rawDy, &dy)) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_scroll_args"});
+      return;
+    }
+  } else {
+    NSString* dir = [req[@"direction"] isKindOfClass:[NSString class]]
+                        ? [(NSString*)req[@"direction"] lowercaseString]
+                        : @"down";
+    double amount = 3.0;
+    if (req[@"amount"] && req[@"amount"] != (id)kCFNull) {
+      if (!ExtractFiniteDouble(req[@"amount"], &amount) || amount < 0.0) {
+        WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_scroll_args"});
+        return;
+      }
+    }
+    if ([dir isEqualToString:@"up"]) {
+      dy = amount;
+    } else if ([dir isEqualToString:@"down"]) {
+      dy = -amount;
+    } else if ([dir isEqualToString:@"left"]) {
+      dx = amount;
+    } else if ([dir isEqualToString:@"right"]) {
+      dx = -amount;
+    } else {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_scroll_args"});
+      return;
+    }
+  }
+
+  NSString* unitStr = [req[@"unit"] isKindOfClass:[NSString class]]
+                          ? [(NSString*)req[@"unit"] lowercaseString]
+                          : @"line";
+  CGScrollEventUnit unit = [unitStr isEqualToString:@"pixel"]
+                               ? kCGScrollEventUnitPixel
+                               : kCGScrollEventUnitLine;
+  int32_t wheel1 = static_cast<int32_t>(std::clamp(std::llround(dy), -10000LL, 10000LL));
+  int32_t wheel2 = static_cast<int32_t>(std::clamp(std::llround(dx), -10000LL, 10000LL));
+
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  if (hasPt) {
+    CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+    if (moveEv) {
+      CGEventSetFlags(moveEv, 0);
+      CGEventPost(kCGHIDEventTap, moveEv);
+      CFRelease(moveEv);
+    }
+  }
+  CGEventRef ev = CGEventCreateScrollWheelEvent2(src, unit, 2, wheel1, wheel2, 0);
+  if (src) CFRelease(src);
+  if (!ev) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_scroll_create_failed"});
+    return;
+  }
+  CGEventSetFlags(ev, 0);
+  if (hasPt) CGEventSetLocation(ev, pt);
+  CGEventPost(kCGHIDEventTap, ev);
+  CFRelease(ev);
+  WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
+}
+
+void HandleDrag(NSDictionary* req) {
+  id reqId = req[@"id"] ?: @(0);
+  auto deadline = ComputeInputDeadline(req);
+  if (!CheckInputPreflightAndDeadline(reqId, deadline)) return;
+
+  NSString* fxKey = req[@"from_x"] ? @"from_x" : (req[@"startX"] ? @"startX" : @"start_x");
+  NSString* fyKey = req[@"from_y"] ? @"from_y" : (req[@"startY"] ? @"startY" : @"start_y");
+  NSString* txKey = req[@"to_x"] ? @"to_x" : (req[@"endX"] ? @"endX" : @"end_x");
+  NSString* tyKey = req[@"to_y"] ? @"to_y" : (req[@"endY"] ? @"endY" : @"end_y");
+
+  CGPoint startPt = CGPointZero;
+  CGPoint endPt = CGPointZero;
+  NSString* errCode = nil;
+  if (!ResolveScreenPointForRequest(req, fxKey, fyKey, true, &startPt, &errCode) ||
+      !ResolveScreenPointForRequest(req, txKey, tyKey, false, &endPt, &errCode)) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : errCode ?: @"invalid_coordinates"});
+    return;
+  }
+  CGMouseButton btn = kCGMouseButtonLeft;
+  CGEventType downType = kCGEventLeftMouseDown;
+  CGEventType upType = kCGEventLeftMouseUp;
+  CGEventType dragType = kCGEventLeftMouseDragged;
+  if (!ParseMouseButtonSpec(req[@"button"] ?: req[@"mouse_button"], &btn, &downType, &upType, &dragType)) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_mouse_button"});
+    return;
+  }
+
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, startPt, kCGMouseButtonLeft);
+  if (moveEv) {
+    CGEventSetFlags(moveEv, 0);
+    CGEventPost(kCGHIDEventTap, moveEv);
+    CFRelease(moveEv);
+  }
+  CGEventRef downEv = CGEventCreateMouseEvent(src, downType, startPt, btn);
+  if (!downEv) {
+    if (src) CFRelease(src);
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_mouse_create_failed"});
+    return;
+  }
+  CGEventSetFlags(downEv, 0);
+  CGEventPost(kCGHIDEventTap, downEv);
+  CFRelease(downEv);
+
+  constexpr int kSteps = 4;
+  CGPoint lastPt = startPt;
+  NSString* failCode = nil;
+  for (int i = 1; i <= kSteps; ++i) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      failCode = @"direct_input_partial_delivery";
+      break;
+    }
+    double t = static_cast<double>(i) / static_cast<double>(kSteps);
+    CGPoint p = CGPointMake(
+        startPt.x + (endPt.x - startPt.x) * t,
+        startPt.y + (endPt.y - startPt.y) * t);
+    CGEventRef dragEv = CGEventCreateMouseEvent(src, dragType, p, btn);
+    if (!dragEv) {
+      failCode = @"direct_input_partial_delivery";
+      break;
+    }
+    CGEventSetFlags(dragEv, 0);
+    CGEventPost(kCGHIDEventTap, dragEv);
+    CFRelease(dragEv);
+    lastPt = p;
+  }
+
+  // Always post mouseUp so button is never left held down.
+  CGEventRef upEv = CGEventCreateMouseEvent(src, upType, failCode ? lastPt : endPt, btn);
+  if (upEv) {
+    CGEventSetFlags(upEv, 0);
+    CGEventPost(kCGHIDEventTap, upEv);
+    CFRelease(upEv);
+  }
+  if (src) CFRelease(src);
+  if (failCode) {
+    NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : failCode,
+    }];
+    if (std::chrono::steady_clock::now() >= deadline) resp[@"timedOut"] = @(true);
+    WriteJsonLine(resp);
+    return;
+  }
+  WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
+}
+
 }  // namespace
 
 bool IsCuServerInvocation(int argc, char* argv[]) {
@@ -1213,6 +2373,24 @@ int CuServerMain(int argc, char* argv[]) {
         HandleAxTree(req, snapshots, nextGeneration);
       } else if ([op isEqualToString:@"element_action"]) {
         HandleElementAction(req, snapshots);
+      } else if ([op isEqualToString:@"click"]) {
+        HandleClick(req);
+      } else if ([op isEqualToString:@"type_text"]) {
+        HandleTypeText(req);
+      } else if ([op isEqualToString:@"press_key"]) {
+        HandlePressOrHoldKey(req, false);
+      } else if ([op isEqualToString:@"hold_key"]) {
+        HandlePressOrHoldKey(req, true);
+      } else if ([op isEqualToString:@"move"]) {
+        HandleMove(req);
+      } else if ([op isEqualToString:@"mouse_down"]) {
+        HandleMouseButtonEdge(req, true);
+      } else if ([op isEqualToString:@"mouse_up"]) {
+        HandleMouseButtonEdge(req, false);
+      } else if ([op isEqualToString:@"scroll"]) {
+        HandleScroll(req);
+      } else if ([op isEqualToString:@"drag"]) {
+        HandleDrag(req);
       } else if ([op isEqualToString:@"ping"]) {
         WriteJsonLine(@{@"id" : req[@"id"] ?: @(0), @"ok" : @(true)});
       } else {

@@ -3950,24 +3950,39 @@ impl ComputerUseManager {
         let win_fast_slot = Some(&self.win_fast_input_client);
         #[cfg(not(all(windows, not(test))))]
         let win_fast_slot: Option<&Arc<Mutex<Option<()>>>> = None;
-        if tool == "type_text" {
+        #[cfg(all(target_os = "macos", not(test)))]
+        let macos_aidesk_bin = self.resolve_macos_native_ocu_binary_for_manager();
+        #[cfg(all(target_os = "macos", not(test)))]
+        let macos_aidesk_slot: MacosAideskCuSlot<'_> =
+            Some((&self.aidesk_cu_client, macos_aidesk_bin.as_deref()));
+        #[cfg(not(all(target_os = "macos", not(test))))]
+        let macos_aidesk_slot: MacosAideskCuSlot<'_> = None;
+        let has_element_index = matches!(args.get("element_index"), Some(v) if !v.is_null());
+        if matches!(tool, "type_text" | "type") {
             match try_direct_keyboard_type_text(
+                tool,
                 args,
                 bound_user.as_deref(),
                 win_fast_slot,
+                macos_aidesk_slot,
                 deadline,
                 &mut cancel_rx,
             )
             .await
             {
                 DirectInputOutcome::Completed => {
+                    let done_label = if tool == "type" {
+                        "type completed"
+                    } else {
+                        "type_text completed"
+                    };
                     if return_state_after == "none" {
                         return ComputerUseResultPayload::success(
-                            vec![json!({ "type": "text", "text": "type_text completed" })],
+                            vec![json!({ "type": "text", "text": done_label })],
                             false,
                         );
                     }
-                    pre_completed_direct_tool = Some("type_text completed");
+                    pre_completed_direct_tool = Some(done_label);
                 }
                 DirectInputOutcome::Fatal { error, timed_out, .. } => {
                     return ComputerUseResultPayload::failure(error, timed_out);
@@ -3976,30 +3991,78 @@ impl ComputerUseManager {
                     // Direct keyboard injection unavailable or failed before dispatch -> fall through to OCU MCP.
                 }
             }
-        } else if tool == "click" {
+        } else if !has_element_index
+            && matches!(
+                tool,
+                "click" | "right_click" | "double_click" | "triple_click" | "middle_click"
+            )
+        {
             match try_direct_coordinate_click(
+                tool,
                 args,
                 bound_user.as_deref(),
                 win_fast_slot,
+                macos_aidesk_slot,
                 deadline,
                 &mut cancel_rx,
             )
             .await
             {
                 DirectInputOutcome::Completed => {
+                    let done_label = direct_tool_completed_label(tool);
                     if return_state_after == "none" {
                         return ComputerUseResultPayload::success(
-                            vec![json!({ "type": "text", "text": "click completed" })],
+                            vec![json!({ "type": "text", "text": done_label })],
                             false,
                         );
                     }
-                    pre_completed_direct_tool = Some("click completed");
+                    pre_completed_direct_tool = Some(done_label);
                 }
                 DirectInputOutcome::Fatal { error, timed_out, .. } => {
                     return ComputerUseResultPayload::failure(error, timed_out);
                 }
                 DirectInputOutcome::Fallback(_) => {
                     // Direct coordinate click skipped (macOS smooth=true) or unavailable before dispatch -> fall through to OCU MCP.
+                }
+            }
+        } else if !has_element_index
+            && matches!(
+                tool,
+                "press_key"
+                    | "key"
+                    | "hold_key"
+                    | "move"
+                    | "mouse_down"
+                    | "mouse_up"
+                    | "scroll"
+                    | "drag"
+            )
+        {
+            match try_direct_macos_extra_input(
+                tool,
+                args,
+                false,
+                macos_aidesk_slot,
+                deadline,
+                &mut cancel_rx,
+            )
+            .await
+            {
+                DirectInputOutcome::Completed => {
+                    let done_label = direct_tool_completed_label(tool);
+                    if return_state_after == "none" {
+                        return ComputerUseResultPayload::success(
+                            vec![json!({ "type": "text", "text": done_label })],
+                            false,
+                        );
+                    }
+                    pre_completed_direct_tool = Some(done_label);
+                }
+                DirectInputOutcome::Fatal { error, timed_out, .. } => {
+                    return ComputerUseResultPayload::failure(error, timed_out);
+                }
+                DirectInputOutcome::Fallback(_) => {
+                    // Unavailable, unknown_op, or unsupported_key -> fall through to OCU MCP.
                 }
             }
         }
@@ -4057,6 +4120,31 @@ impl ComputerUseManager {
                     effective_args.remove("element_index");
                     effective_args.insert("x".to_string(), json!(x));
                     effective_args.insert("y".to_string(), json!(y));
+                    match try_direct_macos_extra_input(
+                        "scroll",
+                        &effective_args,
+                        true,
+                        macos_aidesk_slot,
+                        deadline,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
+                        DirectInputOutcome::Completed => {
+                            let done_label = direct_tool_completed_label("scroll");
+                            if return_state_after == "none" {
+                                return ComputerUseResultPayload::success(
+                                    vec![json!({ "type": "text", "text": done_label })],
+                                    false,
+                                );
+                            }
+                            pre_completed_direct_tool = Some(done_label);
+                        }
+                        DirectInputOutcome::Fatal { error, timed_out, .. } => {
+                            return ComputerUseResultPayload::failure(error, timed_out);
+                        }
+                        DirectInputOutcome::Fallback(_) => {}
+                    }
                 }
                 Some(Err((err, timed_out))) => {
                     return ComputerUseResultPayload::failure(err, timed_out);
@@ -12315,10 +12403,36 @@ struct CoordinateClickArgs {
     smooth: bool,
 }
 
-fn parse_fast_coordinate_click_args(tool: &str, args: &Map<String, Value>) -> Option<CoordinateClickArgs> {
-    if tool != "click" {
-        return None;
+fn direct_tool_completed_label(tool: &str) -> &'static str {
+    match tool {
+        "type_text" => "type_text completed",
+        "type" => "type completed",
+        "click" => "click completed",
+        "right_click" => "right_click completed",
+        "double_click" => "double_click completed",
+        "triple_click" => "triple_click completed",
+        "middle_click" => "middle_click completed",
+        "press_key" => "press_key completed",
+        "key" => "key completed",
+        "hold_key" => "hold_key completed",
+        "move" => "move completed",
+        "mouse_down" => "mouse_down completed",
+        "mouse_up" => "mouse_up completed",
+        "scroll" => "scroll completed",
+        "drag" => "drag completed",
+        _ => "action completed",
     }
+}
+
+fn parse_fast_coordinate_click_args(tool: &str, args: &Map<String, Value>) -> Option<CoordinateClickArgs> {
+    let (default_button, default_clicks, allow_override) = match tool {
+        "click" => (CoordinateClickButton::Left, 1u32, true),
+        "right_click" => (CoordinateClickButton::Right, 1u32, false),
+        "double_click" => (CoordinateClickButton::Left, 2u32, false),
+        "triple_click" => (CoordinateClickButton::Left, 3u32, false),
+        "middle_click" => (CoordinateClickButton::Middle, 1u32, false),
+        _ => return None,
+    };
     let smooth = match args.get("smooth") {
         None => false,
         Some(Value::Bool(b)) => *b,
@@ -12330,23 +12444,31 @@ fn parse_fast_coordinate_click_args(tool: &str, args: &Map<String, Value>) -> Op
     let app = optional_nonempty_str(args, "app")?.to_string();
     let x = args.get("x").and_then(|v| v.as_f64()).filter(|n| n.is_finite())?;
     let y = args.get("y").and_then(|v| v.as_f64()).filter(|n| n.is_finite())?;
-    let raw_button = args.get("mouse_button").or_else(|| args.get("button"));
-    let button = match raw_button {
-        None => CoordinateClickButton::Left,
-        Some(v) => match v.as_str() {
-            Some("left") => CoordinateClickButton::Left,
-            Some("right") => CoordinateClickButton::Right,
-            Some("middle") => CoordinateClickButton::Middle,
-            _ => return None,
-        },
-    };
-    let raw_clicks = args.get("click_count").or_else(|| args.get("clicks"));
-    let clicks = match raw_clicks {
-        None => 1,
-        Some(v) => {
-            let n = v.as_f64().filter(|n| n.is_finite())?;
-            (n.round() as i64).clamp(1, 3) as u32
+    let button = if allow_override {
+        let raw_button = args.get("mouse_button").or_else(|| args.get("button"));
+        match raw_button {
+            None => default_button,
+            Some(v) => match v.as_str() {
+                Some("left") => CoordinateClickButton::Left,
+                Some("right") => CoordinateClickButton::Right,
+                Some("middle") => CoordinateClickButton::Middle,
+                _ => return None,
+            },
         }
+    } else {
+        default_button
+    };
+    let clicks = if allow_override {
+        let raw_clicks = args.get("click_count").or_else(|| args.get("clicks"));
+        match raw_clicks {
+            None => default_clicks,
+            Some(v) => {
+                let n = v.as_f64().filter(|n| n.is_finite())?;
+                (n.round() as i64).clamp(1, 3) as u32
+            }
+        }
+    } else {
+        default_clicks
     };
     Some(CoordinateClickArgs {
         app,
@@ -14324,7 +14446,73 @@ struct BfsTruncationOutcome<E> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn run_ax_bfs_with_truncation<E, FExpand, FFetch>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AxWindowPriorityTier {
+    ModalOrSheet = 0,
+    Focused = 1,
+    Main = 2,
+    Other = 3,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone)]
+struct AxWindowPriorityMeta {
+    from_sheets: bool,
+    is_modal: bool,
+    subrole: Option<String>,
+    base_tier: AxWindowPriorityTier,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_ax_window_priority(meta: &AxWindowPriorityMeta) -> AxWindowPriorityTier {
+    let subrole_is_modal = matches!(
+        meta.subrole.as_deref(),
+        Some("AXDialog" | "AXSheet" | "AXSystemDialog")
+    );
+    if meta.from_sheets || meta.is_modal || subrole_is_modal {
+        AxWindowPriorityTier::ModalOrSheet
+    } else {
+        meta.base_tier
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn prioritize_ax_window_indices(items: &[AxWindowPriorityMeta]) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..items.len()).collect();
+    indices.sort_by_key(|&idx| (classify_ax_window_priority(&items[idx]), idx));
+    indices
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_deferred_ax_menu_bar_role(role: &str) -> bool {
+    matches!(role, "AXMenuBar" | "AXExtrasMenuBar")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_skip_ax_menu_children(
+    role: &str,
+    frame: Option<(f64, f64, f64, f64)>,
+    expanded: bool,
+) -> bool {
+    if !matches!(role, "AXMenu" | "AXMenuItem") || expanded {
+        return false;
+    }
+    matches!(frame, Some((_, _, w, h)) if w <= 0.0 || h <= 0.0)
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct AxBfsNodeOutput<E> {
+    is_focused: bool,
+    root_title: Option<String>,
+    line: String,
+    children: Vec<E>,
+    direct_omitted: usize,
+    defer_node: bool,
+    defer_children: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_ax_bfs_with_deferral<E, FExpand, FFetch>(
     roots: Vec<E>,
     max_nodes: usize,
     max_depth: usize,
@@ -14336,10 +14524,10 @@ fn run_ax_bfs_with_truncation<E, FExpand, FFetch>(
 where
     E: Clone,
     FExpand: FnMut(&mut VecDeque<(E, usize)>) -> Result<(), NativeAxRunError>,
-    // Returns Ok(Some((is_focused, title_if_root, line, children, direct_omitted_count))) or Ok(None) on benign AX error.
-    FFetch: FnMut(&E, usize, bool, usize) -> Result<Option<(bool, Option<String>, String, Vec<E>, usize)>, NativeAxRunError>,
+    FFetch: FnMut(&E, usize, bool, usize, bool, bool) -> Result<Option<AxBfsNodeOutput<E>>, NativeAxRunError>,
 {
     let mut queue: VecDeque<(E, usize)> = VecDeque::new();
+    let mut deferred_queue: VecDeque<(E, usize)> = VecDeque::new();
     for r in roots {
         queue.push_back((r, 0));
     }
@@ -14353,52 +14541,75 @@ where
     let mut expanded_other_windows = already_expanded_other_windows;
 
     loop {
-        if queue.is_empty() {
-            if !expanded_other_windows && captured.len() < max_nodes {
-                expanded_other_windows = true;
-                expand_other_windows(&mut queue)?;
-            }
-            if queue.is_empty() {
-                break;
-            }
+        if queue.is_empty() && !expanded_other_windows && captured.len() < max_nodes {
+            expanded_other_windows = true;
+            expand_other_windows(&mut queue)?;
         }
-        let Some((el, depth)) = queue.pop_front() else {
+        let (el, depth, from_deferred) = if let Some((el, depth)) = queue.pop_front() {
+            (el, depth, false)
+        } else if let Some((el, depth)) = deferred_queue.pop_front() {
+            (el, depth, true)
+        } else {
             break;
         };
         if captured.len() >= max_nodes {
-            omitted_count += 1 + queue.len();
+            omitted_count += 1 + queue.len() + deferred_queue.len();
             break;
         }
 
+        let active_remaining = if from_deferred {
+            deferred_queue.len()
+        } else {
+            queue.len()
+        };
         let skip_children_enqueue =
-            depth >= max_depth || (captured.len() + 1 + queue.len()) >= max_nodes;
-        let Some((is_focused, maybe_root_title, line, children, direct_omitted)) =
-            fetch_node(&el, depth, skip_children_enqueue, captured.len())?
+            depth >= max_depth || (captured.len() + 1 + active_remaining) >= max_nodes;
+        let has_more_primary = !queue.is_empty();
+        let Some(out) = fetch_node(
+            &el,
+            depth,
+            skip_children_enqueue,
+            captured.len(),
+            from_deferred,
+            has_more_primary,
+        )?
         else {
             continue;
         };
+        if out.defer_node && !from_deferred && has_more_primary {
+            deferred_queue.push_back((el, depth));
+            continue;
+        }
 
-        let line_bytes = line.len() + 1;
+        let line_bytes = out.line.len() + 1;
         if total_line_bytes + line_bytes > max_budget_bytes {
-            omitted_count += 1 + queue.len();
+            omitted_count += 1 + queue.len() + deferred_queue.len();
             break;
         }
-        if is_focused && focused_idx.is_none() {
+        if out.is_focused && focused_idx.is_none() {
             focused_idx = Some(captured.len());
         }
         if root_title.is_none() && captured.is_empty() {
-            root_title = maybe_root_title;
+            root_title = out.root_title;
         }
         total_line_bytes += line_bytes;
         captured.push(el);
-        node_lines.push(line);
+        node_lines.push(out.line);
 
         if skip_children_enqueue {
-            omitted_count += direct_omitted;
-        } else if !children.is_empty() {
-            for child in children {
-                queue.push_back((child, depth + 1));
+            omitted_count += out.direct_omitted;
+        } else if !out.children.is_empty() {
+            if out.defer_children || from_deferred {
+                for child in out.children {
+                    deferred_queue.push_back((child, depth + 1));
+                }
+            } else {
+                for child in out.children {
+                    queue.push_back((child, depth + 1));
+                }
             }
+        } else {
+            omitted_count += out.direct_omitted;
         }
     }
 
@@ -14409,6 +14620,45 @@ where
         focused_idx,
         root_title,
     })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_ax_bfs_with_truncation<E, FExpand, FFetch>(
+    roots: Vec<E>,
+    max_nodes: usize,
+    max_depth: usize,
+    max_budget_bytes: usize,
+    already_expanded_other_windows: bool,
+    expand_other_windows: FExpand,
+    mut fetch_node: FFetch,
+) -> Result<BfsTruncationOutcome<E>, NativeAxRunError>
+where
+    E: Clone,
+    FExpand: FnMut(&mut VecDeque<(E, usize)>) -> Result<(), NativeAxRunError>,
+    // Returns Ok(Some((is_focused, title_if_root, line, children, direct_omitted_count))) or Ok(None) on benign AX error.
+    FFetch: FnMut(&E, usize, bool, usize) -> Result<Option<(bool, Option<String>, String, Vec<E>, usize)>, NativeAxRunError>,
+{
+    run_ax_bfs_with_deferral(
+        roots,
+        max_nodes,
+        max_depth,
+        max_budget_bytes,
+        already_expanded_other_windows,
+        expand_other_windows,
+        |el, depth, skip_children_enqueue, next_idx, _from_deferred, _has_more_primary| {
+            Ok(fetch_node(el, depth, skip_children_enqueue, next_idx)?.map(
+                |(is_focused, root_title, line, children, direct_omitted)| AxBfsNodeOutput {
+                    is_focused,
+                    root_title,
+                    line,
+                    children,
+                    direct_omitted,
+                    defer_node: false,
+                    defer_children: false,
+                },
+            ))
+        },
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -14641,14 +14891,18 @@ fn macos_native_ax_tree_blocking(
     .ok_or_else(|| NativeAxRunError::Fallback("ax_app_create_failed".to_string()))?;
 
     ax_check_budget(deadline, cancel_flag)?;
-    let (focused_win, focused_el) = unsafe {
+    let (focused_win, focused_el, main_win, all_windows) = unsafe {
         ax_set_remaining_timeout(app_ax.as_ptr(), deadline);
         let k_fw = cf_string("AXFocusedWindow");
         let k_fe = cf_string("AXFocusedUIElement");
+        let k_mw = cf_string("AXMainWindow");
+        let k_ws = cf_string("AXWindows");
         let mut fw_out: Option<CfOwned> = None;
         let mut fe_out: Option<CfOwned> = None;
-        if let (Some(k_fw), Some(k_fe)) = (k_fw, k_fe) {
-            let ptrs = [k_fw.as_ptr(), k_fe.as_ptr()];
+        let mut mw_out: Option<CfOwned> = None;
+        let mut ws_out: Option<CfOwned> = None;
+        if let (Some(k_fw), Some(k_fe), Some(k_mw), Some(k_ws)) = (k_fw, k_fe, k_mw, k_ws) {
+            let ptrs = [k_fw.as_ptr(), k_fe.as_ptr(), k_mw.as_ptr(), k_ws.as_ptr()];
             if let Some(app_attrs_arr) = CfOwned::from_retained(macos_cgevent::CFArrayCreate(
                 macos_cgevent::kCFAllocatorDefault,
                 ptrs.as_ptr(),
@@ -14683,45 +14937,63 @@ fn macos_native_ax_tree_blocking(
                         };
                         fw_out = valid_el(0);
                         fe_out = valid_el(1);
+                        mw_out = valid_el(2);
+                        ws_out = valid_el(3);
                     }
                 }
             }
         }
-        (fw_out, fe_out)
+        (fw_out, fe_out, mw_out, ws_out)
     };
     ax_check_budget(deadline, cancel_flag)?;
-    let main_win = if focused_win.is_none() {
-        unsafe { ax_set_remaining_timeout(app_ax.as_ptr(), deadline); }
-        let m = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXMainWindow") };
-        ax_check_budget(deadline, cancel_flag)?;
-        m
-    } else {
-        None
-    };
-    let all_windows = if focused_win.is_none() {
-        unsafe { ax_set_remaining_timeout(app_ax.as_ptr(), deadline); }
-        let w = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXWindows") };
-        ax_check_budget(deadline, cancel_flag)?;
-        w
-    } else {
-        None
-    };
 
-    let mut roots: Vec<CfOwned> = Vec::new();
-    let push_unique_cf = |list: &mut Vec<CfOwned>, item: CfOwned| {
-        let already = list
-            .iter()
-            .any(|existing| unsafe { macos_cgevent::CFEqual(existing.as_ptr(), item.as_ptr()) != 0 });
-        if !already {
-            list.push(item);
+    let mut candidates: Vec<(CfOwned, bool, AxWindowPriorityTier)> = Vec::new();
+    let push_candidate = |list: &mut Vec<(CfOwned, bool, AxWindowPriorityTier)>,
+                          item: CfOwned,
+                          from_sheets: bool,
+                          base_tier: AxWindowPriorityTier| {
+        if let Some(existing) = list.iter_mut().find(|(el, _, _)| unsafe {
+            macos_cgevent::CFEqual(el.as_ptr(), item.as_ptr()) != 0
+        }) {
+            if from_sheets {
+                existing.1 = true;
+            }
+            if base_tier < existing.2 {
+                existing.2 = base_tier;
+            }
+        } else {
+            list.push((item, from_sheets, base_tier));
         }
     };
-    let has_focused_win_root = focused_win.is_some();
+    let append_sheets = |list: &mut Vec<(CfOwned, bool, AxWindowPriorityTier)>,
+                             win: &CfOwned| {
+        if Instant::now() >= deadline {
+            return;
+        }
+        unsafe { ax_set_remaining_timeout(win.as_ptr(), deadline); }
+        let sheets = unsafe { ax_copy_attr_owned(win.as_ptr(), "AXSheets") };
+        if let Some(arr) = sheets {
+            unsafe {
+                if macos_cgevent::CFGetTypeID(arr.as_ptr()) == macos_cgevent::CFArrayGetTypeID() {
+                    let count = macos_cgevent::CFArrayGetCount(arr.as_ptr());
+                    for i in 0..count {
+                        let elem = macos_cgevent::CFArrayGetValueAtIndex(arr.as_ptr(), i);
+                        if let Some(owned) = CfOwned::from_borrowed(elem) {
+                            push_candidate(list, owned, true, AxWindowPriorityTier::ModalOrSheet);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
     if let Some(w) = focused_win {
-        push_unique_cf(&mut roots, w);
+        append_sheets(&mut candidates, &w);
+        push_candidate(&mut candidates, w, false, AxWindowPriorityTier::Focused);
     }
     if let Some(w) = main_win {
-        push_unique_cf(&mut roots, w);
+        append_sheets(&mut candidates, &w);
+        push_candidate(&mut candidates, w, false, AxWindowPriorityTier::Main);
     }
     if let Some(wins) = all_windows {
         unsafe {
@@ -14730,17 +15002,52 @@ fn macos_native_ax_tree_blocking(
                 for i in 0..count {
                     let elem = macos_cgevent::CFArrayGetValueAtIndex(wins.as_ptr(), i);
                     if let Some(owned) = CfOwned::from_borrowed(elem) {
-                        push_unique_cf(&mut roots, owned);
+                        append_sheets(&mut candidates, &owned);
+                        push_candidate(&mut candidates, owned, false, AxWindowPriorityTier::Other);
                     }
                 }
             }
         }
     }
+    ax_check_budget(deadline, cancel_flag)?;
+
+    let mut metas: Vec<AxWindowPriorityMeta> = Vec::with_capacity(candidates.len());
+    for (win, from_sheets, base_tier) in &candidates {
+        let (is_modal, subrole) = if *from_sheets {
+            (true, None)
+        } else {
+            ax_check_budget(deadline, cancel_flag)?;
+            unsafe {
+                ax_set_remaining_timeout(win.as_ptr(), deadline);
+                let modal_ptr = ax_copy_attr_owned(win.as_ptr(), "AXModal");
+                let modal = modal_ptr.as_ref().is_some_and(|p| {
+                    macos_cgevent::CFGetTypeID(p.as_ptr()) == macos_cgevent::CFBooleanGetTypeID()
+                        && macos_cgevent::CFBooleanGetValue(p.as_ptr()) != 0
+                });
+                let sr_ptr = ax_copy_attr_owned(win.as_ptr(), "AXSubrole");
+                let sr = sr_ptr
+                    .as_ref()
+                    .and_then(|p| cf_extract_string(p.as_ptr(), 64));
+                (modal, sr)
+            }
+        };
+        metas.push(AxWindowPriorityMeta {
+            from_sheets: *from_sheets,
+            is_modal,
+            subrole,
+            base_tier: *base_tier,
+        });
+    }
+    let ordered_indices = prioritize_ax_window_indices(&metas);
+    let mut roots: Vec<CfOwned> = ordered_indices
+        .into_iter()
+        .map(|i| candidates[i].0.clone())
+        .collect();
     if roots.is_empty() {
         roots.push(app_ax.clone());
     }
 
-    const AX_ATTRS: [&str; 9] = [
+    const AX_ATTRS: [&str; 10] = [
         "AXRole",
         "AXTitle",
         "AXDescription",
@@ -14750,6 +15057,7 @@ fn macos_native_ax_tree_blocking(
         "AXPosition",
         "AXSize",
         "AXChildren",
+        "AXExpanded",
     ];
     let attr_strings: Vec<CfOwned> = AX_ATTRS
         .iter()
@@ -14795,37 +15103,14 @@ fn macos_native_ax_tree_blocking(
 
     let max_budget_bytes = COMPUTER_USE_MAX_TEXT_BYTES.saturating_sub(256);
 
-    let bfs = run_ax_bfs_with_truncation(
+    let bfs = run_ax_bfs_with_deferral(
         initial_roots,
         max_nodes,
         max_depth,
         max_budget_bytes,
-        !has_focused_win_root,
-        |queue| {
-            ax_check_budget(deadline, cancel_flag)?;
-            unsafe { ax_set_remaining_timeout(app_ax.as_ptr(), deadline); }
-            let extra_wins = unsafe { ax_copy_attr_owned(app_ax.as_ptr(), "AXWindows") };
-            ax_check_budget(deadline, cancel_flag)?;
-            if let Some(wins) = extra_wins {
-                unsafe {
-                    if macos_cgevent::CFGetTypeID(wins.as_ptr())
-                        == macos_cgevent::CFArrayGetTypeID()
-                    {
-                        let count = macos_cgevent::CFArrayGetCount(wins.as_ptr());
-                        for i in 0..count {
-                            let elem = macos_cgevent::CFArrayGetValueAtIndex(wins.as_ptr(), i);
-                            if let Some(owned) = CfOwned::from_borrowed(elem) {
-                                if mark_visited(&owned) {
-                                    queue.push_back((owned, 0));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
-        },
-        |el, _depth, skip_children_enqueue, next_idx| {
+        true,
+        |_queue| Ok(()),
+        |el, _depth, skip_children_enqueue, next_idx, from_deferred, has_more_primary| {
             ax_check_budget(deadline, cancel_flag)?;
             let mut raw_values: macos_cgevent::CFArrayRef = std::ptr::null();
             let ax_err = unsafe {
@@ -14876,6 +15161,20 @@ fn macos_native_ax_tree_blocking(
             });
 
             let role_str = unsafe { cf_extract_string(safe_val(0), 64) };
+            let raw_role = role_str.as_deref().unwrap_or("");
+            let is_menu_bar = is_deferred_ax_menu_bar_role(raw_role);
+            if is_menu_bar && !from_deferred && has_more_primary {
+                return Ok(Some(AxBfsNodeOutput {
+                    is_focused,
+                    root_title: None,
+                    line: String::new(),
+                    children: Vec::new(),
+                    direct_omitted: 0,
+                    defer_node: true,
+                    defer_children: true,
+                }));
+            }
+
             let role = macos_short_ax_role(role_str.as_deref());
             let title = unsafe { cf_extract_string(safe_val(1), 100) };
             let maybe_root_title = if next_idx == 0 {
@@ -14893,6 +15192,12 @@ fn macos_native_ax_tree_blocking(
                         && macos_cgevent::CFBooleanGetValue(enabled_ptr) == 0
                 };
             let frame = unsafe { ax_extract_frame(safe_val(6), safe_val(7)) };
+            let expanded_ptr = safe_val(9);
+            let expanded = !expanded_ptr.is_null()
+                && unsafe {
+                    macos_cgevent::CFGetTypeID(expanded_ptr) == macos_cgevent::CFBooleanGetTypeID()
+                        && macos_cgevent::CFBooleanGetValue(expanded_ptr) != 0
+                };
 
             let mut line = format!("[{next_idx}] {role}");
             if let Some(ref t) = title {
@@ -14916,6 +15221,7 @@ fn macos_native_ax_tree_blocking(
                 line.push_str(&format!(" ({:.0},{:.0} {:.0}x{:.0})", x, y, w, h));
             }
 
+            let skip_collapsed_menu = should_skip_ax_menu_children(raw_role, frame, expanded);
             let mut children: Vec<CfOwned> = Vec::new();
             let mut direct_omitted = 0usize;
             let children_ptr = safe_val(8);
@@ -14927,7 +15233,7 @@ fn macos_native_ax_tree_blocking(
             {
                 let child_count = unsafe { macos_cgevent::CFArrayGetCount(children_ptr) };
                 if child_count > 0 {
-                    if skip_children_enqueue {
+                    if skip_collapsed_menu || skip_children_enqueue {
                         direct_omitted = child_count as usize;
                     } else {
                         for ci in 0..child_count {
@@ -14942,7 +15248,15 @@ fn macos_native_ax_tree_blocking(
                     }
                 }
             }
-            Ok(Some((is_focused, maybe_root_title, line, children, direct_omitted)))
+            Ok(Some(AxBfsNodeOutput {
+                is_focused,
+                root_title: maybe_root_title,
+                line,
+                children,
+                direct_omitted,
+                defer_node: false,
+                defer_children: is_menu_bar,
+            }))
         },
     )?;
 
@@ -15179,11 +15493,125 @@ fn macos_native_element_action_blocking(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default, Debug)]
+struct AideskUnsupportedOpsCache {
+    signature: Option<(PathBuf, u64, u64)>,
+    ops: HashSet<String>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl AideskUnsupportedOpsCache {
+    fn sync_signature(&mut self, sig: Option<(PathBuf, u64, u64)>) {
+        if self.signature != sig {
+            self.ops.clear();
+            self.signature = sig;
+        }
+    }
+
+    fn is_op_unsupported(&mut self, sig: Option<(PathBuf, u64, u64)>, op: &str) -> bool {
+        self.sync_signature(sig);
+        self.ops.contains(op)
+    }
+
+    fn mark_op_unsupported(&mut self, sig: Option<(PathBuf, u64, u64)>, op: &str) {
+        self.sync_signature(sig);
+        if !op.is_empty() {
+            self.ops.insert(op.to_string());
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_use_aidesk_cu_input(is_root: bool, direct_post_event_ok: bool) -> bool {
+    is_root || !direct_post_event_ok
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_aidesk_cu_input_result(res: Result<Value, String>) -> (DirectInputOutcome, bool) {
+    match res {
+        Ok(val) => {
+            if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                return (DirectInputOutcome::Completed, false);
+            }
+            let code = val
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("aidesk_cu_failed");
+            let timed_out = val.get("timedOut").and_then(|v| v.as_bool()) == Some(true);
+            match code {
+                DIRECT_INPUT_PARTIAL_DELIVERY_ERROR => (
+                    DirectInputOutcome::Fatal {
+                        error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                        timed_out,
+                        cancelled: false,
+                    },
+                    false,
+                ),
+                "deadline_exceeded" => (
+                    DirectInputOutcome::Fatal {
+                        error: "deadline_exceeded".to_string(),
+                        timed_out: true,
+                        cancelled: false,
+                    },
+                    false,
+                ),
+                "authority_revoked" => (
+                    DirectInputOutcome::Fatal {
+                        error: "authority_revoked".to_string(),
+                        timed_out: false,
+                        cancelled: true,
+                    },
+                    false,
+                ),
+                "unknown_op" | "aidesk_cu_server_unsupported" => {
+                    (DirectInputOutcome::Fallback(code.to_string()), true)
+                }
+                other => (DirectInputOutcome::Fallback(other.to_string()), false),
+            }
+        }
+        Err(err) => match err.as_str() {
+            "deadline_exceeded" => (
+                DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                },
+                false,
+            ),
+            "authority_revoked" => (
+                DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                },
+                false,
+            ),
+            // EOF happens only after the request line was flushed -> never replay side-effecting input.
+            "aidesk_cu_eof" => (
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                },
+                false,
+            ),
+            other => (DirectInputOutcome::Fallback(other.to_string()), false),
+        },
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+type MacosAideskCuSlot<'a> = Option<(&'a Arc<Mutex<AideskCuClientState>>, Option<&'a Path>)>;
+#[cfg(not(all(target_os = "macos", not(test))))]
+type MacosAideskCuSlot<'a> = Option<()>;
+
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct AideskCuClientState {
     client: Option<AideskCuServerClient>,
     unsupported_signature: Option<(PathBuf, u64, u64)>,
+    unsupported_ops: AideskUnsupportedOpsCache,
 }
 
 #[cfg(target_os = "macos")]
@@ -15258,9 +15686,17 @@ impl AideskCuServerClient {
         )
         .await
         .map_err(|(_, m)| m)?;
+        let op_name = payload
+            .get("op")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let sig = Self::binary_signature(binary);
         if guard.unsupported_signature.is_some() && guard.unsupported_signature == sig {
             return Err("aidesk_cu_server_unsupported".to_string());
+        }
+        if !op_name.is_empty() && guard.unsupported_ops.is_op_unsupported(sig.clone(), &op_name) {
+            return Err("aidesk_cu_server_op_unsupported".to_string());
         }
         let dead = guard
             .client
@@ -15274,6 +15710,7 @@ impl AideskCuServerClient {
             match spawn_res {
                 Ok(client) => {
                     guard.unsupported_signature = None;
+                    guard.unsupported_ops.sync_signature(sig.clone());
                     guard.client = Some(client);
                 }
                 Err(code) => {
@@ -15331,6 +15768,14 @@ impl AideskCuServerClient {
                     };
                     if val.get("id").and_then(|v| v.as_u64()) != Some(req_id) {
                         continue;
+                    }
+                    if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                        let code = val.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                        if matches!(code, "unknown_op" | "aidesk_cu_server_unsupported")
+                            && !op_name.is_empty()
+                        {
+                            guard.unsupported_ops.mark_op_unsupported(sig.clone(), &op_name);
+                        }
                     }
                     return Ok((instance_id, val));
                 }
@@ -15891,13 +16336,298 @@ async fn run_macos_cgevent_internal_via_aqua(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_aidesk_input_op_name(tool: &str) -> Option<&'static str> {
+    match tool {
+        "click" | "right_click" | "double_click" | "triple_click" | "middle_click" => Some("click"),
+        "type_text" | "type" => Some("type_text"),
+        "press_key" | "key" => Some("press_key"),
+        "hold_key" => Some("hold_key"),
+        "move" => Some("move"),
+        "mouse_down" => Some("mouse_down"),
+        "mouse_up" => Some("mouse_up"),
+        "scroll" => Some("scroll"),
+        "drag" => Some("drag"),
+        _ => None,
+    }
+}
+
 #[cfg(all(target_os = "macos", not(test)))]
-async fn run_direct_macos_type_text(
-    text: &str,
+async fn dispatch_macos_aidesk_input(
+    macos_aidesk_slot: MacosAideskCuSlot<'_>,
+    payload: Map<String, Value>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> DirectInputOutcome {
-    if unsafe { libc::geteuid() } != 0 {
+    let Some((slot, Some(binary))) = macos_aidesk_slot else {
+        return DirectInputOutcome::Fallback("aidesk_cu_binary_unavailable".to_string());
+    };
+    if !is_macos_aidesk_ocu_binary(binary) {
+        return DirectInputOutcome::Fallback("not_aidesk_binary".to_string());
+    }
+    let res = AideskCuServerClient::request_with_state(slot, binary, payload, deadline, cancel_rx)
+        .await;
+    let (outcome, _mark_unsupported) = classify_aidesk_cu_input_result(res);
+    outcome
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn resolve_macos_point_for_aidesk(
+    args: &Map<String, Value>,
+    x_key: &str,
+    y_key: &str,
+    coords_are_screen: bool,
+    check_occlusion: bool,
+) -> Result<Option<(f64, f64, bool)>, &'static str> {
+    let has_x = args.get(x_key).is_some_and(|v| !v.is_null());
+    let has_y = args.get(y_key).is_some_and(|v| !v.is_null());
+    if !has_x && !has_y {
+        return Ok(None);
+    }
+    if has_x != has_y {
+        return Err("invalid_coordinates");
+    }
+    let Some(x) = args.get(x_key).and_then(|v| v.as_f64()).filter(|n| n.is_finite()) else {
+        return Err("invalid_coordinates");
+    };
+    let Some(y) = args.get(y_key).and_then(|v| v.as_f64()).filter(|n| n.is_finite()) else {
+        return Err("invalid_coordinates");
+    };
+    if coords_are_screen {
+        return Ok(Some((x, y, true)));
+    }
+    let Some(app) = optional_nonempty_str(args, "app") else {
+        if x < 0.0 || y < 0.0 {
+            return Err("invalid_coordinates");
+        }
+        return Ok(Some((x, y, true)));
+    };
+    if !check_occlusion {
+        // Still convert window-relative -> screen coords when app is specified.
+        let windows = query_macos_on_screen_windows().map_err(|_| "macos_window_list_unavailable")?;
+        let pid = resolve_macos_bundle_pid(app);
+        let (sx, sy) = resolve_target_window_screen_point(&windows, app, x, y, pid)?;
+        return Ok(Some((sx, sy, true)));
+    }
+    let windows = query_macos_on_screen_windows().map_err(|_| "macos_window_list_unavailable")?;
+    let direct = resolve_target_window_screen_point(&windows, app, x, y, None);
+    let (sx, sy) = match direct {
+        Ok(pt) => pt,
+        Err("window_not_found") => {
+            let pid = resolve_macos_bundle_pid(app);
+            resolve_target_window_screen_point(&windows, app, x, y, pid)?
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(Some((sx, sy, true)))
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn run_direct_macos_extra_input(
+    tool: &str,
+    args: &Map<String, Value>,
+    coords_are_screen: bool,
+    macos_aidesk_slot: MacosAideskCuSlot<'_>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if remaining_until(deadline).is_zero() {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let Some(op) = macos_aidesk_input_op_name(tool) else {
+        return DirectInputOutcome::Fallback("macos_input_op_unsupported".to_string());
+    };
+    let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
+    let mut payload = Map::new();
+    payload.insert("op".to_string(), json!(op));
+    payload.insert("timeoutMs".to_string(), json!(rem_ms));
+    if let Some(app) = optional_nonempty_str(args, "app") {
+        payload.insert("app".to_string(), json!(app));
+    }
+    match op {
+        "press_key" | "hold_key" => {
+            for k in ["key", "keys", "modifiers", "holdMs", "duration_ms", "durationMs", "ms"] {
+                if let Some(v) = args.get(k) {
+                    payload.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+        "move" => {
+            match resolve_macos_point_for_aidesk(args, "x", "y", coords_are_screen, false) {
+                Ok(Some((x, y, sc))) => {
+                    payload.insert("x".to_string(), json!(x));
+                    payload.insert("y".to_string(), json!(y));
+                    payload.insert("screenCoords".to_string(), json!(sc));
+                }
+                Ok(None) => return DirectInputOutcome::Fallback("invalid_coordinates".to_string()),
+                Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+            }
+        }
+        "mouse_down" | "mouse_up" => {
+            if let Some(b) = args.get("button").or_else(|| args.get("mouse_button")) {
+                payload.insert("button".to_string(), b.clone());
+            }
+            if let Some(c) = args.get("clickState").or_else(|| args.get("clicks")).or_else(|| args.get("click_count")) {
+                payload.insert("clickState".to_string(), c.clone());
+            }
+            match resolve_macos_point_for_aidesk(args, "x", "y", coords_are_screen, op == "mouse_down") {
+                Ok(Some((x, y, sc))) => {
+                    payload.insert("x".to_string(), json!(x));
+                    payload.insert("y".to_string(), json!(y));
+                    payload.insert("screenCoords".to_string(), json!(sc));
+                }
+                Ok(None) => {}
+                Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+            }
+        }
+        "scroll" => {
+            match resolve_macos_point_for_aidesk(args, "x", "y", coords_are_screen, false) {
+                Ok(Some((x, y, sc))) => {
+                    payload.insert("x".to_string(), json!(x));
+                    payload.insert("y".to_string(), json!(y));
+                    payload.insert("screenCoords".to_string(), json!(sc));
+                }
+                Ok(None) => {}
+                Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+            }
+            for k in ["deltaX", "deltaY", "dx", "dy", "direction", "amount", "unit"] {
+                if let Some(v) = args.get(k) {
+                    payload.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+        "drag" => {
+            let fx_key = if args.contains_key("from_x") {
+                "from_x"
+            } else if args.contains_key("startX") {
+                "startX"
+            } else {
+                "start_x"
+            };
+            let fy_key = if args.contains_key("from_y") {
+                "from_y"
+            } else if args.contains_key("startY") {
+                "startY"
+            } else {
+                "start_y"
+            };
+            let tx_key = if args.contains_key("to_x") {
+                "to_x"
+            } else if args.contains_key("endX") {
+                "endX"
+            } else {
+                "end_x"
+            };
+            let ty_key = if args.contains_key("to_y") {
+                "to_y"
+            } else if args.contains_key("endY") {
+                "endY"
+            } else {
+                "end_y"
+            };
+            let Ok(Some((fx, fy, sc))) = resolve_macos_point_for_aidesk(args, fx_key, fy_key, coords_are_screen, true) else {
+                return DirectInputOutcome::Fallback("invalid_drag_coordinates".to_string());
+            };
+            let Ok(Some((tx, ty, _))) = resolve_macos_point_for_aidesk(args, tx_key, ty_key, coords_are_screen, false) else {
+                return DirectInputOutcome::Fallback("invalid_drag_coordinates".to_string());
+            };
+            payload.insert("from_x".to_string(), json!(fx));
+            payload.insert("from_y".to_string(), json!(fy));
+            payload.insert("to_x".to_string(), json!(tx));
+            payload.insert("to_y".to_string(), json!(ty));
+            payload.insert("screenCoords".to_string(), json!(sc));
+            if let Some(b) = args.get("button").or_else(|| args.get("mouse_button")) {
+                payload.insert("button".to_string(), b.clone());
+            }
+        }
+        _ => return DirectInputOutcome::Fallback("macos_input_op_unsupported".to_string()),
+    }
+    dispatch_macos_aidesk_input(macos_aidesk_slot, payload, deadline, cancel_rx).await
+}
+
+async fn try_direct_macos_extra_input(
+    tool: &str,
+    args: &Map<String, Value>,
+    coords_are_screen: bool,
+    macos_aidesk_slot: MacosAideskCuSlot<'_>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        return run_direct_macos_extra_input(
+            tool,
+            args,
+            coords_are_screen,
+            macos_aidesk_slot,
+            deadline,
+            cancel_rx,
+        )
+        .await;
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        let _ = (tool, args, coords_are_screen, macos_aidesk_slot, deadline, cancel_rx);
+        DirectInputOutcome::Fallback("macos_extra_input_unavailable".to_string())
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn run_direct_macos_type_text(
+    text: &str,
+    macos_aidesk_slot: MacosAideskCuSlot<'_>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let direct_post_ok =
+        !is_root && unsafe { macos_cgevent::CGPreflightPostEventAccess() && macos_cgevent::AXIsProcessTrusted() != 0 };
+    if should_use_aidesk_cu_input(is_root, direct_post_ok) {
+        if remaining_until(deadline).is_zero() {
+            return DirectInputOutcome::Fatal {
+                error: "deadline_exceeded".to_string(),
+                timed_out: true,
+                cancelled: false,
+            };
+        }
+        let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
+        let mut req = Map::new();
+        req.insert("op".to_string(), json!("type_text"));
+        req.insert("text".to_string(), json!(text));
+        req.insert("timeoutMs".to_string(), json!(rem_ms));
+        match dispatch_macos_aidesk_input(macos_aidesk_slot, req, deadline, cancel_rx).await {
+            DirectInputOutcome::Completed => return DirectInputOutcome::Completed,
+            outcome @ DirectInputOutcome::Fatal { .. } => return outcome,
+            DirectInputOutcome::Fallback(code) => {
+                if !is_root
+                    || !matches!(
+                        code.as_str(),
+                        "aidesk_cu_server_op_unsupported"
+                            | "unknown_op"
+                            | "aidesk_cu_server_unsupported"
+                            | "aidesk_cu_binary_unavailable"
+                            | "not_aidesk_binary"
+                            | "aidesk_cu_spawn_failed"
+                            | "aidesk_cu_write_failed"
+                    )
+                {
+                    return DirectInputOutcome::Fallback(code);
+                }
+            }
+        }
+    }
+    if !is_root {
         if remaining_until(deadline).is_zero() {
             return DirectInputOutcome::Fatal {
                 error: "deadline_exceeded".to_string(),
@@ -15956,10 +16686,69 @@ async fn run_direct_macos_type_text(
 #[cfg(all(target_os = "macos", not(test)))]
 async fn run_direct_macos_click(
     args: &CoordinateClickArgs,
+    macos_aidesk_slot: MacosAideskCuSlot<'_>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> DirectInputOutcome {
-    if unsafe { libc::geteuid() } != 0 {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let direct_post_ok =
+        !is_root && unsafe { macos_cgevent::CGPreflightPostEventAccess() && macos_cgevent::AXIsProcessTrusted() != 0 };
+    if should_use_aidesk_cu_input(is_root, direct_post_ok) {
+        if remaining_until(deadline).is_zero() {
+            return DirectInputOutcome::Fatal {
+                error: "deadline_exceeded".to_string(),
+                timed_out: true,
+                cancelled: false,
+            };
+        }
+        let btn_str = match args.button {
+            CoordinateClickButton::Left => "left",
+            CoordinateClickButton::Right => "right",
+            CoordinateClickButton::Middle => "middle",
+        };
+        let mut click_args = Map::new();
+        click_args.insert("app".to_string(), json!(args.app));
+        click_args.insert("x".to_string(), json!(args.x));
+        click_args.insert("y".to_string(), json!(args.y));
+        match resolve_macos_point_for_aidesk(&click_args, "x", "y", false, true) {
+            Ok(Some((sx, sy, sc))) => {
+                let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
+                let mut req = Map::new();
+                req.insert("op".to_string(), json!("click"));
+                req.insert("app".to_string(), json!(args.app));
+                req.insert("x".to_string(), json!(sx));
+                req.insert("y".to_string(), json!(sy));
+                req.insert("screenCoords".to_string(), json!(sc));
+                req.insert("button".to_string(), json!(btn_str));
+                req.insert("clicks".to_string(), json!(args.clicks));
+                req.insert("smooth".to_string(), json!(args.smooth));
+                req.insert("timeoutMs".to_string(), json!(rem_ms));
+                match dispatch_macos_aidesk_input(macos_aidesk_slot, req, deadline, cancel_rx).await {
+                    DirectInputOutcome::Completed => return DirectInputOutcome::Completed,
+                    outcome @ DirectInputOutcome::Fatal { .. } => return outcome,
+                    DirectInputOutcome::Fallback(code) => {
+                        if !is_root
+                            || !matches!(
+                                code.as_str(),
+                                "aidesk_cu_server_op_unsupported"
+                                    | "unknown_op"
+                                    | "aidesk_cu_server_unsupported"
+                                    | "aidesk_cu_binary_unavailable"
+                                    | "not_aidesk_binary"
+                                    | "aidesk_cu_spawn_failed"
+                                    | "aidesk_cu_write_failed"
+                            )
+                        {
+                            return DirectInputOutcome::Fallback(code);
+                        }
+                    }
+                }
+            }
+            Ok(None) => return DirectInputOutcome::Fallback("invalid_coordinates".to_string()),
+            Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+        }
+    }
+    if !is_root {
         if remaining_until(deadline).is_zero() {
             return DirectInputOutcome::Fatal {
                 error: "deadline_exceeded".to_string(),
@@ -18644,9 +19433,11 @@ impl Drop for MacosNativeElemActionTestHookGuard {
 }
 
 async fn try_direct_coordinate_click(
+    tool: &str,
     args: &Map<String, Value>,
     bound_user: Option<&str>,
     win_fast: Option<WinFastInputSlot<'_>>,
+    macos_aidesk_slot: MacosAideskCuSlot<'_>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> DirectInputOutcome {
@@ -18664,9 +19455,6 @@ async fn try_direct_coordinate_click(
             cancelled: false,
         };
     }
-    let Some(parsed) = parse_fast_coordinate_click_args("click", args) else {
-        return DirectInputOutcome::Fallback("direct_click_not_eligible".to_string());
-    };
     #[cfg(test)]
     let effective_is_macos = direct_click_is_macos_override_slot()
         .lock()
@@ -18674,12 +19462,18 @@ async fn try_direct_coordinate_click(
         .unwrap_or(cfg!(target_os = "macos"));
     #[cfg(not(test))]
     let effective_is_macos = cfg!(target_os = "macos");
+    if !effective_is_macos && tool != "click" {
+        return DirectInputOutcome::Fallback("non_macos_extra_click_uses_ocu".to_string());
+    }
+    let Some(parsed) = parse_fast_coordinate_click_args(tool, args) else {
+        return DirectInputOutcome::Fallback("direct_click_not_eligible".to_string());
+    };
     if !should_use_direct_coordinate_click_for_platform(effective_is_macos, &parsed) {
         return DirectInputOutcome::Fallback("macos_smooth_uses_ocu".to_string());
     }
     #[cfg(test)]
     {
-        let _ = (bound_user, win_fast);
+        let _ = (bound_user, win_fast, macos_aidesk_slot);
         let handler = direct_click_test_hook_slot().lock().unwrap().clone();
         return match handler {
             Some(f) => f(&parsed),
@@ -18691,33 +19485,38 @@ async fn try_direct_coordinate_click(
         #[cfg(target_os = "macos")]
         {
             let _ = (bound_user, win_fast);
-            return run_direct_macos_click(&parsed, deadline, cancel_rx).await;
+            return run_direct_macos_click(&parsed, macos_aidesk_slot, deadline, cancel_rx).await;
         }
         #[cfg(windows)]
         {
-            let _ = bound_user;
+            let _ = (bound_user, macos_aidesk_slot);
             return run_direct_windows_click(&parsed, win_fast, deadline, cancel_rx).await;
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = win_fast;
+            let _ = (win_fast, macos_aidesk_slot);
             return run_direct_linux_click(&parsed, bound_user, deadline, cancel_rx).await;
         }
         #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
-            let _ = (bound_user, win_fast, parsed);
+            let _ = (bound_user, win_fast, macos_aidesk_slot, parsed);
             DirectInputOutcome::Fallback("direct_click_unsupported_platform".to_string())
         }
     }
 }
 
 async fn try_direct_keyboard_type_text(
+    tool: &str,
     args: &Map<String, Value>,
     bound_user: Option<&str>,
     win_fast: Option<WinFastInputSlot<'_>>,
+    macos_aidesk_slot: MacosAideskCuSlot<'_>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> DirectInputOutcome {
+    if !cfg!(target_os = "macos") && tool != "type_text" {
+        return DirectInputOutcome::Fallback("non_macos_type_uses_ocu".to_string());
+    }
     if cancel_rx.has_changed().unwrap_or(false) {
         return DirectInputOutcome::Fatal {
             error: "authority_revoked".to_string(),
@@ -18740,7 +19539,7 @@ async fn try_direct_keyboard_type_text(
     }
     #[cfg(test)]
     {
-        let _ = (bound_user, win_fast);
+        let _ = (bound_user, win_fast, macos_aidesk_slot);
         let handler = direct_keyboard_test_hook_slot().lock().unwrap().clone();
         return match handler {
             Some(f) => f(text),
@@ -18752,21 +19551,21 @@ async fn try_direct_keyboard_type_text(
         #[cfg(target_os = "macos")]
         {
             let _ = (bound_user, win_fast);
-            return run_direct_macos_type_text(text, deadline, cancel_rx).await;
+            return run_direct_macos_type_text(text, macos_aidesk_slot, deadline, cancel_rx).await;
         }
         #[cfg(windows)]
         {
-            let _ = bound_user;
+            let _ = (bound_user, macos_aidesk_slot);
             return run_direct_windows_type_text(text, win_fast, deadline, cancel_rx).await;
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = win_fast;
+            let _ = (win_fast, macos_aidesk_slot);
             return run_direct_linux_type_text(text, bound_user, deadline, cancel_rx).await;
         }
         #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
-            let _ = (bound_user, win_fast, text);
+            let _ = (bound_user, win_fast, macos_aidesk_slot, text);
             DirectInputOutcome::Fallback("direct_keyboard_unsupported_platform".to_string())
         }
     }
@@ -22551,6 +23350,7 @@ async fn run_ocu_action_batch_with_user(
                 ActionBatchBackend::Desktop(client) => {
                     let mut kb_cancel = cancel_rx.clone();
                     let mut batch_effective_step_args = step_args.clone();
+                    let mut batch_coords_are_screen = false;
                     let mut elem_action_fatal: Option<(String, bool, bool)> = None;
                     let mut elem_action_done = false;
                     if matches!(
@@ -22577,6 +23377,7 @@ async fn run_ocu_action_batch_with_user(
                                     batch_effective_step_args.remove("element_index");
                                     batch_effective_step_args.insert("x".to_string(), json!(x));
                                     batch_effective_step_args.insert("y".to_string(), json!(y));
+                                    batch_coords_are_screen = true;
                                 }
                                 Some(Err((err, to))) => {
                                     elem_action_fatal =
@@ -22598,13 +23399,79 @@ async fn run_ocu_action_batch_with_user(
                     } else if elem_action_done {
                         None
                     } else {
-                        let direct_outcome: Option<DirectInputOutcome> = if step_tool == "type_text" {
-                            Some(try_direct_keyboard_type_text(&batch_effective_step_args, bound_user, win_fast, deadline, &mut kb_cancel).await)
-                        } else if step_tool == "click" {
-                            Some(try_direct_coordinate_click(&batch_effective_step_args, bound_user, win_fast, deadline, &mut kb_cancel).await)
-                        } else {
-                            None
-                        };
+                        #[cfg(all(target_os = "macos", not(test)))]
+                        let macos_batch_bin = native_ctx
+                            .and_then(|(mgr, _)| mgr.resolve_macos_native_ocu_binary_for_manager());
+                        #[cfg(all(target_os = "macos", not(test)))]
+                        let macos_batch_slot: MacosAideskCuSlot<'_> = native_ctx
+                            .map(|(mgr, _)| (&mgr.aidesk_cu_client, macos_batch_bin.as_deref()));
+                        #[cfg(not(all(target_os = "macos", not(test))))]
+                        let macos_batch_slot: MacosAideskCuSlot<'_> = None;
+                        let step_has_elem_idx =
+                            matches!(batch_effective_step_args.get("element_index"), Some(v) if !v.is_null());
+                        let direct_outcome: Option<DirectInputOutcome> =
+                            if matches!(step_tool, "type_text" | "type") {
+                                Some(
+                                    try_direct_keyboard_type_text(
+                                        step_tool,
+                                        &batch_effective_step_args,
+                                        bound_user,
+                                        win_fast,
+                                        macos_batch_slot,
+                                        deadline,
+                                        &mut kb_cancel,
+                                    )
+                                    .await,
+                                )
+                            } else if !step_has_elem_idx
+                                && matches!(
+                                    step_tool,
+                                    "click"
+                                        | "right_click"
+                                        | "double_click"
+                                        | "triple_click"
+                                        | "middle_click"
+                                )
+                            {
+                                Some(
+                                    try_direct_coordinate_click(
+                                        step_tool,
+                                        &batch_effective_step_args,
+                                        bound_user,
+                                        win_fast,
+                                        macos_batch_slot,
+                                        deadline,
+                                        &mut kb_cancel,
+                                    )
+                                    .await,
+                                )
+                            } else if !step_has_elem_idx
+                                && matches!(
+                                    step_tool,
+                                    "press_key"
+                                        | "key"
+                                        | "hold_key"
+                                        | "move"
+                                        | "mouse_down"
+                                        | "mouse_up"
+                                        | "scroll"
+                                        | "drag"
+                                )
+                            {
+                                Some(
+                                    try_direct_macos_extra_input(
+                                        step_tool,
+                                        &batch_effective_step_args,
+                                        batch_coords_are_screen,
+                                        macos_batch_slot,
+                                        deadline,
+                                        &mut kb_cancel,
+                                    )
+                                    .await,
+                                )
+                            } else {
+                                None
+                            };
                         match direct_outcome {
                             Some(DirectInputOutcome::Completed) => None,
                             Some(DirectInputOutcome::Fatal { error, timed_out, cancelled }) => {
@@ -39270,5 +40137,345 @@ done
             }
         );
         assert_eq!(cancel_runner.argvs.len(), 1);
+    }
+
+    #[test]
+    fn aidesk_cu_unsupported_ops_cache_and_input_routing_behave_safely() {
+        let sig_v1 = Some((PathBuf::from("/Applications/aiDesk.to.app/Contents/MacOS/aidesk-agent"), 100, 1000));
+        let sig_v2 = Some((PathBuf::from("/Applications/aiDesk.to.app/Contents/MacOS/aidesk-agent"), 200, 1200));
+        let mut cache = AideskUnsupportedOpsCache::default();
+        assert!(!cache.is_op_unsupported(sig_v1.clone(), "press_key"));
+        cache.mark_op_unsupported(sig_v1.clone(), "press_key");
+        assert!(cache.is_op_unsupported(sig_v1.clone(), "press_key"));
+        // Marking an unsupported input op must never poison foreground / ax_tree / list_apps / click.
+        assert!(!cache.is_op_unsupported(sig_v1.clone(), "foreground"));
+        assert!(!cache.is_op_unsupported(sig_v1.clone(), "ax_tree"));
+        assert!(!cache.is_op_unsupported(sig_v1.clone(), "list_apps"));
+        assert!(!cache.is_op_unsupported(sig_v1.clone(), "click"));
+        // Upgrading aidesk-agent clears cached unsupported ops.
+        assert!(!cache.is_op_unsupported(sig_v2.clone(), "press_key"));
+
+        assert!(should_use_aidesk_cu_input(true, true));
+        assert!(should_use_aidesk_cu_input(true, false));
+        assert!(should_use_aidesk_cu_input(false, false));
+        assert!(!should_use_aidesk_cu_input(false, true));
+
+        assert_eq!(
+            classify_aidesk_cu_input_result(Ok(json!({ "ok": true }))),
+            (DirectInputOutcome::Completed, false)
+        );
+        assert_eq!(
+            classify_aidesk_cu_input_result(Ok(json!({
+                "ok": false,
+                "code": DIRECT_INPUT_PARTIAL_DELIVERY_ERROR,
+                "timedOut": false
+            }))),
+            (
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                },
+                false
+            )
+        );
+        assert_eq!(
+            classify_aidesk_cu_input_result(Ok(json!({
+                "ok": false,
+                "code": "deadline_exceeded",
+                "timedOut": true
+            }))),
+            (
+                DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                },
+                false
+            )
+        );
+        assert_eq!(
+            classify_aidesk_cu_input_result(Ok(json!({
+                "ok": false,
+                "code": "authority_revoked"
+            }))),
+            (
+                DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                },
+                false
+            )
+        );
+        assert_eq!(
+            classify_aidesk_cu_input_result(Ok(json!({
+                "ok": false,
+                "code": "unknown_op"
+            }))),
+            (DirectInputOutcome::Fallback("unknown_op".to_string()), true)
+        );
+        assert_eq!(
+            classify_aidesk_cu_input_result(Ok(json!({
+                "ok": false,
+                "code": "unsupported_key"
+            }))),
+            (DirectInputOutcome::Fallback("unsupported_key".to_string()), false)
+        );
+        assert_eq!(
+            classify_aidesk_cu_input_result(Ok(json!({
+                "ok": false,
+                "code": "macos_smooth_uses_ocu"
+            }))),
+            (DirectInputOutcome::Fallback("macos_smooth_uses_ocu".to_string()), false)
+        );
+        assert_eq!(
+            classify_aidesk_cu_input_result(Err("aidesk_cu_eof".to_string())),
+            (
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                },
+                false
+            )
+        );
+        assert_eq!(
+            classify_aidesk_cu_input_result(Err("aidesk_cu_server_op_unsupported".to_string())),
+            (
+                DirectInputOutcome::Fallback("aidesk_cu_server_op_unsupported".to_string()),
+                false
+            )
+        );
+
+        let mut args = Map::new();
+        args.insert("app".to_string(), json!("LibreOffice"));
+        args.insert("x".to_string(), json!(120.0));
+        args.insert("y".to_string(), json!(240.0));
+        assert_eq!(
+            parse_fast_coordinate_click_args("right_click", &args).unwrap().button,
+            CoordinateClickButton::Right
+        );
+        assert_eq!(
+            parse_fast_coordinate_click_args("double_click", &args).unwrap().clicks,
+            2
+        );
+        assert_eq!(
+            parse_fast_coordinate_click_args("triple_click", &args).unwrap().clicks,
+            3
+        );
+        assert_eq!(
+            parse_fast_coordinate_click_args("middle_click", &args).unwrap().button,
+            CoordinateClickButton::Middle
+        );
+        let mut smooth = args.clone();
+        smooth.insert("smooth".to_string(), json!(true));
+        let parsed_smooth = parse_fast_coordinate_click_args("double_click", &smooth).unwrap();
+        assert!(!should_use_direct_coordinate_click_for_platform(true, &parsed_smooth));
+
+        for (tool, expected_op) in [
+            ("click", "click"),
+            ("right_click", "click"),
+            ("double_click", "click"),
+            ("triple_click", "click"),
+            ("middle_click", "click"),
+            ("type_text", "type_text"),
+            ("type", "type_text"),
+            ("press_key", "press_key"),
+            ("key", "press_key"),
+            ("hold_key", "hold_key"),
+            ("move", "move"),
+            ("mouse_down", "mouse_down"),
+            ("mouse_up", "mouse_up"),
+            ("scroll", "scroll"),
+            ("drag", "drag"),
+        ] {
+            assert_eq!(macos_aidesk_input_op_name(tool), Some(expected_op), "tool={tool}");
+        }
+    }
+
+    #[test]
+    fn ax_window_prioritization_and_hidden_menu_deferral_expose_modal_dialogs() {
+        let metas = vec![
+            AxWindowPriorityMeta {
+                from_sheets: false,
+                is_modal: false,
+                subrole: None,
+                base_tier: AxWindowPriorityTier::Other,
+            },
+            AxWindowPriorityMeta {
+                from_sheets: false,
+                is_modal: false,
+                subrole: None,
+                base_tier: AxWindowPriorityTier::Focused,
+            },
+            AxWindowPriorityMeta {
+                from_sheets: false,
+                is_modal: true,
+                subrole: Some("AXDialog".to_string()),
+                base_tier: AxWindowPriorityTier::Other,
+            },
+            AxWindowPriorityMeta {
+                from_sheets: true,
+                is_modal: false,
+                subrole: Some("AXSheet".to_string()),
+                base_tier: AxWindowPriorityTier::Other,
+            },
+            AxWindowPriorityMeta {
+                from_sheets: false,
+                is_modal: false,
+                subrole: None,
+                base_tier: AxWindowPriorityTier::Main,
+            },
+        ];
+        // Modals/sheets first (preserving order 2, 3), then Focused (1), Main (4), Other (0).
+        assert_eq!(prioritize_ax_window_indices(&metas), vec![2, 3, 1, 4, 0]);
+
+        assert!(is_deferred_ax_menu_bar_role("AXMenuBar"));
+        assert!(is_deferred_ax_menu_bar_role("AXExtrasMenuBar"));
+        assert!(!is_deferred_ax_menu_bar_role("AXWindow"));
+
+        assert!(should_skip_ax_menu_children("AXMenu", Some((0.0, 1080.0, 0.0, 0.0)), false));
+        assert!(should_skip_ax_menu_children("AXMenuItem", Some((0.0, 1080.0, 0.0, 0.0)), false));
+        assert!(!should_skip_ax_menu_children("AXMenu", Some((0.0, 1080.0, 0.0, 0.0)), true));
+        assert!(!should_skip_ax_menu_children("AXMenu", Some((10.0, 20.0, 180.0, 240.0)), false));
+        assert!(!should_skip_ax_menu_children("AXButton", Some((0.0, 0.0, 0.0, 0.0)), false));
+
+        // Simulate LibreOffice appAx exposing AXMenuBar with 170 hidden 0x0 items BEFORE "Save Document?" dialog.
+        #[derive(Clone, Debug)]
+        struct FakeAxNode {
+            id: &'static str,
+            role: &'static str,
+            frame: Option<(f64, f64, f64, f64)>,
+            expanded: bool,
+            children: Vec<&'static str>,
+        }
+        let mut nodes: HashMap<&'static str, FakeAxNode> = HashMap::new();
+        nodes.insert("app", FakeAxNode {
+            id: "app", role: "AXApplication", frame: None, expanded: false,
+            children: vec!["menubar", "dialog"],
+        });
+        nodes.insert("menubar", FakeAxNode {
+            id: "menubar", role: "AXMenuBar", frame: Some((0.0, 0.0, 1920.0, 24.0)), expanded: false,
+            children: vec!["hidden_menu"],
+        });
+        nodes.insert("hidden_menu", FakeAxNode {
+            id: "hidden_menu", role: "AXMenu", frame: Some((0.0, 1080.0, 0.0, 0.0)), expanded: false,
+            children: vec!["hidden_item_1", "hidden_item_2"],
+        });
+        nodes.insert("hidden_item_1", FakeAxNode {
+            id: "hidden_item_1", role: "AXMenuItem", frame: Some((0.0, 1080.0, 0.0, 0.0)), expanded: false,
+            children: vec![],
+        });
+        nodes.insert("hidden_item_2", FakeAxNode {
+            id: "hidden_item_2", role: "AXMenuItem", frame: Some((0.0, 1080.0, 0.0, 0.0)), expanded: false,
+            children: vec![],
+        });
+        nodes.insert("dialog", FakeAxNode {
+            id: "dialog", role: "AXDialog", frame: Some((400.0, 300.0, 360.0, 160.0)), expanded: false,
+            children: vec!["btn_dont_save", "btn_cancel", "btn_save"],
+        });
+        nodes.insert("btn_dont_save", FakeAxNode {
+            id: "btn_dont_save", role: "AXButton", frame: Some((420.0, 410.0, 90.0, 28.0)), expanded: false,
+            children: vec![],
+        });
+        nodes.insert("btn_cancel", FakeAxNode {
+            id: "btn_cancel", role: "AXButton", frame: Some((520.0, 410.0, 80.0, 28.0)), expanded: false,
+            children: vec![],
+        });
+        nodes.insert("btn_save", FakeAxNode {
+            id: "btn_save", role: "AXButton", frame: Some((610.0, 410.0, 80.0, 28.0)), expanded: false,
+            children: vec![],
+        });
+
+        // With max_nodes=5, the dialog and all 3 buttons MUST appear before AXMenuBar.
+        let bfs = run_ax_bfs_with_deferral(
+            vec!["app"],
+            5,
+            10,
+            64 * 1024,
+            true,
+            |_| Ok(()),
+            |id, _depth, skip_children_enqueue, next_idx, from_deferred, has_more_primary| {
+                let n = nodes.get(id).unwrap();
+                let is_mb = is_deferred_ax_menu_bar_role(n.role);
+                if is_mb && !from_deferred && has_more_primary {
+                    return Ok(Some(AxBfsNodeOutput {
+                        is_focused: false,
+                        root_title: None,
+                        line: String::new(),
+                        children: Vec::new(),
+                        direct_omitted: 0,
+                        defer_node: true,
+                        defer_children: true,
+                    }));
+                }
+                let skip_menu = should_skip_ax_menu_children(n.role, n.frame, n.expanded);
+                let (children, direct_omitted) = if skip_menu || skip_children_enqueue {
+                    (Vec::new(), n.children.len())
+                } else {
+                    (n.children.clone(), 0)
+                };
+                Ok(Some(AxBfsNodeOutput {
+                    is_focused: false,
+                    root_title: if next_idx == 0 { Some("Save Document?".to_string()) } else { None },
+                    line: format!("[{next_idx}] {}", n.id),
+                    children,
+                    direct_omitted,
+                    defer_node: false,
+                    defer_children: is_mb,
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            bfs.captured,
+            vec!["app", "dialog", "btn_dont_save", "btn_cancel", "btn_save"]
+        );
+        assert!(bfs.omitted_count >= 1, "deferred menubar must be counted as omitted");
+
+        // When a menu is explicitly expanded (expanded=true), its children remain reachable.
+        nodes.get_mut("hidden_menu").unwrap().expanded = true;
+        let expanded_bfs = run_ax_bfs_with_deferral(
+            vec!["menubar"],
+            10,
+            10,
+            64 * 1024,
+            true,
+            |_| Ok(()),
+            |id, _depth, skip_children_enqueue, next_idx, from_deferred, has_more_primary| {
+                let n = nodes.get(id).unwrap();
+                let is_mb = is_deferred_ax_menu_bar_role(n.role);
+                if is_mb && !from_deferred && has_more_primary {
+                    return Ok(Some(AxBfsNodeOutput {
+                        is_focused: false,
+                        root_title: None,
+                        line: String::new(),
+                        children: Vec::new(),
+                        direct_omitted: 0,
+                        defer_node: true,
+                        defer_children: true,
+                    }));
+                }
+                let skip_menu = should_skip_ax_menu_children(n.role, n.frame, n.expanded);
+                let (children, direct_omitted) = if skip_menu || skip_children_enqueue {
+                    (Vec::new(), n.children.len())
+                } else {
+                    (n.children.clone(), 0)
+                };
+                Ok(Some(AxBfsNodeOutput {
+                    is_focused: false,
+                    root_title: None,
+                    line: format!("[{next_idx}] {}", n.id),
+                    children,
+                    direct_omitted,
+                    defer_node: false,
+                    defer_children: is_mb,
+                }))
+            },
+        )
+        .unwrap();
+        assert!(expanded_bfs.captured.contains(&"hidden_item_1"));
+        assert!(expanded_bfs.captured.contains(&"hidden_item_2"));
     }
 }
