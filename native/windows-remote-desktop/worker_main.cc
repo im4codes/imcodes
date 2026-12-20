@@ -1406,7 +1406,7 @@ class WorkerRuntime {
     }
     session_locked_ = locked;
     const bool sign_in_screen = locked || input_desktop == kSignInDesktop;
-    const bool unlock_available = sign_in_screen && UnlockSecret::Configured();
+    const bool unlock_available = UnlockSecret::Configured();
     for (const auto& [id, session] : sessions_) {
       session->SetSignInState(sign_in_screen, unlock_available);
     }
@@ -1442,11 +1442,12 @@ class WorkerRuntime {
   }
 
   /**
-   * Run the controller's explicit unlock request. Unlike the automatic path it
-   * is not once-per-lock: the operator asked for it, and the sign-in UI is
-   * exactly the place where one attempt can silently do nothing. It still needs
-   * a stored secret, control of this session and a locked screen, and it types
-   * only when the credential box is actually up.
+   * Run the controller's explicit unlock / password-entry request. Unlike the
+   * automatic path it is not once-per-lock: the operator asked for it, and it
+   * works on both the lock screen and an unlocked desktop (e.g. UAC / Run-as /
+   * credential dialogs). It still needs a stored secret, control of this
+   * session, and ready input. When locked on the curtain it wakes the sign-in
+   * UI first; when unlocked it types directly without sending a stray Space.
    */
   bool RequestUnlockOnSignaling(const std::string& session_id) {
     const auto found = sessions_.find(session_id);
@@ -1466,7 +1467,7 @@ class WorkerRuntime {
     if (ShouldAcceptUnlockRequest(secret_configured, true,
                                   input_ready, session_locked_)) {
       pending_manual_unlock_.clear();
-      if (CurrentInputDesktopName() != kSignInDesktop) {
+      if (session_locked_ && CurrentInputDesktopName() != kSignInDesktop) {
         // No password box yet: wake the curtain and let the next tick type.
         RaiseCredentialUiOnSignaling();
         return true;
@@ -1529,8 +1530,10 @@ class WorkerRuntime {
     if (!typed_ok) return false;
     input_.KeyDown(kAutoUnlockOwner, "Enter", false);
     input_.KeyUp(kAutoUnlockOwner, "Enter");
-    secret_typed_this_lock_ = true;
-    secret_typed_at_ms_ = static_cast<int64_t>(GetTickCount64());
+    if (session_locked_) {
+      secret_typed_this_lock_ = true;
+      secret_typed_at_ms_ = static_cast<int64_t>(GetTickCount64());
+    }
     writer_->Emit(AutoUnlockAttemptEnvelope());
     return true;
   }

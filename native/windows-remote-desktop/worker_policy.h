@@ -136,10 +136,11 @@ inline constexpr int kAutoUnlockAttemptsPerLock = 1;
 inline constexpr int kAutoUnlockRaiseAttemptsPerLock = 3;
 
 /**
- * Whether a controller's explicit unlock request may run. Unlike the automatic
- * path it is not once-per-lock — the operator asked for it, and the sign-in UI
- * is exactly the place where one attempt can silently do nothing — but it still
- * requires a stored secret, control of the session, and a locked screen.
+ * Whether a controller's explicit unlock / password-entry request may run.
+ * Unlike the automatic path it is not once-per-lock — the operator asked for
+ * it — and it is allowed on both the lock screen and an unlocked desktop (e.g.
+ * UAC / Run-as / credential dialogs). It still requires a stored secret,
+ * control of the session, and ready input.
  */
 bool ShouldAcceptUnlockRequest(bool secret_configured,
                                bool controller_present,

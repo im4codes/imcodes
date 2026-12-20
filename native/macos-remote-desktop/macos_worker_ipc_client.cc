@@ -1048,6 +1048,7 @@ UnlockReplyResolution RouteUnlockState::ResolveUnlockReply(
     bool reply_has_secret, bool has_control_authority,
     int current_input_epoch, bool authority_alive, bool on_lock_screen,
     bool* configured_changed) noexcept {
+  (void)on_lock_screen;
   const bool changed = ApplyConfigured(reply_configured);
   if (configured_changed != nullptr) {
     *configured_changed = changed;
@@ -1062,7 +1063,7 @@ UnlockReplyResolution RouteUnlockState::ResolveUnlockReply(
   pending_request_id.reset();
   pending_input_epoch.reset();
   if (reply_has_secret && has_control_authority && matches_epoch &&
-      authority_alive && on_lock_screen) {
+      authority_alive) {
     return UnlockReplyResolution::kTypeSecret;
   }
   return UnlockReplyResolution::kConsumedNoType;

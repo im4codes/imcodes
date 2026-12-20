@@ -126,12 +126,48 @@ void TestAuthorityLossAndLockScreenLossRefuseTyping() {
   assert(!state.pending_request_id.has_value());
   assert(!state.pending_input_epoch.has_value());
 
-  // Screen already unlocked before reply arrives: consumes pending without typing.
+  // Unlocked desktop (e.g. sudo / Keychain / permission prompt) still allows
+  // explicit manual entry when control authority, epoch, and lease hold.
   state.BeginManualAttempt(21, /*input_epoch=*/2, 3'000);
   assert(state.ResolveUnlockReply(21, true, true,
                                     /*has_control_authority=*/true,
                                     /*current_input_epoch=*/2,
                                     /*authority_alive=*/true,
+                                    /*on_lock_screen=*/false,
+                                    &changed) ==
+         UnlockReplyResolution::kTypeSecret);
+  assert(!state.pending_request_id.has_value());
+  assert(!state.pending_input_epoch.has_value());
+
+  // Unlocked desktop still rejects when control authority is lost, epoch
+  // rotated, or grant/lease expired.
+  state.BeginManualAttempt(25, /*input_epoch=*/2, 3'100);
+  assert(state.ResolveUnlockReply(25, true, true,
+                                    /*has_control_authority=*/false,
+                                    /*current_input_epoch=*/2,
+                                    /*authority_alive=*/true,
+                                    /*on_lock_screen=*/false,
+                                    &changed) ==
+         UnlockReplyResolution::kConsumedNoType);
+  assert(!state.pending_request_id.has_value());
+  assert(!state.pending_input_epoch.has_value());
+
+  state.BeginManualAttempt(26, /*input_epoch=*/2, 3'200);
+  assert(state.ResolveUnlockReply(26, true, true,
+                                    /*has_control_authority=*/true,
+                                    /*current_input_epoch=*/3,
+                                    /*authority_alive=*/true,
+                                    /*on_lock_screen=*/false,
+                                    &changed) ==
+         UnlockReplyResolution::kConsumedNoType);
+  assert(!state.pending_request_id.has_value());
+  assert(!state.pending_input_epoch.has_value());
+
+  state.BeginManualAttempt(27, /*input_epoch=*/3, 3'300);
+  assert(state.ResolveUnlockReply(27, true, true,
+                                    /*has_control_authority=*/true,
+                                    /*current_input_epoch=*/3,
+                                    /*authority_alive=*/false,
                                     /*on_lock_screen=*/false,
                                     &changed) ==
          UnlockReplyResolution::kConsumedNoType);

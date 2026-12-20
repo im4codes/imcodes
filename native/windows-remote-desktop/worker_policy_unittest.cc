@@ -180,14 +180,16 @@ TEST(WorkerPolicyTest, WakesTheLockCurtainBeforeItTypesAnything) {
 }
 
 TEST(WorkerPolicyTest, LetsAControllerRetryTheUnlockItAskedFor) {
-  // Not once-per-lock: the operator asked, and the sign-in UI is exactly where
-  // a single attempt can silently do nothing.
+  // Not once-per-lock: the operator asked, and it works on both the lock
+  // screen and an unlocked desktop (e.g. UAC / Run-as / credential dialogs).
   EXPECT_TRUE(ShouldAcceptUnlockRequest(true, true, true, true));
+  EXPECT_TRUE(ShouldAcceptUnlockRequest(true, true, true, false));
   EXPECT_FALSE(ShouldAcceptUnlockRequest(false, true, true, true));
   EXPECT_FALSE(ShouldAcceptUnlockRequest(true, false, true, true));
   EXPECT_FALSE(ShouldAcceptUnlockRequest(true, true, false, true));
-  // Nothing to unlock on a session that is not locked.
-  EXPECT_FALSE(ShouldAcceptUnlockRequest(true, true, true, false));
+  EXPECT_FALSE(ShouldAcceptUnlockRequest(false, true, true, false));
+  EXPECT_FALSE(ShouldAcceptUnlockRequest(true, false, true, false));
+  EXPECT_FALSE(ShouldAcceptUnlockRequest(true, true, false, false));
 }
 
 TEST(WorkerPolicyTest,

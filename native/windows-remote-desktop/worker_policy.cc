@@ -135,8 +135,8 @@ bool ShouldAcceptUnlockRequest(bool secret_configured,
                                bool controller_present,
                                bool input_ready,
                                bool session_locked) {
-  return secret_configured && controller_present && input_ready &&
-         session_locked;
+  (void)session_locked;
+  return secret_configured && controller_present && input_ready;
 }
 
 bool ShouldQueuePendingUnlockRequest(bool secret_configured,

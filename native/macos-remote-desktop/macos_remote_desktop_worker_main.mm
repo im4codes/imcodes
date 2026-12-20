@@ -1857,7 +1857,7 @@ bool WorkerTransportSink::EmitStatus() {
       std::strcmp(WorkerReadinessProbe::ProbeConsoleSessionState(),
                   macos::kNativeSessionStateLocked) == 0;
   root["signInScreen"] = on_lock_screen;
-  root["unlockAvailable"] = on_lock_screen && unlock_state_.configured;
+  root["unlockAvailable"] = unlock_state_.configured;
   root["peerConnected"] = connected;
   root["dataChannelsReady"] = channels_ready;
   root["mediaStarted"] = diagnostics.last_outbound_video_bytes > 0;
@@ -2025,15 +2025,18 @@ void WorkerTransportSink::OnUnlockReply(std::uint64_t request_id,
       unlock_state_.ResolveUnlockReply(
           request_id, configured, !sign_in.empty(), has_control_authority,
           current_input_epoch, authority_alive, on_lock_screen, &changed);
-  // Typed only for a request_id this route asked for, only while the same
-  // control authority epoch and lease hold, and only if the Mac is locked.
+  // Typed only for a request_id this route asked for and only while the same
+  // control authority epoch and lease hold (on the lock screen or for an
+  // unlocked-desktop prompt such as sudo, Keychain, or system permission UI).
   if (resolution == macos::UnlockReplyResolution::kTypeSecret) {
     std::string decoded;
     if (macos::DecodeBase64Url(sign_in, &decoded)) {
       TypeSignIn(decoded);
       std::cerr << "macos_remote_desktop_worker_unlock_typed\n";
-      unlock_state_.typed = true;
-      unlock_state_.typed_at_ms = now.monotonic_ms;
+      if (on_lock_screen) {
+        unlock_state_.typed = true;
+        unlock_state_.typed_at_ms = now.monotonic_ms;
+      }
     }
     WipeString(&decoded);
   }
@@ -2369,8 +2372,9 @@ void WorkerTransportSink::HandleDataChannelMessage(
         (void)SendControlRejected(kind, imcodes::rd::kRejectNotPermitted);
         return;
       }
-      // Same bounds as Windows: only on the lock screen, only with a stored
-      // secret, one attempt in flight, at most ten a minute.
+      // Same bounds as Windows: only with a stored secret, one attempt in
+      // flight, at most ten a minute. Allowed on both the lock screen and an
+      // unlocked desktop (e.g. sudo / Keychain / permission prompts).
       const rd::common::TransportTime now = SampleNow();
       const std::int64_t now_ms = now.monotonic_ms;
       if (now.unix_ms >= authority->expires_at_ms ||
@@ -2381,11 +2385,8 @@ void WorkerTransportSink::HandleDataChannelMessage(
       std::erase_if(unlock_state_.attempts_ms, [now_ms](std::int64_t at) {
         return now_ms - at >= 60'000;
       });
-      const bool on_lock_screen =
-          std::strcmp(WorkerReadinessProbe::ProbeConsoleSessionState(),
-                      macos::kNativeSessionStateLocked) == 0;
       std::uint64_t request_id = 0;
-      if (!on_lock_screen || !unlock_state_.configured ||
+      if (!unlock_state_.configured ||
           unlock_state_.pending_request_id.has_value() ||
           unlock_state_.attempts_ms.size() >= 10 || !unlock_requester_ ||
           !unlock_requester_(true, &request_id)) {
