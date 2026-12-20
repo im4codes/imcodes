@@ -7,10 +7,11 @@ describe('startup splash screen contract', () => {
   const indexHtml = readFileSync(resolve(__dirname, '../index.html'), 'utf8');
   const appSource = readFileSync(resolve(__dirname, '../src/app.tsx'), 'utf8');
 
-  it('keeps the logo centered while the codes text reveals', () => {
+  it('keeps the logo centered and renders all foreground splash elements together with eager avatar decoding', () => {
     expect(indexHtml).toContain('--splash-avatar-size');
     expect(indexHtml).toContain('--splash-avatar-size: clamp(96px, 18vw, 156px)');
-    expect(indexHtml).toContain('class="splash-avatar" src="/imcodes-robot-avatar.png"');
+    expect(indexHtml).toContain('<link rel="preload" as="image" href="/imcodes-robot-avatar.png" fetchpriority="high" />');
+    expect(indexHtml).toContain('class="splash-avatar" src="/imcodes-robot-avatar.png" loading="eager" decoding="sync" fetchpriority="high"');
     expect(indexHtml).toMatch(/\.splash-avatar\s*\{[^}]*width:\s*var\(--splash-avatar-size\)/);
     expect(indexHtml).toMatch(/\.splash-avatar\s*\{[^}]*object-fit:\s*contain/);
     expect(indexHtml).toMatch(/\.splash-avatar\s*\{[^}]*drop-shadow\(/);
@@ -18,27 +19,38 @@ describe('startup splash screen contract', () => {
     expect(splashAvatarRule).not.toContain('border-radius: 22.37%');
     expect(splashAvatarRule).not.toMatch(/\bborder:/);
     expect(splashAvatarRule).not.toMatch(/\bbackground:/);
+    expect(splashAvatarRule).not.toMatch(/opacity:\s*0\b/);
     expect(indexHtml).toMatch(/--splash-bg:\s*#0a0e1a/);
     expect(indexHtml).toContain('--splash-logo-width');
     expect(indexHtml).toMatch(/\.splash-logo\s*\{[^}]*width:\s*var\(--splash-logo-width\)/);
     expect(indexHtml).toMatch(/\.splash-top\s*\{[^}]*justify-content:\s*center/);
     expect(indexHtml).toMatch(/\.splash-codes\s*\{[^}]*width:\s*3\.08em/);
-    expect(indexHtml).toMatch(/\.splash-codes\s*\{[^}]*clip-path:\s*inset\(0 100% 0 0\)/);
-    expect(indexHtml).toContain('@keyframes revealCodes');
+    expect(indexHtml).not.toContain('clip-path: inset(0 100% 0 0)');
+    expect(indexHtml).toContain('@keyframes splashEnter');
     expect(indexHtml).not.toContain('@keyframes typeOut');
+    for (const removed of ['glitchIn', 'avatarBoot', 'crownBoot', 'dotAppear', 'revealCodes', 'fadeUp']) {
+      expect(indexHtml).not.toContain(`@keyframes ${removed}`);
+    }
+    const stageMatch = indexHtml.match(/<div class="splash-stage">([\s\S]*?)<div class="splash-beam"><\/div>/);
+    expect(stageMatch?.[1]).toBeTruthy();
+    for (const cls of ['splash-avatar-wrap', 'splash-logo', 'splash-im', 'splash-dot', 'splash-codes', 'splash-sub', 'splash-pro-pill']) {
+      expect(stageMatch![1]).toContain(cls);
+    }
   });
 
-  it('runs the compressed splash animation (<=0.45s reveal) and routes cold mobile vs warm/web exit timing through html-splash', () => {
+  it('runs one unified zero-delay splash entrance (<=0.25s) and routes cold mobile vs warm/web exit timing through html-splash', () => {
     const htmlSplashSource = readFileSync(resolve(__dirname, '../src/html-splash.ts'), 'utf8');
     const appDelegateSource = readFileSync(resolve(__dirname, '../ios/App/App/AppDelegate.swift'), 'utf8');
     const mainActivitySource = readFileSync(resolve(__dirname, '../android/app/src/main/java/com/im/codes/MainActivity.java'), 'utf8');
     const proguardSource = readFileSync(resolve(__dirname, '../android/app/proguard-rules.pro'), 'utf8');
 
-    expect(indexHtml).toMatch(/animation:\s*avatarBoot 0\.16s ease-out 0\.02s forwards/);
-    expect(indexHtml).toMatch(/animation:\s*glitchIn 0\.18s ease-out both/);
-    expect(indexHtml).toMatch(/animation:\s*dotAppear 0\.08s ease-out 0\.14s both/);
-    expect(indexHtml).toMatch(/animation:\s*revealCodes 0\.14s steps\(5, end\) 0\.18s forwards/);
-    expect(indexHtml).toMatch(/animation:\s*fadeUp 0\.14s ease-out 0\.28s forwards/);
+    expect(indexHtml).toMatch(/\.splash-stage\s*\{[^}]*animation:\s*splashEnter 0\.16s ease-out both/);
+    expect(indexHtml).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.splash-stage\s*\{[^}]*animation:\s*none;/);
+    for (const cls of ['splash-avatar', 'splash-pro-crown', 'splash-logo-pro-crown', 'splash-im', 'splash-dot', 'splash-codes', 'splash-sub', 'splash-pro-pill']) {
+      const rule = indexHtml.match(new RegExp(`\\.${cls}\\s*\\{([^}]*)\\}`))?.[1] ?? '';
+      expect(rule, `.${cls} must not hide independently`).not.toMatch(/opacity:\s*0\b/);
+      expect(rule, `.${cls} must not animate independently`).not.toMatch(/\banimation:/);
+    }
     expect(indexHtml).toMatch(/animation:\s*beamSweep 0\.65s/);
     expect(indexHtml).toMatch(/animation:\s*scanDown 1\.1s/);
     expect(indexHtml).toMatch(/transition:\s*opacity 0\.08s ease,\s*visibility 0\.08s ease/);
