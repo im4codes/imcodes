@@ -298,6 +298,9 @@ impl ActiveKvmSession {
         obj.insert("dataChannelsReady".to_string(), json!(dc_ready));
         obj.insert("mediaStarted".to_string(), json!(media_started));
         obj.insert("firstFramePresented".to_string(), json!(first_frame));
+        obj.insert("qualityPreference".to_string(), json!(true));
+        obj.insert("qualityUltra".to_string(), json!(true));
+        obj.insert("qualityFpsUncapped".to_string(), json!(true));
         if !route.is_empty() {
             obj.insert("route".to_string(), json!(route));
         }
@@ -1360,6 +1363,31 @@ async fn inspect_peer_stats(pc: &RTCPeerConnection) -> (u64, u64, bool) {
     (bytes_sent, bytes_received, is_relayed)
 }
 
+fn parse_quality_preference_update(
+    obj: &serde_json::Map<String, Value>,
+) -> (Option<u64>, Option<u32>, Option<u32>) {
+    let max_fps = obj.get("maxFps").and_then(|v| v.as_u64()).map(|f| {
+        if f == 0 {
+            KVM_LIMIT_MAX_FPS
+        } else {
+            f.clamp(KVM_LIMIT_MIN_FPS, KVM_LIMIT_MAX_FPS)
+        }
+    });
+    let max_height = obj
+        .get("maxHeight")
+        .and_then(|v| v.as_u64())
+        .filter(|&h| h > 0)
+        .and_then(|h| u32::try_from(h).ok());
+    let max_bitrate_kbps = obj
+        .get("maxBitrateBps")
+        .and_then(|v| v.as_u64())
+        .filter(|&bps| bps > 0)
+        .map(|bps| {
+            ((bps / 1000) as u32).clamp(KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MAX_BITRATE_KBPS)
+        });
+    (max_fps, max_height, max_bitrate_kbps)
+}
+
 async fn handle_data_channel_message(
     kvm: &Arc<KvmPlugin>,
     sess: &Arc<ActiveKvmSession>,
@@ -1416,23 +1444,8 @@ async fn handle_data_channel_message(
                     }
                 }
                 "set_quality_preference" => {
-                    let max_fps = obj
-                        .get("maxFps")
-                        .and_then(|v| v.as_u64())
-                        .filter(|&f| f > 0)
-                        .map(|f| f.clamp(KVM_LIMIT_MIN_FPS, KVM_LIMIT_MAX_FPS));
-                    let max_height = obj
-                        .get("maxHeight")
-                        .and_then(|v| v.as_u64())
-                        .filter(|&h| h > 0)
-                        .and_then(|h| u32::try_from(h).ok());
-                    let max_bitrate_kbps = obj
-                        .get("maxBitrateBps")
-                        .and_then(|v| v.as_u64())
-                        .map(|bps| {
-                            ((bps / 1000) as u32)
-                                .clamp(KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MAX_BITRATE_KBPS)
-                        });
+                    let (max_fps, max_height, max_bitrate_kbps) =
+                        parse_quality_preference_update(obj);
                     if let Some(fps) = max_fps {
                         sess.requested_fps.store(fps, Ordering::Release);
                     }
@@ -2304,6 +2317,25 @@ mod tests {
         assert!(
             status.get("kvmTargetOs").is_none(),
             "expected kvmTargetOs omitted when uncached, got {status}"
+        );
+        assert_eq!(status["qualityPreference"], json!(true));
+        assert_eq!(status["qualityUltra"], json!(true));
+        assert_eq!(status["qualityFpsUncapped"], json!(true));
+
+        let uncapped = json!({ "maxFps": 0, "maxBitrateBps": 0, "maxHeight": 0 });
+        assert_eq!(
+            parse_quality_preference_update(uncapped.as_object().unwrap()),
+            (Some(KVM_LIMIT_MAX_FPS), None, None)
+        );
+        let capped = json!({ "maxFps": 15, "maxBitrateBps": 4_000_000, "maxHeight": 1080 });
+        assert_eq!(
+            parse_quality_preference_update(capped.as_object().unwrap()),
+            (Some(15), Some(1080), Some(4_000))
+        );
+        let min_nonzero = json!({ "maxFps": 120, "maxBitrateBps": 10_000 });
+        assert_eq!(
+            parse_quality_preference_update(min_nonzero.as_object().unwrap()),
+            (Some(KVM_LIMIT_MAX_FPS), None, Some(KVM_LIMIT_MIN_BITRATE_KBPS))
         );
 
         // 2. Non-H.264 KVM host wrapped in CompositeRemoteDesktopBridge stays silent on RD KVM caps.

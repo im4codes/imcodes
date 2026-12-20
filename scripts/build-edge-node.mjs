@@ -69,6 +69,7 @@ export function buildEncodedRustflagsForTriple(
     repoRoot = REPO_ROOT,
     cargoHome = process.env.CARGO_HOME || join(process.env.HOME || '', '.cargo'),
     existingEncodedRustflags = process.env.CARGO_ENCODED_RUSTFLAGS,
+    armv7TargetRustflags = process.env.CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS,
   } = {},
 ) {
   const flags = [
@@ -84,6 +85,19 @@ export function buildEncodedRustflagsForTriple(
     );
     if (!hasCrtStatic) {
       flags.push('-C', 'target-feature=+crt-static');
+    }
+  }
+  if (triple === edgeTargets.LINUX_ARMV7.rustTriples[0] && armv7TargetRustflags) {
+    // CARGO_ENCODED_RUSTFLAGS overrides CARGO_TARGET_*_RUSTFLAGS in Cargo, so preserve
+    // zig-musl opt-in `-C link-self-contained=no` explicitly when requested via env.
+    const wantsNoSelfContained = String(armv7TargetRustflags).includes('link-self-contained=no');
+    const hasNoSelfContained = flags.some((flag, idx) =>
+      flag === '-Clink-self-contained=no'
+      || flag.includes('link-self-contained=no')
+      || (flag === '-C' && flags[idx + 1] === 'link-self-contained=no'),
+    );
+    if (wantsNoSelfContained && !hasNoSelfContained) {
+      flags.push('-C', 'link-self-contained=no');
     }
   }
   return flags.join('\x1f');

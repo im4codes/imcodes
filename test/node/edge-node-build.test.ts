@@ -159,6 +159,22 @@ describe('build-edge-node Windows static CRT + PE import guard', () => {
     expect(winFlags).toContain('link-arg=/DEBUG');
     expect(winFlags.join(' ')).toContain('-C target-feature=+crt-static');
 
+    const defaultArmv7Flags = buildEncodedRustflagsForTriple('armv7-unknown-linux-musleabihf', {
+      repoRoot: '/repo',
+      cargoHome: '/cargo-home',
+      existingEncodedRustflags: '',
+      armv7TargetRustflags: '',
+    }).split('\x1f');
+    expect(defaultArmv7Flags.join(' ')).not.toContain('link-self-contained=no');
+
+    const zigArmv7Flags = buildEncodedRustflagsForTriple('armv7-unknown-linux-musleabihf', {
+      repoRoot: '/repo',
+      cargoHome: '/cargo-home',
+      existingEncodedRustflags: '',
+      armv7TargetRustflags: '-C link-self-contained=no',
+    }).split('\x1f');
+    expect(zigArmv7Flags.join(' ')).toContain('-C link-self-contained=no');
+
     // Does not duplicate crt-static if user already supplied it
     const dedupWinFlags = buildEncodedRustflagsForTriple('x86_64-pc-windows-msvc', {
       repoRoot: '/repo',

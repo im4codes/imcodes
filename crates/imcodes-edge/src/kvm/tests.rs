@@ -13014,6 +13014,41 @@ async fn kvm_plugin_routes_type_text_via_ui_bridge_with_safe_hid_fallback_and_no
 
     // 9. Explicit `retries: 2` action_batch where bridge type_text times out post-write:
     //    must attempt EXACTLY ONCE and send ZERO HID commands!
+    //    Use an op-aware mock transport so background `probe_target_os` pings from
+    //    `on_authenticated` cannot race with or consume the `type_text` timeout reply.
+    struct OpAwareTimeoutTransport {
+        ops: StdMutex<Vec<String>>,
+    }
+    impl SerialBridgeTransport for OpAwareTimeoutTransport {
+        fn device_label(&self) -> String {
+            "/dev/ttyGS-batch".to_string()
+        }
+        fn roundtrip(
+            &self,
+            request_frame: &[u8],
+            request_id: &str,
+            _timeout: Duration,
+        ) -> Result<BridgeResponse, KvmError> {
+            let line = request_frame.strip_suffix(b"\n").unwrap_or(request_frame);
+            let req: BridgeRequest = decode_frame(line).unwrap();
+            assert_eq!(req.id, request_id);
+            self.ops.lock().unwrap().push(req.op.clone());
+            if req.op == OP_TYPE_TEXT {
+                Err(KvmError::new(
+                    KVM_ERROR_TIMEOUT,
+                    "USB UIA bridge type_text timed out waiting for reply",
+                ))
+            } else {
+                Ok(BridgeResponse::ok_ping_with_caps(
+                    req.id,
+                    "windows",
+                    true,
+                    false,
+                    vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+                ))
+            }
+        }
+    }
     let hid_batch = Arc::new(StdMutex::new(Vec::new()));
     let mut plugin_batch = KvmPlugin::from_driver(Arc::new(RecordingDriver {
         res: KvmProbeResult {
@@ -13024,25 +13059,8 @@ async fn kvm_plugin_routes_type_text_via_ui_bridge_with_safe_hid_fallback_and_no
         },
         hid_cmds: Arc::clone(&hid_batch),
     }));
-    let batch_tx = Arc::new(SeqTransport {
-        replies: StdMutex::new(
-            vec![
-                Ok(BridgeResponse::ok_ping_with_caps(
-                    "ping-1".into(),
-                    "windows",
-                    true,
-                    false,
-                    vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
-                )),
-                Err(KvmError::new(
-                    KVM_ERROR_TIMEOUT,
-                    "USB UIA bridge type_text timed out waiting for reply",
-                )),
-            ]
-            .into(),
-        ),
+    let batch_tx = Arc::new(OpAwareTimeoutTransport {
         ops: StdMutex::new(Vec::new()),
-        on_roundtrip: None,
     });
     plugin_batch.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(
         Arc::clone(&batch_tx) as Arc<dyn SerialBridgeTransport>,

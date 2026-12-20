@@ -39263,10 +39263,25 @@ done
             }
             fn roundtrip(
                 &self,
-                _request_frame: &[u8],
+                request_frame: &[u8],
                 request_id: &str,
                 _timeout: Duration,
             ) -> Result<imcodes_aikvm_bridge::protocol::BridgeResponse, crate::kvm::KvmError> {
+                let line = request_frame.strip_suffix(b"\n").unwrap_or(request_frame);
+                if let Ok(req) =
+                    imcodes_aikvm_bridge::protocol::decode_frame::<
+                        imcodes_aikvm_bridge::protocol::BridgeRequest,
+                    >(line)
+                {
+                    if req.op == imcodes_aikvm_bridge::protocol::OP_PING {
+                        return Ok(imcodes_aikvm_bridge::protocol::BridgeResponse::ok_ping(
+                            request_id.to_string(),
+                            "windows",
+                            true,
+                            false,
+                        ));
+                    }
+                }
                 let idx = self.calls.fetch_add(1, Ordering::AcqRel);
                 let title = self.titles.get(idx).copied().unwrap_or(*self.titles.last().unwrap());
                 Ok(imcodes_aikvm_bridge::protocol::BridgeResponse::ok_tree(

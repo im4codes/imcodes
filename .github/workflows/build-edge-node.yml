@@ -78,7 +78,7 @@ jobs:
         run: |
           ./scripts/ci-apt-hardening.sh
           sudo apt-get update
-          sudo apt-get install -y musl-tools gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          sudo apt-get install -y musl-tools cmake nasm
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust-toolchain
         with:
@@ -147,7 +147,7 @@ jobs:
         run: |
           ./scripts/ci-apt-hardening.sh
           sudo apt-get update
-          sudo apt-get install -y musl-tools gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          sudo apt-get install -y musl-tools cmake nasm
       - name: Setup Azure Artifact Signing
         if: runner.os == 'Windows'
         uses: ./.github/actions/setup-azure-artifact-signing
@@ -191,6 +191,10 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Setup Zig ARMv7 musl toolchain
+        if: matrix.target == 'linux-armv7'
+        shell: bash
+        run: ./scripts/ci-setup-zig-arm-musl.sh
       - name: Resolve build version
         id: ver
         shell: bash
@@ -210,9 +214,6 @@ jobs:
           IMCODES_BUILD_VERSION: ${{ steps.ver.outputs.version }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-          CC_armv7_unknown_linux_musleabihf: arm-linux-gnueabihf-gcc
-          AR_armv7_unknown_linux_musleabihf: arm-linux-gnueabihf-ar
-          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER: arm-linux-gnueabihf-gcc
         run: node scripts/build-edge-node.mjs --target "${{ matrix.target }}" --out-dir dist-node-exe
       - name: Build & sign IM.codes AIKVM Bridge (exe + portable + Inno Setup installer)
         if: matrix.target == 'win-x64'
