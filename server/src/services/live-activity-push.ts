@@ -99,6 +99,8 @@ export interface LiveActivityPushEventInput {
   data?: Record<string, string>;
   tokenNotificationTypeLists?: ReadonlyArray<readonly string[] | null | undefined>;
   attachAlert?: boolean;
+  /** Suppresses `event: "start"` (including post-410 fallback) when interactive iOS APNs already alerts this event. */
+  suppressPushToStart?: boolean;
   liveActivityBridgeOrigin?: boolean;
   liveActivityWaitToken?: string;
 }
@@ -1168,7 +1170,8 @@ async function dispatchLiveActivityForUserSerialized(
   const isPureHandoff = input.reason === 'handoff' && !input.pushEvent;
   const isInternalStateSync = input.reason === 'internal' && !input.pushEvent;
   const isAutonomousSeedOrRotation = isRotationDispatch || isPureHandoff;
-  const allowPushToStart = !isAutonomousSeedOrRotation && !isInternalStateSync;
+  const suppressPushToStart = Boolean(input.pushEvent?.suppressPushToStart);
+  const allowPushToStart = !isAutonomousSeedOrRotation && !isInternalStateSync && !suppressPushToStart;
   const isHandoffSeed = Boolean(input.handoffSeed) || isPureHandoff;
 
   const isCurrentGlobalGeneration = (): boolean => myGlobalEpoch === liveActivityGlobalEpoch;
@@ -1619,11 +1622,13 @@ async function dispatchLiveActivityForUserSerialized(
     return {
       dispatched: 0,
       alertDelivered: false,
-      skipped: isInternalStateSync
-        ? 'internal_no_update_token'
-        : isPureHandoff
-          ? 'handoff_no_update_token'
-          : 'rotation_no_update_token',
+      skipped: suppressPushToStart
+        ? 'interactive_apns_no_update_token'
+        : isInternalStateSync
+          ? 'internal_no_update_token'
+          : isPureHandoff
+            ? 'handoff_no_update_token'
+            : 'rotation_no_update_token',
     };
   }
 

@@ -6020,8 +6020,9 @@ describe('Live Activity remote push & registration', () => {
       { status: 200 }, // 1. Central /api/push/relay -> sendApns for relayed ask.question
       { status: 200 }, // 2a. Reply-only ask.question: silent LA update
       { status: 200 }, // 2b. Reply-only ask.question: regular iOS APNs (IMCODES_ASK_QUESTION_REPLY)
-      { status: 200 }, // 3a. push_to_start + iOS token: LA start w/ synthetic alert
-      { status: 200 }, // 3b. push_to_start + iOS token: regular iOS APNs (IMCODES_ASK_QUESTION)
+      { status: 200 }, // 3.  push_to_start + iOS token: ONLY regular iOS APNs (IMCODES_ASK_QUESTION), NO LA start!
+      { status: 410, body: '{"reason":"Unregistered"}' }, // 3b-1. stale update token returns 410 (no push_to_start fallback!)
+      { status: 200 }, // 3b-2. regular iOS APNs (IMCODES_ASK_QUESTION)
       { status: 200 }, // 4. LA-only user (0 regular iOS tokens): LA update w/ alert
       { status: 200 }, // 5. Android-only token + LA token: LA update w/ alert
     ]);
@@ -6139,7 +6140,7 @@ describe('Live Activity remote push & registration', () => {
       expect((http2Calls[2]!.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
       expect(typeof http2Calls[2]!.body.replyAuth).toBe('string');
 
-      // 3. push_to_start-only LA token + regular iOS token on locked ask.question -> LA start sends synthetic alert AND interactive iOS APNs STILL fires
+      // 3. push_to_start-only LA token + regular iOS token on locked ask.question -> suppresses LA start, sends ONLY interactive iOS APNs
       listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
         tasks: [],
         brains: [{ serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_proj_brain', projectName: 'App', label: 'Brain', state: 'running', agentType: 'claude-code-sdk' }],
@@ -6185,12 +6186,72 @@ describe('Live Activity remote push & registration', () => {
         },
       }, centralEnv);
 
-      expect(http2Calls).toHaveLength(5);
-      expect(http2Calls[3]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[3]!.body.aps as { event?: string; alert?: { body?: string } }).event).toBe('start');
-      expect((http2Calls[3]!.body.aps as { alert?: { body?: string } }).alert?.body).not.toBe('Deploy now?\n推荐: Yes');
-      expect(http2Calls[4]!.headers['apns-push-type']).toBe('alert');
-      expect((http2Calls[4]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
+      expect(http2Calls).toHaveLength(4);
+      expect(http2Calls[3]!.headers['apns-push-type']).toBe('alert');
+      expect((http2Calls[3]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
+
+      // 3b. All update tokens return 410 + push_to_start token present + regular iOS token on locked ask.question ->
+      //     silent update attempted (deleted on 410), NO push_to_start fallback alert, interactive iOS APNs STILL fires!
+      mockDb.execute.mockClear();
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: '1'.repeat(64),
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([
+          {
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            token: VALID_TOKEN_64,
+            token_kind: 'update',
+            bundle_id: 'com.im.codes',
+            locale: 'en',
+          },
+          {
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            token: VALID_TOKEN_160,
+            token_kind: 'push_to_start',
+            bundle_id: 'com.im.codes',
+            locale: 'en',
+          },
+        ])
+        .mockResolvedValueOnce([{ badge_count: 8 }]);
+
+      await dispatchPush({
+        userId: 'user-pts-410-ask-lock',
+        serverId: 'srv-1',
+        title: 'Mac Studio · Brain',
+        body: 'Confirm after 410?\n推荐: Yes',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          interactive: '1',
+          toolUseId: 'toolu_pts_410_1',
+          recommendedAnswer: 'Yes',
+          recommendedLabel: 'Yes',
+        },
+      }, centralEnv);
+
+      expect(http2Calls).toHaveLength(6);
+      expect(http2Calls[4]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[4]!.body.aps as Record<string, unknown>).event).toBe('update');
+      expect((http2Calls[4]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2',
+        ['user-pts-410-ask-lock', VALID_TOKEN_64],
+      );
+      expect(http2Calls[5]!.headers['apns-push-type']).toBe('alert');
+      expect((http2Calls[5]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
 
       // 4. Live-Activity-only user (0 regular iOS tokens) still gets aps.alert on ask.question
       mockDb.query
@@ -6227,9 +6288,9 @@ describe('Live Activity remote push & registration', () => {
         },
       }, centralEnv);
 
-      expect(http2Calls).toHaveLength(6);
-      expect(http2Calls[5]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[5]!.body.aps as Record<string, unknown>).alert).toEqual({
+      expect(http2Calls).toHaveLength(7);
+      expect(http2Calls[6]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[6]!.body.aps as Record<string, unknown>).alert).toEqual({
         title: 'Mac Studio · Brain',
         body: 'Confirm?',
         sound: 'default',
@@ -6255,7 +6316,7 @@ describe('Live Activity remote push & registration', () => {
           bundle_id: 'com.im.codes',
           locale: 'en',
         }])
-        .mockResolvedValueOnce([{ badge_count: 8 }]);
+        .mockResolvedValueOnce([{ badge_count: 9 }]);
 
       await dispatchPush({
         userId: 'user-android-plus-la',
@@ -6271,13 +6332,167 @@ describe('Live Activity remote push & registration', () => {
         },
       }, centralEnv);
 
-      expect(http2Calls).toHaveLength(7);
-      expect(http2Calls[6]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[6]!.body.aps as Record<string, unknown>).alert).toEqual({
+      expect(http2Calls).toHaveLength(8);
+      expect(http2Calls[7]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[7]!.body.aps as Record<string, unknown>).alert).toEqual({
         title: 'Mac Studio · Brain',
         body: 'Confirm android+la?',
         sound: 'default',
       });
+
+      // 6. JPush-only credentials (no APNs credentials): relays silent LA update AND interactive iOS ask.question via same relay while delivering Android JPush locally
+      relayedBodies.length = 0;
+      fetchSpy.mockClear();
+      const jpushOnlyEnv = {
+        DB: mockDb as unknown as Database,
+        JWT_SIGNING_KEY: 'jpush-host-jwt-secret',
+        SERVER_URL: 'https://jpush-host.example.com',
+        PUSH_RELAY_URL: 'https://relay.example.com',
+        JPUSH_APP_KEY: 'jpush-app-key',
+        JPUSH_MASTER_SECRET: 'jpush-master-secret',
+      } as any;
+      mockDb.query
+        .mockResolvedValueOnce([
+          {
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            has_live_activity_tokens: true,
+            token: '2'.repeat(64),
+            platform: PUSH_PLATFORM_IOS,
+            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          },
+          {
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            has_live_activity_tokens: true,
+            token: 'android-jpush-local-tok',
+            platform: PUSH_PLATFORM_ANDROID_JPUSH,
+            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          },
+        ])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }])
+        .mockResolvedValueOnce([{ badge_count: 10 }]);
+
+      await dispatchPush({
+        userId: 'user-jpush-no-apns',
+        serverId: 'srv-1',
+        title: 'CN · Brain',
+        body: 'Confirm restart?\n推荐: Yes',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          interactive: '1',
+          toolUseId: 'toolu_jpush_no_apns_1',
+          recommendedAnswer: 'Yes',
+          recommendedLabel: 'Yes',
+        },
+      }, jpushOnlyEnv);
+
+      expect(relayedBodies).toHaveLength(2);
+      const jpushLaRelay = relayedBodies.find((b) => b.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY)!;
+      const jpushIosRelay = relayedBodies.find((b) => b.platform === PUSH_PLATFORM_IOS)!;
+      const jpushLaAps = (jpushLaRelay.liveActivityPayload as Record<string, unknown>).aps as Record<string, unknown>;
+      expect(jpushLaAps.alert).toBeUndefined();
+      expect((jpushLaAps['content-state'] as Record<string, unknown>).waitingCount).toBe(1);
+      expect((jpushLaAps['content-state'] as Record<string, unknown>).urgentPrompt).toBe('Confirm restart? 推荐: Yes');
+      expect((jpushIosRelay.data as Record<string, string>).recommendedAnswer).toBe('Yes');
+      expect(typeof (jpushIosRelay.data as Record<string, string>).replyAuth).toBe('string');
+      expect(fetchSpy.mock.calls.some(([input]) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        return u.includes('jpush');
+      })).toBe(true);
+
+      // 7. FCM-only credentials (no APNs credentials): relays silent LA update AND interactive iOS ask.question via same relay while delivering Android FCM locally
+      const { exportPKCS8, generateKeyPair } = await import('jose');
+      const { resetFcmAuthCacheForTesting } = await import('../src/routes/push.js');
+      resetFcmAuthCacheForTesting();
+      const rsaPair = await generateKeyPair('RS256', { extractable: true });
+      const fcmPrivateKey = await exportPKCS8(rsaPair.privateKey);
+      relayedBodies.length = 0;
+      fetchSpy.mockClear();
+      const fcmOnlyEnv = {
+        DB: mockDb as unknown as Database,
+        JWT_SIGNING_KEY: 'fcm-host-jwt-secret',
+        SERVER_URL: 'https://fcm-host.example.com',
+        PUSH_RELAY_URL: 'https://relay.example.com',
+        FCM_SERVICE_ACCOUNT_JSON: JSON.stringify({
+          project_id: 'imcodes-test',
+          client_email: 'firebase-adminsdk@example.iam.gserviceaccount.com',
+          private_key: fcmPrivateKey,
+        }),
+        FCM_PROJECT_ID: 'imcodes-test',
+      } as any;
+      mockDb.query
+        .mockResolvedValueOnce([
+          {
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            has_live_activity_tokens: true,
+            token: '3'.repeat(64),
+            platform: PUSH_PLATFORM_IOS,
+            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          },
+          {
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            has_live_activity_tokens: true,
+            token: 'android-fcm-local-tok',
+            platform: PUSH_PLATFORM_ANDROID_FCM,
+            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          },
+        ])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }])
+        .mockResolvedValueOnce([{ badge_count: 11 }]);
+
+      await dispatchPush({
+        userId: 'user-fcm-no-apns',
+        serverId: 'srv-1',
+        title: 'Global · Brain',
+        body: 'Confirm deploy?\n推荐: Yes',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          interactive: '1',
+          toolUseId: 'toolu_fcm_no_apns_1',
+          recommendedAnswer: 'Yes',
+          recommendedLabel: 'Yes',
+        },
+      }, fcmOnlyEnv);
+
+      expect(relayedBodies).toHaveLength(2);
+      const fcmLaRelay = relayedBodies.find((b) => b.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY)!;
+      const fcmIosRelay = relayedBodies.find((b) => b.platform === PUSH_PLATFORM_IOS)!;
+      expect(((fcmLaRelay.liveActivityPayload as Record<string, unknown>).aps as Record<string, unknown>).alert).toBeUndefined();
+      expect((fcmIosRelay.data as Record<string, string>).recommendedAnswer).toBe('Yes');
+      expect(typeof (fcmIosRelay.data as Record<string, string>).replyAuth).toBe('string');
+      expect(fetchSpy.mock.calls.some(([input]) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        return u.includes('fcm.googleapis.com/v1/projects/imcodes-test/messages:send');
+      })).toBe(true);
     } finally {
       desktopSpy.mockRestore();
       fetchSpy.mockRestore();

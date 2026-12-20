@@ -1305,8 +1305,30 @@ export async function dispatchPush(
     effectivePayload = { ...payload, data: nextData };
   }
 
+  const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
+  const hasFcm = !!env.FCM_SERVICE_ACCOUNT_JSON?.trim();
+  const hasJpush = !!(env.JPUSH_APP_KEY && env.JPUSH_MASTER_SECRET);
+  // Self-hosted server detection: no push credentials of any kind configured
+  // → this is a self-hosted instance, relay everything through the central
+  // server (app.im.codes by default) which holds all credentials.
+  const isSelfHosted = !hasApns && !hasFcm && !hasJpush;
+  const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
+  const relayUrl = isSelfHosted ? (configuredRelayUrl || 'https://app.im.codes') : null;
+  const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
   const isAskQuestion = effectivePayload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION;
-  const hasIosTokenPush = wantsTokenMobile && matchingTokens.some((t) => t.platform === PUSH_PLATFORM_IOS);
+  const iosRelayUrl = !hasApns
+    ? (relayUrl ?? (isAskQuestion && wantsLiveActivity ? (configuredRelayUrl || 'https://app.im.codes') : null))
+    : null;
+  const canDispatchIosTokenPush = hasApns || Boolean(iosRelayUrl);
+  const hasIosTokenPush = wantsTokenMobile
+    && canDispatchIosTokenPush
+    && matchingTokens.some((t) => t.platform === PUSH_PLATFORM_IOS);
+  // ActivityKit Live Activity pushes (`apns-push-type: liveactivity`) cannot carry
+  // `aps.category = IMCODES_ASK_QUESTION*` or invoke Notification Content Extension /
+  // Watch interactive actions. When a deliverable regular iOS APNs push exists (direct or
+  // via the same central relay Live Activity uses), keep Live Activity updated silently
+  // (`attachAlert: false`, `suppressPushToStart: true`) and never suppress interactive APNs.
+  const keepInteractiveIosPush = isAskQuestion && hasIosTokenPush;
   let suppressIosTokenPush = false;
   if (wantsLiveActivity) {
     const tokenNotificationTypeLists = [effectiveGlobalTypes];
@@ -1315,12 +1337,6 @@ export async function dispatchPush(
       tokenNotificationTypeLists,
       effectivePayload,
     );
-    // ActivityKit Live Activity pushes (`apns-push-type: liveactivity`) cannot carry
-    // `aps.category = IMCODES_ASK_QUESTION*` or invoke Notification Content Extension /
-    // Watch interactive actions. When regular iOS APNs token(s) will be dispatched for an
-    // `ask.question`, keep Live Activity updated silently (`attachAlert: false`) and never
-    // suppress the interactive iOS APNs push (whether locked/background or foreground).
-    const keepInteractiveIosPush = isAskQuestion && hasIosTokenPush;
     const laAttachAlert = alertAllowed && Boolean(effectivePayload.title?.trim()) && !keepInteractiveIosPush;
     const laResult = await dispatchLiveActivityForPushEvent(
       db,
@@ -1334,6 +1350,7 @@ export async function dispatchPush(
         data: effectivePayload.data,
         tokenNotificationTypeLists,
         attachAlert: laAttachAlert,
+        ...(keepInteractiveIosPush ? { suppressPushToStart: true } : {}),
         ...(effectivePayload.liveActivityBridgeOrigin ? { liveActivityBridgeOrigin: true } : {}),
         ...(effectivePayload.liveActivityWaitToken ? { liveActivityWaitToken: effectivePayload.liveActivityWaitToken } : {}),
       },
@@ -1394,17 +1411,6 @@ export async function dispatchPush(
 
   if (!wantsTokenMobile || tokensToDispatch.length === 0) return;
 
-  const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
-  const hasFcm = !!env.FCM_SERVICE_ACCOUNT_JSON?.trim();
-  const hasJpush = !!(env.JPUSH_APP_KEY && env.JPUSH_MASTER_SECRET);
-  // Self-hosted server detection: no push credentials of any kind configured
-  // → this is a self-hosted instance, relay everything through the central
-  // server (app.im.codes by default) which holds all credentials.
-  const isSelfHosted = !hasApns && !hasFcm && !hasJpush;
-  const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
-  const relayUrl = isSelfHosted ? (configuredRelayUrl || 'https://app.im.codes') : null;
-  const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
-
   for (const { token, platform } of tokensToDispatch) {
     try {
       if (relayUrl) {
@@ -1412,6 +1418,11 @@ export async function dispatchPush(
         await relayPush(relayUrl, token, platform, effectivePayload, relayClientSecret);
       } else if (platform === PUSH_PLATFORM_IOS && hasApns) {
         await sendApns(token, effectivePayload, env);
+      } else if (platform === PUSH_PLATFORM_IOS && iosRelayUrl) {
+        // Android credentials are configured locally without APNs credentials: relay
+        // interactive ask.question iOS pushes through the same relay Live Activity uses
+        // while keeping Android delivery local.
+        await relayPush(iosRelayUrl, token, platform, effectivePayload, relayClientSecret);
       } else if (platform === PUSH_PLATFORM_ANDROID_FCM && hasFcm) {
         await sendFcm(token, effectivePayload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
       } else if (platform === PUSH_PLATFORM_ANDROID_JPUSH && hasJpush) {
