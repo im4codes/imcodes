@@ -1,4 +1,4 @@
-import { ASK_ANSWER_COMMAND } from '../../../shared/ask-answer.js';
+import { ASK_ANSWER_COMMAND, ASK_CANCEL_COMMAND } from '../../../shared/ask-answer.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import { SHARE_BROWSER_COMMANDS } from '../../../shared/tab-sharing.js';
 import { TRANSPORT_MSG } from '../../../shared/transport-events.js';
@@ -29,6 +29,7 @@ const PRIORITY_TYPES: ReadonlySet<string> = new Set([
   TRANSPORT_MSG.APPROVAL_RESPONSE,
   SHARE_BROWSER_COMMANDS.CHAT_APPROVAL_RESPONSE,
   ASK_ANSWER_COMMAND,
+  ASK_CANCEL_COMMAND,
 ]);
 
 const INPUT_TYPES: ReadonlySet<string> = new Set([

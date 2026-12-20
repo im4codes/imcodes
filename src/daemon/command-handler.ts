@@ -220,7 +220,11 @@ import {
   ASK_ANSWER_COMMAND,
   ASK_ANSWER_DELIVERY,
   ASK_ANSWER_IN_PROGRESS_FIELD,
+  ASK_CANCEL_COMMAND,
+  ASK_CANCEL_OUTCOMES,
+  ASK_CANCEL_OUTCOME_FIELD,
   type AskAnswerDelivery,
+  type AskCancelOutcome,
 } from '../../shared/ask-answer.js';
 import { isCodexAsyncQuestionId } from '../../shared/codex-user-input.js';
 import {
@@ -3247,6 +3251,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     }
     case ASK_ANSWER_COMMAND:
       void handleAskAnswer(cmd, serverLink);
+      break;
+    case ASK_CANCEL_COMMAND:
+      void handleAskCancel(cmd, serverLink);
       break;
     case 'discussion.start':
       void handleDiscussionStart(cmd, serverLink);
@@ -10957,6 +10964,49 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   } catch (err) {
     logger.warn({ err, sessionName, commandId, toolUseId }, 'ask.answer: delivery failed');
     fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED);
+  }
+}
+
+async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const sessionName = resolveSessionCommandName(cmd);
+  const commandId = typeof cmd.commandId === 'string' && cmd.commandId.trim() ? cmd.commandId.trim() : undefined;
+  const toolUseId = typeof cmd.toolUseId === 'string' && cmd.toolUseId.trim() ? cmd.toolUseId.trim() : undefined;
+  const eventId = typeof cmd.eventId === 'string' && cmd.eventId.trim() ? cmd.eventId.trim() : undefined;
+  if (!sessionName) {
+    logger.warn({ commandId }, 'ask.cancel: missing sessionName');
+    return;
+  }
+
+  const ackOutcome = (outcome: AskCancelOutcome): void => {
+    if (!commandId) return;
+    emitCommandAckReliable(serverLink, {
+      commandId,
+      sessionName,
+      status: 'accepted',
+      [ASK_CANCEL_OUTCOME_FIELD]: outcome,
+      ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+      ...(eventId ? { askQuestionEventId: eventId } : {}),
+    });
+  };
+
+  const runtime = getTransportRuntime(sessionName);
+  if (!runtime) {
+    ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+    return;
+  }
+
+  try {
+    const latestQuestionKey = askAnswerLedger.getLatestQuestion(sessionName);
+    const outcome = await runtime.cancelPendingAskQuestion({
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(latestQuestionKey ? { latestQuestionKey } : {}),
+    });
+    logger.info({ sessionName, commandId, toolUseId, eventId, outcome }, 'ask.cancel handled');
+    ackOutcome(outcome);
+  } catch (err) {
+    logger.warn({ err, sessionName, commandId, toolUseId, eventId }, 'ask.cancel: failed');
+    ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
   }
 }
 

@@ -5,7 +5,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID } from '../../shared/ack-protocol.js';
-import { ASK_ANSWER_ACK_ERRORS, ASK_ANSWER_COMMAND, ASK_ANSWER_DELIVERY } from '../../shared/ask-answer.js';
+import {
+  ASK_ANSWER_ACK_ERRORS,
+  ASK_ANSWER_COMMAND,
+  ASK_ANSWER_DELIVERY,
+  ASK_CANCEL_COMMAND,
+  ASK_CANCEL_OUTCOMES,
+  ASK_CANCEL_OUTCOME_FIELD,
+} from '../../shared/ask-answer.js';
 import { DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
 import { SESSION_MODEL_CONTROL_ERROR } from '../../shared/session-model-control.js';
 import { TRANSPORT_SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
@@ -1873,6 +1880,50 @@ describe('handleWebCommand transport queue behavior', () => {
       expect(ackCalls('ans-empty')).toEqual([expect.objectContaining({
         status: 'error',
         error: ASK_ANSWER_ACK_ERRORS.EMPTY_ANSWER,
+      })]);
+    });
+
+    it('dispatches ask.cancel with latestQuestionKey from askAnswerLedger and handles missing/process sessions safely', async () => {
+      const cancelPendingAskQuestion = vi.fn(async () => ASK_CANCEL_OUTCOMES.CANCELLED);
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: vi.fn(() => 'sent'),
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion,
+      });
+
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_cancel_1',
+        eventId: 'evt_cancel_1',
+        commandId: 'cmd-cancel-1',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(cancelPendingAskQuestion).toHaveBeenCalledWith({
+        toolUseId: 'toolu_cancel_1',
+        eventId: 'evt_cancel_1',
+      });
+      expect(ackCalls('cmd-cancel-1')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+        askToolUseId: 'toolu_cancel_1',
+        askQuestionEventId: 'evt_cancel_1',
+      })]);
+
+      // Process/missing session returns safe no_pending without crashing.
+      getTransportRuntimeMock.mockReturnValue(undefined);
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_tmux_shell',
+        toolUseId: 'toolu_tmux',
+        commandId: 'cmd-cancel-tmux',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-cancel-tmux')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
       })]);
     });
 

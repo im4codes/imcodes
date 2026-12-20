@@ -14,7 +14,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { ASK_ANSWER_ACK_ERRORS } from '../../shared/ask-answer.js';
+import { ASK_ANSWER_ACK_ERRORS, resolveAskQuestionKey } from '../../shared/ask-answer.js';
 
 export interface AskAnswerOutcome {
   status: 'accepted' | 'error';
@@ -63,10 +63,7 @@ export class AskAnswerLedger {
   private readonly latestQuestionBySession = new Map<string, string>();
 
   static resolveQuestionKey(toolUseId?: string, eventId?: string): string | undefined {
-    const tid = typeof toolUseId === 'string' ? toolUseId.trim() : '';
-    if (tid) return tid;
-    const eid = typeof eventId === 'string' ? eventId.trim() : '';
-    return eid ? `event:${eid}` : undefined;
+    return resolveAskQuestionKey(toolUseId, eventId);
   }
 
   private static questionKey(sessionName: string, toolUseId: string): string {

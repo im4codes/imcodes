@@ -13,6 +13,7 @@ import {
   ASK_ANSWER_RESOLVED_MSG,
   ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
   ASK_ANSWER_RESOLVED_SYNC_MSG,
+  ASK_CANCEL_COMMAND,
 } from '@shared/ask-answer.js';
 import { isCompletedNativeAskToolResultPayload } from '@shared/ask-question-normalize.js';
 import type { GlobalTaskBrainSummary } from '../../shared/global-task-mode.js';
@@ -80,6 +81,7 @@ const {
     requestAskResolvedSnapshot: ReturnType<typeof vi.fn>;
     setPendingAskAnswerEventId: ReturnType<typeof vi.fn>;
     askAnswer: ReturnType<typeof vi.fn>;
+    sendAskCancel: ReturnType<typeof vi.fn>;
     getExplicitAccountUserId: () => string | null | undefined;
     onMessage: ReturnType<typeof vi.fn>;
     emitMessage: (msg: Record<string, unknown>) => void;
@@ -109,6 +111,8 @@ const {
     current: null as {
       closedQuestions: ReadonlyMap<string, string> | undefined;
       submittedAnswers?: ReadonlyMap<string, string>;
+      dismiss?: (sessionName: string, toolUseId: string, eventId: string) => void;
+      dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
     } | null,
   },
 }));
@@ -298,6 +302,7 @@ vi.mock('../src/ws-client.js', () => ({
     discussionList = vi.fn();
     discussionStop = vi.fn();
     askAnswer = vi.fn(() => ({ ok: true, commandId: 'cmd-local-1' }));
+    sendAskCancel = vi.fn(() => true);
     sendSessionMessage = vi.fn();
     repoDetect = vi.fn();
     resumeConnection = vi.fn();
@@ -412,7 +417,12 @@ vi.mock('../src/components/SessionPane.js', () => ({
   SessionPane: () => {
     const ctx = useContext(AskQuestionDismissContext);
     dismissCtxRef.current = ctx
-      ? { closedQuestions: ctx.closedQuestions, submittedAnswers: ctx.submittedAnswers }
+      ? {
+          closedQuestions: ctx.closedQuestions,
+          submittedAnswers: ctx.submittedAnswers,
+          dismiss: ctx.dismiss,
+          dismissInline: ctx.dismissInline,
+        }
       : null;
     return <div data-testid="session-pane" />;
   },
@@ -438,10 +448,11 @@ vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => {
       pendingItems?: Array<{
         pending: { sessionName: string; toolUseId: string; eventId?: string };
         onSubmit: (a: string) => void;
+        onDismiss?: () => void;
       }>;
     }) => (
       <div data-testid="ask-dialog-host">
-        {(pendingItems ?? []).map(({ pending: p, onSubmit }) => (
+        {(pendingItems ?? []).map(({ pending: p, onSubmit, onDismiss }) => (
           <div
             key={`${p.sessionName}:${p.toolUseId}:${p.eventId ?? ''}`}
             data-testid={`ask-card-${p.toolUseId || p.eventId}`}
@@ -452,6 +463,13 @@ vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => {
               onClick={() => onSubmit('Pick A')}
             >
               Answer
+            </button>
+            <button
+              type="button"
+              data-testid={`dismiss-btn-${p.toolUseId || p.eventId}`}
+              onClick={() => onDismiss?.()}
+            >
+              Dismiss
             </button>
           </div>
         ))}
@@ -1062,6 +1080,61 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
       expect(dismissCtxRef.current?.submittedAnswers?.get(winKey)).toBe('Opt A');
     });
   });
+  it('App sends sendAskCancel ONLY on inline cancel (dismissInline), never on AskQuestionDialog close/dismiss', async () => {
+    render(<App />);
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-a')).toBe(true), { timeout: 5000 });
+    const ws = wsInstances.filter((w) => w.serverId === 'srv-a').at(-1)!;
+
+    act(() => {
+      ws.emitMessage({
+        type: 'session_list',
+        sessions: [
+          {
+            name: 'deck_a_brain',
+            project: 'Alpha',
+            role: 'brain',
+            agentType: 'claude-code-sdk',
+            state: 'running',
+          },
+          {
+            name: 'deck_b_brain',
+            project: 'Beta',
+            role: 'brain',
+            agentType: 'claude-code-sdk',
+            state: 'running',
+          },
+        ],
+      });
+      ws.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-dlg-1',
+          sessionId: 'deck_b_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: 'tu-dlg-1',
+            questions: [{ question: 'Pick?', options: [{ label: 'A' }] }],
+          },
+        },
+      });
+    });
+
+    await waitFor(() => expect(screen.getByTestId('dismiss-btn-tu-dlg-1')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('dismiss-btn-tu-dlg-1'));
+    expect(ws.sendAskCancel).not.toHaveBeenCalled();
+
+    // Explicit inline cancel (dismissInline) MUST call sendAskCancel with exact identity.
+    expect(typeof dismissCtxRef.current?.dismissInline).toBe('function');
+    act(() => {
+      dismissCtxRef.current!.dismissInline!('deck_main_brain', 'tu-inl-1', 'evt-inl-1');
+    });
+    expect(ws.sendAskCancel).toHaveBeenCalledTimes(1);
+    expect(ws.sendAskCancel).toHaveBeenCalledWith('deck_main_brain', {
+      toolUseId: 'tu-inl-1',
+      eventId: 'evt-inl-1',
+    });
+  });
 });
 
 describe('find-pending-question & WsClient cross-device helpers', () => {
@@ -1184,5 +1257,33 @@ describe('find-pending-question & WsClient cross-device helpers', () => {
     });
     expect(sentFrames[1]?.toolUseId).toBeUndefined();
     expect(sentFrames[2]).toEqual({ type: ASK_ANSWER_RESOLVED_SYNC_MSG });
+  });
+
+  it('real WsClient.sendAskCancel sends ASK_CANCEL_COMMAND urgently and safely returns false without identity or when disconnected', async () => {
+    const { WsClient } = await vi.importActual<typeof import('../src/ws-client.js')>('../src/ws-client.js');
+    const client = new WsClient('https://example.test', 'srv-1');
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const fakeWs = {
+      readyState: 1,
+      send: (raw: string) => sentFrames.push(JSON.parse(raw) as Record<string, unknown>),
+    };
+    const anyClient = client as unknown as { _connected: boolean; ws: typeof fakeWs };
+    anyClient._connected = true;
+    anyClient.ws = fakeWs;
+
+    expect(client.sendAskCancel('deck_a', { toolUseId: 'tu-1', eventId: 'evt-1' })).toBe(true);
+    expect(sentFrames).toHaveLength(1);
+    expect(sentFrames[0]).toMatchObject({
+      type: ASK_CANCEL_COMMAND,
+      sessionName: 'deck_a',
+      toolUseId: 'tu-1',
+      eventId: 'evt-1',
+    });
+    expect(typeof sentFrames[0]?.commandId).toBe('string');
+
+    // Missing identity or disconnected socket fails safely without throwing.
+    expect(client.sendAskCancel('deck_a', {})).toBe(false);
+    anyClient.ws = { readyState: 3, send: () => { throw new Error('closed'); } };
+    expect(client.sendAskCancel('deck_a', { toolUseId: 'tu-2' })).toBe(false);
   });
 });

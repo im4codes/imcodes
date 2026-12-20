@@ -8,6 +8,9 @@ import {
   ASK_ANSWER_RESOLVED_MSG,
   ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
   ASK_ANSWER_RESOLVED_SYNC_MSG,
+  ASK_CANCEL_COMMAND,
+  ASK_CANCEL_OUTCOMES,
+  ASK_CANCEL_OUTCOME_FIELD,
   type AskAnswerResolvedItem,
 } from '../../shared/ask-answer.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
@@ -631,5 +634,74 @@ describe('WsBridge cross-device ask.question resolution sync', () => {
     expect(deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG && m.sessionName === 'deck_s2_single')).toEqual([
       expect.objectContaining({ sessionName: 'deck_s2_single', eventId: 'evt-single-open', answer: 'OK' }),
     ]);
+  });
+
+  it('forwards owner ASK_CANCEL_COMMAND on the priority path and broadcasts dismissed ONLY when askCancelOutcome is cancelled', async () => {
+    const { bridge, daemonWs, db } = await setupAuthenticatedBridge('srv-ask-cancel');
+    const deviceA = new MockWs();
+    const deviceB = new MockWs();
+    bridge.handleBrowserConnection(deviceA as never, 'user-1', db as never, false);
+    bridge.handleBrowserConnection(deviceB as never, 'user-1', db as never, true);
+
+    // 1. Cancelled outcome broadcasts disposition: 'dismissed' (never 'answered').
+    deviceA.emit('message', JSON.stringify({
+      type: ASK_CANCEL_COMMAND,
+      sessionName: 'deck_main_brain',
+      toolUseId: 'toolu_cancel_ok',
+      eventId: 'evt_cancel_ok',
+      commandId: 'cmd-cancel-ok',
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(daemonWs.parsedMessages()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_main_brain',
+        toolUseId: 'toolu_cancel_ok',
+        eventId: 'evt_cancel_ok',
+        commandId: 'cmd-cancel-ok',
+      }),
+    ]));
+
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-cancel-ok',
+      session: 'deck_main_brain',
+      status: 'accepted',
+      [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      askToolUseId: 'toolu_cancel_ok',
+      askQuestionEventId: 'evt_cancel_ok',
+    }));
+
+    expect(deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toEqual([
+      expect.objectContaining({
+        sessionName: 'deck_main_brain',
+        toolUseId: 'toolu_cancel_ok',
+        eventId: 'evt_cancel_ok',
+        disposition: 'dismissed',
+      }),
+    ]);
+
+    // 2. mismatch and no_pending outcomes MUST NOT broadcast ASK_ANSWER_RESOLVED_MSG.
+    for (const [cid, tid, outcome] of [
+      ['cmd-cancel-mismatch', 'toolu_stale', ASK_CANCEL_OUTCOMES.MISMATCH],
+      ['cmd-cancel-none', 'toolu_gone', ASK_CANCEL_OUTCOMES.NO_PENDING],
+    ] as const) {
+      deviceA.emit('message', JSON.stringify({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_main_brain',
+        toolUseId: tid,
+        commandId: cid,
+      }));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      daemonWs.emit('message', JSON.stringify({
+        type: 'command.ack',
+        commandId: cid,
+        session: 'deck_main_brain',
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: outcome,
+        askToolUseId: tid,
+      }));
+    }
+    expect(deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(1);
   });
 });

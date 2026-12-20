@@ -96,6 +96,7 @@ import {
   ASK_ANSWER_RESOLVED_MSG,
   ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
   ASK_ANSWER_RESOLVED_SYNC_MSG,
+  ASK_CANCEL_COMMAND,
   type AskAnswerResolvedItem,
 } from '@shared/ask-answer.js';
 import {
@@ -2031,6 +2032,25 @@ export class WsClient {
       return { ok: false, reason: tooLarge ? 'too_large' : 'not_connected' };
     }
     return { ok: true, ...(commandId ? { commandId } : {}) };
+  }
+
+  sendAskCancel(sessionName: string, opts: { toolUseId?: string; eventId?: string } = {}): boolean {
+    const toolUseId = typeof opts.toolUseId === 'string' ? opts.toolUseId.trim() : '';
+    const eventId = typeof opts.eventId === 'string' ? opts.eventId.trim() : '';
+    if (!sessionName || (!toolUseId && !eventId)) return false;
+    const commandId = crypto.randomUUID();
+    try {
+      this.sendUrgent({
+        type: ASK_CANCEL_COMMAND,
+        sessionName,
+        ...(toolUseId ? { toolUseId } : {}),
+        ...(eventId ? { eventId } : {}),
+        commandId,
+      });
+    } catch {
+      return false;
+    }
+    return true;
   }
 
   // ── Discussion commands ────────────────────────────────────────────────────

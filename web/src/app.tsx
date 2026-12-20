@@ -13117,6 +13117,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     },
     dismissInline: (sessionName: string, toolUseId: string, eventId: string) => {
       if (selectedServerIdRef.current === selectedServerId) {
+        const trimmedToolUseId = toolUseId.trim();
+        const trimmedEventId = eventId.trim();
+        if (hasPendingQuestionIdentity(trimmedToolUseId, trimmedEventId || undefined)) {
+          wsRef.current?.sendAskCancel(sessionName, {
+            ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
+            ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
+          });
+        }
         dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'inline_dismissed');
       }
     },

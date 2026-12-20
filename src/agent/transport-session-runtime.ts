@@ -1,4 +1,9 @@
 import { SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
+import {
+  ASK_CANCEL_OUTCOMES,
+  resolveAskQuestionKey,
+  type AskCancelOutcome,
+} from '../../shared/ask-answer.js';
 import { isAutoLoginCapableAgentType } from '../../shared/provider-auth.js';
 import { getActiveServerLink } from '../daemon/active-server-link.js';
 import { providerAuthManager } from '../daemon/provider-auth-manager.js';
@@ -5441,6 +5446,90 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._pendingMessages.length > 0 && !this._sending && !this._activeTurn) {
       this.drainPendingIfNoActiveTurn('ask-question-resolved');
     }
+  }
+
+  /**
+   * Cancel the active pending interactive AskUserQuestion only when `target`
+   * matches the current question identity, freeing the turn and draining
+   * queued messages without risking interrupting a newer turn or question.
+   */
+  async cancelPendingAskQuestion(target: {
+    toolUseId?: string;
+    eventId?: string;
+    latestQuestionKey?: string;
+  }): Promise<AskCancelOutcome> {
+    if (!this.hasPendingAskQuestion()) {
+      return ASK_CANCEL_OUTCOMES.NO_PENDING;
+    }
+
+    const trimmedToolUseId = typeof target.toolUseId === 'string' && target.toolUseId.trim()
+      ? target.toolUseId.trim()
+      : undefined;
+    const trimmedEventId = typeof target.eventId === 'string' && target.eventId.trim()
+      ? target.eventId.trim()
+      : undefined;
+    const trimmedLatestKey = typeof target.latestQuestionKey === 'string' && target.latestQuestionKey.trim()
+      ? target.latestQuestionKey.trim()
+      : undefined;
+
+    if (!trimmedToolUseId && !trimmedEventId) {
+      return ASK_CANCEL_OUTCOMES.MISMATCH;
+    }
+
+    const openAskToolIds: string[] = [];
+    for (const [toolId, tool] of this._openTools) {
+      if (isAskQuestionToolName(tool.name)) {
+        openAskToolIds.push(toolId);
+      }
+    }
+
+    const providerSupportsScopedCheck = Boolean(
+      this._providerSessionId && typeof this.provider.hasPendingQuestion === 'function',
+    );
+    const providerHasAny = providerSupportsScopedCheck
+      ? Boolean(this.provider.hasPendingQuestion!(this._providerSessionId!))
+      : false;
+
+    let matched = false;
+    if (trimmedToolUseId) {
+      const openAskMatches = openAskToolIds.includes(trimmedToolUseId);
+      if (this.supportsBlockingQuestionProvider() && providerHasAny) {
+        if (!this.provider.hasPendingQuestion!(this._providerSessionId!, trimmedToolUseId)) {
+          return ASK_CANCEL_OUTCOMES.MISMATCH;
+        }
+        matched = true;
+      } else {
+        if (openAskToolIds.length > 0 && !openAskMatches) {
+          return ASK_CANCEL_OUTCOMES.MISMATCH;
+        }
+        if (openAskMatches) {
+          if (trimmedLatestKey && trimmedLatestKey !== trimmedToolUseId) {
+            return ASK_CANCEL_OUTCOMES.MISMATCH;
+          }
+          matched = true;
+        } else if (trimmedLatestKey) {
+          matched = trimmedLatestKey === trimmedToolUseId;
+        } else {
+          return ASK_CANCEL_OUTCOMES.MISMATCH;
+        }
+      }
+    } else if (trimmedEventId) {
+      const eventKey = resolveAskQuestionKey(undefined, trimmedEventId);
+      if (trimmedLatestKey && eventKey && trimmedLatestKey === eventKey) {
+        matched = true;
+      } else if (openAskToolIds.includes(trimmedEventId)) {
+        matched = true;
+      } else {
+        return ASK_CANCEL_OUTCOMES.MISMATCH;
+      }
+    }
+
+    if (!matched) {
+      return ASK_CANCEL_OUTCOMES.MISMATCH;
+    }
+
+    await this.cancel({ origin: PROVIDER_CANCEL_ORIGINS.USER });
+    return ASK_CANCEL_OUTCOMES.CANCELLED;
   }
 
   /**

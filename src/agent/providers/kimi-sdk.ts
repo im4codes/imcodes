@@ -3139,6 +3139,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.coldStartRetryWake?.();
     const hadBackgroundOrOpenTools = (state.agyBackgroundTasks?.size ?? 0) > 0
       || Boolean(state.agyReactive)
+      || Boolean(state.agyPendingNativeQuestion)
       || (state.agySubagents?.activeCount() ?? 0) > 0
       || state.toolCalls.size > 0
       || [...this.pendingApprovals.values()].some((approval) => approval.routeId === sessionId);

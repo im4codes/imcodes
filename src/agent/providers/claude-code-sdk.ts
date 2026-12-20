@@ -1071,6 +1071,9 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
   async cancel(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) return;
+    // Release any paused interactive question synchronously before awaiting
+    // subagent cancellation so hasPendingQuestion() clears immediately.
+    this.questions.release(state.sessionName ?? sessionId);
     await this.cancelActiveClaudeSubagentTasks(sessionId, state);
     if (!state.currentQuery && !state.authRefreshRetryPending) return;
     state.cancelled = true;

@@ -13,6 +13,8 @@ import { resetAllSummarySyncHistories } from '../../src/context/summary-sync-his
 import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 import { resetContextStoreClientForTests } from '../../src/store/context-store-worker-client.js';
 import { SESSION_CONTROL_METADATA_COMMAND_FIELD } from '../../shared/session-control-commands.js';
+import { ASK_CANCEL_OUTCOMES } from '../../shared/ask-answer.js';
+import { PendingQuestionRegistry } from '../../src/agent/pending-question-registry.js';
 import { CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../shared/cron-types.js';
 import { BRAIN_PAIRS_SUPERVISED_WORK } from '../../src/daemon/supervision-prompts.js';
 import { TASK_PAIR_BRAIN_CONTRACT_ID } from '../../shared/task-pair.js';
@@ -2070,6 +2072,115 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
         status: 'complete',
       });
       await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+    } finally {
+      await runtime.kill();
+    }
+  });
+
+  it('cancelPendingAskQuestion clears agy-sdk native pending question, drains queued messages, and refuses stale/empty ids', async () => {
+    let pendingNativeQuestion = true;
+    const baseProvider = makeProvider();
+    let onToolCallCb: ((sid: string, e: ToolCallEvent) => void) | undefined;
+    const provider: TransportProvider = {
+      ...baseProvider,
+      id: AGY_SDK_PROVIDER_ID,
+      onToolCall: (cb) => { onToolCallCb = cb; return () => undefined; },
+      hasPendingQuestion: vi.fn(() => pendingNativeQuestion),
+      getActiveWorkSnapshot: () => ({
+        activeWorkCount: pendingNativeQuestion ? 1 : 0,
+        blockingWorkCount: pendingNativeQuestion ? 1 : 0,
+        backgroundWorkCount: 0,
+        busyReasons: pendingNativeQuestion ? ['provider_wait'] : [],
+        activeToolCount: 0,
+      }),
+      cancel: vi.fn(async () => {
+        pendingNativeQuestion = false;
+      }),
+    };
+    const runtime = new TransportSessionRuntime(provider, 'deck_agy_cancel_ask');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_agy_cancel_ask',
+        sessionName: 'deck_agy_cancel_ask',
+        cwd: '/tmp/deck_agy_cancel_ask',
+      });
+      // Simulate open ask_question tool call on agy-sdk.
+      const providerSid = runtime.providerSessionId!;
+      onToolCallCb?.(providerSid, {
+        id: 'tu-agy-1',
+        name: 'ask_question',
+        input: { questions: [{ question: 'Proceed?' }] },
+        status: 'running',
+      });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      // Queue an ordinary message while pending question is open -> must stay queued!
+      expect(runtime.send('follow-up message', 'cmd-queued-1')).toBe('queued');
+      expect(provider.send).not.toHaveBeenCalled();
+
+      // Stale / mismatched toolUseId or empty target MUST NOT cancel or drain.
+      expect(await runtime.cancelPendingAskQuestion({ toolUseId: 'tu-old' })).toBe(ASK_CANCEL_OUTCOMES.MISMATCH);
+      expect(await runtime.cancelPendingAskQuestion({})).toBe(ASK_CANCEL_OUTCOMES.MISMATCH);
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+      expect(provider.cancel).not.toHaveBeenCalled();
+      expect(provider.send).not.toHaveBeenCalled();
+
+      // Matching toolUseId cancels pending question, clears hasPendingAskQuestion, and drains queued message.
+      expect(await runtime.cancelPendingAskQuestion({ toolUseId: 'tu-agy-1', latestQuestionKey: 'tu-agy-1' })).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
+      expect(provider.cancel).toHaveBeenCalledWith(providerSid, { origin: PROVIDER_CANCEL_ORIGINS.USER });
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+      await waitForProviderSend(provider);
+      expect(provider.send).toHaveBeenCalledTimes(1);
+
+      // Repeating cancel is an idempotent no_pending no-op and does not interrupt the newly drained turn.
+      expect(await runtime.cancelPendingAskQuestion({ toolUseId: 'tu-agy-1' })).toBe(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      expect(provider.cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.kill();
+    }
+  });
+
+  it('cancelPendingAskQuestion clears blocking PendingQuestionRegistry question and drains queued messages while refusing stale ids', async () => {
+    const baseProvider = makeProvider();
+    const registry = new PendingQuestionRegistry<string>();
+    const provider: TransportProvider = {
+      ...baseProvider,
+      id: 'claude-code-sdk',
+      hasPendingQuestion: vi.fn((sid: string, expected?: string) => registry.has(sid, expected)),
+      resolvePendingQuestion: vi.fn((sid: string, answer: string, expected?: string) => registry.resolveIfMatches(sid, answer, expected)),
+      cancel: vi.fn(async (sid: string) => {
+        registry.release(sid);
+      }),
+    };
+    const runtime = new TransportSessionRuntime(provider, 'deck_blocking_cancel_ask');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_blocking_cancel_ask',
+        sessionName: 'deck_blocking_cancel_ask',
+        cwd: '/tmp/deck_blocking_cancel_ask',
+      });
+      const providerSid = runtime.providerSessionId!;
+      const waitPromise = registry.wait(providerSid, {
+        timeoutMs: 5_000,
+        fallback: 'cancelled',
+        toolUseId: 'tu-block-2',
+      });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+      expect(runtime.send('after cancel', 'cmd-queued-block')).toBe('queued');
+      expect(provider.send).not.toHaveBeenCalled();
+
+      // Stale toolUseId must fail closed with mismatch without releasing Q2.
+      expect(await runtime.cancelPendingAskQuestion({ toolUseId: 'tu-block-1' })).toBe(ASK_CANCEL_OUTCOMES.MISMATCH);
+      expect(registry.has(providerSid, 'tu-block-2')).toBe(true);
+      expect(provider.cancel).not.toHaveBeenCalled();
+
+      // Matching toolUseId releases Q2 and drains the queued message.
+      expect(await runtime.cancelPendingAskQuestion({ toolUseId: 'tu-block-2' })).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
+      await expect(waitPromise).resolves.toBe('cancelled');
+      expect(registry.has(providerSid)).toBe(false);
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+      await waitForProviderSend(provider);
+      expect(provider.send).toHaveBeenCalledTimes(1);
     } finally {
       await runtime.kill();
     }

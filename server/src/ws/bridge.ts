@@ -509,6 +509,9 @@ import {
   ASK_ANSWER_RESOLVED_MSG,
   ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
   ASK_ANSWER_RESOLVED_SYNC_MSG,
+  ASK_CANCEL_COMMAND,
+  ASK_CANCEL_OUTCOMES,
+  ASK_CANCEL_OUTCOME_FIELD,
   type AskAnswerResolvedItem,
 } from '../../../shared/ask-answer.js';
 import {
@@ -4179,6 +4182,12 @@ export class WsBridge {
     eventId?: string;
     unidentified?: boolean;
     answer?: string;
+    createdAt: number;
+  }>();
+  private readonly pendingAskCancelMeta = new Map<string, {
+    sessionName: string;
+    toolUseId?: string;
+    eventId?: string;
     createdAt: number;
   }>();
   private readonly knownAskQuestionsBySession = new Map<string, Map<string, {
@@ -11278,6 +11287,22 @@ export class WsBridge {
         return;
       }
 
+      if (browserMessageType === ASK_CANCEL_COMMAND) {
+        if (shareState) return; // defense in depth; share-policy denies ASK_CANCEL_COMMAND
+        const sessionName = typeof msg.sessionName === 'string'
+          ? msg.sessionName.trim()
+          : (typeof msg.session === 'string' ? msg.session.trim() : '');
+        if (!sessionName || !this.isDaemonConnected()) return;
+        const commandId = typeof msg.commandId === 'string' && msg.commandId.trim() ? msg.commandId.trim() : '';
+        if (commandId) {
+          this.recordPendingAskCancelMeta(commandId, sessionName, msg);
+          this.commandAckOrigins.record(commandId, ws);
+        }
+        // Priority direct forward: never queue behind owner sends or retry against older daemons.
+        this.sendToDaemon(raw);
+        return;
+      }
+
       const isOwnerTurnCommand = this.isTurnAuthorityCommandType(browserMessageType);
       if (!shareState && (isOwnerTurnCommand || SHARE_PROCESS_INPUT_COMMANDS.has(browserMessageType))) {
         const targetSession = typeof msg.sessionName === 'string'
@@ -12804,6 +12829,31 @@ export class WsBridge {
       const oldest = this.pendingAskAnswerMeta.keys().next().value;
       if (oldest === undefined) break;
       this.pendingAskAnswerMeta.delete(oldest);
+    }
+  }
+
+  private recordPendingAskCancelMeta(
+    commandId: string,
+    sessionName: string,
+    payload: Record<string, unknown>,
+  ): void {
+    const toolUseId = typeof payload.toolUseId === 'string' && payload.toolUseId.trim()
+      ? payload.toolUseId.trim()
+      : undefined;
+    const eventId = typeof payload.eventId === 'string' && payload.eventId.trim()
+      ? payload.eventId.trim()
+      : undefined;
+    this.pendingAskCancelMeta.delete(commandId);
+    this.pendingAskCancelMeta.set(commandId, {
+      sessionName,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(eventId ? { eventId } : {}),
+      createdAt: Date.now(),
+    });
+    while (this.pendingAskCancelMeta.size > 256) {
+      const oldest = this.pendingAskCancelMeta.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingAskCancelMeta.delete(oldest);
     }
   }
 
@@ -14454,8 +14504,34 @@ export class WsBridge {
           this.activeDispatchIds.delete(sessionName);
         }
         const restWaiter = this.pendingRestAskAnswers.get(commandId);
+        const askCancelMeta = this.pendingAskCancelMeta.get(commandId);
+        this.pendingAskCancelMeta.delete(commandId);
+        const ackCancelOutcome = typeof msg[ASK_CANCEL_OUTCOME_FIELD] === 'string'
+          ? msg[ASK_CANCEL_OUTCOME_FIELD]
+          : undefined;
         const askMeta = this.pendingAskAnswerMeta.get(commandId);
         this.pendingAskAnswerMeta.delete(commandId);
+        if (askCancelMeta || ackCancelOutcome !== undefined) {
+          if ((status === 'accepted' || status === 'accepted_legacy') && ackCancelOutcome === ASK_CANCEL_OUTCOMES.CANCELLED) {
+            const ackToolUseId = typeof msg.askToolUseId === 'string' && msg.askToolUseId.trim()
+              ? msg.askToolUseId.trim()
+              : askCancelMeta?.toolUseId;
+            const ackEventId = typeof msg.askQuestionEventId === 'string' && msg.askQuestionEventId.trim()
+              ? msg.askQuestionEventId.trim()
+              : askCancelMeta?.eventId;
+            if (ackToolUseId || ackEventId) {
+              this.recordAndBroadcastAskAnswerResolved({
+                sessionName,
+                ...(ackToolUseId ? { toolUseId: ackToolUseId } : {}),
+                ...(ackEventId ? { eventId: ackEventId } : {}),
+                disposition: 'dismissed',
+                resolvedAt: Date.now(),
+              }, this.incognitoSessions.has(sessionName));
+            }
+          }
+          this.commandAckOrigins.take(commandId);
+          return;
+        }
         if (status === 'accepted' || status === 'accepted_legacy') {
           const ackToolUseId = typeof msg.askToolUseId === 'string' && msg.askToolUseId.trim()
             ? msg.askToolUseId.trim()
@@ -17969,6 +18045,11 @@ export class WsBridge {
     for (const [id, meta] of this.pendingAskAnswerMeta) {
       if (now - meta.createdAt > ACK_DEDUP_TTL_MS && !this.inflightCommands.has(id) && !this.pendingRestAskAnswers.has(id)) {
         this.pendingAskAnswerMeta.delete(id);
+      }
+    }
+    for (const [id, meta] of this.pendingAskCancelMeta) {
+      if (now - meta.createdAt > ACK_DEDUP_TTL_MS) {
+        this.pendingAskCancelMeta.delete(id);
       }
     }
     this.commandAckOrigins.sweep(now);

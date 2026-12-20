@@ -1,6 +1,6 @@
 import { TASK_PAIR_DECISION_MSG } from '../../shared/task-pair-decision.js';
 import { EventEmitter } from 'node:events';
-import { ASK_ANSWER_COMMAND } from '../../shared/ask-answer.js';
+import { ASK_ANSWER_COMMAND, ASK_CANCEL_COMMAND } from '../../shared/ask-answer.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   WsBridge,
@@ -1375,6 +1375,16 @@ describe('WsBridge share-scoped sockets', () => {
       expect.objectContaining({ type: 'command.ack', commandId: 'ans-share', status: 'error', error: SHARE_REASONS.DIRECT_SURFACE_DENIED }),
     ]));
     expect(daemon.sentJson.some((msg) => msg.type === ASK_ANSWER_COMMAND)).toBe(false);
+
+    // Shared participants are likewise denied direct ASK_CANCEL_COMMAND.
+    shared.emit('message', JSON.stringify({
+      type: ASK_CANCEL_COMMAND, sessionName: 'deck_proj_brain', commandId: 'cancel-share', toolUseId: 'toolu_1',
+    }));
+    await flushAsync();
+    expect(shared.sentJson).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'command.ack', commandId: 'cancel-share', status: 'error', error: SHARE_REASONS.DIRECT_SURFACE_DENIED }),
+    ]));
+    expect(daemon.sentJson.some((msg) => msg.type === ASK_CANCEL_COMMAND)).toBe(false);
   });
 
   it('allows a participant to start a covered sub-session and OpenSpec run while denying viewers', async () => {

@@ -9,6 +9,28 @@
 
 export const ASK_ANSWER_COMMAND = 'ask.answer' as const;
 
+/** Wire command to explicitly cancel an active inline AskUserQuestion card. */
+export const ASK_CANCEL_COMMAND = 'ask.cancel' as const;
+
+/** Daemon `command.ack` field carrying the outcome of an `ask.cancel` command. */
+export const ASK_CANCEL_OUTCOME_FIELD = 'askCancelOutcome' as const;
+
+export const ASK_CANCEL_OUTCOMES = {
+  CANCELLED: 'cancelled',
+  NO_PENDING: 'no_pending',
+  MISMATCH: 'mismatch',
+} as const;
+
+export type AskCancelOutcome = typeof ASK_CANCEL_OUTCOMES[keyof typeof ASK_CANCEL_OUTCOMES];
+
+/** Canonical tracking key for a pending question identity (`toolUseId` preferred, else `event:<eventId>`). */
+export function resolveAskQuestionKey(toolUseId?: string, eventId?: string): string | undefined {
+  const tid = typeof toolUseId === 'string' ? toolUseId.trim() : '';
+  if (tid) return tid;
+  const eid = typeof eventId === 'string' ? eventId.trim() : '';
+  return eid ? `event:${eid}` : undefined;
+}
+
 /** Daemon advertises it acks `ask.answer` commands that carry a `commandId`. */
 export const ASK_ANSWER_ACK_CAPABILITY_V1 = 'ask-answer-ack:v1' as const;
 
