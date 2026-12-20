@@ -2711,35 +2711,43 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       expect(nerdPanel?.textContent).toContain('kvm.diag_sub_atx');
 
       // Duration timer ticks every second and clears on unmount
-      const clearSpy = vi.spyOn(globalThis, 'clearInterval');
-      await vi.advanceTimersByTimeAsync(3_000);
-      expect(footer!.textContent).toContain('remote_desktop.duration');
+      let clearIntervalCalls = 0;
+      const fakeClearInterval = globalThis.clearInterval;
+      globalThis.clearInterval = ((id: Parameters<typeof clearInterval>[0]) => {
+        clearIntervalCalls += 1;
+        return fakeClearInterval(id);
+      }) as typeof clearInterval;
+      try {
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(footer!.textContent).toContain('remote_desktop.duration');
 
-      // Manual MJPEG switch shows non-blocking high-traffic warning toast and tooltip
-      const mjpegBtn = getByText('kvm.codec_mjpeg') as HTMLButtonElement;
-      expect(mjpegBtn.getAttribute('title')).toBe('kvm.mjpeg_high_traffic_warning');
-      fireEvent.click(mjpegBtn);
-      expect(setRequestedCodec).toHaveBeenCalledWith(KVM_VIDEO_CODEC.MJPEG);
-      expect(loadKvmCodecPreference('srv_footer_align')).toBe(KVM_VIDEO_CODEC.MJPEG);
-      expect(container.querySelector('.remote-desktop-clipboard-toast')?.textContent).toContain('kvm.mjpeg_high_traffic_warning');
+        // Manual MJPEG switch shows non-blocking high-traffic warning toast and tooltip
+        const mjpegBtn = getByText('kvm.codec_mjpeg') as HTMLButtonElement;
+        expect(mjpegBtn.getAttribute('title')).toBe('kvm.mjpeg_high_traffic_warning');
+        fireEvent.click(mjpegBtn);
+        expect(setRequestedCodec).toHaveBeenCalledWith(KVM_VIDEO_CODEC.MJPEG);
+        expect(loadKvmCodecPreference('srv_footer_align')).toBe(KVM_VIDEO_CODEC.MJPEG);
+        expect(container.querySelector('.remote-desktop-clipboard-toast')?.textContent).toContain('kvm.mjpeg_high_traffic_warning');
 
-      // Default H.264 falling back to MJPEG when node lacks H.264 shows h264_unavailable_node
-      fireEvent.click(getByText('kvm.codec_auto'));
-      await vi.advanceTimersByTimeAsync(2_300);
-      snapListener?.({
-        ...liveSnap,
-        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
-        requestedCodec: KVM_VIDEO_CODEC.MJPEG,
-        activeCodec: KVM_VIDEO_CODEC.MJPEG,
-        codecFallbackReason: null,
-      });
-      await waitFor(() => {
-        expect(container.querySelector('.remote-desktop-clipboard-toast')?.textContent).toContain('kvm.h264_unavailable_node');
-      });
+        // Default H.264 falling back to MJPEG when node lacks H.264 shows h264_unavailable_node
+        fireEvent.click(getByText('kvm.codec_auto'));
+        await vi.advanceTimersByTimeAsync(2_300);
+        snapListener?.({
+          ...liveSnap,
+          capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+          requestedCodec: KVM_VIDEO_CODEC.MJPEG,
+          activeCodec: KVM_VIDEO_CODEC.MJPEG,
+          codecFallbackReason: null,
+        });
+        await waitFor(() => {
+          expect(container.querySelector('.remote-desktop-clipboard-toast')?.textContent).toContain('kvm.h264_unavailable_node');
+        });
 
-      unmount();
-      expect(clearSpy).toHaveBeenCalled();
-      clearSpy.mockRestore();
+        unmount();
+        expect(clearIntervalCalls).toBeGreaterThan(0);
+      } finally {
+        globalThis.clearInterval = fakeClearInterval;
+      }
     } finally {
       vi.useRealTimers();
     }
@@ -2803,51 +2811,73 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
         sendAtxAction: vi.fn(),
       } as unknown as KvmRemoteDesktopClient;
 
-      const setSpy = vi.spyOn(globalThis, 'setInterval');
-      const clearSpy = vi.spyOn(globalThis, 'clearInterval');
-      const nowSpy = vi.spyOn(Date, 'now');
-      const { container, unmount } = render(
-        h(KvmRemoteDesktopView, {
-          machine: makeKvmMachine({ serverId: 'srv_vis_gate', displayName: 'Vis KVM' }),
-          standalone: true,
-          clientFactory: (deps) => {
-            deps.onSnapshot?.(liveSnap);
-            return mockClient;
-          },
-        }),
-      );
+      let setIntervalCalls = 0;
+      let clearIntervalCalls = 0;
+      let dateNowCalls = 0;
+      const fakeSetInterval = globalThis.setInterval;
+      const fakeClearInterval = globalThis.clearInterval;
+      const fakeDateNow = Date.now;
+      globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
+        setIntervalCalls += 1;
+        return fakeSetInterval(...args);
+      }) as typeof setInterval;
+      globalThis.clearInterval = ((id: Parameters<typeof clearInterval>[0]) => {
+        clearIntervalCalls += 1;
+        return fakeClearInterval(id);
+      }) as typeof clearInterval;
+      Date.now = () => {
+        dateNowCalls += 1;
+        return fakeDateNow();
+      };
+      try {
+        const { container, unmount } = render(
+          h(KvmRemoteDesktopView, {
+            machine: makeKvmMachine({ serverId: 'srv_vis_gate', displayName: 'Vis KVM' }),
+            standalone: true,
+            clientFactory: (deps) => {
+              deps.onSnapshot?.(liveSnap);
+              return mockClient;
+            },
+          }),
+        );
 
-      expect(container.querySelector('footer.remote-desktop-footer')).toBeTruthy();
-      expect(setSpy).toHaveBeenCalledTimes(1);
-      const callsBeforeTick = nowSpy.mock.calls.length;
-      await vi.advanceTimersByTimeAsync(2_000);
-      expect(nowSpy.mock.calls.length).toBeGreaterThanOrEqual(callsBeforeTick + 2);
+        expect(container.querySelector('footer.remote-desktop-footer')).toBeTruthy();
+        expect(setIntervalCalls).toBe(1);
+        const callsBeforeTick = dateNowCalls;
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(dateNowCalls).toBeGreaterThanOrEqual(callsBeforeTick + 2);
 
-      // Hide document: timer must be cleared and stop ticking
-      visibilityState = 'hidden';
-      document.dispatchEvent(new Event('visibilitychange'));
-      const clearsAfterHide = clearSpy.mock.calls.length;
-      expect(clearsAfterHide).toBeGreaterThanOrEqual(1);
-      const callsWhileHidden = nowSpy.mock.calls.length;
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(nowSpy.mock.calls.length).toBe(callsWhileHidden);
-      expect(setSpy).toHaveBeenCalledTimes(1);
+        // Hide document: timer must be cleared and stop ticking
+        visibilityState = 'hidden';
+        document.dispatchEvent(new Event('visibilitychange'));
+        const clearsAfterHide = clearIntervalCalls;
+        expect(clearsAfterHide).toBeGreaterThanOrEqual(1);
+        const callsWhileHidden = dateNowCalls;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(dateNowCalls).toBe(callsWhileHidden);
+        expect(setIntervalCalls).toBe(1);
 
-      // Show document again: immediately syncs Date.now() and restarts the 1s timer
-      visibilityState = 'visible';
-      document.dispatchEvent(new Event('visibilitychange'));
-      expect(setSpy).toHaveBeenCalledTimes(2);
-      expect(nowSpy.mock.calls.length).toBeGreaterThan(callsWhileHidden);
-      const callsAfterResume = nowSpy.mock.calls.length;
-      await vi.advanceTimersByTimeAsync(2_000);
-      expect(nowSpy.mock.calls.length).toBeGreaterThanOrEqual(callsAfterResume + 2);
+        // Show document again: immediately syncs Date.now() and restarts the 1s timer
+        visibilityState = 'visible';
+        document.dispatchEvent(new Event('visibilitychange'));
+        expect(setIntervalCalls).toBe(2);
+        expect(dateNowCalls).toBeGreaterThan(callsWhileHidden);
+        const callsAfterResume = dateNowCalls;
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(dateNowCalls).toBeGreaterThanOrEqual(callsAfterResume + 2);
 
-      unmount();
-      setSpy.mockRestore();
-      clearSpy.mockRestore();
-      nowSpy.mockRestore();
+        unmount();
+      } finally {
+        globalThis.setInterval = fakeSetInterval;
+        globalThis.clearInterval = fakeClearInterval;
+        Date.now = fakeDateNow;
+      }
     } finally {
-      if (originalDescriptor) Object.defineProperty(document, 'visibilityState', originalDescriptor);
+      if (originalDescriptor) {
+        Object.defineProperty(document, 'visibilityState', originalDescriptor);
+      } else {
+        delete (document as { visibilityState?: unknown }).visibilityState;
+      }
       vi.useRealTimers();
     }
   });
