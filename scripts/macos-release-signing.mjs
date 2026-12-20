@@ -31,6 +31,7 @@ export const DEFAULT_KEYCHAIN_LOCK_STALE_OWNER_GRACE_MS = 5_000;
 
 export const MACOS_RELEASE_SIGNING_TOOLS = Object.freeze({
   security: '/usr/bin/security',
+  defaults: '/usr/bin/defaults',
   codesign: '/usr/bin/codesign',
   productsign: '/usr/bin/productsign',
   pkgutil: '/usr/sbin/pkgutil',
@@ -1152,7 +1153,13 @@ export function removeSigningMaterial(input) {
     if (listed.some((entry) => sameKeychainPath(entry, keychainPath))) {
       const remainingKeychains = listed.filter((entry) => !sameKeychainPath(entry, keychainPath));
       try {
-        runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', ...remainingKeychains]);
+        if (remainingKeychains.length > 0) {
+          runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user', '-s', ...remainingKeychains]);
+        } else {
+          // On macOS, `security list-keychains -d user -s` with zero paths is a no-op;
+          // clear DLDBSearchList explicitly when an isolated CI user has no other keychains.
+          runCommand(MACOS_RELEASE_SIGNING_TOOLS.defaults, ['write', 'com.apple.security', 'DLDBSearchList', '-array']);
+        }
       } catch (error) {
         searchListUpdateError = error;
       }

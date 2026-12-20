@@ -12,6 +12,7 @@ import {
   importSigningIdentity,
   isTransientCodesignTimestampFailure,
   MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS,
+  MACOS_RELEASE_SIGNING_TOOLS,
   macosArtifactCanBeSubmittedDirectly,
   macosArtifactSupportsStapling,
   notarizeExecutableAsync,
@@ -1009,6 +1010,108 @@ describe('notarizeExecutableAsync', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('clears an empty user keychain search list via defaults write (avoiding macOS security -s no-op) without affecting non-empty lists', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-mac-sign-empty-search-list-'));
+    const lockDir = join(dir, 'search-list.lock');
+    const keychainPath = join(dir, 'imcodes-macos-release-signing.keychain-db');
+    const loginKeychain = '/Users/ci-runner/Library/Keychains/login.keychain-db';
+    try {
+      // Case 1: isolated CI user with only keychainPath; security -s with 0 paths is a real macOS no-op
+      let searchList = [keychainPath];
+      const calls: Array<{ tool: string; args: string[] }> = [];
+      const mockCmd = (tool: string, args: string[]): string => {
+        calls.push({ tool, args });
+        if (tool === MACOS_RELEASE_SIGNING_TOOLS.security && args[0] === 'delete-keychain') {
+          return '';
+        }
+        if (tool === MACOS_RELEASE_SIGNING_TOOLS.security && args[0] === 'list-keychains' && args[2] === 'user' && args[3] === '-s') {
+          const next = args.slice(4);
+          if (next.length > 0) {
+            searchList = next;
+          }
+          // Real macOS behavior: 0 paths is a no-op
+          return '';
+        }
+        if (tool === MACOS_RELEASE_SIGNING_TOOLS.security && args[0] === 'list-keychains' && args[2] === 'user') {
+          return searchList.map((entry) => `    "${entry}"`).join('\n') + (searchList.length > 0 ? '\n' : '');
+        }
+        if (
+          tool === MACOS_RELEASE_SIGNING_TOOLS.defaults
+          && args[0] === 'write'
+          && args[1] === 'com.apple.security'
+          && args[2] === 'DLDBSearchList'
+          && args[3] === '-array'
+        ) {
+          searchList = [];
+          return '';
+        }
+        return '';
+      };
+
+      removeSigningMaterial({ keychainPath, extraPaths: [], runCommand: mockCmd, lockDir });
+      expect(searchList).toEqual([]);
+      expect(calls).toContainEqual({
+        tool: MACOS_RELEASE_SIGNING_TOOLS.defaults,
+        args: ['write', 'com.apple.security', 'DLDBSearchList', '-array'],
+      });
+      expect(
+        calls.some(
+          (c) =>
+            c.tool === MACOS_RELEASE_SIGNING_TOOLS.security
+            && c.args[0] === 'list-keychains'
+            && c.args[3] === '-s'
+            && c.args.length === 4,
+        ),
+      ).toBe(false);
+
+      // Case 2: defaults write throws even though readback is clean -> must fail loudly
+      searchList = [keychainPath];
+      expect(() =>
+        removeSigningMaterial({
+          keychainPath,
+          extraPaths: [],
+          lockDir,
+          runCommand: (tool: string, args: string[]) => {
+            if (tool === MACOS_RELEASE_SIGNING_TOOLS.defaults) {
+              searchList = [];
+              throw new Error('defaults write exited 1');
+            }
+            return mockCmd(tool, args);
+          },
+        }),
+      ).toThrow(/macOS release-signing material cleanup was incomplete.*keychain search-list update failed/u);
+
+      // Case 3: defaults write exits 0 but readback still contains keychainPath -> must fail loudly
+      searchList = [keychainPath];
+      expect(() =>
+        removeSigningMaterial({
+          keychainPath,
+          extraPaths: [],
+          lockDir,
+          runCommand: (tool: string, args: string[]) => {
+            if (tool === MACOS_RELEASE_SIGNING_TOOLS.defaults) {
+              return '';
+            }
+            return mockCmd(tool, args);
+          },
+        }),
+      ).toThrow(/macOS release-signing material cleanup was incomplete/u);
+
+      // Case 4: non-empty remaining list keeps security -s and must NOT invoke defaults write
+      searchList = [keychainPath, loginKeychain];
+      calls.length = 0;
+      removeSigningMaterial({ keychainPath, extraPaths: [], runCommand: mockCmd, lockDir });
+      expect(searchList).toEqual([loginKeychain]);
+      expect(calls.some((c) => c.tool === MACOS_RELEASE_SIGNING_TOOLS.defaults)).toBe(false);
+      expect(calls).toContainEqual({
+        tool: MACOS_RELEASE_SIGNING_TOOLS.security,
+        args: ['list-keychains', '-d', 'user', '-s', loginKeychain],
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('concurrent macOS signing keychain isolation', () => {
@@ -1529,10 +1632,21 @@ describe('concurrent macOS signing keychain isolation', () => {
           removeSigningMaterial({
             keychainPath: unremovableKeychain,
             lockDir,
-            runCommand: (_tool: string, args: string[]) => {
+            runCommand: (tool: string, args: string[]) => {
               if (args[0] === 'delete-keychain') throw new Error('security delete-keychain failed');
-              if (args[0] === 'list-keychains' && args[3] === '-s') {
-                searchList = args.slice(4);
+              if (tool === MACOS_RELEASE_SIGNING_TOOLS.security && args[0] === 'list-keychains' && args[3] === '-s') {
+                const next = args.slice(4);
+                if (next.length > 0) searchList = next;
+                return '';
+              }
+              if (
+                tool === MACOS_RELEASE_SIGNING_TOOLS.defaults
+                && args[0] === 'write'
+                && args[1] === 'com.apple.security'
+                && args[2] === 'DLDBSearchList'
+                && args[3] === '-array'
+              ) {
+                searchList = [];
                 return '';
               }
               if (args[0] === 'list-keychains') {
