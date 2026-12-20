@@ -14671,6 +14671,11 @@ fn is_app_level_window_role(role: &str) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn is_modal_ax_window_role(role: &str) -> bool {
+    matches!(role, "AXDialog" | "AXSheet")
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn run_ax_bfs_with_truncation<E, FExpand, FFetch>(
     roots: Vec<E>,
     max_nodes: usize,
@@ -15108,8 +15113,13 @@ fn macos_native_ax_tree_blocking(
                     }
                     if is_app_level_window_role(role) {
                         append_sheets(&mut candidates, &owned);
-                        let is_sheet = role == "AXSheet";
-                        push_candidate(&mut candidates, owned, is_sheet, AxWindowPriorityTier::Other);
+                        let is_modal_role = is_modal_ax_window_role(role);
+                        push_candidate(
+                            &mut candidates,
+                            owned,
+                            is_modal_role,
+                            AxWindowPriorityTier::Other,
+                        );
                     }
                 }
             }
@@ -15863,7 +15873,16 @@ impl AideskCuServerClient {
             .map_err(|_| "aidesk_cu_serialize_failed".to_string())?;
         line.push('\n');
         let wr = tokio::select! {
-            _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+            _ = wait_cancel_changed(cancel_rx) => {
+                // Always drop the client on write-phase cancel so a half-written JSON line
+                // can never corrupt the next request, and never replay side-effecting input.
+                guard.client = None;
+                return Err(if is_side_effecting_input {
+                    "aidesk_cu_write_uncertain".to_string()
+                } else {
+                    "authority_revoked".to_string()
+                });
+            }
             res = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 async {
@@ -40674,16 +40693,98 @@ done
 
         // P0 #5 regression: normal AXFocusedWindow + app-level dialog + app-level expanded AXMenuBar
         // discovered via initial_deferred (not sole menubar root).
+        // P0 #5/#2 regression: normal AXFocusedWindow + app-level dialog identified ONLY by
+        // AXRole="AXDialog" (no AXModal/AXSubrole) + app-level expanded AXMenuBar.
         assert!(is_app_level_window_role("AXDialog"));
         assert!(is_app_level_window_role("AXSheet"));
         assert!(is_app_level_window_role("AXWindow"));
         assert!(!is_app_level_window_role("AXMenuBar"));
+        assert!(is_modal_ax_window_role("AXDialog"));
+        assert!(is_modal_ax_window_role("AXSheet"));
+        assert!(!is_modal_ax_window_role("AXWindow"));
         nodes.insert("focused_win", FakeAxNode {
             id: "focused_win", role: "AXWindow", frame: Some((0.0, 24.0, 1280.0, 800.0)), expanded: false,
+            children: vec!["doc_child_1", "doc_child_2", "doc_child_3"],
+        });
+        nodes.insert("doc_child_1", FakeAxNode {
+            id: "doc_child_1", role: "AXButton", frame: Some((10.0, 30.0, 80.0, 24.0)), expanded: false,
             children: vec![],
         });
+        nodes.insert("doc_child_2", FakeAxNode {
+            id: "doc_child_2", role: "AXButton", frame: Some((100.0, 30.0, 80.0, 24.0)), expanded: false,
+            children: vec![],
+        });
+        nodes.insert("doc_child_3", FakeAxNode {
+            id: "doc_child_3", role: "AXButton", frame: Some((190.0, 30.0, 80.0, 24.0)), expanded: false,
+            children: vec![],
+        });
+        let raw_candidates = vec![
+            (
+                "focused_win",
+                AxWindowPriorityMeta {
+                    from_sheets: false,
+                    is_modal: false,
+                    subrole: None,
+                    base_tier: AxWindowPriorityTier::Focused,
+                },
+            ),
+            (
+                "dialog",
+                AxWindowPriorityMeta {
+                    from_sheets: is_modal_ax_window_role("AXDialog"),
+                    is_modal: false,
+                    subrole: None,
+                    base_tier: AxWindowPriorityTier::Other,
+                },
+            ),
+        ];
+        let raw_metas: Vec<AxWindowPriorityMeta> =
+            raw_candidates.iter().map(|(_, m)| m.clone()).collect();
+        let ordered_roots: Vec<&'static str> = prioritize_ax_window_indices(&raw_metas)
+            .into_iter()
+            .map(|i| raw_candidates[i].0)
+            .collect();
+        assert_eq!(ordered_roots, vec!["dialog", "focused_win"]);
+
+        // Tight budget (max_nodes=4) with NO deferred menus still truncates focused_win!
+        let tight_bfs = run_ax_bfs_with_roots_and_deferral(
+            ordered_roots.clone(),
+            vec![],
+            4,
+            10,
+            64 * 1024,
+            true,
+            |_| Ok(()),
+            |id, _depth, skip_children_enqueue, next_idx, _from_deferred, _has_more_primary| {
+                let n = nodes.get(id).unwrap();
+                let (children, direct_omitted) = if skip_children_enqueue {
+                    (Vec::new(), n.children.len())
+                } else {
+                    (n.children.clone(), 0)
+                };
+                Ok(Some(AxBfsNodeOutput {
+                    is_focused: false,
+                    root_title: None,
+                    line: format!("[{next_idx}] {}", n.id),
+                    children,
+                    direct_omitted,
+                    defer_node: false,
+                    defer_children: false,
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tight_bfs.captured,
+            vec!["dialog", "btn_dont_save", "btn_cancel", "btn_save"]
+        );
+        assert!(
+            tight_bfs.omitted_count >= 1,
+            "tight max_nodes=4 with pending focused_win must report omitted_count >= 1"
+        );
+
         let app_bfs_ok = run_ax_bfs_with_roots_and_deferral(
-            vec!["dialog", "focused_win"],
+            ordered_roots,
             vec!["menubar"],
             12,
             10,

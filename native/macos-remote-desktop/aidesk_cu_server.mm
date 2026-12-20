@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -818,7 +819,9 @@ void HandleAxTree(
           [role isEqualToString:@"AXDialog"] ||
           [role isEqualToString:@"AXSheet"]) {
         appendSheetsOf(child);
-        appendCandidate(child, [role isEqualToString:@"AXSheet"], 3);
+        BOOL isModalRole =
+            [role isEqualToString:@"AXDialog"] || [role isEqualToString:@"AXSheet"];
+        appendCandidate(child, isModalRole, 3);
       }
     }
   }
@@ -913,20 +916,10 @@ void HandleAxTree(
   size_t dIdx = 0;
 
   while (true) {
-    BOOL fromDeferred = NO;
-    if (qIdx >= queueEls.count) {
-      if (pIdx < pendingRootEls.count && static_cast<int>(capturedEls.count) < maxNodes) {
-        [queueEls addObject:pendingRootEls[pIdx++]];
-        [queueDepths addObject:@(0)];
-      } else if (dIdx < deferredEls.count) {
-        fromDeferred = YES;
-      } else {
-        break;
-      }
-    }
     size_t remainingPrimary = (queueEls.count > qIdx) ? (queueEls.count - qIdx) : 0;
     size_t remainingPending = (pendingRootEls.count > pIdx) ? (pendingRootEls.count - pIdx) : 0;
     size_t remainingDeferred = (deferredEls.count > dIdx) ? (deferredEls.count - dIdx) : 0;
+    if (remainingPrimary + remainingPending + remainingDeferred == 0) break;
     if (std::chrono::steady_clock::now() >= deadline) {
       timedOut = YES;
       omittedCount += remainingPrimary + remainingPending + remainingDeferred;
@@ -935,6 +928,17 @@ void HandleAxTree(
     if (static_cast<int>(capturedEls.count) >= maxNodes) {
       omittedCount += remainingPrimary + remainingPending + remainingDeferred;
       break;
+    }
+    BOOL fromDeferred = NO;
+    if (qIdx >= queueEls.count) {
+      if (pIdx < pendingRootEls.count) {
+        [queueEls addObject:pendingRootEls[pIdx++]];
+        [queueDepths addObject:@(0)];
+      } else if (dIdx < deferredEls.count) {
+        fromDeferred = YES;
+      } else {
+        break;
+      }
     }
     id elObj = fromDeferred ? deferredEls[dIdx] : queueEls[qIdx];
     int depth = fromDeferred ? deferredDepths[dIdx].intValue : queueDepths[qIdx].intValue;
@@ -1421,6 +1425,8 @@ bool ParseMouseButtonSpec(
   return false;
 }
 
+bool IsStdinReadableOrClosed();
+
 bool CheckInputPreflightAndDeadline(
     id reqId,
     std::chrono::steady_clock::time_point deadline) {
@@ -1429,6 +1435,15 @@ bool CheckInputPreflightAndDeadline(
       @"id" : reqId,
       @"ok" : @(false),
       @"code" : @"macos_post_event_access_denied",
+    });
+    return false;
+  }
+  if (IsStdinReadableOrClosed()) {
+    WriteJsonLine(@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : @"authority_revoked",
+      @"cancelled" : @(true),
     });
     return false;
   }
@@ -1577,7 +1592,71 @@ bool ResolveScreenPointForRequest(
   return true;
 }
 
+class CuStdinReader {
+ public:
+  explicit CuStdinReader(int fd) : fd_(fd) {}
+
+  bool ReadLine(std::string* out) {
+    out->clear();
+    while (true) {
+      size_t nl = buf_.find('\n');
+      if (nl != std::string::npos) {
+        *out = buf_.substr(0, nl);
+        if (!out->empty() && out->back() == '\r') out->pop_back();
+        buf_.erase(0, nl + 1);
+        return true;
+      }
+      char tmp[4096];
+      ssize_t n = ::read(fd_, tmp, sizeof(tmp));
+      if (n > 0) {
+        buf_.append(tmp, static_cast<size_t>(n));
+        continue;
+      }
+      if (n == 0) {
+        if (!buf_.empty()) {
+          *out = std::move(buf_);
+          buf_.clear();
+          if (!out->empty() && out->back() == '\r') out->pop_back();
+          return true;
+        }
+        eof_ = true;
+        return false;
+      }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        struct pollfd pfd{fd_, POLLIN | POLLHUP | POLLERR, 0};
+        if (::poll(&pfd, 1, -1) <= 0) {
+          eof_ = true;
+          return false;
+        }
+        continue;
+      }
+      eof_ = true;
+      return false;
+    }
+  }
+
+  // Checks BOTH already-buffered bytes (so a pipelined cancel read into buf_
+  // alongside the request line is never hidden) AND non-blocking fd poll.
+  bool HasPendingCancelOrEof() const {
+    if (eof_ || !buf_.empty()) return true;
+    struct pollfd pfd{fd_, POLLIN | POLLHUP | POLLERR, 0};
+    int rc = ::poll(&pfd, 1, 0);
+    return rc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+  }
+
+ private:
+  int fd_;
+  std::string buf_;
+  bool eof_ = false;
+};
+
+CuStdinReader* gActiveStdinReader = nullptr;
+
 bool IsStdinReadableOrClosed() {
+  if (gActiveStdinReader != nullptr) {
+    return gActiveStdinReader->HasPendingCancelOrEof();
+  }
   struct pollfd pfd;
   pfd.fd = STDIN_FILENO;
   pfd.events = POLLIN | POLLHUP | POLLERR;
@@ -1832,6 +1911,16 @@ void HandleClick(NSDictionary* req) {
     CFRelease(moveEv);
   }
   for (int state = 1; state <= clicks; ++state) {
+    if (IsStdinReadableOrClosed()) {
+      if (src) CFRelease(src);
+      WriteJsonLine(@{
+        @"id" : reqId,
+        @"ok" : @(false),
+        @"code" : dispatchedAny ? @"direct_input_partial_delivery" : @"authority_revoked",
+        @"cancelled" : @(true),
+      });
+      return;
+    }
     if (std::chrono::steady_clock::now() >= deadline) {
       if (src) CFRelease(src);
       WriteJsonLine(@{
@@ -1888,8 +1977,13 @@ void HandleTypeText(NSDictionary* req) {
   std::vector<UniChar> chunk;
   chunk.reserve(kMaxUtf16ChunkUnits);
 
+  bool cancelled = false;
   auto flushChunk = [&]() -> NSString* {
     if (chunk.empty()) return nil;
+    if (IsStdinReadableOrClosed()) {
+      cancelled = true;
+      return dispatchedAny ? @"direct_input_partial_delivery" : @"authority_revoked";
+    }
     if (std::chrono::steady_clock::now() >= deadline) {
       return dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded";
     }
@@ -1901,7 +1995,6 @@ void HandleTypeText(NSDictionary* req) {
     return nil;
   };
 
-  bool cancelled = false;
   auto emitSpecialKey = [&](CGKeyCode code) -> NSString* {
     if (NSString* err = flushChunk()) return err;
     if (IsStdinReadableOrClosed()) {
@@ -2126,6 +2219,28 @@ bool ParsePressOrHoldKeyPlan(
 }
 
 #ifdef AIDESK_CU_SERVER_UNIT_TEST
+extern "C" int AideskCuTestBufferedCancel(
+    const char* payload,
+    size_t payloadLen,
+    bool closeWriteEnd) {
+  int fds[2];
+  if (::pipe(fds) != 0) return -1;
+  ssize_t wr = ::write(fds[1], payload, payloadLen);
+  if (closeWriteEnd) ::close(fds[1]);
+  if (wr < 0 || static_cast<size_t>(wr) != payloadLen) {
+    if (!closeWriteEnd) ::close(fds[1]);
+    ::close(fds[0]);
+    return -2;
+  }
+  CuStdinReader reader(fds[0]);
+  std::string firstLine;
+  bool ok = reader.ReadLine(&firstLine);
+  bool detected = ok && reader.HasPendingCancelOrEof();
+  if (!closeWriteEnd) ::close(fds[1]);
+  ::close(fds[0]);
+  return detected ? 1 : 0;
+}
+
 extern "C" int AideskCuTestKeyPlan(
     const char* keyJson,
     bool isHold,
@@ -2214,6 +2329,22 @@ void HandlePressOrHoldKey(NSDictionary* req, bool isHold) {
   CGEventSetFlags(mainDown, activeFlags);
   CGEventSetFlags(mainUp, activeFlags);
 
+  if (IsStdinReadableOrClosed()) {
+    CFRelease(mainDown);
+    CFRelease(mainUp);
+    for (auto& pair : modEvents) {
+      CFRelease(pair.down);
+      CFRelease(pair.up);
+    }
+    if (src) CFRelease(src);
+    WriteJsonLine(@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : @"authority_revoked",
+      @"cancelled" : @(true),
+    });
+    return;
+  }
   // All keyDown and keyUp events are now pre-allocated; post downs and guarantee reverse ups.
   for (const auto& pair : modEvents) {
     CGEventPost(kCGHIDEventTap, pair.down);
@@ -2463,6 +2594,18 @@ void HandleDrag(NSDictionary* req) {
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_mouse_create_failed"});
     return;
   }
+  if (IsStdinReadableOrClosed()) {
+    CFRelease(downEv);
+    CFRelease(upEv);
+    if (src) CFRelease(src);
+    WriteJsonLine(@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : @"authority_revoked",
+      @"cancelled" : @(true),
+    });
+    return;
+  }
   CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, startPt, kCGMouseButtonLeft);
   if (moveEv) {
     CGEventSetFlags(moveEv, 0);
@@ -2542,8 +2685,10 @@ int CuServerMain(int argc, char* argv[]) {
 
   std::vector<CachedSnapshot> snapshots;
   uint64_t nextGeneration = 0;
+  CuStdinReader stdinReader(STDIN_FILENO);
+  gActiveStdinReader = &stdinReader;
   std::string line;
-  while (std::getline(std::cin, line)) {
+  while (stdinReader.ReadLine(&line)) {
     @autoreleasepool {
       if (line.empty()) continue;
       NSData* data = [NSData dataWithBytes:line.data() length:line.size()];
@@ -2590,12 +2735,18 @@ int CuServerMain(int argc, char* argv[]) {
       }
     }
   }
+  gActiveStdinReader = nullptr;
   return EXIT_SUCCESS;
 }
 
 }  // namespace imcodes::aidesk::cu_server
 
 #ifdef AIDESK_CU_SERVER_UNIT_TEST
+extern "C" int AideskCuTestBufferedCancel(
+    const char* payload,
+    size_t payloadLen,
+    bool closeWriteEnd);
+
 extern "C" int AideskCuTestKeyPlan(
     const char* keyJson,
     bool isHold,
