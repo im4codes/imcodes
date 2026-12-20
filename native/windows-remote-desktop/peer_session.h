@@ -268,6 +268,7 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
    * waits. Bounded: a viewer that never opens all three still gets a picture.
    */
   bool video_activated_ = false;
+  bool control_channel_announced_ = false;
   int64_t video_gate_deadline_ms_ = 0;
   bool sign_in_screen_ = false;
   bool unlock_available_ = false;

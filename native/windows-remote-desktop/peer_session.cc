@@ -1868,6 +1868,9 @@ void PeerSession::HandleChannelState(const std::string& label) {
            extra);
   if (state == webrtc::DataChannelInterface::kClosing ||
       state == webrtc::DataChannelInterface::kClosed) {
+    if (label == kControlChannel) {
+      control_channel_announced_ = false;
+    }
     last_failure_source_ = "webrtc.data_channel";
     last_failure_detail_ = label + ":" + DataChannelStateName(state);
   } else if (state == webrtc::DataChannelInterface::kOpen &&
@@ -1882,10 +1885,13 @@ void PeerSession::HandleChannelState(const std::string& label) {
   }
   if (found->second->state() == webrtc::DataChannelInterface::kOpen &&
       label == kControlChannel) {
-    SendTopology();
-    SendQuality();
-    if (video_activated_) {
-      RequestImmediateVideoKeyframe();
+    if (!control_channel_announced_) {
+      control_channel_announced_ = true;
+      SendTopology();
+      SendQuality();
+      if (video_activated_) {
+        RequestImmediateVideoKeyframe();
+      }
     }
   }
   if (found->second->state() == webrtc::DataChannelInterface::kOpen &&

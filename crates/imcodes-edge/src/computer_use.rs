@@ -40515,16 +40515,20 @@ done
         assert!(sample_screen_frame(PNG_16X16_PAETH, None, 0.02).is_ok());
         assert!(sample_screen_frame(&png_dyn, None, 0.02).is_ok());
 
-        // Exercise real normalize_ocu_result + compress_desktop_images_if_needed with PNG (Linux keeps PNG)
+        // Exercise real normalize_ocu_result + compress_desktop_images_if_needed with PNG (Linux keeps PNG).
+        // Windows invokes PowerShell System.Drawing to re-encode PNG->JPEG, which can exceed 600ms on cold CI runners.
+        let desktop_unchanged_timeout_ms = if cfg!(target_os = "windows") { 5_000 } else { 600 };
+        let desktop_changed_timeout_ms = if cfg!(target_os = "windows") { 10_000 } else { 2_000 };
+        let desktop_outer_timeout = Duration::from_secs(if cfg!(target_os = "windows") { 20 } else { 5 });
         let (_c_tx, mut c_rx) = watch::channel(0u64);
         let c_rx_poll = c_rx.clone();
         let desktop_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dc = Arc::clone(&desktop_calls);
         let desktop_norm_res = run_wait_for_screen_change_with(
-            &json!({ "timeoutMs": 600, "pollIntervalMs": 250, "region": { "x": 1, "y": 1, "width": 8, "height": 8 }, "threshold": 0.02 })
+            &json!({ "timeoutMs": desktop_unchanged_timeout_ms, "pollIntervalMs": 250, "region": { "x": 1, "y": 1, "width": 8, "height": 8 }, "threshold": 0.02 })
                 .as_object()
                 .unwrap(),
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + desktop_outer_timeout,
             &mut c_rx,
             true,
             |cap_args, cap_deadline| {
@@ -40561,10 +40565,10 @@ done
         let dc2 = Arc::clone(&desktop_calls);
         let c_rx_poll2 = c_rx.clone();
         let desktop_changed_res = run_wait_for_screen_change_with(
-            &json!({ "timeoutMs": 2000, "pollIntervalMs": 250, "region": { "x": 1, "y": 1, "width": 8, "height": 8 }, "threshold": 0.02, "includeImage": true })
+            &json!({ "timeoutMs": desktop_changed_timeout_ms, "pollIntervalMs": 250, "region": { "x": 1, "y": 1, "width": 8, "height": 8 }, "threshold": 0.02, "includeImage": true })
                 .as_object()
                 .unwrap(),
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + desktop_outer_timeout,
             &mut c_rx,
             true,
             |cap_args, cap_deadline| {
