@@ -13,6 +13,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CAPABILITY_SYNC_MSG } from '../../shared/capability-management.js';
 import { DAEMON_UPGRADE_DELIVERY_STATUS } from '../../shared/daemon-upgrade.js';
+import { GLOBAL_TASK_MODE_MSG } from '../../shared/global-task-mode.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { SUBSESSION_SYNC_BATCH_MSG } from '../../shared/scale-limits.js';
 import { mapWithConcurrency } from '../src/util/concurrency.js';
@@ -36,6 +37,10 @@ const dbQueriesMock = vi.hoisted(() => ({
 
 const globalTaskMocks = vi.hoisted(() => ({
   loadUserAccess: vi.fn(),
+  pgClientEnd: vi.fn(),
+  pgClientConnect: vi.fn(),
+  pgClientQuery: vi.fn(),
+  pgLastClient: null as (EventEmitter & { end: () => unknown; connect: () => Promise<void>; query: (sql: string) => Promise<void> }) | null,
 }));
 
 vi.mock('../src/util/logger.js', () => ({ default: loggerMock }));
@@ -54,6 +59,25 @@ vi.mock('../src/db/queries.js', async (importOriginal) => {
     getSubSessionById: (...args: unknown[]) => dbQueriesMock.getSubSessionById(...args),
   };
 });
+vi.mock('pg', () => ({
+  default: {
+    Client: class FakePgClient extends EventEmitter {
+      constructor() {
+        super();
+        globalTaskMocks.pgLastClient = this;
+      }
+      connect() {
+        return globalTaskMocks.pgClientConnect();
+      }
+      query(sql: string) {
+        return globalTaskMocks.pgClientQuery(sql);
+      }
+      end() {
+        return globalTaskMocks.pgClientEnd();
+      }
+    },
+  },
+}));
 vi.mock('../src/security/user-status.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/security/user-status.js')>();
   return {
@@ -203,47 +227,111 @@ describe('reconnect-storm crash-loop safeguards', () => {
     );
   });
 
-  it('keeps capabilitySyncInitialized false when replay after snapshot frame throws', async () => {
+  it('recovers capability snapshot via heartbeat after replay failure, preserves revision, and ignores stale generations', async () => {
     const { bridge, daemon, db } = await connectDaemon();
     const internal = bridge as unknown as {
       capabilitySyncInitialized: boolean;
+      capabilitySyncRetryPending: boolean;
+      lastCapabilityRevisionSent: number;
+      lastCapabilityHeartbeatRefreshAt: number;
       daemonGeneration: number;
       daemonOwnerUserId: string | null;
       sendCapabilitySnapshot: (db: unknown, socket: unknown, gen: number) => Promise<void>;
+      refreshCapabilitySyncOnHeartbeat: (db: unknown, socket: unknown, gen: number) => Promise<void>;
       expirePreActivationCapabilityOperations: () => Promise<void>;
       replayPendingCapabilityBlobUploads: () => Promise<void>;
       replayPendingCapabilityAuthorizations: () => Promise<void>;
       replayLocalCapabilityManageRequests: () => Promise<void>;
     };
+    const gen1 = internal.daemonGeneration;
     internal.daemonOwnerUserId = 'owner-1';
     internal.capabilitySyncInitialized = false;
+    internal.lastCapabilityRevisionSent = 0;
+
+    let currentRevision = 1;
     vi.spyOn(internal, 'expirePreActivationCapabilityOperations').mockResolvedValue(undefined);
-    vi.spyOn(internal, 'replayPendingCapabilityBlobUploads').mockRejectedValue(
+    const replaySpy = vi.spyOn(internal, 'replayPendingCapabilityBlobUploads').mockRejectedValue(
       new Error('timeout exceeded when trying to connect'),
     );
     vi.spyOn(internal, 'replayPendingCapabilityAuthorizations').mockResolvedValue(undefined);
     vi.spyOn(internal, 'replayLocalCapabilityManageRequests').mockResolvedValue(undefined);
     const capDb = await import('../src/db/capabilities.js');
-    vi.spyOn(capDb, 'getCapabilitySyncSnapshot').mockResolvedValue({
+    const snapshotSpy = vi.spyOn(capDb, 'getCapabilitySyncSnapshot').mockImplementation(async () => ({
       ownerId: 'owner-1',
-      revision: 1,
+      revision: currentRevision,
       items: [],
       versions: [],
       bindings: [],
       tombstones: [],
-      digest: 'abc',
-    } as never);
-    vi.spyOn(capDb, 'getCapabilityAuthorityRecordSet').mockResolvedValue({
+      digest: `rev-${currentRevision}`,
+    } as never));
+    vi.spyOn(capDb, 'getCapabilityAuthorityRecordSet').mockImplementation(async () => ({
       ownerId: 'owner-1',
       serverId,
-      revision: 1,
+      revision: currentRevision,
       records: [],
-    } as never);
+    } as never));
 
-    await expect(internal.sendCapabilitySnapshot(db, daemon, internal.daemonGeneration)).rejects.toThrow(
+    // 1) Initial snapshot fails during replay: no partial init or revision commit.
+    await expect(internal.sendCapabilitySnapshot(db, daemon, gen1)).rejects.toThrow(
       'timeout exceeded when trying to connect',
     );
     expect(internal.capabilitySyncInitialized).toBe(false);
+    expect(internal.capabilitySyncRetryPending).toBe(true);
+    expect(internal.lastCapabilityRevisionSent).toBe(0);
+
+    // 2) Within backoff window, heartbeat does not storm DB.
+    const callsBeforeBackoff = snapshotSpy.mock.calls.length;
+    await internal.refreshCapabilitySyncOnHeartbeat(db, daemon, gen1);
+    expect(snapshotSpy.mock.calls.length).toBe(callsBeforeBackoff);
+
+    // 3) Once DB recovers and backoff elapses, heartbeat retries through capabilityInbound and commits revision 1.
+    replaySpy.mockResolvedValueOnce(undefined);
+    internal.lastCapabilityHeartbeatRefreshAt = 0;
+    await internal.refreshCapabilitySyncOnHeartbeat(db, daemon, gen1);
+    expect(internal.capabilitySyncInitialized).toBe(true);
+    expect(internal.capabilitySyncRetryPending).toBe(false);
+    expect(internal.lastCapabilityRevisionSent).toBe(1);
+
+    // 4) After rev 1 succeeded, an explicit REQUEST for rev 2 fails during replay:
+    // capabilitySyncInitialized drops back to false, lastCapabilityRevisionSent stays 1, and heartbeat recovers to rev 2.
+    currentRevision = 2;
+    replaySpy.mockRejectedValueOnce(new Error('timeout exceeded when trying to connect'));
+    daemon.emit('message', JSON.stringify({ type: CAPABILITY_SYNC_MSG.REQUEST, afterRevision: 1 }));
+    await flushMicrotasks();
+    expect(internal.capabilitySyncInitialized).toBe(false);
+    expect(internal.capabilitySyncRetryPending).toBe(true);
+    expect(internal.lastCapabilityRevisionSent).toBe(1);
+
+    replaySpy.mockResolvedValueOnce(undefined);
+    internal.lastCapabilityHeartbeatRefreshAt = 0;
+    await internal.refreshCapabilitySyncOnHeartbeat(db, daemon, gen1);
+    expect(internal.capabilitySyncInitialized).toBe(true);
+    expect(internal.capabilitySyncRetryPending).toBe(false);
+    expect(internal.lastCapabilityRevisionSent).toBe(2);
+
+    // 5) Late failure from an abandoned generation must not clobber the replacement connection's state.
+    let rejectStale!: (err: Error) => void;
+    replaySpy.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => {
+      rejectStale = reject;
+    }));
+    const stalePromise = internal.sendCapabilitySnapshot(db, daemon, gen1);
+    await flushMicrotasks();
+
+    const daemon2 = new MockWs();
+    bridge.handleDaemonConnection(daemon2 as never, db as never, {} as never);
+    daemon2.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'tok' }));
+    await flushMicrotasks();
+    internal.daemonOwnerUserId = 'owner-1';
+    internal.capabilitySyncInitialized = true;
+    internal.capabilitySyncRetryPending = false;
+    internal.lastCapabilityRevisionSent = 9;
+
+    rejectStale(new Error('stale generation timeout'));
+    await expect(stalePromise).rejects.toThrow('stale generation timeout');
+    expect(internal.capabilitySyncInitialized).toBe(true);
+    expect(internal.capabilitySyncRetryPending).toBe(false);
+    expect(internal.lastCapabilityRevisionSent).toBe(9);
   });
 
   it('catches unexpected errors in ws.on(message) without unhandled rejections', async () => {
@@ -372,14 +460,20 @@ describe('reconnect-storm crash-loop safeguards', () => {
     ).toHaveLength(4);
   });
 
-  it('isolates GlobalTaskHub ACL rejections per user without unhandled rejections', async () => {
+  it('isolates later-user ACL rejections before awaiting, logs once even across multiple tabs/disconnect, and still syncs earlier user', async () => {
     const hub = new GlobalTaskHub();
     const db = makeDb();
     const wsA = new MockWs();
-    const wsB = new MockWs();
+    const wsB1 = new MockWs();
+    const wsB2 = new MockWs();
 
+    let releaseUserA!: () => void;
+    let blockUserA = false;
     globalTaskMocks.loadUserAccess.mockImplementation(async (_db: unknown, userId: string) => {
-      if (userId === 'user-a') {
+      if (userId === 'user-a' && blockUserA) {
+        await new Promise<void>((resolve) => { releaseUserA = resolve; });
+      }
+      if (userId === 'user-b' && blockUserA) {
         throw new Error('timeout exceeded when trying to connect');
       }
       return {
@@ -390,25 +484,108 @@ describe('reconnect-storm crash-loop safeguards', () => {
     });
 
     await hub.handleConnection(wsA as never, 'user-a', db);
-    await hub.handleConnection(wsB as never, 'user-b', db);
-    // Mark user-b's initial snapshot dirty so refreshLiveSubscriptions must deliver a snapshot to user-b.
+    await hub.handleConnection(wsB1 as never, 'user-b', db);
+    await hub.handleConnection(wsB2 as never, 'user-b', db);
+
     const internalHub = hub as unknown as {
       clients: Map<unknown, { initialSnapshotSent: boolean }>;
     };
-    const subB = internalHub.clients.get(wsB)!;
-    subB.initialSnapshotSent = false;
-    wsB.sent.length = 0;
+    internalHub.clients.get(wsA)!.initialSnapshotSent = false;
+    wsA.sent.length = 0;
+    wsB1.sent.length = 0;
+    wsB2.sent.length = 0;
     loggerMock.warn.mockClear();
 
-    await hub.refreshLiveSubscriptions(db);
-    await flushMicrotasks();
+    // User A is FIRST and blocked on a deferred Promise; User B (2 tabs) is SECOND and rejects immediately.
+    blockUserA = true;
+    const syncPromise = hub.refreshLiveSubscriptions(db);
+    // Let user-b reject AND disconnect while sync is still blocked waiting on user-a.
+    await flushMicrotasks(4);
+    wsB2.close();
+    await flushMicrotasks(4);
 
+    // User B's error is already logged ONCE (not per-tab, not skipped on disconnect) with zero unhandled rejections.
+    expect(
+      loggerMock.warn.mock.calls.filter(
+        (call) => call[1] === 'Failed to resolve live user ACL during global task sync',
+      ),
+    ).toHaveLength(1);
     expect(loggerMock.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ userId: 'user-a' }),
+      expect.objectContaining({ userId: 'user-b' }),
       'Failed to resolve live user ACL during global task sync',
     );
-    expect(wsB.sentJson.length).toBeGreaterThan(0);
+    expect(wsB1.sentJson).toEqual([]);
+    expect(wsB2.sentJson).toEqual([]);
 
+    // Release user-a: user-a completes and receives its snapshot cleanly.
+    releaseUserA();
+    await syncPromise;
+    await flushMicrotasks();
+
+    expect(wsA.sentJson.length).toBeGreaterThan(0);
+    expect(
+      loggerMock.warn.mock.calls.filter(
+        (call) => call[1] === 'Failed to resolve live user ACL during global task sync',
+      ),
+    ).toHaveLength(1);
+
+    await hub.stop();
+  });
+
+  it('logs structured warnings for LISTEN client end() sync/async failures and unsubscribe delete failures', async () => {
+    const hub = new GlobalTaskHub();
+    const db = makeDb();
+
+    // 1) Non-release DOC_UNSUBSCRIBE delete failure logs structured warning and continues cleanup.
+    const ws = new MockWs();
+    await hub.handleConnection(ws as never, 'user-doc', db);
+    const cloudDocsDb = await import('../src/db/cloud-docs.js');
+    const deleteSpy = vi.spyOn(cloudDocsDb, 'deleteCloudDocLiveSocket').mockRejectedValueOnce(
+      new Error('db timeout on unsubscribe'),
+    );
+    loggerMock.warn.mockClear();
+    ws.emit('message', JSON.stringify({
+      type: GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE,
+      docId: 'cdoc-1',
+    }));
+    await flushMicrotasks(6);
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(loggerMock.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ docId: 'cdoc-1' }),
+      'Failed deleting cloud document live socket on unsubscribe',
+    );
+
+    // 2) LISTEN client.end() async rejection and sync throw both log warnings and schedule reconnect.
+    globalTaskMocks.pgClientConnect.mockResolvedValue(undefined);
+    globalTaskMocks.pgClientQuery.mockResolvedValue(undefined);
+    globalTaskMocks.pgClientEnd.mockRejectedValueOnce(new Error('async end failed'));
+    loggerMock.warn.mockClear();
+    await hub.start(db, 'postgres://user:secret@localhost/db');
+    const client1 = globalTaskMocks.pgLastClient!;
+    expect(client1).toBeTruthy();
+    client1.emit('end');
+    await flushMicrotasks(4);
+    expect(loggerMock.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ context: 'disconnect' }),
+      'Failed closing global task LISTEN client',
+    );
+
+    // Sync throw case on onDisconnect.
+    await hub.stop();
+    globalTaskMocks.pgClientEnd.mockImplementationOnce(() => {
+      throw new Error('sync end failed');
+    });
+    loggerMock.warn.mockClear();
+    await hub.start(db, 'postgres://user:secret@localhost/db');
+    const client2 = globalTaskMocks.pgLastClient!;
+    client2.emit('end');
+    await flushMicrotasks(4);
+    expect(loggerMock.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ context: 'disconnect' }),
+      'Failed closing global task LISTEN client',
+    );
+
+    globalTaskMocks.pgClientEnd.mockResolvedValue(undefined);
     await hub.stop();
   });
 

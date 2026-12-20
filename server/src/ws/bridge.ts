@@ -2595,6 +2595,7 @@ const COMPAT_HEARTBEAT_DB_WRITE_INTERVAL_MS = 5 * 60_000;
 const WORKER_REFRESH_PENDING_ACK_TIMEOUT_MS = 30_000;
 /** Long fallback interval for cross-pod capability sync checks on heartbeat when no operations are active. */
 const CAPABILITY_HEARTBEAT_FALLBACK_INTERVAL_MS = 60_000;
+const CAPABILITY_SYNC_RETRY_BACKOFF_MS = 5_000;
 /** Cache controlled-node hostId resolution within a connection generation before periodic fallback recheck. */
 const REMOTE_DESKTOP_NODE_CONTEXT_RECHECK_MS = 60_000;
 /** Bounded positive ownership cache for DB-verified main sessions; invalidated on session removal/disconnect. */
@@ -2922,6 +2923,8 @@ export class WsBridge {
   private serverName: string | null = null;
   private lastCapabilityRevisionSent = 0;
   private capabilitySyncInitialized = false;
+  private capabilitySyncRetryPending = false;
+  private capabilitySyncRetryPromise: Promise<void> | null = null;
   private lastCapabilityHeartbeatRefreshAt = 0;
   private activeCapabilityOperations = new Set<string>();
   private remoteDesktopNodeContextCache: {
@@ -5494,39 +5497,49 @@ export class WsBridge {
   ): Promise<void> {
     const ownerUserId = this.daemonOwnerUserId;
     if (!ownerUserId || !this.canAcceptCapabilityOperation(ownerUserId)) return;
-    await this.expirePreActivationCapabilityOperations(
-      db,
-      socket,
-      expectedGeneration,
-      ownerUserId,
-    );
-    const record = await getCapabilitySyncSnapshot(db, {
-      ownerUserId,
-      maxItems: CAPABILITY_LIMITS.LIST_MAX,
-      afterRevision,
-    });
-    if (this.daemonWs !== socket || this.daemonGeneration !== expectedGeneration) return;
-    socket.send(JSON.stringify(toCapabilitySyncSnapshot(
-      record,
-      afterRevision === undefined ? CAPABILITY_SYNC_MSG.SNAPSHOT : CAPABILITY_SYNC_MSG.DELTA,
-      this.capabilityAuthorizationSigner ? [this.capabilityAuthorizationSigner.key] : [],
-    )));
-    const authority = await getCapabilityAuthorityRecordSet(db, {
-      ownerUserId,
-      serverId: this.serverId,
-    });
-    if (this.daemonWs !== socket || this.daemonGeneration !== expectedGeneration) return;
-    socket.send(JSON.stringify(toCapabilitySyncAuthorityFrame(
-      authority,
-      this.capabilityAuthorizationSigner ? [this.capabilityAuthorizationSigner.key] : [],
-    )));
-    this.lastCapabilityRevisionSent = record.revision;
-    await this.replayPendingCapabilityBlobUploads(db, socket, expectedGeneration, ownerUserId);
-    await this.replayPendingCapabilityAuthorizations(db, socket, expectedGeneration, ownerUserId);
-    await this.replayLocalCapabilityManageRequests(db, socket, expectedGeneration, ownerUserId);
-    if (this.daemonWs !== socket || this.daemonGeneration !== expectedGeneration) return;
-    this.capabilitySyncInitialized = true;
-    this.lastCapabilityHeartbeatRefreshAt = Date.now();
+    try {
+      await this.expirePreActivationCapabilityOperations(
+        db,
+        socket,
+        expectedGeneration,
+        ownerUserId,
+      );
+      const record = await getCapabilitySyncSnapshot(db, {
+        ownerUserId,
+        maxItems: CAPABILITY_LIMITS.LIST_MAX,
+        afterRevision,
+      });
+      if (this.daemonWs !== socket || this.daemonGeneration !== expectedGeneration) return;
+      socket.send(JSON.stringify(toCapabilitySyncSnapshot(
+        record,
+        afterRevision === undefined ? CAPABILITY_SYNC_MSG.SNAPSHOT : CAPABILITY_SYNC_MSG.DELTA,
+        this.capabilityAuthorizationSigner ? [this.capabilityAuthorizationSigner.key] : [],
+      )));
+      const authority = await getCapabilityAuthorityRecordSet(db, {
+        ownerUserId,
+        serverId: this.serverId,
+      });
+      if (this.daemonWs !== socket || this.daemonGeneration !== expectedGeneration) return;
+      socket.send(JSON.stringify(toCapabilitySyncAuthorityFrame(
+        authority,
+        this.capabilityAuthorizationSigner ? [this.capabilityAuthorizationSigner.key] : [],
+      )));
+      await this.replayPendingCapabilityBlobUploads(db, socket, expectedGeneration, ownerUserId);
+      await this.replayPendingCapabilityAuthorizations(db, socket, expectedGeneration, ownerUserId);
+      await this.replayLocalCapabilityManageRequests(db, socket, expectedGeneration, ownerUserId);
+      if (this.daemonWs !== socket || this.daemonGeneration !== expectedGeneration) return;
+      this.lastCapabilityRevisionSent = record.revision;
+      this.capabilitySyncInitialized = true;
+      this.capabilitySyncRetryPending = false;
+      this.lastCapabilityHeartbeatRefreshAt = Date.now();
+    } catch (error) {
+      if (this.daemonWs === socket && this.daemonGeneration === expectedGeneration) {
+        this.capabilitySyncInitialized = false;
+        this.capabilitySyncRetryPending = true;
+        this.lastCapabilityHeartbeatRefreshAt = Date.now();
+      }
+      throw error;
+    }
   }
 
   private async refreshCapabilitySyncOnHeartbeat(
@@ -5535,9 +5548,43 @@ export class WsBridge {
     expectedGeneration: number,
   ): Promise<void> {
     const ownerUserId = this.daemonOwnerUserId;
-    if (!ownerUserId
-      || !this.capabilitySyncInitialized
-      || !this.canAcceptCapabilityOperation(ownerUserId)) return;
+    if (!ownerUserId || !this.canAcceptCapabilityOperation(ownerUserId)) return;
+    if (!this.capabilitySyncInitialized) {
+      if (!this.capabilitySyncRetryPending || this.capabilitySyncRetryPromise) return;
+      const now = Date.now();
+      if (
+        this.lastCapabilityHeartbeatRefreshAt > 0
+        && (now - this.lastCapabilityHeartbeatRefreshAt) < CAPABILITY_SYNC_RETRY_BACKOFF_MS
+      ) {
+        return;
+      }
+      this.lastCapabilityHeartbeatRefreshAt = now;
+      const retryTask = this.capabilityInbound
+        .catch(() => undefined)
+        .then(async () => {
+          if (
+            this.daemonWs !== socket
+            || this.daemonGeneration !== expectedGeneration
+            || this.capabilitySyncInitialized
+            || !this.capabilitySyncRetryPending
+          ) {
+            return;
+          }
+          await this.sendCapabilitySnapshot(db, socket, expectedGeneration);
+        })
+        .catch((error: unknown) => {
+          logger.warn({ error, serverId: this.serverId }, 'Capability snapshot retry on heartbeat failed');
+        });
+      this.capabilityInbound = retryTask;
+      this.capabilitySyncRetryPromise = retryTask;
+      void retryTask.finally(() => {
+        if (this.capabilitySyncRetryPromise === retryTask) {
+          this.capabilitySyncRetryPromise = null;
+        }
+      });
+      await retryTask;
+      return;
+    }
     const hasPendingWork = this.activeCapabilityOperations.size > 0 || this.pendingCapabilityManage.size > 0;
     const now = Date.now();
     if (!hasPendingWork
@@ -8109,6 +8156,8 @@ export class WsBridge {
     this.daemonAuthenticatedAt = 0;
     this.lastCapabilityRevisionSent = 0;
     this.capabilitySyncInitialized = false;
+    this.capabilitySyncRetryPending = false;
+    this.capabilitySyncRetryPromise = null;
     this.lastCapabilityHeartbeatRefreshAt = 0;
     this.activeCapabilityOperations.clear();
     this.resetRemoteDesktopNodeContextState({ clearInFlight: true });
@@ -10022,6 +10071,9 @@ export class WsBridge {
         this.pendingClaimTransition = null;
         this.claimUpdatedSentGeneration = null;
         this.serverName = null;
+        this.capabilitySyncInitialized = false;
+        this.capabilitySyncRetryPending = false;
+        this.capabilitySyncRetryPromise = null;
         this.lastCapabilityHeartbeatRefreshAt = 0;
         this.activeCapabilityOperations.clear();
         this.resetRemoteDesktopNodeContextState({ clearInFlight: true });
