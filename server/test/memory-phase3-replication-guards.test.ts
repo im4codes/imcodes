@@ -40,6 +40,7 @@ function makeDb() {
   const rows = new Map<string, Row>();
   const tokenHashA = sha256Hex('token-a');
   const tokenHashB = sha256Hex('token-b');
+  const tokenHashOther = sha256Hex('token-other');
 
   const db: Database = {
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
@@ -52,6 +53,9 @@ function makeDb() {
         }
         if (params[0] === 'srv-b' && params[1] === tokenHashB) {
           return { id: 'srv-b', team_id: null, user_id: 'user-1', node_role: 'full', revoked_at: null, owner_status: 'active' } as T;
+        }
+        if (params[0] === 'srv-other' && params[1] === tokenHashOther) {
+          return { id: 'srv-other', team_id: null, user_id: 'user-2', node_role: 'full', revoked_at: null, owner_status: 'active' } as T;
         }
         return null;
       }
@@ -75,9 +79,17 @@ function makeDb() {
     execute: async (sql: string, params: unknown[] = []) => {
       const n = sql.toLowerCase().replace(/\s+/g, ' ').trim();
       if (n.startsWith('insert into shared_context_projections')) {
-        // Assert SQL carries monotonic updated_at guard and personal server_id guard.
+        // Assert SQL carries monotonic updated_at guard, omits server_id from the
+        // personal branch (allowing re-bound daemons of the same user), and keeps
+        // server_id = excluded.server_id in the non-personal branch.
         expect(n).toContain('excluded.updated_at >= shared_context_projections.updated_at');
-        expect(n).toContain('shared_context_projections.server_id = excluded.server_id');
+        const personalBranchMatch = n.match(/\(excluded\.scope = 'personal'([^)]*)\)/);
+        const nonPersonalBranchMatch = n.match(/\(excluded\.scope <> 'personal'([^)]*)\)/);
+        expect(personalBranchMatch).not.toBeNull();
+        expect(nonPersonalBranchMatch).not.toBeNull();
+        expect(personalBranchMatch![1]).toContain('shared_context_projections.user_id = excluded.user_id');
+        expect(personalBranchMatch![1]).not.toContain('shared_context_projections.server_id = excluded.server_id');
+        expect(nonPersonalBranchMatch![1]).toContain('shared_context_projections.server_id = excluded.server_id');
         const incoming: Row = {
           id: String(params[0]),
           server_id: String(params[1]),
@@ -102,9 +114,15 @@ function makeDb() {
         }
         const canUpdate = existing.status === 'active'
           && incoming.updated_at >= existing.updated_at
-          && existing.scope === incoming.scope
-          && existing.user_id === incoming.user_id
-          && existing.server_id === incoming.server_id;
+          && (incoming.scope === 'personal'
+            ? existing.scope === 'personal'
+              && existing.user_id === incoming.user_id
+            : existing.scope === incoming.scope
+              && existing.server_id === incoming.server_id
+              && existing.user_id === incoming.user_id
+              && existing.enterprise_id === incoming.enterprise_id
+              && existing.workspace_id === incoming.workspace_id
+              && existing.project_id === incoming.project_id);
         if (!canUpdate) return { changes: 0 };
         rows.set(incoming.id, {
           ...existing,
@@ -141,7 +159,7 @@ describe('memory phase 3 server replication guards', () => {
     storeProjectionEmbeddingMock.mockResolvedValue(undefined);
   });
 
-  it('preserves newer revision on out-of-order stale write and acknowledges without overwriting embedding', async () => {
+  it('preserves newer revision on out-of-order stale write (same server and re-bound same-user server) without overwriting embedding', async () => {
     const { db, rows } = makeDb();
     const app = makeApp(db);
 
@@ -195,11 +213,39 @@ describe('memory phase 3 server replication guards', () => {
     expect(rows.get('proj-bucket-1')?.summary).toBe('newer rev B');
     expect(rows.get('proj-bucket-1')?.updated_at).toBe(200);
 
+    // Same-user re-bound daemon sending an older updatedAt is also acknowledged as accepted_stale
+    // without overwriting the newer revision or embedding.
+    const staleRebound = await app.request('/api/server/srv-b/shared-context/processed', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-b', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-1' },
+        projections: [{
+          id: 'proj-bucket-1',
+          namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-1' },
+          class: 'recent_summary',
+          origin: 'chat_compacted',
+          sourceEventIds: ['evt-0'],
+          summary: 'stale rebound rev',
+          content: { rev: '0' },
+          createdAt: 100,
+          updatedAt: 180,
+        }],
+      }),
+    });
+    expect(staleRebound.status).toBe(200);
+    const staleReboundBody = await staleRebound.json() as { ok: boolean; acceptedIds: string[]; projectionCount: number };
+    expect(staleReboundBody.ok).toBe(true);
+    expect(staleReboundBody.acceptedIds).toContain('proj-bucket-1');
+    expect(staleReboundBody.projectionCount).toBe(1);
+    expect(rows.get('proj-bucket-1')?.summary).toBe('newer rev B');
+    expect(rows.get('proj-bucket-1')?.updated_at).toBe(200);
+
     await new Promise((r) => setTimeout(r, 15));
     expect(storeProjectionEmbeddingMock).not.toHaveBeenCalled();
   });
 
-  it('prevents cross-server personal overwrite on legacy ID collision', async () => {
+  it('allows a re-bound daemon of the same user to update a personal projection with newer/equal updatedAt while blocking cross-user overwrite', async () => {
     const { db, rows } = makeDb();
     const app = makeApp(db);
 
@@ -209,7 +255,7 @@ describe('memory phase 3 server replication guards', () => {
       body: JSON.stringify({
         namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-1' },
         projections: [{
-          id: 'legacy-colliding-id',
+          id: 'rebound-personal-id',
           namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-1' },
           class: 'recent_summary',
           origin: 'chat_compacted',
@@ -223,13 +269,40 @@ describe('memory phase 3 server replication guards', () => {
     });
     expect(fromA.status).toBe(200);
 
+    // Cross-user overwrite with higher updatedAt MUST be rejected and preserve user-1's row.
+    const fromOther = await app.request('/api/server/srv-other/shared-context/processed', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-other', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-2' },
+        projections: [{
+          id: 'rebound-personal-id',
+          namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-2' },
+          class: 'recent_summary',
+          origin: 'chat_compacted',
+          sourceEventIds: ['evt-other'],
+          summary: 'from user 2',
+          content: { daemon: 'other' },
+          createdAt: 100,
+          updatedAt: 999,
+        }],
+      }),
+    });
+    expect(fromOther.status).toBe(200);
+    const bodyOther = await fromOther.json() as { acceptedIds: string[]; projectionCount: number };
+    expect(bodyOther.acceptedIds).not.toContain('rebound-personal-id');
+    expect(bodyOther.projectionCount).toBe(0);
+    expect(rows.get('rebound-personal-id')?.user_id).toBe('user-1');
+    expect(rows.get('rebound-personal-id')?.summary).toBe('from daemon A');
+
+    // Same-user re-bound daemon with newer updatedAt MUST succeed (keeping original server_id column untouched).
     const fromB = await app.request('/api/server/srv-b/shared-context/processed', {
       method: 'POST',
       headers: { Authorization: 'Bearer token-b', 'Content-Type': 'application/json' },
       body: JSON.stringify({
         namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-1' },
         projections: [{
-          id: 'legacy-colliding-id',
+          id: 'rebound-personal-id',
           namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-1' },
           class: 'recent_summary',
           origin: 'chat_compacted',
@@ -237,15 +310,18 @@ describe('memory phase 3 server replication guards', () => {
           summary: 'from daemon B',
           content: { daemon: 'B' },
           createdAt: 100,
-          updatedAt: 500,
+          updatedAt: 200,
         }],
       }),
     });
     expect(fromB.status).toBe(200);
-    const bodyB = await fromB.json() as { acceptedIds: string[] };
-    expect(bodyB.acceptedIds).not.toContain('legacy-colliding-id');
-    expect(rows.get('legacy-colliding-id')?.server_id).toBe('srv-a');
-    expect(rows.get('legacy-colliding-id')?.summary).toBe('from daemon A');
+    const bodyB = await fromB.json() as { acceptedIds: string[]; projectionCount: number };
+    expect(bodyB.acceptedIds).toContain('rebound-personal-id');
+    expect(bodyB.projectionCount).toBe(1);
+    expect(rows.get('rebound-personal-id')?.user_id).toBe('user-1');
+    expect(rows.get('rebound-personal-id')?.server_id).toBe('srv-a');
+    expect(rows.get('rebound-personal-id')?.summary).toBe('from daemon B');
+    expect(rows.get('rebound-personal-id')?.updated_at).toBe(200);
   });
 
   it('truncates oversized recent_summary payloads at 8,000 chars on the server', async () => {

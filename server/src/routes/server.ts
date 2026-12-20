@@ -2437,8 +2437,7 @@ async function executeSharedContextProjectionReplication(
             AND (
               (excluded.scope = 'personal'
                 AND shared_context_projections.scope = 'personal'
-                AND shared_context_projections.user_id = excluded.user_id
-                AND shared_context_projections.server_id = excluded.server_id)
+                AND shared_context_projections.user_id = excluded.user_id)
               OR
               (excluded.scope <> 'personal'
                 AND shared_context_projections.scope = excluded.scope
@@ -2493,17 +2492,18 @@ async function executeSharedContextProjectionReplication(
           ) {
             return 'retired';
           }
-          // Out-of-order/stale write for the same active row owned by this server:
-          // preserve the newer server revision and acknowledge cleanly without
-          // overwriting summary/content/updated_at or embeddings.
+          // Out-of-order/stale write for the same active row owned by this user (personal,
+          // including a re-bound daemon) or by this server (non-personal): preserve the
+          // newer server revision and acknowledge cleanly without overwriting
+          // summary/content/updated_at or embeddings.
           const sameOwnerActive = Boolean(
             existing
             && (existing.status ?? 'active') === 'active'
-            && existing.server_id === serverRow.serverId
             && existing.scope === safeScope
             && (isPersonal
               ? existing.user_id === serverRow.userId
-              : existing.user_id === safeUserId
+              : existing.server_id === serverRow.serverId
+                && existing.user_id === safeUserId
                 && existing.enterprise_id === safeEnterpriseId
                 && existing.workspace_id === safeWorkspaceId
                 && existing.project_id === projection.namespace.projectId),
