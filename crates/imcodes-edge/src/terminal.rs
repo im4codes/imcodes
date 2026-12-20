@@ -3302,12 +3302,64 @@ fn build_target_user_env<'a>(
 }
 
 #[cfg(unix)]
-fn interactive_login_args_for_shell(shell_label: &str) -> Vec<String> {
-    match shell_label {
-        "powershell" | "pwsh" => vec!["-NoLogo".to_string()],
-        "csh" | "tcsh" => vec!["-l".to_string()],
-        _ => vec!["-l".to_string(), "-i".to_string()],
+fn should_skip_login_shell_for_first_login_wizard_at(
+    is_root: bool,
+    marker_path: &Path,
+    profile_d_dir: &Path,
+) -> bool {
+    if !is_root || !marker_path.is_file() {
+        return false;
     }
+    let Ok(entries) = std::fs::read_dir(profile_d_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with("armbian-check-first-login")
+            && name_str.ends_with(".sh")
+            && entry.path().is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn should_skip_login_shell_for_first_login_wizard(is_root: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        should_skip_login_shell_for_first_login_wizard_at(
+            is_root,
+            Path::new("/root/.not_logged_in_yet"),
+            Path::new("/etc/profile.d"),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = is_root;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn interactive_shell_args(shell_label: &str, skip_login: bool) -> Vec<String> {
+    match (shell_label, skip_login) {
+        ("powershell" | "pwsh", _) => vec!["-NoLogo".to_string()],
+        ("csh" | "tcsh", true) => Vec::new(),
+        ("csh" | "tcsh", false) => vec!["-l".to_string()],
+        (_, true) => vec!["-i".to_string()],
+        (_, false) => vec!["-l".to_string(), "-i".to_string()],
+    }
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn interactive_login_args_for_shell(shell_label: &str) -> Vec<String> {
+    interactive_shell_args(shell_label, false)
 }
 
 #[cfg(unix)]
@@ -3330,6 +3382,19 @@ fn resolve_shell_spec_for_user_with(
     target_user: Option<&UnixTargetUser>,
     effective_user: Option<&UnixCurrentUser>,
 ) -> Result<ShellSpec, (&'static str, String)> {
+    let is_effective_root = target_user
+        .map_or_else(|| effective_user.is_some_and(|u| u.uid == 0), |u| u.uid == 0);
+    let skip_login = should_skip_login_shell_for_first_login_wizard(is_effective_root);
+    resolve_shell_spec_for_user_with_login_policy(hint, target_user, effective_user, skip_login)
+}
+
+#[cfg(unix)]
+fn resolve_shell_spec_for_user_with_login_policy(
+    hint: &str,
+    target_user: Option<&UnixTargetUser>,
+    effective_user: Option<&UnixCurrentUser>,
+    skip_login: bool,
+) -> Result<ShellSpec, (&'static str, String)> {
     let usable_shell = |raw: &str| -> Option<(String, String)> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || is_nologin_shell(trimmed) || !Path::new(trimmed).is_file() {
@@ -3348,7 +3413,7 @@ fn resolve_shell_spec_for_user_with(
             if let Some(user) = target_user {
                 if let Some((exec_path, label)) = usable_shell(&user.login_shell) {
                     return Ok(ShellSpec {
-                        args: interactive_login_args_for_shell(&label),
+                        args: interactive_shell_args(&label, skip_login),
                         executable: exec_path,
                         label,
                         env: Vec::new(),
@@ -3361,7 +3426,7 @@ fn resolve_shell_spec_for_user_with(
                     if let Ok(env_shell) = std::env::var("SHELL") {
                         if let Some((exec_path, label)) = usable_shell(&env_shell) {
                             return Ok(ShellSpec {
-                                args: interactive_login_args_for_shell(&label),
+                                args: interactive_shell_args(&label, skip_login),
                                 executable: exec_path,
                                 label,
                                 env: Vec::new(),
@@ -3379,7 +3444,7 @@ fn resolve_shell_spec_for_user_with(
                         let skip_root_sh = false;
                         if !skip_root_sh {
                             return Ok(ShellSpec {
-                                args: interactive_login_args_for_shell(&label),
+                                args: interactive_shell_args(&label, skip_login),
                                 executable: exec_path,
                                 label,
                                 env: Vec::new(),
@@ -3392,7 +3457,7 @@ fn resolve_shell_spec_for_user_with(
                     if let Ok(env_shell) = std::env::var("SHELL") {
                         if let Some((exec_path, label)) = usable_shell(&env_shell) {
                             return Ok(ShellSpec {
-                                args: interactive_login_args_for_shell(&label),
+                                args: interactive_shell_args(&label, skip_login),
                                 executable: exec_path,
                                 label,
                                 env: Vec::new(),
@@ -3410,7 +3475,7 @@ fn resolve_shell_spec_for_user_with(
                 if Path::new(path).is_file() {
                     return Ok(ShellSpec {
                         executable: path.to_string(),
-                        args: interactive_login_args_for_shell(label),
+                        args: interactive_shell_args(label, skip_login),
                         label: label.to_string(),
                         env: Vec::new(),
                         target_user: target_user.cloned(),
@@ -3419,7 +3484,7 @@ fn resolve_shell_spec_for_user_with(
             }
             Ok(ShellSpec {
                 executable: "sh".to_string(),
-                args: interactive_login_args_for_shell("sh"),
+                args: interactive_shell_args("sh", skip_login),
                 label: "sh".to_string(),
                 env: Vec::new(),
                 target_user: target_user.cloned(),
@@ -3427,28 +3492,28 @@ fn resolve_shell_spec_for_user_with(
         }
         "bash" => Ok(ShellSpec {
             executable: "bash".to_string(),
-            args: interactive_login_args_for_shell("bash"),
+            args: interactive_shell_args("bash", skip_login),
             label: "bash".to_string(),
             env: Vec::new(),
             target_user: target_user.cloned(),
         }),
         "sh" => Ok(ShellSpec {
             executable: "sh".to_string(),
-            args: interactive_login_args_for_shell("sh"),
+            args: interactive_shell_args("sh", skip_login),
             label: "sh".to_string(),
             env: Vec::new(),
             target_user: target_user.cloned(),
         }),
         "zsh" => Ok(ShellSpec {
             executable: "zsh".to_string(),
-            args: interactive_login_args_for_shell("zsh"),
+            args: interactive_shell_args("zsh", skip_login),
             label: "zsh".to_string(),
             env: Vec::new(),
             target_user: target_user.cloned(),
         }),
         "powershell" => Ok(ShellSpec {
             executable: "pwsh".to_string(),
-            args: interactive_login_args_for_shell("powershell"),
+            args: interactive_shell_args("powershell", skip_login),
             label: "powershell".to_string(),
             env: Vec::new(),
             target_user: target_user.cloned(),
@@ -8364,6 +8429,326 @@ mod tests {
             "expected ~/.local/bin in PATH, got {:?}",
             parts[3]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn armbian_first_login_wizard_detection_respects_root_marker_and_hooks() {
+        let dir =
+            std::env::temp_dir().join(format!("imcodes_armbian_wizard_{}", uuid::Uuid::new_v4()));
+        let profile_d = dir.join("profile.d");
+        std::fs::create_dir_all(&profile_d).unwrap();
+        let marker = dir.join(".not_logged_in_yet");
+
+        // Missing marker and empty profile.d -> false even for root.
+        assert!(!should_skip_login_shell_for_first_login_wizard_at(
+            true,
+            &marker,
+            &profile_d
+        ));
+
+        // Marker present, only unrelated .sh hook -> false.
+        std::fs::write(&marker, "").unwrap();
+        std::fs::write(profile_d.join("99-unrelated.sh"), "#!/bin/sh\n").unwrap();
+        assert!(!should_skip_login_shell_for_first_login_wizard_at(
+            true,
+            &marker,
+            &profile_d
+        ));
+
+        // Directory with matching name must not trigger skip_login.
+        let fake_dir_hook = profile_d.join("armbian-check-first-login-dir.sh");
+        std::fs::create_dir(&fake_dir_hook).unwrap();
+        assert!(!should_skip_login_shell_for_first_login_wizard_at(
+            true,
+            &marker,
+            &profile_d
+        ));
+        std::fs::remove_dir(&fake_dir_hook).unwrap();
+
+        // Standard Armbian hook triggers skip_login for root, never for non-root.
+        let hook = profile_d.join("armbian-check-first-login.sh");
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        assert!(should_skip_login_shell_for_first_login_wizard_at(
+            true,
+            &marker,
+            &profile_d
+        ));
+        assert!(!should_skip_login_shell_for_first_login_wizard_at(
+            false,
+            &marker,
+            &profile_d
+        ));
+
+        // SSH variant also triggers skip_login for root, never for non-root.
+        std::fs::remove_file(&hook).unwrap();
+        let ssh_hook = profile_d.join("armbian-check-first-login-ssh.sh");
+        std::fs::write(&ssh_hook, "#!/bin/sh\n").unwrap();
+        assert!(should_skip_login_shell_for_first_login_wizard_at(
+            true,
+            &marker,
+            &profile_d
+        ));
+        assert!(!should_skip_login_shell_for_first_login_wizard_at(
+            false,
+            &marker,
+            &profile_d
+        ));
+
+        // Once the marker is removed (after setup), login shell resumes.
+        std::fs::remove_file(&marker).unwrap();
+        assert!(!should_skip_login_shell_for_first_login_wizard_at(
+            true,
+            &marker,
+            &profile_d
+        ));
+        // Files created by this test are cleaned up; the helper itself never mutates real files.
+        assert!(ssh_hook.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_spec_skip_login_policy_covers_all_hints_and_non_root_boundary() {
+        let eff_root = UnixCurrentUser {
+            username: "root".to_string(),
+            uid: 0,
+            gid: 0,
+            home_dir: "/root".to_string(),
+            login_shell: "/bin/sh".to_string(),
+        };
+        let non_root_target = UnixTargetUser {
+            username: "alice".to_string(),
+            uid: 1000,
+            gid: 1000,
+            supplementary_gids: vec![1000],
+            home_dir: "/home/alice".to_string(),
+            login_shell: "/bin/sh".to_string(),
+        };
+
+        // skip_login = true: drops -l for POSIX shells, preserves -i / -NoLogo / empty for csh/tcsh.
+        let default_root_skip =
+            resolve_shell_spec_for_user_with_login_policy("default", None, Some(&eff_root), true)
+                .unwrap();
+        assert_eq!(default_root_skip.args, vec!["-i"]);
+        for hint in ["bash", "sh", "zsh"] {
+            let spec =
+                resolve_shell_spec_for_user_with_login_policy(hint, None, Some(&eff_root), true)
+                    .unwrap();
+            assert_eq!(spec.args, vec!["-i"], "expected [-i] for {hint} skip_login=true");
+        }
+        let pwsh_skip = resolve_shell_spec_for_user_with_login_policy(
+            "powershell",
+            None,
+            Some(&eff_root),
+            true,
+        )
+        .unwrap();
+        assert_eq!(pwsh_skip.args, vec!["-NoLogo"]);
+        assert!(interactive_shell_args("csh", true).is_empty());
+        assert!(interactive_shell_args("tcsh", true).is_empty());
+        assert_eq!(interactive_shell_args("csh", false), vec!["-l"]);
+        assert_eq!(interactive_shell_args("tcsh", false), vec!["-l"]);
+        assert_eq!(interactive_shell_args("pwsh", true), vec!["-NoLogo"]);
+        assert_eq!(interactive_shell_args("pwsh", false), vec!["-NoLogo"]);
+
+        // skip_login = false: retains exact existing login args across all hints & non-root target.
+        let default_non_root = resolve_shell_spec_for_user_with_login_policy(
+            "default",
+            Some(&non_root_target),
+            Some(&eff_root),
+            false,
+        )
+        .unwrap();
+        assert_eq!(default_non_root.args, vec!["-l", "-i"]);
+        for hint in ["bash", "sh", "zsh"] {
+            let spec = resolve_shell_spec_for_user_with_login_policy(
+                hint,
+                Some(&non_root_target),
+                Some(&eff_root),
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                spec.args,
+                vec!["-l", "-i"],
+                "expected [-l, -i] for {hint} skip_login=false"
+            );
+        }
+        let pwsh_login = resolve_shell_spec_for_user_with_login_policy(
+            "powershell",
+            Some(&non_root_target),
+            Some(&eff_root),
+            false,
+        )
+        .unwrap();
+        assert_eq!(pwsh_login.args, vec!["-NoLogo"]);
+        assert_eq!(interactive_login_args_for_shell("bash"), vec!["-l", "-i"]);
+        assert_eq!(interactive_login_args_for_shell("tcsh"), vec!["-l"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_pty_skip_login_bypasses_poisoned_login_profiles_and_keeps_baseline_env() {
+        use std::io::{Read, Write};
+
+        let eff_root = UnixCurrentUser {
+            username: "root".to_string(),
+            uid: 0,
+            gid: 0,
+            home_dir: "/root".to_string(),
+            login_shell: "/bin/bash".to_string(),
+        };
+
+        // Empty and minimal parent PATH still resolve to a usable baseline environment for root.
+        for parent_path in [None, Some(""), Some("/usr/bin")] {
+            let plan = crate::user_context::resolve_unix_runtime_env_and_cwd_with(
+                true,
+                None,
+                &eff_root,
+                None,
+                "/bin/bash",
+                parent_path,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                |_| true,
+            )
+            .expect("resolve root runtime env");
+            let get = |key: &str| {
+                plan.env
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("")
+            };
+            assert_eq!(get("HOME"), "/root");
+            assert_eq!(get("USER"), "root");
+            assert_eq!(get("LOGNAME"), "root");
+            assert_eq!(get("SHELL"), "/bin/bash");
+            let resolved_path = get("PATH");
+            for required in ["/usr/local/bin", "/usr/bin", "/bin"] {
+                assert!(
+                    resolved_path.split(':').any(|p| p == required),
+                    "expected {required} in baseline PATH {resolved_path:?} for parent={parent_path:?}"
+                );
+            }
+            assert_eq!(plan.cwd.as_deref(), Some("/root"));
+        }
+
+        let tmp_home =
+            std::env::temp_dir().join(format!("imcodes_pty_skip_login_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_home).unwrap();
+        let tmp_home_str = tmp_home.to_string_lossy().into_owned();
+        let poisoned = "echo FIRST_LOGIN_WIZARD_HIJACK\nexit 99\n";
+        std::fs::write(tmp_home.join(".profile"), poisoned).unwrap();
+        std::fs::write(tmp_home.join(".bash_profile"), poisoned).unwrap();
+
+        let mut hints = vec!["sh"];
+        if Path::new("/bin/bash").is_file() {
+            hints.push("bash");
+        }
+        for hint in hints {
+            let run_pty_case = |skip_login: bool, input: &'static str| {
+                let eff_root_clone = eff_root.clone();
+                let tmp_home_clone = tmp_home_str.clone();
+                async move {
+                    let fut = tokio::task::spawn_blocking(move || -> (String, Option<i32>) {
+                        let mut spec = resolve_shell_spec_for_user_with_login_policy(
+                            hint,
+                            None,
+                            Some(&eff_root_clone),
+                            skip_login,
+                        )
+                        .unwrap();
+                        spec.env.push(("HOME".to_string(), tmp_home_clone.clone()));
+                        let mut spawned = platform_pty::spawn_inner_with_scope(
+                            &spec,
+                            Some(&tmp_home_clone),
+                            120,
+                            24,
+                            false,
+                            None,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("spawn {hint} skip_login={skip_login} failed: {e:?}")
+                        });
+                        let mut reader = spawned.reader.take().unwrap();
+                        let mut writer = spawned.writer.take().unwrap();
+                        let mut waiter = spawned.waiter.take().unwrap();
+                        if !input.is_empty() {
+                            writer.write_all(input.as_bytes()).unwrap();
+                            writer.flush().unwrap();
+                        }
+                        let mut buf = Vec::new();
+                        let _ = reader.read_to_end(&mut buf);
+                        let exit = waiter.wait();
+                        (String::from_utf8_lossy(&buf).into_owned(), exit.exit_code)
+                    });
+                    tokio::time::timeout(Duration::from_secs(5), fut)
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("timed out waiting for {hint} skip_login={skip_login} PTY exit")
+                        })
+                        .unwrap()
+                }
+            };
+
+            let (login_out, login_code) = run_pty_case(false, "").await;
+            assert!(
+                login_out.contains("FIRST_LOGIN_WIZARD_HIJACK"),
+                "expected login {hint} with HOME={tmp_home_str} to hit poisoned profile: {login_out:?}"
+            );
+            assert_eq!(
+                login_code,
+                Some(99),
+                "expected login {hint} exit 99 from poisoned profile: {login_out:?}"
+            );
+
+            let (skip_out, skip_code) = run_pty_case(
+                true,
+                "printf 'ENV_CHECK=%s|%s|%s|%s|%s\\n' \"$PATH\" \"$HOME\" \"$USER\" \"$LOGNAME\" \"$SHELL\"\necho SHELL_OK\nexit 0\n",
+            )
+            .await;
+            assert_eq!(
+                skip_code,
+                Some(0),
+                "expected skip_login {hint} exit 0: {skip_out:?}"
+            );
+            assert!(
+                !skip_out.contains("FIRST_LOGIN_WIZARD_HIJACK"),
+                "skip_login {hint} must bypass poisoned login profiles: {skip_out:?}"
+            );
+            assert!(
+                skip_out.contains("SHELL_OK"),
+                "expected SHELL_OK from skip_login {hint}: {skip_out:?}"
+            );
+            let env_line = skip_out
+                .lines()
+                .filter(|line| !line.contains("printf"))
+                .find_map(|line| line.split_once("ENV_CHECK=").map(|(_, rest)| rest.trim()))
+                .unwrap_or_else(|| panic!("missing ENV_CHECK line for {hint}: {skip_out:?}"));
+            let parts: Vec<&str> = env_line.splitn(5, '|').collect();
+            assert_eq!(parts.len(), 5, "unexpected ENV_CHECK for {hint}: {env_line:?}");
+            assert!(
+                parts[0].split(':').any(|p| p == "/usr/bin")
+                    && parts[0].split(':').any(|p| p == "/bin"),
+                "expected usable PATH for {hint}, got {:?}",
+                parts[0]
+            );
+            assert_eq!(parts[1], tmp_home_str, "unexpected HOME for {hint}");
+            for (idx, name) in [(2, "USER"), (3, "LOGNAME"), (4, "SHELL")] {
+                assert!(
+                    !parts[idx].trim().is_empty(),
+                    "expected non-empty {name} for {hint}, got {env_line:?}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_home);
     }
 
     #[cfg(windows)]
