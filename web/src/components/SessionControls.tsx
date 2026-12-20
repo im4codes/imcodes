@@ -2207,6 +2207,8 @@ interface ActiveButtonTrigger {
   /** Composer snapshot captured when the bare trigger was inserted/updated. */
   textSnapshot: string;
   inModelStage?: boolean;
+  /** True when `/model` stage-1 reused an existing space from the original suffix. */
+  borrowedTrailingSpace?: boolean;
 }
 
 type InlineTriggerRangeKind = QuickTriggerButtonKind | 'model' | 'alias' | 'machine' | 'skill';
@@ -2222,6 +2224,8 @@ interface RecordedInlineTriggerRange {
   end: number;
   /** Exact preserveEditingLines composer text snapshot when the range was recorded. */
   textSnapshot: string;
+  /** True when `/model` stage-1 reused an existing space from the original suffix. */
+  borrowedTrailingSpace?: boolean;
 }
 
 interface SavedPickerSelection {
@@ -4569,6 +4573,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       if (active.inModelStage) {
         active.inModelStage = false;
+        active.borrowedTrailingSpace = false;
       }
       if (/[\s/\uFF0F]/u.test(tail)) {
         activeButtonTriggerRef.current = null;
@@ -7967,8 +7972,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const range = resolveTriggerReplaceRange('command', activeTrigger, { recorded: recordedRange });
       if (range && !range.stale) {
         const after = range.text.slice(range.end);
-        const alreadyHasSpace = after.startsWith(' ');
-        const inserted = alreadyHasSpace ? SESSION_MODEL_COMMAND : `${SESSION_MODEL_COMMAND} `;
+        const borrowedTrailingSpace = after.startsWith(' ');
+        const inserted = borrowedTrailingSpace ? SESSION_MODEL_COMMAND : `${SESSION_MODEL_COMMAND} `;
         const nextText = `${range.text.slice(0, range.start)}${inserted}${after}`;
         const modelRangeEnd = range.start + SESSION_MODEL_COMMAND.length + 1;
         const el = divRef.current;
@@ -7987,6 +7992,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             insertedText: `${activeTrigger.addedLeadingSpace ? ' ' : ''}${inserted}`,
             textSnapshot: nextText,
             inModelStage: true,
+            borrowedTrailingSpace,
           };
         }
         setInlineTriggerRange({
@@ -7996,6 +8002,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           symbolStart: range.start,
           end: modelRangeEnd,
           textSnapshot: nextText,
+          borrowedTrailingSpace,
         });
         setQuickSuggestionKind('model');
         setQuickSuggestionQuery('');
@@ -8022,6 +8029,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const triggerKind: QuickTriggerButtonKind = quickSuggestionKind === 'phrase' ? 'phrase' : 'command';
     const range = resolveTriggerReplaceRange(triggerKind, activeTrigger, { recorded: recordedRange });
     if (range) {
+      const restoreBorrowedSpace = Boolean(
+        quickSuggestionKind === 'model'
+        && (recordedRange?.borrowedTrailingSpace || activeTrigger?.borrowedTrailingSpace),
+      );
       consumeActiveButtonTrigger();
       consumeButtonPickerSelection('quick');
       clearInlineTriggerRange('quick');
@@ -8029,6 +8040,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setQuickSuggestionQuery('');
       setQuickSuggestionHighlightIdx(0);
       if (range.stale) return;
+      if (restoreBorrowedSpace) {
+        const before = range.text.slice(0, range.start);
+        const after = ` ${range.text.slice(range.end)}`;
+        const nextText = `${before}${nextValue}${after}`;
+        const caretOffset = before.length + nextValue.length;
+        const el = divRef.current;
+        if (el) {
+          writeComposerManualText(el, nextText);
+          focusComposerForTyping();
+          setComposerCaretOffset(el, caretOffset);
+        }
+        if (!nextText.trim()) setInlineVoiceExpanded(false);
+        setHasText(!!nextText.trim());
+        publishComposerText(nextText);
+        syncMobileComposerMetrics();
+        syncHistoryEditOrDraft(nextText, activeHistory);
+        return;
+      }
       replaceComposerRange(range.start, range.end, nextValue, {
         trailingSpace: 'if_after',
         leadingSpaceIfNeeded: false,
@@ -18645,7 +18674,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 setP2pOpen(true);
               } else if (activeBtnTrigger) {
                 const { kind, query, trigger } = activeBtnTrigger;
-                activeButtonTriggerRef.current = { ...trigger, textSnapshot: editingText };
+                const borrowedTrailingSpace = kind === 'model' ? Boolean(trigger.borrowedTrailingSpace) : false;
+                let nextInsertedText = trigger.insertedText;
+                if (kind === 'model' && query === '') {
+                  const fullSpan = editingText.slice(trigger.start, caretOffset);
+                  nextInsertedText = borrowedTrailingSpace ? fullSpan.slice(0, -1) : fullSpan;
+                } else if (kind === 'command' && query === '') {
+                  nextInsertedText = `${trigger.addedLeadingSpace ? ' ' : ''}${editingText.slice(trigger.symbolStart, caretOffset)}`;
+                }
+                activeButtonTriggerRef.current = {
+                  ...trigger,
+                  insertedText: nextInsertedText,
+                  textSnapshot: editingText,
+                  borrowedTrailingSpace,
+                };
                 const rangeOwner: InlinePickerOwner = (kind === 'phrase' || kind === 'command' || kind === 'model') ? 'quick' : kind;
                 setInlineTriggerRange({
                   owner: rangeOwner,
@@ -18654,6 +18696,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   symbolStart: trigger.symbolStart,
                   end: caretOffset,
                   textSnapshot: editingText,
+                  ...(borrowedTrailingSpace ? { borrowedTrailingSpace: true } : {}),
                 });
                 if (kind === 'cloud_doc') {
                   closeCompetingPickersForCloudDoc();

@@ -2632,7 +2632,7 @@ describe('mobile composer focus dual-row quick triggers', () => {
       expect(readCaret(input)).toBe('/model '.length);
       fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
       expect(input.textContent).toBe('/model opus[1M] After');
-      expect(readCaret(input)).toBe('/model opus[1M] '.length);
+      expect(readCaret(input)).toBe('/model opus[1M]'.length);
 
       setDraftAndCaret(input, '/moAfter', 3);
       fireEvent.input(input);
@@ -2725,6 +2725,60 @@ describe('mobile composer focus dual-row quick triggers', () => {
       typeCharByChar(input, 'co');
       expect(container.querySelector('[data-slash-command="/compact"]')).toBeTruthy();
       clickTrigger(toolbar, 'command');
+
+      // Round 3 P0: /model stage transition, backspace to bare /, typed /model , and borrowed trailing spaces.
+      // (a) Before |After -> / -> /model -> backspace to bare / -> toggle off (and switch button) restores Before After.
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('Before /model After');
+      setDraftAndCaret(input, 'Before /After', 8);
+      fireEvent.input(input, { inputType: 'deleteContentBackward' });
+      clickTrigger(toolbar, 'command');
+      expect(input.textContent).toBe('Before After');
+
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      setDraftAndCaret(input, 'Before /After', 8);
+      fireEvent.input(input, { inputType: 'deleteContentBackward' });
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('Before %After');
+      expect(input.textContent).not.toContain('/');
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('Before After');
+
+      // (b) Before |After -> / -> type "model " -> toggle off (and selected range restore) removes entire /model .
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'command');
+      typeCharByChar(input, 'model ');
+      expect(input.textContent).toBe('Before /model After');
+      clickTrigger(toolbar, 'command');
+      expect(input.textContent).toBe('Before After');
+
+      setDraftAndCaret(input, 'Before Mid After', 7, 10);
+      clickTrigger(toolbar, 'command');
+      typeCharByChar(input, 'model ');
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('Before % After');
+      expect(input.textContent).not.toContain('/model');
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('Before Mid After');
+
+      // (c) Before |  After (two original spaces after caret) preserves both spaces on /model pick and cancel.
+      setDraftAndCaret(input, 'Before   After', 7);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('Before /model  After');
+      clickTrigger(toolbar, 'command');
+      expect(input.textContent).toBe('Before   After');
+
+      setDraftAndCaret(input, 'Before   After', 7);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+      expect(input.textContent).toBe('Before /model opus[1M]  After');
+      expect(readCaret(input)).toBe('Before /model opus[1M]'.length);
     } finally {
       apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
       listCloudDocsMock.mockResolvedValue({ docs: [] } as any);
