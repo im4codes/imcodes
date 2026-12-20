@@ -9,10 +9,11 @@ use crate::config::{
     default_credential_path, now_epoch_ms, resolve_default_edge_paths, EdgeConfig, DAEMON_VERSION,
 };
 use crate::enrollment::{
-    anonymous_enroll, create_qr_auth_session, extract_enrollment_from_executable, load_credential,
-    normalize_server_origin, persist_credential_and_identity, poll_qr_auth_session,
-    redeem_enrollment_v2, validate_enrollment_payload, ControlledNodeCredential, EnrollmentPayload,
-    DEFAULT_ANONYMOUS_SERVER_URL, QR_AUTH_MODE_CLAIM_ONLY,
+    anonymous_enroll_in_state_dir, create_qr_auth_session, extract_enrollment_from_executable,
+    load_credential, normalize_server_origin, persist_credential_and_identity,
+    poll_qr_auth_session, redeem_enrollment_v2_in_state_dir, validate_enrollment_payload,
+    ControlledNodeCredential, EnrollmentPayload, DEFAULT_ANONYMOUS_SERVER_URL,
+    QR_AUTH_MODE_CLAIM_ONLY,
 };
 use crate::extension::{EdgeExtension, NoopEdgeExtension, RemoteDesktopBridge};
 use crate::install_report::{
@@ -1472,7 +1473,7 @@ where
 {
     let (cred, _) = ensure_anonymous_or_load_credential_with(
         &cfg.credential_path,
-        || anonymous_enroll(server_url, None, None, None),
+        || anonymous_enroll_in_state_dir(server_url, None, None, None, &cfg.state_dir),
         |enrolled| persist_credential_and_identity(cfg, enrolled),
     )
     .await?;
@@ -2283,7 +2284,7 @@ pub async fn async_main_with_extension(args: Vec<String>, ext: Arc<dyn EdgeExten
             std::process::exit(1);
         }
         if let Some(payload) = explicit_payload {
-            let mut cred = match redeem_enrollment_v2(&payload).await {
+            let mut cred = match redeem_enrollment_v2_in_state_dir(&payload, &cfg.state_dir).await {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("imcodes-edge: enroll v2 redeem failed: {e}");
@@ -2344,6 +2345,8 @@ pub async fn async_main_with_extension(args: Vec<String>, ext: Arc<dyn EdgeExten
         let service_dir_ref = service_dir.as_deref();
         let cfg_for_rd = cfg.clone();
         let cfg_for_wait = cfg.clone();
+        let state_dir_for_redeem = cfg.state_dir.clone();
+        let state_dir_for_anon = cfg.state_dir.clone();
         let locale_for_rd = locale.clone();
         let feature_enabled = remote_desktop::is_remote_desktop_feature_enabled();
         let env_opt_in = env_install_remote_desktop_opt_in();
@@ -2373,22 +2376,31 @@ pub async fn async_main_with_extension(args: Vec<String>, ext: Arc<dyn EdgeExten
                     service_dir_ref,
                 )
             },
-            |payload| async move {
-                let mut cred = redeem_enrollment_v2(&payload).await?;
-                if cred.bound_user.is_none() {
-                    cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
+            |payload| {
+                let state_dir_for_redeem = state_dir_for_redeem.clone();
+                async move {
+                    let mut cred =
+                        redeem_enrollment_v2_in_state_dir(&payload, &state_dir_for_redeem).await?;
+                    if cred.bound_user.is_none() {
+                        cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
+                    }
+                    Ok(cred)
                 }
-                Ok(cred)
             },
-            || async move {
-                let url = anon_url_for_enroll
-                    .as_deref()
-                    .unwrap_or(DEFAULT_ANONYMOUS_SERVER_URL);
-                let mut cred = anonymous_enroll(url, None, None, None).await?;
-                if cred.bound_user.is_none() {
-                    cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
+            || {
+                let state_dir_for_anon = state_dir_for_anon.clone();
+                async move {
+                    let url = anon_url_for_enroll
+                        .as_deref()
+                        .unwrap_or(DEFAULT_ANONYMOUS_SERVER_URL);
+                    let mut cred =
+                        anonymous_enroll_in_state_dir(url, None, None, None, &state_dir_for_anon)
+                            .await?;
+                    if cred.bound_user.is_none() {
+                        cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
+                    }
+                    Ok(cred)
                 }
-                Ok(cred)
             },
             &|peers| persist_trust_peers(&cfg.state_dir, peers),
             &|| {
@@ -2526,6 +2538,7 @@ pub async fn async_main_with_extension(args: Vec<String>, ext: Arc<dyn EdgeExten
     }
 
     let is_superseded = instance_lock::is_superseded_exe_path(&current_exe);
+    let state_dir_for_runtime_anon = cfg.state_dir.clone();
     let (instance_lock, mut cred, enrolled_anonymously) = match bootstrap_runtime_lock_and_credential_with(
         &cfg,
         service::is_upgrade_probe_process(),
@@ -2536,7 +2549,19 @@ pub async fn async_main_with_extension(args: Vec<String>, ext: Arc<dyn EdgeExten
         open_local_panel_fallback,
         server_url.as_deref(),
         || instance_lock::acquire_daemon_instance_lock(&cfg, &current_exe),
-        |origin| async move { anonymous_enroll(&origin, None, None, None).await },
+        |origin| {
+            let state_dir_for_runtime_anon = state_dir_for_runtime_anon.clone();
+            async move {
+                anonymous_enroll_in_state_dir(
+                    &origin,
+                    None,
+                    None,
+                    None,
+                    &state_dir_for_runtime_anon,
+                )
+                .await
+            }
+        },
         |cred| persist_credential_and_identity(&cfg, cred),
     )
     .await

@@ -3,12 +3,15 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::default_state_dir;
-use crate::kvm::driver::{AIKVM_CONFIG_FILENAME, LEGACY_ONEKVM_CONFIG_FILENAME};
+use crate::kvm::ch9329::ENV_KVM_HID_SERIAL_DEV;
+use crate::kvm::driver::{KvmFileConfig, AIKVM_CONFIG_FILENAME, LEGACY_ONEKVM_CONFIG_FILENAME};
+use crate::kvm::usb_ui_bridge::ENV_KVM_UI_SERIAL_DEV;
 
 pub const MAX_ENROLLMENT_HOSTNAME_CHARS: usize = 64;
+pub const MAX_ENROLLMENT_HOSTNAME_UTF16_LEN: usize = 64;
 const MAX_PROBE_FILE_BYTES: u64 = 64 * 1024;
 const MAX_UNTRIMMED_SERIAL_LEN: usize = 12;
 const SERIAL_TAIL_LEN: usize = 8;
@@ -73,13 +76,21 @@ pub struct HardwareSerialProbeContext {
 
 impl HardwareSerialProbeContext {
     pub fn host_default() -> Self {
+        Self::host_default_with_state_dir(None)
+    }
+
+    pub fn host_default_with_state_dir(state_dir: Option<&Path>) -> Self {
         Self {
             proc_root: PathBuf::from("/proc"),
             sys_root: PathBuf::from("/sys"),
             etc_root: PathBuf::from("/etc"),
             dev_root: PathBuf::from("/dev"),
             var_root: PathBuf::from("/var"),
-            state_dir: Some(default_state_dir()),
+            state_dir: Some(
+                state_dir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(default_state_dir),
+            ),
             extra_aikvm_markers: vec![
                 PathBuf::from("/kvmapp"),
                 PathBuf::from("/userdata/jetkvm"),
@@ -125,8 +136,35 @@ fn read_first_env(ctx: &HardwareSerialProbeContext, keys: &[&str]) -> Option<Str
     None
 }
 
+fn open_regular_file_nonblocking(path: &Path) -> Option<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        Some(file)
+    }
+    #[cfg(not(unix))]
+    {
+        if !std::fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let file = File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        Some(file)
+    }
+}
+
 fn read_bounded_bytes(path: &Path) -> Option<Vec<u8>> {
-    let file = File::open(path).ok()?;
+    let file = open_regular_file_nonblocking(path)?;
     let mut buf = Vec::new();
     file.take(MAX_PROBE_FILE_BYTES).read_to_end(&mut buf).ok()?;
     Some(buf)
@@ -153,36 +191,58 @@ fn is_disabled_driver(val: &str) -> bool {
     DISABLED_DRIVER_VALUES.contains(&val.trim().to_ascii_lowercase().as_str())
 }
 
-fn check_aikvm_config_file(state_dir: &Path) -> Option<bool> {
-    let raw = read_bounded_lossy(&state_dir.join(AIKVM_CONFIG_FILENAME))
-        .or_else(|| read_bounded_lossy(&state_dir.join(LEGACY_ONEKVM_CONFIG_FILENAME)))?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let obj = parsed.as_object()?;
-    for key in ["driver", "backend"] {
-        if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
-            if !val.is_empty() {
-                return Some(!is_disabled_driver(val));
-            }
-        }
+fn is_truthy_env(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AikvmFileDecision {
+    Driver(bool),
+    ExplicitTarget,
+    Unset,
+}
+
+fn check_aikvm_config_file(state_dir: &Path) -> AikvmFileDecision {
+    let Some(raw) = read_bounded_lossy(&state_dir.join(AIKVM_CONFIG_FILENAME))
+        .or_else(|| read_bounded_lossy(&state_dir.join(LEGACY_ONEKVM_CONFIG_FILENAME)))
+    else {
+        return AikvmFileDecision::Unset;
+    };
+    let Ok(parsed) = serde_json::from_str::<KvmFileConfig>(&raw) else {
+        return AikvmFileDecision::Unset;
+    };
+    if let Some(driver) = parsed
+        .driver
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return AikvmFileDecision::Driver(!is_disabled_driver(driver));
     }
-    for key in [
-        "url",
-        "videoDevice",
-        "video_device",
-        "hidSerialDev",
-        "hidSerialDevice",
-        "hid_serial_device",
-        "gadgetPath",
-    ] {
-        if obj
-            .get(key)
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            return Some(true);
-        }
+    let has_explicit_target = [
+        parsed.url.as_deref(),
+        parsed.video_device.as_deref(),
+        parsed.msd_dir.as_deref(),
+        parsed.gadget_path.as_deref(),
+        parsed.ui_serial_dev.as_deref(),
+        parsed.hid_serial_device.as_deref(),
+        parsed.atx_power_gpio.as_deref(),
+        parsed.atx_reset_gpio.as_deref(),
+        parsed.atx_power_led.as_deref(),
+        parsed.atx_hdd_led.as_deref(),
+    ]
+    .into_iter()
+    .any(|opt| opt.is_some_and(|s| !s.trim().is_empty()))
+        || parsed.auto_create_gadget
+        || parsed.enable_ui_serial == Some(true);
+    if has_explicit_target {
+        AikvmFileDecision::ExplicitTarget
+    } else {
+        AikvmFileDecision::Unset
     }
-    None
 }
 
 /// Fast, strictly local, side-effect-free AIKVM host detection used during enrollment.
@@ -190,24 +250,38 @@ pub fn is_aikvm_enrollment_host(ctx: &HardwareSerialProbeContext) -> bool {
     if let Some(driver) = read_first_env(ctx, &["IMCODES_KVM_DRIVER", "IMCODES_KVM_BACKEND"]) {
         return !is_disabled_driver(&driver);
     }
+    let file_decision = ctx
+        .state_dir
+        .as_deref()
+        .map(check_aikvm_config_file)
+        .unwrap_or(AikvmFileDecision::Unset);
+    if let AikvmFileDecision::Driver(enabled) = file_decision {
+        return enabled;
+    }
     if read_first_env(
         ctx,
         &[
             "IMCODES_KVM_URL",
             "IMCODES_ONEKVM_URL",
             "IMCODES_KVM_VIDEO_DEVICE",
-            "IMCODES_KVM_HID_SERIAL_DEV",
-            "IMCODES_KVM_HID_SERIAL_DEVICE",
+            "IMCODES_KVM_MSD_DIR",
+            "IMCODES_KVM_GADGET_PATH",
+            ENV_KVM_UI_SERIAL_DEV,
+            ENV_KVM_HID_SERIAL_DEV,
+            "IMCODES_KVM_ATX_POWER_GPIO",
+            "IMCODES_KVM_ATX_RESET_GPIO",
+            "IMCODES_KVM_ATX_POWER_LED",
+            "IMCODES_KVM_ATX_HDD_LED",
         ],
     )
     .is_some()
+        || read_first_env(ctx, &["IMCODES_KVM_AUTO_GADGET", "IMCODES_KVM_ENABLE_UI_SERIAL"])
+            .is_some_and(|v| is_truthy_env(&v))
     {
         return true;
     }
-    if let Some(ref state_dir) = ctx.state_dir {
-        if let Some(configured) = check_aikvm_config_file(state_dir) {
-            return configured;
-        }
+    if file_decision == AikvmFileDecision::ExplicitTarget {
+        return true;
     }
     if has_dir_entry_with_prefix(&ctx.sys_root.join("class/hidg"), "hidg")
         || has_dir_entry_with_prefix(&ctx.dev_root, "hidg")
@@ -362,6 +436,33 @@ fn net_interface_priority(name: &str) -> u8 {
     }
 }
 
+fn has_virtual_net_components(path: &Path) -> bool {
+    let normal_parts: Vec<&str> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    normal_parts.windows(3).any(|w| {
+        w[0].eq_ignore_ascii_case("devices")
+            && w[1].eq_ignore_ascii_case("virtual")
+            && w[2].eq_ignore_ascii_case("net")
+    })
+}
+
+fn is_virtual_net_sysfs_path(path: &Path) -> bool {
+    if std::fs::read_link(path)
+        .ok()
+        .is_some_and(|target| has_virtual_net_components(&target))
+    {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .is_some_and(|resolved| has_virtual_net_components(&resolved))
+}
+
 fn detect_primary_nic_mac_serial(sys_root: &Path) -> Option<String> {
     let net_dir = sys_root.join("class/net");
     let entries = std::fs::read_dir(&net_dir).ok()?;
@@ -369,10 +470,11 @@ fn detect_primary_nic_mac_serial(sys_root: &Path) -> Option<String> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_str()?.to_string();
-            if is_virtual_net_interface(&name) {
+            let path = entry.path();
+            if is_virtual_net_interface(&name) || is_virtual_net_sysfs_path(&path) {
                 return None;
             }
-            Some((net_interface_priority(&name), name, entry.path()))
+            Some((net_interface_priority(&name), name, path))
         })
         .collect();
     ifaces.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -449,32 +551,79 @@ pub fn detect_hardware_serial(ctx: &HardwareSerialProbeContext) -> Option<String
     None
 }
 
-/// Formats `<base_hostname>-<serial>` with deduplication and char-safe prefix truncation
-/// so `-<serial>` is always preserved within `MAX_ENROLLMENT_HOSTNAME_CHARS` (64 chars).
+fn truncate_to_utf16_len(s: &str, max_utf16: usize) -> &str {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let ch_len = ch.len_utf16();
+        if used + ch_len > max_utf16 {
+            break;
+        }
+        used += ch_len;
+        end = idx + ch.len_utf8();
+    }
+    &s[..end]
+}
+
+fn split_existing_serial_suffix<'a>(
+    base: &'a str,
+    serial: &str,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let serial_byte_len = serial.len();
+    if base.len() <= serial_byte_len {
+        return None;
+    }
+    let serial_start = base.len() - serial_byte_len;
+    if !base.is_char_boundary(serial_start) {
+        return None;
+    }
+    let existing_serial = &base[serial_start..];
+    if !existing_serial.eq_ignore_ascii_case(serial) {
+        return None;
+    }
+    let before = &base[..serial_start];
+    let sep = if before.ends_with('-') {
+        "-"
+    } else if before.ends_with('_') {
+        "_"
+    } else {
+        return None;
+    };
+    let prefix = &before[..before.len() - sep.len()];
+    Some((prefix, sep, existing_serial))
+}
+
+fn format_prefix_with_suffix(raw_prefix: &str, sep: &str, serial: &str) -> String {
+    let suffix = format!("{sep}{serial}");
+    let suffix_utf16 = suffix.encode_utf16().count();
+    if suffix_utf16 >= MAX_ENROLLMENT_HOSTNAME_UTF16_LEN {
+        return truncate_to_utf16_len(serial, MAX_ENROLLMENT_HOSTNAME_UTF16_LEN).to_string();
+    }
+    let max_prefix_utf16 = MAX_ENROLLMENT_HOSTNAME_UTF16_LEN - suffix_utf16;
+    let prefix_raw = truncate_to_utf16_len(raw_prefix, max_prefix_utf16);
+    let prefix = prefix_raw.trim_end_matches(|c: char| c == '-' || c == '_' || c.is_whitespace());
+    if prefix.is_empty() {
+        return truncate_to_utf16_len(serial, MAX_ENROLLMENT_HOSTNAME_UTF16_LEN).to_string();
+    }
+    format!("{prefix}{suffix}")
+}
+
+/// Formats `<base_hostname>-<serial>` with deduplication and UTF-16-safe prefix truncation
+/// so `-<serial>` (or an existing `-<serial>` / `_<serial>` suffix) is always preserved
+/// within `MAX_ENROLLMENT_HOSTNAME_UTF16_LEN` (64 UTF-16 code units, matching server storage).
 pub fn format_aikvm_hostname(base_hostname: &str, serial: Option<&str>) -> String {
     let base = base_hostname.trim();
     let base = if base.is_empty() { "unknown-host" } else { base };
     let Some(serial) = serial.map(str::trim).filter(|s| !s.is_empty()) else {
-        return base.chars().take(MAX_ENROLLMENT_HOSTNAME_CHARS).collect();
+        return truncate_to_utf16_len(base, MAX_ENROLLMENT_HOSTNAME_UTF16_LEN).to_string();
     };
-    let base_lower = base.to_ascii_lowercase();
-    let serial_lower = serial.to_ascii_lowercase();
-    if base_lower == serial_lower
-        || base_lower.ends_with(&format!("-{serial_lower}"))
-        || base_lower.ends_with(&format!("_{serial_lower}"))
-    {
-        return base.chars().take(MAX_ENROLLMENT_HOSTNAME_CHARS).collect();
+    if base.eq_ignore_ascii_case(serial) {
+        return truncate_to_utf16_len(base, MAX_ENROLLMENT_HOSTNAME_UTF16_LEN).to_string();
     }
-
-    let suffix = format!("-{serial}");
-    let suffix_len = suffix.chars().count();
-    let max_prefix = MAX_ENROLLMENT_HOSTNAME_CHARS.saturating_sub(suffix_len);
-    let prefix_raw: String = base.chars().take(max_prefix).collect();
-    let prefix = prefix_raw.trim_end_matches(|c: char| c == '-' || c == '_' || c.is_whitespace());
-    if prefix.is_empty() {
-        return serial.chars().take(MAX_ENROLLMENT_HOSTNAME_CHARS).collect();
+    if let Some((prefix, sep, existing_serial)) = split_existing_serial_suffix(base, serial) {
+        return format_prefix_with_suffix(prefix, sep, existing_serial);
     }
-    format!("{prefix}{suffix}")
+    format_prefix_with_suffix(base, "-", serial)
 }
 
 /// Computes the enrollment hostname for a given host base name and probe context.
@@ -490,7 +639,14 @@ pub fn enrollment_hostname_for_host(
     format_aikvm_hostname(base_hostname, serial.as_deref())
 }
 
-/// Computes the enrollment hostname for the current host environment.
+/// Computes the enrollment hostname for the current host using the specified state directory.
+pub fn enrollment_hostname_fallback_in_state_dir(state_dir: &Path) -> String {
+    let base = crate::config::host_name_fallback();
+    let ctx = HardwareSerialProbeContext::host_default_with_state_dir(Some(state_dir));
+    enrollment_hostname_for_host(&base, &ctx)
+}
+
+/// Computes the enrollment hostname for the current host environment (default state directory).
 pub fn enrollment_hostname_fallback() -> String {
     let base = crate::config::host_name_fallback();
     let ctx = HardwareSerialProbeContext::host_default();
@@ -774,8 +930,201 @@ mod tests {
 
         let long_utf8 = "测试节点-".repeat(20);
         let formatted_utf8 = format_aikvm_hostname(&long_utf8, Some("016f41b1"));
-        assert!(formatted_utf8.chars().count() <= MAX_ENROLLMENT_HOSTNAME_CHARS);
+        assert!(formatted_utf8.encode_utf16().count() <= MAX_ENROLLMENT_HOSTNAME_UTF16_LEN);
         assert!(formatted_utf8.ends_with("-016f41b1"));
         assert!(!formatted_utf8.ends_with("--016f41b1"));
+
+        // Overlong names already carrying a matching -serial / _serial suffix must preserve it.
+        let overlong_dash = format!("{}-016F41B1", "a".repeat(80));
+        let fixed_dash = format_aikvm_hostname(&overlong_dash, Some("016f41b1"));
+        assert_eq!(fixed_dash.encode_utf16().count(), MAX_ENROLLMENT_HOSTNAME_UTF16_LEN);
+        assert!(fixed_dash.ends_with("-016F41B1"));
+        assert_eq!(fixed_dash.len(), 64);
+
+        let overlong_underscore = format!("{}_016F41B1", "a".repeat(80));
+        let fixed_underscore = format_aikvm_hostname(&overlong_underscore, Some("016f41b1"));
+        assert_eq!(
+            fixed_underscore.encode_utf16().count(),
+            MAX_ENROLLMENT_HOSTNAME_UTF16_LEN
+        );
+        assert!(fixed_underscore.ends_with("_016F41B1"));
+
+        // Non-BMP prefixes must be budgeted by UTF-16 code units so server slice(0, 64) keeps serial.
+        let emoji_with_suffix = format!("{}-016f41b1", "🚀".repeat(28));
+        let fixed_emoji_suffix = format_aikvm_hostname(&emoji_with_suffix, Some("016f41b1"));
+        assert!(fixed_emoji_suffix.encode_utf16().count() <= MAX_ENROLLMENT_HOSTNAME_UTF16_LEN);
+        assert_eq!(fixed_emoji_suffix.encode_utf16().count(), 63);
+        assert!(fixed_emoji_suffix.ends_with("-016f41b1"));
+
+        let emoji_base = "🚀".repeat(35);
+        let formatted_emoji = format_aikvm_hostname(&emoji_base, Some("016f41b1"));
+        assert!(formatted_emoji.encode_utf16().count() <= MAX_ENROLLMENT_HOSTNAME_UTF16_LEN);
+        assert_eq!(formatted_emoji.encode_utf16().count(), 63);
+        assert!(formatted_emoji.ends_with("-016f41b1"));
+
+        let emoji_no_serial = format_aikvm_hostname(&"🚀".repeat(40), None);
+        assert_eq!(emoji_no_serial.encode_utf16().count(), MAX_ENROLLMENT_HOSTNAME_UTF16_LEN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mac_layer_skips_virtual_sysfs_net_interfaces_and_keeps_physical() {
+        let tmp = TestTempDir::new();
+        let ctx = HardwareSerialProbeContext::isolated(tmp.path());
+        write_file(
+            &ctx.etc_root.join("machine-id"),
+            b"1111222233334444555566667777aaaa\n",
+        );
+
+        let virt_br0 = ctx.sys_root.join("devices/virtual/net/br0");
+        write_file(&virt_br0.join("address"), b"02:01:02:03:04:05\n");
+        let virt_eth0 = ctx.sys_root.join("devices/virtual/net/eth0");
+        write_file(&virt_eth0.join("address"), b"02:aa:bb:cc:dd:ee\n");
+
+        let net_dir = ctx.sys_root.join("class/net");
+        fs::create_dir_all(&net_dir).unwrap();
+        std::os::unix::fs::symlink("../../devices/virtual/net/br0", net_dir.join("br0")).unwrap();
+        std::os::unix::fs::symlink("../../devices/virtual/net/eth0", net_dir.join("eth0"))
+            .unwrap();
+        assert!(virt_br0.join("address").is_file());
+        assert!(net_dir.join("br0/address").is_file());
+        assert!(net_dir.join("eth0/address").is_file());
+
+        // Only virtual interfaces exist -> must fall back to machine-id.
+        assert_eq!(detect_hardware_serial(&ctx), Some("7777aaaa".to_string()));
+
+        // Adding a physical wireless NIC must beat both virtual br0 and virtual eth0.
+        let phys_wlan0 = ctx.sys_root.join("devices/platform/soc/net/wlan0");
+        write_file(&phys_wlan0.join("address"), b"04:11:22:33:44:55\n");
+        std::os::unix::fs::symlink(
+            "../../devices/platform/soc/net/wlan0",
+            net_dir.join("wlan0"),
+        )
+        .unwrap();
+        assert!(net_dir.join("wlan0/address").is_file());
+        assert_eq!(detect_hardware_serial(&ctx), Some("041122334455".to_string()));
+    }
+
+    #[test]
+    fn aikvm_config_aliases_env_vars_and_state_dir_precedence_match_driver() {
+        let tmp = TestTempDir::new();
+        let mut ctx = HardwareSerialProbeContext::isolated(tmp.path());
+        write_file(
+            &ctx.etc_root.join("machine-id"),
+            b"1111222233334444555566667777aaaa\n",
+        );
+        let state_dir = ctx.state_dir.clone().unwrap();
+
+        // baseUrl alias enables detection without markers.
+        write_file(
+            &state_dir.join(AIKVM_CONFIG_FILENAME),
+            br#"{"baseUrl":"http://127.0.0.1:8080"}"#,
+        );
+        assert!(is_aikvm_enrollment_host(&ctx));
+        assert_eq!(enrollment_hostname_for_host("box", &ctx), "box-7777aaaa");
+
+        // msdDir / gadgetPath / autoCreateGadget enable detection.
+        write_file(
+            &state_dir.join(AIKVM_CONFIG_FILENAME),
+            br#"{"msdDir":"/var/lib/msd"}"#,
+        );
+        assert!(is_aikvm_enrollment_host(&ctx));
+        write_file(
+            &state_dir.join(AIKVM_CONFIG_FILENAME),
+            br#"{"gadgetPath":"/sys/kernel/config/usb_gadget/g1"}"#,
+        );
+        assert!(is_aikvm_enrollment_host(&ctx));
+        write_file(
+            &state_dir.join(AIKVM_CONFIG_FILENAME),
+            br#"{"autoCreateGadget":true}"#,
+        );
+        assert!(is_aikvm_enrollment_host(&ctx));
+
+        // Explicit driver="none" overrides IMCODES_KVM_MSD_DIR env var and markers.
+        write_file(
+            &state_dir.join(AIKVM_CONFIG_FILENAME),
+            br#"{"driver":"none"}"#,
+        );
+        write_file(&ctx.etc_root.join("kvmd/main.yaml"), b"kvmd: {}\n");
+        ctx.env_overrides = Some(vec![(
+            "IMCODES_KVM_MSD_DIR".to_string(),
+            "/var/lib/msd".to_string(),
+        )]);
+        assert!(!is_aikvm_enrollment_host(&ctx));
+        assert_eq!(enrollment_hostname_for_host("box", &ctx), "box");
+
+        // Explicit IMCODES_KVM_DRIVER overrides file driver="none".
+        ctx.env_overrides = Some(vec![(
+            "IMCODES_KVM_DRIVER".to_string(),
+            "v4l2_hid".to_string(),
+        )]);
+        assert!(is_aikvm_enrollment_host(&ctx));
+
+        // Explicit env MSD_DIR / GADGET_PATH / AUTO_GADGET enable when driver is unset.
+        fs::remove_dir_all(ctx.etc_root.join("kvmd")).unwrap();
+        fs::remove_file(state_dir.join(AIKVM_CONFIG_FILENAME)).unwrap();
+        for (k, v) in [
+            ("IMCODES_KVM_MSD_DIR", "/var/lib/msd"),
+            ("IMCODES_KVM_GADGET_PATH", "/sys/kernel/config/usb_gadget/g1"),
+            ("IMCODES_KVM_AUTO_GADGET", "true"),
+        ] {
+            ctx.env_overrides = Some(vec![(k.to_string(), v.to_string())]);
+            assert!(is_aikvm_enrollment_host(&ctx), "expected {k} to enable AIKVM");
+        }
+        ctx.env_overrides = Some(vec![(
+            "IMCODES_KVM_AUTO_GADGET".to_string(),
+            "false".to_string(),
+        )]);
+        assert!(!is_aikvm_enrollment_host(&ctx));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_config_and_serial_files_are_skipped_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        fn mkfifo(path: &Path) {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed for {}: {}", path.display(), std::io::Error::last_os_error());
+        }
+
+        let tmp = TestTempDir::new();
+        let ctx = HardwareSerialProbeContext::isolated(tmp.path());
+        let state_dir = ctx.state_dir.clone().unwrap();
+        mkfifo(&state_dir.join(AIKVM_CONFIG_FILENAME));
+        mkfifo(&ctx.proc_root.join("device-tree/serial-number"));
+        write_file(
+            &ctx.etc_root.join("machine-id"),
+            b"1111222233334444555566667777cccc\n",
+        );
+
+        let ctx_non_aikvm = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(enrollment_hostname_for_host("box", &ctx_non_aikvm));
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "box");
+
+        // Fallback to onekvm.json must still work and FIFO serial-number must fall through to machine-id.
+        write_file(
+            &state_dir.join(LEGACY_ONEKVM_CONFIG_FILENAME),
+            br#"{"driver":"v4l2_hid"}"#,
+        );
+        let ctx_aikvm = ctx.clone();
+        let (tx2, rx2) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx2.send(enrollment_hostname_for_host("box", &ctx_aikvm));
+        });
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "box-7777cccc"
+        );
     }
 }

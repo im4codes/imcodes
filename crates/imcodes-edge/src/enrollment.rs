@@ -1,7 +1,7 @@
 use crate::config::{
     now_epoch_ms, runtime_arch, runtime_os, ABI_PROFILE_EDGE, EdgeConfig,
 };
-use crate::hardware_id::enrollment_hostname_fallback;
+use crate::hardware_id::{enrollment_hostname_for_host, HardwareSerialProbeContext};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -349,7 +349,25 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Redeems an enrollment payload against `<serverUrl>/api/enroll/v2/redeem`.
 pub async fn redeem_enrollment_v2(payload: &EnrollmentPayload) -> Result<ControlledNodeCredential, String> {
-    let hostname = enrollment_hostname_fallback();
+    redeem_enrollment_v2_in_state_dir(payload, &crate::config::default_state_dir()).await
+}
+
+/// Redeems an enrollment payload using the specified instance `state_dir` for AIKVM detection.
+pub async fn redeem_enrollment_v2_in_state_dir(
+    payload: &EnrollmentPayload,
+    state_dir: &Path,
+) -> Result<ControlledNodeCredential, String> {
+    let base_hostname = crate::config::host_name_fallback();
+    let ctx = HardwareSerialProbeContext::host_default_with_state_dir(Some(state_dir));
+    redeem_enrollment_v2_with_context(payload, &base_hostname, &ctx).await
+}
+
+pub(crate) async fn redeem_enrollment_v2_with_context(
+    payload: &EnrollmentPayload,
+    base_hostname: &str,
+    ctx: &HardwareSerialProbeContext,
+) -> Result<ControlledNodeCredential, String> {
+    let hostname = enrollment_hostname_for_host(base_hostname, ctx);
     redeem_enrollment_v2_with_hostname(payload, &hostname).await
 }
 
@@ -476,8 +494,49 @@ pub async fn anonymous_enroll(
     device_name: Option<&str>,
     install_id: Option<&str>,
 ) -> Result<ControlledNodeCredential, String> {
-    let resolved_device_name =
-        sanitize_anonymous_device_name_with_fallback(device_name, enrollment_hostname_fallback);
+    anonymous_enroll_in_state_dir(
+        server_url,
+        node_role,
+        device_name,
+        install_id,
+        &crate::config::default_state_dir(),
+    )
+    .await
+}
+
+/// Enrolls an unclaimed node anonymously using the specified instance `state_dir`
+/// for AIKVM detection when no explicit `device_name` is supplied.
+pub async fn anonymous_enroll_in_state_dir(
+    server_url: &str,
+    node_role: Option<&str>,
+    device_name: Option<&str>,
+    install_id: Option<&str>,
+    state_dir: &Path,
+) -> Result<ControlledNodeCredential, String> {
+    let base_hostname = crate::config::host_name_fallback();
+    let ctx = HardwareSerialProbeContext::host_default_with_state_dir(Some(state_dir));
+    anonymous_enroll_with_context(
+        server_url,
+        node_role,
+        device_name,
+        install_id,
+        &base_hostname,
+        &ctx,
+    )
+    .await
+}
+
+pub(crate) async fn anonymous_enroll_with_context(
+    server_url: &str,
+    node_role: Option<&str>,
+    device_name: Option<&str>,
+    install_id: Option<&str>,
+    base_hostname: &str,
+    ctx: &HardwareSerialProbeContext,
+) -> Result<ControlledNodeCredential, String> {
+    let resolved_device_name = sanitize_anonymous_device_name_with_fallback(device_name, || {
+        enrollment_hostname_for_host(base_hostname, ctx)
+    });
     anonymous_enroll_with_resolved_name(server_url, node_role, resolved_device_name, install_id).await
 }
 
@@ -1697,6 +1756,155 @@ mod tests {
         assert_eq!(captured[0]["hostname"], json!("onecloud-016f41b1"));
         assert_eq!(captured[1]["deviceName"], json!("onecloud-016f41b1"));
         assert_eq!(captured[2]["deviceName"], json!("Custom Lab Box"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn enrollment_naming_uses_instance_state_dir_not_default_dir() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "imcodes_enroll_state_dir_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let default_dir = tmp_dir.join("default_state");
+        let enabled_dir = tmp_dir.join("instance_enabled");
+        let plain_dir = tmp_dir.join("instance_plain");
+        let disabled_dir = tmp_dir.join("instance_disabled");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&enabled_dir).unwrap();
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        std::fs::create_dir_all(&disabled_dir).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("etc")).unwrap();
+        std::fs::write(
+            tmp_dir.join("etc/machine-id"),
+            b"1111222233334444555566667777aaaa\n",
+        )
+        .unwrap();
+        std::fs::write(
+            enabled_dir.join(crate::kvm::driver::AIKVM_CONFIG_FILENAME),
+            br#"{"baseUrl":"http://127.0.0.1:8080"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            disabled_dir.join(crate::kvm::driver::AIKVM_CONFIG_FILENAME),
+            br#"{"driver":"none"}"#,
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let origin_srv = origin.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for idx in 0..7 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: Value = serde_json::from_str(body_part).unwrap();
+                let is_redeem = req.starts_with("POST /api/enroll/v2/redeem ");
+                captured.push((is_redeem, parsed));
+                let (status, resp_body) = if is_redeem {
+                    (
+                        "200 OK",
+                        json!({
+                            "serverId": format!("srv_r_{idx}"),
+                            "nodeId": "3456789012",
+                            "nodeRole": "controlled",
+                            "abiProfile": ABI_PROFILE_EDGE,
+                        }),
+                    )
+                } else {
+                    (
+                        "201 Created",
+                        json!({
+                            "serverId": format!("srv_a_{idx}"),
+                            "token": "tok_anon_secret",
+                            "nodeId": "3456789012",
+                            "serverUrl": origin_srv,
+                            "claimState": "unclaimed",
+                            "nodeRole": "controlled",
+                        }),
+                    )
+                };
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            captured
+        });
+
+        let payload = EnrollmentPayload {
+            server_url: origin.clone(),
+            enroll_token: "enr_test_token_1234567890abcdef".to_string(),
+            abi_profile: Some(ABI_PROFILE_EDGE.to_string()),
+            owner_name: None,
+            with_remote_desktop: None,
+        };
+
+        // 1. Default dir empty, instance dir has baseUrl alias -> must append serial.
+        let mut ctx_enabled = HardwareSerialProbeContext::isolated(&tmp_dir);
+        ctx_enabled.state_dir = Some(enabled_dir.clone());
+        redeem_enrollment_v2_with_context(&payload, "box", &ctx_enabled)
+            .await
+            .unwrap();
+        anonymous_enroll_with_context(&origin, None, None, Some("i1"), "box", &ctx_enabled)
+            .await
+            .unwrap();
+        anonymous_enroll_with_context(
+            &origin,
+            None,
+            Some("Manual Name"),
+            Some("i2"),
+            "box",
+            &ctx_enabled,
+        )
+        .await
+        .unwrap();
+
+        // 2. Default dir enables AIKVM, plain instance dir is empty -> must NOT leak serial.
+        std::fs::write(
+            default_dir.join(crate::kvm::driver::AIKVM_CONFIG_FILENAME),
+            br#"{"driver":"v4l2_hid"}"#,
+        )
+        .unwrap();
+        let mut ctx_plain = HardwareSerialProbeContext::isolated(&tmp_dir);
+        ctx_plain.state_dir = Some(plain_dir.clone());
+        redeem_enrollment_v2_with_context(&payload, "box", &ctx_plain)
+            .await
+            .unwrap();
+        anonymous_enroll_with_context(&origin, None, None, Some("i3"), "box", &ctx_plain)
+            .await
+            .unwrap();
+
+        // 3. Default dir enables AIKVM, instance dir disables -> must NOT append serial.
+        let mut ctx_disabled = HardwareSerialProbeContext::isolated(&tmp_dir);
+        ctx_disabled.state_dir = Some(disabled_dir.clone());
+        redeem_enrollment_v2_with_context(&payload, "box", &ctx_disabled)
+            .await
+            .unwrap();
+        anonymous_enroll_with_context(&origin, None, None, Some("i4"), "box", &ctx_disabled)
+            .await
+            .unwrap();
+
+        let captured = server_task.await.unwrap();
+        assert_eq!(captured[0].1["hostname"], json!("box-7777aaaa"));
+        assert_eq!(captured[1].1["deviceName"], json!("box-7777aaaa"));
+        assert_eq!(captured[2].1["deviceName"], json!("Manual Name"));
+        assert_eq!(captured[3].1["hostname"], json!("box"));
+        assert_eq!(captured[4].1["deviceName"], json!("box"));
+        assert_eq!(captured[5].1["hostname"], json!("box"));
+        assert_eq!(captured[6].1["deviceName"], json!("box"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
