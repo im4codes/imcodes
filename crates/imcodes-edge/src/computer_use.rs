@@ -8464,6 +8464,8 @@ struct BrowserController {
     created_target_id: Option<String>,
     #[cfg(test)]
     test_pre_spawn_delay: Option<Duration>,
+    #[cfg(test)]
+    test_profile_created_tx: Option<tokio::sync::oneshot::Sender<PathBuf>>,
 }
 
 impl BrowserController {
@@ -8929,6 +8931,10 @@ impl BrowserController {
         // Record profile ownership immediately after creation so cancellation/timeout during
         // subsequent async port/spawn steps never leaks `temp_dir`.
         self.user_data_dir = Some(temp_dir.clone());
+        #[cfg(test)]
+        if let Some(tx) = self.test_profile_created_tx.take() {
+            let _ = tx.send(temp_dir.clone());
+        }
         #[cfg(test)]
         if let Some(delay) = self.test_pre_spawn_delay {
             tokio::time::sleep(delay).await;
@@ -29193,20 +29199,10 @@ pub(crate) mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fake_browser, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let before_dirs: std::collections::HashSet<PathBuf> = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .flatten()
-            .filter_map(|e| {
-                let is_browser = e
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|s| s.starts_with("imcodes-browser-"));
-                is_browser.then(|| e.path())
-            })
-            .collect();
-
+        let (created_tx, created_rx) = tokio::sync::oneshot::channel::<PathBuf>();
         let ctrl = Arc::new(Mutex::new(BrowserController {
             test_pre_spawn_delay: Some(Duration::from_millis(800)),
+            test_profile_created_tx: Some(created_tx),
             ..BrowserController::default()
         }));
         let tracker = BrowserCleanupTracker::default();
@@ -29228,7 +29224,15 @@ pub(crate) mod tests {
                 )
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let created_profile_dir = tokio::time::timeout(Duration::from_secs(2), created_rx)
+            .await
+            .expect("timed out waiting for browser profile dir creation")
+            .expect("profile dir creation sender dropped before send");
+        assert!(
+            created_profile_dir.exists(),
+            "expected created browser profile dir to exist before cancel: {}",
+            created_profile_dir.display()
+        );
         let _ = cancel_tx.send(1);
         let res = tokio::time::timeout(Duration::from_secs(2), run_handle)
             .await
@@ -29237,19 +29241,11 @@ pub(crate) mod tests {
         assert_eq!(res.error.as_deref(), Some("authority_revoked"));
         tracker.drain_all(Duration::from_secs(2)).await;
 
-        let after_dirs: Vec<PathBuf> = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .flatten()
-            .filter_map(|e| {
-                let is_browser = e
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|s| s.starts_with("imcodes-browser-"));
-                is_browser.then(|| e.path())
-            })
-            .filter(|p| !before_dirs.contains(p))
-            .collect();
-        assert!(after_dirs.is_empty(), "early-cancelled browser profile dirs leaked: {after_dirs:?}");
+        assert!(
+            !created_profile_dir.exists(),
+            "early-cancelled browser profile dir leaked: {}",
+            created_profile_dir.display()
+        );
         let _ = std::fs::remove_dir_all(&stub_dir);
     }
 
