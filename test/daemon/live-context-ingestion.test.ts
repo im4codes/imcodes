@@ -414,7 +414,7 @@ describe('LiveContextIngestion', () => {
     const enqueued: MaterializationSkillReviewJob[] = [];
     const ingestion = new LiveContextIngestion({
       compressor: successfulCompressor,
-      thresholds: { eventCount: 99, idleMs: 60_000, scheduleMs: 60_000, minIntervalMs: 0 },
+      thresholds: { eventCount: 99, minEventCount: 1, idleCooldownMs: 0, idleMs: 60_000, scheduleMs: 60_000, minIntervalMs: 0 },
       sessionLookup: () => session,
       resolveBootstrap: async () => ({ namespace, diagnostics: ['test'] }),
       skillReviewScheduler: {
@@ -951,7 +951,7 @@ describe('LiveContextIngestion', () => {
     const enqueued: MaterializationSkillReviewJob[] = [];
     const ingestion = new LiveContextIngestion({
       compressor: successfulCompressor,
-      thresholds: { eventCount: 99, idleMs: 60_000, scheduleMs: 60_000, minIntervalMs: 0 },
+      thresholds: { eventCount: 99, minEventCount: 1, idleCooldownMs: 0, idleMs: 60_000, scheduleMs: 60_000, minIntervalMs: 0 },
       sessionLookup: () => session,
       resolveBootstrap: async () => ({ namespace, diagnostics: ['test'] }),
       skillReviewScheduler: {
@@ -995,7 +995,7 @@ describe('LiveContextIngestion', () => {
     const enqueued: MaterializationSkillReviewJob[] = [];
     const ingestion = new LiveContextIngestion({
       compressor: successfulCompressor,
-      thresholds: { eventCount: 99, idleMs: 60_000, scheduleMs: 60_000, minIntervalMs: 0 },
+      thresholds: { eventCount: 99, minEventCount: 1, idleCooldownMs: 0, idleMs: 60_000, scheduleMs: 60_000, minIntervalMs: 0 },
       sessionLookup: () => session,
       resolveBootstrap: async () => ({ namespace, diagnostics: ['test'] }),
       skillReviewScheduler: {
@@ -1267,8 +1267,9 @@ describe('LiveContextIngestion', () => {
 
     await ingestion.flushDueTargets(10_200);
     const summaries = queryProcessedProjections({ scope: 'personal', projectId: namespace.projectId, limit: 10 });
-    expect(summaries).toHaveLength(2);
+    expect(summaries).toHaveLength(1);
     expect(summaries[0]?.summary).toContain('Second prompt too soon');
+    expect(summaries[0]?.updatedAt).toBeGreaterThanOrEqual(10_200);
   });
 
   it('auto-adapts materialization backend from live sessionLister while ignoring stopped, test, and clone sessions', async () => {

@@ -41,6 +41,10 @@ import {
 } from '../../../shared/cli-control.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
 import {
+  RECENT_SUMMARY_SERVER_MAX_CHARS,
+  truncateRecentSummary,
+} from '../../../shared/memory-summary-policy.js';
+import {
   acquireMachineGroupShareBoundaryLockTx,
   acquireServerShareBoundaryLockTx,
   canManageOwnPrivateDevicePolicy,
@@ -2283,7 +2287,10 @@ async function executeSharedContextProjectionReplication(
       throw error;
     }
     const nulCleanedSummary = stripPostgresNulBytes(projection.summary);
-    const safeSummary = isPersonal ? nulCleanedSummary : sanitizeSharedText(nulCleanedSummary);
+    const redactedSummary = isPersonal ? nulCleanedSummary : sanitizeSharedText(nulCleanedSummary);
+    const safeSummary = projection.class === 'recent_summary'
+      ? truncateRecentSummary(redactedSummary, RECENT_SUMMARY_SERVER_MAX_CHARS)
+      : redactedSummary;
     if (safeSummary !== projection.summary) contentWasSanitized = true;
     if (contentWasSanitized) {
       logger.warn({ projectionId: projection.id }, 'Sanitized processed projection payload');
@@ -2294,7 +2301,7 @@ async function executeSharedContextProjectionReplication(
     });
     // Lock ordering in one short tx: shared_context_projections FIRST, then shared_context_records.
     // The WHERE guard prevents cross-tenant/cross-author overwrite AND resurrecting retired rows.
-    let outcome: 'accepted' | 'retired' | 'skipped' | 'forbidden' = 'skipped';
+    let outcome: 'accepted' | 'accepted_stale' | 'retired' | 'skipped' | 'forbidden' = 'skipped';
     let forbiddenError: string | null = null;
     let atomicRetireOutcome: RetireSharedContextProjectionOutcome | null = null;
     let atomicOutboxEventId: string | null = null;
@@ -2426,10 +2433,12 @@ async function executeSharedContextProjectionReplication(
             updated_at = excluded.updated_at,
             replicated_at = excluded.replicated_at
           WHERE COALESCE(shared_context_projections.status, 'active') = 'active'
+            AND excluded.updated_at >= shared_context_projections.updated_at
             AND (
               (excluded.scope = 'personal'
                 AND shared_context_projections.scope = 'personal'
-                AND shared_context_projections.user_id = excluded.user_id)
+                AND shared_context_projections.user_id = excluded.user_id
+                AND shared_context_projections.server_id = excluded.server_id)
               OR
               (excluded.scope <> 'personal'
                 AND shared_context_projections.scope = excluded.scope
@@ -2466,9 +2475,11 @@ async function executeSharedContextProjectionReplication(
             enterprise_id: string | null;
             workspace_id: string | null;
             user_id: string | null;
+            project_id: string | null;
             status: string | null;
+            updated_at: number | string | null;
           }>(
-            `SELECT server_id, scope, enterprise_id, workspace_id, user_id, status
+            `SELECT server_id, scope, enterprise_id, workspace_id, user_id, project_id, status, updated_at
              FROM shared_context_projections
              WHERE id = $1`,
             [projection.id],
@@ -2481,6 +2492,29 @@ async function executeSharedContextProjectionReplication(
               || (!isPersonal && safeEnterpriseId && existing.enterprise_id === safeEnterpriseId))
           ) {
             return 'retired';
+          }
+          // Out-of-order/stale write for the same active row owned by this server:
+          // preserve the newer server revision and acknowledge cleanly without
+          // overwriting summary/content/updated_at or embeddings.
+          const sameOwnerActive = Boolean(
+            existing
+            && (existing.status ?? 'active') === 'active'
+            && existing.server_id === serverRow.serverId
+            && existing.scope === safeScope
+            && (isPersonal
+              ? existing.user_id === serverRow.userId
+              : existing.user_id === safeUserId
+                && existing.enterprise_id === safeEnterpriseId
+                && existing.workspace_id === safeWorkspaceId
+                && existing.project_id === projection.namespace.projectId),
+          );
+          if (
+            sameOwnerActive
+            && existing?.updated_at !== null
+            && existing?.updated_at !== undefined
+            && Number(existing.updated_at) > Number(projection.updatedAt)
+          ) {
+            return 'accepted_stale';
           }
           if (
             !isPersonal
@@ -2536,7 +2570,8 @@ async function executeSharedContextProjectionReplication(
               origin = excluded.origin,
               updated_at = excluded.updated_at
             WHERE shared_context_records.server_id = excluded.server_id
-              AND shared_context_records.user_id IS NOT DISTINCT FROM excluded.user_id`,
+              AND shared_context_records.user_id IS NOT DISTINCT FROM excluded.user_id
+              AND excluded.updated_at >= shared_context_records.updated_at`,
             [
               `record:${projection.id}`,
               projection.id,
@@ -2572,6 +2607,13 @@ async function executeSharedContextProjectionReplication(
       continue;
     }
     if (outcome === 'skipped') continue;
+    if (outcome === 'accepted_stale') {
+      acceptedCount += 1;
+      // Pass empty summary so the embedding loop does not overwrite the newer
+      // revision's embedding with stale text.
+      acceptedProjections.push({ id: projection.id, summary: '' });
+      continue;
+    }
     if (atomicRetireOutcome && (atomicRetireOutcome as RetireSharedContextProjectionOutcome & { ok: true }).ok) {
       const okRetire = atomicRetireOutcome as Extract<RetireSharedContextProjectionOutcome, { ok: true }>;
       retiredIds.push(projection.supersedeTargetId!);

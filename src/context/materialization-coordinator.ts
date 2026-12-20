@@ -36,6 +36,16 @@ import { countTokensAsync } from './tokenizer.js';
 import { loadMemoryConfig, type MemoryConfig } from './memory-config.js';
 import { createMemoryConfigResolver, resolveMemoryConfigForNamespace, type MemoryConfigResolver } from './memory-config-resolver.js';
 import { computeFingerprint } from '../../shared/memory-fingerprint.js';
+import {
+  computeSummaryBucketIndex,
+  RECENT_SUMMARY_BUCKET_WINDOW_MS,
+  RECENT_SUMMARY_DAEMON_MAX_CHARS,
+  RECENT_SUMMARY_DEFAULT_IDLE_COOLDOWN_MS,
+  RECENT_SUMMARY_DEFAULT_MIN_INTERVAL_MS,
+  RECENT_SUMMARY_IDLE_MIN_TOKENS,
+  truncateRecentSummary,
+} from '../../shared/memory-summary-policy.js';
+import { getSharedContextRuntimeCredentials } from './shared-context-runtime.js';
 import { warnOncePerHour } from '../util/rate-limited-warn.js';
 import { incrementCounter } from '../util/metrics.js';
 import { redactSummaryPreservingPinned, stripPinnedNotesSection } from '../util/redact-with-pinned-region.js';
@@ -90,6 +100,8 @@ export interface MaterializationThresholds {
   scheduleMs: number;
   maxBatchTokens: number;
   minIntervalMs: number;
+  idleCooldownMs: number;
+  idleMinTokens: number;
   /** Legacy count-only trigger kept for older tests/configs. Prefer minEventCount + token/idle/schedule. */
   eventCount?: number;
 }
@@ -97,6 +109,10 @@ export interface MaterializationThresholds {
 export interface MaterializationCoordinatorOptions {
   thresholds?: Partial<MaterializationThresholds>;
   modelConfig?: Partial<ContextModelConfig>;
+  /** Daemon server ID used to scope rolling-window `recent_summary` bucket UUIDs. */
+  sourceServerId?: string;
+  /** Rolling-window bucket duration in ms (default 2h). */
+  bucketWindowMs?: number;
   /** Project cwd used to discover .imc/memory.yaml; defaults to process.cwd(). */
   memoryConfigCwd?: string;
   /** Explicit memory config override for tests/embedded callers. */
@@ -162,7 +178,9 @@ const DEFAULT_THRESHOLDS: MaterializationThresholds = {
   idleMs: 5 * 60_000,
   scheduleMs: 15 * 60_000,
   maxBatchTokens: 10_000,
-  minIntervalMs: 10_000,
+  minIntervalMs: RECENT_SUMMARY_DEFAULT_MIN_INTERVAL_MS,
+  idleCooldownMs: RECENT_SUMMARY_DEFAULT_IDLE_COOLDOWN_MS,
+  idleMinTokens: RECENT_SUMMARY_IDLE_MIN_TOKENS,
 };
 
 /**
@@ -193,6 +211,8 @@ export class MaterializationCoordinator {
   private readonly _skillReviewScheduler?: MaterializationSkillReviewScheduler;
   private readonly _selfLearningEnabled?: boolean | (() => boolean);
   private readonly _resolveUsageContext?: MaterializationCoordinatorOptions['resolveUsageContext'];
+  private readonly _sourceServerId?: string;
+  private readonly _bucketWindowMs: number;
   private readonly skillReviewEvidenceByTarget = new Map<string, SkillReviewTriggerEvidence>();
   private readonly pausedClaimedJobIds = new Set<string>();
 
@@ -217,6 +237,8 @@ export class MaterializationCoordinator {
     this._skillReviewScheduler = options?.skillReviewScheduler;
     this._selfLearningEnabled = options?.selfLearningEnabled;
     this._resolveUsageContext = options?.resolveUsageContext;
+    this._sourceServerId = options?.sourceServerId;
+    this._bucketWindowMs = Math.max(1, Math.floor(options?.bucketWindowMs ?? RECENT_SUMMARY_BUCKET_WINDOW_MS));
     this.resolveMemoryConfig = options?.memoryConfigResolver ?? createMemoryConfigResolver({
       fixedConfig: options?.memoryConfig,
       fallbackCwd: options?.memoryConfigCwd,
@@ -630,12 +652,15 @@ export class MaterializationCoordinator {
       }
     }
 
-    const sanitizedSummary = !compression.fromSdk || target.namespace.scope === 'personal'
+    const rawSanitizedSummary = !compression.fromSdk || target.namespace.scope === 'personal'
       ? compression.summary
       : redactSensitiveText(
           stripPinnedNotesSection(compression.summary),
           memoryConfig.extraRedactPatterns,
         );
+    const sanitizedSummary = compression.fromSdk
+      ? truncateRecentSummary(rawSanitizedSummary, RECENT_SUMMARY_DAEMON_MAX_CHARS)
+      : rawSanitizedSummary;
 
     // Only SDK-produced summaries are ever filtered by `isMemoryNoiseSummary`.
     // A fromSdk: false result means "no real summary was produced" — the
@@ -789,12 +814,19 @@ export class MaterializationCoordinator {
     // transaction. A crash mid-bundle leaves NO half-committed state (no
     // duplicate projection, no lost/orphaned staged events). compressWithSdk
     // already ran above, OUTSIDE any transaction.
+    const sourceServerId = (this._sourceServerId ?? getSharedContextRuntimeCredentials()?.serverId ?? 'local').trim() || 'local';
+    const summaryBucket = {
+      sourceServerId,
+      targetKey: serializeContextTarget(target),
+      bucketIndex: computeSummaryBucketIndex(now, this._bucketWindowMs),
+    };
     let commit: MaterializationCommitResult;
     try {
       commit = await this.runMaterializationCommit({
         archiveEvents: allEvents,
         archivedAt: now,
         summaryProjection: summaryInput,
+        summaryBucket,
         durableProjection: durableInput,
         replication: {
           namespace: target.namespace,
@@ -990,8 +1022,7 @@ export class MaterializationCoordinator {
     if (tokenSum >= thresholds.autoTriggerTokens) return 'threshold';
     if (now - dirtyTarget.newestEventAt >= thresholds.idleMs) return 'idle';
     if (now - dirtyTarget.oldestEventAt >= thresholds.scheduleMs) return 'schedule';
-    // hasProcessedSummary === (latestSummaryUpdatedAt !== undefined)
-    if (latestSummaryUpdatedAt !== undefined) return 'schedule';
+    if (latestSummaryUpdatedAt !== undefined && now - latestSummaryUpdatedAt >= thresholds.scheduleMs) return 'schedule';
     return undefined;
   }
 
@@ -1012,6 +1043,30 @@ export class MaterializationCoordinator {
 
   async canMaterializeTarget(target: ContextTargetRef, now = Date.now()): Promise<boolean> {
     return !(await this.isRateLimited(target, now));
+  }
+
+  /**
+   * Gate per-turn `session.state = 'idle'` materialization behind an event or
+   * token floor plus cooldown since the last `recent_summary`, preventing tiny
+   * 1–3 event summaries every turn. Explicit close/archive/shutdown flushes
+   * bypass this helper so short sessions never lose final context.
+   */
+  async canMaterializeIdleTarget(target: ContextTargetRef, now = Date.now()): Promise<boolean> {
+    if (!isMemoryDaemonEnabled()) return false;
+    const thresholds = this.thresholdsForTarget(target);
+    const client = getContextStoreClient();
+    const latestSummaryAt = await this.getLatestSummaryUpdatedAt(target);
+    if (latestSummaryAt !== undefined) {
+      const cooldownMs = Math.max(thresholds.minIntervalMs, thresholds.idleCooldownMs);
+      if (now - latestSummaryAt < cooldownMs) return false;
+    }
+    const targetKey = serializeContextTarget(target);
+    const dirtyTargets = await client.run<ContextDirtyTarget[]>('listDirtyTargets', [target.namespace]);
+    const dirty = dirtyTargets.find((entry) => serializeContextTarget(entry.target) === targetKey);
+    if (!dirty) return false;
+    if (dirty.eventCount >= thresholds.minEventCount) return true;
+    const stagedTokenUpperBound = await client.run<number>('estimateStagedTokenUpperBound', [target]);
+    return stagedTokenUpperBound >= thresholds.idleMinTokens;
   }
 
   private async isRateLimited(target: ContextTargetRef, now: number): Promise<boolean> {

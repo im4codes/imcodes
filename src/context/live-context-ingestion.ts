@@ -62,6 +62,21 @@ type RetryableTimelineAction = Exclude<PreparedTimelineAction, { kind: 'noop' }>
 export type LiveContextMaterializationAdmissionReason = 'shutdown' | 'upgrade-pending' | 'test-reset';
 
 let materializationAdmissionClosedReason: LiveContextMaterializationAdmissionReason | null = null;
+let activeLiveContextIngestion: LiveContextIngestion | null = null;
+
+export function registerActiveLiveContextIngestion(instance: LiveContextIngestion | null): void {
+  activeLiveContextIngestion = instance;
+}
+
+/**
+ * Best-effort final flush for a session being closed/archived so short 1–4
+ * event sessions never lose context to idle gating.
+ */
+export async function flushActiveSessionContextForClose(sessionName: string, now = Date.now()): Promise<boolean> {
+  const instance = activeLiveContextIngestion;
+  if (!instance || !isMemoryDaemonEnabled()) return false;
+  return instance.flushSessionTargetForClose(sessionName, now);
+}
 
 export function closeLiveContextMaterializationAdmission(reason: LiveContextMaterializationAdmissionReason): void {
   materializationAdmissionClosedReason = reason;
@@ -234,6 +249,43 @@ export class LiveContextIngestion {
   }
 
   /**
+   * Flush a single closing/archiving session target immediately, bypassing the
+   * per-turn idle event/token floor and cooldown so short sessions preserve
+   * their final summary.
+   */
+  async flushSessionTargetForClose(sessionName: string, now = Date.now()): Promise<boolean> {
+    if (!isMemoryDaemonEnabled()) return false;
+    const session = this.sessionLookup(sessionName);
+    if (!session) return false;
+    const bootstrap = await this.getBootstrap(session, { scheduleMarkdownIngest: false });
+    const target = toSessionTarget(session.name, bootstrap);
+    if (!await this.hasDirtyTarget(target)) return false;
+    const result = await this.coordinator.materializeTarget(target, 'manual', now);
+    return Boolean(result.summaryProjection);
+  }
+
+  /**
+   * Bounded shutdown flush: materializes dirty targets bypassing per-turn idle
+   * gating so short sessions do not lose final context on daemon restart.
+   */
+  async flushDirtyTargetsForShutdown(now = Date.now(), budgetMs = 3_000): Promise<number> {
+    if (!isMemoryDaemonEnabled()) return 0;
+    const deadline = Date.now() + Math.max(0, budgetMs);
+    const dirtyTargets = await this.coordinator.listDirtyTargets();
+    let flushed = 0;
+    for (const entry of dirtyTargets) {
+      if (!isMemoryDaemonEnabled() || Date.now() >= deadline) break;
+      try {
+        const result = await this.coordinator.materializeTarget(entry.target, 'manual', now);
+        if (result.summaryProjection) flushed += 1;
+      } catch {
+        // Best-effort during shutdown; staged events stay intact on failure.
+      }
+    }
+    return flushed;
+  }
+
+  /**
    * Retry drains of different sessions that run in the background (this sweep and every session's own backoff timer) share ONE bound: when
    * many sessions are failing for the same reason (a saturated or restarting store) their timers fall due together, and without a shared
    * bound each would drain at once, which is exactly the load that keeps the store overloaded.
@@ -353,7 +405,7 @@ export class LiveContextIngestion {
         && isMemoryDaemonEnabled()
         && await this.hasDirtyTarget(target)
         && isMemoryDaemonEnabled()
-        && await this.coordinator.canMaterializeTarget(target, event.ts)
+        && await this.coordinator.canMaterializeIdleTarget(target, event.ts)
         && isMemoryDaemonEnabled()) {
         await this.coordinator.materializeTarget(target, 'idle', event.ts);
       }

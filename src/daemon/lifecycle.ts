@@ -104,13 +104,18 @@ import { replicatePendingProcessedContext } from '../context/processed-context-r
 import { configureSharedContextRuntime } from '../context/shared-context-runtime.js';
 import { fetchBackendSharedContextRuntimeConfig } from '../context/backend-runtime-config.js';
 import { setContextModelRuntimeConfig } from '../context/context-model-config.js';
-import { closeLiveContextMaterializationAdmission, LiveContextIngestion } from '../context/live-context-ingestion.js';
+import {
+  closeLiveContextMaterializationAdmission,
+  LiveContextIngestion,
+  registerActiveLiveContextIngestion,
+} from '../context/live-context-ingestion.js';
 import { LocalSkillReviewWorker } from '../context/skill-review-worker.js';
 import { execFileOffMain, execFileOffMainIdempotent, shutdownExecHelper, startExecHelper } from '../util/exec-helper.js';
 import { setRepoExecFile } from '../repo/repo-exec.js';
 import { useProcessTreeExecFile } from '../util/kill-process-tree.js';
 import { resolveTransportContextBootstrap } from '../agent/runtime-context-bootstrap.js';
-import { pruneLocalMemory } from '../context/memory-pruning.js';
+import { pruneLocalMemory, pruneStaleLocalRecentSummaries } from '../context/memory-pruning.js';
+import { RECENT_SUMMARY_LOCAL_PRUNE_INTERVAL_MS } from '../../shared/memory-summary-policy.js';
 import { backfillProjectionEmbeddings } from '../context/projection-embedding-maintenance.js';
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { setArchiveBackfillSchedulingEnabled } from '../store/archive-backfill-scheduling.js';
@@ -1182,6 +1187,7 @@ export async function startup(): Promise<DaemonContext> {
 
   const skillReviewWorker = new LocalSkillReviewWorker();
   const liveContextIngestion = new LiveContextIngestion({
+    sourceServerId: serverId || undefined,
     sessionLookup: getSession,
     sessionLister: listSessions,
     skillReviewScheduler: skillReviewWorker,
@@ -2070,6 +2076,9 @@ export async function startup(): Promise<DaemonContext> {
     logger.warn({ reason: message }, 'session identity synchronization failed');
   });
   startContextMaterializationPoller(liveContextIngestion);
+  registerActiveLiveContextIngestion(liveContextIngestion);
+  activeLiveContextIngestionForShutdown = liveContextIngestion;
+  startRecentSummaryPrunePoller();
   startGcPoller();
   startDaemonMemoryGuard();
   startEventLoopDelayMonitor();
@@ -2567,6 +2576,20 @@ async function performShutdown(exitCode: number): Promise<void> {
       clearInterval(contextMaterializationTimer);
       contextMaterializationTimer = null;
     }
+    if (recentSummaryPruneTimer) {
+      clearInterval(recentSummaryPruneTimer);
+      recentSummaryPruneTimer = null;
+    }
+    // Best-effort bounded flush of dirty targets before closing admission so
+    // short sessions preserve their final summary across daemon restart.
+    const flushTarget = activeLiveContextIngestionForShutdown;
+    activeLiveContextIngestionForShutdown = null;
+    registerActiveLiveContextIngestion(null);
+    if (flushTarget) {
+      await flushTarget.flushDirtyTargetsForShutdown(Date.now(), 3_000).catch((err) => {
+        logger.warn({ err }, 'Daemon shutdown dirty-target context flush failed');
+      });
+    }
     closeLiveContextMaterializationAdmission('shutdown');
     stopAcceptingCompression('shutdown');
     stopAcceptingMasterCompactions('shutdown');
@@ -2680,6 +2703,10 @@ async function performShutdown(exitCode: number): Promise<void> {
     usageSyncWorker?.stop();
     stopSessionIdentitySync();
     if (contextMaterializationTimer) clearInterval(contextMaterializationTimer);
+    if (recentSummaryPruneTimer) {
+      clearInterval(recentSummaryPruneTimer);
+      recentSummaryPruneTimer = null;
+    }
     if (gcTimer) clearInterval(gcTimer);
     stopMemoryGuard();
     if (eventLoopDelayTimer) clearInterval(eventLoopDelayTimer);
@@ -2780,6 +2807,8 @@ let codexQuotaTimer: ReturnType<typeof setInterval> | null = null;
 let contextReplicationTimer: ReturnType<typeof setInterval> | null = null;
 let usageSyncWorker: UsageSyncWorker | null = null;
 let contextMaterializationTimer: ReturnType<typeof setInterval> | null = null;
+let recentSummaryPruneTimer: ReturnType<typeof setInterval> | null = null;
+let activeLiveContextIngestionForShutdown: LiveContextIngestion | null = null;
 let gcTimer: ReturnType<typeof setInterval> | null = null;
 let eventLoopDelayTimer: ReturnType<typeof setInterval> | null = null;
 let capabilityCandidateCleanupTimer: ReturnType<typeof setInterval> | null = null;
@@ -3608,6 +3637,23 @@ export function startContextMaterializationPoller(
     if (contextMaterializationTimer) {
       clearInterval(contextMaterializationTimer);
       contextMaterializationTimer = null;
+    }
+  };
+}
+
+export function startRecentSummaryPrunePoller(): () => void {
+  if (recentSummaryPruneTimer) clearInterval(recentSummaryPruneTimer);
+  recentSummaryPruneTimer = setInterval(() => {
+    if (!isMemoryDaemonEnabled()) return;
+    void pruneStaleLocalRecentSummaries().catch((err) => {
+      logger.warn({ err }, 'Daily recent_summary local prune failed');
+    });
+  }, RECENT_SUMMARY_LOCAL_PRUNE_INTERVAL_MS);
+  recentSummaryPruneTimer.unref?.();
+  return () => {
+    if (recentSummaryPruneTimer) {
+      clearInterval(recentSummaryPruneTimer);
+      recentSummaryPruneTimer = null;
     }
   };
 }

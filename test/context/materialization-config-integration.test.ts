@@ -34,13 +34,13 @@ describe('MaterializationCoordinator config integration', () => {
     expect(coordinator.thresholds.minIntervalMs).toBe(30_000);
   });
 
-  it('falls back to default 10s rate limit when config has no materializationMinIntervalMs', async () => {
+  it('falls back to default 120s rate limit when config has no materializationMinIntervalMs', async () => {
     setContextModelRuntimeConfig({
       primaryContextBackend: 'claude-code-sdk',
       primaryContextModel: 'sonnet',
     });
     const coordinator = new MaterializationCoordinator({ compressor: localOnlyCompressor });
-    expect(coordinator.thresholds.minIntervalMs).toBe(10_000);
+    expect(coordinator.thresholds.minIntervalMs).toBe(120_000);
   });
 
   it('allows explicit threshold override to take precedence over config materializationMinIntervalMs', async () => {

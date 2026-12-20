@@ -82,6 +82,10 @@ import {
   CODEX_CREDIT_HISTORY_MAX_LIMIT,
   type CodexCreditSnapshot,
 } from '../../shared/codex-credit-history.js';
+import {
+  RECENT_SUMMARY_LOCAL_MAX_AGE_MS,
+  RECENT_SUMMARY_LOCAL_PROTECT_NEWEST,
+} from '../../shared/memory-summary-policy.js';
 
 const require = createRequire(import.meta.url);
 suppressSqliteExperimentalWarning();
@@ -649,6 +653,23 @@ function ensureDb(): DatabaseSyncInstance {
       last_replicated_at INTEGER,
       last_error TEXT
     );
+
+    -- Persisted rolling-window bucket IDs for recent_summary rows, scoped by
+    -- (source_server_id, target_key, bucket_index) so two daemons sharing a
+    -- project/sessionName never collide on a deterministic hash ID.
+    CREATE TABLE IF NOT EXISTS context_summary_buckets (
+      source_server_id TEXT NOT NULL,
+      target_key TEXT NOT NULL,
+      bucket_index INTEGER NOT NULL,
+      generation INTEGER NOT NULL DEFAULT 0,
+      projection_id TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (source_server_id, target_key, bucket_index)
+    );
+    CREATE INDEX IF NOT EXISTS idx_context_summary_buckets_projection_id
+      ON context_summary_buckets(projection_id);
+    CREATE INDEX IF NOT EXISTS idx_context_summary_buckets_updated_at
+      ON context_summary_buckets(updated_at);
 
     CREATE TABLE IF NOT EXISTS context_namespaces (
       id TEXT PRIMARY KEY,
@@ -4316,10 +4337,29 @@ export type WriteProcessedProjectionInput = Omit<ProcessedContextProjection, 'id
   & Partial<Pick<ProcessedContextProjection, 'id' | 'createdAt' | 'updatedAt'>>
   & { preserveSummaryFingerprint?: boolean };
 
+export interface SummaryBucketKey {
+  sourceServerId: string;
+  targetKey: string;
+  bucketIndex: number;
+}
+
+export interface SummaryBucketRow {
+  sourceServerId: string;
+  targetKey: string;
+  bucketIndex: number;
+  generation: number;
+  projectionId: string;
+  updatedAt: number;
+}
+
 export interface MaterializationCommitInput {
   archiveEvents: LocalContextEvent[];
   archivedAt: number;
   summaryProjection: WriteProcessedProjectionInput;
+  /** Optional rolling-window bucket key for `recent_summary` updates. When
+   *  supplied, `commitMaterialization` resolves/persists a source-scoped UUID
+   *  and guarantees strictly monotonic `updatedAt` within the bucket. */
+  summaryBucket?: SummaryBucketKey;
   durableProjection?: WriteProcessedProjectionInput;
   /** The freshly-written summary (and durable) projection ids are APPENDED to
    *  `priorPendingProjectionIds` inside the transaction (their ids are generated
@@ -4388,12 +4428,104 @@ function runImmediateWithBusyRetry<T>(
  *  crash mid-bundle leaves NO half-committed state (no duplicate projection,
  *  no lost/orphaned staged events). `compressWithSdk` runs BEFORE this, outside
  *  any transaction. */
+function resolveBucketProjectionInputForDb(
+  database: DatabaseSyncInstance,
+  summaryInput: WriteProcessedProjectionInput,
+  bucket: SummaryBucketKey | undefined,
+): { input: WriteProcessedProjectionInput; bucketRow?: SummaryBucketRow } {
+  if (!bucket || summaryInput.class !== 'recent_summary' || summaryInput.id) {
+    return { input: summaryInput };
+  }
+  const sourceServerId = bucket.sourceServerId.trim() || 'local';
+  const targetKey = bucket.targetKey;
+  const bucketIndex = Math.floor(bucket.bucketIndex);
+  const existing = database.prepare(`
+    SELECT generation, projection_id, updated_at
+    FROM context_summary_buckets
+    WHERE source_server_id = ? AND target_key = ? AND bucket_index = ?
+  `).get(sourceServerId, targetKey, bucketIndex) as {
+    generation: number;
+    projection_id: string;
+    updated_at: number;
+  } | undefined;
+  const projectionId = existing?.projection_id || randomUUID();
+  const generation = existing ? Number(existing.generation) : 0;
+  const priorRow = database.prepare(
+    'SELECT updated_at FROM context_processed_local WHERE id = ?',
+  ).get(projectionId) as { updated_at: number } | undefined;
+  const baseUpdatedAt = summaryInput.updatedAt ?? Date.now();
+  const priorUpdatedAt = Math.max(
+    existing ? Number(existing.updated_at) : -Infinity,
+    priorRow ? Number(priorRow.updated_at) : -Infinity,
+  );
+  const monotonicUpdatedAt = Number.isFinite(priorUpdatedAt)
+    ? Math.max(baseUpdatedAt, priorUpdatedAt + 1)
+    : baseUpdatedAt;
+  return {
+    input: {
+      ...summaryInput,
+      id: projectionId,
+      updatedAt: monotonicUpdatedAt,
+    },
+    bucketRow: {
+      sourceServerId,
+      targetKey,
+      bucketIndex,
+      generation,
+      projectionId,
+      updatedAt: monotonicUpdatedAt,
+    },
+  };
+}
+
+export function getSummaryBucket(
+  sourceServerId: string,
+  targetKey: string,
+  bucketIndex: number,
+): SummaryBucketRow | undefined {
+  const database = ensureDb();
+  const row = database.prepare(`
+    SELECT source_server_id, target_key, bucket_index, generation, projection_id, updated_at
+    FROM context_summary_buckets
+    WHERE source_server_id = ? AND target_key = ? AND bucket_index = ?
+  `).get(sourceServerId.trim() || 'local', targetKey, Math.floor(bucketIndex)) as {
+    source_server_id: string;
+    target_key: string;
+    bucket_index: number;
+    generation: number;
+    projection_id: string;
+    updated_at: number;
+  } | undefined;
+  if (!row) return undefined;
+  return {
+    sourceServerId: row.source_server_id,
+    targetKey: row.target_key,
+    bucketIndex: Number(row.bucket_index),
+    generation: Number(row.generation),
+    projectionId: row.projection_id,
+    updatedAt: Number(row.updated_at),
+  };
+}
+
 export function commitMaterialization(input: MaterializationCommitInput): MaterializationCommitResult {
   assertMemoryDaemonEnabled();
   const database = ensureDb();
   return runImmediateWithBusyRetry(database, 'commitMaterialization', () => {
     archiveEventsForMaterializationForDb(database, input.archiveEvents, input.archivedAt);
-    const summary = writeProcessedProjectionForDb(database, input.summaryProjection);
+    const resolvedSummary = resolveBucketProjectionInputForDb(database, input.summaryProjection, input.summaryBucket);
+    const summary = writeProcessedProjectionForDb(database, resolvedSummary.input);
+    if (resolvedSummary.bucketRow) {
+      const b = resolvedSummary.bucketRow;
+      database.prepare(`
+        INSERT INTO context_summary_buckets (
+          source_server_id, target_key, bucket_index, generation, projection_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(source_server_id, target_key, bucket_index) DO UPDATE SET
+          generation = excluded.generation,
+          projection_id = excluded.projection_id,
+          updated_at = excluded.updated_at
+      `).run(b.sourceServerId, b.targetKey, b.bucketIndex, b.generation, b.projectionId, b.updatedAt);
+    }
     const durable = input.durableProjection ? writeProcessedProjectionForDb(database, input.durableProjection) : undefined;
     const pendingProjectionIds = Array.from(new Set([
       ...input.replication.priorPendingProjectionIds,
@@ -5013,11 +5145,34 @@ export function retireProcessedProjectionsByIds(projectionIds: readonly string[]
   clearPanelReadCache();
   const database = ensureDb();
   return runImmediateWithBusyRetry(database, 'retireProcessedProjectionsByIds', () => {
+    const now = Date.now();
     const placeholders = uniqueIds.map(() => '?').join(', ');
     const obsRows = database
       .prepare(`SELECT id FROM context_observations WHERE projection_id IN (${placeholders})`)
       .all(...uniqueIds) as Array<{ id: string }>;
     deleteObservationsByIdsForDb(database, obsRows.map((row) => row.id));
+    // Rotate any active rolling-window bucket pointing at a retired projection
+    // ID so the next turn mints a fresh UUID instead of looping against a
+    // server tombstone.
+    const bucketRows = database
+      .prepare(`
+        SELECT source_server_id, target_key, bucket_index
+        FROM context_summary_buckets
+        WHERE projection_id IN (${placeholders})
+      `)
+      .all(...uniqueIds) as Array<{ source_server_id: string; target_key: string; bucket_index: number }>;
+    if (bucketRows.length > 0) {
+      const rotateStmt = database.prepare(`
+        UPDATE context_summary_buckets
+        SET generation = generation + 1,
+            projection_id = ?,
+            updated_at = ?
+        WHERE source_server_id = ? AND target_key = ? AND bucket_index = ?
+      `);
+      for (const bucket of bucketRows) {
+        rotateStmt.run(randomUUID(), now, bucket.source_server_id, bucket.target_key, Number(bucket.bucket_index));
+      }
+    }
     const deleted = database.prepare(`DELETE FROM context_processed_local WHERE id IN (${placeholders})`).run(...uniqueIds) as { changes?: number };
     removeProjectionIdsFromReplicationState(database, uniqueIds);
     return deleted.changes ?? 0;
@@ -6418,6 +6573,88 @@ export function setReplicationState(namespace: ContextNamespace, state: Omit<Con
   return setReplicationStateForDb(database, namespace, state);
 }
 
+export interface ReplicatedProjectionAckSnapshot {
+  id: string;
+  updatedAt: number;
+  contentHash: string;
+}
+
+/**
+ * Atomically clear acknowledged projection IDs from `context_replication_state`
+ * ONLY when each ID's current local `(updated_at, content_hash)` still matches
+ * the uploaded snapshot. If a newer revision landed locally while the upload
+ * was in flight, the ID stays in `pendingProjectionIds` for the next sync.
+ */
+export function acknowledgeReplicatedProjections(
+  namespace: ContextNamespace,
+  acked: readonly ReplicatedProjectionAckSnapshot[],
+  replicatedAt = Date.now(),
+): ContextReplicationState {
+  const database = ensureDb();
+  const namespaceKey = serializeContextNamespace(namespace);
+  return runImmediateWithBusyRetry(database, 'acknowledgeReplicatedProjections', () => {
+    const existing = database.prepare(
+      'SELECT pending_projection_ids_json, last_replicated_at, last_error FROM context_replication_state WHERE namespace_key = ?',
+    ).get(namespaceKey) as {
+      pending_projection_ids_json: string;
+      last_replicated_at: number | null;
+      last_error: string | null;
+    } | undefined;
+    const currentPending = existing ? parseJson<string[]>(existing.pending_projection_ids_json, []) : [];
+    const ackedById = new Map<string, ReplicatedProjectionAckSnapshot>();
+    for (const item of acked) {
+      if (item.id && item.id.trim().length > 0) {
+        ackedById.set(item.id, item);
+      }
+    }
+    const clearIds = new Set<string>();
+    if (ackedById.size > 0) {
+      const uniqueIds = Array.from(ackedById.keys());
+      const chunkSize = 500;
+      const liveById = new Map<string, { updated_at: number; content_hash: string | null; is_noise: number; status: string | null }>();
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = database.prepare(`
+          SELECT id, updated_at, content_hash, is_noise, status
+          FROM context_processed_local
+          WHERE id IN (${placeholders})
+        `).all(...chunk) as Array<{
+          id: string;
+          updated_at: number;
+          content_hash: string | null;
+          is_noise: number;
+          status: string | null;
+        }>;
+        for (const row of rows) {
+          liveById.set(row.id, row);
+        }
+      }
+      for (const [id, snapshot] of ackedById) {
+        const live = liveById.get(id);
+        if (!live || Number(live.is_noise) === 1 || (live.status ?? 'active') !== 'active') {
+          clearIds.add(id);
+          continue;
+        }
+        if (
+          Number(live.updated_at) === Number(snapshot.updatedAt)
+          && String(live.content_hash ?? '') === String(snapshot.contentHash)
+        ) {
+          clearIds.add(id);
+        }
+      }
+    }
+    const nextPending = clearIds.size > 0
+      ? currentPending.filter((id) => !clearIds.has(id))
+      : currentPending;
+    return setReplicationStateForDb(database, namespace, {
+      pendingProjectionIds: nextPending,
+      lastReplicatedAt: replicatedAt,
+      lastError: undefined,
+    });
+  });
+}
+
 export function getReplicationState(namespace: ContextNamespace): ContextReplicationState | undefined {
   const database = ensureDb();
   const row = database.prepare('SELECT * FROM context_replication_state WHERE namespace_key = ?').get(serializeContextNamespace(namespace)) as Record<string, unknown> | undefined;
@@ -6520,6 +6757,87 @@ export function pruneLocalMemory(now = Date.now()): { archived: number } {
     + ((durableResult as { changes: number }).changes ?? 0)
     + ((observationResult as { changes: number }).changes ?? 0);
   return { archived };
+}
+
+export interface PruneStaleRecentSummariesOptions {
+  now?: number;
+  maxAgeMs?: number;
+  protectNewest?: number;
+}
+
+/**
+ * Daily local cleanup for `recent_summary` ONLY.
+ * - Never touches `durable_memory_candidate` or `context_observations`.
+ * - Always protects the newest `protectNewest` (default 10) active
+ *   `recent_summary` rows per `(namespace_key, sessionName)` regardless of age.
+ * - Archives stale rows older than `maxAgeMs` (default 30d) with `hit_count = 0`
+ *   measured from `COALESCE(last_used_at, updated_at)`.
+ * - Prunes expired rolling-window bucket rows older than `maxAgeMs`.
+ */
+export function pruneStaleLocalRecentSummaries(
+  options: PruneStaleRecentSummariesOptions = {},
+): { archived: number; bucketsPruned: number } {
+  clearPanelReadCache();
+  const database = ensureDb();
+  const now = options.now ?? Date.now();
+  const maxAgeMs = Math.max(0, Math.floor(options.maxAgeMs ?? RECENT_SUMMARY_LOCAL_MAX_AGE_MS));
+  const protectNewest = Math.max(0, Math.floor(options.protectNewest ?? RECENT_SUMMARY_LOCAL_PROTECT_NEWEST));
+  const cutoff = now - maxAgeMs;
+
+  return runImmediateWithBusyRetry(database, 'pruneStaleLocalRecentSummaries', () => {
+    const activeRows = database.prepare(`
+      SELECT id, namespace_key, COALESCE(json_extract(content_json, '$.sessionName'), '') AS session_name,
+             hit_count, COALESCE(last_used_at, updated_at) AS effective_at, updated_at
+      FROM context_processed_local
+      WHERE class = 'recent_summary'
+        AND status = 'active'
+      ORDER BY namespace_key ASC, session_name ASC, updated_at DESC, id DESC
+    `).all() as Array<{
+      id: string;
+      namespace_key: string;
+      session_name: string;
+      hit_count: number;
+      effective_at: number;
+      updated_at: number;
+    }>;
+
+    const seenByGroup = new Map<string, number>();
+    const idsToArchive: string[] = [];
+    for (const row of activeRows) {
+      const groupKey = `${row.namespace_key}\0${row.session_name}`;
+      const rank = (seenByGroup.get(groupKey) ?? 0) + 1;
+      seenByGroup.set(groupKey, rank);
+      if (rank <= protectNewest) continue;
+      if (Number(row.hit_count) === 0 && Number(row.effective_at) < cutoff) {
+        idsToArchive.push(row.id);
+      }
+    }
+
+    let archived = 0;
+    if (idsToArchive.length > 0) {
+      const chunkSize = 500;
+      for (let i = 0; i < idsToArchive.length; i += chunkSize) {
+        const chunk = idsToArchive.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(',');
+        const res = database.prepare(`
+          UPDATE context_processed_local
+          SET status = 'archived'
+          WHERE id IN (${placeholders})
+            AND class = 'recent_summary'
+            AND status = 'active'
+        `).run(...chunk) as { changes?: number };
+        archived += res.changes ?? 0;
+      }
+    }
+
+    const bucketRes = database.prepare(`
+      DELETE FROM context_summary_buckets
+      WHERE updated_at < ?
+    `).run(cutoff) as { changes?: number };
+    const bucketsPruned = bucketRes.changes ?? 0;
+
+    return { archived, bucketsPruned };
+  });
 }
 
 /**

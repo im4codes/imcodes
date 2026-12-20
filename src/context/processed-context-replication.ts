@@ -22,6 +22,7 @@ import {
   sanitizeNonPersonalContentObject,
   sanitizeSharedText,
 } from '../../shared/shared-memory-sanitization.js';
+import { computeProjectionContentHash } from '../../shared/memory-content-hash.js';
 
 export function sanitizeNonPersonalProjection(projection: ReplicableProcessedProjection): ReplicableProcessedProjection {
   if (projection.namespace.scope === 'personal') return projection;
@@ -102,6 +103,19 @@ export async function replicatePendingProcessedContext(
       if (!map) return undefined;
       return map instanceof Map ? map.get(projId) : (map as Record<string, string>)[projId];
     };
+    // Capture pre-sanitization (id, updatedAt, contentHash) snapshots matching
+    // live SQLite so concurrent in-flight writes to the same bucket ID are
+    // never silently dropped when the ACK merges back.
+    const uploadedSnapshots = new Map<string, { id: string; updatedAt: number; contentHash: string }>();
+    for (const projection of processedProjections) {
+      uploadedSnapshots.set(projection.id, {
+        id: projection.id,
+        updatedAt: projection.updatedAt,
+        contentHash: typeof projection.contentHash === 'string' && projection.contentHash
+          ? projection.contentHash
+          : computeProjectionContentHash({ summary: projection.summary, content: projection.content }),
+      });
+    }
     const outboundProjections = processedProjections.map((projection) => {
       const sanitized = sanitizeNonPersonalProjection(projection);
       const supersedeTargetId = resolveSupersedeTarget(sanitized.id);
@@ -128,11 +142,15 @@ export async function replicatePendingProcessedContext(
       acceptedIds.push(...batchAcceptedIds);
       replicatedNamespaces += 1;
       replicatedProjections += batchAcceptedIds.length;
-      await updateReplState(state.namespace, {
-        pendingProjectionIds: state.pendingProjectionIds.filter((id) => !processedProjections.some((projection) => projection.id === id)),
-        lastReplicatedAt: Date.now(),
-        lastError: undefined,
-      });
+      const ackedSnapshots = batchAcceptedIds
+        .filter((id) => !retiredSet.has(id))
+        .map((id) => uploadedSnapshots.get(id))
+        .filter((snap): snap is { id: string; updatedAt: number; contentHash: string } => !!snap);
+      await client.run<ContextReplicationState>('acknowledgeReplicatedProjections', [
+        state.namespace,
+        ackedSnapshots,
+        Date.now(),
+      ]);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (state.lastError !== message) {
