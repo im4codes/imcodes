@@ -87,6 +87,118 @@ pub(crate) fn native_v4l2m2m_gop(fps: u64) -> u32 {
     (fps.min(60).max(1) * 2).clamp(2, 120) as u32
 }
 
+/// Samples a 16x16 interior grid of an NV12 Y plane (256 bytes, zero decode overhead) to detect
+/// pure-black / screen-off frames across both Full Range (`Y=0`) and Limited Range (`Y=16`).
+pub(crate) fn is_nv12_y_plane_black(y_plane: &[u8], width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let Some(expected) = w.checked_mul(h) else {
+        return false;
+    };
+    if y_plane.len() < expected {
+        return false;
+    }
+    let mut max_y = 0u8;
+    let mut sum_y = 0u64;
+    for gy in 0..16usize {
+        let y = (((gy * 2 + 1) * h) / 32).min(h - 1);
+        let row = y * w;
+        for gx in 0..16usize {
+            let x = (((gx * 2 + 1) * w) / 32).min(w - 1);
+            let lum = y_plane[row + x];
+            if lum > max_y {
+                max_y = lum;
+            }
+            sum_y += u64::from(lum);
+        }
+    }
+    max_y <= 24 && (sum_y / 256) <= 18
+}
+
+/// One-shot JPEG blackness check for backends that do not decode NV12 in the hot path.
+/// Returns `None` if `jpeg` is empty or cannot be decoded.
+pub(crate) fn is_jpeg_bytes_black(jpeg: &[u8]) -> Option<bool> {
+    if jpeg.is_empty() {
+        return None;
+    }
+    let base_options = DecoderOptions::default()
+        .set_max_width(KVM_LIMIT_MAX_IMAGE_DIMENSION as usize)
+        .set_max_height(KVM_LIMIT_MAX_IMAGE_DIMENSION as usize);
+    let mut dec = JpegDecoder::new_with_options(jpeg, base_options);
+    dec.decode_headers().ok()?;
+    let info = dec.info()?;
+    let src_w = u32::from(info.width);
+    let src_h = u32::from(info.height);
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let requested_out = match dec.get_input_colorspace() {
+        Some(ColorSpace::Luma) => ColorSpace::Luma,
+        Some(ColorSpace::YCbCr) => ColorSpace::YCbCr,
+        _ => ColorSpace::RGB,
+    };
+    dec.set_options(base_options.jpeg_set_out_colorspace(requested_out));
+    let pixels = dec.decode().ok()?;
+    let actual_out = dec.get_output_colorspace().unwrap_or(requested_out);
+    let w = src_w as usize;
+    let h = src_h as usize;
+    let pixel_count = w.checked_mul(h)?;
+    match actual_out {
+        ColorSpace::Luma => Some(is_nv12_y_plane_black(&pixels, src_w, src_h)),
+        ColorSpace::YCbCr => {
+            if pixels.len() < pixel_count.checked_mul(3)? {
+                return None;
+            }
+            let mut max_y = 0u8;
+            let mut sum_y = 0u64;
+            for gy in 0..16usize {
+                let y = (((gy * 2 + 1) * h) / 32).min(h - 1);
+                for gx in 0..16usize {
+                    let x = (((gx * 2 + 1) * w) / 32).min(w - 1);
+                    let lum = pixels[(y * w + x) * 3];
+                    if lum > max_y {
+                        max_y = lum;
+                    }
+                    sum_y += u64::from(lum);
+                }
+            }
+            Some(max_y <= 24 && (sum_y / 256) <= 18)
+        }
+        _ => {
+            let stride = match actual_out {
+                ColorSpace::RGBA | ColorSpace::BGRA | ColorSpace::ARGB => 4usize,
+                _ => 3usize,
+            };
+            if pixels.len() < pixel_count.checked_mul(stride)? {
+                return None;
+            }
+            let mut max_y = 0u8;
+            let mut sum_y = 0u64;
+            for gy in 0..16usize {
+                let y = (((gy * 2 + 1) * h) / 32).min(h - 1);
+                for gx in 0..16usize {
+                    let x = (((gx * 2 + 1) * w) / 32).min(w - 1);
+                    let off = (y * w + x) * stride;
+                    let (r, g, b) = (
+                        u32::from(pixels[off]),
+                        u32::from(pixels[off + 1]),
+                        u32::from(pixels[off + 2]),
+                    );
+                    let lum = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+                    if lum > max_y {
+                        max_y = lum;
+                    }
+                    sum_y += u64::from(lum);
+                }
+            }
+            Some(max_y <= 24 && (sum_y / 256) <= 18)
+        }
+    }
+}
+
 /// Computes target even output dimensions bounded by `max_width x max_height` without upscaling.
 pub(crate) fn constrain_nv12_dimensions(
     src_w: u32,
@@ -1867,6 +1979,7 @@ mod linux_v4l2 {
         decoder: &'static str,
         decode_dur: Duration,
         pack_dur: Duration,
+        likely_black: Option<bool>,
         result: Result<Nv12Frame, String>,
     }
 
@@ -1932,7 +2045,7 @@ mod linux_v4l2 {
                             if stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            let (result, decode_dur, pack_dur, decoder) =
+                            let (result, decode_dur, pack_dur, decoder, likely_black) =
                                 match decode_jpeg_to_nv12_with_worker(
                                     &mut tj_decompressor,
                                     &job.jpeg,
@@ -1941,14 +2054,24 @@ mod linux_v4l2 {
                                     &mut scratch,
                                     Some(&pool),
                                 ) {
-                                    Ok((frame, d, p, dec)) => (Ok(frame), d, p, dec),
-                                    Err(e) => (Err(e), Duration::ZERO, Duration::ZERO, "error"),
+                                    Ok((frame, d, p, dec)) => {
+                                        let y_len = (frame.width as usize)
+                                            .saturating_mul(frame.height as usize);
+                                        let black = is_nv12_y_plane_black(
+                                            &frame.data[..y_len.min(frame.data.len())],
+                                            frame.width,
+                                            frame.height,
+                                        );
+                                        (Ok(frame), d, p, dec, Some(black))
+                                    }
+                                    Err(e) => (Err(e), Duration::ZERO, Duration::ZERO, "error", None),
                                 };
                             if let Err(send_err) = d_tx.send(DecodedJob {
                                 seq: job.seq,
                                 decoder,
                                 decode_dur,
                                 pack_dur,
+                                likely_black,
                                 result,
                             }) {
                                 if let Ok(frame) = send_err.0.result {
@@ -2140,38 +2263,56 @@ mod linux_v4l2 {
         force_idr: Arc<AtomicBool>,
     ) {
         let mut expected_seq = 0u64;
-        let mut reorder: BTreeMap<u64, (Result<Nv12Frame, String>, Duration, Duration, &'static str)> =
-            BTreeMap::new();
-        let mut hw_in_flight: VecDeque<(Instant, Duration, Duration, &'static str)> = VecDeque::new();
-        let mut last_stage_timings: (Duration, Duration, &'static str) =
-            (Duration::ZERO, Duration::ZERO, "turbojpeg");
+        let mut reorder: BTreeMap<
+            u64,
+            (
+                Result<Nv12Frame, String>,
+                Duration,
+                Duration,
+                &'static str,
+                Option<bool>,
+            ),
+        > = BTreeMap::new();
+        let mut hw_in_flight: VecDeque<(Instant, Duration, Duration, &'static str, Option<bool>)> =
+            VecDeque::new();
+        let mut last_stage_timings: (Duration, Duration, &'static str, Option<bool>) =
+            (Duration::ZERO, Duration::ZERO, "turbojpeg", None);
         let mut au_count = 0u64;
         let mut last_perf_log: Option<Instant> = None;
         let mut parser = AnnexBAccessUnitParser::new();
         let mut configured_for_first_frame = false;
         let mut input_closed = false;
 
-        let emit_au = |au: super::super::encoder::AnnexBAccessUnit,
-                           hw_in_flight: &mut VecDeque<(Instant, Duration, Duration, &'static str)>,
-                           last_stage_timings: &mut (Duration, Duration, &'static str),
+        let emit_au = |mut au: super::super::encoder::AnnexBAccessUnit,
+                           hw_in_flight: &mut VecDeque<(
+                               Instant,
+                               Duration,
+                               Duration,
+                               &'static str,
+                               Option<bool>,
+                           )>,
+                           last_stage_timings: &mut (Duration, Duration, &'static str, Option<bool>),
                            au_count: &mut u64,
                            last_perf_log: &mut Option<Instant>,
                            width: u32,
                            height: u32|
          -> bool {
             let now = Instant::now();
-            let (hw_dur, decode_dur, pack_dur, decoder) = match hw_in_flight.pop_front() {
-                Some((queued_at, d, p, dec)) => {
-                    *last_stage_timings = (d, p, dec);
-                    (now.saturating_duration_since(queued_at), d, p, dec)
-                }
-                None => (
-                    Duration::ZERO,
-                    last_stage_timings.0,
-                    last_stage_timings.1,
-                    last_stage_timings.2,
-                ),
-            };
+            let (hw_dur, decode_dur, pack_dur, decoder, likely_black) =
+                match hw_in_flight.pop_front() {
+                    Some((queued_at, d, p, dec, black)) => {
+                        *last_stage_timings = (d, p, dec, black);
+                        (now.saturating_duration_since(queued_at), d, p, dec, black)
+                    }
+                    None => (
+                        Duration::ZERO,
+                        last_stage_timings.0,
+                        last_stage_timings.1,
+                        last_stage_timings.2,
+                        last_stage_timings.3,
+                    ),
+                };
+            au.likely_black = likely_black;
             *au_count = au_count.saturating_add(1);
             let service_dur =
                 compute_native_service_duration(hw_dur, decode_dur, pack_dur, decode_workers);
@@ -2213,12 +2354,24 @@ mod linux_v4l2 {
                     Ok(msg) => {
                         reorder.insert(
                             msg.seq,
-                            (msg.result, msg.decode_dur, msg.pack_dur, msg.decoder),
+                            (
+                                msg.result,
+                                msg.decode_dur,
+                                msg.pack_dur,
+                                msg.decoder,
+                                msg.likely_black,
+                            ),
                         );
                         while let Ok(more) = decoded_rx.try_recv() {
                             reorder.insert(
                                 more.seq,
-                                (more.result, more.decode_dur, more.pack_dur, more.decoder),
+                                (
+                                    more.result,
+                                    more.decode_dur,
+                                    more.pack_dur,
+                                    more.decoder,
+                                    more.likely_black,
+                                ),
                             );
                         }
                     }
@@ -2259,7 +2412,7 @@ mod linux_v4l2 {
                 }
             }
 
-            while let Some((res, _, _, _)) = reorder.get(&expected_seq) {
+            while let Some((res, _, _, _, _)) = reorder.get(&expected_seq) {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -2318,7 +2471,8 @@ mod linux_v4l2 {
                 if force_idr.swap(false, Ordering::AcqRel) {
                     let _ = session.try_set_ext_ctrl(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1);
                 }
-                let (res, decode_dur, pack_dur, decoder) = reorder.remove(&expected_seq).unwrap();
+                let (res, decode_dur, pack_dur, decoder, likely_black) =
+                    reorder.remove(&expected_seq).unwrap();
                 let frame = res.unwrap();
                 let queued_at = Instant::now();
                 let queue_res = session.queue_output(out_idx, &frame);
@@ -2327,7 +2481,7 @@ mod linux_v4l2 {
                     let _ = out_tx.blocking_send(EncoderOutputEvent::Failed(err));
                     return;
                 }
-                hw_in_flight.push_back((queued_at, decode_dur, pack_dur, decoder));
+                hw_in_flight.push_back((queued_at, decode_dur, pack_dur, decoder, likely_black));
                 expected_seq = expected_seq.saturating_add(1);
             }
 
@@ -2343,7 +2497,7 @@ mod linux_v4l2 {
                 }
             }
         }
-        for (_, (res, _, _, _)) in reorder {
+        for (_, (res, _, _, _, _)) in reorder {
             if let Ok(frame) = res {
                 buffer_pool.recycle(frame.data);
             }

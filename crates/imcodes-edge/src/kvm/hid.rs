@@ -292,6 +292,11 @@ impl KvmHidController {
             .await
     }
 
+    pub async fn send_mouse_move_rel(&self, dx: i32, dy: i32) -> Result<(), KvmError> {
+        self.run_op(HidSerializedOp::MouseMoveRel { dx, dy }, &HidCancelContext::default())
+            .await
+    }
+
     pub async fn send_mouse_wheel(&self, delta_x: i32, delta_y: i32) -> Result<(), KvmError> {
         self.run_op(
             HidSerializedOp::MouseWheel { delta_x, delta_y },

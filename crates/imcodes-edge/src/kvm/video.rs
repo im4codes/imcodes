@@ -150,6 +150,7 @@ pub struct KvmH264Sample {
     pub decode_threads: u32,
     pub dropped_frames: u64,
     pub timestamp_ms: u64,
+    pub likely_black: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1018,6 +1019,7 @@ impl KvmVideoController {
                 decode_threads: rt.requested_plan.threads.unwrap_or(0) as u32,
                 dropped_frames: dropped,
                 timestamp_ms: ts_ms,
+                likely_black: None,
             };
             if tx.send(sample).is_err() {
                 break;
@@ -1098,6 +1100,11 @@ impl KvmVideoController {
     pub async fn latest_dimensions(&self) -> Option<(u32, u32)> {
         let guard = self.latest_frame.lock().await;
         guard.as_ref().and_then(|f| f.width.zip(f.height))
+    }
+
+    pub async fn latest_jpeg_bytes(&self) -> Option<Vec<u8>> {
+        let guard = self.latest_frame.lock().await;
+        guard.as_ref().map(|f| f.bytes.clone())
     }
 
     pub async fn capture_snapshot_base64(
@@ -1880,6 +1887,7 @@ impl FrameEmitter {
             decode_threads: self.active_plan.threads.unwrap_or(0) as u32,
             dropped_frames: self.dropped_total.load(Ordering::Relaxed),
             timestamp_ms: ts_ms,
+            likely_black: au.likely_black,
         };
         let queue_ref = self.current_queue();
         let outcome = {

@@ -1561,6 +1561,7 @@ pub struct AnnexBAccessUnit {
     pub keyframe: bool,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub likely_black: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -1739,6 +1740,7 @@ impl AnnexBAccessUnitParser {
             keyframe,
             width,
             height,
+            likely_black: None,
         })
     }
 }
@@ -2076,6 +2078,7 @@ impl FlvH264Demuxer {
             keyframe: is_keyframe,
             width,
             height,
+            likely_black: None,
         })
     }
 }

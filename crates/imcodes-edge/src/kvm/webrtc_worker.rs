@@ -162,6 +162,7 @@ struct ActiveKvmSession {
     data_channels_ready: Arc<AtomicBool>,
     media_started: Arc<AtomicBool>,
     first_frame_presented: Arc<AtomicBool>,
+    auto_wake_attempted: Arc<AtomicBool>,
     route_kind: Arc<StdMutex<String>>,
     peer_conn: Arc<Mutex<Option<Arc<RTCPeerConnection>>>>,
     pending_remote_ice: Arc<Mutex<Vec<RTCIceCandidateInit>>>,
@@ -203,6 +204,7 @@ impl ActiveKvmSession {
             data_channels_ready: Arc::new(AtomicBool::new(false)),
             media_started: Arc::new(AtomicBool::new(false)),
             first_frame_presented: Arc::new(AtomicBool::new(false)),
+            auto_wake_attempted: Arc::new(AtomicBool::new(false)),
             route_kind: Arc::new(StdMutex::new(String::new())),
             peer_conn: Arc::new(Mutex::new(None)),
             pending_remote_ice: Arc::new(Mutex::new(Vec::new())),
@@ -1269,6 +1271,8 @@ async fn run_video_rtp_pump(
             })
             .unwrap_or(default_duration);
         last_sample_at = Some(now);
+        let sample_is_keyframe = sample.keyframe;
+        let sample_likely_black = sample.likely_black;
         let sample_bytes = sample.data.len() as u64;
         let rtp_sample = Sample {
             data: Bytes::from(sample.data),
@@ -1277,6 +1281,10 @@ async fn run_video_rtp_pump(
         };
         if let Err(_err) = video_track.write_sample(&rtp_sample).await {
             continue;
+        }
+
+        if sample_is_keyframe && !sess.auto_wake_attempted.load(Ordering::Acquire) {
+            maybe_trigger_auto_wake_on_first_frame(&kvm, &sess, sample_likely_black).await;
         }
 
         if window_started.is_none() {
@@ -1845,6 +1853,78 @@ async fn mark_data_channel_open(
     true
 }
 
+/// Sends a single harmless USB HID wake event: prefers relative mouse jitter `(+2, 0)` then
+/// `(-2, 0)` (cursor returns to origin), falling back to a single `ShiftLeft` tap when relative
+/// mouse is unavailable (e.g. 5-slot UDC without `mouse_rel`).
+pub(crate) async fn wake_display_once(kvm: &KvmPlugin) -> &'static str {
+    let hid = kvm.hid_controller();
+    if hid.send_mouse_move_rel(2, 0).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = hid.send_mouse_move_rel(-2, 0).await;
+        return "mouse_rel";
+    }
+    if hid.send_key("ShiftLeft", KvmInputAction::Click).await.is_ok() {
+        "shift_tap"
+    } else {
+        "failed"
+    }
+}
+
+async fn maybe_trigger_auto_wake_on_first_frame(
+    kvm: &Arc<KvmPlugin>,
+    sess: &Arc<ActiveKvmSession>,
+    sample_likely_black: Option<bool>,
+) -> bool {
+    if sess.auto_wake_attempted.load(Ordering::Acquire) {
+        return false;
+    }
+    let eligible = sess.current_mode() == "control"
+        && sess.input_epoch.load(Ordering::Acquire) > 0
+        && ActiveKvmSession::has_hid(kvm);
+    if !eligible {
+        sess.auto_wake_attempted.store(true, Ordering::Release);
+        return false;
+    }
+    let is_black = match sample_likely_black {
+        Some(b) => Some(b),
+        None => {
+            let jpeg_opt = kvm.video_controller().latest_jpeg_bytes().await;
+            jpeg_opt
+                .as_deref()
+                .and_then(super::v4l2_m2m::is_jpeg_bytes_black)
+        }
+    };
+    match is_black {
+        Some(true) => {
+            if !sess.auto_wake_attempted.swap(true, Ordering::AcqRel) {
+                let wake_kvm = Arc::clone(kvm);
+                let stop_rx = sess.stop_tx.subscribe();
+                tokio::spawn(async move {
+                    if *stop_rx.borrow() {
+                        return;
+                    }
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        wake_display_once(&wake_kvm),
+                    )
+                    .await
+                    .unwrap_or("timeout");
+                    eprintln!("imcodes-edge: kvm auto_wake_display method={res}");
+                    if matches!(res, "mouse_rel" | "shift_tap") {
+                        wake_kvm.video_controller().request_force_idr().await;
+                    }
+                });
+                return true;
+            }
+        }
+        Some(false) => {
+            sess.auto_wake_attempted.store(true, Ordering::Release);
+        }
+        None => {}
+    }
+    false
+}
+
 fn compute_measured_window_metrics(frames: u64, bytes: u64, elapsed: Duration) -> (u64, u32) {
     let secs = elapsed.as_secs_f64();
     if frames == 0 || secs <= 0.0 || !secs.is_finite() {
@@ -2293,6 +2373,7 @@ mod tests {
             decode_threads: 2,
             dropped_frames: 0,
             timestamp_ms: 1_700_000_000_000,
+            likely_black: None,
         });
         let mut saw_encoder = false;
         let mut rtp_bytes = 0usize;
@@ -2747,5 +2828,217 @@ mod tests {
         // Switching back to 1920x1080 bumps to 3 and resets firstFramePresented=false.
         assert_eq!(sess.prepare_display_topology(1920, 1080), Some(3));
         assert!(!sess.first_frame_presented.load(Ordering::Acquire));
+    }
+
+    struct WakeMockDriver {
+        allow_mouse_rel: bool,
+        events: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl KvmDriver for WakeMockDriver {
+        fn driver_id(&self) -> &'static str {
+            "wake_mock"
+        }
+        fn backend_id(&self) -> String {
+            "wake_mock".to_string()
+        }
+        fn has_explicit_configuration(&self) -> bool {
+            true
+        }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            Box::pin(async {
+                KvmProbeResult {
+                    available: true,
+                    backend: Some("wake_mock".to_string()),
+                    video_mjpeg: true,
+                    video_h264: true,
+                    hid: true,
+                    msd: false,
+                    msd_non_otg: false,
+                    atx: false,
+                    diagnostic_error: None,
+                    diagnostics: None,
+                }
+            })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            Box::pin(async {
+                Ok(KvmCapturedFrame {
+                    jpeg_bytes: vec![0xff, 0xd8, 0xff, 0xd9],
+                    width: Some(1280),
+                    height: Some(720),
+                })
+            })
+        }
+        fn start_stream(
+            &self,
+            _frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            mut stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async move {
+                let _ = stop_rx.changed().await;
+                Ok(())
+            })
+        }
+        fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            let allow_rel = self.allow_mouse_rel;
+            let events = Arc::clone(&self.events);
+            Box::pin(async move {
+                match cmd {
+                    KvmHidCommand::MouseMoveRel { dx, dy } => {
+                        if !allow_rel {
+                            return Err(KvmError::new("unsupported", "no mouse_rel gadget"));
+                        }
+                        events.lock().unwrap().push(format!("rel:{dx},{dy}"));
+                        Ok(())
+                    }
+                    KvmHidCommand::Key { key, action } => {
+                        events.lock().unwrap().push(format!("key:{key}:{action:?}"));
+                        Ok(())
+                    }
+                    other => {
+                        events.lock().unwrap().push(format!("other:{other:?}"));
+                        Ok(())
+                    }
+                }
+            })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    #[test]
+    fn is_nv12_y_plane_black_distinguishes_screen_off_from_dark_desktop() {
+        use super::super::v4l2_m2m::is_nv12_y_plane_black;
+
+        let (w, h) = (320u32, 180u32);
+        let len = (w * h) as usize;
+
+        // Full Range pure black (Y=0)
+        assert!(is_nv12_y_plane_black(&vec![0u8; len], w, h));
+
+        // Limited Range black (Y=16) with minor compression noise <= 20
+        let mut limited = vec![16u8; len];
+        for (i, px) in limited.iter_mut().enumerate() {
+            *px = 16 + (i % 5) as u8;
+        }
+        assert!(is_nv12_y_plane_black(&limited, w, h));
+
+        // Dark desktop: Y=18 background with bright UI/text pixel at a sampled interior grid point
+        let mut dark_desktop = vec![18u8; len];
+        let sample_y = (((7 * 2 + 1) * h as usize) / 32).min(h as usize - 1);
+        let sample_x = (((8 * 2 + 1) * w as usize) / 32).min(w as usize - 1);
+        dark_desktop[sample_y * w as usize + sample_x] = 80;
+        assert!(!is_nv12_y_plane_black(&dark_desktop, w, h));
+
+        // Normal bright frame
+        assert!(!is_nv12_y_plane_black(&vec![128u8; len], w, h));
+
+        // Empty / invalid buffers
+        assert!(!is_nv12_y_plane_black(&[], w, h));
+        assert!(!is_nv12_y_plane_black(&vec![0u8; 10], w, h));
+        assert!(!is_nv12_y_plane_black(&vec![0u8; len], 0, h));
+        assert!(!is_nv12_y_plane_black(&vec![0u8; len], w, 0));
+    }
+
+    #[tokio::test]
+    async fn wake_display_once_prefers_mouse_rel_and_falls_back_to_shift_tap() {
+        // 1. Supports relative mouse -> +2,0 then -2,0 with zero keyboard events.
+        let ev_rel = Arc::new(StdMutex::new(Vec::new()));
+        let kvm_rel = Arc::new(KvmPlugin::from_driver(Arc::new(WakeMockDriver {
+            allow_mouse_rel: true,
+            events: Arc::clone(&ev_rel),
+        })));
+        kvm_rel.probe_capabilities().await;
+        assert_eq!(wake_display_once(&kvm_rel).await, "mouse_rel");
+        assert_eq!(*ev_rel.lock().unwrap(), vec!["rel:2,0", "rel:-2,0"]);
+        let (keys, btns) = kvm_rel.hid_controller().pressed_state().await;
+        assert!(keys.is_empty() && btns.is_empty());
+
+        // 2. Rejects relative mouse -> falls back to single ShiftLeft Click (Pressed + Released).
+        let ev_fb = Arc::new(StdMutex::new(Vec::new()));
+        let kvm_fb = Arc::new(KvmPlugin::from_driver(Arc::new(WakeMockDriver {
+            allow_mouse_rel: false,
+            events: Arc::clone(&ev_fb),
+        })));
+        kvm_fb.probe_capabilities().await;
+        assert_eq!(wake_display_once(&kvm_fb).await, "shift_tap");
+        assert_eq!(
+            *ev_fb.lock().unwrap(),
+            vec!["key:ShiftLeft:Pressed", "key:ShiftLeft:Released"]
+        );
+        let (keys, btns) = kvm_fb.hid_controller().pressed_state().await;
+        assert!(keys.is_empty() && btns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_wake_guard_only_fires_once_on_control_mode_black_first_frame() {
+        // 1. View mode with pure-black first frame -> never injects HID.
+        let ev_view = Arc::new(StdMutex::new(Vec::new()));
+        let kvm_view = Arc::new(KvmPlugin::from_driver(Arc::new(WakeMockDriver {
+            allow_mouse_rel: true,
+            events: Arc::clone(&ev_view),
+        })));
+        kvm_view.probe_capabilities().await;
+        let sess_view = Arc::new(ActiveKvmSession::new(
+            "sess-wake-view".to_string(),
+            "req-wake-view".to_string(),
+            REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+            "view".to_string(),
+            0,
+            Vec::new(),
+            None,
+        ));
+        assert!(!maybe_trigger_auto_wake_on_first_frame(&kvm_view, &sess_view, Some(true)).await);
+        assert!(sess_view.auto_wake_attempted.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(ev_view.lock().unwrap().is_empty());
+
+        // 2. Control mode with black first frame -> fires exactly once, ignores subsequent black frames.
+        let ev_ctrl = Arc::new(StdMutex::new(Vec::new()));
+        let kvm_ctrl = Arc::new(KvmPlugin::from_driver(Arc::new(WakeMockDriver {
+            allow_mouse_rel: true,
+            events: Arc::clone(&ev_ctrl),
+        })));
+        kvm_ctrl.probe_capabilities().await;
+        let sess_ctrl = Arc::new(ActiveKvmSession::new(
+            "sess-wake-ctrl".to_string(),
+            "req-wake-ctrl".to_string(),
+            REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+            "control".to_string(),
+            1,
+            Vec::new(),
+            None,
+        ));
+        assert!(maybe_trigger_auto_wake_on_first_frame(&kvm_ctrl, &sess_ctrl, Some(true)).await);
+        assert!(!maybe_trigger_auto_wake_on_first_frame(&kvm_ctrl, &sess_ctrl, Some(true)).await);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(*ev_ctrl.lock().unwrap(), vec!["rel:2,0", "rel:-2,0"]);
+
+        // 3. Control mode with non-black first frame -> locks out wake even if later frames turn black.
+        let ev_nonblack = Arc::new(StdMutex::new(Vec::new()));
+        let kvm_nonblack = Arc::new(KvmPlugin::from_driver(Arc::new(WakeMockDriver {
+            allow_mouse_rel: true,
+            events: Arc::clone(&ev_nonblack),
+        })));
+        kvm_nonblack.probe_capabilities().await;
+        let sess_nonblack = Arc::new(ActiveKvmSession::new(
+            "sess-wake-nb".to_string(),
+            "req-wake-nb".to_string(),
+            REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+            "control".to_string(),
+            1,
+            Vec::new(),
+            None,
+        ));
+        assert!(!maybe_trigger_auto_wake_on_first_frame(&kvm_nonblack, &sess_nonblack, Some(false)).await);
+        assert!(sess_nonblack.auto_wake_attempted.load(Ordering::Acquire));
+        assert!(!maybe_trigger_auto_wake_on_first_frame(&kvm_nonblack, &sess_nonblack, Some(true)).await);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(ev_nonblack.lock().unwrap().is_empty());
     }
 }
