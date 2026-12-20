@@ -4,6 +4,7 @@ import {
   LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   PUSH_DATA_TYPE_ASK_QUESTION,
+  PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
@@ -445,6 +446,167 @@ describe('push relay retry hardening & non-blocking fan-out', () => {
       data: { serverId: 'srv-1', session: 'deck_proj_brain', type: PUSH_DATA_TYPE_ASK_QUESTION, toolUseId: 't1' },
     }, db, makeRelayEnv());
     expect(calls).toHaveLength(1);
+  });
+
+  it('relays eligible ordinary iOS pushes when only Android (JPush/FCM) creds exist without APNs, with or without LA, while keeping LA silent and default-off types quiet', async () => {
+    const prevReal = useRealDispatchLiveActivity.value;
+    useRealDispatchLiveActivity.value = true;
+    try {
+      const fcmCred = JSON.stringify({
+        project_id: 'imcodes-test',
+        client_email: 'bot@imcodes-test.iam.gserviceaccount.com',
+        private_key: 'not-used-in-unit-test',
+      });
+      const androidConfigs: Array<{ label: string; extraEnv: Partial<Env> }> = [
+        { label: 'jpush-only', extraEnv: { JPUSH_APP_KEY: 'j-key', JPUSH_MASTER_SECRET: 'j-secret' } },
+        { label: 'fcm-only', extraEnv: { FCM_SERVICE_ACCOUNT_JSON: fcmCred, FCM_PROJECT_ID: 'imcodes-test' } },
+      ];
+      const eventCases: Array<{
+        label: string;
+        userTypes: readonly string[] | null;
+        tokenTypes: readonly string[];
+        payloadType: (typeof LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES)[number] | typeof PUSH_NOTIFICATION_TYPE_DEVICE_BIND;
+        data?: Record<string, string>;
+        expectIosPush: number;
+      }> = [
+        {
+          label: 'ask.question',
+          userTypes: null,
+          tokenTypes: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
+          payloadType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+          data: { serverId: 'srv-1', session: 'deck_proj_brain', type: PUSH_DATA_TYPE_ASK_QUESTION, toolUseId: 'tool-mix' },
+          expectIosPush: 1,
+        },
+        {
+          label: 'remote_desktop',
+          userTypes: null,
+          tokenTypes: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
+          payloadType: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+          data: { serverId: 'srv-1' },
+          expectIosPush: 1,
+        },
+        {
+          label: 'device_bind',
+          userTypes: null,
+          tokenTypes: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
+          payloadType: PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
+          data: { serverId: 'srv-1' },
+          expectIosPush: 1,
+        },
+        {
+          label: 'task_complete-default-off',
+          userTypes: null,
+          tokenTypes: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
+          payloadType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+          data: { serverId: 'srv-1', session: 'deck_proj_brain' },
+          expectIosPush: 0,
+        },
+        {
+          label: 'task_complete-opted-in',
+          userTypes: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
+          tokenTypes: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
+          payloadType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+          data: { serverId: 'srv-1', session: 'deck_proj_brain' },
+          expectIosPush: 1,
+        },
+      ];
+
+      for (const cfg of androidConfigs) {
+        for (const hasLa of [false, true]) {
+          for (const useDefaultRelay of [false, true]) {
+            for (const ev of eventCases) {
+              const recorded: Array<{ url: string; auth: string | null; body: Record<string, any> }> = [];
+              vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+                const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+                const headers = new Headers(init?.headers);
+                const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
+                recorded.push({ url, auth: headers.get('authorization'), body });
+                return new Response(JSON.stringify({ ok: true }), { status: 200 });
+              }));
+
+              const db: Database = {
+                query: vi.fn(async (sql: string) => {
+                  if (sql.includes('FROM users usr')) {
+                    return [{
+                      user_status: USER_STATUS.ACTIVE,
+                      push_enabled_server_ids: ['srv-1'],
+                      push_notification_types: ev.userTypes,
+                      has_live_activity_tokens: hasLa,
+                      token: 'ios-tok-mixed',
+                      platform: PUSH_PLATFORM_IOS,
+                      notification_types: ev.tokenTypes,
+                    }];
+                  }
+                  if (sql.includes('FROM live_activity_tokens la')) {
+                    if (!hasLa) return [];
+                    return [{
+                      user_status: USER_STATUS.ACTIVE,
+                      push_enabled_server_ids: ['srv-1'],
+                      push_notification_types: ev.userTypes,
+                      push_token_notification_type_lists: [ev.tokenTypes],
+                      token: VALID_LA_TOKEN_64,
+                      token_kind: LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+                      bundle_id: 'com.im.codes',
+                      locale: 'en',
+                    }];
+                  }
+                  if (sql.includes('UPDATE users SET badge_count')) return [{ badge_count: 1 }];
+                  return [];
+                }),
+                queryOne: vi.fn(async () => null),
+                execute: vi.fn(async () => ({ changes: 1 })),
+                exec: vi.fn(async () => {}),
+                transaction: vi.fn(async <T>(fn: (tx: Database) => Promise<T>) => fn(db)),
+              };
+
+              const env: Env = {
+                DB: db,
+                ...cfg.extraEnv,
+                ...(useDefaultRelay
+                  ? { PUSH_RELAY_CLIENT_SECRET: 'must-not-leak-to-default' }
+                  : { PUSH_RELAY_URL: 'https://relay.example.test', PUSH_RELAY_CLIENT_SECRET: 'custom-secret' }),
+              } as Env;
+
+              await dispatchPush({
+                userId: `u-mix-${cfg.label}-${hasLa ? 'la' : 'nola'}-${useDefaultRelay ? 'def' : 'cfg'}-${ev.label}`,
+                serverId: 'srv-1',
+                title: 'Mixed Test',
+                body: ev.label,
+                type: ev.payloadType,
+                data: ev.data,
+              }, db, env);
+
+              const expectedUrl = useDefaultRelay
+                ? 'https://app.im.codes/api/push/relay'
+                : 'https://relay.example.test/api/push/relay';
+              const expectedAuth = useDefaultRelay ? null : 'Bearer custom-secret';
+
+              const iosRelayCalls = recorded.filter((c) => c.body.platform === PUSH_PLATFORM_IOS);
+              const laRelayCalls = recorded.filter((c) => c.body.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY);
+              const ctx = `${cfg.label}/la=${hasLa}/defaultRelay=${useDefaultRelay}/${ev.label}`;
+
+              expect(iosRelayCalls, ctx).toHaveLength(ev.expectIosPush);
+              for (const call of iosRelayCalls) {
+                expect(call.url, ctx).toBe(expectedUrl);
+                expect(call.auth, ctx).toBe(expectedAuth);
+              }
+
+              if (hasLa) {
+                expect(laRelayCalls, ctx).toHaveLength(1);
+                expect(laRelayCalls[0]!.url, ctx).toBe(expectedUrl);
+                expect(laRelayCalls[0]!.auth, ctx).toBe(expectedAuth);
+                expect(laRelayCalls[0]!.body.liveActivityPayload?.aps?.alert, ctx).toBeUndefined();
+                expect(laRelayCalls[0]!.body.liveActivityPayload?.aps?.event, ctx).not.toBe('start');
+              } else {
+                expect(laRelayCalls, ctx).toHaveLength(0);
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      useRealDispatchLiveActivity.value = prevReal;
+    }
   });
 
   it('saturates bounded concurrency=6 with all first 6 tokens held open, blocks token 7 until a slot frees, and deletes only 410 tokens', async () => {

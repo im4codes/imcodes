@@ -1314,10 +1314,11 @@ export async function dispatchPush(
   const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
   const relayUrl = isSelfHosted ? (configuredRelayUrl || 'https://app.im.codes') : null;
   const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
-  const isAskQuestion = effectivePayload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION;
-  const iosRelayUrl = !hasApns
-    ? (relayUrl ?? (isAskQuestion && wantsLiveActivity ? (configuredRelayUrl || 'https://app.im.codes') : null))
-    : null;
+  // When APNs credentials are absent locally (even if Android FCM/JPush credentials are
+  // configured locally), relay every eligible ordinary iOS token through the configured
+  // or default iOS relay so security alerts, interactive ask.question, and opted-in
+  // notifications are never dropped now that Live Activity refreshes are always silent.
+  const iosRelayUrl = !hasApns ? (configuredRelayUrl || 'https://app.im.codes') : null;
   // Live Activity pushes always refresh silently (`attachAlert: false`,
   // `suppressPushToStart: true`) and never pop a dropdown banner or suppress
   // regular APNs notifications (including ask.question, security alerts, and any
@@ -1395,9 +1396,9 @@ export async function dispatchPush(
           } else if (platform === PUSH_PLATFORM_IOS && hasApns) {
             await sendApns(token, effectivePayload, env);
           } else if (platform === PUSH_PLATFORM_IOS && iosRelayUrl) {
-            // Android credentials are configured locally without APNs credentials: relay
-            // interactive ask.question iOS pushes through the same relay Live Activity uses
-            // while keeping Android delivery local.
+            // No local APNs credentials (e.g. Android-only FCM/JPush deployment): relay
+            // all eligible ordinary iOS pushes (ask.question, security alerts, and opted-in
+            // types) through the same relay Live Activity uses while keeping Android local.
             await relayPush(iosRelayUrl, token, platform, effectivePayload, relayClientSecret);
           } else if (platform === PUSH_PLATFORM_ANDROID_FCM && hasFcm) {
             await sendFcm(token, effectivePayload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
