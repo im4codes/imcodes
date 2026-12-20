@@ -15568,10 +15568,38 @@ c15.commit(); c15.close()
 
     let sql_fallback_query = onekvm_sql_kv_projection();
     let run_sqlite3_fallback = |db_path: &std::path::Path| -> Option<String> {
-        let output = std::process::Command::new("sqlite3")
+        let output = match std::process::Command::new("sqlite3")
             .args(["-readonly", db_path.to_str().unwrap(), &sql_fallback_query])
             .output()
-            .expect("sqlite3 cli available to validate fallback projection");
+        {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Environments without the standalone sqlite3 CLI (e.g. minimal CI runners)
+                // still execute the exact same SQL fallback query read-only via python3's sqlite3 module.
+                std::process::Command::new("python3")
+                    .args([
+                        "-c",
+                        r#"import pathlib, sqlite3, sys
+uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+try:
+    row = conn.execute(sys.argv[2]).fetchone()
+    if row and row[0] is not None:
+        sys.stdout.write(str(row[0]))
+finally:
+    conn.close()
+"#,
+                        db_path.to_str().unwrap(),
+                        &sql_fallback_query,
+                    ])
+                    .output()
+                    .expect("python3 sqlite3 available to validate fallback projection")
+            }
+            Err(err) => panic!(
+                "sqlite3 fallback invocation failed for {}: {err}",
+                db_path.display()
+            ),
+        };
         assert!(
             output.status.success(),
             "sqlite3 fallback failed for {}: {}",
