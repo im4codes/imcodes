@@ -52,10 +52,8 @@ fn parse_onekvm_pin_spec(entry: Option<&Value>) -> Option<String> {
     }
     let pin = obj.get("pin").and_then(|v| v.as_u64())?;
     let pin_u32 = u32::try_from(pin).ok()?;
-    let active_level = match obj.get("active_level").and_then(|v| v.as_str()) {
-        Some(raw) => AtxGpioActiveLevel::parse(raw)?,
-        None => AtxGpioActiveLevel::High,
-    };
+    // One-KVM DB records must specify an explicit `low` or `high` string; never guess on missing/null/non-string.
+    let active_level = AtxGpioActiveLevel::parse(obj.get("active_level")?.as_str()?)?;
     Some(format!("gpiochip:{device}:{pin_u32}:{}", active_level.as_str()))
 }
 
@@ -154,62 +152,122 @@ fn run_command_bounded_stdout(
     reader_handle.join().ok().flatten()
 }
 
-/// Read-only lookup of strictly the `atx` config object from a One-KVM SQLite database.
-/// Never reads or prints auth, user, token, or unrelated config fields.
-pub(crate) fn read_onekvm_atx_config_from_db(db_path: &Path) -> Option<OneKvmAtxGpioConfig> {
+/// Read-only raw ATX projection query for One-KVM SQLite databases.
+/// Uses SQLite `json_extract`/`json_object` directly inside SQL so non-ATX/auth/secret
+/// fields never enter the Python decoder or subprocess stdout.
+pub(crate) fn query_onekvm_atx_raw_json_from_db(db_path: &Path) -> Option<String> {
     if !db_path.is_file() {
         return None;
     }
     let db_arg = db_path.to_str()?;
-    // Python stdlib sqlite3 with strict `mode=ro` URI, DB path passed exclusively via argv.
     const PY_QUERY_ATX: &str = r#"
 import json, sqlite3, sys, urllib.parse
+def jbool(col, path):
+    return f"CASE json_type({col}, '{path}') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END"
+def jstr(col, path):
+    return f"CASE json_type({col}, '{path}') WHEN 'text' THEN json_extract({col}, '{path}') END"
+def jint(col, path):
+    return f"CASE json_type({col}, '{path}') WHEN 'integer' THEN json_extract({col}, '{path}') END"
+def pin_expr(base, col, name):
+    p = f"{base}.{name}"
+    return (
+        f"json_object("
+        f"'enabled', {jbool(col, p + '.enabled')}, "
+        f"'device', {jstr(col, p + '.device')}, "
+        f"'pin', {jint(col, p + '.pin')}, "
+        f"'active_level', {jstr(col, p + '.active_level')}"
+        f")"
+    )
+def atx_proj(col, base):
+    return (
+        f"json_object("
+        f"'enabled', {jbool(col, base + '.enabled')}, "
+        f"'driver', {jstr(col, base + '.driver')}, "
+        f"'power', {pin_expr(base, col, 'power')}, "
+        f"'reset', {pin_expr(base, col, 'reset')}, "
+        f"'led', {pin_expr(base, col, 'led')}, "
+        f"'hdd', {pin_expr(base, col, 'hdd')}"
+        f")"
+    )
 uri = "file:" + urllib.parse.quote(sys.argv[1], safe="/") + "?mode=ro"
 conn = sqlite3.connect(uri, uri=True, timeout=1.0)
 try:
     cols = [r[1] for r in conn.execute("PRAGMA table_info(config)").fetchall()]
     colset = set(cols)
-    atx = None
+    raw = None
     if "key" in colset and "value" in colset:
-        row = conn.execute("SELECT value FROM config WHERE key = 'atx' LIMIT 1").fetchone()
-        if row and row[0]:
-            atx = json.loads(row[0])
+        row = conn.execute(f"SELECT {atx_proj('value', '$')} FROM config WHERE key = 'atx' LIMIT 1").fetchone()
+        raw = row[0] if row else None
     elif "name" in colset and "value" in colset:
-        row = conn.execute("SELECT value FROM config WHERE name = 'atx' LIMIT 1").fetchone()
-        if row and row[0]:
-            atx = json.loads(row[0])
+        row = conn.execute(f"SELECT {atx_proj('value', '$')} FROM config WHERE name = 'atx' LIMIT 1").fetchone()
+        raw = row[0] if row else None
     elif "atx" in colset:
-        row = conn.execute("SELECT atx FROM config LIMIT 1").fetchone()
-        if row and row[0]:
-            atx = json.loads(row[0])
+        row = conn.execute(f"SELECT {atx_proj('atx', '$')} FROM config LIMIT 1").fetchone()
+        raw = row[0] if row else None
     else:
         for candidate in ("data", "config", "value"):
             if candidate in colset:
-                row = conn.execute(f"SELECT {candidate} FROM config LIMIT 1").fetchone()
+                row = conn.execute(f"SELECT {atx_proj(candidate, '$.atx')} FROM config LIMIT 1").fetchone()
                 if row and row[0]:
-                    parsed = json.loads(row[0])
-                    if isinstance(parsed, dict) and isinstance(parsed.get("atx"), dict):
-                        atx = parsed["atx"]
-                        break
-    if isinstance(atx, dict):
-        sys.stdout.write(json.dumps(atx))
+                    raw = row[0]
+                    break
+    if raw:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("enabled") is not None:
+            sys.stdout.write(json.dumps(parsed))
+except sqlite3.OperationalError:
+    pass
 finally:
     conn.close()
 "#;
     let mut py_cmd = std::process::Command::new("python3");
     py_cmd.args(["-c", PY_QUERY_ATX, db_arg]);
     if let Some(raw) = run_command_bounded_stdout(py_cmd, ONEKVM_ATX_QUERY_TIMEOUT, ONEKVM_ATX_MAX_JSON_BYTES) {
-        if let Some(cfg) = parse_onekvm_atx_config_json(&raw) {
-            return Some(cfg);
+        if !raw.trim().is_empty() {
+            return Some(raw);
         }
     }
+    const SQL_KV_PROJECTION: &str = "SELECT json_object(\
+        'enabled', CASE json_type(value, '$.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
+        'driver', CASE json_type(value, '$.driver') WHEN 'text' THEN json_extract(value, '$.driver') END,\
+        'power', json_object(\
+            'enabled', CASE json_type(value, '$.power.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
+            'device', CASE json_type(value, '$.power.device') WHEN 'text' THEN json_extract(value, '$.power.device') END,\
+            'pin', CASE json_type(value, '$.power.pin') WHEN 'integer' THEN json_extract(value, '$.power.pin') END,\
+            'active_level', CASE json_type(value, '$.power.active_level') WHEN 'text' THEN json_extract(value, '$.power.active_level') END\
+        ),\
+        'reset', json_object(\
+            'enabled', CASE json_type(value, '$.reset.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
+            'device', CASE json_type(value, '$.reset.device') WHEN 'text' THEN json_extract(value, '$.reset.device') END,\
+            'pin', CASE json_type(value, '$.reset.pin') WHEN 'integer' THEN json_extract(value, '$.reset.pin') END,\
+            'active_level', CASE json_type(value, '$.reset.active_level') WHEN 'text' THEN json_extract(value, '$.reset.active_level') END\
+        ),\
+        'led', json_object(\
+            'enabled', CASE json_type(value, '$.led.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
+            'device', CASE json_type(value, '$.led.device') WHEN 'text' THEN json_extract(value, '$.led.device') END,\
+            'pin', CASE json_type(value, '$.led.pin') WHEN 'integer' THEN json_extract(value, '$.led.pin') END,\
+            'active_level', CASE json_type(value, '$.led.active_level') WHEN 'text' THEN json_extract(value, '$.led.active_level') END\
+        ),\
+        'hdd', json_object(\
+            'enabled', CASE json_type(value, '$.hdd.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
+            'device', CASE json_type(value, '$.hdd.device') WHEN 'text' THEN json_extract(value, '$.hdd.device') END,\
+            'pin', CASE json_type(value, '$.hdd.pin') WHEN 'integer' THEN json_extract(value, '$.hdd.pin') END,\
+            'active_level', CASE json_type(value, '$.hdd.active_level') WHEN 'text' THEN json_extract(value, '$.hdd.active_level') END\
+        )\
+    ) FROM config WHERE key = 'atx' LIMIT 1;";
     let mut sql_cmd = std::process::Command::new("sqlite3");
-    sql_cmd.args([
-        "-readonly",
-        db_arg,
-        "SELECT value FROM config WHERE key = 'atx' LIMIT 1;",
-    ]);
+    sql_cmd.args(["-readonly", db_arg, SQL_KV_PROJECTION]);
     let raw = run_command_bounded_stdout(sql_cmd, ONEKVM_ATX_QUERY_TIMEOUT, ONEKVM_ATX_MAX_JSON_BYTES)?;
+    if raw.trim().is_empty() {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+/// Read-only lookup of strictly the `atx` config fields from a One-KVM SQLite database.
+pub(crate) fn read_onekvm_atx_config_from_db(db_path: &Path) -> Option<OneKvmAtxGpioConfig> {
+    let raw = query_onekvm_atx_raw_json_from_db(db_path)?;
     parse_onekvm_atx_config_json(raw.trim())
 }
 

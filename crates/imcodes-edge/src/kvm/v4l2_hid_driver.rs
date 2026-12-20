@@ -1442,10 +1442,19 @@ pub(crate) const GPIOHANDLE_REQUEST_INPUT: u32 = 1 << 0;
 pub(crate) const GPIOHANDLE_REQUEST_OUTPUT: u32 = 1 << 1;
 pub(crate) const GPIOHANDLE_REQUEST_ACTIVE_LOW: u32 = 1 << 2;
 
-/// Linux `<linux/gpio.h>` v1 character-device ioctl numbers (`_IOWR('B'->0xB4, nr, size)`).
+/// Linux `<linux/gpio.h>` v1 character-device ioctl numbers (`_IOR`/`_IOWR('B'->0xB4, nr, size)`).
+pub(crate) const GPIO_GET_CHIPINFO_IOCTL: u32 = 0x8044_B401;
 pub(crate) const GPIO_GET_LINEHANDLE_IOCTL: u32 = 0xC16C_B403;
 pub(crate) const GPIOHANDLE_GET_LINE_VALUES_IOCTL: u32 = 0xC040_B408;
 pub(crate) const GPIOHANDLE_SET_LINE_VALUES_IOCTL: u32 = 0xC040_B409;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct LinuxGpioChipInfo {
+    pub name: [u8; 32],
+    pub label: [u8; 32],
+    pub lines: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1464,6 +1473,7 @@ pub(crate) struct LinuxGpioHandleData {
     pub values: [u8; 64],
 }
 
+const _: () = assert!(std::mem::size_of::<LinuxGpioChipInfo>() == 68);
 const _: () = assert!(std::mem::size_of::<LinuxGpioHandleRequest>() == 364);
 const _: () = assert!(std::mem::size_of::<LinuxGpioHandleData>() == 64);
 
@@ -1579,42 +1589,138 @@ pub(crate) fn parse_atx_gpio_spec(raw: &str) -> Result<AtxGpioSpec, KvmError> {
     })
 }
 
-fn atx_gpio_spec_exists_with<F>(raw: &str, mut path_exists: F) -> bool
+fn atx_gpio_spec_available_with<FSysfs, FChip>(
+    raw: &str,
+    mut sysfs_exists: FSysfs,
+    mut probe_chip: FChip,
+) -> bool
 where
-    F: FnMut(&Path) -> bool,
+    FSysfs: FnMut(&Path) -> bool,
+    FChip: FnMut(&Path, u32) -> bool,
 {
     match parse_atx_gpio_spec(raw) {
-        Ok(AtxGpioSpec::Sysfs(p)) => path_exists(&p),
-        Ok(AtxGpioSpec::Chardev { device, .. }) => path_exists(&device),
+        Ok(AtxGpioSpec::Sysfs(p)) => sysfs_exists(&p),
+        Ok(AtxGpioSpec::Chardev { device, line, .. }) => probe_chip(&device, line),
         Err(_) => false,
     }
 }
 
 #[cfg(target_os = "linux")]
+fn probe_gpiochip_accessible(device: &Path, line: u32) -> bool {
+    use std::os::unix::io::IntoRawFd;
+    // Open read/write (matching GPIO_GET_LINEHANDLE_IOCTL requirements) and query read-only
+    // chip info so permissions, device type (rejects regular files), and pin range are validated
+    // without ever requesting or toggling an output line.
+    let Ok(chip_file) = fs::OpenOptions::new().read(true).write(true).open(device) else {
+        return false;
+    };
+    let chip_fd = chip_file.into_raw_fd();
+    let mut info = LinuxGpioChipInfo {
+        name: [0u8; 32],
+        label: [0u8; 32],
+        lines: 0,
+    };
+    let rc = unsafe {
+        libc::ioctl(
+            chip_fd,
+            GPIO_GET_CHIPINFO_IOCTL as _,
+            &mut info as *mut LinuxGpioChipInfo,
+        )
+    };
+    unsafe {
+        libc::close(chip_fd);
+    }
+    rc >= 0 && line < info.lines
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_gpiochip_accessible(_device: &Path, _line: u32) -> bool {
+    false
+}
+
+/// Trait abstracting a single GPIO line handle so pulse/deassert/cancel-drop ordering can be
+/// deterministically unit-tested without real hardware.
+pub(crate) trait GpioLineOps {
+    fn set_value(&mut self, active: bool) -> Result<(), String>;
+    fn close_line(&mut self);
+}
+
+pub(crate) struct GpioPulseGuard<L: GpioLineOps> {
+    pub line: L,
+    pub asserted: bool,
+    pub closed: bool,
+}
+
+impl<L: GpioLineOps> GpioPulseGuard<L> {
+    pub(crate) fn new(line: L) -> Self {
+        Self {
+            line,
+            asserted: false,
+            closed: false,
+        }
+    }
+
+    pub(crate) fn set_active(&mut self, active: bool) -> Result<(), String> {
+        self.line.set_value(active)?;
+        self.asserted = active;
+        Ok(())
+    }
+}
+
+impl<L: GpioLineOps> Drop for GpioPulseGuard<L> {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        if self.asserted {
+            if let Err(err) = self.line.set_value(false) {
+                eprintln!("[imcodes-edge] ATX GPIO fallback deassert failed during drop: {err}");
+            } else {
+                self.asserted = false;
+            }
+        }
+        self.line.close_line();
+        self.closed = true;
+    }
+}
+
+pub(crate) async fn pulse_gpio_guard<L, FSleep, Fut>(
+    line: L,
+    duration: Duration,
+    label: &str,
+    sleep_fn: FSleep,
+) -> Result<(), KvmError>
+where
+    L: GpioLineOps,
+    FSleep: FnOnce(Duration) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut guard = GpioPulseGuard::new(line);
+    guard.set_active(true).map_err(|e| {
+        KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            format!("Failed to assert {label}: {e}"),
+        )
+    })?;
+    sleep_fn(duration).await;
+    // Propagate normal deassert failure (do NOT swallow!) while Drop still performs
+    // fallback deassert + close.
+    guard.set_active(false).map_err(|e| {
+        KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            format!("Failed to deassert {label}: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 struct GpioLineGuard {
     fd: i32,
-    asserted: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl GpioLineGuard {
-    fn set_value(&mut self, active: bool) -> Result<(), std::io::Error> {
-        let mut data = LinuxGpioHandleData { values: [0u8; 64] };
-        data.values[0] = if active { 1 } else { 0 };
-        let rc = unsafe {
-            libc::ioctl(
-                self.fd,
-                GPIOHANDLE_SET_LINE_VALUES_IOCTL as _,
-                &mut data as *mut LinuxGpioHandleData,
-            )
-        };
-        if rc < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        self.asserted = active;
-        Ok(())
-    }
-
     fn get_value(&self) -> Result<bool, std::io::Error> {
         let mut data = LinuxGpioHandleData { values: [0u8; 64] };
         let rc = unsafe {
@@ -1632,24 +1738,37 @@ impl GpioLineGuard {
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for GpioLineGuard {
-    fn drop(&mut self) {
+impl GpioLineOps for GpioLineGuard {
+    fn set_value(&mut self, active: bool) -> Result<(), String> {
+        let mut data = LinuxGpioHandleData { values: [0u8; 64] };
+        data.values[0] = if active { 1 } else { 0 };
+        let rc = unsafe {
+            libc::ioctl(
+                self.fd,
+                GPIOHANDLE_SET_LINE_VALUES_IOCTL as _,
+                &mut data as *mut LinuxGpioHandleData,
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+
+    fn close_line(&mut self) {
         if self.fd >= 0 {
-            if self.asserted {
-                let mut data = LinuxGpioHandleData { values: [0u8; 64] };
-                data.values[0] = 0;
-                let _ = unsafe {
-                    libc::ioctl(
-                        self.fd,
-                        GPIOHANDLE_SET_LINE_VALUES_IOCTL as _,
-                        &mut data as *mut LinuxGpioHandleData,
-                    )
-                };
-            }
             unsafe {
                 libc::close(self.fd);
             }
+            self.fd = -1;
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GpioLineGuard {
+    fn drop(&mut self) {
+        self.close_line();
     }
 }
 
@@ -1716,10 +1835,7 @@ fn open_gpiochip_line(
             ),
         ));
     }
-    Ok(GpioLineGuard {
-        fd: req.fd,
-        asserted: false,
-    })
+    Ok(GpioLineGuard { fd: req.fd })
 }
 
 fn read_gpio_bool(spec_opt: Option<&str>) -> Option<bool> {
@@ -1752,36 +1868,47 @@ fn read_gpio_bool(spec_opt: Option<&str>) -> Option<bool> {
     }
 }
 
-pub(crate) fn has_atx_gpio_config_with<F>(cfg: &KvmConfig, mut path_exists: F) -> bool
+pub(crate) fn has_atx_gpio_config_with<FSysfs, FChip>(
+    cfg: &KvmConfig,
+    mut sysfs_exists: FSysfs,
+    mut probe_chip: FChip,
+) -> bool
 where
-    F: FnMut(&Path) -> bool,
+    FSysfs: FnMut(&Path) -> bool,
+    FChip: FnMut(&Path, u32) -> bool,
 {
     cfg.atx_power_gpio
         .as_deref()
-        .is_some_and(|p| atx_gpio_spec_exists_with(p, &mut path_exists))
+        .is_some_and(|p| atx_gpio_spec_available_with(p, &mut sysfs_exists, &mut probe_chip))
         || cfg
             .atx_reset_gpio
             .as_deref()
-            .is_some_and(|p| atx_gpio_spec_exists_with(p, &mut path_exists))
+            .is_some_and(|p| atx_gpio_spec_available_with(p, &mut sysfs_exists, &mut probe_chip))
 }
 
 pub fn has_atx_gpio_config(cfg: &KvmConfig) -> bool {
-    has_atx_gpio_config_with(cfg, |p| p.exists())
+    has_atx_gpio_config_with(cfg, |p| p.exists(), probe_gpiochip_accessible)
+}
+
+struct SysfsLineOps {
+    path: PathBuf,
+}
+
+impl GpioLineOps for SysfsLineOps {
+    fn set_value(&mut self, active: bool) -> Result<(), String> {
+        let bytes: &[u8] = if active { b"1" } else { b"0" };
+        fs::write(&self.path, bytes).map_err(|e| e.to_string())
+    }
+
+    fn close_line(&mut self) {}
 }
 
 async fn pulse_atx_gpio_pin(spec_raw: &str, duration: Duration) -> Result<(), KvmError> {
     let spec = parse_atx_gpio_spec(spec_raw)?;
     match spec {
         AtxGpioSpec::Sysfs(p) => {
-            fs::write(&p, b"1").map_err(|e| {
-                KvmError::new(
-                    KVM_ERROR_ATX_UNAVAILABLE,
-                    format!("Failed to assert ATX GPIO {}: {e}", p.display()),
-                )
-            })?;
-            tokio::time::sleep(duration).await;
-            let _ = fs::write(&p, b"0");
-            Ok(())
+            let label = format!("ATX GPIO {}", p.display());
+            pulse_gpio_guard(SysfsLineOps { path: p }, duration, &label, tokio::time::sleep).await
         }
         AtxGpioSpec::Chardev {
             device,
@@ -1790,20 +1917,9 @@ async fn pulse_atx_gpio_pin(spec_raw: &str, duration: Duration) -> Result<(), Kv
         } => {
             #[cfg(target_os = "linux")]
             {
-                let mut guard = open_gpiochip_line(&device, line, active_level, true)?;
-                guard.set_value(true).map_err(|e| {
-                    KvmError::new(
-                        KVM_ERROR_ATX_UNAVAILABLE,
-                        format!(
-                            "Failed to assert GPIO {} line {line}: {e}",
-                            device.display()
-                        ),
-                    )
-                })?;
-                tokio::time::sleep(duration).await;
-                let _ = guard.set_value(false);
-                // Drop releases the line (and guarantees inactive level even if cancelled during sleep).
-                Ok(())
+                let guard = open_gpiochip_line(&device, line, active_level, true)?;
+                let label = format!("GPIO {} line {line}", device.display());
+                pulse_gpio_guard(guard, duration, &label, tokio::time::sleep).await
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -1817,20 +1933,22 @@ async fn pulse_atx_gpio_pin(spec_raw: &str, duration: Duration) -> Result<(), Kv
     }
 }
 
-pub(crate) async fn execute_direct_atx_action_with<FExists, FRead, FPulse, Fut>(
+pub(crate) async fn execute_direct_atx_action_with<FSysfs, FChip, FRead, FPulse, Fut>(
     cfg: &KvmConfig,
     action: &str,
-    mut path_exists: FExists,
+    mut sysfs_exists: FSysfs,
+    mut probe_chip: FChip,
     mut read_bool: FRead,
     mut pulse_pin: FPulse,
 ) -> Result<Value, KvmError>
 where
-    FExists: FnMut(&Path) -> bool,
+    FSysfs: FnMut(&Path) -> bool,
+    FChip: FnMut(&Path, u32) -> bool,
     FRead: FnMut(Option<&str>) -> Option<bool>,
     FPulse: FnMut(String, Duration) -> Fut,
     Fut: std::future::Future<Output = Result<(), KvmError>>,
 {
-    if !has_atx_gpio_config_with(cfg, &mut path_exists) {
+    if !has_atx_gpio_config_with(cfg, &mut sysfs_exists, &mut probe_chip) {
         return Err(KvmError::new(
             KVM_ERROR_ATX_UNAVAILABLE,
             "ATX GPIO pins are not configured",
@@ -1842,7 +1960,7 @@ where
             let p = cfg
                 .atx_power_gpio
                 .as_deref()
-                .filter(|s| atx_gpio_spec_exists_with(s, &mut path_exists))
+                .filter(|s| atx_gpio_spec_available_with(s, &mut sysfs_exists, &mut probe_chip))
                 .ok_or_else(|| {
                     KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX power GPIO not configured")
                 })?;
@@ -1852,7 +1970,7 @@ where
             let p = cfg
                 .atx_power_gpio
                 .as_deref()
-                .filter(|s| atx_gpio_spec_exists_with(s, &mut path_exists))
+                .filter(|s| atx_gpio_spec_available_with(s, &mut sysfs_exists, &mut probe_chip))
                 .ok_or_else(|| {
                     KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX power GPIO not configured")
                 })?;
@@ -1862,7 +1980,7 @@ where
             let p = cfg
                 .atx_reset_gpio
                 .as_deref()
-                .filter(|s| atx_gpio_spec_exists_with(s, &mut path_exists))
+                .filter(|s| atx_gpio_spec_available_with(s, &mut sysfs_exists, &mut probe_chip))
                 .ok_or_else(|| {
                     KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX reset GPIO not configured")
                 })?;
@@ -1891,6 +2009,7 @@ pub async fn execute_direct_atx_action(cfg: &KvmConfig, action: &str) -> Result<
         cfg,
         action,
         |p| p.exists(),
+        probe_gpiochip_accessible,
         read_gpio_bool,
         |spec, dur| async move { pulse_atx_gpio_pin(&spec, dur).await },
     )

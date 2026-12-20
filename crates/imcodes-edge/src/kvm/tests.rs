@@ -14941,14 +14941,16 @@ while True:
 #[tokio::test]
 async fn atx_gpiochip_and_onekvm_discovery_contracts() {
     use super::driver::{
-        parse_onekvm_atx_config_json, read_onekvm_atx_config_from_db, AIKVM_CONFIG_FILENAME,
+        parse_onekvm_atx_config_json, query_onekvm_atx_raw_json_from_db,
+        read_onekvm_atx_config_from_db, AIKVM_CONFIG_FILENAME,
     };
     use super::v4l2_hid_driver::{
         execute_direct_atx_action_with, gpiohandle_request_flags, has_atx_gpio_config_with,
-        is_valid_gpiochip_device_path, parse_atx_gpio_spec, AtxGpioActiveLevel, AtxGpioSpec,
-        LinuxGpioHandleData, LinuxGpioHandleRequest, GPIOHANDLE_GET_LINE_VALUES_IOCTL,
-        GPIOHANDLE_REQUEST_ACTIVE_LOW, GPIOHANDLE_REQUEST_INPUT, GPIOHANDLE_REQUEST_OUTPUT,
-        GPIOHANDLE_SET_LINE_VALUES_IOCTL, GPIO_GET_LINEHANDLE_IOCTL,
+        is_valid_gpiochip_device_path, parse_atx_gpio_spec, pulse_gpio_guard, AtxGpioActiveLevel,
+        AtxGpioSpec, GpioLineOps, LinuxGpioChipInfo, LinuxGpioHandleData, LinuxGpioHandleRequest,
+        GPIOHANDLE_GET_LINE_VALUES_IOCTL, GPIOHANDLE_REQUEST_ACTIVE_LOW, GPIOHANDLE_REQUEST_INPUT,
+        GPIOHANDLE_REQUEST_OUTPUT, GPIOHANDLE_SET_LINE_VALUES_IOCTL, GPIO_GET_CHIPINFO_IOCTL,
+        GPIO_GET_LINEHANDLE_IOCTL,
     };
 
     // 1. Strict device path & spec parsing (valid chardev, legacy sysfs, rejected variants).
@@ -14975,6 +14977,7 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
             active_level: AtxGpioActiveLevel::Low,
         }
     );
+    // Explicit gpiochip strings may still omit active_level (defaults to High).
     assert_eq!(
         parse_atx_gpio_spec("gpiochip:/dev/gpiochip0:12").unwrap(),
         AtxGpioSpec::Chardev {
@@ -15001,8 +15004,10 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
     }
 
     // 2. Linux UAPI struct layout, ioctl numbers, and active-low request flags.
+    assert_eq!(std::mem::size_of::<LinuxGpioChipInfo>(), 68);
     assert_eq!(std::mem::size_of::<LinuxGpioHandleRequest>(), 364);
     assert_eq!(std::mem::size_of::<LinuxGpioHandleData>(), 64);
+    assert_eq!(GPIO_GET_CHIPINFO_IOCTL, 0x8044_B401);
     assert_eq!(GPIO_GET_LINEHANDLE_IOCTL, 0xC16C_B403);
     assert_eq!(GPIOHANDLE_GET_LINE_VALUES_IOCTL, 0xC040_B408);
     assert_eq!(GPIOHANDLE_SET_LINE_VALUES_IOCTL, 0xC040_B409);
@@ -15019,7 +15024,109 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
         GPIOHANDLE_REQUEST_INPUT | GPIOHANDLE_REQUEST_ACTIVE_LOW
     );
 
-    // 3. OneCloud exact JSON shape + secret exclusion + invalid cases.
+    // 2b. Pulse / deassert / cancel-drop ordering using a fake GpioLineOps handle.
+    struct FakeGpioLine {
+        events: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        fail_assert: bool,
+        fail_deassert_calls: usize,
+    }
+    impl GpioLineOps for FakeGpioLine {
+        fn set_value(&mut self, active: bool) -> Result<(), String> {
+            let mut ev = self.events.lock().unwrap();
+            if active {
+                ev.push("set:1");
+                if self.fail_assert {
+                    return Err("mock assert ioctl error".to_string());
+                }
+                Ok(())
+            } else {
+                ev.push("set:0");
+                if self.fail_deassert_calls > 0 {
+                    self.fail_deassert_calls -= 1;
+                    return Err("mock deassert ioctl error".to_string());
+                }
+                Ok(())
+            }
+        }
+        fn close_line(&mut self) {
+            self.events.lock().unwrap().push("close");
+        }
+    }
+
+    // Normal pulse: assert -> deassert -> close.
+    let ev_ok = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    pulse_gpio_guard(
+        FakeGpioLine {
+            events: std::sync::Arc::clone(&ev_ok),
+            fail_assert: false,
+            fail_deassert_calls: 0,
+        },
+        Duration::from_millis(1),
+        "fake-ok",
+        |_| async {},
+    )
+    .await
+    .expect("normal pulse should succeed");
+    assert_eq!(*ev_ok.lock().unwrap(), vec!["set:1", "set:0", "close"]);
+
+    // Cancel during sleep: Drop MUST deassert before closing.
+    let ev_cancel = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let fut = pulse_gpio_guard(
+            FakeGpioLine {
+                events: std::sync::Arc::clone(&ev_cancel),
+                fail_assert: false,
+                fail_deassert_calls: 0,
+            },
+            Duration::from_secs(60),
+            "fake-cancel",
+            |_| std::future::pending::<()>(),
+        );
+        let mut pinned = Box::pin(fut);
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(std::future::Future::poll(pinned.as_mut(), &mut cx).is_pending());
+        assert_eq!(*ev_cancel.lock().unwrap(), vec!["set:1"]);
+        // Dropping `pinned` simulates cancellation during sleep.
+    }
+    assert_eq!(*ev_cancel.lock().unwrap(), vec!["set:1", "set:0", "close"]);
+
+    // Deassert failure: MUST return Err(atx_unavailable), retry fallback deassert on drop, and still close.
+    let ev_fail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deassert_err = pulse_gpio_guard(
+        FakeGpioLine {
+            events: std::sync::Arc::clone(&ev_fail),
+            fail_assert: false,
+            fail_deassert_calls: 2,
+        },
+        Duration::from_millis(1),
+        "fake-deassert-fail",
+        |_| async {},
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(deassert_err.code, KVM_ERROR_ATX_UNAVAILABLE);
+    assert!(deassert_err.message.contains("deassert"));
+    assert_eq!(*ev_fail.lock().unwrap(), vec!["set:1", "set:0", "set:0", "close"]);
+
+    // Assert failure: MUST return Err(atx_unavailable), NOT deassert, and still close.
+    let ev_assert_fail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let assert_err = pulse_gpio_guard(
+        FakeGpioLine {
+            events: std::sync::Arc::clone(&ev_assert_fail),
+            fail_assert: true,
+            fail_deassert_calls: 0,
+        },
+        Duration::from_millis(1),
+        "fake-assert-fail",
+        |_| async {},
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(assert_err.code, KVM_ERROR_ATX_UNAVAILABLE);
+    assert_eq!(*ev_assert_fail.lock().unwrap(), vec!["set:1", "close"]);
+
+    // 3. OneCloud exact JSON shape + secret exclusion + strict active_level validation.
     let onecloud_json = r#"{
         "users": [{"username":"admin","password_hash":"SECRET_HASH"}],
         "api_tokens": ["SECRET_TOKEN"],
@@ -15038,31 +15145,54 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
     assert_eq!(parsed.power_led, None);
     assert_eq!(parsed.hdd_led, None);
 
-    assert!(parse_onekvm_atx_config_json(r#"{"enabled":false,"driver":"gpio","power":{"enabled":true,"device":"/dev/gpiochip1","pin":7}}"#).is_none());
-    assert!(parse_onekvm_atx_config_json(r#"{"enabled":true,"driver":"serial","power":{"enabled":true,"device":"/dev/gpiochip1","pin":7}}"#).is_none());
-    assert!(parse_onekvm_atx_config_json(r#"{"enabled":true,"driver":"gpio","power":{"enabled":true,"device":"/dev/gpiochip1/../evil","pin":7}}"#).is_none());
+    // Missing/null/numeric/bool/invalid active_level MUST be rejected in One-KVM auto-discovery
+    // while keeping other valid pins in the same object.
+    for bad_power_entry in [
+        r#"{"enabled": true, "device": "/dev/gpiochip1", "pin": 7}"#,
+        r#"{"enabled": true, "device": "/dev/gpiochip1", "pin": 7, "active_level": null}"#,
+        r#"{"enabled": true, "device": "/dev/gpiochip1", "pin": 7, "active_level": 0}"#,
+        r#"{"enabled": true, "device": "/dev/gpiochip1", "pin": 7, "active_level": true}"#,
+        r#"{"enabled": true, "device": "/dev/gpiochip1", "pin": 7, "active_level": "floating"}"#,
+    ] {
+        let j = format!(
+            r#"{{"enabled":true,"driver":"gpio","power":{bad_power_entry},"reset":{{"enabled":true,"device":"/dev/gpiochip1","pin":8,"active_level":"low"}}}}"#
+        );
+        let p = parse_onekvm_atx_config_json(&j).expect("valid reset should still parse");
+        assert_eq!(p.power, None, "bad power active_level must be rejected: {bad_power_entry}");
+        assert_eq!(p.reset.as_deref(), Some("gpiochip:/dev/gpiochip1:8:low"));
+    }
 
-    // 4. Partial-pin execution & missing-chip gating (NEVER touches real /dev/gpiochip*).
+    assert!(parse_onekvm_atx_config_json(r#"{"enabled":false,"driver":"gpio","power":{"enabled":true,"device":"/dev/gpiochip1","pin":7,"active_level":"low"}}"#).is_none());
+    assert!(parse_onekvm_atx_config_json(r#"{"enabled":true,"driver":"serial","power":{"enabled":true,"device":"/dev/gpiochip1","pin":7,"active_level":"low"}}"#).is_none());
+    assert!(parse_onekvm_atx_config_json(r#"{"enabled":true,"driver":"gpio","power":{"enabled":true,"device":"/dev/gpiochip1/../evil","pin":7,"active_level":"low"}}"#).is_none());
+
+    // 4. Partial-pin execution & chardev accessibility gating vs sysfs (NEVER touches real /dev/gpiochip*).
     let mut cfg = KvmConfig::default();
     cfg.atx_power_gpio = parsed.power.clone();
-    assert!(!has_atx_gpio_config_with(&cfg, |_| false));
-    let missing_err = execute_direct_atx_action_with(
+    // Path exists on disk (`sysfs_exists` = true) but chardev probe fails (permission denied / regular file / pin OOR).
+    assert!(!has_atx_gpio_config_with(&cfg, |_| true, |_, _| false));
+    let unopenable_err = execute_direct_atx_action_with(
         &cfg,
         KVM_ATX_ACTION_STATUS,
-        |_| false,
+        |_| true,
+        |_, _| false,
         |_| None,
-        |_, _| async { panic!("must not pulse when chip is missing") },
+        |_, _| async { panic!("must not pulse when chip probe fails") },
     )
     .await
     .unwrap_err();
-    assert_eq!(missing_err.code, KVM_ERROR_ATX_UNAVAILABLE);
+    assert_eq!(unopenable_err.code, KVM_ERROR_ATX_UNAVAILABLE);
 
-    let fake_exists = |p: &std::path::Path| p == std::path::Path::new("/dev/gpiochip1");
-    assert!(has_atx_gpio_config_with(&cfg, fake_exists));
+    // Accessible chardev probe enables status & power/power_long, keeps unconfigured reset unavailable.
+    let fake_chip = |p: &std::path::Path, line: u32| {
+        p == std::path::Path::new("/dev/gpiochip1") && line == 7
+    };
+    assert!(has_atx_gpio_config_with(&cfg, |_| false, fake_chip));
     let status = execute_direct_atx_action_with(
         &cfg,
         KVM_ATX_ACTION_STATUS,
-        fake_exists,
+        |_| false,
+        fake_chip,
         |_| None,
         |_, _| async { panic!("status must not pulse") },
     )
@@ -15075,13 +15205,23 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
     let reset_err = execute_direct_atx_action_with(
         &cfg,
         KVM_ATX_ACTION_RESET,
-        fake_exists,
+        |_| false,
+        fake_chip,
         |_| None,
         |_, _| async { panic!("unconfigured reset must not pulse") },
     )
     .await
     .unwrap_err();
     assert_eq!(reset_err.code, KVM_ERROR_ATX_UNAVAILABLE);
+
+    // Legacy sysfs continues using `sysfs_exists` and never invokes `probe_chip`.
+    let mut sysfs_cfg = KvmConfig::default();
+    sysfs_cfg.atx_power_gpio = Some("/sys/class/gpio/gpio7/value".to_string());
+    assert!(has_atx_gpio_config_with(
+        &sysfs_cfg,
+        |p| p == std::path::Path::new("/sys/class/gpio/gpio7/value"),
+        |_, _| panic!("sysfs path must not call chardev probe"),
+    ));
 
     let pulses = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
     for (action, expected_ms) in [
@@ -15092,7 +15232,8 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
         let res = execute_direct_atx_action_with(
             &cfg,
             action,
-            fake_exists,
+            |_| false,
+            fake_chip,
             |_| None,
             move |spec, dur| {
                 let p_ref = std::sync::Arc::clone(&p_ref);
@@ -15110,22 +15251,41 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
         assert!(last.1 >= expected_ms, "expected duration >= {expected_ms}ms, got {}", last.1);
     }
 
-    // 5. Real temp SQLite read-only discovery (both key/value and single-row JSON blob schemas) + explicit override precedence.
+    // 5. Real temp SQLite read-only discovery + SQL-level projection secret exclusion + explicit override precedence.
     let dir = std::env::temp_dir().join(format!("imcodes-onekvm-atx-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let kv_db = dir.join("kv.db");
     let blob_db = dir.join("blob.db");
     let create_script = r#"
 import json, sqlite3, sys
-atx = {"enabled": True, "driver": "gpio", "power": {"enabled": True, "device": "/dev/gpiochip1", "pin": 7, "active_level": "low"}, "reset": {"enabled": False}, "led": {"enabled": False}, "hdd": {"enabled": False}}
+atx = {
+    "enabled": True,
+    "driver": "gpio",
+    "secret_token": "DO_NOT_LEAK_NESTED_ATX_SECRET",
+    "power": {
+        "enabled": True,
+        "device": "/dev/gpiochip1",
+        "pin": 7,
+        "active_level": "low",
+        "extra_pin_secret": "DO_NOT_LEAK_PIN_SECRET"
+    },
+    "reset": {
+        "enabled": True,
+        "device": {"nested": "DO_NOT_LEAK_OBJ_SECRET"},
+        "pin": 8,
+        "active_level": "low"
+    },
+    "led": {"enabled": False},
+    "hdd": {"enabled": False}
+}
 c1 = sqlite3.connect(sys.argv[1])
 c1.execute("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)")
 c1.execute("INSERT INTO config VALUES ('atx', ?)", (json.dumps(atx),))
-c1.execute("INSERT INTO config VALUES ('users', '{\"password\":\"DO_NOT_READ\"}')")
+c1.execute("INSERT INTO config VALUES ('users', '{\"password\":\"DO_NOT_LEAK_KV_USER\"}')")
 c1.commit(); c1.close()
 c2 = sqlite3.connect(sys.argv[2])
 c2.execute("CREATE TABLE config (data TEXT)")
-c2.execute("INSERT INTO config VALUES (?)", (json.dumps({"atx": atx, "api_tokens": ["DO_NOT_READ"]}),))
+c2.execute("INSERT INTO config VALUES (?)", (json.dumps({"atx": atx, "api_tokens": ["DO_NOT_LEAK_BLOB_TOKEN"]}),))
 c2.commit(); c2.close()
 "#;
     let status = std::process::Command::new("python3")
@@ -15134,10 +15294,26 @@ c2.commit(); c2.close()
         .expect("python3 available to create temp sqlite fixtures");
     assert!(status.success());
 
-    let kv_res = read_onekvm_atx_config_from_db(&kv_db).expect("kv discovery");
-    assert_eq!(kv_res.power.as_deref(), Some("gpiochip:/dev/gpiochip1:7:low"));
-    let blob_res = read_onekvm_atx_config_from_db(&blob_db).expect("blob discovery");
-    assert_eq!(blob_res.power.as_deref(), Some("gpiochip:/dev/gpiochip1:7:low"));
+    for (label, db_path) in [("kv", &kv_db), ("blob", &blob_db)] {
+        let raw = query_onekvm_atx_raw_json_from_db(db_path).expect("raw projection query");
+        for forbidden in [
+            "DO_NOT_LEAK_NESTED_ATX_SECRET",
+            "DO_NOT_LEAK_PIN_SECRET",
+            "DO_NOT_LEAK_OBJ_SECRET",
+            "DO_NOT_LEAK_KV_USER",
+            "DO_NOT_LEAK_BLOB_TOKEN",
+            "api_tokens",
+            "users",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "{label} raw projection leaked {forbidden:?}: {raw}"
+            );
+        }
+        let parsed_db = read_onekvm_atx_config_from_db(db_path).expect("db discovery");
+        assert_eq!(parsed_db.power.as_deref(), Some("gpiochip:/dev/gpiochip1:7:low"));
+        assert_eq!(parsed_db.reset, None);
+    }
 
     // Auto-discovery populates when explicit fields are all unset.
     let auto_cfg = KvmConfig::load_with_onekvm_db_paths(Some(&dir), std::slice::from_ref(&kv_db));
