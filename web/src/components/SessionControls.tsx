@@ -14937,7 +14937,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, [clearButtonPickerSelection, closeCloudDocPicker, closeQuickSuggestions, dismissInlineMachinePicker]);
 
-  const handleQuickTriggerClick = useCallback((trigger: 'at' | 'alias' | 'skill' | 'cloud_doc' | 'machine' | 'task_pair' | 'phrase' | 'command') => {
+  const handleQuickTriggerClick = useCallback((trigger: 'at' | 'cloud_doc' | 'task_pair' | 'phrase' | 'command') => {
     if (!activeSession || inputDisabledRef.current) return;
     const el = divRef.current;
     const fallbackEnd = el ? readComposerElementText(el, { preserveEditingLines: true }).length : 0;
@@ -14958,32 +14958,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setAtPickerStage('choose');
       setAtQuery('');
       setAtPickerOpen(true);
-      return;
-    }
-    if (trigger === 'alias') {
-      if (aliasPickerOpen) {
-        clearButtonPickerSelection('alias');
-        setAliasPickerOpen(false);
-        setAliasQuery('');
-        return;
-      }
-      closeAllInlinePickers('alias');
-      buttonPickerSelectionRef.current = { owner: 'alias', ...savedOffsets };
-      setAliasQuery('');
-      setAliasHighlightIdx(0);
-      setAliasPickerOpen(true);
-      return;
-    }
-    if (trigger === 'machine') {
-      if (machinePickerOpen) {
-        dismissInlineMachinePicker();
-        return;
-      }
-      closeAllInlinePickers('machine');
-      buttonPickerSelectionRef.current = { owner: 'machine', ...savedOffsets };
-      setMachineQuery('');
-      setMachineHighlightIdx(0);
-      setMachinePickerOpen(true);
       return;
     }
     if (trigger === 'cloud_doc') {
@@ -15012,18 +14986,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setTaskPairPickerOpen(true);
       return;
     }
-    if (trigger === 'skill') {
-      if (quickSuggestionKind === 'skill') {
-        closeQuickSuggestions();
-        return;
-      }
-      closeAllInlinePickers('quick');
-      buttonPickerSelectionRef.current = { owner: 'quick', ...savedOffsets };
-      setQuickSuggestionKind('skill');
-      setQuickSuggestionQuery('');
-      setQuickSuggestionHighlightIdx(0);
-      return;
-    }
     if (trigger === 'phrase') {
       if (quickSuggestionKind === 'phrase') {
         closeQuickSuggestions();
@@ -15047,16 +15009,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setQuickSuggestionHighlightIdx(0);
   }, [
     activeSession,
-    aliasPickerOpen,
     atPickerOpen,
     clearButtonPickerSelection,
     closeAllInlinePickers,
     closeCloudDocPicker,
     closeQuickSuggestions,
     cloudDocPickerOpen,
-    dismissInlineMachinePicker,
     focusComposerForTyping,
-    machinePickerOpen,
     quickSuggestionKind,
     taskPairPickerOpen,
   ]);
@@ -18170,30 +18129,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               >
                 @
               </button>
-              <button
-                type="button"
-                class={`controls-composer-quick-trigger controls-composer-quick-trigger-glyph${aliasPickerOpen ? ' is-active' : ''}`}
-                data-quick-trigger="alias"
-                aria-pressed={aliasPickerOpen}
-                aria-label={t('session.quick_triggers.alias')}
-                title={t('session.quick_triggers.alias')}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleQuickTriggerClick('alias')}
-              >
-                ;
-              </button>
-              {!isShellLike && (
+              {quickData.data.phrases.length > 0 && (
                 <button
                   type="button"
-                  class={`controls-composer-quick-trigger${quickSuggestionKind === 'skill' ? ' is-active' : ''}`}
-                  data-quick-trigger="skill"
-                  aria-pressed={quickSuggestionKind === 'skill'}
-                  aria-label={t('session.quick_triggers.skill')}
-                  title={t('session.quick_triggers.skill')}
+                  class={`controls-composer-quick-trigger${quickSuggestionKind === 'phrase' ? ' is-active' : ''}`}
+                  data-quick-trigger="phrase"
+                  aria-pressed={quickSuggestionKind === 'phrase'}
+                  aria-label={t('session.quick_triggers.phrase')}
+                  title={t('session.quick_triggers.phrase')}
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => handleQuickTriggerClick('skill')}
+                  onClick={() => handleQuickTriggerClick('phrase')}
                 >
-                  <SkillSparkIcon class="controls-composer-quick-trigger-svg" />
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="4" y1="9" x2="20" y2="9" />
+                    <line x1="4" y1="15" x2="20" y2="15" />
+                    <line x1="10" y1="3" x2="8" y2="21" />
+                    <line x1="16" y1="3" x2="14" y2="21" />
+                  </svg>
                 </button>
               )}
               {!isShellLike && (
@@ -18215,23 +18167,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   </svg>
                 </button>
               )}
-              <button
-                type="button"
-                class={`controls-composer-quick-trigger${machinePickerOpen ? ' is-active' : ''}`}
-                data-quick-trigger="machine"
-                aria-pressed={machinePickerOpen}
-                aria-label={t('session.quick_triggers.machine')}
-                title={t('session.quick_triggers.machine')}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleQuickTriggerClick('machine')}
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="2" y="3" width="20" height="8" rx="2" ry="2" />
-                  <rect x="2" y="13" width="20" height="8" rx="2" ry="2" />
-                  <line x1="6" y1="7" x2="6.01" y2="7" />
-                  <line x1="6" y1="17" x2="6.01" y2="17" />
-                </svg>
-              </button>
               {!isShellLike && taskPairReferences.length > 0 && (
                 <button
                   type="button"
@@ -18246,25 +18181,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M9 11l3 3L22 4" />
                     <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
-                  </svg>
-                </button>
-              )}
-              {quickData.data.phrases.length > 0 && (
-                <button
-                  type="button"
-                  class={`controls-composer-quick-trigger${quickSuggestionKind === 'phrase' ? ' is-active' : ''}`}
-                  data-quick-trigger="phrase"
-                  aria-pressed={quickSuggestionKind === 'phrase'}
-                  aria-label={t('session.quick_triggers.phrase')}
-                  title={t('session.quick_triggers.phrase')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => handleQuickTriggerClick('phrase')}
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <line x1="4" y1="9" x2="20" y2="9" />
-                    <line x1="4" y1="15" x2="20" y2="15" />
-                    <line x1="10" y1="3" x2="8" y2="21" />
-                    <line x1="16" y1="3" x2="14" y2="21" />
                   </svg>
                 </button>
               )}

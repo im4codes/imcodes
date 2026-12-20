@@ -1968,7 +1968,7 @@ describe('mobile composer focus dual-row quick triggers', () => {
     expect(container.querySelector('.controls-mobile-multiline')).toBeNull();
     expect(container.querySelector('.controls-composer-quick-triggers')).toBeNull();
 
-    // 2. Focusing immediately activates dual-row (without promoting to multiline) and renders all 8 triggers.
+    // 2. Focusing immediately activates dual-row (without promoting to multiline) and renders all 5 triggers (no duplicate alias/skill/machine buttons).
     fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
     expect(container.querySelector('.controls-mobile-dual-row')).toBeTruthy();
     expect(container.querySelector('.controls-mobile-multiline')).toBeNull();
@@ -1978,23 +1978,22 @@ describe('mobile composer focus dual-row quick triggers', () => {
 
     const triggerKeys = Array.from(toolbar.querySelectorAll<HTMLButtonElement>('[data-quick-trigger]'))
       .map((btn) => btn.getAttribute('data-quick-trigger'));
-    expect(triggerKeys).toEqual(['at', 'alias', 'skill', 'cloud_doc', 'machine', 'task_pair', 'phrase', 'command']);
+    expect(triggerKeys).toEqual(['at', 'phrase', 'cloud_doc', 'task_pair', 'command']);
+    expect(toolbar.querySelector('[data-quick-trigger="alias"]')).toBeNull();
+    expect(toolbar.querySelector('[data-quick-trigger="skill"]')).toBeNull();
+    expect(toolbar.querySelector('[data-quick-trigger="machine"]')).toBeNull();
+    expect(screen.getByTestId('quick-skills-btn')).toBeTruthy();
 
     const atBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="at"]')!;
-    const aliasBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="alias"]')!;
-    const skillBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="skill"]')!;
     const cloudDocBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="cloud_doc"]')!;
-    const machineBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="machine"]')!;
     const taskPairBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="task_pair"]')!;
     const phraseBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="phrase"]')!;
     const commandBtn = toolbar.querySelector<HTMLButtonElement>('[data-quick-trigger="command"]')!;
 
-    // @ and ; are literal glyphs; the rest render inline SVG icons with aria-label & title.
+    // @ is a literal glyph; the rest render inline SVG icons with aria-label & title.
     expect(atBtn.textContent).toBe('@');
     expect(atBtn.querySelector('svg')).toBeNull();
-    expect(aliasBtn.textContent).toBe(';');
-    expect(aliasBtn.querySelector('svg')).toBeNull();
-    for (const btn of [skillBtn, cloudDocBtn, machineBtn, taskPairBtn, phraseBtn, commandBtn]) {
+    for (const btn of [cloudDocBtn, taskPairBtn, phraseBtn, commandBtn]) {
       expect(btn.querySelector('svg')).toBeTruthy();
       expect(btn.getAttribute('aria-label')).toBeTruthy();
       expect(btn.getAttribute('title')).toBeTruthy();
@@ -2015,18 +2014,10 @@ describe('mobile composer focus dual-row quick triggers', () => {
     expect(container.querySelector('.at-picker')).toBeNull();
     expect(input.textContent).toBe('');
 
-    prevent(aliasBtn);
-    expect(container.querySelector('.controls-alias-picker')).toBeTruthy();
-    prevent(skillBtn);
-    expect(container.querySelector('.controls-alias-picker')).toBeNull();
-    expect(container.querySelector('.controls-slash-picker')?.getAttribute('data-kind') ?? container.querySelector('.controls-slash-picker')).toBeTruthy();
     prevent(cloudDocBtn);
     expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy();
-    prevent(machineBtn);
-    expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull();
-    expect(container.querySelector('.controls-machine-picker')).toBeTruthy();
     prevent(taskPairBtn);
-    expect(container.querySelector('.controls-machine-picker')).toBeNull();
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull();
     expect(container.querySelector('.controls-task-pair-picker')).toBeTruthy();
     prevent(phraseBtn);
     expect(container.querySelector('.controls-task-pair-picker')).toBeNull();
@@ -2049,10 +2040,10 @@ describe('mobile composer focus dual-row quick triggers', () => {
     // 5. Keeping an inline picker open preserves dual-row on blur; genuine empty blur collapses cleanly.
     input.textContent = '';
     fireEvent.input(input);
-    prevent(aliasBtn);
+    prevent(cloudDocBtn);
     fireEvent(input, new FocusEvent('focusout', { bubbles: true }));
     expect(container.querySelector('.controls-mobile-dual-row')).toBeTruthy();
-    prevent(aliasBtn);
+    prevent(cloudDocBtn);
     fireEvent(input, new FocusEvent('focusout', { bubbles: true }));
     expect(container.querySelector('.controls-mobile-dual-row')).toBeNull();
     expect(container.querySelector('.controls-composer-quick-triggers')).toBeNull();
@@ -2061,7 +2052,7 @@ describe('mobile composer focus dual-row quick triggers', () => {
     }
   });
 
-  it('inserts all 8 button-opened triggers at caret or selected range, keeps /model intermediate draft intact, protects $100/emails, and preserves desktop typed @', async () => {
+  it('inserts all 5 button-opened triggers at caret or selected range, keeps /model intermediate draft intact, protects $100/emails, and preserves desktop typed @', async () => {
     const apiMod = await import('../../src/api.js');
     const apiFetchMock = vi.mocked(apiMod.apiFetch);
     const listCloudDocsMock = vi.mocked(apiMod.listCloudDocsApi);
@@ -2136,15 +2127,15 @@ describe('mobile composer focus dual-row quick triggers', () => {
       fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
       const toolbar = container.querySelector('.controls-composer-quick-triggers')!;
 
-      // Load skills & Cloud Docs once before parameterized checks.
-      clickTrigger(toolbar, 'skill');
-      await waitFor(() => expect(container.querySelector('[data-skill-name="review"]')).toBeTruthy());
-      clickTrigger(toolbar, 'skill');
+      // Load skills (via upper Skills toolbar button) & Cloud Docs once before parameterized checks.
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      await waitFor(() => expect(document.body.querySelector('.qp-skill-item-btn')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
       clickTrigger(toolbar, 'cloud_doc');
       await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="cdoc_123"]')).toBeTruthy());
       clickTrigger(toolbar, 'cloud_doc');
 
-      // Parameterized middle-of-draft insertion across all 8 triggers (plus @ sub-callbacks).
+      // Parameterized middle-of-draft insertion across all 5 triggers (plus @ sub-callbacks).
       const cases: Array<{
         name: string;
         trigger: string;
@@ -2188,20 +2179,6 @@ describe('mobile composer focus dual-row quick triggers', () => {
           expectedCaret: 'Before $$(review) '.length,
         },
         {
-          name: '; alias',
-          trigger: 'alias',
-          select: () => fireEvent.mouseDown(container.querySelector('[data-alias-name="deploy-key"]')!),
-          expected: 'Before ;;(deploy-key) After',
-          expectedCaret: 'Before ;;(deploy-key) '.length,
-        },
-        {
-          name: '$ skill',
-          trigger: 'skill',
-          select: () => fireEvent.click(container.querySelector('[data-skill-name="review"]')!),
-          expected: 'Before $$(review@project) After',
-          expectedCaret: 'Before $$(review@project) '.length,
-        },
-        {
           name: '& cloud doc',
           trigger: 'cloud_doc',
           select: async () => {
@@ -2210,13 +2187,6 @@ describe('mobile composer focus dual-row quick triggers', () => {
           },
           expected: 'Before [CloudDoc: Spec.md | id=cdoc_123] After',
           expectedCaret: 'Before [CloudDoc: Spec.md | id=cdoc_123] '.length,
-        },
-        {
-          name: '^ machine',
-          trigger: 'machine',
-          select: () => fireEvent.mouseDown(container.querySelector(`[data-machine-node-id="${CONTROLLED_NODE_ID_MIN}"]`)!),
-          expected: `Before ^^(1000000000)-(Online Node) After`,
-          expectedCaret: `Before ^^(1000000000)-(Online Node) `.length,
         },
         {
           name: '% task pair',
@@ -2272,9 +2242,10 @@ describe('mobile composer focus dual-row quick triggers', () => {
       fireEvent.click(container.querySelector('[data-quick-phrase="check errors"]')!);
       expect(input.textContent).toBe('Before check errors After');
 
-      // Protects existing literal $100 and email addresses when opening triggers via button.
-      setDraftAndCaret(input, 'Budget $100', 11);
-      clickTrigger(toolbar, 'skill');
+      // Protects existing literal $100 when typing $re for skill autocomplete.
+      setDraftAndCaret(input, 'Budget $100 $re', 15);
+      fireEvent.input(input);
+      await waitFor(() => expect(container.querySelector('[data-skill-name="review"]')).toBeTruthy());
       fireEvent.click(container.querySelector('[data-skill-name="review"]')!);
       expect(input.textContent).toBe('Budget $100 $$(review@project) ');
 
@@ -2387,7 +2358,7 @@ describe('mobile composer focus dual-row quick triggers', () => {
     fireEvent(shellInput, new FocusEvent('focusin', { bubbles: true }));
     const shellKeys = Array.from(shellView.container.querySelectorAll<HTMLButtonElement>('[data-quick-trigger]'))
       .map((btn) => btn.getAttribute('data-quick-trigger'));
-    expect(shellKeys).toEqual(['at', 'alias', 'machine', 'phrase']);
+    expect(shellKeys).toEqual(['at', 'phrase']);
     shellView.unmount();
 
     // Desktop never activates dual-row or renders the mobile quick-trigger bar.
