@@ -3523,19 +3523,41 @@ mod tests {
             std::fs::write(tmp.0.join(name), poison).unwrap();
         }
 
-        // Positive control: confirm invoking bash/sh WITH `-l` actually hits the poisoned profile.
+        // Positive control: explicitly source the poisoned profiles via non-login `-c`
+        // (never invoking `-l`, so host `/etc/profile` such as Armbian's first-login wizard cannot hang the test).
         for shell in ["bash", "sh"] {
-            let ctrl = std::process::Command::new(shell)
-                .args(["-l", "-c", "echo OK"])
-                .env("HOME", home_str)
-                .stdin(Stdio::null())
-                .output()
-                .expect("login shell control");
-            assert_eq!(ctrl.status.code(), Some(99), "{shell} -l should trigger poisoned profile");
-            assert!(
-                String::from_utf8_lossy(&ctrl.stdout).contains("LOGIN_PROFILE_POLLUTED"),
-                "{shell} -l stdout should reflect poisoned profile"
-            );
+            let profiles: &[&str] = if shell == "bash" {
+                &[".bash_profile", ".bash_login", ".profile"]
+            } else {
+                &[".profile"]
+            };
+            for profile in profiles {
+                let mut ctrl_cmd = build_shell_command_with_scope(
+                    shell,
+                    &format!(". \"$HOME/{profile}\""),
+                    Some(home_str),
+                    None,
+                    None,
+                )
+                .unwrap();
+                ctrl_cmd
+                    .env("HOME", home_str)
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true);
+                let ctrl = tokio::time::timeout(Duration::from_secs(5), ctrl_cmd.output())
+                    .await
+                    .expect("poisoned profile control completes promptly")
+                    .expect("spawn poisoned profile control");
+                assert_eq!(
+                    ctrl.status.code(),
+                    Some(99),
+                    "{shell} sourcing {profile} should exit 99"
+                );
+                assert!(
+                    String::from_utf8_lossy(&ctrl.stdout).contains("LOGIN_PROFILE_POLLUTED"),
+                    "{shell} sourcing {profile} should emit LOGIN_PROFILE_POLLUTED"
+                );
+            }
         }
 
         // Verify exec_remote's bash & sh commands never pass -l/-i, skip poisoned profiles,
@@ -3583,7 +3605,10 @@ mod tests {
             let mut run_cmd =
                 build_shell_command_with_scope(shell, "printf 'OK'", Some(home_str), None, None)
                     .unwrap();
-            run_cmd.env("HOME", home_str).stdin(Stdio::null());
+            run_cmd
+                .env("HOME", home_str)
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
             let out = tokio::time::timeout(Duration::from_secs(5), run_cmd.output())
                 .await
                 .expect("non-login shell completes promptly")
@@ -3598,7 +3623,10 @@ mod tests {
             let mut tricky_cmd =
                 build_shell_command_with_scope(shell, tricky_script, Some(home_str), None, None)
                     .unwrap();
-            tricky_cmd.env("HOME", home_str).stdin(Stdio::null());
+            tricky_cmd
+                .env("HOME", home_str)
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
             let tricky_out = tokio::time::timeout(Duration::from_secs(5), tricky_cmd.output())
                 .await
                 .expect("tricky script completes promptly")
