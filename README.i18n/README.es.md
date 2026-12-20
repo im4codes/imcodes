@@ -18,7 +18,7 @@ IM.codes unifica tus agentes de IA, máquinas remotas y documentación del equip
 |---|---|
 | **Task Pairs y Execution Pool (`Pair`)** | Un Brain insignia descompone objetivos en Briefs con dependencias y checklists numerados, despacha pares aislados `Executor × Auditor` en Split View nativo, cubre puntos ciegos de un solo modelo , distribuye el uso entre proveedores y cambia según tu Execution Pool ante límites de cuota con convergencia `PASS` / `REWORK`. |
 | **Nodos Controlados y AI Computer Use (`OCU`)** | Convierte máquinas Linux, Windows y macOS detrás de NAT en nodos operados por IA sin IP pública, VPN ni puertos abiertos. Ejecución `exec_remote` acotada, transferencia directa/relé y automatización GUI/CDP mediante `computer_use_call` (`^^(nodeId)`). |
-| **Escritorio Remoto 4K integrado** | Integrado directamente en IM.codes sin cuotas adicionales de escritorio remoto bajo tu licencia de IM.codes. Abre escritorios 4K de Windows, macOS y Linux desde navegador o móvil, supervisa hasta 4 equipos en el Muro Desktop y mantén siempre el control humano final. |
+| **Escritorio Remoto 4K integrado** | Integrado directamente en IM.codes sin cuotas adicionales de escritorio remoto bajo tu licencia de IM.codes. Abre escritorios 4K de Windows, macOS y Linux desde navegador o móvil, supervisa hasta 16 equipos en el Muro Desktop (captura con 4 mosaicos) y mantén siempre el control humano final. |
 | **AIKVM (IP-KVM AIKVMbox ~$15)** | IP-KVM a nivel BIOS para IA y humanos gestionado por `imcodes-edge` en **AIKVMbox** (~$15; hardware de referencia: OneCloud + MS2109): `V4L2 M2M` H.264 con fallback MJPEG, Virtual Media (MSD), ATX GPIO, puente CDC-ACM `imcodes-aikvm-bridge` y compatibilidad multi-backend. Repos: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
 | **Cloud Docs y edición colaborativa (`ONLYOFFICE`)** | Cloud Docs + ONLYOFFICE + DocBuilder integrados. Guarda especificaciones, runbooks y AI Skills, inyecta cualquier documento con `&` en el chat y crea, convierte y edita DOCX/XLSX/PPTX/Markdown en equipo. |
 | **Colaboración en tiempo real y control de acceso** | Colabora en tiempo real en ordenadores de desarrollo del equipo, Nodos Controlados, sesiones/sub-sesiones y Cloud Docs por usuario o grupo (`viewer` o `participant`) con revocación en un clic; grupos privados aíslan tus equipos personales y familiares. |
@@ -91,7 +91,7 @@ Convierte equipos Linux, Windows y macOS detrás de NAT en nodos operados por IA
 
 - **Una AI Force, múltiples máquinas.** Escribe `^` (o `^^(nodeId)`) para ejecutar `exec_remote`, transferir archivos o automatizar GUI y navegador CDP con `computer_use_call` y [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) (Leo, MIT).
 - **Escritorio Remoto 4K integrado.** Abre escritorios Windows, macOS y Linux en navegador o móvil con navegación táctil y ratón virtual.
-- **Muro Desktop de 4 mosaicos.** Supervisa hasta cuatro máquinas a la vez manteniendo siempre el control humano final.
+- **Muro Desktop multiequipo (hasta 16 hosts).** Supervisa y alterna hasta 16 máquinas simultáneamente en una pantalla (la captura muestra una vista de 4 mosaicos), manteniendo siempre el control humano final.
 - **Credenciales independientes y acceso revocable.** Desactiva o revoca el acceso de cualquier nodo en un clic.
 
 ## AIKVM — IP-KVM a nivel BIOS (AIKVMbox ~$15)
@@ -234,7 +234,7 @@ Registra uno o varios ordenadores, escribe `^` para elegir un destino (o inserta
 
 ### Escritorio Remoto 4K integrado
 
-Los nodos controlados y servidores compatibles con **Windows, macOS y Linux** ofrecen escritorio remoto 4K en vivo en navegador y móvil a Owners y Participants autorizados — incluido un Muro Desktop de 4 mosaicos para supervisar y controlar hasta cuatro equipos simultáneamente. Permite alternar entre control y solo vista, cambiar pantalla y resolución/calidad, y colaborar con varios espectadores o controladores autorizados; en móvil, la navegación táctil y el ratón virtual permiten manejar el escritorio desde un teléfono o una tableta.
+Los nodos controlados y servidores compatibles con **Windows, macOS y Linux** ofrecen escritorio remoto 4K en vivo en navegador y móvil a Owners y Participants autorizados — incluido un Muro Desktop multiequipo para supervisar y alternar hasta 16 equipos simultáneamente (la captura muestra una vista de 4 mosaicos). Permite alternar entre control y solo vista, cambiar pantalla y resolución/calidad, y colaborar con varios espectadores o controladores autorizados; en móvil, la navegación táctil y el ratón virtual permiten manejar el escritorio desde un teléfono o una tableta.
 
 El escritorio remoto selecciona automáticamente la mejor conexión disponible y usa fallback cuando no hay ruta directa. El acceso puede revocarse en cualquier momento y el propietario humano conserva siempre el control final.
 

@@ -18,7 +18,7 @@ IM.codes は AI エージェント、リモートマシン、チームドキュ�
 |---|---|
 | **Task Pairs & クロスベンダー Execution Pool（Pair）** | フラッグシップ Brain が要件を依存 Brief とチェックリストに分解し、ネイティブ Split View で独立した `Executor × Auditor` ペアを配車。単一モデルの盲点を補い、プロバイダー間で利用量を分散しレート制限時は実行プール設定に沿って切り替え、構造化 `PASS` / `REWORK` で収束させます。 |
 | **制御対象ノード & AI Computer Use（OCU）** | パブリック IP・VPN・ポート開放なしで、NAT 配下の Linux / Windows / macOS マシンを AI 操作ノード化。スコープ付き `exec_remote`、直接/リレーファイル転送、`computer_use_call` による GUI・CDP ブラウザ自動化（`^^(nodeId)`）。 |
-| **内蔵 4K リモートデスクトップ** | 別途リモートデスクトップ課金なしで標準内蔵。ブラウザやスマートフォンから Windows / macOS / Linux デスクトップを 4K 表示・操作でき、4 タイル Desktop Wall で同時監視し、最終制御権は常に人間が保持します。 |
+| **内蔵 4K リモートデスクトップ** | 別途リモートデスクトップ課金なしで標準内蔵。ブラウザやスマートフォンから Windows / macOS / Linux デスクトップを 4K 表示・操作でき、最大 16 台同時監視できるマルチホスト Desktop Wall を備え、最終制御権は常に人間が保持します。 |
 | **AIKVM（約 $15 AIKVMbox IP-KVM）** | 約 $15 の **AIKVMbox**（参考ハードウェア：中古 OneCloud + MS2109）上で `imcodes-edge` が管理する BIOS レベル AI・人間 IP-KVM：`V4L2 M2M` H.264 + MJPEG 自動フォールバック、Virtual Media (MSD)、ATX GPIO、ドライバレス CDC-ACM `imcodes-aikvm-bridge`、マルチバックエンド対応。リポジトリ：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
 | **Cloud Docs & 共同編集（ONLYOFFICE）** | Cloud Docs + ONLYOFFICE + DocBuilder を内蔵。仕様書・手順書・AI Skills を管理し、`&` ピッカーでチャットへ直接注入し、DOCX/XLSX/PPTX/Markdown を共同編集・変換・共有します。 |
 | **リアルタイムチーム共同作業** | チーム専用の開発PC、制御対象ノード、ライブセッション/サブセッション、Cloud Docs 上でユーザーやグループ単位にリアルタイム共同作業（`viewer` / `participant`）、ワンクリックで取り消し可能。プライベートグループで個人・自宅マシンを分離します。 |
@@ -91,7 +91,7 @@ Apple Watch ではセッションの素早い確認、未読件数、プッシ�
 
 - **1つの AI Force で複数マシンを操作。** 会話中で `^`（または `^^(nodeId)`）を指定し、`exec_remote` コマンド、ファイル転送、`computer_use_call` + [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)（Leo, MIT）による GUI・CDP 操作を実行します。
 - **内蔵 4K リモートデスクトップ。** ブラウザやスマートフォンから Windows / macOS / Linux デスクトップを 4K で操作可能。
-- **4タイル Desktop Wall。** 複数ホストの画面を 1 画面で同時監視・操作でき、最終制御権は常に人間が握ります。
+- **マルチホスト Desktop Wall（最大 16 台）。** 最大 16 台のホスト画面を 1 画面で同時監視・切替でき（スクリーンショットは 4 分割表示例）、最終制御権は常に人間が握ります。
 - **独立認証 & 即時取り消し。** ノードごとに独立資格情報を持ち、ワンクリックで無効化・取り消しできます。
 
 ## AIKVM — BIOS レベル IP-KVM（約 $15 AIKVMbox）
@@ -238,7 +238,7 @@ IM.codes は、自分で書いた supervisor の指示で、対応する agent s
 
 ### 内蔵 4K リモートデスクトップ
 
-対応する **Windows、macOS、Linux** の制御対象ノードおよびサーバーは、認可された Owner と Participant にブラウザおよびモバイル上でライブ 4K リモートデスクトップを提供します——最大 4 台を同時監視・操作できる 4 タイル Desktop Wall も標準搭載しています。操作/閲覧モード、ディスプレイ・解像度・画質の切り替え、複数ユーザーでの共同閲覧・操作に対応し、モバイルではタッチナビゲーションと仮想マウスでスマートフォンやタブレットから快適に操作できます。
+対応する **Windows、macOS、Linux** の制御対象ノードおよびサーバーは、認可された Owner と Participant にブラウザおよびモバイル上でライブ 4K リモートデスクトップを提供します——最大 16 台を同時監視・切替できるマルチホスト Desktop Wall も標準搭載しています（スクリーンショットは 4 分割表示例）。操作/閲覧モード、ディスプレイ・解像度・画質の切り替え、複数ユーザーでの共同閲覧・操作に対応し、モバイルではタッチナビゲーションと仮想マウスでスマートフォンやタブレットから快適に操作できます。
 
 リモートデスクトップは最適な接続経路を自動選択し、直接経路が使えない場合は自動でフォールバックします。権限はいつでも取り消せ、最終制御権は常に人間が保持します。
 

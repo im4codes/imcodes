@@ -18,7 +18,7 @@ IM.codes는 AI 에이전트, 원격 머신, 팀 문서를 하나의 실시간 �
 |---|---|
 | **Task Pairs & 크로스 벤더 Execution Pool (`Pair`)** | 플래그십 Brain이 요구사항을 의존 Brief와 체크리스트로 분해하고 네이티브 Split View에서 격리된 `Executor × Auditor` 페어를 배치합니다. 단일 모델의 맹점을 보완하고 공급자 간 사용량을 분산하며 한도 도달 시 실행 풀 설정에 따라 전환해 구조화된 `PASS` / `REWORK`로 수렴합니다. |
 | **제어 노드 & AI Computer Use (`OCU`)** | 공인 IP, VPN, 포트 포워딩 없이 NAT 뒤 Linux / Windows / macOS 머신을 AI 조작 노드로 연결합니다. 범위 지정 `exec_remote`, 직접/릴레이 파일 전송, `computer_use_call` 기반 GUI·CDP 브라우저 자동화(`^^(nodeId)`)를 지원합니다. |
-| **내장 4K 원격 데스크톱** | 별도 원격 데스크톱 추가 요금 없이 기본 내장됩니다. 브라우저나 휴대폰에서 Windows / macOS / Linux 데스크톱을 4K로 제어하고, 4타일 Desktop Wall로 여러 호스트를 동시에 모니터링하며 최종 제어권은 항상 사람이 유지합니다. |
+| **내장 4K 원격 데스크톱** | 별도 원격 데스크톱 추가 요금 없이 기본 내장됩니다. 브라우저나 휴대폰에서 Windows / macOS / Linux 데스크톱을 4K로 제어하고, 최대 16대 호스트를 동시에 모니터링하는 멀티 호스트 Desktop Wall을 지원하며 최종 제어권은 항상 사람이 유지합니다. |
 | **AIKVM (약 $15 AIKVMbox IP-KVM)** | 약 $15 **AIKVMbox**(레퍼런스 하드웨어: 중고 OneCloud + MS2109) 위에서 `imcodes-edge`로 제어하는 BIOS 수준 AI·사람 IP-KVM: `V4L2 M2M` H.264 + MJPEG 폴백, Virtual Media (MSD), ATX GPIO, 드라이버리스 CDC-ACM `imcodes-aikvm-bridge`, 멀티 백엔드 호환. 저장소: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
 | **Cloud Docs & 협업 편집 (`ONLYOFFICE`)** | ONLYOFFICE와 DocBuilder를 통합한 Cloud Docs를 내장합니다. 사양서, 런북, AI Skills를 보관하고 `&` 피커로 채팅에 즉시 주입하며 DOCX/XLSX/PPTX/Markdown을 공동 편집·변환·공유합니다. |
 | **실시간 팀 협업 및 접근 제어** | 팀 개발 PC, 제어 노드, 라이브 세션/서브 세션, Cloud Docs에서 사용자·그룹 단위로 실시간 협업(`viewer` 또는 `participant`)하고 원클릭으로 회수합니다. 프라이빗 그룹으로 개인·가정용 머신을 깔끔하게 격리합니다. |
@@ -91,7 +91,7 @@ Apple Watch에서는 세션 빠른 확인, 읽지 않음 개수, 푸시 알림, 
 
 - **하나의 AI Force, 여러 머신.** 대화에서 `^`(또는 `^^(nodeId)`)로 대상 머신을 지정해 `exec_remote` 명령, 파일 전송, `computer_use_call` + [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)(Leo, MIT) 기반 GUI·CDP 브라우저 자동화를 실행합니다.
 - **내장 4K 원격 데스크톱.** 브라우저나 휴대폰에서 Windows / macOS / Linux 데스크톱을 4K로 바로 제어합니다.
-- **4타일 멀티 호스트 Desktop Wall.** 최대 4대 호스트를 한 화면에 띄워 모니터링하며 최종 제어권은 항상 사람이 가집니다.
+- **멀티 호스트 Desktop Wall (최대 16대).** 최대 16대 호스트를 한 화면에서 동시 모니터링·전환할 수 있으며(스크린샷은 4분할 예시) 최종 제어권은 항상 사람이 가집니다.
 - **독립 자격 증명 & 즉시 철회.** 노드별 독립 자격 증명으로 일반 세션 목록과 분리되며 클릭 한 번으로 권한을 철회할 수 있습니다.
 
 ## AIKVM — BIOS 수준 IP-KVM (약 $15 AIKVMbox)
@@ -235,7 +235,7 @@ IM.codes는 직접 작성한 supervisor 지시문으로 지원되는 agent sessi
 
 ### 내장 4K 원격 데스크톱
 
-지원되는 **Windows, macOS, Linux** 제어 노드 및 서버는 권한 있는 Owner와 Participant에게 브라우저와 모바일에서 실시간 4K 원격 데스크톱을 제공하며, 최대 4대 호스트를 동시에 모니터링·제어하는 4타일 Desktop Wall도 지원합니다. 제어/보기 모드, 디스플레이·해상도·화질 전환, 여러 사용자의 공동 보기와 제어를 지원하며, 모바일에서는 터치 탐색과 가상 마우스로 휴대폰이나 태블릿에서 데스크톱을 온전히 조작할 수 있습니다.
+지원되는 **Windows, macOS, Linux** 제어 노드 및 서버는 권한 있는 Owner와 Participant에게 브라우저와 모바일에서 실시간 4K 원격 데스크톱을 제공하며, 최대 16대 호스트를 동시에 모니터링·전환하는 멀티 호스트 Desktop Wall도 지원합니다(스크린샷은 4분할 예시). 제어/보기 모드, 디스플레이·해상도·화질 전환, 여러 사용자의 공동 보기와 제어를 지원하며, 모바일에서는 터치 탐색과 가상 마우스로 휴대폰이나 태블릿에서 데스크톱을 온전히 조작할 수 있습니다.
 
 원격 데스크톱은 최적의 연결을 자동 선택하고 직접 연결이 불가능하면 자동으로 폴백합니다. 권한은 언제든 철회할 수 있으며 최종 제어권은 항상 사람이 유지합니다.
 

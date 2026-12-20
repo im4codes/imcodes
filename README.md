@@ -18,7 +18,7 @@ IM.codes unifies your AI agents, computers, and team documents in one real-time 
 |---|---|
 | **Task Pairs & Cross-Vendor Execution Pool (`Pair`)** | Flagship Brain decomposes goals into dependent Briefs & checklists, dispatches isolated `Executor × Auditor` pairs in native Split View, eliminates single-model blind spots, and spreads usage across providers and switches within your configured Execution Pool when rate limits occur with structured `PASS` / `REWORK` convergence. |
 | **Controlled Nodes & AI Computer Use (`OCU`)** | Turn behind-NAT Linux, Windows, and macOS machines into AI-operated nodes — no public IP, VPN, or port forwarding. Scoped `exec_remote`, direct/relay file transfers, and typed GUI/CDP browser automation via `computer_use_call` (`^^(nodeId)`). |
-| **Built-in 4K Remote Desktop** | Built directly into IM.codes with no separate remote-desktop add-on fees under your IM.codes license. Open live 4K desktops across Windows, macOS, and Linux from any browser or phone, monitor up to 4 hosts on the Desktop Wall, and stay in ultimate human control anytime. |
+| **Built-in 4K Remote Desktop** | Built directly into IM.codes with no separate remote-desktop add-on fees under your IM.codes license. Open live 4K desktops across Windows, macOS, and Linux from any browser or phone, monitor up to 16 hosts on the Desktop Wall (4-tile demo shown), and stay in ultimate human control anytime. |
 | **AIKVM (~$15 AIKVMbox IP-KVM)** | BIOS-level AI & human IP-KVM powered by `imcodes-edge` on ~$15 AIKVMbox hardware (reference: OneCloud + MS2109): `V4L2 M2M` H.264 + MJPEG fallback, Virtual Media (MSD), ATX GPIO, driverless CDC-ACM `imcodes-aikvm-bridge`, and multi-backend compatibility. Showcase: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
 | **Cloud Docs & Collaborative Editing** | Built-in Cloud Docs + ONLYOFFICE + DocBuilder. Store specs, runbooks, and AI Skills, inject any doc straight into chat with `&`, and collaboratively create, convert, and edit DOCX/XLSX/PPTX/Markdown. |
 | **Real-Time Team Collaboration** | Collaborate in real time on team dev computers, Controlled Nodes, live sessions/sub-sessions, and Cloud Docs per user or group (`viewer` or `participant`) with one-click revoke; private groups keep personal and family machines isolated. |
@@ -91,7 +91,7 @@ Turn Linux, Windows, and macOS computers behind NAT into AI-operated nodes and h
 
 - **One AI Force, many machines.** Type `^` (or insert `^^(nodeId)`) to target enrolled nodes from any conversation. Agents run scoped `exec_remote` commands, transfer files directly or via relay, and automate desktop apps or CDP browsers via `computer_use_call` and [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) (Leo, MIT).
 - **Built-in 4K Remote Desktop.** Open live remote desktops across Windows, macOS, and Linux right from your browser or phone with touch navigation, virtual mouse, and display/quality controls.
-- **4-Tile Multi-Host Desktop Wall.** Monitor and interact with up to four remote machines side-by-side on one screen — the human owner always stays in ultimate control.
+- **Multi-Host Desktop Wall (up to 16 hosts).** Monitor and interact with up to 16 remote machines simultaneously on one screen (screenshots show a 4-tile split) — the human owner always stays in ultimate control.
 - **Scoped and revocable.** Every node uses independent credentials, remains isolated from normal server/session lists, and can have execution or remote desktop access disabled or revoked in one click.
 
 ## AIKVM — BIOS-level IP-KVM (~$15 AIKVMbox)
@@ -241,7 +241,7 @@ Enroll one or many computers, type `^` to choose a target (or insert `^^(name)` 
 
 ### Built-in 4K Remote Desktop
 
-Supported **Windows, macOS, and Linux** controlled nodes and servers provide live 4K remote desktop to authorized Owners and Participants directly in the browser and on mobile — including a 4-tile Multi-Host Desktop Wall for monitoring and controlling up to four machines simultaneously. Use Control or View mode, switch displays and resolution/quality, and collaborate with multiple authorized viewers or controllers when needed; on mobile, touch navigation and a virtual mouse make full desktop control practical from a phone or tablet.
+Supported **Windows, macOS, and Linux** controlled nodes and servers provide live 4K remote desktop to authorized Owners and Participants directly in the browser and on mobile — including a Multi-Host Desktop Wall supporting up to 16 machines simultaneously (screenshots demonstrate a 4-tile split). Use Control or View mode, switch displays and resolution/quality, and collaborate with multiple authorized viewers or controllers when needed; on mobile, touch navigation and a virtual mouse make full desktop control practical from a phone or tablet.
 
 Remote desktop automatically chooses the best available connection and falls back when a direct route is unavailable. Access remains permission-controlled and revocable at any time, and the human owner stays in ultimate control.
 

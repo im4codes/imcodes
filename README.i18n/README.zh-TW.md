@@ -18,7 +18,7 @@ IM.codes 將 AI Agent、遠端電腦與團隊文件統一至同一座即時工�
 |---|---|
 | **Task Pairs 與跨廠商執行池（Pair）** | 旗艦 Brain 拆解需求為相依 Brief 與編號清單，從跨廠商執行池調度隔離的 `Executor × Auditor` 配對（原生 Split View），消除單一模型盲點，跨供應商分散使用量、遇限額依執行池設定切換，透過結構化 `PASS` / `REWORK` 收斂。 |
 | **受控節點與 AI Computer Use（OCU）** | 無需公網 IP、VPN 或連接埠轉發，將內網 Linux、Windows、macOS 機器接入為 AI 可操作節點；支援有作用域的 `exec_remote`、直連/中繼檔案傳輸及 `computer_use_call` 型別化 GUI/CDP 瀏覽器自動化（`^^(nodeId)`）。 |
-| **內建 4K 遠端桌面（遠桌）** | 直接內建於 IM.codes，在授權範圍內使用無需額外購買第三方遠端桌面服務。瀏覽器或手機隨時連線 Windows、macOS、Linux 桌面，支援四分屏多機桌面牆，人類始終擁有最終控制權。 |
+| **內建 4K 遠端桌面（遠桌）** | 直接內建於 IM.codes，在授權範圍內使用無需額外購買第三方遠端桌面服務。瀏覽器或手機隨時連線 Windows、macOS、Linux 桌面，支援多機桌面牆（最多同時監控 16 台主機），人類始終擁有最終控制權。 |
 | **AIKVM（約 $15 AIKVMbox IP-KVM）** | 基於約 $15 **AIKVMbox**（參考硬體：二手玩客雲 + MS2109 擷取卡）與 `imcodes-edge` 的 BIOS 級 AI 與人工 IP-KVM：支援 `V4L2 M2M` H.264 硬編及 MJPEG 回退、Virtual Media (MSD)、ATX GPIO、免驅 CDC-ACM `imcodes-aikvm-bridge` 及多後端相容。獨立倉：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
 | **雲端文件與協作編輯（ONLYOFFICE）** | 內建雲端文件 + ONLYOFFICE + DocBuilder。統一存放規範、Runbook 與 AI Skills，以 `&` 選擇器直接注入對話，協作建立、轉換、編輯與分享 DOCX/XLSX/PPTX/Markdown。 |
 | **電腦/桌面即時協作** | 依個人或群組在團隊開發機、受控節點、即時會話/子會話與雲端文件上即時協作（`viewer` 或 `participant`），支援一鍵撤銷；私有群組可將個人與家庭設備徹底隔離。 |
@@ -91,7 +91,7 @@ IM.codes 將 AI Agent、遠端電腦與團隊文件統一至同一座即時工�
 
 - **一支 AI Force，掌控多台機器。** 輸入 `^`（或 `^^(nodeId)`）即可在對話中指定目標機器，執行有作用域的 `exec_remote` 命令、直連/中繼傳輸檔案，並透過 `computer_use_call` 與 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)（Leo, MIT）操作桌面軟體或 CDP 瀏覽器。
 - **內建 4K 遠端桌面。** 從瀏覽器或手機直接開啟 Windows、macOS、Linux 遠端桌面，支援觸控手勢、虛擬滑鼠與畫質切換。
-- **四分屏多機桌面牆。** 同螢幕監看與接管多達四台主機畫面，關鍵時刻人類始終握有最高控制權。
+- **多主機桌面牆（最多 16 台）。** 同螢幕並發監看與切換多達 16 台主機畫面（截圖示範 4 機分屏），關鍵時刻人類始終握有最高控制權。
 - **權限隔離，隨時撤銷。** 每台節點使用獨立憑證，不混入一般會話清單，權限可一鍵關閉或撤銷。
 
 ## AIKVM — BIOS 級 IP-KVM（約 $15 AIKVMbox）
@@ -238,7 +238,7 @@ IM.codes 可用你自己的 supervisor 提示詞對支援的 agent session 做�
 
 ### 內建 4K 遠端桌面
 
-受支援的 **Windows、macOS 與 Linux** 受控節點與伺服器可直接向獲授權的擁有者與參與者提供瀏覽器及行動端即時 4K 遠端桌面——還支援四分屏多機桌面牆，同螢幕監看並操控多達四台主機。支援控制/觀看模式、顯示器與解析度/清晰度切換，也允許多名獲授權使用者協同檢視或操作；行動端提供觸控導覽與虛擬滑鼠，方便從手機或平板完整控制桌面。
+受支援的 **Windows、macOS 與 Linux** 受控節點與伺服器可直接向獲授權的擁有者與參與者提供瀏覽器及行動端即時 4K 遠端桌面——還支援多主機桌面牆，最多同時監看並切換 16 台主機（截圖示範 4 機分屏）。支援控制/觀看模式、顯示器與解析度/清晰度切換，也允許多名獲授權使用者協同檢視或操作；行動端提供觸控導覽與虛擬滑鼠，方便從手機或平板完整控制桌面。
 
 遠端桌面會自動選擇最佳連線並在直連不可用時自動回退。權限可隨時撤銷，關鍵時刻人類始終擁有最終控制權。
 
