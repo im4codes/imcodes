@@ -9,14 +9,15 @@ use super::{
 use crate::remote_desktop::ipc::{WorkerEvent, WorkerLauncher, WorkerSessionHandle};
 use crate::remote_desktop::{
     REMOTE_DESKTOP_ADAPTER_INPUT, REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE,
-    REMOTE_DESKTOP_CAPTURE_KVM, REMOTE_DESKTOP_ENCODER_H264,
-    REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG, REMOTE_DESKTOP_MSG_ANSWER,
-    REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_ICE, REMOTE_DESKTOP_MSG_LEASE,
-    REMOTE_DESKTOP_MSG_MODE_SET, REMOTE_DESKTOP_MSG_MODE_STATE, REMOTE_DESKTOP_MSG_OFFER,
-    REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_RENEGOTIATE, REMOTE_DESKTOP_MSG_STATUS,
-    REMOTE_DESKTOP_MSG_STOP, REMOTE_DESKTOP_MSG_TERMINAL, REMOTE_DESKTOP_PLATFORM_LINUX,
-    REMOTE_DESKTOP_PROTOCOL_VERSION, REMOTE_DESKTOP_RELAY_CAP_CAPABILITY,
-    REMOTE_DESKTOP_SESSION_CAPABILITY, REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+    REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY, REMOTE_DESKTOP_CAPTURE_KVM,
+    REMOTE_DESKTOP_ENCODER_H264, REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
+    REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_ICE,
+    REMOTE_DESKTOP_MSG_LEASE, REMOTE_DESKTOP_MSG_MODE_SET, REMOTE_DESKTOP_MSG_MODE_STATE,
+    REMOTE_DESKTOP_MSG_OFFER, REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_RENEGOTIATE,
+    REMOTE_DESKTOP_MSG_STATUS, REMOTE_DESKTOP_MSG_STOP, REMOTE_DESKTOP_MSG_TERMINAL,
+    REMOTE_DESKTOP_PLATFORM_LINUX, REMOTE_DESKTOP_PROTOCOL_VERSION,
+    REMOTE_DESKTOP_RELAY_CAP_CAPABILITY, REMOTE_DESKTOP_SESSION_CAPABILITY,
+    REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
     REMOTE_DESKTOP_TERMINAL_STOPPED_BY_CONTROLLER, REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
     REMOTE_DESKTOP_TRAFFIC_WORKER_MSG,
 };
@@ -24,6 +25,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -79,6 +81,8 @@ pub fn kvm_remote_desktop_capabilities(kvm_caps: &[String]) -> Vec<String> {
     ];
     if has_hid {
         caps.push(REMOTE_DESKTOP_ADAPTER_INPUT.to_string());
+        #[cfg(unix)]
+        caps.push(REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY.to_string());
     }
     caps
 }
@@ -87,11 +91,30 @@ pub fn kvm_remote_desktop_capabilities(kvm_caps: &[String]) -> Vec<String> {
 /// sessions backed by `KvmPlugin` (`KvmVideoController` H.264 + `KvmHidController`).
 pub struct KvmWorkerLauncher {
     kvm: Arc<KvmPlugin>,
+    unlock_secret_dir: Option<PathBuf>,
+    unlock_refresh_tx: watch::Sender<u64>,
 }
 
 impl KvmWorkerLauncher {
     pub fn new(kvm: Arc<KvmPlugin>) -> Self {
-        Self { kvm }
+        let (unlock_refresh_tx, _unlock_refresh_rx) = watch::channel(0u64);
+        Self {
+            kvm,
+            unlock_secret_dir: None,
+            unlock_refresh_tx,
+        }
+    }
+
+    pub fn with_unlock_secret_dir(mut self, dir: PathBuf) -> Self {
+        self.unlock_secret_dir = Some(dir);
+        self
+    }
+
+    /// Wake active KVM WebRTC sessions so they re-emit `STATUS` with updated
+    /// `unlockAvailable` state after the node unlock secret is set or cleared.
+    pub fn notify_unlock_secret_changed(&self) {
+        let next = self.unlock_refresh_tx.borrow().wrapping_add(1);
+        let _ = self.unlock_refresh_tx.send(next);
     }
 }
 
@@ -102,6 +125,8 @@ impl WorkerLauncher for KvmWorkerLauncher {
         event_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) -> BoxFuture<'_, Result<(WorkerSessionHandle, Option<String>), String>> {
         let kvm = Arc::clone(&self.kvm);
+        let unlock_secret_dir = self.unlock_secret_dir.clone();
+        let unlock_refresh_rx = self.unlock_refresh_tx.subscribe();
         Box::pin(async move {
             let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<Value>();
             let closed = Arc::new(StdMutex::new(false));
@@ -119,6 +144,8 @@ impl WorkerLauncher for KvmWorkerLauncher {
 
             tokio::spawn(run_kvm_worker_actor(
                 kvm,
+                unlock_secret_dir,
+                unlock_refresh_rx,
                 outbound_rx,
                 event_tx,
                 Arc::clone(&closed),
@@ -140,7 +167,31 @@ impl WorkerLauncher for KvmWorkerLauncher {
     }
 
     fn runtime_capabilities(&self) -> Vec<String> {
-        kvm_remote_desktop_capabilities(&self.kvm.capabilities())
+        let mut caps = kvm_remote_desktop_capabilities(&self.kvm.capabilities());
+        if self.unlock_secret_dir.is_none() {
+            caps.retain(|c| c != REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY);
+        }
+        caps
+    }
+}
+
+struct UnlockInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for UnlockInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn is_unlock_secret_configured(dir: Option<&Path>) -> bool {
+    #[cfg(unix)]
+    {
+        dir.is_some_and(|d| crate::remote_desktop::ipc::read_macos_unlock_secret(d, false).0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
     }
 }
 
@@ -173,6 +224,10 @@ struct ActiveKvmSession {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     held_keys: Arc<StdMutex<HashSet<String>>>,
     held_buttons: Arc<StdMutex<HashSet<String>>>,
+    unlock_secret_dir: Option<PathBuf>,
+    unlock_in_flight: Arc<AtomicBool>,
+    #[cfg(test)]
+    sent_control_msgs: Arc<StdMutex<Vec<Value>>>,
 }
 
 impl ActiveKvmSession {
@@ -215,7 +270,16 @@ impl ActiveKvmSession {
             tasks: Mutex::new(Vec::new()),
             held_keys: Arc::new(StdMutex::new(HashSet::new())),
             held_buttons: Arc::new(StdMutex::new(HashSet::new())),
+            unlock_secret_dir: None,
+            unlock_in_flight: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            sent_control_msgs: Arc::new(StdMutex::new(Vec::new())),
         }
+    }
+
+    fn with_unlock_secret_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.unlock_secret_dir = dir;
+        self
     }
 
     fn viewer_id(&self) -> String {
@@ -333,6 +397,12 @@ impl ActiveKvmSession {
         if let Some(target_os) = kvm.ui_bridge_client().cached_target_os() {
             obj.insert("kvmTargetOs".to_string(), json!(target_os));
         }
+        if has_hid && self.unlock_secret_dir.is_some() {
+            obj.insert(
+                "unlockAvailable".to_string(),
+                json!(is_unlock_secret_configured(self.unlock_secret_dir.as_deref())),
+            );
+        }
         if !input_enabled {
             let blocked = if !can_control {
                 "no_control"
@@ -353,6 +423,8 @@ impl ActiveKvmSession {
     }
 
     async fn send_control_msg(&self, msg: &Value) {
+        #[cfg(test)]
+        self.sent_control_msgs.lock().unwrap().push(msg.clone());
         let dc_opt = self.control_dc.lock().await.clone();
         if let Some(dc) = dc_opt {
             if let Ok(text) = serde_json::to_string(msg) {
@@ -393,6 +465,8 @@ impl ActiveKvmSession {
 
 async fn run_kvm_worker_actor(
     kvm: Arc<KvmPlugin>,
+    unlock_secret_dir: Option<PathBuf>,
+    mut unlock_refresh_rx: watch::Receiver<u64>,
     mut outbound_rx: mpsc::UnboundedReceiver<Value>,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
     closed: Arc<StdMutex<bool>>,
@@ -402,6 +476,7 @@ async fn run_kvm_worker_actor(
 ) {
     let sessions: Arc<Mutex<HashMap<String, Arc<ActiveKvmSession>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let mut unlock_refresh_open = true;
 
     loop {
         tokio::select! {
@@ -410,11 +485,33 @@ async fn run_kvm_worker_actor(
                     break;
                 }
             }
+            res = unlock_refresh_rx.changed(), if unlock_refresh_open => {
+                match res {
+                    Ok(()) => {
+                        let active: Vec<Arc<ActiveKvmSession>> = {
+                            sessions.lock().await.values().cloned().collect()
+                        };
+                        for sess in active {
+                            emit_worker_msg(&event_tx, &sess.status_payload(&kvm, None));
+                        }
+                    }
+                    Err(_) => {
+                        unlock_refresh_open = false;
+                    }
+                }
+            }
             cmd_opt = outbound_rx.recv() => {
                 let Some(cmd) = cmd_opt else {
                     break;
                 };
-                handle_worker_command(&kvm, &sessions, &event_tx, cmd).await;
+                handle_worker_command(
+                    &kvm,
+                    unlock_secret_dir.as_deref(),
+                    &sessions,
+                    &event_tx,
+                    cmd,
+                )
+                .await;
             }
         }
     }
@@ -485,6 +582,7 @@ fn parse_ice_servers(val: Option<&Value>) -> Vec<RTCIceServer> {
 
 async fn handle_worker_command(
     kvm: &Arc<KvmPlugin>,
+    unlock_secret_dir: Option<&Path>,
     sessions: &Arc<Mutex<HashMap<String, Arc<ActiveKvmSession>>>>,
     event_tx: &mpsc::UnboundedSender<WorkerEvent>,
     cmd: Value,
@@ -557,15 +655,18 @@ async fn handle_worker_command(
                 .unwrap_or(0);
             let ice_servers = parse_ice_servers(cmd.get("iceServers"));
             let relay_cap = cmd.get("relayBitrateCapBps").and_then(|v| v.as_u64());
-            let sess = Arc::new(ActiveKvmSession::new(
-                sid.clone(),
-                req_id.clone(),
-                cap.clone(),
-                mode.clone(),
-                input_epoch,
-                ice_servers,
-                relay_cap,
-            ));
+            let sess = Arc::new(
+                ActiveKvmSession::new(
+                    sid.clone(),
+                    req_id.clone(),
+                    cap.clone(),
+                    mode.clone(),
+                    input_epoch,
+                    ice_servers,
+                    relay_cap,
+                )
+                .with_unlock_secret_dir(unlock_secret_dir.map(Path::to_path_buf)),
+            );
             sessions.lock().await.insert(sid.clone(), Arc::clone(&sess));
             emit_worker_msg(
                 event_tx,
@@ -1522,6 +1623,9 @@ async fn handle_data_channel_message(
                     *sess.requested_max_bitrate_kbps.lock().unwrap() = max_bitrate_kbps;
                     apply_video_constraints(kvm, sess).await;
                 }
+                "unlock" => {
+                    handle_unlock_control(kvm, sess, can_control, seq).await;
+                }
                 _ => {}
             }
         }
@@ -1707,6 +1811,139 @@ async fn send_input_ack(sess: &ActiveKvmSession, acknowledged_sequence: u64) {
         "acknowledgedSequence": acknowledged_sequence,
     });
     sess.send_control_msg(&ack).await;
+}
+
+async fn send_control_rejected(sess: &ActiveKvmSession, kind: &str, reason: &str) {
+    let msg = json!({
+        "type": "remote_desktop.data.control_rejected",
+        "protocolVersion": REMOTE_DESKTOP_PROTOCOL_VERSION,
+        "sessionId": sess.session_id,
+        "sequence": sess.next_data_seq(),
+        "kind": kind,
+        "reason": reason,
+    });
+    sess.send_control_msg(&msg).await;
+}
+
+async fn tap_hid_key(
+    hid: &super::hid::KvmHidController,
+    key: &str,
+    hold_ms: u64,
+) -> Result<(), super::KvmError> {
+    hid.send_key(key, KvmInputAction::Pressed).await?;
+    if hold_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+    }
+    hid.send_key(key, KvmInputAction::Released).await
+}
+
+async fn type_hid_char(
+    hid: &super::hid::KvmHidController,
+    key_name: &str,
+    need_shift: bool,
+) -> Result<(), super::KvmError> {
+    if need_shift {
+        hid.send_key("ShiftLeft", KvmInputAction::Pressed).await?;
+        tokio::time::sleep(Duration::from_millis(8)).await;
+        let res = tap_hid_key(hid, key_name, 10).await;
+        tokio::time::sleep(Duration::from_millis(8)).await;
+        let rel = hid.send_key("ShiftLeft", KvmInputAction::Released).await;
+        res.and(rel)
+    } else {
+        tap_hid_key(hid, key_name, 10).await
+    }
+}
+
+async fn handle_unlock_control(
+    kvm: &Arc<KvmPlugin>,
+    sess: &Arc<ActiveKvmSession>,
+    can_control: bool,
+    seq: Option<u64>,
+) {
+    if !can_control {
+        send_control_rejected(sess, "unlock", "not_permitted").await;
+        return;
+    }
+    let Some(dir) = sess.unlock_secret_dir.as_deref() else {
+        send_control_rejected(sess, "unlock", "unlock_unavailable").await;
+        return;
+    };
+    if sess
+        .unlock_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        send_control_rejected(sess, "unlock", "rate_limited").await;
+        return;
+    }
+    let guard = UnlockInFlightGuard(Arc::clone(&sess.unlock_in_flight));
+
+    #[cfg(unix)]
+    let secret_opt = crate::remote_desktop::ipc::read_macos_unlock_secret_bytes(dir);
+    #[cfg(not(unix))]
+    let secret_opt: Option<crate::remote_desktop::ipc::ZeroizingSecretBytes> = {
+        let _ = dir;
+        None
+    };
+
+    let Some(secret_bytes) = secret_opt else {
+        drop(guard);
+        send_control_rejected(sess, "unlock", "unlock_unavailable").await;
+        return;
+    };
+
+    let all_mappable = std::str::from_utf8(secret_bytes.as_bytes())
+        .ok()
+        .is_some_and(|s| s.chars().all(|c| super::hid::char_to_hid_key(c).is_some()));
+    if !all_mappable {
+        drop(secret_bytes);
+        drop(guard);
+        send_control_rejected(sess, "unlock", "unlock_unavailable").await;
+        return;
+    }
+
+    if let Some(s) = seq {
+        send_input_ack(sess, s).await;
+    }
+
+    let task_kvm = Arc::clone(kvm);
+    let stop_rx = sess.stop_tx.subscribe();
+    let handle = tokio::spawn(async move {
+        let _guard = guard;
+        let _secret = secret_bytes;
+        let Ok(secret_str) = std::str::from_utf8(_secret.as_bytes()) else {
+            return;
+        };
+        let hid = task_kvm.hid_controller();
+        task_kvm.video_controller().record_input_activity();
+        if *stop_rx.borrow() {
+            return;
+        }
+        // Harmless ShiftLeft tap wakes display / dismisses Windows lock curtain
+        // without inserting a character if the password field is already focused.
+        if tap_hid_key(hid, "ShiftLeft", 20).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        for ch in secret_str.chars() {
+            if *stop_rx.borrow() {
+                return;
+            }
+            let Some((key_name, need_shift)) = super::hid::char_to_hid_key(ch) else {
+                return;
+            };
+            if type_hid_char(hid, key_name, need_shift).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+        if *stop_rx.borrow() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = tap_hid_key(hid, "Enter", 25).await;
+    });
+    sess.push_task(handle).await;
 }
 
 fn build_display_topology_msg(
@@ -2122,6 +2359,7 @@ mod tests {
         assert!(view_caps.contains(&REMOTE_DESKTOP_CAPTURE_KVM.to_string()));
         assert!(view_caps.contains(&REMOTE_DESKTOP_SESSION_CAPABILITY.to_string()));
         assert!(!view_caps.contains(&REMOTE_DESKTOP_ADAPTER_INPUT.to_string()));
+        assert!(!view_caps.contains(&REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY.to_string()));
 
         let full_kvm = vec![
             KVM_CAPABILITY_AIKVM.to_string(),
@@ -2133,6 +2371,9 @@ mod tests {
         let full_caps = kvm_remote_desktop_capabilities(&full_kvm);
         assert!(full_caps.contains(&REMOTE_DESKTOP_ADAPTER_INPUT.to_string()));
         assert!(full_caps.contains(&REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string()));
+        #[cfg(unix)]
+        assert!(full_caps.contains(&REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY.to_string()));
+        assert!(full_caps.len() <= 24);
     }
 
     #[tokio::test]
@@ -3040,5 +3281,199 @@ mod tests {
         assert!(!maybe_trigger_auto_wake_on_first_frame(&kvm_nonblack, &sess_nonblack, Some(true)).await);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(ev_nonblack.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kvm_unlock_status_rejections_and_pure_hid_typing() {
+        use crate::remote_desktop::ipc::{
+            clear_macos_unlock_secret, store_macos_unlock_secret,
+        };
+
+        let unlock_dir = std::env::temp_dir().join(format!(
+            "kvm_unlock_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&unlock_dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&unlock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let kvm = Arc::new(KvmPlugin::from_driver(Arc::new(WakeMockDriver {
+            allow_mouse_rel: true,
+            events: Arc::clone(&events),
+        })));
+        kvm.probe_capabilities().await;
+
+        let launcher_no_dir = KvmWorkerLauncher::new(Arc::clone(&kvm));
+        assert!(!launcher_no_dir
+            .runtime_capabilities()
+            .contains(&REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY.to_string()));
+        let launcher_with_dir =
+            KvmWorkerLauncher::new(Arc::clone(&kvm)).with_unlock_secret_dir(unlock_dir.clone());
+        let advertised = launcher_with_dir.runtime_capabilities();
+        assert!(advertised.contains(&REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY.to_string()));
+        assert!(advertised.len() <= 24);
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let make_msg = |text: String| DataChannelMessage {
+            is_string: true,
+            data: Bytes::from(text),
+        };
+
+        // 1. STATUS reports unlockAvailable=false before secret is stored.
+        let sess_view = Arc::new(
+            ActiveKvmSession::new(
+                "sess-unlock-1".to_string(),
+                "req-unlock-1".to_string(),
+                REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+                "view".to_string(),
+                0,
+                Vec::new(),
+                None,
+            )
+            .with_unlock_secret_dir(Some(unlock_dir.clone())),
+        );
+        assert_eq!(sess_view.status_payload(&kvm, None)["unlockAvailable"], json!(false));
+
+        // 2. View mode unlock request is rejected with not_permitted.
+        let unlock_view_msg = make_msg(
+            json!({
+                "type": "remote_desktop.data.control",
+                "sessionId": "sess-unlock-1",
+                "inputEpoch": 0,
+                "kind": "unlock",
+            })
+            .to_string(),
+        );
+        handle_data_channel_message(&kvm, &sess_view, &event_tx, RD_CHANNEL_CONTROL, &unlock_view_msg).await;
+        {
+            let msgs = sess_view.sent_control_msgs.lock().unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0]["type"], "remote_desktop.data.control_rejected");
+            assert_eq!(msgs[0]["kind"], "unlock");
+            assert_eq!(msgs[0]["reason"], "not_permitted");
+        }
+        assert!(events.lock().unwrap().is_empty());
+
+        // 3. Control mode without stored secret is rejected with unlock_unavailable.
+        let sess_ctrl = Arc::new(
+            ActiveKvmSession::new(
+                "sess-unlock-2".to_string(),
+                "req-unlock-2".to_string(),
+                REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+                "control".to_string(),
+                1,
+                Vec::new(),
+                None,
+            )
+            .with_unlock_secret_dir(Some(unlock_dir.clone())),
+        );
+        let unlock_ctrl_msg = make_msg(
+            json!({
+                "type": "remote_desktop.data.control",
+                "sessionId": "sess-unlock-2",
+                "sequence": 7,
+                "inputEpoch": 1,
+                "kind": "unlock",
+            })
+            .to_string(),
+        );
+        handle_data_channel_message(&kvm, &sess_ctrl, &event_tx, RD_CHANNEL_CONTROL, &unlock_ctrl_msg).await;
+        {
+            let msgs = sess_ctrl.sent_control_msgs.lock().unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0]["type"], "remote_desktop.data.control_rejected");
+            assert_eq!(msgs[0]["kind"], "unlock");
+            assert_eq!(msgs[0]["reason"], "unlock_unavailable");
+        }
+        assert!(events.lock().unwrap().is_empty());
+
+        // 4. Non-ASCII secret is rejected cleanly before typing anything.
+        assert!(store_macos_unlock_secret(&unlock_dir, "密码"));
+        sess_ctrl.sent_control_msgs.lock().unwrap().clear();
+        handle_data_channel_message(&kvm, &sess_ctrl, &event_tx, RD_CHANNEL_CONTROL, &unlock_ctrl_msg).await;
+        {
+            let msgs = sess_ctrl.sent_control_msgs.lock().unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0]["type"], "remote_desktop.data.control_rejected");
+            assert_eq!(msgs[0]["reason"], "unlock_unavailable");
+        }
+        assert!(events.lock().unwrap().is_empty());
+
+        // 5. Store secret with uppercase, lowercase, digit, and shifted symbols.
+        let test_secret = "Ab1!~";
+        assert!(store_macos_unlock_secret(&unlock_dir, test_secret));
+        let status = sess_ctrl.status_payload(&kvm, None);
+        assert_eq!(status["unlockAvailable"], json!(true));
+        assert!(!status.to_string().contains(test_secret));
+
+        // 6. Control mode with valid secret acks and types ShiftLeft tap + secret + Enter.
+        //    A second immediate request while in flight is rejected with rate_limited.
+        sess_ctrl.sent_control_msgs.lock().unwrap().clear();
+        handle_data_channel_message(&kvm, &sess_ctrl, &event_tx, RD_CHANNEL_CONTROL, &unlock_ctrl_msg).await;
+        handle_data_channel_message(&kvm, &sess_ctrl, &event_tx, RD_CHANNEL_CONTROL, &unlock_ctrl_msg).await;
+        {
+            let msgs = sess_ctrl.sent_control_msgs.lock().unwrap();
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(msgs[0]["kind"], "input_ack");
+            assert_eq!(msgs[0]["acknowledgedSequence"], json!(7));
+            assert_eq!(msgs[1]["type"], "remote_desktop.data.control_rejected");
+            assert_eq!(msgs[1]["kind"], "unlock");
+            assert_eq!(msgs[1]["reason"], "rate_limited");
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !sess_ctrl.unlock_in_flight.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("unlock typing task should complete");
+
+        let expected = vec![
+            // Initial harmless wake ShiftLeft tap
+            "key:ShiftLeft:Pressed",
+            "key:ShiftLeft:Released",
+            // 'A' -> ShiftLeft + KeyA
+            "key:ShiftLeft:Pressed",
+            "key:KeyA:Pressed",
+            "key:KeyA:Released",
+            "key:ShiftLeft:Released",
+            // 'b' -> KeyB
+            "key:KeyB:Pressed",
+            "key:KeyB:Released",
+            // '1' -> Digit1
+            "key:Digit1:Pressed",
+            "key:Digit1:Released",
+            // '!' -> ShiftLeft + Digit1
+            "key:ShiftLeft:Pressed",
+            "key:Digit1:Pressed",
+            "key:Digit1:Released",
+            "key:ShiftLeft:Released",
+            // '~' -> ShiftLeft + Backquote
+            "key:ShiftLeft:Pressed",
+            "key:Backquote:Pressed",
+            "key:Backquote:Released",
+            "key:ShiftLeft:Released",
+            // Final Enter tap
+            "key:Enter:Pressed",
+            "key:Enter:Released",
+        ];
+        assert_eq!(*events.lock().unwrap(), expected);
+
+        let (keys, btns) = kvm.hid_controller().pressed_state().await;
+        assert!(keys.is_empty() && btns.is_empty());
+
+        // 7. Clearing secret flips STATUS back to unlockAvailable=false.
+        assert!(clear_macos_unlock_secret(&unlock_dir));
+        assert_eq!(sess_ctrl.status_payload(&kvm, None)["unlockAvailable"], json!(false));
+
+        let _ = std::fs::remove_dir_all(&unlock_dir);
     }
 }

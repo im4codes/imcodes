@@ -49,9 +49,11 @@ import {
   REMOTE_DESKTOP_INPUT_CAPABILITY,
   REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
 } from '@shared/remote-desktop-access.js';
+import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '@shared/controlled-node-auto-unlock.js';
 import { KvmRemoteDesktopView, parseKvmMsdState } from '../src/components/KvmRemoteDesktopView.js';
 import {
   KvmAtxPopover,
+  computeKvmAtxPopoverPosition,
   formatKvmErrorMessage,
   parseKvmAtxState,
 } from '../src/components/KvmDeviceControls.js';
@@ -3565,6 +3567,213 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
     expect((view2.getByText('kvm.atx_action_power') as HTMLButtonElement).disabled).toBe(true);
     expect((view2.getByText('kvm.atx_action_power_long') as HTMLButtonElement).disabled).toBe(true);
     expect((view2.getByText('kvm.atx_action_reset') as HTMLButtonElement).disabled).toBe(false);
+    cleanup();
+  });
+
+  it('anchors KvmAtxPopover directly below and aligned to atxTriggerRef with viewport clamping', () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 720 });
+    try {
+      // Pure helper checks: aligned under button right edge, clamped on narrow viewports.
+      const normalPos = computeKvmAtxPopoverPosition(
+        { left: 500, right: 560, top: 12, bottom: 42 },
+        300,
+        160,
+        1280,
+        720,
+      );
+      expect(normalPos).toEqual({ top: 48, left: 260 });
+
+      const leftClamp = computeKvmAtxPopoverPosition(
+        { left: 10, right: 60, top: 12, bottom: 42 },
+        340,
+        160,
+        1280,
+        720,
+      );
+      expect(leftClamp).toEqual({ top: 48, left: 8 });
+
+      const narrowClamp = computeKvmAtxPopoverPosition(
+        { left: 220, right: 280, top: 10, bottom: 40 },
+        300,
+        160,
+        320,
+        240,
+      );
+      expect(narrowClamp).toEqual({ top: 46, left: 8 });
+
+      const rightClamp = computeKvmAtxPopoverPosition(
+        { left: 270, right: 330, top: 10, bottom: 40 },
+        300,
+        160,
+        320,
+        240,
+      );
+      expect(rightClamp).toEqual({ top: 46, left: 12 });
+
+      const trigger = document.createElement('button');
+      trigger.getBoundingClientRect = () => ({
+        left: 600,
+        right: 680,
+        top: 10,
+        bottom: 44,
+        width: 80,
+        height: 34,
+        x: 600,
+        y: 10,
+        toJSON: () => ({}),
+      });
+      const triggerRef = { current: trigger };
+      render(
+        h(KvmAtxPopover, {
+          open: true,
+          atxAllowedByDevice: true,
+          surfaceOperable: true,
+          atxTriggerRef: triggerRef,
+          atxState: null,
+          atxBusy: false,
+          atxError: null,
+          atxConfirmAction: null,
+          setAtxConfirmAction: vi.fn(),
+          onClose: vi.fn(),
+          onRefresh: vi.fn(),
+          onRunAction: vi.fn(),
+        }),
+      );
+      const popover = document.querySelector('.kvm-atx-popover') as HTMLElement | null;
+      expect(popover).not.toBeNull();
+      expect(popover!.style.right).toBe('auto');
+      expect(popover!.style.top).toBe('50px');
+      // 680 - defaultWidth(340) = 340
+      expect(popover!.style.left).toBe('340px');
+      cleanup();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origW });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: origH });
+    }
+  });
+
+  it('keeps Unlock/Enter Password always visible for auto-unlock AIDesk and AIKVM nodes with dynamic label', () => {
+    const makePanel = (
+      capabilities: string[],
+      snapshotOverrides: Record<string, unknown>,
+    ) => {
+      const requestUnlock = vi.fn(() => true);
+      const snap = {
+        state: 'direct',
+        connectionState: 'direct',
+        route: 'direct',
+        mode: 'control',
+        inputEnabled: true,
+        unlockEnabled: true,
+        unlockAvailable: true,
+        signInScreen: false,
+        videoWidth: 1280,
+        videoHeight: 720,
+        latencyMs: 12,
+        bitrateBps: 2_000_000,
+        fps: 60,
+        reconnectAttempt: 0,
+        displays: [{ id: 'd1', label: 'Main', width: 1280, height: 720, primary: true }],
+        activeDisplayId: 'd1',
+        clipboardSupported: false,
+        audioSupported: false,
+        audioEnabled: false,
+        audioMuted: false,
+        audioVolume: 1,
+        audioAutoplayBlocked: false,
+        lastError: null,
+        errorCode: null,
+        controlRejectedReason: null,
+        ...snapshotOverrides,
+      };
+      const presentation = vi.fn(() => ({
+        current: () => snap,
+        subscribe: (_id: unknown, onSnapshot: (s: unknown) => void) => {
+          onSnapshot(snap);
+          return () => {};
+        },
+        attachVideo: vi.fn(),
+        start: vi.fn().mockResolvedValue(undefined),
+        stop: vi.fn(),
+        setQualityPreference: vi.fn(),
+        requestUnlock,
+      }));
+      render(
+        h(RemoteDesktopPanel, {
+          machine: {
+            serverId: 'srv_auto_unlock_test',
+            displayName: 'UnlockHost',
+            online: true,
+            execEnabled: true,
+            platform: 'linux',
+            capabilities,
+            accessRole: 'owner',
+          },
+          standalone: true,
+          connectionManager: { presentation } as unknown as RemoteDesktopConnectionManager,
+        }),
+      );
+      return {
+        requestUnlock,
+        btn: document.querySelector('.remote-desktop-unlock-trigger') as HTMLButtonElement | null,
+      };
+    };
+
+    const aIdeskCaps = [
+      REMOTE_DESKTOP_SESSION_CAPABILITY,
+      REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+      REMOTE_DESKTOP_CAPTURE_CAPABILITY.LINUX_X11,
+      REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+      REMOTE_DESKTOP_INPUT_CAPABILITY,
+      REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+      CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY,
+    ];
+
+    // 1. Ordinary AIDesk node with signInScreen=false -> visible, labeled Enter Password, invokes requestUnlock.
+    const r1 = makePanel(aIdeskCaps, { signInScreen: false, unlockAvailable: true });
+    expect(r1.btn).not.toBeNull();
+    expect(r1.btn!.textContent).toBe('remote_desktop.enter_password');
+    expect(r1.btn!.title).toBe('remote_desktop.enter_password_hint');
+    expect(r1.btn!.disabled).toBe(false);
+    fireEvent.click(r1.btn!);
+    expect(r1.requestUnlock).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    // 2. signInScreen=true -> labeled Unlock with unlock_hint.
+    const r2 = makePanel(aIdeskCaps, { signInScreen: true, unlockAvailable: true });
+    expect(r2.btn).not.toBeNull();
+    expect(r2.btn!.textContent).toBe('remote_desktop.unlock');
+    expect(r2.btn!.title).toBe('remote_desktop.unlock_hint');
+    expect(r2.btn!.disabled).toBe(false);
+    cleanup();
+
+    // 3. AIKVM WebRTC mode with signInScreen absent/false -> always visible, Enter Password,
+    //    disabled with unlock_unconfigured when unlockAvailable=false.
+    const aikvmCaps = [
+      REMOTE_DESKTOP_SESSION_CAPABILITY,
+      REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+      REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM,
+      REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+      REMOTE_DESKTOP_INPUT_CAPABILITY,
+      REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+      CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY,
+    ];
+    const r3 = makePanel(aikvmCaps, { signInScreen: undefined, unlockAvailable: false });
+    expect(r3.btn).not.toBeNull();
+    expect(r3.btn!.textContent).toBe('remote_desktop.enter_password');
+    expect(r3.btn!.title).toBe('remote_desktop.unlock_unconfigured');
+    expect(r3.btn!.disabled).toBe(true);
+    cleanup();
+
+    const r4 = makePanel(aikvmCaps, { signInScreen: false, unlockAvailable: true });
+    expect(r4.btn).not.toBeNull();
+    expect(r4.btn!.textContent).toBe('remote_desktop.enter_password');
+    expect(r4.btn!.disabled).toBe(false);
+    fireEvent.click(r4.btn!);
+    expect(r4.requestUnlock).toHaveBeenCalledTimes(1);
     cleanup();
   });
 });

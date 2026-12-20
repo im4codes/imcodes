@@ -5641,6 +5641,8 @@
     "unlock": "解鎖",
     "unlock_hint": "讓該節點用本機儲存的密碼應答自己的登入畫面。",
     "unlock_unconfigured": "該節點未儲存登入密碼。",
+    "enter_password": "輸入密碼",
+    "enter_password_hint": "自動輸入已儲存的系統密碼並按 Enter。",
     "resolution_unreported": "該節點未回報驅動程式支援的解析度，這裡顯示的是通用尺寸。",
     "connection_retrying_reason": "中斷原因：{{reason}}",
     "input_blocked": {

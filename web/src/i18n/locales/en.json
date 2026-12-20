@@ -5641,6 +5641,8 @@
     "unlock": "Unlock",
     "unlock_hint": "Ask this node to answer its sign-in screen with the secret it stores.",
     "unlock_unconfigured": "No sign-in secret is stored on this node.",
+    "enter_password": "Enter Password",
+    "enter_password_hint": "Type the saved system password and press Enter.",
     "resolution_unreported": "This node has not reported its driver’s resolutions; these are the common sizes.",
     "connection_retrying_reason": "Interrupted by: {{reason}}",
     "input_blocked": {

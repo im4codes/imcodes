@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import {
@@ -513,6 +513,39 @@ export interface KvmAtxPopoverProps {
   onRunAction: (action: KvmAtxAction) => void;
 }
 
+const KVM_ATX_POPOVER_MARGIN_PX = 8;
+const KVM_ATX_POPOVER_GAP_PX = 6;
+const KVM_ATX_POPOVER_DEFAULT_WIDTH_PX = 340;
+const KVM_ATX_POPOVER_DEFAULT_HEIGHT_PX = 160;
+
+export function computeKvmAtxPopoverPosition(
+  triggerRect: Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'> | null | undefined,
+  popoverWidth: number,
+  popoverHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): { top: number; left: number } {
+  const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1280;
+  const safeVh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 720;
+  const effectiveWidth = popoverWidth > 0
+    ? popoverWidth
+    : Math.min(KVM_ATX_POPOVER_DEFAULT_WIDTH_PX, Math.max(0, safeVw - KVM_ATX_POPOVER_MARGIN_PX * 2));
+  const effectiveHeight = popoverHeight > 0 ? popoverHeight : KVM_ATX_POPOVER_DEFAULT_HEIGHT_PX;
+  const maxLeft = Math.max(KVM_ATX_POPOVER_MARGIN_PX, safeVw - effectiveWidth - KVM_ATX_POPOVER_MARGIN_PX);
+  const maxTop = Math.max(KVM_ATX_POPOVER_MARGIN_PX, safeVh - effectiveHeight - KVM_ATX_POPOVER_MARGIN_PX);
+  if (!triggerRect) {
+    return {
+      top: Math.max(KVM_ATX_POPOVER_MARGIN_PX, Math.min(62, maxTop)),
+      left: maxLeft,
+    };
+  }
+  const rawLeft = triggerRect.right - effectiveWidth;
+  const left = Math.max(KVM_ATX_POPOVER_MARGIN_PX, Math.min(rawLeft, maxLeft));
+  const rawTop = triggerRect.bottom + KVM_ATX_POPOVER_GAP_PX;
+  const top = Math.max(KVM_ATX_POPOVER_MARGIN_PX, Math.min(rawTop, maxTop));
+  return { top, left };
+}
+
 export function KvmAtxPopover({
   open,
   surfaceOperable,
@@ -528,19 +561,46 @@ export function KvmAtxPopover({
   onRunAction,
 }: KvmAtxPopoverProps) {
   const { t } = useTranslation();
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const measurePos = useCallback(() => {
+    const rect = atxTriggerRef.current?.getBoundingClientRect() ?? null;
+    const popWidth = popoverRef.current?.offsetWidth ?? 0;
+    const popHeight = popoverRef.current?.offsetHeight ?? 0;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
+    return computeKvmAtxPopoverPosition(rect, popWidth, popHeight, vw, vh);
+  }, [atxTriggerRef]);
+  const [pos, setPos] = useState<{ top: number; left: number }>(() => measurePos());
+  useLayoutEffect(() => {
+    if (!open || !surfaceOperable) return;
+    const update = () => {
+      const next = measurePos();
+      setPos((prev) => (prev.top === next.top && prev.left === next.left ? prev : next));
+    };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+    };
+  }, [open, surfaceOperable, atxState, atxError, atxConfirmAction, measurePos]);
   if (!open || !surfaceOperable) return null;
   const powerDisabled = atxBusy || atxState?.powerWired === false;
   const resetDisabled = atxBusy || atxState?.resetWired === false;
   const confirmDisabled = atxConfirmAction === KVM_ATX_ACTION.RESET ? resetDisabled : powerDisabled;
+  const initialPos = popoverRef.current ? pos : measurePos();
   return createPortal((
     <div
+      ref={popoverRef}
       class={`kvm-atx-popover ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`}
       role="dialog"
       aria-label={t('kvm.atx_title')}
       style={{
         position: 'fixed',
-        top: `${(atxTriggerRef.current?.getBoundingClientRect().bottom ?? 56) + 6}px`,
-        right: '16px',
+        top: `${initialPos.top}px`,
+        left: `${initialPos.left}px`,
+        right: 'auto',
         zIndex: 10095,
       }}
     >

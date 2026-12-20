@@ -5641,6 +5641,8 @@
     "unlock": "解锁",
     "unlock_hint": "让该节点用本机保存的口令应答自己的登录界面。",
     "unlock_unconfigured": "该节点未保存登录口令。",
+    "enter_password": "输密码",
+    "enter_password_hint": "自动输入已保存的系统密码并回车。",
     "resolution_unreported": "该节点未上报驱动支持的分辨率，这里显示的是通用尺寸。",
     "connection_retrying_reason": "中断原因：{{reason}}",
     "input_blocked": {

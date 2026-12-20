@@ -1,4 +1,5 @@
 import { KVM_TARGET_OS, type KvmTargetOs } from '@shared/kvm.js';
+import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '@shared/controlled-node-auto-unlock.js';
 import { formatRemoteDesktopBytes, addTrafficBytes } from '@shared/remote-desktop-traffic.js';
 import { isPlausibleServerId } from '@shared/controlled-node-host-link.js';
 import { buildRemoteDesktopAppUrl } from '@shared/remote-desktop-app.js';
@@ -596,6 +597,9 @@ function WebRtcRemoteDesktopPanel({
     [machine.capabilities],
   );
   const isKvmCapture = sessionProfile?.capture === 'kvm' || aikvmCaps.aikvm;
+  const hasAutoUnlockCapability = Boolean(
+    machine.capabilities?.includes(CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY),
+  );
   const [kvmTargetOsPref, setKvmTargetOsPref] = useState<KvmTargetOsPreference>(
     () => loadKvmTargetOsPreference(machine.serverId),
   );
@@ -4648,8 +4652,15 @@ function WebRtcRemoteDesktopPanel({
               onClick={() => setMobileInputMode('mouse')}
             >{t('remote_desktop.mouse_mode')}</button>
           </div>
-          {snapshot.signInScreen && (() => {
+          {(snapshot.signInScreen || snapshot.unlockAvailable || hasAutoUnlockCapability) && (() => {
             const unlockReady = snapshot.unlockEnabled ?? snapshot.inputEnabled;
+            const isSignInScreen = snapshot.signInScreen === true;
+            const label = isSignInScreen
+              ? t('remote_desktop.unlock')
+              : t('remote_desktop.enter_password');
+            const actionHint = isSignInScreen
+              ? t('remote_desktop.unlock_hint')
+              : t('remote_desktop.enter_password_hint');
             return (
               <button
                 type="button"
@@ -4658,10 +4669,10 @@ function WebRtcRemoteDesktopPanel({
                 title={!unlockReady
                   ? inputBlockedHint()
                   : (snapshot.unlockAvailable
-                    ? t('remote_desktop.unlock_hint')
+                    ? actionHint
                     : t('remote_desktop.unlock_unconfigured'))}
                 onClick={() => { clientRef.current?.requestUnlock(); }}
-              >{t('remote_desktop.unlock')}</button>
+              >{label}</button>
             );
           })()}
           <div class="remote-desktop-quick-input" ref={quickInputTriggerRef}>

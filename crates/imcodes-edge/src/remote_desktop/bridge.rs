@@ -22,7 +22,7 @@ use crate::remote_desktop::ipc::{
 };
 #[cfg(any(target_os = "windows", test))]
 use crate::remote_desktop::REMOTE_DESKTOP_TERMINAL_BROWSER_DISCONNECTED;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::remote_desktop::CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED;
 #[cfg(target_os = "windows")]
 use crate::remote_desktop::{
@@ -879,7 +879,7 @@ impl EdgeRemoteDesktopBridge {
                     Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED),
                 )
             } else {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
                     let unlock_dir = inner.cfg.state_dir.join(MACOS_UNLOCK_SECRET_DIR);
                     let res = tokio::task::spawn_blocking(move || {
@@ -905,7 +905,12 @@ impl EdgeRemoteDesktopBridge {
                     })
                     .await;
                     match res {
-                        Ok((true, configured)) => (true, configured, None),
+                        Ok((true, configured)) => {
+                            if let Some(launcher) = inner.kvm_launcher.lock().unwrap().clone() {
+                                launcher.notify_unlock_secret_changed();
+                            }
+                            (true, configured, None)
+                        }
                         Ok((false, configured)) => (
                             false,
                             configured,
@@ -989,7 +994,7 @@ impl EdgeRemoteDesktopBridge {
                         }
                     }
                 }
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
                 {
                     let _ = (is_set, secret_opt);
                     let _ = (
@@ -5798,7 +5803,11 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
     }
 
     fn attach_kvm_plugin(&self, kvm: Arc<crate::kvm::KvmPlugin>) {
-        let launcher = Arc::new(crate::kvm::webrtc_worker::KvmWorkerLauncher::new(Arc::clone(&kvm)));
+        let launcher = crate::kvm::webrtc_worker::KvmWorkerLauncher::new(Arc::clone(&kvm));
+        #[cfg(unix)]
+        let launcher =
+            launcher.with_unlock_secret_dir(self.inner.cfg.state_dir.join(MACOS_UNLOCK_SECRET_DIR));
+        let launcher = Arc::new(launcher);
         {
             let _apply_guard = self.inner.refresh_apply_lock.lock().unwrap();
             *self.inner.kvm_launcher.lock().unwrap() = Some(launcher);
@@ -8314,6 +8323,71 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
         assert_eq!(bridge.node_authority_context().daemon_generation, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_auto_unlock_stores_and_clears_secret_when_capability_enabled() {
+        let dir = std::env::temp_dir().join(format!("rd_linux_unlock_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let bridge = EdgeRemoteDesktopBridge::new(test_cfg(&dir), cred);
+        bridge
+            .inner
+            .capabilities
+            .lock()
+            .unwrap()
+            .push(REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY.to_string());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Set secret
+        assert!(bridge.dispatch_command(
+            CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+            &json!({
+                "type": CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+                "requestId": "req-linux-set",
+                "action": "set",
+                "secret": "Ab!1~"
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let set_reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(set_reply["type"], CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG);
+        assert_eq!(set_reply["requestId"], "req-linux-set");
+        assert_eq!(set_reply["ok"], true);
+        assert_eq!(set_reply["configured"], true);
+        assert!(set_reply.get("error").is_none());
+        let unlock_dir = dir.join(MACOS_UNLOCK_SECRET_DIR);
+        assert!(read_macos_unlock_secret(&unlock_dir, false).0);
+
+        // Clear secret
+        assert!(bridge.dispatch_command(
+            CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+            &json!({
+                "type": CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+                "requestId": "req-linux-clear",
+                "action": "clear"
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let clear_reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(clear_reply["type"], CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG);
+        assert_eq!(clear_reply["requestId"], "req-linux-clear");
+        assert_eq!(clear_reply["ok"], true);
+        assert_eq!(clear_reply["configured"], false);
+        assert!(!read_macos_unlock_secret(&unlock_dir, false).0);
 
         let _ = fs::remove_dir_all(&dir);
     }
