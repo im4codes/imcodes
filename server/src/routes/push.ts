@@ -1530,6 +1530,28 @@ async function waitPushRelayBackoff(retryIndex: number, outerSignal?: AbortSigna
   });
 }
 
+async function readResponseTextBounded(res: Response, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) {
+    void res.body?.cancel().catch(() => {});
+    return '';
+  }
+  return new Promise<string>((resolve) => {
+    let settled = false;
+    const finish = (value: string) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+    const onAbort = () => {
+      void res.body?.cancel().catch(() => {});
+      finish('');
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    res.text().then(finish, () => finish(''));
+  });
+}
+
 async function postToPushRelay(
   relayBaseUrl: string,
   body: Record<string, unknown>,
@@ -1575,31 +1597,38 @@ async function postToPushRelay(
       headers.Authorization = `Bearer ${relaySecret}`;
       init.redirect = 'error';
     }
+    let shouldBackoff = false;
     try {
       const res = await fetch(url, init);
-      clearTimeout(attemptTimer);
       throwIfAborted(outerSignal);
       if (!res.ok) {
-        const text = await res.text().catch(() => '');
+        // Keep attemptTimer active while reading error body; on timeout drop
+        // body detail and continue handling the already-received HTTP status.
+        const text = await readResponseTextBounded(res, combinedSignal);
         throwIfAborted(outerSignal);
         const unregistered = res.status === 410;
-        const err = new PushError(`Relay ${res.status}: ${text}`, unregistered);
         if (PUSH_RELAY_RETRYABLE_STATUSES.has(res.status) && attempt < maxAttempts) {
-          await waitPushRelayBackoff(attempt - 1, outerSignal);
-          continue;
+          shouldBackoff = true;
+        } else {
+          throw new PushError(`Relay ${res.status}: ${text}`, unregistered);
         }
-        throw err;
+      } else {
+        void res.body?.cancel().catch(() => {});
+        return;
       }
-      return;
     } catch (err) {
-      clearTimeout(attemptTimer);
       if (outerSignal?.aborted) throwIfAborted(outerSignal);
       if (err instanceof PushError) throw err;
       if (isRetryablePushRelayError(err) && attempt < maxAttempts) {
-        await waitPushRelayBackoff(attempt - 1, outerSignal);
-        continue;
+        shouldBackoff = true;
+      } else {
+        throw err;
       }
-      throw err;
+    } finally {
+      clearTimeout(attemptTimer);
+    }
+    if (shouldBackoff) {
+      await waitPushRelayBackoff(attempt - 1, outerSignal);
     }
   }
 }

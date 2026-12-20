@@ -684,4 +684,138 @@ describe('unified Live Activity relay deadline & cancellation (fake timers, real
     expect(laDone).toBe(true);
     expect(dispatchResolved).toBe(true);
   });
+
+  function makeStalledBodyResponse(status: number, signal?: AbortSignal | null, onAborted?: () => void): Response {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('partial'));
+        signal?.addEventListener('abort', () => {
+          onAborted?.();
+          controller.error(signal.reason ?? new Error('aborted'));
+        }, { once: true });
+      },
+    });
+    return new Response(stream, { status });
+  }
+
+  it('aborts stalled 503 error body at 10s, backs off 500ms, retries at 10.5s, and cancels unused 200 body', async () => {
+    const { db, deletedTokens } = makeDb(['tok-stalled-503']);
+    const startAt = Date.now();
+    const attemptTimes: number[] = [];
+    let bodyAborted = false;
+    let successBodyCancelled = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      attemptTimes.push(Date.now() - startAt);
+      if (attemptTimes.length === 1) {
+        return makeStalledBodyResponse(503, init?.signal, () => { bodyAborted = true; });
+      }
+      const okStream = new ReadableStream<Uint8Array>({
+        cancel() { successBodyCancelled = true; },
+      });
+      return new Response(okStream, { status: 200 });
+    }));
+
+    let done = false;
+    const dispatchPromise = dispatchPush({
+      userId: 'u-stalled-503',
+      serverId: 'srv-1',
+      title: 'Need approval',
+      body: 'Deploy?',
+      type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      data: {
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        type: PUSH_DATA_TYPE_ASK_QUESTION,
+        toolUseId: 'tool-stalled-503',
+      },
+    }, db, makeRelayEnv()).then(() => { done = true; });
+
+    await flushMicrotasks();
+    expect(attemptTimes).toEqual([0]);
+    expect(bodyAborted).toBe(false);
+    expect(done).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(bodyAborted).toBe(true);
+    expect(attemptTimes).toEqual([0]);
+    expect(done).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(500);
+    await dispatchPromise;
+    expect(attemptTimes).toEqual([0, 10_500]);
+    expect(successBodyCancelled).toBe(true);
+    expect(deletedTokens).toEqual([]);
+    expect(done).toBe(true);
+  });
+
+  it('aborts stalled 410 error body at 10s, preserves HTTP 410 without retrying, and deletes token once', async () => {
+    const { db, deletedTokens } = makeDb(['tok-stalled-410']);
+    let attempts = 0;
+    let bodyAborted = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      attempts += 1;
+      return makeStalledBodyResponse(410, init?.signal, () => { bodyAborted = true; });
+    }));
+
+    let done = false;
+    const dispatchPromise = dispatchPush({
+      userId: 'u-stalled-410',
+      serverId: 'srv-1',
+      title: 'T',
+      body: 'B',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      data: { serverId: 'srv-1' },
+    }, db, makeRelayEnv()).then(() => { done = true; });
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await dispatchPromise;
+    expect(done).toBe(true);
+    expect(bodyAborted).toBe(true);
+    expect(attempts).toBe(1);
+    expect(deletedTokens).toEqual(['tok-stalled-410']);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(attempts).toBe(1);
+    expect(deletedTokens).toEqual(['tok-stalled-410']);
+  });
+
+  it('aborts stalled 503 LA error body on outer deadline without retrying and falls back to regular iOS push once', async () => {
+    setLiveActivityTransportTimeoutMsForTesting(6_000);
+    const { db, getBadgeIncrements } = makeDb(['tok-la-stalled-body'], true);
+    let laAttempts = 0;
+    let laBodyAborted = false;
+    let regularCount = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (body.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY) {
+        laAttempts += 1;
+        return makeStalledBodyResponse(503, init?.signal, () => { laBodyAborted = true; });
+      }
+      regularCount += 1;
+      return new Response('', { status: 200 });
+    }));
+
+    const dispatchPromise = dispatchPush({
+      userId: 'u-la-stalled-body',
+      serverId: 'srv-1',
+      title: 'Task done',
+      body: 'Fallback',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
+    }, db, makeRelayEnv());
+
+    await vi.advanceTimersByTimeAsync(6_000);
+    await dispatchPromise;
+    expect(laBodyAborted).toBe(true);
+    expect(laAttempts).toBe(1);
+    expect(regularCount).toBe(1);
+    expect(getBadgeIncrements()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(laAttempts).toBe(1);
+  });
 });
