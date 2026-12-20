@@ -317,6 +317,10 @@ impl RemoteDesktopBridge for CompositeRemoteDesktopBridge {
         caps
     }
 
+    fn attach_kvm_plugin(&self, kvm: std::sync::Arc<crate::kvm::KvmPlugin>) {
+        self.inner.attach_kvm_plugin(kvm);
+    }
+
     fn is_upgrade_blocked(&self) -> bool {
         self.inner.is_upgrade_blocked() || self.ext.is_upgrade_blocked()
     }

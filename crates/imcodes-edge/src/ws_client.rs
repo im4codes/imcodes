@@ -1651,7 +1651,7 @@ where
                         let kvm_caps: Vec<&str> = new_caps
                             .iter()
                             .map(String::as_str)
-                            .filter(|c| c.starts_with("kvm."))
+                            .filter(|c| c.starts_with("kvm.") || c.starts_with("remote.desktop."))
                             .collect();
                         eprintln!(
                             "imcodes-edge: kvm capabilities changed ({:?}), reconnecting to republish auth frame",
@@ -2055,7 +2055,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 let kvm_caps: Vec<&str> = sent_caps
                     .iter()
                     .map(String::as_str)
-                    .filter(|c| c.starts_with("kvm."))
+                    .filter(|c| c.starts_with("kvm.") || c.starts_with("remote.desktop."))
                     .collect();
                 if !kvm_caps.is_empty() {
                     eprintln!("imcodes-edge: publishing auth frame with kvm capabilities: {:?}", kvm_caps);

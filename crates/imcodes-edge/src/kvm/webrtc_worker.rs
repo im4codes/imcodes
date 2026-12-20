@@ -3,7 +3,7 @@ use super::hid::{normalize_hid_coord, normalize_mouse_button};
 use super::video::KvmH264Sample;
 use super::{
     KvmPlugin, KVM_CAPABILITY_AIKVM, KVM_CAPABILITY_HID,
-    KVM_CAPABILITY_VIDEO_H264, KVM_LIMIT_ACTIVE_DEFAULT_FPS, KVM_LIMIT_MAX_BITRATE_KBPS,
+    KVM_CAPABILITY_VIDEO_H264, KVM_LIMIT_MAX_BITRATE_KBPS,
     KVM_LIMIT_MAX_FPS, KVM_LIMIT_MIN_BITRATE_KBPS, KVM_LIMIT_MIN_FPS,
 };
 use crate::remote_desktop::ipc::{WorkerEvent, WorkerLauncher, WorkerSessionHandle};
@@ -56,7 +56,7 @@ const RD_CHANNEL_KEYBOARD: &str = "imcodes-rd-keyboard";
 const RD_CHANNEL_POINTER: &str = "imcodes-rd-pointer";
 const KVM_DISPLAY_ID: &str = "kvm0";
 const KVM_DISPLAY_LABEL: &str = "KVM Display";
-const DEFAULT_KVM_FPS: u64 = KVM_LIMIT_ACTIVE_DEFAULT_FPS;
+const DEFAULT_KVM_FPS: u64 = KVM_LIMIT_MAX_FPS;
 const MAX_VIDEO_BITRATE_BPS: u64 = 50_000_000;
 
 /// Compute canonical Remote Desktop capabilities advertised for a headless KVM node
@@ -300,6 +300,9 @@ impl ActiveKvmSession {
         obj.insert("firstFramePresented".to_string(), json!(first_frame));
         if !route.is_empty() {
             obj.insert("route".to_string(), json!(route));
+        }
+        if let Some(target_os) = kvm.ui_bridge_client().cached_target_os() {
+            obj.insert("kvmTargetOs".to_string(), json!(target_os));
         }
         if !input_enabled {
             let blocked = if !can_control {
@@ -546,6 +549,33 @@ async fn handle_worker_command(
                 }),
             );
             emit_worker_msg(event_tx, &sess.status_payload(kvm, Some("preparing")));
+            if kvm.ui_bridge_client().cached_target_os().is_none() {
+                let probe_kvm = Arc::clone(kvm);
+                let probe_sessions = Arc::clone(sessions);
+                let probe_sess = Arc::clone(&sess);
+                let probe_sid = sid.clone();
+                let probe_ev_tx = event_tx.clone();
+                tokio::spawn(async move {
+                    if probe_kvm
+                        .ui_bridge_client()
+                        .probe_target_os(Duration::from_millis(250))
+                        .await
+                        .is_some()
+                    {
+                        let still_active = probe_sessions
+                            .lock()
+                            .await
+                            .get(&probe_sid)
+                            .is_some_and(|s| Arc::ptr_eq(s, &probe_sess));
+                        if still_active {
+                            emit_worker_msg(
+                                &probe_ev_tx,
+                                &probe_sess.status_payload(&probe_kvm, None),
+                            );
+                        }
+                    }
+                });
+            }
         }
         REMOTE_DESKTOP_MSG_OFFER => {
             let Some(sess) = sessions.lock().await.get(&sid).cloned() else {
@@ -1124,6 +1154,7 @@ async fn run_video_rtp_pump(
     let mut seen_idr = false;
     let mut last_dims: Option<(u32, u32)> = None;
     let mut last_encoder_key: Option<(String, bool, u32)> = None;
+    let mut last_sample_at: Option<Instant> = None;
     let mut last_quality_emit = Instant::now() - Duration::from_secs(10);
 
     loop {
@@ -1185,7 +1216,12 @@ async fn run_video_rtp_pump(
             sess.send_control_msg(&enc_msg).await;
         }
 
-        let frame_duration = Duration::from_millis((1000 / sample.fps.max(1)).clamp(16, 1000));
+        let now = Instant::now();
+        let default_duration = Duration::from_millis((1000 / sample.fps.max(1)).clamp(16, 1000));
+        let frame_duration = last_sample_at
+            .map(|prev| now.saturating_duration_since(prev).clamp(Duration::from_millis(16), Duration::from_secs(1)))
+            .unwrap_or(default_duration);
+        last_sample_at = Some(now);
         let rtp_sample = Sample {
             data: Bytes::from(sample.data),
             duration: frame_duration,
@@ -1719,6 +1755,7 @@ mod tests {
 
     struct LoopbackKvmDriver {
         has_hid: bool,
+        has_h264: bool,
         hid_log: Arc<StdMutex<Vec<KvmHidCommand>>>,
     }
 
@@ -1737,12 +1774,13 @@ mod tests {
 
         fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
             let has_hid = self.has_hid;
+            let has_h264 = self.has_h264;
             Box::pin(async move {
                 KvmProbeResult {
                     available: true,
                     backend: Some("mock_loopback".to_string()),
                     video_mjpeg: true,
-                    video_h264: true,
+                    video_h264: has_h264,
                     hid: has_hid,
                     msd: true,
                     msd_non_otg: false,
@@ -1860,6 +1898,7 @@ mod tests {
         let hid_log = Arc::new(StdMutex::new(Vec::new()));
         let driver = Arc::new(LoopbackKvmDriver {
             has_hid: true,
+            has_h264: true,
             hid_log: Arc::clone(&hid_log),
         });
         let kvm = Arc::new(KvmPlugin::from_driver(driver));
@@ -2194,5 +2233,107 @@ mod tests {
         assert!(!kvm.has_active_viewers(), "stopped session must release video viewer");
         let _ = browser_pc.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn composite_bridge_forwards_attach_kvm_plugin_and_advertises_webrtc_caps_within_limit() {
+        use crate::extension::{CompositeRemoteDesktopBridge, NoopEdgeExtension};
+
+        assert_eq!(DEFAULT_KVM_FPS, KVM_LIMIT_MAX_FPS);
+
+        // 1. Full KVM (H.264 + HID) wrapped in CompositeRemoteDesktopBridge advertises all
+        // canonical remote.desktop.* KVM WebRTC capabilities within MAX_AUTH_CAPABILITIES (32).
+        let dir = std::env::temp_dir().join(format!("kvm_rd_composite_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hid_log = Arc::new(StdMutex::new(Vec::new()));
+        let driver = Arc::new(LoopbackKvmDriver {
+            has_hid: true,
+            has_h264: true,
+            hid_log,
+        });
+        let kvm = Arc::new(KvmPlugin::from_driver(driver));
+        kvm.probe_capabilities().await;
+        kvm.video_controller()
+            .set_encoder_caps_for_test(FfmpegCapabilities {
+                ffmpeg_bin: None,
+                selected_h264: Some(KvmEncoderBackend::NativeV4l2m2m),
+                available_h264_encoders: vec![KvmEncoderBackend::NativeV4l2m2m],
+                vaapi_device: None,
+                v4l2_m2m_device: Some("/dev/video0".into()),
+                hw_mjpeg_decoders: Vec::new(),
+            });
+
+        let inner_bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(EdgeRemoteDesktopBridge::new(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+        ));
+        let composite =
+            CompositeRemoteDesktopBridge::new(inner_bridge, Arc::new(NoopEdgeExtension));
+        composite.attach_kvm_plugin(Arc::clone(&kvm));
+
+        let advertised = build_advertised_capabilities_with_kvm(&composite, Some(&kvm));
+        assert!(
+            advertised.len() <= MAX_AUTH_CAPABILITIES,
+            "advertised capability count {} exceeds {MAX_AUTH_CAPABILITIES}: {advertised:?}",
+            advertised.len()
+        );
+        for required in [
+            REMOTE_DESKTOP_SESSION_CAPABILITY,
+            REMOTE_DESKTOP_PLATFORM_LINUX,
+            REMOTE_DESKTOP_CAPTURE_KVM,
+            REMOTE_DESKTOP_ENCODER_H264,
+            REMOTE_DESKTOP_ADAPTER_INPUT,
+        ] {
+            assert!(
+                advertised.iter().any(|c| c == required),
+                "missing expected capability {required} in {advertised:?}"
+            );
+        }
+
+        // status_payload omits kvmTargetOs when ui_bridge cache is empty.
+        let sess = ActiveKvmSession::new(
+            "sess_kvm_meta".into(),
+            "req_kvm_meta".into(),
+            "A".repeat(43),
+            "view".into(),
+            0,
+            Vec::new(),
+            None,
+        );
+        let status = sess.status_payload(&kvm, Some("preparing"));
+        assert!(
+            status.get("kvmTargetOs").is_none(),
+            "expected kvmTargetOs omitted when uncached, got {status}"
+        );
+
+        // 2. Non-H.264 KVM host wrapped in CompositeRemoteDesktopBridge stays silent on RD KVM caps.
+        let mjpeg_dir =
+            std::env::temp_dir().join(format!("kvm_rd_composite_mjpeg_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&mjpeg_dir).unwrap();
+        let mjpeg_kvm = Arc::new(KvmPlugin::from_driver(Arc::new(LoopbackKvmDriver {
+            has_hid: true,
+            has_h264: false,
+            hid_log: Arc::new(StdMutex::new(Vec::new())),
+        })));
+        mjpeg_kvm
+            .video_controller()
+            .set_encoder_caps_for_test(FfmpegCapabilities::default());
+        mjpeg_kvm.probe_capabilities().await;
+        let inner_mjpeg: Arc<dyn RemoteDesktopBridge> = Arc::new(EdgeRemoteDesktopBridge::new(
+            test_cfg(&mjpeg_dir),
+            Arc::new(Mutex::new(test_cred())),
+        ));
+        let composite_mjpeg =
+            CompositeRemoteDesktopBridge::new(inner_mjpeg, Arc::new(NoopEdgeExtension));
+        composite_mjpeg.attach_kvm_plugin(Arc::clone(&mjpeg_kvm));
+        let mjpeg_caps =
+            build_advertised_capabilities_with_kvm(&composite_mjpeg, Some(&mjpeg_kvm));
+        assert!(
+            !mjpeg_caps.iter().any(|c| c == REMOTE_DESKTOP_CAPTURE_KVM),
+            "MJPEG-only KVM host must not advertise {REMOTE_DESKTOP_CAPTURE_KVM}: {mjpeg_caps:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&mjpeg_dir);
     }
 }
