@@ -122,9 +122,9 @@ function generateTestApnsKey(): string {
   return privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
 }
 
-function makeFakeHttp2Client(responses: Array<{ status: number; body?: string }>) {
+function makeFakeHttp2Client(responses: Array<{ status: number; body?: string; matchPushType?: string; minCallCount?: number }>) {
   const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
-  let idx = 0;
+  const used = new Set<number>();
 
   http2ConnectMock.mockImplementation((url: string) => {
     const client = new EventEmitter() as EventEmitter & {
@@ -143,8 +143,20 @@ function makeFakeHttp2Client(responses: Array<{ status: number; body?: string }>
       req.setEncoding = vi.fn();
       req.end = (raw?: string) => {
         const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        const callIndex = calls.length;
         calls.push({ url, headers, body: parsed });
-        const resp = responses[idx++] ?? { status: 200, body: '' };
+        const pushType = headers['apns-push-type'];
+        let chosenIdx = responses.findIndex((r, i) =>
+          !used.has(i)
+          && r.matchPushType !== undefined
+          && r.matchPushType === pushType
+          && callIndex >= (r.minCallCount ?? 0),
+        );
+        if (chosenIdx < 0) {
+          chosenIdx = responses.findIndex((r, i) => !used.has(i) && r.matchPushType === undefined);
+        }
+        const resp = chosenIdx >= 0 ? responses[chosenIdx]! : { status: 200, body: '' };
+        if (chosenIdx >= 0) used.add(chosenIdx);
         queueMicrotask(() => {
           req.emit('response', { ':status': resp.status });
           if (resp.body) req.emit('data', resp.body);
@@ -2993,7 +3005,7 @@ describe('Live Activity remote push & registration', () => {
       { status: 200 }, // 1. LA update w/ alert (iOS-only)
       { status: 200 }, // 2. LA update w/ alert (iOS + Android FCM + Android JPush)
       { status: 200 }, // 3. Regular iOS fallback when LA skips idle_no_update_token
-      { status: 500, body: '{"reason":"InternalServerError"}' }, // 4a. LA 500 failure
+      { status: 500, body: '{"reason":"InternalServerError"}', matchPushType: APNS_PUSH_TYPE_LIVE_ACTIVITY, minCallCount: 3 }, // 4a. LA 500 failure
       { status: 200 }, // 4b. Regular iOS fallback after LA failure
       { status: 200 }, // 5a. Silent LA update when attachAlert=false
       { status: 200 }, // 5b. Regular iOS fallback when LA attachAlert=false
@@ -3164,6 +3176,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 2 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -3172,8 +3185,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 2 }]);
+        }]);
       await dispatchPush({
         userId: 'user-fallback-la-error',
         serverId: 'srv-1',
@@ -3184,10 +3196,11 @@ describe('Live Activity remote push & registration', () => {
       }, env);
 
       expect(http2Calls).toHaveLength(5);
-      expect(http2Calls[3]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[3]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
-      expect(http2Calls[4]!.headers[':path']).toBe(`/3/device/${iosToken4}`);
-      expect(http2Calls[4]!.headers['apns-push-type']).toBe('alert');
+      const case4Calls = http2Calls.slice(3, 5);
+      const case4La = case4Calls.find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const case4Alert = case4Calls.find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((case4La.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(case4Alert.headers[':path']).toBe(`/3/device/${iosToken4}`);
 
       // Case 5: LA push with attachAlert=false (silent update) -> alertDelivered: false -> regular iOS sendApns fires as fallback
       mockDb.query
@@ -3200,6 +3213,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 3 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -3208,8 +3222,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 3 }]);
+        }]);
       await dispatchPush({
         userId: 'user-fallback-silent',
         serverId: 'srv-1',
@@ -3220,10 +3233,11 @@ describe('Live Activity remote push & registration', () => {
       }, env);
 
       expect(http2Calls).toHaveLength(7);
-      expect(http2Calls[5]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[5]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
-      expect(http2Calls[6]!.headers[':path']).toBe(`/3/device/${iosToken5}`);
-      expect(http2Calls[6]!.headers['apns-push-type']).toBe('alert');
+      const case5Calls = http2Calls.slice(5, 7);
+      const case5La = case5Calls.find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const case5Alert = case5Calls.find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((case5La.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(case5Alert.headers[':path']).toBe(`/3/device/${iosToken5}`);
 
       // Case 5c (P0 counterexample): Active snapshot + push_to_start only + attachAlert=false (blank title, meaningful body) ->
       //         ActivityKit start STILL sends its synthetic aps.alert, AND dispatchPush preserves regular iOS APNs fallback + badge_count!
@@ -3244,6 +3258,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 4 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -3252,8 +3267,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'push_to_start',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 4 }]);
+        }]);
       await dispatchPush({
         userId: 'user-fallback-synthetic-start',
         serverId: 'srv-1',
@@ -3264,14 +3278,15 @@ describe('Live Activity remote push & registration', () => {
       }, env);
 
       expect(http2Calls).toHaveLength(9);
-      expect(http2Calls[7]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      const syntheticStartAps = http2Calls[7]!.body.aps as { event?: string; alert?: { title?: string; body?: string } };
+      const case5cCalls = http2Calls.slice(7, 9);
+      const case5cLa = case5cCalls.find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const case5cAlert = case5cCalls.find((c) => c.headers['apns-push-type'] === 'alert')!;
+      const syntheticStartAps = case5cLa.body.aps as { event?: string; alert?: { title?: string; body?: string } };
       expect(syntheticStartAps.event).toBe('start');
       expect(syntheticStartAps.alert).toBeDefined();
       expect(syntheticStartAps.alert?.body).not.toBe('Task complete while another session running');
-      expect(http2Calls[8]!.headers[':path']).toBe(`/3/device/${iosToken6}`);
-      expect(http2Calls[8]!.headers['apns-push-type']).toBe('alert');
-      expect(http2Calls[8]!.body).toMatchObject({
+      expect(case5cAlert.headers[':path']).toBe(`/3/device/${iosToken6}`);
+      expect(case5cAlert.body).toMatchObject({
         aps: {
           alert: { body: 'Task complete while another session running' },
           badge: 4,
@@ -5802,6 +5817,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 1 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -5810,8 +5826,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 1 }]);
+        }]);
 
       await dispatchPush({
         userId: 'user-fg-preserve',
@@ -5833,14 +5848,14 @@ describe('Live Activity remote push & registration', () => {
       }, env);
 
       expect(http2Calls).toHaveLength(2);
-      expect(http2Calls[0]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[0]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
-      expect(http2Calls[1]!.headers['apns-push-type']).toBe('alert');
-      expect((http2Calls[1]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
-      expect((http2Calls[1]!.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
-      expect((http2Calls[1]!.body.aps as Record<string, unknown>)['mutable-content']).toBe(1);
-      expect(http2Calls[1]!.body.recommendedAnswer).toBe('Yes');
-      expect(typeof http2Calls[1]!.body.replyAuth).toBe('string');
+      const fgAskLa = http2Calls.slice(0, 2).find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const fgAskAlert = http2Calls.slice(0, 2).find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((fgAskLa.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect((fgAskAlert.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
+      expect((fgAskAlert.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+      expect((fgAskAlert.body.aps as Record<string, unknown>)['mutable-content']).toBe(1);
+      expect(fgAskAlert.body.recommendedAnswer).toBe('Yes');
+      expect(typeof fgAskAlert.body.replyAuth).toBe('string');
       expect(desktopSpy).not.toHaveBeenCalled();
 
       // 2. ask.question with preserveIosTokenPushOnMobileForeground: false (locked/background) -> silent LA update + interactive iOS APNs STILL sent
@@ -5854,6 +5869,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 2 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -5862,8 +5878,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 2 }]);
+        }]);
 
       await dispatchPush({
         userId: 'user-bg-ask-preserved',
@@ -5884,14 +5899,14 @@ describe('Live Activity remote push & registration', () => {
       }, env);
 
       expect(http2Calls).toHaveLength(4);
-      expect(http2Calls[2]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[2]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
-      expect(http2Calls[3]!.headers['apns-push-type']).toBe('alert');
-      expect((http2Calls[3]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
-      expect((http2Calls[3]!.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
-      expect((http2Calls[3]!.body.aps as Record<string, unknown>)['mutable-content']).toBe(1);
-      expect(http2Calls[3]!.body.recommendedAnswer).toBe('Yes');
-      expect(typeof http2Calls[3]!.body.replyAuth).toBe('string');
+      const bgAskLa = http2Calls.slice(2, 4).find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const bgAskAlert = http2Calls.slice(2, 4).find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((bgAskLa.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect((bgAskAlert.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
+      expect((bgAskAlert.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+      expect((bgAskAlert.body.aps as Record<string, unknown>)['mutable-content']).toBe(1);
+      expect(bgAskAlert.body.recommendedAnswer).toBe('Yes');
+      expect(typeof bgAskAlert.body.replyAuth).toBe('string');
 
       // 3. Non-ask.question (task_complete) with preserveIosTokenPushOnMobileForeground: false -> still suppresses duplicate regular iOS APNs
       mockDb.query
@@ -5947,6 +5962,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 3 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -5955,8 +5971,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 3 }]);
+        }]);
 
       await dispatchPush({
         userId: 'user-fg-task-preserve',
@@ -5973,13 +5988,14 @@ describe('Live Activity remote push & registration', () => {
       }, env);
 
       expect(http2Calls).toHaveLength(7);
-      expect(http2Calls[5]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[5]!.body.aps as Record<string, unknown>).alert).toEqual({
+      const fgTaskLa = http2Calls.slice(5, 7).find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const fgTaskAlert = http2Calls.slice(5, 7).find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((fgTaskLa.body.aps as Record<string, unknown>).alert).toEqual({
         title: 'Mac Studio · Brain',
         body: 'Task complete',
         sound: 'default',
       });
-      expect(http2Calls[6]!.headers['apns-push-type']).toBe('alert');
+      expect(fgTaskAlert.headers['apns-push-type']).toBe('alert');
     } finally {
       desktopSpy.mockRestore();
     }
@@ -6021,7 +6037,7 @@ describe('Live Activity remote push & registration', () => {
       { status: 200 }, // 2a. Reply-only ask.question: silent LA update
       { status: 200 }, // 2b. Reply-only ask.question: regular iOS APNs (IMCODES_ASK_QUESTION_REPLY)
       { status: 200 }, // 3.  push_to_start + iOS token: ONLY regular iOS APNs (IMCODES_ASK_QUESTION), NO LA start!
-      { status: 410, body: '{"reason":"Unregistered"}' }, // 3b-1. stale update token returns 410 (no push_to_start fallback!)
+      { status: 410, body: '{"reason":"Unregistered"}', matchPushType: APNS_PUSH_TYPE_LIVE_ACTIVITY, minCallCount: 4 }, // 3b-1. stale update token returns 410 (no push_to_start fallback!)
       { status: 200 }, // 3b-2. regular iOS APNs (IMCODES_ASK_QUESTION)
       { status: 200 }, // 4. LA-only user (0 regular iOS tokens): LA update w/ alert
       { status: 200 }, // 5. Android-only token + LA token: LA update w/ alert
@@ -6045,6 +6061,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 5 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -6053,8 +6070,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'zh-CN',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 5 }]);
+        }]);
 
       await dispatchPush({
         userId: 'user-relay-lock',
@@ -6106,6 +6122,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 6 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -6114,8 +6131,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 6 }]);
+        }]);
 
       await dispatchPush({
         userId: 'user-reply-only-lock',
@@ -6133,12 +6149,12 @@ describe('Live Activity remote push & registration', () => {
       }, centralEnv);
 
       expect(http2Calls).toHaveLength(3);
-      expect(http2Calls[1]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[1]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
-      expect(http2Calls[2]!.headers['apns-push-type']).toBe('alert');
-      expect((http2Calls[2]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION_REPLY);
-      expect((http2Calls[2]!.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
-      expect(typeof http2Calls[2]!.body.replyAuth).toBe('string');
+      const replyOnlyLa = http2Calls.slice(1, 3).find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const replyOnlyAlert = http2Calls.slice(1, 3).find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((replyOnlyLa.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect((replyOnlyAlert.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION_REPLY);
+      expect((replyOnlyAlert.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+      expect(typeof replyOnlyAlert.body.replyAuth).toBe('string');
 
       // 3. push_to_start-only LA token + regular iOS token on locked ask.question -> suppresses LA start, sends ONLY interactive iOS APNs
       listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
@@ -6158,6 +6174,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 7 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -6166,8 +6183,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'push_to_start',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 7 }]);
+        }]);
 
       await dispatchPush({
         userId: 'user-pts-ask-lock',
@@ -6203,6 +6219,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 8 }])
         .mockResolvedValueOnce([
           {
             user_status: 'active',
@@ -6222,8 +6239,7 @@ describe('Live Activity remote push & registration', () => {
             bundle_id: 'com.im.codes',
             locale: 'en',
           },
-        ])
-        .mockResolvedValueOnce([{ badge_count: 8 }]);
+        ]);
 
       await dispatchPush({
         userId: 'user-pts-410-ask-lock',
@@ -6243,15 +6259,15 @@ describe('Live Activity remote push & registration', () => {
       }, centralEnv);
 
       expect(http2Calls).toHaveLength(6);
-      expect(http2Calls[4]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[4]!.body.aps as Record<string, unknown>).event).toBe('update');
-      expect((http2Calls[4]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      const pts410La = http2Calls.slice(4, 6).find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const pts410Alert = http2Calls.slice(4, 6).find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((pts410La.body.aps as Record<string, unknown>).event).toBe('update');
+      expect((pts410La.body.aps as Record<string, unknown>).alert).toBeUndefined();
       expect(mockDb.execute).toHaveBeenCalledWith(
         'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2',
         ['user-pts-410-ask-lock', VALID_TOKEN_64],
       );
-      expect(http2Calls[5]!.headers['apns-push-type']).toBe('alert');
-      expect((http2Calls[5]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
+      expect((pts410Alert.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
 
       // 4. Live-Activity-only user (0 regular iOS tokens) still gets aps.alert on ask.question
       mockDb.query
@@ -6372,6 +6388,7 @@ describe('Live Activity remote push & registration', () => {
             notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
           },
         ])
+        .mockResolvedValueOnce([{ badge_count: 10 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -6380,8 +6397,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 10 }]);
+        }]);
 
       await dispatchPush({
         userId: 'user-jpush-no-apns',
@@ -6455,6 +6471,7 @@ describe('Live Activity remote push & registration', () => {
             notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
           },
         ])
+        .mockResolvedValueOnce([{ badge_count: 11 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -6463,8 +6480,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 11 }]);
+        }]);
 
       await dispatchPush({
         userId: 'user-fcm-no-apns',

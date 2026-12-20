@@ -23,6 +23,7 @@ import { loadUserAccess } from '../security/user-status.js';
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { SignJWT, importPKCS8 } from 'jose';
 import logger from '../util/logger.js';
+import { mapWithConcurrency } from '../util/concurrency.js';
 import {
   APNS_CATEGORY_ASK_QUESTION,
   APNS_CATEGORY_ASK_QUESTION_REPLY,
@@ -1330,6 +1331,7 @@ export async function dispatchPush(
   // (`attachAlert: false`, `suppressPushToStart: true`) and never suppress interactive APNs.
   const keepInteractiveIosPush = isAskQuestion && hasIosTokenPush;
   let suppressIosTokenPush = false;
+  let liveActivityPromise: Promise<{ dispatched: number; alertDelivered: boolean }> | null = null;
   if (wantsLiveActivity) {
     const tokenNotificationTypeLists = [effectiveGlobalTypes];
     const alertAllowed = mandatory || isPushTypeAllowedForUserAndTokens(
@@ -1338,7 +1340,16 @@ export async function dispatchPush(
       effectivePayload,
     );
     const laAttachAlert = alertAllowed && Boolean(effectivePayload.title?.trim()) && !keepInteractiveIosPush;
-    const laResult = await dispatchLiveActivityForPushEvent(
+    // Only await Live Activity before token delivery when its alert delivery can
+    // suppress the duplicate regular iOS banner. Interactive `ask.question`,
+    // mandatory, foreground-preserved, and silent LA updates must never block
+    // regular APNs behind a stalled Live Activity relay.
+    const canSuppressIosByLa =
+      !mandatory
+      && !keepInteractiveIosPush
+      && laAttachAlert
+      && !payload.preserveIosTokenPushOnMobileForeground;
+    const runLiveActivity = () => dispatchLiveActivityForPushEvent(
       db,
       env,
       {
@@ -1359,107 +1370,188 @@ export async function dispatchPush(
       logger.warn({ err, userId: effectivePayload.userId }, 'Live Activity push dispatch failed');
       return { dispatched: 0, alertDelivered: false };
     });
-    // Synthetic ActivityKit `start` alerts sent when attachAlert=false do not deliver the
-    // original event alert, so regular iOS APNs fallback must only be suppressed when an
-    // attention alert was actually requested and delivered (unless foreground mobile needs
-    // the full APNs payload + categoryIdentifier, or `ask.question` needs interactive APNs).
-    suppressIosTokenPush =
-      !mandatory
-      && !keepInteractiveIosPush
-      && laAttachAlert
-      && laResult?.alertDelivered === true
-      && !payload.preserveIosTokenPushOnMobileForeground;
+    if (canSuppressIosByLa) {
+      const laResult = await runLiveActivity();
+      suppressIosTokenPush = laResult?.alertDelivered === true;
+    } else {
+      liveActivityPromise = runLiveActivity();
+    }
   }
 
   const tokensToDispatch = suppressIosTokenPush
     ? matchingTokens.filter((t) => t.platform !== PUSH_PLATFORM_IOS)
     : matchingTokens;
 
-  // Atomically increment shared user badge_count ONLY for matching mobile push tokens (APNs/FCM/JPush)
-  // that will actually be dispatched. SSE-only clients and suppressed iOS banners (when Live Activity
-  // already delivered aps.alert) must not inflate badge_count or trigger spurious DB writes.
-  let badgeCount: number | undefined;
-  if (wantsTokenMobile && tokensToDispatch.length > 0) {
-    badgeCount = 1;
-    try {
-      const badgeRows = await db.query<{ badge_count: number }>(
-        'UPDATE users SET badge_count = badge_count + 1 WHERE id = $1 RETURNING badge_count',
-        [payload.userId],
-      );
-      if (badgeRows.length > 0) badgeCount = badgeRows[0].badge_count;
-    } catch (err) {
-      logger.warn({ err, userId: payload.userId }, 'Failed to increment badge_count — falling back to 1');
-    }
-    payload.badge = badgeCount;
-    effectivePayload = { ...effectivePayload, badge: badgeCount };
-  }
-
-  if (wantsStreamMobile) {
-    await taskHub.notifyPushStream(db, {
-      userId: effectivePayload.userId,
-      eventId,
-      title: effectivePayload.title,
-      body: effectivePayload.body,
-      ...(effectivePayload.type ? { notificationType: effectivePayload.type } : {}),
-      ...(badgeCount != null ? { badge: badgeCount } : {}),
-      ...(effectivePayload.data ? { data: effectivePayload.data } : {}),
-      ts: Date.now(),
-    }).catch((err) => {
-      logger.warn({ err, userId: effectivePayload.userId }, 'SSE pushStream notification emit failed');
-    });
-  }
-
-  if (!wantsTokenMobile || tokensToDispatch.length === 0) return;
-
-  for (const { token, platform } of tokensToDispatch) {
-    try {
-      if (relayUrl) {
-        // Self-hosted: relay through central server
-        await relayPush(relayUrl, token, platform, effectivePayload, relayClientSecret);
-      } else if (platform === PUSH_PLATFORM_IOS && hasApns) {
-        await sendApns(token, effectivePayload, env);
-      } else if (platform === PUSH_PLATFORM_IOS && iosRelayUrl) {
-        // Android credentials are configured locally without APNs credentials: relay
-        // interactive ask.question iOS pushes through the same relay Live Activity uses
-        // while keeping Android delivery local.
-        await relayPush(iosRelayUrl, token, platform, effectivePayload, relayClientSecret);
-      } else if (platform === PUSH_PLATFORM_ANDROID_FCM && hasFcm) {
-        await sendFcm(token, effectivePayload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
-      } else if (platform === PUSH_PLATFORM_ANDROID_JPUSH && hasJpush) {
-        await sendJpush(token, effectivePayload, env.JPUSH_APP_KEY!, env.JPUSH_MASTER_SECRET!);
+  try {
+    // Atomically increment shared user badge_count ONLY for matching mobile push tokens (APNs/FCM/JPush)
+    // that will actually be dispatched. SSE-only clients and suppressed iOS banners (when Live Activity
+    // already delivered aps.alert) must not inflate badge_count or trigger spurious DB writes.
+    let badgeCount: number | undefined;
+    if (wantsTokenMobile && tokensToDispatch.length > 0) {
+      badgeCount = 1;
+      try {
+        const badgeRows = await db.query<{ badge_count: number }>(
+          'UPDATE users SET badge_count = badge_count + 1 WHERE id = $1 RETURNING badge_count',
+          [payload.userId],
+        );
+        if (badgeRows.length > 0) badgeCount = badgeRows[0].badge_count;
+      } catch (err) {
+        logger.warn({ err, userId: payload.userId }, 'Failed to increment badge_count — falling back to 1');
       }
-    } catch (err) {
-      logger.warn({ token: token.slice(0, 10) + '...', platform, err: err instanceof Error ? err.message : err }, 'Push dispatch failed');
-      if (err instanceof PushError && err.unregistered) {
-        await db.execute('DELETE FROM push_tokens WHERE token = $1', [token]).catch(() => {});
-      }
+      payload.badge = badgeCount;
+      effectivePayload = { ...effectivePayload, badge: badgeCount };
+    }
+
+    if (wantsStreamMobile) {
+      await taskHub.notifyPushStream(db, {
+        userId: effectivePayload.userId,
+        eventId,
+        title: effectivePayload.title,
+        body: effectivePayload.body,
+        ...(effectivePayload.type ? { notificationType: effectivePayload.type } : {}),
+        ...(badgeCount != null ? { badge: badgeCount } : {}),
+        ...(effectivePayload.data ? { data: effectivePayload.data } : {}),
+        ts: Date.now(),
+      }).catch((err) => {
+        logger.warn({ err, userId: effectivePayload.userId }, 'SSE pushStream notification emit failed');
+      });
+    }
+
+    if (!wantsTokenMobile || tokensToDispatch.length === 0) return;
+
+    await mapWithConcurrency(
+      tokensToDispatch,
+      PUSH_TOKEN_DISPATCH_CONCURRENCY,
+      async ({ token, platform }) => {
+        try {
+          if (relayUrl) {
+            // Self-hosted: relay through central server
+            await relayPush(relayUrl, token, platform, effectivePayload, relayClientSecret);
+          } else if (platform === PUSH_PLATFORM_IOS && hasApns) {
+            await sendApns(token, effectivePayload, env);
+          } else if (platform === PUSH_PLATFORM_IOS && iosRelayUrl) {
+            // Android credentials are configured locally without APNs credentials: relay
+            // interactive ask.question iOS pushes through the same relay Live Activity uses
+            // while keeping Android delivery local.
+            await relayPush(iosRelayUrl, token, platform, effectivePayload, relayClientSecret);
+          } else if (platform === PUSH_PLATFORM_ANDROID_FCM && hasFcm) {
+            await sendFcm(token, effectivePayload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
+          } else if (platform === PUSH_PLATFORM_ANDROID_JPUSH && hasJpush) {
+            await sendJpush(token, effectivePayload, env.JPUSH_APP_KEY!, env.JPUSH_MASTER_SECRET!);
+          }
+        } catch (err) {
+          logger.warn({ token: token.slice(0, 10) + '...', platform, err: err instanceof Error ? err.message : err }, 'Push dispatch failed');
+          if (err instanceof PushError && err.unregistered) {
+            await db.execute('DELETE FROM push_tokens WHERE token = $1', [token]).catch(() => {});
+          }
+        }
+      },
+    );
+  } finally {
+    if (liveActivityPromise) {
+      await Promise.allSettled([liveActivityPromise]);
     }
   }
+}
+
+const PUSH_RELAY_ATTEMPT_TIMEOUT_MS = 10_000;
+const PUSH_RELAY_MAX_ATTEMPTS = 3;
+const PUSH_RELAY_LIVE_ACTIVITY_MAX_ATTEMPTS = 2;
+const PUSH_RELAY_DEFAULT_BACKOFF_MS = [500, 1_500] as const;
+const PUSH_TOKEN_DISPATCH_CONCURRENCY = 6;
+const PUSH_RELAY_RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+const PUSH_RELAY_RETRYABLE_ERROR_CODES = new Set([
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+]);
+
+let pushRelayAttemptTimeoutMsOverride: number | null = null;
+let pushRelayBackoffMsOverride: readonly number[] | null = null;
+
+export function setPushRelayConfigForTesting(
+  opts: { attemptTimeoutMs?: number; backoffMs?: readonly number[] } | null,
+): void {
+  pushRelayAttemptTimeoutMsOverride = opts?.attemptTimeoutMs ?? null;
+  pushRelayBackoffMsOverride = opts?.backoffMs ?? null;
+}
+
+function isRetryablePushRelayError(err: unknown): boolean {
+  if (err instanceof PushError) return false;
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { name?: unknown; code?: unknown; cause?: unknown };
+  if (record.name === 'AbortError' || record.name === 'TimeoutError') return true;
+  if (typeof record.code === 'string' && PUSH_RELAY_RETRYABLE_ERROR_CODES.has(record.code)) return true;
+  if (record.cause && typeof record.cause === 'object') {
+    const cause = record.cause as { name?: unknown; code?: unknown };
+    if (cause.name === 'AbortError' || cause.name === 'TimeoutError') return true;
+    if (typeof cause.code === 'string' && PUSH_RELAY_RETRYABLE_ERROR_CODES.has(cause.code)) return true;
+  }
+  return err instanceof TypeError;
+}
+
+async function waitPushRelayBackoff(retryIndex: number): Promise<void> {
+  const schedule = pushRelayBackoffMsOverride ?? PUSH_RELAY_DEFAULT_BACKOFF_MS;
+  const delayMs = schedule[Math.min(retryIndex, schedule.length - 1)] ?? 0;
+  if (delayMs <= 0) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, delayMs);
+    timer.unref?.();
+  });
 }
 
 async function postToPushRelay(
   relayBaseUrl: string,
   body: Record<string, unknown>,
   relaySecret?: string,
+  options?: { maxAttempts?: number },
 ): Promise<void> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? PUSH_RELAY_MAX_ATTEMPTS);
+  const timeoutMs = pushRelayAttemptTimeoutMsOverride ?? PUSH_RELAY_ATTEMPT_TIMEOUT_MS;
   const normalizedBase = relayBaseUrl.replace(/\/+$/, '');
-  const init: RequestInit = {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10_000),
-  };
-  if (relaySecret) {
-    headers.Authorization = `Bearer ${relaySecret}`;
-    init.redirect = 'error';
-  }
-  const res = await fetch(`${normalizedBase}/api/push/relay`, init);
+  const serializedBody = JSON.stringify(body);
+  const url = `${normalizedBase}/api/push/relay`;
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    const unregistered = res.status === 410;
-    throw new PushError(`Relay ${res.status}: ${text}`, unregistered);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const init: RequestInit = {
+      method: 'POST',
+      headers,
+      body: serializedBody,
+      signal: AbortSignal.timeout(timeoutMs),
+    };
+    if (relaySecret) {
+      headers.Authorization = `Bearer ${relaySecret}`;
+      init.redirect = 'error';
+    }
+    try {
+      const res = await fetch(url, init);
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        const unregistered = res.status === 410;
+        const err = new PushError(`Relay ${res.status}: ${text}`, unregistered);
+        if (PUSH_RELAY_RETRYABLE_STATUSES.has(res.status) && attempt < maxAttempts) {
+          await waitPushRelayBackoff(attempt - 1);
+          continue;
+        }
+        throw err;
+      }
+      return;
+    } catch (err) {
+      if (err instanceof PushError) throw err;
+      if (isRetryablePushRelayError(err) && attempt < maxAttempts) {
+        await waitPushRelayBackoff(attempt - 1);
+        continue;
+      }
+      throw err;
+    }
   }
 }
 
@@ -1484,6 +1576,7 @@ async function relayPush(
       ...(payload.mandatory ? { mandatory: true } : {}),
     },
     relaySecret,
+    { maxAttempts: PUSH_RELAY_MAX_ATTEMPTS },
   );
 }
 
@@ -1504,6 +1597,7 @@ export async function relayLiveActivityPush(
       liveActivityPayload,
     },
     relaySecret,
+    { maxAttempts: PUSH_RELAY_LIVE_ACTIVITY_MAX_ATTEMPTS },
   );
 }
 
