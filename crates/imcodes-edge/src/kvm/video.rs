@@ -1,11 +1,10 @@
 use super::driver::{KvmCapturedFrame, KvmDriver};
 use super::encoder::{
-    compute_encoder_plan, probe_ffmpeg_capabilities, probe_host_system_ffmpeg_cached,
-    read_mem_available_mib, AnnexBAccessUnit, AnnexBAccessUnitParser, DeviceProbeEnv,
-    EncoderOutputEvent, EncoderPlan, EncoderProgressState, FfmpegCapabilities, HostProfile,
-    KvmEncoderBackend, KvmEncoderOptions, KvmFrameMimeType, KvmH264EncoderProcess, KvmVideoCodec,
-    OverloadDecision, OverloadMonitor, MAX_IN_FLIGHT_ENCODE_FRAMES,
-    SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+    compute_encoder_plan, probe_host_system_ffmpeg_cached_with_env, read_mem_available_mib,
+    AnnexBAccessUnit, AnnexBAccessUnitParser, DeviceProbeEnv, EncoderOutputEvent, EncoderPlan,
+    EncoderProgressState, FfmpegCapabilities, HostProfile, KvmEncoderBackend, KvmEncoderOptions,
+    KvmFrameMimeType, KvmH264EncoderProcess, KvmVideoCodec, OverloadDecision, OverloadMonitor,
+    MAX_IN_FLIGHT_ENCODE_FRAMES, SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
 };
 use super::{
     is_non_empty_bounded_utf16, KvmError, KVM_CAPABILITY_VIDEO_H264, KVM_ERROR_AUTH_FAILED,
@@ -68,6 +67,7 @@ pub(crate) enum EncoderAdmissionDecision {
 pub(crate) fn evaluate_encoder_admission(
     in_flight_count: usize,
     max_recommended_in_flight: Option<usize>,
+    has_emitted_au: bool,
     stall_elapsed: Option<Duration>,
     stall_limit: Duration,
 ) -> EncoderAdmissionDecision {
@@ -81,7 +81,14 @@ pub(crate) fn evaluate_encoder_admission(
         return EncoderAdmissionDecision::Feed;
     }
     if in_flight_count >= MAX_IN_FLIGHT_ENCODE_FRAMES {
-        return EncoderAdmissionDecision::TripStall;
+        // Preserve the fast 16-frame swallow watchdog before the first AU; once AUs are
+        // actively flowing within stall_limit, coalesce the latest frame instead of
+        // prematurely tripping H.264 back to MJPEG.
+        return if has_emitted_au {
+            EncoderAdmissionDecision::DeferForBackpressure
+        } else {
+            EncoderAdmissionDecision::TripStall
+        };
     }
     EncoderAdmissionDecision::Feed
 }
@@ -91,10 +98,9 @@ pub(crate) fn should_restart_session_on_viewer_start(
     requested_plan: &EncoderPlan,
     new_plan: &EncoderPlan,
     viewer_requested_codec: Option<KvmVideoCodec>,
-    is_existing_viewer: bool,
 ) -> bool {
     if circuit_broken_to_mjpeg && new_plan.codec == KvmVideoCodec::H264 {
-        is_existing_viewer && viewer_requested_codec == Some(KvmVideoCodec::H264)
+        viewer_requested_codec == Some(KvmVideoCodec::H264)
     } else {
         requested_plan != new_plan
     }
@@ -776,12 +782,22 @@ impl KvmVideoController {
         if self.is_h264_probed() {
             return self.cached_h264_available();
         }
-        let caps = if self.encoder_opts.ffmpeg_path.is_none() {
-            probe_host_system_ffmpeg_cached(&self.encoder_opts).await
+        let env = if self.encoder_opts.ffmpeg_path.is_none() {
+            DeviceProbeEnv::probe_host()
         } else {
-            let env = self.probe_env.read().map(|e| e.clone()).unwrap_or_default();
-            probe_ffmpeg_capabilities(&self.encoder_opts, &env).await
+            self.probe_env.read().map(|e| e.clone()).unwrap_or_default()
         };
+        let negative_cooldown = self
+            .negative_reprobe_cooldown
+            .read()
+            .map(|d| *d)
+            .unwrap_or(SYSTEM_PROBE_NEGATIVE_CACHE_TTL);
+        let caps = probe_host_system_ffmpeg_cached_with_env(
+            &self.encoder_opts,
+            env,
+            negative_cooldown,
+        )
+        .await;
         let available = caps.is_h264_available();
         if let Ok(mut guard) = self.encoder_caps.write() {
             *guard = caps;
@@ -1182,7 +1198,6 @@ impl KvmVideoController {
             .get("webrtcOnly")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let is_existing_viewer = st.viewers.contains_key(&viewer_id);
         st.viewers.insert(
             viewer_id,
             ViewerSubscription {
@@ -1218,7 +1233,6 @@ impl KvmVideoController {
                 &rt.requested_plan,
                 &plan,
                 requested_codec,
-                is_existing_viewer,
             )
         });
         if need_restart {
@@ -2075,6 +2089,7 @@ impl FrameEmitter {
                 match evaluate_encoder_admission(
                     proc.in_flight_count(),
                     proc.max_recommended_in_flight(),
+                    proc.has_emitted_au(),
                     proc.stall_elapsed(),
                     stall_limit,
                 ) {

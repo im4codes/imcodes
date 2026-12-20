@@ -9,7 +9,7 @@ use super::{
     KVM_PERFORMANCE_TIER_STANDARD, KVM_VIDEO_CODEC_AUTO, KVM_VIDEO_CODEC_H264,
     KVM_VIDEO_CODEC_MJPEG,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -874,11 +874,6 @@ pub(crate) async fn probe_ffmpeg_capabilities_with_native_result(
         available_h264_encoders.push(KvmEncoderBackend::NativeV4l2m2m);
     }
 
-    let vaapi_device = env
-        .vaapi_render_nodes
-        .first()
-        .map(|p| p.to_string_lossy().to_string());
-
     if v4l2_m2m_device.is_some() {
         let selected_h264 = available_h264_encoders.first().copied();
         eprintln!(
@@ -891,11 +886,16 @@ pub(crate) async fn probe_ffmpeg_capabilities_with_native_result(
             ffmpeg_bin: None,
             selected_h264,
             available_h264_encoders,
-            vaapi_device,
+            vaapi_device: None,
             v4l2_m2m_device,
             hw_mjpeg_decoders: Vec::new(),
         };
     }
+
+    let vaapi_device = env
+        .vaapi_render_nodes
+        .first()
+        .map(|p| p.to_string_lossy().to_string());
 
     let Some(ffmpeg_bin) = resolve_ffmpeg_executable(opts.ffmpeg_path.as_deref()) else {
         let selected_h264 = available_h264_encoders.first().copied();
@@ -1030,50 +1030,126 @@ pub(crate) async fn probe_ffmpeg_capabilities_with_native_result(
 
 pub(crate) const SYSTEM_PROBE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
-pub(crate) fn system_probe_cache_ttl(caps: &FfmpegCapabilities) -> Duration {
-    if caps.is_h264_available() {
-        SYSTEM_PROBE_CACHE_TTL
-    } else {
-        SYSTEM_PROBE_NEGATIVE_CACHE_TTL
+#[derive(Debug, Default)]
+pub(crate) struct HostSystemProbeCache {
+    pub(crate) native: Option<(Instant, FfmpegCapabilities)>,
+    pub(crate) default_entry: Option<(Instant, FfmpegCapabilities)>,
+    pub(crate) by_ffmpeg_path: HashMap<String, (Instant, FfmpegCapabilities)>,
+}
+
+fn cache_entry_for_path<'a>(
+    cache: &'a HostSystemProbeCache,
+    ffmpeg_path: Option<&str>,
+) -> Option<&'a (Instant, FfmpegCapabilities)> {
+    match ffmpeg_path {
+        Some(path) => cache.by_ffmpeg_path.get(path),
+        None => cache.default_entry.as_ref(),
     }
 }
 
-pub(crate) async fn probe_system_ffmpeg_cached_with<F, Fut>(
-    cache: &Mutex<Option<(Instant, FfmpegCapabilities)>>,
-    active_hw_sessions: usize,
+fn set_cache_entry_for_path(
+    cache: &mut HostSystemProbeCache,
+    ffmpeg_path: Option<&str>,
+    entry: (Instant, FfmpegCapabilities),
+) {
+    match ffmpeg_path {
+        Some(path) => {
+            cache.by_ffmpeg_path.insert(path.to_string(), entry);
+        }
+        None => {
+            cache.default_entry = Some(entry);
+        }
+    }
+}
+
+pub(crate) fn effective_probe_cache_ttl(
+    caps: &FfmpegCapabilities,
+    negative_ttl: Duration,
+) -> Duration {
+    if caps.is_h264_available() {
+        SYSTEM_PROBE_CACHE_TTL
+    } else {
+        negative_ttl
+    }
+}
+
+pub(crate) fn system_probe_cache_ttl(caps: &FfmpegCapabilities) -> Duration {
+    effective_probe_cache_ttl(caps, SYSTEM_PROBE_NEGATIVE_CACHE_TTL)
+}
+
+pub(crate) async fn probe_system_ffmpeg_cached_with<G, F, Fut>(
+    cache: &Mutex<HostSystemProbeCache>,
+    ffmpeg_path: Option<&str>,
+    negative_ttl: Duration,
+    active_hw_sessions: G,
     probe_fn: F,
 ) -> FfmpegCapabilities
 where
+    G: Fn() -> usize,
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = FfmpegCapabilities>,
 {
     let mut guard = cache.lock().await;
-    if let Some((probed_at, ref caps)) = *guard {
-        if caps.is_h264_available() && active_hw_sessions > 0 {
-            return caps.clone();
+    // Always read active hardware session count inside the cache lock (never a pre-lock snapshot).
+    if active_hw_sessions() > 0 {
+        if let Some((_, ref native_caps)) = guard.native {
+            return native_caps.clone();
         }
-        if probed_at.elapsed() < system_probe_cache_ttl(caps) {
-            return caps.clone();
+        if let Some((_, ref slot_caps)) = cache_entry_for_path(&guard, ffmpeg_path) {
+            if slot_caps.is_h264_available() {
+                return slot_caps.clone();
+            }
+        }
+    }
+    // A fresh NativeV4l2m2m positive result short-circuits every caller regardless of ffmpeg_path.
+    if let Some((probed_at, ref native_caps)) = guard.native {
+        if probed_at.elapsed() < SYSTEM_PROBE_CACHE_TTL {
+            return native_caps.clone();
+        }
+    }
+    if let Some((probed_at, ref slot_caps)) = cache_entry_for_path(&guard, ffmpeg_path) {
+        if probed_at.elapsed() < effective_probe_cache_ttl(slot_caps, negative_ttl) {
+            return slot_caps.clone();
         }
     }
     let caps = probe_fn().await;
-    *guard = Some((Instant::now(), caps.clone()));
+    let now = Instant::now();
+    if caps.selected_h264 == Some(KvmEncoderBackend::NativeV4l2m2m) {
+        guard.native = Some((now, caps.clone()));
+        set_cache_entry_for_path(&mut guard, ffmpeg_path, (now, caps.clone()));
+        return caps;
+    }
+    // Re-check inside lock after awaiting the probe so a concurrently started native session
+    // cannot have its cached native capability overwritten by an EBUSY fallback result.
+    if active_hw_sessions() > 0 {
+        if let Some((_, ref native_caps)) = guard.native {
+            return native_caps.clone();
+        }
+    }
+    set_cache_entry_for_path(&mut guard, ffmpeg_path, (now, caps.clone()));
     caps
 }
 
-pub async fn probe_host_system_ffmpeg_cached(opts: &KvmEncoderOptions) -> FfmpegCapabilities {
-    if opts.ffmpeg_path.is_some() {
-        let env = DeviceProbeEnv::probe_host();
-        return probe_ffmpeg_capabilities(opts, &env).await;
-    }
-    static CACHE: OnceLock<Mutex<Option<(Instant, FfmpegCapabilities)>>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-    let active_hw_sessions = ACTIVE_HW_H264_SESSIONS.load(Ordering::Acquire);
-    probe_system_ffmpeg_cached_with(lock, active_hw_sessions, || async {
-        let env = DeviceProbeEnv::probe_host();
-        probe_ffmpeg_capabilities(opts, &env).await
-    })
+pub(crate) async fn probe_host_system_ffmpeg_cached_with_env(
+    opts: &KvmEncoderOptions,
+    env: DeviceProbeEnv,
+    negative_ttl: Duration,
+) -> FfmpegCapabilities {
+    static CACHE: OnceLock<Mutex<HostSystemProbeCache>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(HostSystemProbeCache::default()));
+    probe_system_ffmpeg_cached_with(
+        lock,
+        opts.ffmpeg_path.as_deref(),
+        negative_ttl,
+        || ACTIVE_HW_H264_SESSIONS.load(Ordering::Acquire),
+        || probe_ffmpeg_capabilities(opts, &env),
+    )
     .await
+}
+
+pub async fn probe_host_system_ffmpeg_cached(opts: &KvmEncoderOptions) -> FfmpegCapabilities {
+    let env = DeviceProbeEnv::probe_host();
+    probe_host_system_ffmpeg_cached_with_env(opts, env, SYSTEM_PROBE_NEGATIVE_CACHE_TTL).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
