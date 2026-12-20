@@ -681,10 +681,11 @@ describe('WsBridge cross-device ask.question resolution sync', () => {
       }),
     ]);
 
-    // 2. mismatch and no_pending outcomes MUST NOT broadcast ASK_ANSWER_RESOLVED_MSG.
-    for (const [cid, tid, outcome] of [
-      ['cmd-cancel-mismatch', 'toolu_stale', ASK_CANCEL_OUTCOMES.MISMATCH],
-      ['cmd-cancel-none', 'toolu_gone', ASK_CANCEL_OUTCOMES.NO_PENDING],
+    // 2. mismatch, no_pending, and failed/unconfirmed outcomes MUST NOT broadcast ASK_ANSWER_RESOLVED_MSG.
+    for (const [cid, tid, status, outcome] of [
+      ['cmd-cancel-mismatch', 'toolu_stale', 'accepted', ASK_CANCEL_OUTCOMES.MISMATCH],
+      ['cmd-cancel-none', 'toolu_gone', 'accepted', ASK_CANCEL_OUTCOMES.NO_PENDING],
+      ['cmd-cancel-timeout', 'toolu_unconfirmed', 'error', ASK_CANCEL_OUTCOMES.FAILED],
     ] as const) {
       deviceA.emit('message', JSON.stringify({
         type: ASK_CANCEL_COMMAND,
@@ -697,7 +698,7 @@ describe('WsBridge cross-device ask.question resolution sync', () => {
         type: 'command.ack',
         commandId: cid,
         session: 'deck_main_brain',
-        status: 'accepted',
+        status,
         [ASK_CANCEL_OUTCOME_FIELD]: outcome,
         askToolUseId: tid,
       }));

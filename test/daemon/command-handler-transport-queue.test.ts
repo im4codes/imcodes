@@ -1961,6 +1961,97 @@ describe('handleWebCommand transport queue behavior', () => {
       })]);
     });
 
+    it('shares canonical ownership when eventId-only ask.answer claims first and toolUseId ask.cancel arrives second', async () => {
+      const answerPendingQuestion = vi.fn(() => true);
+      getProviderMock.mockReturnValue({ id: 'mock-provider', answerPendingQuestion });
+      const cancelPendingAskQuestion = vi.fn(async () => ASK_CANCEL_OUTCOMES.CANCELLED);
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: vi.fn(() => 'sent'),
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion,
+      });
+
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_alias_1',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'toolu_alias_1',
+            questions: [{ question: 'Alias race?' }],
+          },
+        });
+      }
+
+      // 1. Answer arrives first by eventId only.
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        eventId: 'evt_alias_1',
+        answer: 'Chosen',
+        commandId: 'cmd-ans-evt-first',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-ans-evt-first')).toEqual([expect.objectContaining({ status: 'accepted' })]);
+
+      // 2. Cancel arrives second by toolUseId for the same question -> MUST NOT cancel!
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_alias_1',
+        commandId: 'cmd-cancel-tid-second',
+      }, serverLink as any);
+      await flushAsync();
+      expect(cancelPendingAskQuestion).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-tid-second')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+    });
+
+    it('emits unconfirmed error ack (never CANCELLED) when ask.cancel stop confirmation rejects or times out', async () => {
+      const cancelPendingAskQuestion = vi.fn(async (target: { onClaimed?: (k: string) => void }) => {
+        target.onClaimed?.('toolu_timeout_1');
+        throw new Error('Provider stop timed out; queued work retained');
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: vi.fn(() => 'sent'),
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion,
+      });
+
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_timeout_1',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'toolu_timeout_1',
+            questions: [{ question: 'Timeout?' }],
+          },
+        });
+      }
+
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_timeout_1',
+        eventId: 'evt_timeout_1',
+        commandId: 'cmd-cancel-timeout',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(ackCalls('cmd-cancel-timeout')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.FAILED,
+        askToolUseId: 'toolu_timeout_1',
+        askQuestionEventId: 'evt_timeout_1',
+      })]);
+    });
+
     it('keeps the legacy fire-and-forget behaviour (no ack) for a browser that sends no commandId', async () => {
       const answerPendingQuestion = vi.fn(() => true);
       getProviderMock.mockReturnValue({ id: 'mock-provider', answerPendingQuestion });

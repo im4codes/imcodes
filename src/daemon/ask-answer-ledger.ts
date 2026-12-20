@@ -228,9 +228,59 @@ export class AskAnswerLedger {
     return this.latestQuestionBindingBySession.get(sessionName.trim());
   }
 
+  private getMatchingNonConflictingBinding(
+    sessionName: string,
+    toolUseId?: string,
+    eventId?: string,
+  ): LatestQuestionBinding | undefined {
+    const binding = this.latestQuestionBindingBySession.get(sessionName.trim());
+    if (!binding) return undefined;
+    const tidMatches = Boolean(toolUseId && binding.toolUseId === toolUseId);
+    const eidMatches = Boolean(eventId && binding.eventId === eventId);
+    if (!tidMatches && !eidMatches) return undefined;
+    if (tidMatches && eventId && binding.eventId && binding.eventId !== eventId) return undefined;
+    if (eidMatches && toolUseId && binding.toolUseId && binding.toolUseId !== toolUseId) return undefined;
+    return binding;
+  }
+
+  /**
+   * Resolve any incoming `(toolUseId, eventId)` pair to the canonical question key
+   * recorded by the latest matching non-conflicting binding so `event:<id>` and
+   * `<toolUseId>` share one ownership slot across answer/cancel claims and checks.
+   */
+  resolveCanonicalQuestionKey(sessionName: string, toolUseId?: string, eventId?: string): string | undefined {
+    const trimmedToolUseId = typeof toolUseId === 'string' && toolUseId.trim() ? toolUseId.trim() : undefined;
+    const trimmedEventId = typeof eventId === 'string' && eventId.trim() ? eventId.trim() : undefined;
+    const fallbackKey = AskAnswerLedger.resolveQuestionKey(trimmedToolUseId, trimmedEventId);
+    const binding = this.getMatchingNonConflictingBinding(sessionName, trimmedToolUseId, trimmedEventId);
+    return binding ? binding.key : fallbackKey;
+  }
+
+  private getQuestionAliasKeys(sessionName: string, toolUseId?: string, eventId?: string): string[] {
+    const trimmedToolUseId = typeof toolUseId === 'string' && toolUseId.trim() ? toolUseId.trim() : undefined;
+    const trimmedEventId = typeof eventId === 'string' && eventId.trim() ? eventId.trim() : undefined;
+    const keys = new Set<string>();
+    const direct = AskAnswerLedger.resolveQuestionKey(trimmedToolUseId, trimmedEventId);
+    if (direct) keys.add(direct);
+    if (trimmedToolUseId) keys.add(trimmedToolUseId);
+    if (trimmedEventId) keys.add(`event:${trimmedEventId}`);
+    const binding = this.getMatchingNonConflictingBinding(sessionName, trimmedToolUseId, trimmedEventId);
+    if (binding) {
+      keys.add(binding.key);
+      if (binding.toolUseId) keys.add(binding.toolUseId);
+      if (binding.eventId) keys.add(`event:${binding.eventId}`);
+    }
+    return [...keys];
+  }
+
   hasAnswerClaim(sessionName: string, toolUseId: string): boolean {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
     return Boolean(this.answered.has(key) || this.answeredByToolResult.has(key) || this.asyncQuestions.get(key)?.answered);
+  }
+
+  hasAnswerClaimForTarget(sessionName: string, toolUseId?: string, eventId?: string): boolean {
+    return this.getQuestionAliasKeys(sessionName, toolUseId, eventId)
+      .some((alias) => this.hasAnswerClaim(sessionName, alias));
   }
 
   markQuestionCancelled(sessionName: string, toolUseId: string): void {
@@ -242,8 +292,25 @@ export class AskAnswerLedger {
     AskAnswerLedger.addBoundedKey(this.cancelledQuestions, key);
   }
 
+  markQuestionCancelledForTarget(
+    sessionName: string,
+    toolUseId?: string,
+    eventId?: string,
+    claimedKey?: string,
+  ): void {
+    if (claimedKey) this.markQuestionCancelled(sessionName, claimedKey);
+    for (const alias of this.getQuestionAliasKeys(sessionName, toolUseId, eventId)) {
+      this.markQuestionCancelled(sessionName, alias);
+    }
+  }
+
   isQuestionCancelled(sessionName: string, toolUseId: string): boolean {
     return this.cancelledQuestions.has(AskAnswerLedger.questionKey(sessionName, toolUseId));
+  }
+
+  isQuestionCancelledForTarget(sessionName: string, toolUseId?: string, eventId?: string): boolean {
+    return this.getQuestionAliasKeys(sessionName, toolUseId, eventId)
+      .some((alias) => this.isQuestionCancelled(sessionName, alias));
   }
 
   /** Whether a live non-async blocking question was surfaced in the current daemon process. */

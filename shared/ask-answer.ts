@@ -19,6 +19,7 @@ export const ASK_CANCEL_OUTCOMES = {
   CANCELLED: 'cancelled',
   NO_PENDING: 'no_pending',
   MISMATCH: 'mismatch',
+  FAILED: 'failed',
 } as const;
 
 export type AskCancelOutcome = typeof ASK_CANCEL_OUTCOMES[keyof typeof ASK_CANCEL_OUTCOMES];

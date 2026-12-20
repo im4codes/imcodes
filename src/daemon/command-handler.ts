@@ -10815,7 +10815,9 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   const commandId = typeof cmd.commandId === 'string' && cmd.commandId.trim() ? cmd.commandId.trim() : undefined;
   const toolUseId = typeof cmd.toolUseId === 'string' && cmd.toolUseId.trim() ? cmd.toolUseId.trim() : undefined;
   const eventId = typeof cmd.eventId === 'string' && cmd.eventId.trim() ? cmd.eventId.trim() : undefined;
-  const ledgerQuestionId = AskAnswerLedger.resolveQuestionKey(toolUseId, eventId);
+  const ledgerQuestionId = sessionName
+    ? askAnswerLedger.resolveCanonicalQuestionKey(sessionName, toolUseId, eventId)
+    : AskAnswerLedger.resolveQuestionKey(toolUseId, eventId);
   const requireToolUseId = cmd.requireToolUseId === true;
   const ackSession = sessionName ?? '';
 
@@ -10892,11 +10894,7 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
         const isTransportSession = record?.runtimeType === 'transport'
           || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
         let asyncPrompt = askAnswerLedger.getAsyncQuestion(sessionName, ledgerQuestionId);
-        const latestBinding = askAnswerLedger.getLatestQuestionBinding(sessionName);
-        if (
-          askAnswerLedger.isQuestionCancelled(sessionName, ledgerQuestionId)
-          || (eventId && latestBinding?.eventId === eventId && askAnswerLedger.isQuestionCancelled(sessionName, latestBinding.key))
-        ) {
+        if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
           fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
           return;
         }
@@ -11011,14 +11009,7 @@ async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerL
   let claimed = false;
   try {
     const latestQuestion = askAnswerLedger.getLatestQuestionBinding(sessionName);
-    const requestKey = AskAnswerLedger.resolveQuestionKey(toolUseId, eventId);
-    const linkedKey = !toolUseId && eventId && latestQuestion?.eventId === eventId && latestQuestion.toolUseId
-      ? latestQuestion.toolUseId
-      : undefined;
-    if (
-      (requestKey && askAnswerLedger.hasAnswerClaim(sessionName, requestKey))
-      || (linkedKey && askAnswerLedger.hasAnswerClaim(sessionName, linkedKey))
-    ) {
+    if (askAnswerLedger.hasAnswerClaimForTarget(sessionName, toolUseId, eventId)) {
       ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
       return;
     }
@@ -11028,20 +11019,24 @@ async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerL
       ...(latestQuestion ? { latestQuestion } : {}),
       onClaimed: (claimedKey) => {
         claimed = true;
-        askAnswerLedger.markQuestionCancelled(sessionName, claimedKey);
-        if (requestKey && requestKey !== claimedKey) {
-          askAnswerLedger.markQuestionCancelled(sessionName, requestKey);
-        }
-        if (eventId && latestQuestion?.eventId === eventId && latestQuestion.key !== claimedKey) {
-          askAnswerLedger.markQuestionCancelled(sessionName, latestQuestion.key);
-        }
+        askAnswerLedger.markQuestionCancelledForTarget(sessionName, toolUseId, eventId, claimedKey);
       },
     });
     logger.info({ sessionName, commandId, toolUseId, eventId, outcome }, 'ask.cancel handled');
     ackOutcome(outcome);
   } catch (err) {
     logger.warn({ err, sessionName, commandId, toolUseId, eventId, claimed }, 'ask.cancel: failed');
-    ackOutcome(claimed ? ASK_CANCEL_OUTCOMES.CANCELLED : ASK_CANCEL_OUTCOMES.NO_PENDING);
+    if (commandId) {
+      emitCommandAckReliable(serverLink, {
+        commandId,
+        sessionName,
+        status: 'error',
+        error: claimed ? ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED : ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.FAILED,
+        ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+        ...(eventId ? { askQuestionEventId: eventId } : {}),
+      });
+    }
   }
 }
 
