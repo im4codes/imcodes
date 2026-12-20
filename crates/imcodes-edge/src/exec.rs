@@ -132,6 +132,8 @@ struct TestAdmissionOverride {
     scope_stop_succeeds: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)]
     scope_stop_gate: Option<TestStopGate>,
+    #[cfg(test)]
+    post_stop_gate_delay: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -508,6 +510,9 @@ impl MachineExecWorker {
                 let _ = gate.entered_tx.send(true);
                 let mut release_rx = gate.release_rx.clone();
                 let _ = release_rx.wait_for(|released| *released).await;
+                if let Some(delay) = ov.post_stop_gate_delay {
+                    tokio::time::sleep(delay).await;
+                }
             }
             if !ov.use_real_systemd {
                 ov.stopped_units.lock().await.push(unit_name.to_string());
@@ -4033,7 +4038,7 @@ mod tests {
             scope_stop_gate: Some(scope_stop_gate),
             ..Default::default()
         })
-        .with_stop_wait_timeout_for_test(Duration::from_secs(1));
+        .with_stop_wait_timeout_for_test(Duration::from_millis(150));
 
         #[cfg(not(windows))]
         let (dshell, dcmd) = ("sh", "sleep 30");
@@ -4095,25 +4100,22 @@ mod tests {
         assert_eq!(l2_msg["workloads"][0]["state"], "stopping");
 
         // Wait until process-tree teardown has entered stop_systemd_scope (so slow Windows taskkill
-        // cannot consume the second handle_stop timeout or miss a non-sticky notification), then
-        // verify the sticky gate releases concurrently during retry.
+        // cannot consume the second handle_stop timeout or miss a non-sticky notification), restore
+        // the full EXEC_STOP_WAIT_TIMEOUT (5s) budget for the retry on the shared `active` map,
+        // poll the pinned retry future until it subscribes to teardown_tx, then release the gate
+        // synchronously (no sleep-based race).
         tokio::time::timeout(Duration::from_secs(5), scope_stop_entered_rx.wait_for(|e| *e))
             .await
             .expect("worker did not enter scope_stop_gate after taskkill")
             .expect("scope_stop_entered watch closed");
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            let _ = scope_stop_release_tx.send(true);
-        });
-        let (st2_tx, mut st2_rx) = mpsc::unbounded_channel();
-        worker_delayed
-            .handle_stop(
-                json!({ "type": "machine.exec_stop", "correlationId": "stop-retry-2", "workload": "delayed-stop-1" }),
-                st2_tx,
-                auth_rx.clone(),
-            )
-            .await;
-        let st2_msg = st2_rx.recv().await.expect("second retry stop");
+        let st2_msg = retry_stop_after_gate_subscribed(
+            &worker_delayed,
+            "delayed-stop-1",
+            "stop-retry-2",
+            scope_stop_release_tx,
+            auth_rx.clone(),
+        )
+        .await;
         assert_eq!(st2_msg["ok"], true);
         assert_eq!(st2_msg["stopped"], json!(["delayed-stop-1"]));
         let _ = drx.recv().await;
@@ -4174,6 +4176,142 @@ mod tests {
         assert_eq!(fst_msg["stopped"], json!([]));
         assert!(fst_msg["error"].as_str().unwrap().starts_with("scope_stop_failed:"));
         let _ = frx.recv().await;
+    }
+
+    async fn retry_stop_after_gate_subscribed(
+        worker: &MachineExecWorker,
+        workload_id: &str,
+        correlation_id: &str,
+        scope_stop_release_tx: watch::Sender<bool>,
+        auth_rx: watch::Receiver<bool>,
+    ) -> Value {
+        let base_receivers = worker
+            .active
+            .lock()
+            .await
+            .get(workload_id)
+            .expect("tracked workload active before retry")
+            .teardown_tx
+            .receiver_count();
+        let worker_retry = worker
+            .clone()
+            .with_stop_wait_timeout_for_test(EXEC_STOP_WAIT_TIMEOUT);
+        let (st2_tx, mut st2_rx) = mpsc::unbounded_channel();
+        let mut stop2_fut = Box::pin(worker_retry.handle_stop(
+            json!({ "type": "machine.exec_stop", "correlationId": correlation_id, "workload": workload_id }),
+            st2_tx,
+            auth_rx,
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut stop2_fut => {
+                panic!("{correlation_id} completed before scope_stop_gate was released");
+            }
+            _ = async {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let subscribed = worker
+                            .active
+                            .lock()
+                            .await
+                            .get(workload_id)
+                            .is_some_and(|e| e.teardown_tx.receiver_count() > base_receivers);
+                        if subscribed {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("retry handle_stop did not subscribe to teardown_tx");
+            } => {}
+        }
+        let _ = scope_stop_release_tx.send(true);
+        stop2_fut.await;
+        st2_rx.recv().await.expect("second retry stop result")
+    }
+
+    #[tokio::test]
+    async fn delayed_stop_retry_survives_slow_post_gate_teardown() {
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let (scope_stop_gate, mut scope_stop_entered_rx, scope_stop_release_tx) = TestStopGate::new();
+        let worker = MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+            snapshot: crate::service::ExecSystemdSnapshot::default(),
+            host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
+            host_available_ram_bytes: Some(8 * 1024 * 1024 * 1024),
+            force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
+                is_user: true,
+                expand_environment_no: true,
+                exec_properties: crate::service::ExecScopeProperties::AccountingAndSlice,
+            }),
+            scope_stop_gate: Some(scope_stop_gate),
+            post_stop_gate_delay: Some(Duration::from_millis(1_100)),
+            ..Default::default()
+        })
+        .with_stop_wait_timeout_for_test(Duration::from_millis(150));
+
+        #[cfg(not(windows))]
+        let (shell, cmd) = ("sh", "sleep 30");
+        #[cfg(windows)]
+        let (shell, cmd) = ("cmd", "ping -n 30 127.0.0.1 >nul");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "delayed-stop-slow-1",
+                    "shell": shell,
+                    "command": cmd,
+                    "timeoutMs": 30_000,
+                }),
+                tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let mut pid_recorded = false;
+        for _ in 0..200 {
+            let active = worker.active.lock().await;
+            if active.get("delayed-stop-slow-1").and_then(|e| e.pid).is_some() {
+                pid_recorded = true;
+                break;
+            }
+            drop(active);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(pid_recorded, "delayed-stop-slow-1 failed to record spawned child pid");
+
+        let (st1_tx, mut st1_rx) = mpsc::unbounded_channel();
+        worker
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-slow-timeout-1", "workload": "delayed-stop-slow-1" }),
+                st1_tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let st1_msg = st1_rx.recv().await.expect("first timed-out stop");
+        assert_eq!(st1_msg["ok"], false);
+        assert_eq!(st1_msg["stopped"], json!([]));
+        assert!(st1_msg["error"].as_str().unwrap().starts_with("stop_timeout:"));
+
+        tokio::time::timeout(Duration::from_secs(5), scope_stop_entered_rx.wait_for(|e| *e))
+            .await
+            .expect("worker did not enter scope_stop_gate")
+            .expect("scope_stop_entered watch closed");
+
+        // Post-gate teardown takes 1.1s (exceeding the previous 1s retry timeout) and must still
+        // succeed under the restored 5s EXEC_STOP_WAIT_TIMEOUT budget.
+        let st2_msg = retry_stop_after_gate_subscribed(
+            &worker,
+            "delayed-stop-slow-1",
+            "stop-slow-retry-2",
+            scope_stop_release_tx,
+            auth_rx,
+        )
+        .await;
+        assert_eq!(st2_msg["ok"], true, "retry failed after 1.1s post-gate teardown: {st2_msg:?}");
+        assert_eq!(st2_msg["stopped"], json!(["delayed-stop-slow-1"]));
+        let _ = rx.recv().await;
     }
 
     #[cfg(target_os = "linux")]
