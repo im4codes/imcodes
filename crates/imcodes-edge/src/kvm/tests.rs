@@ -15664,6 +15664,11 @@ async fn h264_auto_recovery_aborts_cleanly_if_session_stopped_while_waiting_for_
         2,
     );
 
+    let hooks = super::video::H264RecoveryTestHooks::default();
+    let entered_cache_wait = Arc::clone(&hooks.entered_cache_wait);
+    let exited_stale = Arc::clone(&hooks.exited_stale);
+    plugin.video.set_h264_recovery_test_hooks(hooks);
+
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let q = plugin.frame_queue();
     plugin.dispatch_command(
@@ -15675,7 +15680,7 @@ async fn h264_auto_recovery_aborts_cleanly_if_session_stopped_while_waiting_for_
     let init = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
     assert_eq!(init["codec"], json!(KVM_VIDEO_CODEC_H264));
 
-    // Wait for fallback to MJPEG (scheduling auto-recovery at +80ms).
+    // Wait for fallback to MJPEG (scheduling auto-recovery at +80ms) AND confirm fallback JPEG arrived.
     let mut tripped = false;
     let d = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < d {
@@ -15687,30 +15692,56 @@ async fn h264_auto_recovery_aborts_cleanly_if_session_stopped_while_waiting_for_
         }
     }
     assert!(tripped, "expected trip to MJPEG");
+    let fb_jpeg = timeout(Duration::from_millis(200), q.pop())
+        .await
+        .expect("fallback JPEG must be enqueued before gating recovery")
+        .expect("queue must remain open");
+    assert_eq!(fb_jpeg.mime_type.as_str(), KVM_FRAME_MIME_JPEG);
 
-    // Hold latest_frame lock so attempt_h264_recovery blocks right before taking state lock.
+    // Hold latest_frame lock BEFORE recovery deadline and synchronize deterministically on
+    // `entered_cache_wait` so the recovery task is provably parked at `latest_frame.lock().await`.
     let latest_arc = plugin.video.latest_frame_for_test();
     let latest_guard = latest_arc.lock().await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    timeout(Duration::from_secs(2), entered_cache_wait.notified())
+        .await
+        .expect("recovery task must reach latest_frame.lock().await");
 
-    // Stop the session while recovery is parked on latest_frame lock, then release the lock.
-    plugin.video.stop_all().await;
-    while out_rx.try_recv().is_ok() {}
-    while q.len() > 0 {
-        let _ = q.pop().await;
-    }
+    // Pin stop_all() and poll until Pending, verifying viewer_count == 0 / runtime revoked
+    // while KEEPING stop_fut alive (do NOT let stop_taken_session's 750ms abort fire).
+    let stop_fut = plugin.video.stop_all();
+    tokio::pin!(stop_fut);
+    assert!(
+        timeout(Duration::from_millis(20), &mut stop_fut).await.is_err(),
+        "stop_all() must remain pending while recovery task holds inside attempt_h264_recovery"
+    );
+    let (streaming, viewer_count) = plugin.video.runtime_active_and_viewers_for_test().await;
+    assert_eq!(viewer_count, 0, "stop_all must have cleared viewers before waiting on task exit");
+    assert!(!streaming, "stop_all must have cleared runtime before waiting on task exit");
+
+    // Release latest_frame lock while stop_fut is still alive and assert NATURAL exit (< 500ms,
+    // well before the 750ms abort watchdog) via the stale-generation check.
+    let released_at = std::time::Instant::now();
     drop(latest_guard);
+    timeout(Duration::from_millis(500), &mut stop_fut)
+        .await
+        .expect("recovery task must exit naturally once latest_frame lock is released");
+    assert!(
+        released_at.elapsed() < Duration::from_millis(500),
+        "expected natural exit before 750ms abort timeout, took {:?}",
+        released_at.elapsed()
+    );
+    assert!(
+        exited_stale.load(std::sync::atomic::Ordering::Acquire),
+        "attempt_h264_recovery must re-check generation after acquiring latest_frame and exit stale"
+    );
 
-    // Assert NO stale streaming/h264 state or H.264 frame is emitted after stop_all.
-    let wait_until = tokio::time::Instant::now() + Duration::from_millis(120);
-    while tokio::time::Instant::now() < wait_until {
-        if let Ok(Some(ev)) = timeout(Duration::from_millis(40), out_rx.recv()).await {
-            assert_ne!(
-                ev.get("codec").and_then(|v| v.as_str()),
-                Some(KVM_VIDEO_CODEC_H264),
-                "stopped session must NEVER emit stale H.264 state: {ev}"
-            );
-        }
+    // Inspect EVERY message and frame emitted after trip (NO unconditional drain/clear!).
+    while let Ok(ev) = out_rx.try_recv() {
+        assert_ne!(
+            ev.get("codec").and_then(|v| v.as_str()),
+            Some(KVM_VIDEO_CODEC_H264),
+            "stopped session must NEVER emit stale H.264 state: {ev}"
+        );
     }
     assert_eq!(q.len(), 0, "stopped session must NEVER enqueue stale recovery frames");
 

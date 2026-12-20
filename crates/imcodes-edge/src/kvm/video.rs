@@ -666,6 +666,15 @@ pub struct KvmVideoController {
     mem_available_probe: Arc<RwLock<Arc<dyn Fn() -> Option<u64> + Send + Sync>>>,
     write_timeout: Arc<RwLock<Duration>>,
     latest_diagnostics: Arc<RwLock<Option<super::driver::KvmDiagnostics>>>,
+    #[cfg(test)]
+    recovery_test_hooks: Arc<RwLock<Option<H264RecoveryTestHooks>>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct H264RecoveryTestHooks {
+    pub entered_cache_wait: Arc<Notify>,
+    pub exited_stale: Arc<AtomicBool>,
 }
 
 impl Drop for KvmVideoController {
@@ -748,6 +757,8 @@ impl KvmVideoController {
             mem_available_probe: Arc::new(RwLock::new(Arc::new(read_mem_available_mib))),
             write_timeout: Arc::new(RwLock::new(DEFAULT_ENCODER_WRITE_TIMEOUT)),
             latest_diagnostics: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            recovery_test_hooks: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -932,6 +943,19 @@ impl KvmVideoController {
     #[cfg(test)]
     pub(super) fn latest_frame_for_test(&self) -> Arc<Mutex<Option<CachedJpegFrame>>> {
         Arc::clone(&self.latest_frame)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_h264_recovery_test_hooks(&self, hooks: H264RecoveryTestHooks) {
+        if let Ok(mut guard) = self.recovery_test_hooks.write() {
+            *guard = Some(hooks);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn runtime_active_and_viewers_for_test(&self) -> (bool, usize) {
+        let st = self.state.lock().await;
+        (st.runtime.is_some(), st.viewers.len())
     }
 
     #[cfg(test)]
@@ -1364,6 +1388,8 @@ impl KvmVideoController {
                 .map(|d| *d)
                 .unwrap_or(DEFAULT_ENCODER_WRITE_TIMEOUT);
             let latest_diagnostics = Arc::clone(&self.latest_diagnostics);
+            #[cfg(test)]
+            let recovery_test_hooks = Arc::clone(&self.recovery_test_hooks);
 
             let task = tokio::spawn(async move {
                 run_video_capture_loop(
@@ -1393,6 +1419,8 @@ impl KvmVideoController {
                     mem_probe,
                     write_timeout,
                     latest_diagnostics,
+                    #[cfg(test)]
+                    recovery_test_hooks,
                 )
                 .await;
             });
@@ -1690,6 +1718,8 @@ struct FrameEmitter {
     h264_active_since: Option<Instant>,
     overload_fps_cap: Option<u64>,
     latest_diagnostics: Arc<RwLock<Option<super::driver::KvmDiagnostics>>>,
+    #[cfg(test)]
+    recovery_test_hooks: Arc<RwLock<Option<H264RecoveryTestHooks>>>,
 }
 
 impl FrameEmitter {
@@ -2121,6 +2151,16 @@ impl FrameEmitter {
         }
         // Snapshot latest cached frame BEFORE locking `self.state` so there is zero async gap
         // between verifying the session generation and emitting `streaming/h264`.
+        #[cfg(test)]
+        let test_hooks = self
+            .recovery_test_hooks
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        #[cfg(test)]
+        if let Some(ref hooks) = test_hooks {
+            hooks.entered_cache_wait.notify_one();
+        }
         let cached_frame = self.latest_frame.lock().await.clone();
 
         let mut st = self.state.lock().await;
@@ -2129,6 +2169,10 @@ impl FrameEmitter {
             .as_ref()
             .is_some_and(|rt| rt.generation == self.my_gen && rt.queue_gen == self.queue_gen);
         if !is_current {
+            #[cfg(test)]
+            if let Some(ref hooks) = test_hooks {
+                hooks.exited_stale.store(true, Ordering::Release);
+            }
             return false;
         }
         // Respect current viewer codec preferences: never override an MJPEG viewer.
@@ -2655,6 +2699,8 @@ async fn run_video_capture_loop(
     mem_probe: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     write_timeout: Duration,
     latest_diagnostics: Arc<RwLock<Option<super::driver::KvmDiagnostics>>>,
+    #[cfg(test)]
+    recovery_test_hooks: Arc<RwLock<Option<H264RecoveryTestHooks>>>,
 ) {
     let initial_is_hw = initial_plan.backend.is_hardware();
     let initial_explicit_h264 = has_explicit_h264_viewer.load(Ordering::Acquire);
@@ -2699,6 +2745,8 @@ async fn run_video_capture_loop(
         h264_active_since,
         overload_fps_cap: None,
         latest_diagnostics,
+        #[cfg(test)]
+        recovery_test_hooks,
     };
     let mut encoder_proc: Option<KvmH264EncoderProcess> = None;
     let mut h264_aus_emitted = 0u64;
