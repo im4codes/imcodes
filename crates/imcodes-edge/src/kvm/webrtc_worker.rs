@@ -151,6 +151,7 @@ struct ActiveKvmSession {
     mode: Arc<StdMutex<String>>,
     input_epoch: Arc<AtomicU64>,
     layout_revision: Arc<AtomicU64>,
+    last_topology_dims: Arc<StdMutex<Option<(u32, u32)>>>,
     data_seq: Arc<AtomicU64>,
     ice_servers: Arc<Mutex<Vec<RTCIceServer>>>,
     relay_bitrate_cap_bps: Arc<AtomicU64>,
@@ -191,6 +192,7 @@ impl ActiveKvmSession {
             mode: Arc::new(StdMutex::new(mode)),
             input_epoch: Arc::new(AtomicU64::new(input_epoch)),
             layout_revision: Arc::new(AtomicU64::new(1)),
+            last_topology_dims: Arc::new(StdMutex::new(None)),
             data_seq: Arc::new(AtomicU64::new(0)),
             ice_servers: Arc::new(Mutex::new(ice_servers)),
             relay_bitrate_cap_bps: Arc::new(AtomicU64::new(relay_bitrate_cap_bps.unwrap_or(0))),
@@ -226,6 +228,27 @@ impl ActiveKvmSession {
 
     fn next_data_seq(&self) -> u64 {
         self.data_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Records `(w, h)` for a display topology emission.
+    /// Returns `Some(rev)` when a topology message should be sent, or `None` when `(w, h)`
+    /// matches the already-sent topology. On a genuine resolution change, increments
+    /// `layout_revision` and resets `first_frame_presented` to `false`.
+    fn prepare_display_topology(&self, w: u32, h: u32) -> Option<u64> {
+        let mut last = self.last_topology_dims.lock().unwrap();
+        match *last {
+            Some(prev) if prev == (w, h) => None,
+            Some(_) => {
+                *last = Some((w, h));
+                let rev = self.layout_revision.fetch_add(1, Ordering::AcqRel) + 1;
+                self.first_frame_presented.store(false, Ordering::Release);
+                Some(rev)
+            }
+            None => {
+                *last = Some((w, h));
+                Some(self.layout_revision.load(Ordering::Acquire))
+            }
+        }
     }
 
     fn current_mode(&self) -> String {
@@ -272,7 +295,7 @@ impl ActiveKvmSession {
             }
         });
         let can_control = mode == "control" && epoch > 0;
-        let input_enabled = can_control && peer_connected && dc_ready && has_hid;
+        let input_enabled = can_control && peer_connected && dc_ready && has_hid && first_frame;
         let mut obj = serde_json::Map::new();
         obj.insert("type".to_string(), json!(REMOTE_DESKTOP_MSG_STATUS));
         obj.insert("requestId".to_string(), json!(self.request_id));
@@ -313,8 +336,10 @@ impl ActiveKvmSession {
                 "no_control"
             } else if !has_hid {
                 "input_unavailable"
-            } else {
+            } else if !peer_connected || !dc_ready {
                 "channels"
+            } else {
+                "awaiting_frame"
             };
             obj.insert("inputBlocked".to_string(), json!(blocked));
         }
@@ -1199,21 +1224,24 @@ async fn run_video_rtp_pump(
         }
 
         if let (Some(w), Some(h)) = (sample.width, sample.height) {
-            if w > 0 && h > 0 && last_dims != Some((w, h)) {
-                let rev = if last_dims.is_none() {
-                    sess.layout_revision.load(Ordering::Acquire)
-                } else {
-                    sess.layout_revision.fetch_add(1, Ordering::AcqRel) + 1
-                };
+            if w > 0 && h > 0 {
                 last_dims = Some((w, h));
-                let topo = build_display_topology_msg(
-                    &sess.session_id,
-                    sess.next_data_seq(),
-                    rev,
-                    w,
-                    h,
-                );
-                sess.send_control_msg(&topo).await;
+                let has_control_dc = sess.control_dc.lock().await.is_some();
+                if has_control_dc {
+                    if let Some(rev) = sess.prepare_display_topology(w, h) {
+                        let topo = build_display_topology_msg(
+                            &sess.session_id,
+                            sess.next_data_seq(),
+                            rev,
+                            w,
+                            h,
+                        );
+                        sess.send_control_msg(&topo).await;
+                        if rev > 1 {
+                            emit_worker_msg(&event_tx, &sess.status_payload(&kvm, None));
+                        }
+                    }
+                }
             }
         }
 
@@ -1262,7 +1290,6 @@ async fn run_video_rtp_pump(
 
         let was_started = sess.media_started.swap(true, Ordering::AcqRel);
         if !was_started {
-            sess.first_frame_presented.store(true, Ordering::Release);
             emit_worker_msg(&event_tx, &sess.status_payload(&kvm, None));
         }
 
@@ -1459,10 +1486,11 @@ async fn handle_data_channel_message(
                         .latest_dimensions()
                         .await
                         .unwrap_or((1920, 1080));
+                    let topo_rev = sess.prepare_display_topology(w, h).unwrap_or(rev);
                     let topo = build_display_topology_msg(
                         &sess.session_id,
                         sess.next_data_seq(),
-                        rev,
+                        topo_rev,
                         w,
                         h,
                     );
@@ -1470,9 +1498,8 @@ async fn handle_data_channel_message(
                     kvm.video_controller().request_force_idr().await;
                 }
                 "frame_presented" => {
-                    if !sess.first_frame_presented.swap(true, Ordering::AcqRel) {
-                        emit_worker_msg(event_tx, &sess.status_payload(kvm, None));
-                    }
+                    sess.first_frame_presented.store(true, Ordering::Release);
+                    emit_worker_msg(event_tx, &sess.status_payload(kvm, None));
                     if let Some(s) = seq {
                         send_input_ack(sess, s).await;
                     }
@@ -1794,10 +1821,13 @@ async fn mark_data_channel_open(
             .latest_dimensions()
             .await
             .unwrap_or((1920, 1080));
+        let topo_rev = sess
+            .prepare_display_topology(w, h)
+            .unwrap_or_else(|| sess.layout_revision.load(Ordering::Acquire));
         let topo = build_display_topology_msg(
             &sess.session_id,
             sess.next_data_seq(),
-            sess.layout_revision.load(Ordering::Acquire),
+            topo_rev,
             w,
             h,
         );
@@ -2577,8 +2607,8 @@ mod tests {
         })));
         kvm.probe_capabilities().await;
         let sess = Arc::new(ActiveKvmSession::new(
-            "req-dc-race".to_string(),
             "sess-dc-race".to_string(),
+            "req-dc-race".to_string(),
             REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
             "control".to_string(),
             1,
@@ -2614,7 +2644,7 @@ mod tests {
         let _ev2 = ev_rx.try_recv().expect("expected status after keyboard open");
         assert!(ev_rx.try_recv().is_err());
 
-        // 4. Pointer opens: all 3 ready -> dataChannelsReady=true & inputEnabled=true.
+        // 4. Pointer opens: all 3 ready -> dataChannelsReady=true, still awaiting frame_presented.
         assert!(mark_data_channel_open(&kvm, &sess, &ev_tx, None, RD_CHANNEL_POINTER, &ready_tx).await);
         assert!(sess.data_channels_ready.load(Ordering::Acquire));
         let ev3 = ev_rx.try_recv().expect("expected status after pointer open");
@@ -2624,12 +2654,98 @@ mod tests {
             other => panic!("expected WorkerEvent::Line, got {other:?}"),
         };
         assert_eq!(st3["dataChannelsReady"], json!(true));
-        assert_eq!(st3["inputEnabled"], json!(true));
+        assert_eq!(st3["firstFramePresented"], json!(false));
+        assert_eq!(st3["inputEnabled"], json!(false));
+        assert_eq!(st3["inputBlocked"], json!("awaiting_frame"));
 
         // 5. Re-marking any channel keeps state intact without duplicate events.
         assert!(!mark_data_channel_open(&kvm, &sess, &ev_tx, None, RD_CHANNEL_POINTER, &ready_tx).await);
         assert!(sess.data_channels_ready.load(Ordering::Acquire));
         assert_eq!(sess.data_seq.load(Ordering::Acquire), seq_after_ctrl);
         assert!(ev_rx.try_recv().is_err());
+
+        // 6. Media starting without browser frame_presented keeps firstFramePresented=false.
+        sess.media_started.store(true, Ordering::Release);
+        let st_media = sess.status_payload(&kvm, None);
+        assert_eq!(st_media["mediaStarted"], json!(true));
+        assert_eq!(st_media["firstFramePresented"], json!(false));
+        assert_eq!(st_media["inputEnabled"], json!(false));
+        assert_eq!(st_media["inputBlocked"], json!("awaiting_frame"));
+    }
+
+    #[tokio::test]
+    async fn frame_presented_emits_status_unconditionally_and_topology_dedups_same_dims() {
+        let kvm = Arc::new(KvmPlugin::from_driver(Arc::new(LoopbackKvmDriver {
+            has_hid: true,
+            has_h264: true,
+            hid_log: Arc::new(StdMutex::new(Vec::new())),
+        })));
+        kvm.probe_capabilities().await;
+        let sess = Arc::new(ActiveKvmSession::new(
+            "sess-fp".to_string(),
+            "req-fp".to_string(),
+            REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+            "control".to_string(),
+            1,
+            Vec::new(),
+            None,
+        ));
+        sess.peer_connected.store(true, Ordering::Release);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let (ready_tx, _ready_rx) = watch::channel(false);
+
+        assert!(mark_data_channel_open(&kvm, &sess, &ev_tx, None, RD_CHANNEL_CONTROL, &ready_tx).await);
+        assert!(mark_data_channel_open(&kvm, &sess, &ev_tx, None, RD_CHANNEL_KEYBOARD, &ready_tx).await);
+        assert!(mark_data_channel_open(&kvm, &sess, &ev_tx, None, RD_CHANNEL_POINTER, &ready_tx).await);
+        while ev_rx.try_recv().is_ok() {}
+
+        // Initial control open already recorded fallback (1920, 1080) at layoutRevision 1:
+        // same dimensions must NOT emit a duplicate topology.
+        assert_eq!(sess.prepare_display_topology(1920, 1080), None);
+        assert_eq!(sess.layout_revision.load(Ordering::Acquire), 1);
+
+        // Sending frame_presented enables input and unconditionally emits STATUS every time.
+        let fp_msg = DataChannelMessage {
+            is_string: true,
+            data: Bytes::from(
+                serde_json::to_vec(&json!({
+                    "type": "remote_desktop.data.control",
+                    "protocolVersion": REMOTE_DESKTOP_PROTOCOL_VERSION,
+                    "sessionId": "sess-fp",
+                    "sequence": 1,
+                    "kind": "frame_presented",
+                }))
+                .unwrap(),
+            ),
+        };
+        for attempt in 0..2 {
+            handle_data_channel_message(&kvm, &sess, &ev_tx, RD_CHANNEL_CONTROL, &fp_msg).await;
+            let ev = ev_rx
+                .try_recv()
+                .unwrap_or_else(|_| panic!("expected STATUS on frame_presented attempt {attempt}"));
+            assert!(ev_rx.try_recv().is_err());
+            let st: Value = match ev {
+                WorkerEvent::Line(line) => serde_json::from_str(&line).unwrap(),
+                other => panic!("expected WorkerEvent::Line, got {other:?}"),
+            };
+            assert_eq!(st["firstFramePresented"], json!(true));
+            assert_eq!(st["inputEnabled"], json!(true));
+            assert!(st.get("inputBlocked").is_none());
+        }
+
+        // Genuine resolution change bumps layoutRevision and resets firstFramePresented=false.
+        assert_eq!(sess.prepare_display_topology(1280, 720), Some(2));
+        assert!(!sess.first_frame_presented.load(Ordering::Acquire));
+        let st_res = sess.status_payload(&kvm, None);
+        assert_eq!(st_res["layoutRevision"], json!(2));
+        assert_eq!(st_res["inputEnabled"], json!(false));
+        assert_eq!(st_res["inputBlocked"], json!("awaiting_frame"));
+        // Same 1280x720 again does not bump or reset.
+        sess.first_frame_presented.store(true, Ordering::Release);
+        assert_eq!(sess.prepare_display_topology(1280, 720), None);
+        assert!(sess.first_frame_presented.load(Ordering::Acquire));
+        // Switching back to 1920x1080 bumps to 3 and resets firstFramePresented=false.
+        assert_eq!(sess.prepare_display_topology(1920, 1080), Some(3));
+        assert!(!sess.first_frame_presented.load(Ordering::Acquire));
     }
 }
