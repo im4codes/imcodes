@@ -17448,14 +17448,6 @@ public static class ImcodesWinFastInput {
     public ushort Vk;
     public bool Extended;
   }
-  public static IntPtr ResolveActivePopup(IntPtr mainHwnd) {
-    if (mainHwnd == IntPtr.Zero) return IntPtr.Zero;
-    IntPtr popup = GetLastActivePopup(mainHwnd);
-    if (popup != IntPtr.Zero && popup != mainHwnd && IsWindowVisible(popup) && !IsIconic(popup)) {
-      return popup;
-    }
-    return mainHwnd;
-  }
   public static bool TryResolveVk(string rawKey, out KeySpec spec) {
     spec = new KeySpec { Vk = 0, Extended = false };
     if (string.IsNullOrEmpty(rawKey)) return false;
@@ -17589,11 +17581,48 @@ public static class ImcodesWinFastInput {
       pid = pid
     };
   }
-  static long ParseFastQueryForegroundId(string line) {
+  static readonly object _stdoutLock = new object();
+  static readonly object _cmdLock = new object();
+  static readonly Queue<string> _cmdQueue = new Queue<string>();
+  static readonly AutoResetEvent _cmdSignal = new AutoResetEvent(false);
+  static readonly object _heldLock = new object();
+  static readonly List<KeySpec> _activeHeldKeys = new List<KeySpec>();
+  static readonly List<uint> _activeHeldMouseUpFlags = new List<uint>();
+  static volatile bool _readerStarted = false;
+  static volatile bool _stdinEof = false;
+  static volatile bool _cancelRequested = false;
+  public static void WriteLineLocked(string line) {
+    lock (_stdoutLock) {
+      Console.Out.WriteLine(line);
+      Console.Out.Flush();
+    }
+  }
+  public static void ResetCancelFlag() {
+    _cancelRequested = false;
+  }
+  public static bool ReleaseAllActive() {
+    bool allOk = true;
+    List<uint> mouseUps;
+    List<KeySpec> keys;
+    lock (_heldLock) {
+      mouseUps = new List<uint>(_activeHeldMouseUpFlags);
+      keys = new List<KeySpec>(_activeHeldKeys);
+      _activeHeldMouseUpFlags.Clear();
+      _activeHeldKeys.Clear();
+    }
+    for (int i = mouseUps.Count - 1; i >= 0; i--) {
+      if (!SendSingleMouseButton(mouseUps[i])) allOk = false;
+    }
+    for (int i = keys.Count - 1; i >= 0; i--) {
+      if (!SendSingleKeyEvent(keys[i], true)) allOk = false;
+    }
+    return allOk;
+  }
+  static long ParseFastActionId(string line, string actionName) {
     if (string.IsNullOrEmpty(line) || line.Length > 256) return -1;
     if (line.IndexOf('{', 1) >= 0) return -1;
-    if (line.IndexOf("\"action\":\"queryForeground\"", StringComparison.Ordinal) < 0 &&
-        line.IndexOf("\"action\": \"queryForeground\"", StringComparison.Ordinal) < 0) {
+    if (line.IndexOf("\"action\":\"" + actionName + "\"", StringComparison.Ordinal) < 0 &&
+        line.IndexOf("\"action\": \"" + actionName + "\"", StringComparison.Ordinal) < 0) {
       return -1;
     }
     int idIdx = line.IndexOf("\"id\"", StringComparison.Ordinal);
@@ -17610,31 +17639,69 @@ public static class ImcodesWinFastInput {
     }
     return val;
   }
-  public static string NextNonForegroundCommandLine() {
-    string line;
-    while ((line = Console.In.ReadLine()) != null) {
-      long fastId = ParseFastQueryForegroundId(line);
-      if (fastId >= 0) {
-        ForegroundResult fg = QueryForeground();
-        var sb = new System.Text.StringBuilder(256);
-        sb.Append("{\"id\":").Append(fastId)
-          .Append(",\"ok\":").Append(fg.ok ? "true" : "false")
-          .Append(",\"code\":\"\",\"appB64\":\"").Append(fg.appB64 ?? "")
-          .Append("\",\"titleB64\":\"").Append(fg.titleB64 ?? "")
-          .Append("\",\"windowId\":").Append(fg.windowId)
-          .Append(",\"pid\":").Append(fg.pid).Append('}');
-        Console.Out.WriteLine(sb.ToString());
-        Console.Out.Flush();
-        continue;
+  static long ParseFastQueryForegroundId(string line) {
+    return ParseFastActionId(line, "queryForeground");
+  }
+  static void CommandReaderLoop() {
+    try {
+      string line;
+      while ((line = Console.In.ReadLine()) != null) {
+        long cancelId = ParseFastActionId(line, "cancelRelease");
+        if (cancelId >= 0) {
+          _cancelRequested = true;
+          bool relOk = ReleaseAllActive();
+          WriteLineLocked("{\"id\":" + cancelId + ",\"ok\":" + (relOk ? "true" : "false") + ",\"released\":true,\"partial\":true}");
+          continue;
+        }
+        long fastId = ParseFastQueryForegroundId(line);
+        if (fastId >= 0) {
+          ForegroundResult fg = QueryForeground();
+          var sb = new System.Text.StringBuilder(256);
+          sb.Append("{\"id\":").Append(fastId)
+            .Append(",\"ok\":").Append(fg.ok ? "true" : "false")
+            .Append(",\"code\":\"\",\"appB64\":\"").Append(fg.appB64 ?? "")
+            .Append("\",\"titleB64\":\"").Append(fg.titleB64 ?? "")
+            .Append("\",\"windowId\":").Append(fg.windowId)
+            .Append(",\"pid\":").Append(fg.pid).Append('}');
+          WriteLineLocked(sb.ToString());
+          continue;
+        }
+        lock (_cmdLock) {
+          _cmdQueue.Enqueue(line);
+        }
+        _cmdSignal.Set();
       }
-      return line;
+    } finally {
+      _stdinEof = true;
+      _cancelRequested = true;
+      ReleaseAllActive();
+      _cmdSignal.Set();
     }
-    return null;
+  }
+  public static void StartCommandReader() {
+    if (_readerStarted) return;
+    _readerStarted = true;
+    var t = new Thread(CommandReaderLoop);
+    t.IsBackground = true;
+    t.Start();
+  }
+  public static string NextNonForegroundCommandLine() {
+    StartCommandReader();
+    while (true) {
+      lock (_cmdLock) {
+        if (_cmdQueue.Count > 0) return _cmdQueue.Dequeue();
+        if (_stdinEof) return null;
+      }
+      _cmdSignal.WaitOne(100);
+    }
   }
   static FastResult MakeErr(string code, bool partial, bool timedOut) {
     return new FastResult { ok = false, code = code ?? "", partial = partial, timedOut = timedOut };
   }
   static FastResult CheckBudget(Stopwatch sw, int timeoutMs, bool dispatchedAny) {
+    if (_cancelRequested) {
+      return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : "windows_not_dispatched:authority_revoked", dispatchedAny, false);
+    }
     if (timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs) {
       return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : "windows_not_dispatched:deadline_exceeded", dispatchedAny, true);
     }
@@ -17752,6 +17819,7 @@ public static class ImcodesWinFastInput {
       if (b1 != null) return b1;
     }
     bool dispatchedAny = false;
+    bool releaseFailed = false;
     var pressed = new List<KeySpec>(specs.Count);
     try {
       for (int i = 0; i < specs.Count; i++) {
@@ -17763,6 +17831,7 @@ public static class ImcodesWinFastInput {
         }
         dispatchedAny = true;
         pressed.Add(specs[i]);
+        lock (_heldLock) { _activeHeldKeys.Add(specs[i]); }
       }
       if (holdMs > 0) {
         int clamped = Math.Min(Math.Max(holdMs, 10), 10000);
@@ -17776,8 +17845,21 @@ public static class ImcodesWinFastInput {
       }
     } finally {
       for (int i = pressed.Count - 1; i >= 0; i--) {
-        SendSingleKeyEvent(pressed[i], true);
+        bool needRelease = false;
+        lock (_heldLock) {
+          int idx = _activeHeldKeys.LastIndexOf(pressed[i]);
+          if (idx >= 0) {
+            _activeHeldKeys.RemoveAt(idx);
+            needRelease = true;
+          }
+        }
+        if (needRelease && !SendSingleKeyEvent(pressed[i], true)) {
+          releaseFailed = true;
+        }
       }
+    }
+    if (releaseFailed) {
+      return MakeErr("direct_input_partial_delivery", true, false);
     }
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
@@ -17803,8 +17885,11 @@ public static class ImcodesWinFastInput {
         }
       }
       Thread.Sleep(10);
+      FastResult b1 = CheckBudget(sw, timeoutMs, false);
+      if (b1 != null) return b1;
     }
     bool dispatchedAny = false;
+    bool releaseFailed = false;
     var pressed = new List<KeySpec>(specs.Count);
     try {
       int start = keyDown ? 0 : specs.Count - 1;
@@ -17818,19 +17903,41 @@ public static class ImcodesWinFastInput {
           return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:key_sendinput_" + err), dispatchedAny, false);
         }
         dispatchedAny = true;
-        if (keyDown) pressed.Add(specs[i]);
+        if (keyDown) {
+          pressed.Add(specs[i]);
+          lock (_heldLock) { _activeHeldKeys.Add(specs[i]); }
+        } else {
+          lock (_heldLock) {
+            int idx = _activeHeldKeys.LastIndexOf(specs[i]);
+            if (idx >= 0) _activeHeldKeys.RemoveAt(idx);
+          }
+        }
       }
       pressed.Clear();
     } finally {
       for (int i = pressed.Count - 1; i >= 0; i--) {
-        SendSingleKeyEvent(pressed[i], true);
+        bool needRelease = false;
+        lock (_heldLock) {
+          int idx = _activeHeldKeys.LastIndexOf(pressed[i]);
+          if (idx >= 0) {
+            _activeHeldKeys.RemoveAt(idx);
+            needRelease = true;
+          }
+        }
+        if (needRelease && !SendSingleKeyEvent(pressed[i], true)) {
+          releaseFailed = true;
+        }
       }
+    }
+    if (releaseFailed) {
+      return MakeErr("direct_input_partial_delivery", true, false);
     }
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
   public static FastResult MoveCoordinate(IntPtr targetHwnd, double coordX, double coordY, bool isScreenCoords, bool smooth, int timeoutMs) {
     Stopwatch sw = Stopwatch.StartNew();
-    FastResult b0 = CheckBudget(sw, timeoutMs, false);
+    bool dispatchedAny = false;
+    FastResult b0 = CheckBudget(sw, timeoutMs, dispatchedAny);
     if (b0 != null) return b0;
     int screenX;
     int screenY;
@@ -17845,24 +17952,27 @@ public static class ImcodesWinFastInput {
         int stepDelay = Math.Max(1, totalGlideMs / steps);
         if (totalGlideMs >= steps) {
           for (int s = 1; s < steps; s++) {
-            FastResult bg = CheckBudget(sw, timeoutMs, false);
+            FastResult bg = CheckBudget(sw, timeoutMs, dispatchedAny);
             if (bg != null) return bg;
             int gx = cur.X + (int)Math.Round((screenX - cur.X) * ((double)s / steps));
             int gy = cur.Y + (int)Math.Round((screenY - cur.Y) * ((double)s / steps));
-            SetCursorPos(gx, gy);
+            if (SetCursorPos(gx, gy)) dispatchedAny = true;
             Thread.Sleep(stepDelay);
           }
         }
       }
     }
+    FastResult bEnd = CheckBudget(sw, timeoutMs, dispatchedAny);
+    if (bEnd != null) return bEnd;
     if (!SetCursorPos(screenX, screenY)) {
-      return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
+      return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : "windows_not_dispatched:set_cursor_pos_failed", dispatchedAny, false);
     }
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
   public static FastResult MouseButtonAction(IntPtr targetHwnd, bool hasPoint, double coordX, double coordY, bool isScreenCoords, string button, bool isDown, int timeoutMs) {
     Stopwatch sw = Stopwatch.StartNew();
-    FastResult b0 = CheckBudget(sw, timeoutMs, false);
+    bool dispatchedAny = false;
+    FastResult b0 = CheckBudget(sw, timeoutMs, dispatchedAny);
     if (b0 != null) return b0;
     if (hasPoint) {
       int screenX;
@@ -17872,22 +17982,39 @@ public static class ImcodesWinFastInput {
       if (!SetCursorPos(screenX, screenY)) {
         return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
       }
+      dispatchedAny = true;
       if (isDown && targetHwnd != IntPtr.Zero && !VerifyHitTarget(targetHwnd, screenX, screenY)) {
+        return MakeErr("direct_input_partial_delivery", true, false);
+      }
+    } else if (isDown && targetHwnd != IntPtr.Zero) {
+      POINT cur;
+      if (!GetCursorPos(out cur) || !VerifyHitTarget(targetHwnd, cur.X, cur.Y)) {
         return MakeErr("windows_not_dispatched:window_occluded", false, false);
       }
     }
+    FastResult bSend = CheckBudget(sw, timeoutMs, dispatchedAny);
+    if (bSend != null) return bSend;
     uint downFlag;
     uint upFlag;
     MouseFlagsForButton(button, out downFlag, out upFlag);
     if (!SendSingleMouseButton(isDown ? downFlag : upFlag)) {
       int err = Marshal.GetLastWin32Error();
-      return MakeErr("windows_not_dispatched:mouse_sendinput_" + err, false, false);
+      return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:mouse_sendinput_" + err), dispatchedAny, false);
+    }
+    lock (_heldLock) {
+      if (isDown) {
+        _activeHeldMouseUpFlags.Add(upFlag);
+      } else {
+        int idx = _activeHeldMouseUpFlags.LastIndexOf(upFlag);
+        if (idx >= 0) _activeHeldMouseUpFlags.RemoveAt(idx);
+      }
     }
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
   public static FastResult ScrollCoordinate(IntPtr targetHwnd, bool hasPoint, double coordX, double coordY, bool isScreenCoords, int deltaX, int deltaY, int timeoutMs) {
     Stopwatch sw = Stopwatch.StartNew();
-    FastResult b0 = CheckBudget(sw, timeoutMs, false);
+    bool dispatchedAny = false;
+    FastResult b0 = CheckBudget(sw, timeoutMs, dispatchedAny);
     if (b0 != null) return b0;
     if (hasPoint) {
       int screenX;
@@ -17897,7 +18024,13 @@ public static class ImcodesWinFastInput {
       if (!SetCursorPos(screenX, screenY)) {
         return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
       }
+      dispatchedAny = true;
       if (targetHwnd != IntPtr.Zero && !VerifyHitTarget(targetHwnd, screenX, screenY)) {
+        return MakeErr("direct_input_partial_delivery", true, false);
+      }
+    } else if (targetHwnd != IntPtr.Zero) {
+      POINT cur;
+      if (!GetCursorPos(out cur) || !VerifyHitTarget(targetHwnd, cur.X, cur.Y)) {
         return MakeErr("windows_not_dispatched:window_occluded", false, false);
       }
     }
@@ -17911,14 +18044,14 @@ public static class ImcodesWinFastInput {
       list.Add(new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { mouseData = unchecked((uint)rawX), dwFlags = MOUSEEVENTF_HWHEEL } } });
     }
     if (list.Count == 0) return new FastResult { ok = true, code = "", partial = false, timedOut = false };
-    bool dispatchedAny = false;
     FastResult f = Flush(list, sw, timeoutMs, ref dispatchedAny);
     if (f != null) return f;
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
   public static FastResult DragCoordinate(IntPtr targetHwnd, double fromX, double fromY, double toX, double toY, bool isScreenCoords, string button, int durationMs, int timeoutMs) {
     Stopwatch sw = Stopwatch.StartNew();
-    FastResult b0 = CheckBudget(sw, timeoutMs, false);
+    bool dispatchedAny = false;
+    FastResult b0 = CheckBudget(sw, timeoutMs, dispatchedAny);
     if (b0 != null) return b0;
     int sx;
     int sy;
@@ -17950,19 +18083,23 @@ public static class ImcodesWinFastInput {
     if (!SetCursorPos(sx, sy)) {
       return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
     }
+    dispatchedAny = true;
     if (targetHwnd != IntPtr.Zero && !VerifyHitTarget(targetHwnd, sx, sy)) {
-      return MakeErr("windows_not_dispatched:window_occluded", false, false);
+      return MakeErr("direct_input_partial_delivery", true, false);
     }
     uint downFlag;
     uint upFlag;
     MouseFlagsForButton(button, out downFlag, out upFlag);
     bool buttonDown = false;
+    bool releaseFailed = false;
     try {
+      FastResult bDown = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (bDown != null) return bDown;
       if (!SendSingleMouseButton(downFlag)) {
-        int err = Marshal.GetLastWin32Error();
-        return MakeErr("windows_not_dispatched:mouse_sendinput_" + err, false, false);
+        return MakeErr("direct_input_partial_delivery", true, false);
       }
       buttonDown = true;
+      lock (_heldLock) { _activeHeldMouseUpFlags.Add(upFlag); }
       if (durationMs > 0) {
         int availMs = timeoutMs > 0 ? Math.Max(0, timeoutMs - (int)sw.ElapsedMilliseconds - 20) : durationMs;
         int effDur = Math.Min(durationMs, availMs);
@@ -17983,8 +18120,21 @@ public static class ImcodesWinFastInput {
       Thread.Sleep(5);
     } finally {
       if (buttonDown) {
-        SendSingleMouseButton(upFlag);
+        bool needRelease = false;
+        lock (_heldLock) {
+          int idx = _activeHeldMouseUpFlags.LastIndexOf(upFlag);
+          if (idx >= 0) {
+            _activeHeldMouseUpFlags.RemoveAt(idx);
+            needRelease = true;
+          }
+        }
+        if (needRelease && !SendSingleMouseButton(upFlag)) {
+          releaseFailed = true;
+        }
       }
+    }
+    if (releaseFailed) {
+      return MakeErr("direct_input_partial_delivery", true, false);
     }
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
@@ -18083,7 +18233,7 @@ public static class ImcodesWinFastInput {
             if (bg != null) return bg;
             int gx = cur.X + (int)Math.Round((screenX - cur.X) * ((double)s / steps));
             int gy = cur.Y + (int)Math.Round((screenY - cur.Y) * ((double)s / steps));
-            SetCursorPos(gx, gy);
+            if (SetCursorPos(gx, gy)) dispatchedAny = true;
             Thread.Sleep(stepDelay);
           }
         }
@@ -18092,10 +18242,11 @@ public static class ImcodesWinFastInput {
     FastResult b2 = CheckBudget(sw, timeoutMs, dispatchedAny);
     if (b2 != null) return b2;
     if (!SetCursorPos(screenX, screenY)) {
-      return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
+      return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : "windows_not_dispatched:set_cursor_pos_failed", dispatchedAny, false);
     }
+    dispatchedAny = true;
     if (!VerifyHitTarget(targetHwnd, screenX, screenY)) {
-      return MakeErr("windows_not_dispatched:window_occluded", false, false);
+      return MakeErr("direct_input_partial_delivery", true, false);
     }
     uint downFlag = MOUSEEVENTF_LEFTDOWN;
     uint upFlag = MOUSEEVENTF_LEFTUP;
@@ -18142,15 +18293,17 @@ public static class ImcodesWinUia {
   [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr hWnd);
   [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(WinPoint pt);
   [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
-  static IntPtr ResolveActivePopupHwnd(IntPtr hwnd) {
-    if (hwnd == IntPtr.Zero) return IntPtr.Zero;
-    IntPtr popup = GetLastActivePopup(hwnd);
-    if (popup != IntPtr.Zero && popup != hwnd && IsWindowVisible(popup) && !IsIconic(popup)) {
-      return popup;
+  static bool HasPositiveVisibleBounds(AutomationElement el) {
+    try {
+      if (el.Current.IsOffscreen) return false;
+      Rect rc = el.Current.BoundingRectangle;
+      return !rc.IsEmpty && !double.IsInfinity(rc.Width) && !double.IsInfinity(rc.Height) && rc.Width > 0 && rc.Height > 0;
+    } catch {
+      return false;
     }
-    return hwnd;
   }
   static bool IsModalDialogElement(AutomationElement el, string role) {
+    if (!HasPositiveVisibleBounds(el)) return false;
     try {
       object wpObj = null;
       if (el.TryGetCurrentPattern(WindowPattern.Pattern, out wpObj)) {
@@ -18163,6 +18316,22 @@ public static class ImcodesWinUia {
       if (cls == "#32770") return true;
     } catch {}
     return role == "dialog";
+  }
+  static IntPtr ResolveActivePopupHwnd(IntPtr hwnd) {
+    if (hwnd == IntPtr.Zero) return IntPtr.Zero;
+    IntPtr popup = GetLastActivePopup(hwnd);
+    if (popup != IntPtr.Zero && popup != hwnd && IsWindowVisible(popup) && !IsIconic(popup)) {
+      try {
+        AutomationElement popupEl = AutomationElement.FromHandle(popup);
+        if (popupEl != null) {
+          string popupRole = ShortRole(popupEl.Current.ControlType);
+          if (IsModalDialogElement(popupEl, popupRole)) {
+            return popup;
+          }
+        }
+      } catch {}
+    }
+    return hwnd;
   }
   static bool ShouldSkipHiddenMenuChildren(AutomationElement el, string role) {
     if (role != "menu" && role != "menuitem" && role != "menubar") return false;
@@ -18180,13 +18349,8 @@ public static class ImcodesWinUia {
         }
       }
     } catch {}
+    if (!HasPositiveVisibleBounds(el)) return true;
     if (hasExpandedState) return false;
-    if (role == "menubar") return false;
-    try {
-      if (el.Current.IsOffscreen) return true;
-      Rect rc = el.Current.BoundingRectangle;
-      if (rc.IsEmpty || rc.Width <= 0 || rc.Height <= 0) return true;
-    } catch {}
     return false;
   }
   static bool VerifyHitTarget(IntPtr targetHwnd, int screenX, int screenY) {
@@ -18436,22 +18600,23 @@ public static class ImcodesWinUia {
 } catch {
   $script:uiaReady = $false
 }
-[Console]::Out.WriteLine('{"ready":true}')
+[ImcodesWinFastInput]::WriteLineLocked('{"ready":true}')
 while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
   $payload = $null
   try {
+    [ImcodesWinFastInput]::ResetCancelFlag()
     $payload = $line | ConvertFrom-Json
     $id = [int]$payload.id
     $reqTimeoutMs = if ($null -ne $payload.timeoutMs) { [int]$payload.timeoutMs } else { 0 }
     if ([string]$payload.action -eq 'queryForeground') {
       $fg = [ImcodesWinFastInput]::QueryForeground()
-      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$fg.ok; code = [string]$fg.code; appB64 = [string]$fg.appB64; titleB64 = [string]$fg.titleB64; windowId = [long]$fg.windowId; pid = [uint32]$fg.pid } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$fg.ok; code = [string]$fg.code; appB64 = [string]$fg.appB64; titleB64 = [string]$fg.titleB64; windowId = [long]$fg.windowId; pid = [uint32]$fg.pid } | ConvertTo-Json -Compress))
       continue
     }
     if ([string]$payload.action -eq 'uiaTree') {
       if (-not $script:uiaReady) {
-        [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_uia_unavailable' } | ConvertTo-Json -Compress))
+        [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_uia_unavailable' } | ConvertTo-Json -Compress))
         continue
       }
       $targetApp = if ($null -ne $payload.app) { [string]$payload.app } else { '' }
@@ -18473,33 +18638,33 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
       $mn = if ($null -ne $payload.maxNodes) { [int]$payload.maxNodes } else { 200 }
       $md = if ($null -ne $payload.maxDepth) { [int]$payload.maxDepth } else { 20 }
       $tr = [ImcodesWinUia]::ReadTree($hwnd, $resolvedName, $mn, $md, $reqTimeoutMs)
-      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$tr.ok; code = [string]$tr.code; timedOut = [bool]$tr.timedOut; appB64 = [string]$tr.appB64; titleB64 = [string]$tr.titleB64; pid = [int]$tr.pid; generation = [long]$tr.generation; count = [int]$tr.count; truncated = [bool]$tr.truncated; textB64 = [string]$tr.textB64 } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$tr.ok; code = [string]$tr.code; timedOut = [bool]$tr.timedOut; appB64 = [string]$tr.appB64; titleB64 = [string]$tr.titleB64; pid = [int]$tr.pid; generation = [long]$tr.generation; count = [int]$tr.count; truncated = [bool]$tr.truncated; textB64 = [string]$tr.textB64 } | ConvertTo-Json -Compress))
       continue
     }
     if ([string]$payload.action -eq 'uiaElementAction') {
       if (-not $script:uiaReady) {
-        [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_uia_unavailable' } | ConvertTo-Json -Compress))
+        [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_uia_unavailable' } | ConvertTo-Json -Compress))
         continue
       }
       $valStr = if ($null -ne $payload.valueB64 -and -not [string]::IsNullOrEmpty([string]$payload.valueB64)) {
         [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$payload.valueB64))
       } else { '' }
       $ar = [ImcodesWinUia]::ElementAction([string]$payload.elementAction, [long]$payload.generation, [int]$payload.pid, [int]$payload.elementIndex, $valStr)
-      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$ar.ok; code = [string]$ar.code; x = [double]$ar.x; y = [double]$ar.y; hwnd = [long]$ar.hwnd } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$ar.ok; code = [string]$ar.code; x = [double]$ar.x; y = [double]$ar.y; hwnd = [long]$ar.hwnd } | ConvertTo-Json -Compress))
       continue
     }
     if ([string]$payload.action -eq 'clickScreen') {
       $hwndPtr = [IntPtr][long]$payload.hwnd
       $smooth = [bool]($payload.smooth -eq $true)
       $res = [ImcodesWinFastInput]::ClickWindowCoordinate($hwndPtr, [double]$payload.x, [double]$payload.y, $true, [string]$payload.button, [int]$payload.clickCount, $smooth, $reqTimeoutMs)
-      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
       continue
     }
     if ([string]$payload.action -eq 'typeText') {
       $bytes = [Convert]::FromBase64String([string]$payload.textB64)
       $decoded = [System.Text.Encoding]::UTF8.GetString($bytes)
       $res = [ImcodesWinFastInput]::TypeText($decoded, $reqTimeoutMs)
-      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
       continue
     }
     $resolveTargetHwnd = {
@@ -18510,7 +18675,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
       $match = $wins | Where-Object { $_.ProcessName -ieq $procName } | Select-Object -First 1
       if ($null -eq $match) { $match = $wins | Where-Object { $_.MainWindowTitle -like "*$appName*" } | Select-Object -First 1 }
       if ($null -eq $match) { return [IntPtr]::Zero }
-      return [ImcodesWinFastInput]::ResolveActivePopup($match.MainWindowHandle)
+      return $match.MainWindowHandle
     }
     $act = [string]$payload.action
     if ($act -eq 'pressKey' -or $act -eq 'holdKey') {
@@ -18518,7 +18683,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
       if ($null -ne $payload.app -and -not [string]::IsNullOrWhiteSpace([string]$payload.app)) {
         $targetHwnd = & $resolveTargetHwnd ([string]$payload.app)
         if ($targetHwnd -eq [IntPtr]::Zero) {
-          [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+          [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
           continue
         }
       }
@@ -18531,7 +18696,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
         $holdMs = if ($null -ne $payload.holdMs) { [int]$payload.holdMs } else { 0 }
         $res = [ImcodesWinFastInput]::PressKeys($targetHwnd, $keyArr, $holdMs, $reqTimeoutMs)
       }
-      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
       continue
     }
     if ($act -eq 'move' -or $act -eq 'mouseDown' -or $act -eq 'mouseUp' -or $act -eq 'scroll' -or $act -eq 'drag') {
@@ -18539,7 +18704,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
       if ($null -ne $payload.app -and -not [string]::IsNullOrWhiteSpace([string]$payload.app)) {
         $targetHwnd = & $resolveTargetHwnd ([string]$payload.app)
         if ($targetHwnd -eq [IntPtr]::Zero) {
-          [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+          [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
           continue
         }
       }
@@ -18560,18 +18725,18 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
         $durMs = if ($null -ne $payload.durationMs) { [int]$payload.durationMs } else { 0 }
         $res = [ImcodesWinFastInput]::DragCoordinate($targetHwnd, [double]$payload.fromX, [double]$payload.fromY, [double]$payload.toX, [double]$payload.toY, $isScreen, [string]$payload.button, $durMs, $reqTimeoutMs)
       }
-      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
       continue
     }
     $app = [string]$payload.app
     $hwndTarget = & $resolveTargetHwnd $app
     if ($hwndTarget -eq [IntPtr]::Zero) {
-      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
       continue
     }
     $smooth = [bool]($payload.smooth -eq $true)
     $res = [ImcodesWinFastInput]::ClickCoordinate($hwndTarget, [double]$payload.x, [double]$payload.y, [string]$payload.button, [int]$payload.clickCount, $smooth, $reqTimeoutMs)
-    [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+    [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
   } catch {
     $ex = $_.Exception
     while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
@@ -18580,7 +18745,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
     $isTimedOut = ($msg -like '*deadline_exceeded*')
     $code = if ($isPartial) { 'direct_input_partial_delivery' } elseif ($isTimedOut) { 'windows_not_dispatched:deadline_exceeded' } elseif (-not [string]::IsNullOrWhiteSpace($msg)) { $msg } else { 'windows_fast_input_exception' }
     $outId = if ($null -ne $payload -and $null -ne $payload.id) { [int]$payload.id } else { -1 }
-    [Console]::Out.WriteLine(([pscustomobject]@{ id = $outId; ok = $false; code = $code; partial = $isPartial; timedOut = $isTimedOut } | ConvertTo-Json -Compress))
+    [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $outId; ok = $false; code = $code; partial = $isPartial; timedOut = $isTimedOut } | ConvertTo-Json -Compress))
   }
 }
 "##
@@ -19168,7 +19333,10 @@ impl WindowsFastInputClient {
             resp_line.clear();
             let read_res = tokio::select! {
                 _ = wait_cancel_changed(cancel_rx) => {
-                    if let Some(c) = guard.take() {
+                    if let Some(mut c) = guard.take() {
+                        if mutating_input {
+                            Self::send_cancel_release_and_await(&mut c.client, id).await;
+                        }
                         c.client.terminate();
                     }
                     return Err(DirectInputOutcome::Fatal {
@@ -19211,7 +19379,10 @@ impl WindowsFastInputClient {
                     }
                 }
                 Err(_) => {
-                    if let Some(c) = guard.take() {
+                    if let Some(mut c) = guard.take() {
+                        if mutating_input {
+                            Self::send_cancel_release_and_await(&mut c.client, id).await;
+                        }
                         c.client.terminate();
                     }
                     if mutating_input {
@@ -19227,6 +19398,37 @@ impl WindowsFastInputClient {
                         cancelled: false,
                     });
                 }
+            }
+        }
+    }
+
+    async fn send_cancel_release_and_await(client: &mut Self, orig_id: u64) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let cancel_id = client.next_id;
+        client.next_id = client.next_id.saturating_add(1);
+        let msg = format!("{{\"action\":\"cancelRelease\",\"id\":{cancel_id}}}\n");
+        let grace_deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+        let write_ok = tokio::time::timeout_at(grace_deadline, async {
+            client.stdin.write_all(msg.as_bytes()).await?;
+            client.stdin.flush().await
+        })
+        .await;
+        if !matches!(write_ok, Ok(Ok(()))) {
+            return;
+        }
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            match tokio::time::timeout_at(grace_deadline, client.stdout.read_line(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    if let Ok(val) = serde_json::from_str::<Value>(buf.trim()) {
+                        let got_id = val.get("id").and_then(|v| v.as_u64());
+                        if got_id == Some(cancel_id) || got_id == Some(orig_id) {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
             }
         }
     }
@@ -19970,6 +20172,139 @@ fn xdotool_button_num(button: CoordinateClickButton) -> &'static str {
 }
 
 #[cfg(any(target_os = "linux", test))]
+const XDOTOOL_GEOM_BATCH_CHUNK_SIZE: usize = 32;
+
+#[cfg(any(target_os = "linux", test))]
+fn build_xdotool_batch_geometry_chunks(wids: &[i64], chunk_size: usize) -> Vec<Vec<i64>> {
+    let eff = chunk_size.max(1);
+    wids.chunks(eff).map(|c| c.to_vec()).collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn missing_geometry_window_ids(
+    requested: &[i64],
+    bounds_map: &HashMap<i64, WindowBoundsEntry>,
+) -> Vec<i64> {
+    requested
+        .iter()
+        .copied()
+        .filter(|id| !bounds_map.contains_key(id))
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_mutating_cmd_result(
+    res: Result<(bool, String), (&'static str, bool, bool)>,
+    dispatched_any: bool,
+) -> DirectInputOutcome {
+    match res {
+        Ok((true, _)) => DirectInputOutcome::Completed,
+        Ok((false, _)) => DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out: false,
+            cancelled: false,
+        },
+        Err((code, timed_out, cancelled)) => {
+            if !dispatched_any && !timed_out && !cancelled && code == "linux_desktop_tool_spawn_failed" {
+                DirectInputOutcome::Fallback(code.to_string())
+            } else {
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out,
+                    cancelled,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn check_linux_no_coord_target_cursor(
+    stacking_bottom_to_top: &[i64],
+    target_wid: i64,
+    bounds_by_wid: &HashMap<i64, WindowBoundsEntry>,
+    cur_x: f64,
+    cur_y: f64,
+) -> Result<(), &'static str> {
+    let Some(tb) = bounds_by_wid
+        .get(&target_wid)
+        .filter(|b| b.width.is_finite() && b.height.is_finite() && b.width > 0.0 && b.height > 0.0)
+    else {
+        return Err("linux_occlusion_unverified");
+    };
+    if cur_x < tb.x || cur_y < tb.y || cur_x > tb.x + tb.width || cur_y > tb.y + tb.height {
+        return Err("coords_out_of_window");
+    }
+    check_x11_window_occlusion(stacking_bottom_to_top, target_wid, bounds_by_wid, cur_x, cur_y)
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn read_bounded_stdout_and_wait(
+    child: &mut tokio::process::Child,
+    max_bytes: usize,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(std::process::ExitStatus, Vec<u8>, bool), (&'static str, bool, bool)> {
+    use tokio::io::AsyncReadExt;
+    let mut stdout = child.stdout.take();
+    let reader_task = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        let mut overflowed = false;
+        if let Some(ref mut out) = stdout {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match out.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if kept.len() < max_bytes {
+                            let take = (max_bytes - kept.len()).min(n);
+                            kept.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                overflowed = true;
+                            }
+                        } else {
+                            overflowed = true;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        (kept, overflowed)
+    });
+    let mut reader_task = reader_task;
+    let status = tokio::select! {
+        _ = wait_cancel_changed(cancel_rx) => {
+            let _ = child.kill().await;
+            reader_task.abort();
+            return Err(("authority_revoked", false, true));
+        }
+        res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), child.wait()) => match res {
+            Ok(Ok(st)) => st,
+            Ok(Err(_)) => {
+                reader_task.abort();
+                return Err(("linux_desktop_tool_wait_failed", false, false));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                reader_task.abort();
+                return Err(("deadline_exceeded", true, false));
+            }
+        }
+    };
+    let (buf, overflowed) = match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline.max(Instant::now() + Duration::from_millis(250))),
+        &mut reader_task,
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        _ => (Vec::new(), true),
+    };
+    Ok((status, buf, overflowed))
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn build_xdotool_batch_geometry_args(wids: &[i64]) -> Vec<String> {
     let mut args = Vec::with_capacity(wids.len() * 3);
     for &wid in wids {
@@ -20349,14 +20684,15 @@ async fn query_linux_installed_locales(
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-async fn run_linux_desktop_cmd_output(
+async fn run_linux_desktop_cmd_output_bounded(
     ctx: &LinuxDesktopContext,
     prog: &Path,
     argv: &[String],
     utf8_override: Option<&str>,
+    max_bytes: usize,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
-) -> Result<(bool, String), (&'static str, bool, bool)> {
+) -> Result<(bool, String, bool), (&'static str, bool, bool)> {
     let drop_user = ctx.user.as_ref().map(|u| (u.uid, u.gid));
     let mut cmd = tokio::process::Command::new(prog);
     cmd.args(argv)
@@ -20382,27 +20718,35 @@ async fn run_linux_desktop_cmd_output(
         Ok(c) => c,
         Err(_) => return Err(("linux_desktop_tool_spawn_failed", false, false)),
     };
-    let mut stdout = child.stdout.take();
-    let status = tokio::select! {
-        _ = wait_cancel_changed(cancel_rx) => {
-            let _ = child.kill().await;
-            return Err(("authority_revoked", false, true));
-        }
-        res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), child.wait()) => match res {
-            Ok(Ok(st)) => st,
-            Ok(Err(_)) => return Err(("linux_desktop_tool_wait_failed", false, false)),
-            Err(_) => {
-                let _ = child.kill().await;
-                return Err(("deadline_exceeded", true, false));
-            }
-        }
-    };
-    let mut buf = Vec::new();
-    if let Some(ref mut out) = stdout {
-        use tokio::io::AsyncReadExt;
-        let _ = out.take(16 * 1024).read_to_end(&mut buf).await;
-    }
-    Ok((status.success(), String::from_utf8_lossy(&buf).to_string()))
+    let (status, buf, overflowed) =
+        read_bounded_stdout_and_wait(&mut child, max_bytes, deadline, cancel_rx).await?;
+    Ok((
+        status.success(),
+        String::from_utf8_lossy(&buf).to_string(),
+        overflowed,
+    ))
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn run_linux_desktop_cmd_output(
+    ctx: &LinuxDesktopContext,
+    prog: &Path,
+    argv: &[String],
+    utf8_override: Option<&str>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(bool, String), (&'static str, bool, bool)> {
+    let (ok, out, _overflowed) = run_linux_desktop_cmd_output_bounded(
+        ctx,
+        prog,
+        argv,
+        utf8_override,
+        16 * 1024,
+        deadline,
+        cancel_rx,
+    )
+    .await?;
+    Ok((ok, out))
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -20561,31 +20905,79 @@ async fn find_linux_x11_window_id(
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-async fn resolve_and_verify_linux_x11_point(
+async fn fetch_linux_x11_stacking_and_bounds(
     ctx: &LinuxDesktopContext,
     xdotool: &Path,
-    app: &str,
-    rel_x: f64,
-    rel_y: f64,
-    coords_are_screen: bool,
+    win_id: &str,
+    target_num: i64,
     check_occlusion: bool,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
-) -> Result<(String, WindowBoundsEntry, f64, f64), DirectInputOutcome> {
-    let win_id = find_linux_x11_window_id(ctx, xdotool, app, deadline, cancel_rx).await?;
-    let target_num = win_id.parse::<i64>().unwrap_or(0);
+) -> Result<(Vec<i64>, Option<usize>, HashMap<i64, WindowBoundsEntry>), DirectInputOutcome> {
     let path_var = ctx.env.get("PATH").map(|s| s.as_str());
-
-    // Fetch stacking order first so target + all above windows can be queried in ONE batched xdotool call.
     let mut stacking: Vec<i64> = Vec::new();
     let mut target_pos: Option<usize> = None;
     if check_occlusion && target_num > 0 {
         if let Some(xprop) = find_in_path_env(path_var, "xprop") {
             let xprop_argv = vec!["-root".to_string(), "_NET_CLIENT_LIST_STACKING".to_string()];
-            match run_linux_desktop_cmd_output(ctx, &xprop, &xprop_argv, None, deadline, cancel_rx).await {
-                Ok((true, stack_out)) => {
+            match run_linux_desktop_cmd_output_bounded(ctx, &xprop, &xprop_argv, None, 64 * 1024, deadline, cancel_rx).await {
+                Ok((true, stack_out, false)) => {
                     stacking = parse_x11_client_list_stacking(&stack_out);
                     target_pos = stacking.iter().position(|&id| id == target_num);
+                }
+                Ok((true, _, true)) | Ok((false, _, _)) => {}
+                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                    return Err(DirectInputOutcome::Fatal {
+                        error: code.to_string(),
+                        timed_out,
+                        cancelled,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    let mut bounds_map: HashMap<i64, WindowBoundsEntry> = HashMap::new();
+    if let Some(pos) = target_pos {
+        let mut query_wids = Vec::with_capacity(1 + stacking.len().saturating_sub(pos + 1));
+        query_wids.push(target_num);
+        query_wids.extend_from_slice(&stacking[pos + 1..]);
+        for chunk in build_xdotool_batch_geometry_chunks(&query_wids, XDOTOOL_GEOM_BATCH_CHUNK_SIZE) {
+            let batch_argv = build_xdotool_batch_geometry_args(&chunk);
+            match run_linux_desktop_cmd_output_bounded(ctx, xdotool, &batch_argv, None, 128 * 1024, deadline, cancel_rx).await {
+                Ok((true, batch_out, false)) => {
+                    for (wid, b) in parse_xdotool_multi_window_geometry_shell(&batch_out) {
+                        bounds_map.insert(wid, b);
+                    }
+                }
+                Ok((true, batch_out, true)) => {
+                    for (wid, b) in parse_xdotool_multi_window_geometry_shell(&batch_out) {
+                        bounds_map.insert(wid, b);
+                    }
+                }
+                Ok((false, _, _)) => {}
+                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                    return Err(DirectInputOutcome::Fatal {
+                        error: code.to_string(),
+                        timed_out,
+                        cancelled,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        for missing_id in missing_geometry_window_ids(&query_wids, &bounds_map) {
+            let ab_argv = vec![
+                "getwindowgeometry".to_string(),
+                "--shell".to_string(),
+                missing_id.to_string(),
+            ];
+            match run_linux_desktop_cmd_output(ctx, xdotool, &ab_argv, None, deadline, cancel_rx).await {
+                Ok((true, ab_out)) => {
+                    if let Some(ab) = parse_xdotool_window_geometry_shell(&ab_out) {
+                        bounds_map.insert(missing_id, ab);
+                    }
                 }
                 Ok((false, _)) => {}
                 Err((code, timed_out, cancelled)) if timed_out || cancelled => {
@@ -20600,37 +20992,11 @@ async fn resolve_and_verify_linux_x11_point(
         }
     }
 
-    let mut bounds_map: HashMap<i64, WindowBoundsEntry> = HashMap::new();
-    let mut batch_ok = false;
-    if let Some(pos) = target_pos {
-        let mut query_wids = Vec::with_capacity(1 + stacking.len().saturating_sub(pos + 1));
-        query_wids.push(target_num);
-        query_wids.extend_from_slice(&stacking[pos + 1..]);
-        let batch_argv = build_xdotool_batch_geometry_args(&query_wids);
-        match run_linux_desktop_cmd_output(ctx, xdotool, &batch_argv, None, deadline, cancel_rx).await {
-            Ok((true, batch_out)) => {
-                bounds_map = parse_xdotool_multi_window_geometry_shell(&batch_out);
-                batch_ok = bounds_map.contains_key(&target_num);
-            }
-            Ok((false, _)) => {}
-            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                return Err(DirectInputOutcome::Fatal {
-                    error: code.to_string(),
-                    timed_out,
-                    cancelled,
-                });
-            }
-            Err(_) => {}
-        }
-    }
-
-    let bounds = if let Some(b) = bounds_map.get(&target_num).cloned() {
-        b
-    } else {
+    if !bounds_map.contains_key(&target_num) {
         let geom_argv = vec![
             "getwindowgeometry".to_string(),
             "--shell".to_string(),
-            win_id.clone(),
+            win_id.to_string(),
         ];
         let (ok, geom_out) =
             match run_linux_desktop_cmd_output(ctx, xdotool, &geom_argv, None, deadline, cancel_rx).await {
@@ -20657,10 +21023,148 @@ async fn resolve_and_verify_linux_x11_point(
                 "linux_window_geometry_unparseable".to_string(),
             ));
         };
-        bounds_map.insert(target_num, b.clone());
-        b
-    };
+        bounds_map.insert(target_num, b);
+    }
 
+    Ok((stacking, target_pos, bounds_map))
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn verify_linux_x11_active_fallback_if_needed(
+    ctx: &LinuxDesktopContext,
+    xdotool: &Path,
+    win_id: &str,
+    target_num: i64,
+    stacking: &[i64],
+    target_pos: Option<usize>,
+    bounds_map: &HashMap<i64, WindowBoundsEntry>,
+    abs_x: f64,
+    abs_y: f64,
+    check_bounds: bool,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(), DirectInputOutcome> {
+    if target_pos.is_some() {
+        let res = if check_bounds {
+            check_linux_no_coord_target_cursor(stacking, target_num, bounds_map, abs_x, abs_y)
+        } else {
+            check_x11_window_occlusion(stacking, target_num, bounds_map, abs_x, abs_y)
+        };
+        return res.map_err(|e| DirectInputOutcome::Fallback(e.to_string()));
+    }
+    if check_bounds {
+        let Some(tb) = bounds_map
+            .get(&target_num)
+            .filter(|b| b.width.is_finite() && b.height.is_finite() && b.width > 0.0 && b.height > 0.0)
+        else {
+            return Err(DirectInputOutcome::Fallback(
+                "linux_occlusion_unverified".to_string(),
+            ));
+        };
+        if abs_x < tb.x || abs_y < tb.y || abs_x > tb.x + tb.width || abs_y > tb.y + tb.height {
+            return Err(DirectInputOutcome::Fallback(
+                "coords_out_of_window".to_string(),
+            ));
+        }
+    }
+    let active_argv = vec!["getactivewindow".to_string()];
+    match run_linux_desktop_cmd_output(ctx, xdotool, &active_argv, None, deadline, cancel_rx).await {
+        Ok((true, active_out)) if active_out.trim() == win_id => Ok(()),
+        Ok(_) => Err(DirectInputOutcome::Fallback(
+            "linux_occlusion_unverified".to_string(),
+        )),
+        Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+            Err(DirectInputOutcome::Fatal {
+                error: code.to_string(),
+                timed_out,
+                cancelled,
+            })
+        }
+        Err(e) => Err(DirectInputOutcome::Fallback(e.0.to_string())),
+    }
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn resolve_and_verify_linux_x11_cursor_on_app(
+    ctx: &LinuxDesktopContext,
+    xdotool: &Path,
+    app: &str,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(), DirectInputOutcome> {
+    let win_id = find_linux_x11_window_id(ctx, xdotool, app, deadline, cancel_rx).await?;
+    let target_num = win_id.parse::<i64>().unwrap_or(0);
+    let loc_argv = vec!["getmouselocation".to_string(), "--shell".to_string()];
+    let (ok, loc_out) =
+        match run_linux_desktop_cmd_output(ctx, xdotool, &loc_argv, None, deadline, cancel_rx).await {
+            Ok(v) => v,
+            Err((code, timed_out, cancelled)) => {
+                return Err(if timed_out || cancelled {
+                    DirectInputOutcome::Fatal {
+                        error: code.to_string(),
+                        timed_out,
+                        cancelled,
+                    }
+                } else {
+                    DirectInputOutcome::Fallback(code.to_string())
+                });
+            }
+        };
+    if !ok {
+        return Err(DirectInputOutcome::Fallback(
+            "linux_occlusion_unverified".to_string(),
+        ));
+    }
+    let Some((cur_x, cur_y)) = parse_xdotool_mouselocation_shell(&loc_out) else {
+        return Err(DirectInputOutcome::Fallback(
+            "linux_occlusion_unverified".to_string(),
+        ));
+    };
+    let (stacking, target_pos, bounds_map) =
+        fetch_linux_x11_stacking_and_bounds(ctx, xdotool, &win_id, target_num, true, deadline, cancel_rx)
+            .await?;
+    verify_linux_x11_active_fallback_if_needed(
+        ctx,
+        xdotool,
+        &win_id,
+        target_num,
+        &stacking,
+        target_pos,
+        &bounds_map,
+        cur_x,
+        cur_y,
+        true,
+        deadline,
+        cancel_rx,
+    )
+    .await
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn resolve_and_verify_linux_x11_point(
+    ctx: &LinuxDesktopContext,
+    xdotool: &Path,
+    app: &str,
+    rel_x: f64,
+    rel_y: f64,
+    coords_are_screen: bool,
+    check_occlusion: bool,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(String, WindowBoundsEntry, f64, f64), DirectInputOutcome> {
+    let win_id = find_linux_x11_window_id(ctx, xdotool, app, deadline, cancel_rx).await?;
+    let target_num = win_id.parse::<i64>().unwrap_or(0);
+    let (stacking, target_pos, bounds_map) = fetch_linux_x11_stacking_and_bounds(
+        ctx,
+        xdotool,
+        &win_id,
+        target_num,
+        check_occlusion,
+        deadline,
+        cancel_rx,
+    )
+    .await?;
+    let bounds = bounds_map[&target_num].clone();
     let (abs_x, abs_y) = if coords_are_screen {
         if rel_x < bounds.x
             || rel_y < bounds.y
@@ -20680,60 +21184,21 @@ async fn resolve_and_verify_linux_x11_point(
     };
 
     if check_occlusion {
-        let mut occlusion_verified = false;
-        if let Some(pos) = target_pos {
-            if !batch_ok {
-                for &above_id in &stacking[pos + 1..] {
-                    if bounds_map.contains_key(&above_id) {
-                        continue;
-                    }
-                    let ab_argv = vec![
-                        "getwindowgeometry".to_string(),
-                        "--shell".to_string(),
-                        above_id.to_string(),
-                    ];
-                    match run_linux_desktop_cmd_output(ctx, xdotool, &ab_argv, None, deadline, cancel_rx).await {
-                        Ok((true, ab_out)) => {
-                            if let Some(ab) = parse_xdotool_window_geometry_shell(&ab_out) {
-                                bounds_map.insert(above_id, ab);
-                            }
-                        }
-                        Ok((false, _)) => {}
-                        Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                            return Err(DirectInputOutcome::Fatal {
-                                error: code.to_string(),
-                                timed_out,
-                                cancelled,
-                            });
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
-            if let Err(e) = check_x11_window_occlusion(&stacking, target_num, &bounds_map, abs_x, abs_y) {
-                return Err(DirectInputOutcome::Fallback(e.to_string()));
-            }
-            occlusion_verified = true;
-        }
-        if !occlusion_verified {
-            let active_argv = vec!["getactivewindow".to_string()];
-            match run_linux_desktop_cmd_output(ctx, xdotool, &active_argv, None, deadline, cancel_rx).await {
-                Ok((true, active_out)) if active_out.trim() == win_id => {}
-                Ok(_) => {
-                    return Err(DirectInputOutcome::Fallback(
-                        "linux_occlusion_unverified".to_string(),
-                    ))
-                }
-                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                    return Err(DirectInputOutcome::Fatal {
-                        error: code.to_string(),
-                        timed_out,
-                        cancelled,
-                    });
-                }
-                Err(e) => return Err(DirectInputOutcome::Fallback(e.0.to_string())),
-            }
-        }
+        verify_linux_x11_active_fallback_if_needed(
+            ctx,
+            xdotool,
+            &win_id,
+            target_num,
+            &stacking,
+            target_pos,
+            &bounds_map,
+            abs_x,
+            abs_y,
+            false,
+            deadline,
+            cancel_rx,
+        )
+        .await?;
     }
 
     Ok((win_id, bounds, abs_x, abs_y))
@@ -20774,6 +21239,7 @@ async fn run_direct_linux_click(
         Err(outcome) => return outcome,
     };
 
+    let mut dispatched_any = false;
     if args.smooth {
         let loc_argv = vec!["getmouselocation".to_string(), "--shell".to_string()];
         match run_linux_desktop_cmd_output(&ctx, &xdotool, &loc_argv, None, deadline, cancel_rx).await {
@@ -20782,14 +21248,22 @@ async fn run_direct_linux_click(
                     for (sx, sy) in build_linux_smooth_mousemove_steps(cur_x, cur_y, abs_x, abs_y, 8) {
                         if cancel_rx.has_changed().unwrap_or(false) {
                             return DirectInputOutcome::Fatal {
-                                error: "authority_revoked".to_string(),
+                                error: if dispatched_any {
+                                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                                } else {
+                                    "authority_revoked".to_string()
+                                },
                                 timed_out: false,
                                 cancelled: true,
                             };
                         }
                         if remaining_until(deadline).is_zero() {
                             return DirectInputOutcome::Fatal {
-                                error: "deadline_exceeded".to_string(),
+                                error: if dispatched_any {
+                                    DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                                } else {
+                                    "deadline_exceeded".to_string()
+                                },
                                 timed_out: true,
                                 cancelled: false,
                             };
@@ -20800,21 +21274,21 @@ async fn run_direct_linux_click(
                             sx.to_string(),
                             sy.to_string(),
                         ];
-                        match run_linux_desktop_cmd_output(&ctx, &xdotool, &mv_argv, None, deadline, cancel_rx).await {
-                            Ok((true, _)) => {}
-                            Ok((false, _)) => return DirectInputOutcome::Fallback("linux_xdotool_move_failed".to_string()),
-                            Err((code, timed_out, cancelled)) => {
-                                return if timed_out || cancelled {
-                                    DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
-                                } else {
-                                    DirectInputOutcome::Fallback(code.to_string())
-                                };
+                        let mv_res = run_linux_desktop_cmd_output(&ctx, &xdotool, &mv_argv, None, deadline, cancel_rx).await;
+                        match classify_linux_mutating_cmd_result(mv_res, dispatched_any) {
+                            DirectInputOutcome::Completed => {
+                                dispatched_any = true;
                             }
+                            other => return other,
                         }
                         tokio::select! {
                             _ = wait_cancel_changed(cancel_rx) => {
                                 return DirectInputOutcome::Fatal {
-                                    error: "authority_revoked".to_string(),
+                                    error: if dispatched_any {
+                                        DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                                    } else {
+                                        "authority_revoked".to_string()
+                                    },
                                     timed_out: false,
                                     cancelled: true,
                                 };
@@ -20838,35 +21312,8 @@ async fn run_direct_linux_click(
         args.button,
         args.clicks,
     );
-    match run_linux_desktop_cmd_output(&ctx, &xdotool, &click_argv, None, deadline, cancel_rx).await {
-        Ok((true, _)) => DirectInputOutcome::Completed,
-        Ok((false, _)) => {
-            if args.clicks > 1 {
-                DirectInputOutcome::Fatal {
-                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                    timed_out: false,
-                    cancelled: false,
-                }
-            } else {
-                DirectInputOutcome::Fallback("linux_xdotool_click_failed".to_string())
-            }
-        }
-        Err((code, timed_out, cancelled)) => {
-            if timed_out || cancelled {
-                DirectInputOutcome::Fatal {
-                    error: if args.clicks > 1 {
-                        DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
-                    } else {
-                        code.to_string()
-                    },
-                    timed_out,
-                    cancelled,
-                }
-            } else {
-                DirectInputOutcome::Fallback(code.to_string())
-            }
-        }
-    }
+    let click_res = run_linux_desktop_cmd_output(&ctx, &xdotool, &click_argv, None, deadline, cancel_rx).await;
+    classify_linux_mutating_cmd_result(click_res, dispatched_any)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -20898,35 +21345,14 @@ where
     let down_argv = linux_xdotool_keydown_args(keysyms);
     let up_argv = linux_xdotool_keyup_args(keysyms);
     let (_uncancel_tx, mut uncancel_rx) = watch::channel(0u64);
-    match runner.run_cmd(xdotool.to_path_buf(), down_argv, cancel_rx).await {
-        Ok((true, _)) => {}
-        Ok((false, _)) => {
-            if keysyms.len() > 1 {
-                let _ = runner.run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx).await;
-                return DirectInputOutcome::Fatal {
-                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                    timed_out: false,
-                    cancelled: false,
-                };
-            }
-            return DirectInputOutcome::Fallback("linux_xdotool_keydown_failed".to_string());
+    let down_res = runner.run_cmd(xdotool.to_path_buf(), down_argv, cancel_rx).await;
+    if !matches!(down_res, Ok((true, _))) {
+        if !matches!(down_res, Err(("linux_desktop_tool_spawn_failed", false, false))) {
+            let _ = runner
+                .run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx)
+                .await;
         }
-        Err((code, timed_out, cancelled)) => {
-            let _ = runner.run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx).await;
-            return if timed_out || cancelled {
-                DirectInputOutcome::Fatal {
-                    error: if keysyms.len() > 1 {
-                        DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
-                    } else {
-                        code.to_string()
-                    },
-                    timed_out,
-                    cancelled,
-                }
-            } else {
-                DirectInputOutcome::Fallback(code.to_string())
-            };
-        }
+        return classify_linux_mutating_cmd_result(down_res, false);
     }
 
     let hold_until = Instant::now() + Duration::from_millis(hold_ms.clamp(10, 10_000));
@@ -21012,40 +21438,32 @@ where
     }
     if duration_ms == 0 {
         let argv = linux_xdotool_drag_args(sx, sy, ex, ey, button);
-        return match runner.run_cmd(xdotool.to_path_buf(), argv, cancel_rx).await {
-            Ok((true, _)) => DirectInputOutcome::Completed,
-            Ok((false, _)) => DirectInputOutcome::Fatal {
-                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                timed_out: false,
-                cancelled: false,
-            },
-            Err((_code, timed_out, cancelled)) => DirectInputOutcome::Fatal {
-                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                timed_out,
-                cancelled,
-            },
-        };
+        let up_argv = linux_xdotool_mouse_button_state_args(None, button, false);
+        let (_uncancel_tx, mut uncancel_rx) = watch::channel(0u64);
+        let res = runner.run_cmd(xdotool.to_path_buf(), argv, cancel_rx).await;
+        if matches!(res, Ok((true, _))) {
+            return DirectInputOutcome::Completed;
+        }
+        if let Err(("linux_desktop_tool_spawn_failed", false, false)) = res {
+            return DirectInputOutcome::Fallback("linux_desktop_tool_spawn_failed".to_string());
+        }
+        let _ = runner
+            .run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx)
+            .await;
+        return classify_linux_mutating_cmd_result(res, true);
     }
 
     let down_argv = linux_xdotool_mouse_button_state_args(Some((sx, sy)), button, true);
     let up_argv = linux_xdotool_mouse_button_state_args(None, button, false);
     let (_uncancel_tx, mut uncancel_rx) = watch::channel(0u64);
-    match runner.run_cmd(xdotool.to_path_buf(), down_argv, cancel_rx).await {
-        Ok((true, _)) => {}
-        Ok((false, _)) => {
-            return DirectInputOutcome::Fallback("linux_xdotool_mousedown_failed".to_string());
+    let down_res = runner.run_cmd(xdotool.to_path_buf(), down_argv, cancel_rx).await;
+    if !matches!(down_res, Ok((true, _))) {
+        if !matches!(down_res, Err(("linux_desktop_tool_spawn_failed", false, false))) {
+            let _ = runner
+                .run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx)
+                .await;
         }
-        Err((code, timed_out, cancelled)) => {
-            if timed_out || cancelled {
-                let _ = runner.run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx).await;
-                return DirectInputOutcome::Fatal {
-                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                    timed_out,
-                    cancelled,
-                };
-            }
-            return DirectInputOutcome::Fallback(code.to_string());
-        }
+        return classify_linux_mutating_cmd_result(down_res, false);
     }
 
     let steps = (duration_ms / 16).clamp(2, 24) as usize;
@@ -21171,17 +21589,8 @@ async fn run_direct_linux_extra_input(
                 }
             }
             let argv = linux_xdotool_key_combo_args(&keysyms);
-            match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
-                Ok((true, _)) => DirectInputOutcome::Completed,
-                Ok((false, _)) => DirectInputOutcome::Fallback("linux_xdotool_key_failed".to_string()),
-                Err((code, timed_out, cancelled)) => {
-                    if timed_out || cancelled {
-                        DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
-                    } else {
-                        DirectInputOutcome::Fallback(code.to_string())
-                    }
-                }
-            }
+            let res = run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await;
+            classify_linux_mutating_cmd_result(res, false)
         }
         FastExtraInputOp::HoldKey { app, keys, mode } => {
             let keysyms = match linux_resolve_keysym_combo(&keys) {
@@ -21219,31 +21628,13 @@ async fn run_direct_linux_extra_input(
                 }
                 FastKeyHoldMode::Down => {
                     let argv = linux_xdotool_keydown_args(&keysyms);
-                    match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
-                        Ok((true, _)) => DirectInputOutcome::Completed,
-                        Ok((false, _)) => DirectInputOutcome::Fallback("linux_xdotool_keydown_failed".to_string()),
-                        Err((code, timed_out, cancelled)) => {
-                            if timed_out || cancelled {
-                                DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
-                            } else {
-                                DirectInputOutcome::Fallback(code.to_string())
-                            }
-                        }
-                    }
+                    let res = run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await;
+                    classify_linux_mutating_cmd_result(res, false)
                 }
                 FastKeyHoldMode::Up => {
                     let argv = linux_xdotool_keyup_args(&keysyms);
-                    match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
-                        Ok((true, _)) => DirectInputOutcome::Completed,
-                        Ok((false, _)) => DirectInputOutcome::Fallback("linux_xdotool_keyup_failed".to_string()),
-                        Err((code, timed_out, cancelled)) => {
-                            if timed_out || cancelled {
-                                DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
-                            } else {
-                                DirectInputOutcome::Fallback(code.to_string())
-                            }
-                        }
-                    }
+                    let res = run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await;
+                    classify_linux_mutating_cmd_result(res, false)
                 }
             }
         }
@@ -21266,6 +21657,7 @@ async fn run_direct_linux_extra_input(
             } else {
                 (x, y)
             };
+            let mut dispatched_any = false;
             if smooth {
                 let loc_argv = vec!["getmouselocation".to_string(), "--shell".to_string()];
                 if let Ok((true, loc_out)) =
@@ -21274,26 +21666,46 @@ async fn run_direct_linux_extra_input(
                     if let Some((cur_x, cur_y)) = parse_xdotool_mouselocation_shell(&loc_out) {
                         for (sx, sy) in build_linux_smooth_mousemove_steps(cur_x, cur_y, abs_x, abs_y, 8) {
                             if cancel_rx.has_changed().unwrap_or(false) {
-                                return DirectInputOutcome::Fatal { error: "authority_revoked".to_string(), timed_out: false, cancelled: true };
+                                return DirectInputOutcome::Fatal {
+                                    error: if dispatched_any {
+                                        DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                                    } else {
+                                        "authority_revoked".to_string()
+                                    },
+                                    timed_out: false,
+                                    cancelled: true,
+                                };
                             }
                             if remaining_until(deadline).is_zero() {
-                                return DirectInputOutcome::Fatal { error: "deadline_exceeded".to_string(), timed_out: true, cancelled: false };
+                                return DirectInputOutcome::Fatal {
+                                    error: if dispatched_any {
+                                        DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                                    } else {
+                                        "deadline_exceeded".to_string()
+                                    },
+                                    timed_out: true,
+                                    cancelled: false,
+                                };
                             }
                             let mv_argv = linux_xdotool_move_args(sx, sy);
-                            match run_linux_desktop_cmd_output(&ctx, &xdotool, &mv_argv, None, deadline, cancel_rx).await {
-                                Ok((true, _)) => {}
-                                Ok((false, _)) => return DirectInputOutcome::Fallback("linux_xdotool_move_failed".to_string()),
-                                Err((code, timed_out, cancelled)) => {
-                                    return if timed_out || cancelled {
-                                        DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
-                                    } else {
-                                        DirectInputOutcome::Fallback(code.to_string())
-                                    };
+                            let mv_res = run_linux_desktop_cmd_output(&ctx, &xdotool, &mv_argv, None, deadline, cancel_rx).await;
+                            match classify_linux_mutating_cmd_result(mv_res, dispatched_any) {
+                                DirectInputOutcome::Completed => {
+                                    dispatched_any = true;
                                 }
+                                other => return other,
                             }
                             tokio::select! {
                                 _ = wait_cancel_changed(cancel_rx) => {
-                                    return DirectInputOutcome::Fatal { error: "authority_revoked".to_string(), timed_out: false, cancelled: true };
+                                    return DirectInputOutcome::Fatal {
+                                        error: if dispatched_any {
+                                            DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                                        } else {
+                                            "authority_revoked".to_string()
+                                        },
+                                        timed_out: false,
+                                        cancelled: true,
+                                    };
                                 }
                                 _ = tokio::time::sleep(Duration::from_millis(12)) => {}
                             }
@@ -21302,17 +21714,8 @@ async fn run_direct_linux_extra_input(
                 }
             }
             let mv_argv = linux_xdotool_move_args(abs_x.round() as i64, abs_y.round() as i64);
-            match run_linux_desktop_cmd_output(&ctx, &xdotool, &mv_argv, None, deadline, cancel_rx).await {
-                Ok((true, _)) => DirectInputOutcome::Completed,
-                Ok((false, _)) => DirectInputOutcome::Fallback("linux_xdotool_move_failed".to_string()),
-                Err((code, timed_out, cancelled)) => {
-                    if timed_out || cancelled {
-                        DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
-                    } else {
-                        DirectInputOutcome::Fallback(code.to_string())
-                    }
-                }
-            }
+            let res = run_linux_desktop_cmd_output(&ctx, &xdotool, &mv_argv, None, deadline, cancel_rx).await;
+            classify_linux_mutating_cmd_result(res, dispatched_any)
         }
         FastExtraInputOp::MouseButton {
             app,
@@ -21332,25 +21735,24 @@ async fn run_direct_linux_extra_input(
                         Err(o) => return o,
                     }
                 }
+                (Some(app_name), None) => {
+                    if is_down {
+                        if let Err(o) = resolve_and_verify_linux_x11_cursor_on_app(
+                            &ctx, &xdotool, app_name, deadline, cancel_rx,
+                        )
+                        .await
+                        {
+                            return o;
+                        }
+                    }
+                    None
+                }
                 (None, Some((x, y))) => Some((x.round() as i64, y.round() as i64)),
-                (_, None) => None,
+                (None, None) => None,
             };
             let argv = linux_xdotool_mouse_button_state_args(abs_pos, button, is_down);
-            match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
-                Ok((true, _)) => DirectInputOutcome::Completed,
-                Ok((false, _)) => DirectInputOutcome::Fallback(if is_down {
-                    "linux_xdotool_mousedown_failed".to_string()
-                } else {
-                    "linux_xdotool_mouseup_failed".to_string()
-                }),
-                Err((code, timed_out, cancelled)) => {
-                    if timed_out || cancelled {
-                        DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
-                    } else {
-                        DirectInputOutcome::Fallback(code.to_string())
-                    }
-                }
-            }
+            let res = run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await;
+            classify_linux_mutating_cmd_result(res, false)
         }
         FastExtraInputOp::Scroll {
             app,
@@ -21373,21 +21775,22 @@ async fn run_direct_linux_extra_input(
                         Err(o) => return o,
                     }
                 }
+                (Some(app_name), None) => {
+                    if let Err(o) = resolve_and_verify_linux_x11_cursor_on_app(
+                        &ctx, &xdotool, app_name, deadline, cancel_rx,
+                    )
+                    .await
+                    {
+                        return o;
+                    }
+                    None
+                }
                 (None, Some((x, y))) => Some((x.round() as i64, y.round() as i64)),
-                (_, None) => None,
+                (None, None) => None,
             };
             let argv = linux_xdotool_scroll_args(abs_pos, delta_x, delta_y);
-            match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
-                Ok((true, _)) => DirectInputOutcome::Completed,
-                Ok((false, _)) => DirectInputOutcome::Fallback("linux_xdotool_scroll_failed".to_string()),
-                Err((code, timed_out, cancelled)) => {
-                    if timed_out || cancelled {
-                        DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
-                    } else {
-                        DirectInputOutcome::Fallback(code.to_string())
-                    }
-                }
-            }
+            let res = run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await;
+            classify_linux_mutating_cmd_result(res, false)
         }
         FastExtraInputOp::Drag {
             app,
@@ -43177,7 +43580,6 @@ done
             "MOUSEEVENTF_WHEEL",
             "MOUSEEVENTF_HWHEEL",
             "GetLastActivePopup",
-            "ResolveActivePopup",
             "TryResolveVk",
             "PressKeys",
             "SetKeyState",
@@ -43191,6 +43593,17 @@ done
             "holdKey",
             "mouseDown",
             "mouseUp",
+            "cancelRelease",
+            "ReleaseAllActive",
+            "_activeHeldKeys",
+            "_activeHeldMouseUpFlags",
+            "_cancelRequested",
+            "_stdoutLock",
+            "WriteLineLocked",
+            "releaseFailed",
+            "GetCursorPos(out cur)",
+            "VerifyHitTarget(targetHwnd, cur.X, cur.Y)",
+            "HasPositiveVisibleBounds",
             "ResolveActivePopupHwnd",
             "IsModalDialogElement",
             "ShouldSkipHiddenMenuChildren",
@@ -43202,6 +43615,53 @@ done
         }
         assert!(!script.contains("$\""));
         assert!(!script.contains("?."));
+        // P0 #4: coordinate lookup must stay on MainWindowHandle (never replaced by modeless popup).
+        let resolve_start = script.find("$resolveTargetHwnd = {").unwrap();
+        let resolve_end = script[resolve_start..].find("\n    }").unwrap() + resolve_start;
+        assert!(
+            !script[resolve_start..resolve_end].contains("ResolveActivePopup"),
+            "$resolveTargetHwnd must not replace MainWindowHandle with a popup"
+        );
+        // P0 #4: menubar must NOT bypass hidden/zero-size bounds check.
+        let skip_start = script.find("static bool ShouldSkipHiddenMenuChildren").unwrap();
+        let skip_end = script[skip_start..].find("\n  static ").unwrap() + skip_start;
+        assert!(
+            !script[skip_start..skip_end].contains("if (role == \"menubar\") return false;"),
+            "ShouldSkipHiddenMenuChildren must check bounds/offscreen on menubar too"
+        );
+        // P0 #4: IsModalDialogElement must check visible positive bounds first.
+        let modal_start = script.find("static bool IsModalDialogElement").unwrap();
+        let modal_end = script[modal_start..].find("\n  static ").unwrap() + modal_start;
+        assert!(
+            script[modal_start..modal_end].contains("if (!HasPositiveVisibleBounds(el)) return false;"),
+            "IsModalDialogElement must reject hidden or zero-size dialogs"
+        );
+        // P0 #1: every Windows cursor-moving mutator must mark dispatchedAny = true after SetCursorPos succeeds
+        // and must NEVER return windows_not_dispatched after SetCursorPos moves the cursor.
+        for (fn_name, move_marker) in [
+            ("ClickWindowCoordinate", "SetCursorPos(screenX, screenY)"),
+            ("MouseButtonAction", "SetCursorPos(screenX, screenY)"),
+            ("ScrollCoordinate", "SetCursorPos(screenX, screenY)"),
+            ("DragCoordinate", "SetCursorPos(sx, sy)"),
+        ] {
+            let fn_start = script.find(&format!("public static FastResult {fn_name}(")).unwrap();
+            let fn_end = script[fn_start + 1..].find("public static ").map(|o| fn_start + 1 + o).unwrap_or(script.len());
+            let body = &script[fn_start..fn_end];
+            let move_pos = body.find(move_marker).unwrap();
+            let after_raw = &body[move_pos..];
+            let after_move = after_raw
+                .find("\n    } else if (")
+                .map(|o| &after_raw[..o])
+                .unwrap_or(after_raw);
+            assert!(
+                after_move.contains("dispatchedAny = true;"),
+                "{fn_name} must mark dispatchedAny=true after cursor move"
+            );
+            assert!(
+                !after_move.contains("windows_not_dispatched:window_occluded"),
+                "{fn_name} must not return windows_not_dispatched:window_occluded after {move_marker}"
+            );
+        }
         let uia_start = script.find("public static class ImcodesWinUia").unwrap();
         let uia_end = script[uia_start..].find("\n'@").map(|o| uia_start + o).unwrap();
         assert!(!script[uia_start..uia_end].contains("ImcodesWinFastInput"));
@@ -43378,5 +43838,209 @@ SCREEN=0
         );
         assert_eq!(drag_runner.calls.first().unwrap()[4], "mousedown");
         assert_eq!(drag_runner.calls.last().unwrap(), &vec!["mouseup", "1"]);
+
+        // P0 #2 counterexample: default duration_ms=0 drag fails -> MUST run mouseup cleanup AND return partial_delivery!
+        let mut fast_drag_runner = MockLinuxRunner { calls: Vec::new(), fail_on_call: Some(0) };
+        let fast_drag_res = execute_linux_drag_with(
+            Path::new("/usr/bin/xdotool"),
+            10,
+            20,
+            100,
+            120,
+            CoordinateClickButton::Right,
+            0,
+            Instant::now() + Duration::from_secs(5),
+            &mut rx,
+            &mut fast_drag_runner,
+        )
+        .await;
+        assert_eq!(
+            fast_drag_res,
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: false,
+            }
+        );
+        assert_eq!(fast_drag_runner.calls.len(), 2);
+        assert_eq!(fast_drag_runner.calls[1], vec!["mouseup", "3"]);
+
+        // P0 #2 counterexample: hold_key cancelled mid-hold -> MUST release keys in reverse order!
+        let (canc_tx, mut canc_rx) = watch::channel(0u64);
+        let mut hold_canc_runner = MockLinuxRunner { calls: Vec::new(), fail_on_call: None };
+        let canc_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = canc_tx.send(1);
+        });
+        let hold_canc_res = execute_linux_hold_key_with(
+            Path::new("/usr/bin/xdotool"),
+            &["Control_L".into(), "Shift_L".into()],
+            500,
+            Instant::now() + Duration::from_secs(5),
+            &mut canc_rx,
+            &mut hold_canc_runner,
+        )
+        .await;
+        canc_task.await.unwrap();
+        assert_eq!(
+            hold_canc_res,
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: true,
+            }
+        );
+        assert_eq!(
+            hold_canc_runner.calls,
+            vec![
+                vec!["keydown", "--clearmodifiers", "Control_L", "keydown", "Shift_L"],
+                vec!["keyup", "Shift_L", "keyup", "Control_L"],
+            ]
+        );
+
+        // P0 #1 counterexample: mutating xdotool classification never falls back after spawn/move!
+        assert_eq!(
+            classify_linux_mutating_cmd_result(Err(("linux_desktop_tool_spawn_failed", false, false)), false),
+            DirectInputOutcome::Fallback("linux_desktop_tool_spawn_failed".to_string())
+        );
+        assert_eq!(
+            classify_linux_mutating_cmd_result(Err(("linux_desktop_tool_spawn_failed", false, false)), true),
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: false,
+            }
+        );
+        assert_eq!(
+            classify_linux_mutating_cmd_result(Ok((false, String::new())), false),
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: false,
+            }
+        );
+        assert_eq!(
+            classify_linux_mutating_cmd_result(Err(("deadline_exceeded", true, false)), false),
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: true,
+                cancelled: false,
+            }
+        );
+
+        // P0 #3 counterexample: no-coord app+scroll/mouse_down checks cursor bounds & occlusion.
+        let win_a = WindowBoundsEntry { layer: 0, pid: 1, owner_name: "A".into(), x: 0.0, y: 0.0, width: 500.0, height: 500.0, alpha: 1.0 };
+        let win_b = WindowBoundsEntry { layer: 0, pid: 2, owner_name: "B".into(), x: 200.0, y: 200.0, width: 600.0, height: 600.0, alpha: 1.0 };
+        let mut ab_map = HashMap::new();
+        ab_map.insert(10, win_a);
+        ab_map.insert(20, win_b);
+        assert_eq!(check_linux_no_coord_target_cursor(&[10, 20], 10, &ab_map, 700.0, 700.0), Err("coords_out_of_window"));
+        assert_eq!(check_linux_no_coord_target_cursor(&[10, 20], 10, &ab_map, 300.0, 300.0), Err("window_occluded"));
+        assert_eq!(check_linux_no_coord_target_cursor(&[10, 20], 10, &ab_map, 50.0, 50.0), Ok(()));
+
+        // P0 #5 counterexample: chunking & missing window ID detection + real >128KiB pipe non-deadlock!
+        let wids_100: Vec<i64> = (1..=100).collect();
+        let chunks = build_xdotool_batch_geometry_chunks(&wids_100, XDOTOOL_GEOM_BATCH_CHUNK_SIZE);
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks.iter().all(|c| c.len() <= XDOTOOL_GEOM_BATCH_CHUNK_SIZE));
+        let flattened: Vec<i64> = chunks.into_iter().flatten().collect();
+        assert_eq!(flattened, wids_100);
+        assert_eq!(missing_geometry_window_ids(&[10, 20, 30], &ab_map), vec![30]);
+
+        #[cfg(unix)]
+        {
+            let mut pipe_child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "i=0; while [ $i -lt 3000 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\\n'; i=$((i+1)); done"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (_ptx, mut prx) = watch::channel(0u64);
+            let (st, buf, overflowed) = read_bounded_stdout_and_wait(
+                &mut pipe_child,
+                16 * 1024,
+                Instant::now() + Duration::from_secs(5),
+                &mut prx,
+            )
+            .await
+            .unwrap();
+            assert!(st.success(), "large stdout (>180KiB) must not deadlock pipe");
+            assert_eq!(buf.len(), 16 * 1024);
+            assert!(overflowed);
+        }
+
+        // P0 #1 counterexample: standalone & action_batch MUST NOT replay via OCU or retry on partial_delivery!
+        {
+            let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+            let direct_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let direct_hits_ref = Arc::clone(&direct_hits);
+            let _click_guard = DirectClickTestHookGuard::install(Arc::new(move |_args| {
+                direct_hits_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                }
+            }));
+            let ocu_tools: Arc<std::sync::Mutex<Vec<String>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let ocu_tools_ref = Arc::clone(&ocu_tools);
+            let _ocu_guard = OcuCallTestHookGuard::install(Arc::new(move |tool, _args| {
+                ocu_tools_ref.lock().unwrap().push(tool.to_string());
+                if tool == "list_apps" {
+                    Ok(json!({ "content": [{ "type": "text", "text": r#"{"activeApp":"Calc","windowTitle":"Calc"}"# }] }))
+                } else if tool == "get_app_state" {
+                    Ok(json!({ "content": [{ "type": "text", "text": "App: Calc\nWindow: Calc" }] }))
+                } else {
+                    Ok(json!({ "content": [{ "type": "text", "text": "ocu_should_not_run" }] }))
+                }
+            }));
+            let mgr = Arc::new(ComputerUseManager::new());
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (_auth_tx, auth_rx) = watch::channel(true);
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_p0_standalone_partial",
+                    "tool": "click",
+                    "arguments": { "app": "Calc", "x": 10.0, "y": 20.0 },
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let sa_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(sa_res["ok"], false, "{sa_res}");
+            assert!(sa_res.to_string().contains(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR), "{sa_res}");
+            assert_eq!(direct_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(ocu_tools.lock().unwrap().is_empty(), "{:?}", ocu_tools.lock().unwrap());
+
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_p0_batch_partial",
+                    "tool": "action_batch",
+                    "arguments": {
+                        "app": "Calc",
+                        "stepRetries": 2,
+                        "returnStateAfter": "none",
+                        "steps": [{ "tool": "click", "arguments": { "app": "Calc", "x": 10.0, "y": 20.0 } }]
+                    },
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let batch_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(batch_res["ok"], false, "{batch_res}");
+            assert!(batch_res.to_string().contains(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR), "{batch_res}");
+            assert_eq!(direct_hits.load(std::sync::atomic::Ordering::SeqCst), 2, "must not retry on partial_delivery");
+            assert!(
+                !ocu_tools.lock().unwrap().iter().any(|t| t == "click"),
+                "must not replay click via OCU on partial_delivery: {:?}",
+                ocu_tools.lock().unwrap()
+            );
+        }
     }
 }
