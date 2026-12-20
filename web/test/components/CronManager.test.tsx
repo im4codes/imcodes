@@ -319,11 +319,30 @@ describe('CronManager shared scope permissions', () => {
 
     fireEvent.click(within(card).getByRole('button', { name: 'cron.edit' }));
     expect((screen.getByDisplayValue('./scripts/check.sh') as HTMLTextAreaElement).value).toBe('./scripts/check.sh');
-    expect((screen.getByDisplayValue('120000') as HTMLInputElement).value).toBe('120000');
-    expect((screen.getByDisplayValue('3600000') as HTMLInputElement).value).toBe('3600000');
+    expect((screen.getByDisplayValue('120') as HTMLInputElement).value).toBe('120');
+    expect((screen.getByDisplayValue('3600') as HTMLInputElement).value).toBe('3600');
+    expect(screen.getByText('cron.precheck_timeout_sec')).toBeDefined();
+    expect(screen.getByText('cron.precheck_callback_timeout_sec')).toBeDefined();
     expect(screen.getByText('cron.precheck_async_callback_help')).toBeDefined();
 
-    // Toggling off clears preCheck when saving
+    // Editing in seconds converts back to milliseconds in API payload
+    fireEvent.input(screen.getByDisplayValue('120'), { target: { value: '90' } });
+    fireEvent.input(screen.getByDisplayValue('3600'), { target: { value: '1800' } });
+    fireEvent.click(screen.getByRole('button', { name: 'cron.save' }));
+
+    await waitFor(() => {
+      const putCall = apiFetchMock.mock.calls.find(([, init]) => (init as { method?: string } | undefined)?.method === 'PUT');
+      expect(putCall).toBeDefined();
+      const body = JSON.parse(String((putCall![1] as { body: string }).body)) as {
+        action: { preCheck?: { timeoutMs?: number; callbackTimeoutMs?: number } };
+      };
+      expect(body.action.preCheck?.timeoutMs).toBe(90_000);
+      expect(body.action.preCheck?.callbackTimeoutMs).toBe(1_800_000);
+    });
+
+    // Re-open edit and toggle off clears preCheck when saving
+    apiFetchMock.mockClear();
+    fireEvent.click(within(card).getByRole('button', { name: 'cron.edit' }));
     const preCheckToggle = screen.getByLabelText(/cron\.precheck_enable/) as HTMLInputElement;
     expect(preCheckToggle.checked).toBe(true);
     fireEvent.click(preCheckToggle);
@@ -355,5 +374,90 @@ describe('CronManager shared scope permissions', () => {
     });
     fireEvent.click(sharedRender.container.querySelector('button[title="cron.create"]')!);
     expect(screen.queryByText('cron.precheck_enable')).toBeNull();
+  });
+
+  it('shows default preCheck timeouts in seconds (60 / 7200) and preserves fractional ms values (1500ms -> 1.5s -> 1500ms)', async () => {
+    const jobWithFractional = makeJob({
+      id: 'job-precheck-frac',
+      name: 'Fractional Precheck',
+      action: JSON.stringify({
+        type: 'command',
+        command: 'echo hi',
+        onlyWhenIdle: true,
+        preCheck: {
+          script: './scripts/fast.sh',
+          timeoutMs: 1_500,
+          asyncCallback: true,
+          callbackTimeoutMs: 60_500,
+          triggerOn: { nonZeroExit: true, timeout: true, nonEmptyOutput: false },
+        },
+      }),
+    });
+    apiFetchMock.mockImplementation(async (url: string) => {
+      if (url.includes('/api/cron/job-precheck-frac')) return { ok: true };
+      return { jobs: [jobWithFractional] };
+    });
+
+    const view = render(
+      <CronManager
+        serverId="srv-1"
+        projectName="proj_a"
+        sessions={sessions}
+        subSessions={subSessions}
+        onBack={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Fractional Precheck')).toBeDefined();
+    });
+
+    // Check defaults on new task form
+    fireEvent.click(view.container.querySelector('button[title="cron.create"]')!);
+    fireEvent.click(screen.getByLabelText(/cron\.precheck_enable/));
+    const defaultTimeoutInput = screen.getByDisplayValue('60') as HTMLInputElement;
+    expect(defaultTimeoutInput.min).toBe('1');
+    expect(defaultTimeoutInput.max).toBe('900');
+    expect(defaultTimeoutInput.step).toBe('any');
+    fireEvent.click(screen.getByLabelText(/cron\.precheck_async_callback/));
+    const defaultCbInput = screen.getByDisplayValue('7200') as HTMLInputElement;
+    expect(defaultCbInput.min).toBe('60');
+    expect(defaultCbInput.max).toBe('86400');
+    expect(defaultCbInput.step).toBe('any');
+    fireEvent.click(screen.getByRole('button', { name: 'cron.cancel' }));
+
+    // Edit fractional job and verify roundtrip 1500ms -> 1.5s -> 1500ms
+    const card = screen.getByText('Fractional Precheck').closest('article')!;
+    fireEvent.click(within(card).getByRole('button', { name: 'cron.edit' }));
+    expect((screen.getByDisplayValue('1.5') as HTMLInputElement).value).toBe('1.5');
+    expect((screen.getByDisplayValue('60.5') as HTMLInputElement).value).toBe('60.5');
+    fireEvent.click(screen.getByRole('button', { name: 'cron.save' }));
+
+    await waitFor(() => {
+      const putCall = apiFetchMock.mock.calls.find(([, init]) => (init as { method?: string } | undefined)?.method === 'PUT');
+      expect(putCall).toBeDefined();
+      const body = JSON.parse(String((putCall![1] as { body: string }).body)) as {
+        action: { preCheck?: { timeoutMs?: number; callbackTimeoutMs?: number } };
+      };
+      expect(body.action.preCheck?.timeoutMs).toBe(1_500);
+      expect(body.action.preCheck?.callbackTimeoutMs).toBe(60_500);
+    });
+
+    // Empty timeout input submits undefined (falls back to server default, not 0 or NaN)
+    apiFetchMock.mockClear();
+    fireEvent.click(within(card).getByRole('button', { name: 'cron.edit' }));
+    fireEvent.input(screen.getByDisplayValue('1.5'), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'cron.save' }));
+    await waitFor(() => {
+      const putCall = apiFetchMock.mock.calls.find(([, init]) => (init as { method?: string } | undefined)?.method === 'PUT');
+      expect(putCall).toBeDefined();
+      const body = JSON.parse(String((putCall![1] as { body: string }).body)) as {
+        action: { preCheck?: { timeoutMs?: number; callbackTimeoutMs?: number } };
+      };
+      expect(body.action.preCheck?.timeoutMs).toBeUndefined();
+      expect(body.action.preCheck?.callbackTimeoutMs).toBe(60_500);
+    });
+
+    view.unmount();
   });
 });

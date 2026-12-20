@@ -1505,6 +1505,17 @@ interface CronFormProps {
 
 const CRON_COMMAND_INLINE_CHAR_LIMIT = 5000;
 
+function formatMsAsSeconds(ms: number): string {
+  return String(ms / 1000);
+}
+
+function parseSecondsInputToMs(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const sec = Number(trimmed);
+  return Number.isFinite(sec) ? Math.round(sec * 1000) : Number.NaN;
+}
+
 function CronForm({ serverId, projectName, sessions, subSessions = [], activeSession, sharedSessionName, job, onDone, onCancel }: CronFormProps) {
   const { t } = useTranslation();
   const isEdit = !!job;
@@ -1548,7 +1559,7 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
   const [preCheckEnabled, setPreCheckEnabled] = useState<boolean>(() => Boolean(existingPreCheck));
   const [preCheckScript, setPreCheckScript] = useState<string>(() => existingPreCheck?.script ?? '');
   const [preCheckCwd, setPreCheckCwd] = useState<string>(() => existingPreCheck?.cwd ?? '');
-  const [preCheckTimeoutMs, setPreCheckTimeoutMs] = useState<string>(() => String(existingPreCheck?.timeoutMs ?? CRON_PRECHECK_DEFAULTS.TIMEOUT_MS));
+  const [preCheckTimeoutSec, setPreCheckTimeoutSec] = useState<string>(() => formatMsAsSeconds(existingPreCheck?.timeoutMs ?? CRON_PRECHECK_DEFAULTS.TIMEOUT_MS));
   const [preCheckNonZeroExit, setPreCheckNonZeroExit] = useState<boolean>(() => existingPreCheck?.triggerOn.nonZeroExit ?? true);
   const [preCheckTimeout, setPreCheckTimeout] = useState<boolean>(() => existingPreCheck?.triggerOn.timeout ?? true);
   const [preCheckNonEmptyOutput, setPreCheckNonEmptyOutput] = useState<boolean>(() => existingPreCheck?.triggerOn.nonEmptyOutput ?? false);
@@ -1556,7 +1567,7 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
   const [preCheckOutputContainsText, setPreCheckOutputContainsText] = useState<string>(() => existingPreCheck?.triggerOn.outputContains?.join(', ') ?? '');
   const [preCheckOutputRegex, setPreCheckOutputRegex] = useState<string>(() => existingPreCheck?.triggerOn.outputRegex ?? '');
   const [preCheckAsyncCallback, setPreCheckAsyncCallback] = useState<boolean>(() => existingPreCheck?.asyncCallback === true);
-  const [preCheckCallbackTimeoutMs, setPreCheckCallbackTimeoutMs] = useState<string>(() => String(existingPreCheck?.callbackTimeoutMs ?? CRON_PRECHECK_DEFAULTS.CALLBACK_TIMEOUT_MS));
+  const [preCheckCallbackTimeoutSec, setPreCheckCallbackTimeoutSec] = useState<string>(() => formatMsAsSeconds(existingPreCheck?.callbackTimeoutMs ?? CRON_PRECHECK_DEFAULTS.CALLBACK_TIMEOUT_MS));
   const [expiresAt, setExpiresAt] = useState(formatDateTimeLocalInput(job?.expires_at));
   const [completionPolicy, setCompletionPolicy] = useState<CronCompletionPolicy>(
     normalizeCronCompletionPolicy(job?.completion_policy),
@@ -1589,7 +1600,7 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
   const resetPreCheckState = () => {
     setPreCheckScript('');
     setPreCheckCwd('');
-    setPreCheckTimeoutMs(String(CRON_PRECHECK_DEFAULTS.TIMEOUT_MS));
+    setPreCheckTimeoutSec(formatMsAsSeconds(CRON_PRECHECK_DEFAULTS.TIMEOUT_MS));
     setPreCheckNonZeroExit(true);
     setPreCheckTimeout(true);
     setPreCheckNonEmptyOutput(false);
@@ -1597,7 +1608,7 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
     setPreCheckOutputContainsText('');
     setPreCheckOutputRegex('');
     setPreCheckAsyncCallback(false);
-    setPreCheckCallbackTimeoutMs(String(CRON_PRECHECK_DEFAULTS.CALLBACK_TIMEOUT_MS));
+    setPreCheckCallbackTimeoutSec(formatMsAsSeconds(CRON_PRECHECK_DEFAULTS.CALLBACK_TIMEOUT_MS));
   };
 
   const handleSubmit = async (e: Event) => {
@@ -1608,9 +1619,9 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
     }
     let validatedPreCheck: CronScriptPreCheck | undefined;
     if (actionType === 'command' && !sharedSessionName && preCheckEnabled) {
-      const parsedTimeoutMs = preCheckTimeoutMs.trim() ? Number(preCheckTimeoutMs.trim()) : undefined;
-      const parsedCallbackTimeoutMs = preCheckAsyncCallback && preCheckCallbackTimeoutMs.trim()
-        ? Number(preCheckCallbackTimeoutMs.trim())
+      const parsedTimeoutMs = parseSecondsInputToMs(preCheckTimeoutSec);
+      const parsedCallbackTimeoutMs = preCheckAsyncCallback
+        ? parseSecondsInputToMs(preCheckCallbackTimeoutSec)
         : undefined;
       const exitCodeTokens = preCheckExitCodesText
         .split(',')
@@ -1868,14 +1879,15 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
                         />
                       </div>
                       <div>
-                        <label class="cron-field-label">{t('cron.precheck_timeout_ms')}</label>
+                        <label class="cron-field-label">{t('cron.precheck_timeout_sec')}</label>
                         <input
                           type="number"
-                          min={CRON_PRECHECK_DEFAULTS.MIN_TIMEOUT_MS}
-                          max={CRON_PRECHECK_DEFAULTS.MAX_TIMEOUT_MS}
+                          min={CRON_PRECHECK_DEFAULTS.MIN_TIMEOUT_MS / 1000}
+                          max={CRON_PRECHECK_DEFAULTS.MAX_TIMEOUT_MS / 1000}
+                          step="any"
                           class="cron-input"
-                          value={preCheckTimeoutMs}
-                          onInput={e => setPreCheckTimeoutMs((e.target as HTMLInputElement).value)}
+                          value={preCheckTimeoutSec}
+                          onInput={e => setPreCheckTimeoutSec((e.target as HTMLInputElement).value)}
                         />
                       </div>
                     </div>
@@ -1947,14 +1959,15 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
                     </label>
                     {preCheckAsyncCallback && (
                       <>
-                        <label class="cron-field-label">{t('cron.precheck_callback_timeout_ms')}</label>
+                        <label class="cron-field-label">{t('cron.precheck_callback_timeout_sec')}</label>
                         <input
                           type="number"
-                          min={CRON_PRECHECK_DEFAULTS.MIN_CALLBACK_TIMEOUT_MS}
-                          max={CRON_PRECHECK_DEFAULTS.MAX_CALLBACK_TIMEOUT_MS}
+                          min={CRON_PRECHECK_DEFAULTS.MIN_CALLBACK_TIMEOUT_MS / 1000}
+                          max={CRON_PRECHECK_DEFAULTS.MAX_CALLBACK_TIMEOUT_MS / 1000}
+                          step="any"
                           class="cron-input"
-                          value={preCheckCallbackTimeoutMs}
-                          onInput={e => setPreCheckCallbackTimeoutMs((e.target as HTMLInputElement).value)}
+                          value={preCheckCallbackTimeoutSec}
+                          onInput={e => setPreCheckCallbackTimeoutSec((e.target as HTMLInputElement).value)}
                         />
                         <div class="cron-field-help">{t('cron.precheck_async_callback_help')}</div>
                       </>
