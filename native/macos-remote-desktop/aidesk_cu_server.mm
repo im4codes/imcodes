@@ -1523,6 +1523,7 @@ struct WindowCandidateRect {
   NSString* title = nil;
   NSUInteger index = 0;
   pid_t pid = 0;
+  uint32_t window_id = 0;
 };
 
 NSUInteger SelectTargetWindowCandidateIndex(
@@ -1530,7 +1531,8 @@ NSUInteger SelectTargetWindowCandidateIndex(
     pid_t targetPid,
     bool hasFocusedHint,
     CGRect focusedFrame,
-    NSString* focusedTitle) {
+    NSString* focusedTitle,
+    uint32_t expectedWindowId = 0) {
   if (candidates.empty()) return NSNotFound;
   if (!hasFocusedHint) {
     return 0;
@@ -1538,16 +1540,43 @@ NSUInteger SelectTargetWindowCandidateIndex(
   NSUInteger bestIdx = NSNotFound;
   for (NSUInteger i = 0; i < candidates.size(); ++i) {
     if (targetPid > 0 && candidates[i].pid != targetPid) continue;
+    if (expectedWindowId > 0 && candidates[i].window_id != expectedWindowId) continue;
     if (!BoundsMatchFocusedWindow(candidates[i].bounds, focusedFrame)) continue;
     NSString* cgTitle = candidates[i].title;
-    if (focusedTitle.length > 0 && cgTitle.length > 0 &&
-        [cgTitle isEqualToString:focusedTitle]) {
-      return i;
+    if (focusedTitle.length > 0 && cgTitle.length > 0) {
+      if ([cgTitle isEqualToString:focusedTitle]) {
+        return i;
+      }
+      // Both titles are known and conflict: never treat a different window as the focused one.
+      continue;
     }
     if (bestIdx == NSNotFound) bestIdx = i;
   }
-  // When AX confirmed a focused window, fail closed (NSNotFound) if that geometry is gone.
+  // When AX confirmed a focused window, fail closed (NSNotFound) if that identity/geometry is gone.
   return bestIdx;
+}
+
+uint32_t FindUniqueFocusedWindowId(
+    const std::vector<WindowCandidateRect>& candidates,
+    pid_t targetPid,
+    CGRect focusedFrame,
+    NSString* focusedTitle) {
+  uint32_t matchedWid = 0;
+  int matchCount = 0;
+  for (const auto& c : candidates) {
+    if (targetPid > 0 && c.pid != targetPid) continue;
+    if (!BoundsMatchFocusedWindow(c.bounds, focusedFrame)) continue;
+    if (focusedTitle.length > 0 && c.title.length > 0 &&
+        ![c.title isEqualToString:focusedTitle]) {
+      continue;
+    }
+    if (c.window_id > 0) {
+      matchedWid = c.window_id;
+    }
+    matchCount++;
+    if (matchCount > 1) return 0;
+  }
+  return matchCount == 1 ? matchedWid : 0;
 }
 
 bool CollectTargetWindowCandidates(
@@ -1556,26 +1585,34 @@ bool CollectTargetWindowCandidates(
     pid_t bundlePid,
     std::vector<WindowCandidateRect>* outCandidates) {
   outCandidates->clear();
-  for (NSUInteger i = 0; i < arr.count; ++i) {
-    NSDictionary* entry = arr[i];
-    NSNumber* layer = entry[(id)kCGWindowLayer];
-    if (!layer || layer.intValue != 0) continue;
+  auto pushEntry = [&](NSDictionary* entry, NSUInteger idx, pid_t pid) {
     NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
     CGRect bounds = CGRectZero;
     if (!boundsDict ||
         !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
-      continue;
+      return;
     }
-    if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
+    NSNumber* widNum = entry[(id)kCGWindowNumber];
+    uint32_t wid = (widNum && widNum.longLongValue > 0)
+                       ? static_cast<uint32_t>(widNum.unsignedIntValue)
+                       : 0;
+    outCandidates->push_back(WindowCandidateRect{
+        bounds,
+        SanitizeInlineText(entry[(id)kCGWindowName], 160),
+        idx,
+        pid,
+        wid,
+    });
+  };
+  for (NSUInteger i = 0; i < arr.count; ++i) {
+    NSDictionary* entry = arr[i];
+    NSNumber* layer = entry[(id)kCGWindowLayer];
+    if (!layer || layer.intValue != 0) continue;
     NSString* owner = entry[(id)kCGWindowOwnerName];
     if ([owner isKindOfClass:[NSString class]] && AppMatchesTarget(owner, app)) {
       NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
-      outCandidates->push_back(WindowCandidateRect{
-          bounds,
-          SanitizeInlineText(entry[(id)kCGWindowName], 160),
-          i,
-          pidNum ? static_cast<pid_t>(pidNum.intValue) : 0,
-      });
+      pushEntry(entry, i, pidNum ? static_cast<pid_t>(pidNum.intValue) : 0);
     }
   }
   if (outCandidates->empty() && bundlePid > 0) {
@@ -1585,19 +1622,7 @@ bool CollectTargetWindowCandidates(
       if (!layer || layer.intValue != 0) continue;
       NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
       if (!pidNum || pidNum.intValue != bundlePid) continue;
-      NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
-      CGRect bounds = CGRectZero;
-      if (!boundsDict ||
-          !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
-        continue;
-      }
-      if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
-      outCandidates->push_back(WindowCandidateRect{
-          bounds,
-          SanitizeInlineText(entry[(id)kCGWindowName], 160),
-          i,
-          bundlePid,
-      });
+      pushEntry(entry, i, bundlePid);
     }
   }
   return !outCandidates->empty();
@@ -1679,6 +1704,10 @@ bool ResolveWindowPointWithProviders(
       if (outErrCode) *outErrCode = @"deadline_exceeded";
       return false;
     }
+    uint32_t expectedWindowId =
+        hasFocusedHint
+            ? FindUniqueFocusedWindowId(candidates, targetPid, focusedFrame, focusedTitle)
+            : 0;
     // Refresh CGWindowList AFTER the synchronous AX query so bounds and occlusion
     // checks reflect the current stacking order rather than a stale pre-AX snapshot.
     arr = copyWindowList();
@@ -1691,7 +1720,7 @@ bool ResolveWindowPointWithProviders(
       return false;
     }
     selectedIdx = SelectTargetWindowCandidateIndex(
-        candidates, targetPid, hasFocusedHint, focusedFrame, focusedTitle);
+        candidates, targetPid, hasFocusedHint, focusedFrame, focusedTitle, expectedWindowId);
     if (selectedIdx == NSNotFound) {
       if (outErrCode) *outErrCode = @"window_not_found";
       return false;
