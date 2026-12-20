@@ -824,8 +824,13 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string
   timelineEmitter.on((event) => {
     if (typeof event.sessionId !== 'string' || typeof event.type !== 'string') return;
     if (event.type === 'ask.question') {
-      const tid = typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : undefined;
-      const ledgerId = AskAnswerLedger.resolveQuestionKey(tid, typeof event.eventId === 'string' ? event.eventId : undefined);
+      const tid = typeof event.payload?.toolUseId === 'string' && event.payload.toolUseId.trim()
+        ? event.payload.toolUseId.trim()
+        : undefined;
+      const eid = typeof event.eventId === 'string' && event.eventId.trim()
+        ? event.eventId.trim()
+        : undefined;
+      const ledgerId = AskAnswerLedger.resolveQuestionKey(tid, eid);
       if (ledgerId && event.payload?.mcpAskUser === true) {
         askAnswerLedger.markMcpAskQuestion(event.sessionId, ledgerId);
       }
@@ -836,7 +841,7 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string
           normalizeAskQuestionsPayload(event.payload.questions).map(q => q.question).join('\n'),
           'ask_question',
         );
-      } else if (ledgerId) askAnswerLedger.recordQuestion(event.sessionId, ledgerId);
+      } else if (ledgerId) askAnswerLedger.recordQuestion(event.sessionId, ledgerId, { toolUseId: tid, eventId: eid });
     } else if (isAsyncFallbackMcpAskToolCallEvent({ type: event.type, payload: event.payload })) {
       const tid = resolveAskQuestionEventToolUseId({ eventId: event.eventId, type: event.type, payload: event.payload });
       if (tid) {
@@ -10887,6 +10892,14 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
         const isTransportSession = record?.runtimeType === 'transport'
           || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
         let asyncPrompt = askAnswerLedger.getAsyncQuestion(sessionName, ledgerQuestionId);
+        const latestBinding = askAnswerLedger.getLatestQuestionBinding(sessionName);
+        if (
+          askAnswerLedger.isQuestionCancelled(sessionName, ledgerQuestionId)
+          || (eventId && latestBinding?.eventId === eventId && askAnswerLedger.isQuestionCancelled(sessionName, latestBinding.key))
+        ) {
+          fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+          return;
+        }
         if (
           asyncPrompt === undefined
           && (askAnswerLedger.isFailedFallbackToolResult(sessionName, ledgerQuestionId)
@@ -10995,18 +11008,40 @@ async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerL
     return;
   }
 
+  let claimed = false;
   try {
-    const latestQuestionKey = askAnswerLedger.getLatestQuestion(sessionName);
+    const latestQuestion = askAnswerLedger.getLatestQuestionBinding(sessionName);
+    const requestKey = AskAnswerLedger.resolveQuestionKey(toolUseId, eventId);
+    const linkedKey = !toolUseId && eventId && latestQuestion?.eventId === eventId && latestQuestion.toolUseId
+      ? latestQuestion.toolUseId
+      : undefined;
+    if (
+      (requestKey && askAnswerLedger.hasAnswerClaim(sessionName, requestKey))
+      || (linkedKey && askAnswerLedger.hasAnswerClaim(sessionName, linkedKey))
+    ) {
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
     const outcome = await runtime.cancelPendingAskQuestion({
       ...(toolUseId ? { toolUseId } : {}),
       ...(eventId ? { eventId } : {}),
-      ...(latestQuestionKey ? { latestQuestionKey } : {}),
+      ...(latestQuestion ? { latestQuestion } : {}),
+      onClaimed: (claimedKey) => {
+        claimed = true;
+        askAnswerLedger.markQuestionCancelled(sessionName, claimedKey);
+        if (requestKey && requestKey !== claimedKey) {
+          askAnswerLedger.markQuestionCancelled(sessionName, requestKey);
+        }
+        if (eventId && latestQuestion?.eventId === eventId && latestQuestion.key !== claimedKey) {
+          askAnswerLedger.markQuestionCancelled(sessionName, latestQuestion.key);
+        }
+      },
     });
     logger.info({ sessionName, commandId, toolUseId, eventId, outcome }, 'ask.cancel handled');
     ackOutcome(outcome);
   } catch (err) {
-    logger.warn({ err, sessionName, commandId, toolUseId, eventId }, 'ask.cancel: failed');
-    ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+    logger.warn({ err, sessionName, commandId, toolUseId, eventId, claimed }, 'ask.cancel: failed');
+    ackOutcome(claimed ? ASK_CANCEL_OUTCOMES.CANCELLED : ASK_CANCEL_OUTCOMES.NO_PENDING);
   }
 }
 

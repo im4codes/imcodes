@@ -1286,4 +1286,57 @@ describe('find-pending-question & WsClient cross-device helpers', () => {
     anyClient.ws = { readyState: 3, send: () => { throw new Error('closed'); } };
     expect(client.sendAskCancel('deck_a', { toolUseId: 'tu-2' })).toBe(false);
   });
+
+  it('real AskQuestionDialog close button and countdown auto-expiry invoke onDismiss without sending ask.cancel', async () => {
+    vi.useFakeTimers();
+    try {
+      const { AskQuestionDialog } = await vi.importActual<typeof import('../src/components/AskQuestionDialog.js')>(
+        '../src/components/AskQuestionDialog.js',
+      );
+      const { ASK_QUESTION_RETENTION_MS } = await import('@shared/ask-question-timing.js');
+      const onDismiss = vi.fn();
+      const onSubmit = vi.fn();
+
+      // 1. Real close/dismiss button click.
+      const first = render(
+        <AskQuestionDialog
+          pending={{
+            sessionName: 'deck_a',
+            toolUseId: 'tu-real-close',
+            eventId: 'evt-real-close',
+            waitMs: 1_000,
+            questions: [{ question: 'Pick?', options: [{ label: 'A' }] }],
+          }}
+          onSubmit={onSubmit}
+          onDismiss={onDismiss}
+        />,
+      );
+      fireEvent.click(first.container.querySelector('button.ask-btn-cancel')!);
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+      first.unmount();
+
+      // 2. Real countdown auto-expiry.
+      render(
+        <AskQuestionDialog
+          pending={{
+            sessionName: 'deck_a',
+            toolUseId: 'tu-real-expire',
+            eventId: 'evt-real-expire',
+            waitMs: 1_000,
+            questions: [{ question: 'Pick?', options: [{ label: 'A' }] }],
+          }}
+          onSubmit={onSubmit}
+          onDismiss={onDismiss}
+        />,
+      );
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        vi.advanceTimersByTime(1_000 + ASK_QUESTION_RETENTION_MS + 1_500);
+      });
+      expect(onDismiss).toHaveBeenCalledTimes(2);
+      expect(onSubmit).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

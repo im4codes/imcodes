@@ -2126,7 +2126,10 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
       expect(provider.send).not.toHaveBeenCalled();
 
       // Matching toolUseId cancels pending question, clears hasPendingAskQuestion, and drains queued message.
-      expect(await runtime.cancelPendingAskQuestion({ toolUseId: 'tu-agy-1', latestQuestionKey: 'tu-agy-1' })).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
+      expect(await runtime.cancelPendingAskQuestion({
+        toolUseId: 'tu-agy-1',
+        latestQuestion: { key: 'tu-agy-1', toolUseId: 'tu-agy-1', eventId: 'evt-agy-1' },
+      })).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
       expect(provider.cancel).toHaveBeenCalledWith(providerSid, { origin: PROVIDER_CANCEL_ORIGINS.USER });
       expect(runtime.hasPendingAskQuestion()).toBe(false);
       await waitForProviderSend(provider);
@@ -2136,6 +2139,148 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
       expect(await runtime.cancelPendingAskQuestion({ toolUseId: 'tu-agy-1' })).toBe(ASK_CANCEL_OUTCOMES.NO_PENDING);
       expect(provider.cancel).toHaveBeenCalledTimes(1);
     } finally {
+      await runtime.kill();
+    }
+  });
+
+  it('cancelPendingAskQuestion matches eventId-only requests through latestQuestion binding and rejects stale/conflicting eventIds', async () => {
+    let pendingNativeQuestion = true;
+    const baseProvider = makeProvider();
+    let onToolCallCb: ((sid: string, e: ToolCallEvent) => void) | undefined;
+    const provider: TransportProvider = {
+      ...baseProvider,
+      id: AGY_SDK_PROVIDER_ID,
+      onToolCall: (cb) => { onToolCallCb = cb; return () => undefined; },
+      hasPendingQuestion: vi.fn(() => pendingNativeQuestion),
+      getActiveWorkSnapshot: () => ({
+        activeWorkCount: pendingNativeQuestion ? 1 : 0,
+        blockingWorkCount: pendingNativeQuestion ? 1 : 0,
+        backgroundWorkCount: 0,
+        busyReasons: pendingNativeQuestion ? ['provider_wait'] : [],
+        activeToolCount: 0,
+      }),
+      cancel: vi.fn(async () => {
+        pendingNativeQuestion = false;
+      }),
+    };
+    const runtime = new TransportSessionRuntime(provider, 'deck_agy_event_cancel');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_agy_event_cancel',
+        sessionName: 'deck_agy_event_cancel',
+        cwd: '/tmp/deck_agy_event_cancel',
+      });
+      const providerSid = runtime.providerSessionId!;
+      onToolCallCb?.(providerSid, {
+        id: 'tu-live-2',
+        name: 'ask_question',
+        input: { questions: [{ question: 'Proceed?' }] },
+        status: 'running',
+      });
+      expect(runtime.send('queued after event cancel', 'cmd-evt-q')).toBe('queued');
+
+      // 1. Stale event-only binding MUST NOT cancel newer open ask tool tu-live-2.
+      expect(await runtime.cancelPendingAskQuestion({
+        eventId: 'evt-old',
+        latestQuestion: { key: 'event:evt-old', eventId: 'evt-old' },
+      })).toBe(ASK_CANCEL_OUTCOMES.MISMATCH);
+      expect(provider.cancel).not.toHaveBeenCalled();
+
+      // 2. Conflicting toolUseId + eventId against latest binding MUST return mismatch.
+      expect(await runtime.cancelPendingAskQuestion({
+        toolUseId: 'tu-live-2',
+        eventId: 'evt-wrong',
+        latestQuestion: { key: 'tu-live-2', toolUseId: 'tu-live-2', eventId: 'evt-live-2' },
+      })).toBe(ASK_CANCEL_OUTCOMES.MISMATCH);
+      expect(provider.cancel).not.toHaveBeenCalled();
+
+      // 3. eventId-only request linked to current toolUseId via latestQuestion cancels cleanly and drains queue.
+      expect(await runtime.cancelPendingAskQuestion({
+        eventId: 'evt-live-2',
+        latestQuestion: { key: 'tu-live-2', toolUseId: 'tu-live-2', eventId: 'evt-live-2' },
+      })).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+      await waitForProviderSend(provider);
+      expect(provider.send).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.kill();
+    }
+  });
+
+  it('cancelPendingAskQuestion waits for blocking cancelAndWait settlement before draining queued work and serializes overlapping cancel/answer', async () => {
+    const baseProvider = makeProvider();
+    const registry = new PendingQuestionRegistry<string>();
+    let resolveStopTask!: () => void;
+    const stopTaskDone = new Promise<void>((resolve) => { resolveStopTask = resolve; });
+    const cancelAndWait = vi.fn(async (sid: string) => {
+      // Simulate Claude SDK: synchronously release question, then wait for stopTask/interrupt before query ends.
+      registry.release(sid);
+      await stopTaskDone;
+    });
+    const provider: TransportProvider = {
+      ...baseProvider,
+      id: 'claude-code-sdk',
+      send: vi.fn(() => new Promise<void>(() => {})),
+      hasPendingQuestion: vi.fn((sid: string, expected?: string) => registry.has(sid, expected)),
+      resolvePendingQuestion: vi.fn((sid: string, answer: string, expected?: string) => registry.resolveIfMatches(sid, answer, expected)),
+      cancelAndWait,
+      cancel: vi.fn(async (sid: string) => {
+        registry.release(sid);
+      }),
+    };
+    const runtime = new TransportSessionRuntime(provider, 'deck_claude_handoff');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_claude_handoff',
+        sessionName: 'deck_claude_handoff',
+        cwd: '/tmp/deck_claude_handoff',
+      });
+      const providerSid = runtime.providerSessionId!;
+
+      // Start a real active turn that pauses on AskUserQuestion so _activeTurn & _activeDispatchProviderStarted are true.
+      expect(runtime.send('initial turn asking question', 'cmd-init-q')).toBe('sent');
+      await waitForProviderSend(provider);
+      const waitPromise = registry.wait(providerSid, {
+        timeoutMs: 5_000,
+        fallback: 'cancelled',
+        toolUseId: 'tu-handoff-1',
+      });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+      expect(runtime.send('next turn after stopTask', 'cmd-handoff-q')).toBe('queued');
+      expect(provider.send).toHaveBeenCalledTimes(1);
+
+      const claimedKeys: string[] = [];
+      const firstCancel = runtime.cancelPendingAskQuestion({
+        toolUseId: 'tu-handoff-1',
+        onClaimed: (key) => claimedKeys.push(key),
+      });
+
+      // Wait until cancelAndWait has started and released the registry, while stopTask is still pending.
+      await vi.waitFor(() => expect(registry.has(providerSid)).toBe(false));
+      expect(claimedKeys).toEqual(['tu-handoff-1']);
+      expect(cancelAndWait).toHaveBeenCalledTimes(1);
+
+      // CRITICAL: While stopTask/interrupt is still in flight, queued message MUST NOT be dispatched yet!
+      await new Promise((r) => setTimeout(r, 25));
+      expect(provider.send).toHaveBeenCalledTimes(1);
+
+      // Overlapping second cancel while first is in flight returns no_pending without calling cancel again.
+      expect(await runtime.cancelPendingAskQuestion({ toolUseId: 'tu-handoff-1' })).toBe(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      expect(cancelAndWait).toHaveBeenCalledTimes(1);
+      expect(provider.cancel).not.toHaveBeenCalled();
+
+      // Overlapping answer cannot steer the already-released question.
+      expect(provider.resolvePendingQuestion!(providerSid, 'late answer', 'tu-handoff-1')).toBe('no_pending');
+
+      // Once old query cleanup finishes, cancel resolves and queued message drains cleanly!
+      resolveStopTask();
+      expect(await firstCancel).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
+      await expect(waitPromise).resolves.toBe('cancelled');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      const secondCallArg = vi.mocked(provider.send).mock.calls[1]![1];
+      expect(typeof secondCallArg === 'string' ? secondCallArg : JSON.stringify(secondCallArg)).toContain('next turn after stopTask');
+    } finally {
+      resolveStopTask?.();
       await runtime.kill();
     }
   });

@@ -22,6 +22,12 @@ export interface AskAnswerOutcome {
   extras?: Record<string, unknown>;
 }
 
+export interface LatestQuestionBinding {
+  key: string;
+  toolUseId?: string;
+  eventId?: string;
+}
+
 const MAX_TRACKED = 512;
 
 interface TrackedCommandEntry {
@@ -60,7 +66,9 @@ export class AskAnswerLedger {
   private readonly answeredByToolResult = new Set<string>();
   private readonly mcpAskQuestions = new Set<string>();
   private readonly liveQuestions = new Set<string>();
+  private readonly cancelledQuestions = new Set<string>();
   private readonly latestQuestionBySession = new Map<string, string>();
+  private readonly latestQuestionBindingBySession = new Map<string, LatestQuestionBinding>();
 
   static resolveQuestionKey(toolUseId?: string, eventId?: string): string | undefined {
     return resolveAskQuestionKey(toolUseId, eventId);
@@ -190,14 +198,52 @@ export class AskAnswerLedger {
     }
   }
 
-  /** Record the newest ask.question toolUseId surfaced for a session so older superseded questions can be rejected. */
-  recordQuestion(sessionName: string, toolUseId: string): void {
+  /** Record the newest ask.question identity surfaced for a session so older superseded questions can be rejected. */
+  recordQuestion(
+    sessionName: string,
+    toolUseId: string,
+    binding?: { toolUseId?: string; eventId?: string },
+  ): void {
     const trimmedSession = sessionName.trim();
     const trimmedId = toolUseId.trim();
     if (!trimmedSession || !trimmedId) return;
+    const trimmedToolUseId = typeof binding?.toolUseId === 'string' && binding.toolUseId.trim()
+      ? binding.toolUseId.trim()
+      : (!binding ? trimmedId : undefined);
+    const trimmedEventId = typeof binding?.eventId === 'string' && binding.eventId.trim()
+      ? binding.eventId.trim()
+      : undefined;
     this.latestQuestionBySession.set(trimmedSession, trimmedId);
     evictOldest(this.latestQuestionBySession);
+    this.latestQuestionBindingBySession.set(trimmedSession, {
+      key: trimmedId,
+      ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
+      ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
+    });
+    evictOldest(this.latestQuestionBindingBySession);
     AskAnswerLedger.addBoundedKey(this.liveQuestions, AskAnswerLedger.questionKey(trimmedSession, trimmedId));
+  }
+
+  getLatestQuestionBinding(sessionName: string): LatestQuestionBinding | undefined {
+    return this.latestQuestionBindingBySession.get(sessionName.trim());
+  }
+
+  hasAnswerClaim(sessionName: string, toolUseId: string): boolean {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    return Boolean(this.answered.has(key) || this.answeredByToolResult.has(key) || this.asyncQuestions.get(key)?.answered);
+  }
+
+  markQuestionCancelled(sessionName: string, toolUseId: string): void {
+    const trimmedSession = sessionName.trim();
+    const trimmedId = toolUseId.trim();
+    if (!trimmedSession || !trimmedId) return;
+    const key = AskAnswerLedger.questionKey(trimmedSession, trimmedId);
+    this.liveQuestions.delete(key);
+    AskAnswerLedger.addBoundedKey(this.cancelledQuestions, key);
+  }
+
+  isQuestionCancelled(sessionName: string, toolUseId: string): boolean {
+    return this.cancelledQuestions.has(AskAnswerLedger.questionKey(sessionName, toolUseId));
   }
 
   /** Whether a live non-async blocking question was surfaced in the current daemon process. */
@@ -283,11 +329,13 @@ export class AskAnswerLedger {
     this.outcomes.clear();
     this.answered.clear();
     this.latestQuestionBySession.clear();
+    this.latestQuestionBindingBySession.clear();
     this.asyncQuestions.clear();
     this.failedFallbackToolResults.clear();
     this.answeredByToolResult.clear();
     this.mcpAskQuestions.clear();
     this.liveQuestions.clear();
+    this.cancelledQuestions.clear();
   }
 }
 

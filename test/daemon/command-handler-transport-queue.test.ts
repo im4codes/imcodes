@@ -1883,8 +1883,11 @@ describe('handleWebCommand transport queue behavior', () => {
       })]);
     });
 
-    it('dispatches ask.cancel with latestQuestionKey from askAnswerLedger and handles missing/process sessions safely', async () => {
-      const cancelPendingAskQuestion = vi.fn(async () => ASK_CANCEL_OUTCOMES.CANCELLED);
+    it('dispatches ask.cancel with latestQuestion binding (including eventId-only) and serializes cancel vs answer claims', async () => {
+      const cancelPendingAskQuestion = vi.fn(async (target: { onClaimed?: (k: string) => void }) => {
+        target.onClaimed?.('toolu_cancel_1');
+        return ASK_CANCEL_OUTCOMES.CANCELLED;
+      });
       getTransportRuntimeMock.mockReturnValue({
         providerSessionId: 'route-transport',
         send: vi.fn(() => 'sent'),
@@ -1892,24 +1895,55 @@ describe('handleWebCommand transport queue behavior', () => {
         cancelPendingAskQuestion,
       });
 
+      // Surface ask.question with BOTH toolUseId and eventId -> ledger binds both.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_cancel_1',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'toolu_cancel_1',
+            questions: [{ question: 'Proceed?' }],
+          },
+        });
+      }
+
+      // eventId-only ask.cancel receives the full { key, toolUseId, eventId } binding.
       handleWebCommand({
         type: ASK_CANCEL_COMMAND,
         sessionName: 'deck_transport_brain',
-        toolUseId: 'toolu_cancel_1',
         eventId: 'evt_cancel_1',
         commandId: 'cmd-cancel-1',
       }, serverLink as any);
       await flushAsync();
 
-      expect(cancelPendingAskQuestion).toHaveBeenCalledWith({
-        toolUseId: 'toolu_cancel_1',
+      expect(cancelPendingAskQuestion).toHaveBeenCalledWith(expect.objectContaining({
         eventId: 'evt_cancel_1',
-      });
+        latestQuestion: {
+          key: 'toolu_cancel_1',
+          toolUseId: 'toolu_cancel_1',
+          eventId: 'evt_cancel_1',
+        },
+      }));
       expect(ackCalls('cmd-cancel-1')).toEqual([expect.objectContaining({
         status: 'accepted',
         [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
-        askToolUseId: 'toolu_cancel_1',
         askQuestionEventId: 'evt_cancel_1',
+      })]);
+
+      // After ask.cancel claimed toolu_cancel_1, a late ask.answer for the same question fails with QUESTION_MISMATCH.
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_cancel_1',
+        eventId: 'evt_cancel_1',
+        answer: 'Late answer',
+        commandId: 'cmd-ans-after-cancel',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-ans-after-cancel')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
       })]);
 
       // Process/missing session returns safe no_pending without crashing.

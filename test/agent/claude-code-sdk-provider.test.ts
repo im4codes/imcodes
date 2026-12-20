@@ -3882,6 +3882,75 @@ describe('ClaudeCodeSdkProvider', () => {
       await provider.disconnect();
     }
   });
+
+  it('releases paused question synchronously on cancel() and fences delayed stopTask so it never interrupts a newer query', async () => {
+    const provider = new ClaudeCodeSdkProvider();
+    await provider.connect({});
+    const routeId = 'route-fence';
+    await provider.createSession({
+      sessionKey: routeId,
+      sessionName: 'deck_claude_fence',
+      cwd: '/tmp',
+    });
+
+    const anyProvider = provider as unknown as {
+      sessions: Map<string, {
+        currentQuery: { interrupt: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn>; stopTask: ReturnType<typeof vi.fn> };
+        turnGeneration: number;
+        cancelled: boolean;
+        sessionName: string;
+        subagentTasks: Map<string, Record<string, unknown>>;
+      }>;
+      questions: { wait: (s: string, o: { timeoutMs: number; fallback: string; toolUseId: string }) => Promise<string> };
+    };
+    const state = anyProvider.sessions.get(routeId)!;
+    let resolveStopTask!: () => void;
+    const oldQuery = {
+      interrupt: vi.fn(async () => {}),
+      close: vi.fn(),
+      stopTask: vi.fn(() => new Promise<void>((resolve) => { resolveStopTask = resolve; })),
+    };
+    const newQuery = {
+      interrupt: vi.fn(async () => {}),
+      close: vi.fn(),
+      stopTask: vi.fn(async () => {}),
+    };
+    state.currentQuery = oldQuery;
+    state.turnGeneration = 1;
+    state.subagentTasks = new Map([
+      ['task-1', { taskId: 'task-1', active: true, terminal: false, normalizedStatus: 'running', lastUpdatedAt: Date.now() }],
+    ]);
+
+    const questionWait = anyProvider.questions.wait('deck_claude_fence', {
+      timeoutMs: 5_000,
+      fallback: 'cancelled',
+      toolUseId: 'tu-fence-1',
+    });
+    expect(provider.hasPendingQuestion(routeId, 'tu-fence-1')).toBe(true);
+
+    // Start cancel(): question MUST release synchronously and state.cancelled MUST flip before stopTask settles.
+    const cancelPromise = provider.cancel(routeId);
+    expect(provider.hasPendingQuestion(routeId)).toBe(false);
+    expect(state.cancelled).toBe(true);
+    await expect(questionWait).resolves.toBe('cancelled');
+    expect(oldQuery.stopTask).toHaveBeenCalledWith('task-1');
+
+    // Simulate a newer query replacing state while old stopTask is still pending.
+    state.currentQuery = newQuery;
+    state.turnGeneration = 2;
+    state.cancelled = false;
+
+    resolveStopTask();
+    await cancelPromise;
+
+    // Neither old nor new query may be interrupted/closed after generation changed.
+    expect(oldQuery.interrupt).not.toHaveBeenCalled();
+    expect(oldQuery.close).not.toHaveBeenCalled();
+    expect(newQuery.interrupt).not.toHaveBeenCalled();
+    expect(newQuery.close).not.toHaveBeenCalled();
+    expect(state.cancelled).toBe(false);
+    await provider.disconnect();
+  });
 });
 
 type ToolEventSnapshot = { name: string; status: string; input: unknown; output?: unknown; detail?: unknown };

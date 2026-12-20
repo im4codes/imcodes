@@ -1071,24 +1071,43 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
   async cancel(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) return;
+    const capturedQuery = state.currentQuery;
+    const capturedGeneration = state.turnGeneration;
     // Release any paused interactive question synchronously before awaiting
     // subagent cancellation so hasPendingQuestion() clears immediately.
     this.questions.release(state.sessionName ?? sessionId);
-    await this.cancelActiveClaudeSubagentTasks(sessionId, state);
-    if (!state.currentQuery && !state.authRefreshRetryPending) return;
+    if (capturedQuery || state.authRefreshRetryPending) {
+      state.cancelled = true;
+    }
+    await this.cancelActiveClaudeSubagentTasks(sessionId, state, Date.now(), capturedQuery, capturedGeneration);
+    if (
+      this.sessions.get(sessionId) !== state
+      || state.turnGeneration !== capturedGeneration
+      || state.currentQuery !== capturedQuery
+    ) {
+      return;
+    }
+    if (!capturedQuery && !state.authRefreshRetryPending) return;
     state.cancelled = true;
     this.clearResultCompletionFallback(state);
     this.clearTaskNotificationWake(state);
-    if (!state.currentQuery) return;
+    if (!capturedQuery) return;
     try {
       await Promise.race([
-        state.currentQuery.interrupt(),
+        capturedQuery.interrupt(),
         new Promise<void>((resolve) => setTimeout(resolve, CANCEL_INTERRUPT_TIMEOUT_MS)),
       ]);
     } catch {}
     try {
-      state.currentQuery.close();
+      capturedQuery.close();
     } catch {}
+    if (
+      this.sessions.get(sessionId) !== state
+      || state.turnGeneration !== capturedGeneration
+      || state.currentQuery !== capturedQuery
+    ) {
+      return;
+    }
     await this.terminateChild(state);
   }
 
@@ -2933,10 +2952,23 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     return true;
   }
 
-  private async cancelActiveClaudeSubagentTasks(sessionId: string, state: ClaudeSdkSessionState, now = Date.now()): Promise<number> {
+  private async cancelActiveClaudeSubagentTasks(
+    sessionId: string,
+    state: ClaudeSdkSessionState,
+    now = Date.now(),
+    capturedQuery: ReturnType<typeof query> | null = state.currentQuery,
+    capturedGeneration = state.turnGeneration,
+  ): Promise<number> {
     let cancelled = 0;
-    const queryWithTaskStop = state.currentQuery as (ReturnType<typeof query> & { stopTask?: (taskId: string) => Promise<void> }) | null;
+    const queryWithTaskStop = capturedQuery as (ReturnType<typeof query> & { stopTask?: (taskId: string) => Promise<void> }) | null;
     for (const task of this.activeClaudeSubagentTasks(state)) {
+      if (
+        this.sessions.get(sessionId) !== state
+        || state.turnGeneration !== capturedGeneration
+        || state.currentQuery !== capturedQuery
+      ) {
+        break;
+      }
       if (typeof queryWithTaskStop?.stopTask === 'function') {
         try {
           await Promise.race([

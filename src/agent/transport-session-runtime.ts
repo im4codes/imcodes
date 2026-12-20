@@ -1165,6 +1165,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   private readonly _inFlightActiveAppends = new Map<number, PendingTransportMessage[]>();
   private _nextInFlightActiveAppendId = 0;
   private _activeDispatchId: number | null = null;
+  private _cancellingAskQuestion = false;
   /** Summary delivery ownership for the active provider turn. A provider
    * accepting send() is not proof that the model consumed the context: the
    * turn can still terminate with capacity/auth/provider errors. Commit only
@@ -5456,8 +5457,12 @@ export class TransportSessionRuntime implements SessionRuntime {
   async cancelPendingAskQuestion(target: {
     toolUseId?: string;
     eventId?: string;
-    latestQuestionKey?: string;
+    latestQuestion?: { key: string; toolUseId?: string; eventId?: string };
+    onClaimed?: (claimedKey: string) => void;
   }): Promise<AskCancelOutcome> {
+    if (this._unconfirmedProviderStop || this._cancellingAskQuestion) {
+      return ASK_CANCEL_OUTCOMES.NO_PENDING;
+    }
     if (!this.hasPendingAskQuestion()) {
       return ASK_CANCEL_OUTCOMES.NO_PENDING;
     }
@@ -5468,12 +5473,26 @@ export class TransportSessionRuntime implements SessionRuntime {
     const trimmedEventId = typeof target.eventId === 'string' && target.eventId.trim()
       ? target.eventId.trim()
       : undefined;
-    const trimmedLatestKey = typeof target.latestQuestionKey === 'string' && target.latestQuestionKey.trim()
-      ? target.latestQuestionKey.trim()
-      : undefined;
+    const latest = target.latestQuestion;
 
     if (!trimmedToolUseId && !trimmedEventId) {
       return ASK_CANCEL_OUTCOMES.MISMATCH;
+    }
+
+    // Reject conflicting or stale IDs against the latest recorded question binding.
+    if (latest) {
+      if (trimmedToolUseId && latest.toolUseId && trimmedToolUseId !== latest.toolUseId) {
+        return ASK_CANCEL_OUTCOMES.MISMATCH;
+      }
+      if (trimmedEventId && latest.eventId && trimmedEventId !== latest.eventId) {
+        return ASK_CANCEL_OUTCOMES.MISMATCH;
+      }
+      if (trimmedToolUseId && !latest.toolUseId && latest.eventId && latest.key !== trimmedToolUseId) {
+        return ASK_CANCEL_OUTCOMES.MISMATCH;
+      }
+      if (!trimmedToolUseId && trimmedEventId && latest.toolUseId && latest.eventId !== trimmedEventId) {
+        return ASK_CANCEL_OUTCOMES.MISMATCH;
+      }
     }
 
     const openAskToolIds: string[] = [];
@@ -5489,46 +5508,79 @@ export class TransportSessionRuntime implements SessionRuntime {
     const providerHasAny = providerSupportsScopedCheck
       ? Boolean(this.provider.hasPendingQuestion!(this._providerSessionId!))
       : false;
+    const isBlockingProviderActive = this.supportsBlockingQuestionProvider() && providerHasAny;
 
-    let matched = false;
-    if (trimmedToolUseId) {
-      const openAskMatches = openAskToolIds.includes(trimmedToolUseId);
-      if (this.supportsBlockingQuestionProvider() && providerHasAny) {
-        if (!this.provider.hasPendingQuestion!(this._providerSessionId!, trimmedToolUseId)) {
-          return ASK_CANCEL_OUTCOMES.MISMATCH;
-        }
-        matched = true;
-      } else {
-        if (openAskToolIds.length > 0 && !openAskMatches) {
-          return ASK_CANCEL_OUTCOMES.MISMATCH;
-        }
-        if (openAskMatches) {
-          if (trimmedLatestKey && trimmedLatestKey !== trimmedToolUseId) {
-            return ASK_CANCEL_OUTCOMES.MISMATCH;
-          }
-          matched = true;
-        } else if (trimmedLatestKey) {
-          matched = trimmedLatestKey === trimmedToolUseId;
-        } else {
-          return ASK_CANCEL_OUTCOMES.MISMATCH;
-        }
-      }
-    } else if (trimmedEventId) {
-      const eventKey = resolveAskQuestionKey(undefined, trimmedEventId);
-      if (trimmedLatestKey && eventKey && trimmedLatestKey === eventKey) {
-        matched = true;
+    // Resolve any eventId-only request to the active toolUseId when linked by the ledger or open tools.
+    let candidateToolUseId = trimmedToolUseId;
+    if (!candidateToolUseId && trimmedEventId) {
+      if (latest && latest.eventId === trimmedEventId && latest.toolUseId) {
+        candidateToolUseId = latest.toolUseId;
       } else if (openAskToolIds.includes(trimmedEventId)) {
-        matched = true;
+        candidateToolUseId = trimmedEventId;
+      }
+    }
+
+    let claimedKey: string | undefined;
+    if (isBlockingProviderActive) {
+      if (!candidateToolUseId) {
+        return ASK_CANCEL_OUTCOMES.MISMATCH;
+      }
+      if (!this.provider.hasPendingQuestion!(this._providerSessionId!, candidateToolUseId)) {
+        return ASK_CANCEL_OUTCOMES.MISMATCH;
+      }
+      if (openAskToolIds.length > 0 && !openAskToolIds.includes(candidateToolUseId)) {
+        return ASK_CANCEL_OUTCOMES.MISMATCH;
+      }
+      claimedKey = candidateToolUseId;
+    } else if (candidateToolUseId) {
+      if (openAskToolIds.length > 0) {
+        if (!openAskToolIds.includes(candidateToolUseId)) {
+          return ASK_CANCEL_OUTCOMES.MISMATCH;
+        }
+        claimedKey = candidateToolUseId;
+      } else if (
+        latest
+        && (latest.toolUseId === candidateToolUseId || latest.key === candidateToolUseId)
+      ) {
+        claimedKey = latest.key;
       } else {
         return ASK_CANCEL_OUTCOMES.MISMATCH;
       }
-    }
-
-    if (!matched) {
+    } else if (trimmedEventId) {
+      const eventKey = resolveAskQuestionKey(undefined, trimmedEventId);
+      // Event-only binding may cancel ONLY when no differently-identified open ask tool is active.
+      if (
+        latest
+        && !latest.toolUseId
+        && latest.eventId === trimmedEventId
+        && eventKey
+        && latest.key === eventKey
+        && openAskToolIds.length === 0
+      ) {
+        claimedKey = eventKey;
+      } else {
+        return ASK_CANCEL_OUTCOMES.MISMATCH;
+      }
+    } else {
       return ASK_CANCEL_OUTCOMES.MISMATCH;
     }
 
-    await this.cancel({ origin: PROVIDER_CANCEL_ORIGINS.USER });
+    this._cancellingAskQuestion = true;
+    target.onClaimed?.(claimedKey);
+    const shouldWaitForProvider = Boolean(
+      this.provider.cancelAndWait
+      && this.supportsBlockingQuestionProvider()
+      && (this._activeDispatchProviderStarted || Boolean(this._activeTurn)),
+    );
+    try {
+      if (shouldWaitForProvider) {
+        await this.cancel({ waitForProvider: true, origin: PROVIDER_CANCEL_ORIGINS.USER });
+      } else {
+        await this.cancel({ origin: PROVIDER_CANCEL_ORIGINS.USER });
+      }
+    } finally {
+      this._cancellingAskQuestion = false;
+    }
     return ASK_CANCEL_OUTCOMES.CANCELLED;
   }
 
