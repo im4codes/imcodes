@@ -42,6 +42,16 @@ import {
 
 let testDir: string;
 
+async function waitFor(predicate: () => boolean, timeoutMs = 4000, intervalMs = 25): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+}
+
 function jsonlLine(obj: Record<string, unknown>): string {
   return JSON.stringify(obj) + '\n';
 }
@@ -404,7 +414,7 @@ describe('parseLine — event type coverage', () => {
     await startWatchingFile('test_session', filePath);
     emittedEvents.length = 0;
     await emitRecentHistory('test_session', filePath);
-    await new Promise((r) => setTimeout(r, 100));
+    await waitFor(() => emittedEvents.some((e) => e.session === 'test_session' && e.type === 'ask.question'));
 
     const askEvents = emittedEvents.filter((e) => e.session === 'test_session' && e.type === 'ask.question');
     expect(askEvents).toHaveLength(1);
@@ -811,7 +821,7 @@ describe('emitRecentHistory — returns last N lines', () => {
 
     // emitRecentHistory is an on-demand call — not triggered automatically on startup
     await emitRecentHistory('test_session', filePath);
-    await new Promise((r) => setTimeout(r, 200));
+    await waitFor(() => emittedEvents.some((e) => e.type === 'assistant.text' && e.payload.text === 'Message number 599'));
 
     // Check: the LAST messages should be present, not the first
     const textEvents = emittedEvents.filter((e) => e.type === 'assistant.text');
@@ -876,7 +886,7 @@ describe('watcher status tracking', () => {
     const filePath = join(testDir, 'status-test.jsonl');
     await writeFile(filePath, assistantText('Initial content.'));
     await startWatchingFile('test_session', filePath);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitFor(() => watcherStatus('test_session') === 'active');
 
     expect(watcherStatus('test_session')).toBe('active');
   });
@@ -885,7 +895,7 @@ describe('watcher status tracking', () => {
     const filePath = join(testDir, 'stop-test.jsonl');
     await writeFile(filePath, assistantText('Content.'));
     await startWatchingFile('test_session', filePath);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitFor(() => watcherStatus('test_session') === 'active');
 
     stopWatching('test_session');
     expect(watcherStatus('test_session')).toBeNull(); // removed from map
@@ -912,7 +922,7 @@ describe('claim management', () => {
 
     preClaimFile('test_session', filePath);
     await startWatchingFile('test_session', filePath);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitFor(() => isWatching('test_session'));
 
     // The file should be claimed by test_session
     expect(isWatching('test_session')).toBe(true);
@@ -923,7 +933,7 @@ describe('claim management', () => {
     await writeFile(filePath, assistantText('Will be released.'));
 
     await startWatchingFile('test_session', filePath);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitFor(() => isWatching('test_session'));
 
     stopWatching('test_session');
     expect(isWatching('test_session')).toBe(false);
@@ -955,7 +965,7 @@ describe('reserveSessionFile — protects non-watched (e.g. claude-code-sdk) ses
     // No ccSessionId — directory-scan mode, exactly like the reported bug
     // (a stopped sub-session's watcher with a stale/missing ccSessionId).
     await startWatchingFile('test_session', ownFile);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitFor(() => watcherStatus('test_session') === 'active' && activeFileForTests('test_session') === ownFile);
     expect(watcherStatus('test_session')).toBe('active');
     expect(activeFileForTests('test_session')).toBe(ownFile);
 
@@ -1018,7 +1028,7 @@ describe('flip-flop protection', () => {
     preClaimFile('other_session', otherFile);
 
     await startWatchingFile('test_session', ownFile);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitFor(() => watcherStatus('test_session') === 'active');
     expect(watcherStatus('test_session')).toBe('active');
 
     // Round 1: make the other session's file look newer — rotation would
@@ -1070,11 +1080,14 @@ describe('stable eventId generation', () => {
     // Start with empty file, then append — eventIds are based on byte offset of new content
     await writeFile(filePath, '');
     await startWatchingFile('test_session', filePath);
-    await new Promise((r) => setTimeout(r, 100));
+    await waitFor(() => watcherStatus('test_session') === 'active');
     emittedEvents.length = 0;
 
     await appendFile(filePath, assistantText('Deterministic ID test.') + userMessage('User says hello.'));
-    await new Promise((r) => setTimeout(r, 500));
+    await waitFor(() => (
+      emittedEvents.some((e) => e.type === 'assistant.text' && e.opts?.eventId)
+      && emittedEvents.some((e) => e.type === 'user.message' && e.opts?.eventId)
+    ));
 
     const withIds = emittedEvents.filter((e) => e.opts?.eventId);
     expect(withIds.length).toBeGreaterThan(0);
@@ -1094,7 +1107,7 @@ describe('stable eventId generation', () => {
     // First read: call emitRecentHistory directly (not via watcher startup)
     await startWatchingFile('test_session', filePath);
     await emitRecentHistory('test_session', filePath);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitFor(() => emittedEvents.some((e) => Boolean(e.opts?.eventId)));
     const firstIds = emittedEvents.filter((e) => e.opts?.eventId).map((e) => String(e.opts!.eventId));
     stopWatching('test_session');
 
@@ -1103,7 +1116,7 @@ describe('stable eventId generation', () => {
     // Second read (simulating daemon restart)
     await startWatchingFile('test_session', filePath);
     await emitRecentHistory('test_session', filePath);
-    await new Promise((r) => setTimeout(r, 300));
+    await waitFor(() => emittedEvents.some((e) => Boolean(e.opts?.eventId)));
     const secondIds = emittedEvents.filter((e) => e.opts?.eventId).map((e) => String(e.opts!.eventId));
 
     expect(firstIds).toEqual(secondIds);
