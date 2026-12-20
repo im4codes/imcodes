@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
   EXECUTION_POOL_DAEMON_INTERNAL_TOOLS,
   EXECUTION_POOL_MCP_TOOLS,
@@ -15,6 +17,7 @@ import {
 import { DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS } from '../../shared/supervision-execution-pool.js';
 import { createExecutionPoolMcpToolHandlers, registerExecutionPoolMcpTools } from '../../src/daemon/execution-pool-mcp-tools.js';
 import { switchMatchingPoolSubSessions } from '../../src/daemon/execution-pool-session-switch.js';
+import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
 import {
   __resetSupervisorDefaultsCacheForTests,
   readSupervisorDefaultsForScope,
@@ -647,5 +650,96 @@ describe('execution_pool_switch_models MCP tool', () => {
     });
     expect(putCount).toBe(1);
     expect(switchMatchingSessions).not.toHaveBeenCalled();
+  });
+
+  it('wires scoped dryRun reads and skipPutIfUnchanged through createMemoryMcpServer for local and legacy 404 fallback paths', async () => {
+    const accountDefaults = makeDefaults([
+      { provider: 'codex-sdk', model: 'gpt-5.4', role: 'executor' },
+    ]);
+    const deviceDefaults = makeDefaults([
+      { provider: 'codex-sdk', model: 'gpt-5.2', role: 'auditor' },
+    ]);
+    let putCount = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT') {
+        putCount += 1;
+        return new Response(JSON.stringify({ ok: false, error: 'unexpected PUT' }), { status: 500 });
+      }
+      return new Response(JSON.stringify({
+        defaults: deviceDefaults,
+        accountDefaults,
+        deviceDefaults,
+        deviceOverrideEnabled: true,
+        scope: 'device',
+        writableScope: 'account',
+        supportedScopes: ['account', 'device'],
+        revision: 1,
+      }), { status: 200 });
+    }));
+
+    const callRegistered = async (legacy404: boolean, args: Record<string, unknown>) => {
+      const server = createMemoryMcpServer(
+        caller,
+        legacy404
+          ? {
+              invokeDaemonExecutionPoolTool: async () => {
+                throw Object.assign(new Error('legacy hook status 404'), { statusCode: 404 });
+              },
+            }
+          : {},
+        {},
+        { isProjectBrain: () => true },
+        { toolCatalogMode: 'static_full' },
+      );
+      const client = new Client({ name: 'pool-switch-reg-test', version: '1' });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+      try {
+        const res = await client.callTool({
+          name: EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS,
+          arguments: args,
+        });
+        return (res as { structuredContent?: Record<string, unknown> }).structuredContent;
+      } finally {
+        await Promise.all([client.close(), server.close()]);
+      }
+    };
+
+    // Local registration: scope=account dryRun reads accountDefaults (gpt-5.4), never deviceDefaults (gpt-5.2)
+    expect(await callRegistered(false, {
+      switches: [{ provider: 'codex-sdk', fromModel: 'gpt-5.4', toModel: 'gpt-5.5' }],
+      scope: 'account',
+      dryRun: true,
+    })).toMatchObject({
+      status: 'ok',
+      dryRun: true,
+      configUpdated: false,
+      changed: true,
+      scope: 'account',
+      matchedEntries: [expect.objectContaining({ before: expect.objectContaining({ model: 'gpt-5.4' }) })],
+    });
+    expect(putCount).toBe(0);
+
+    // Local & legacy 404 fallback: no-match and same-target never PUT
+    for (const legacy404 of [false, true]) {
+      expect(await callRegistered(legacy404, {
+        switches: [{ provider: 'codex-sdk', fromModel: 'gpt-9.9', toModel: 'gpt-5.5' }],
+      })).toMatchObject({
+        status: 'ok',
+        dryRun: false,
+        configUpdated: false,
+        changed: false,
+      });
+      expect(await callRegistered(legacy404, {
+        switches: [{ provider: 'codex-sdk', fromModel: 'gpt-5.2', toModel: 'gpt-5.2' }],
+      })).toMatchObject({
+        status: 'ok',
+        dryRun: false,
+        configUpdated: false,
+        changed: false,
+      });
+      expect(putCount).toBe(0);
+    }
   });
 });

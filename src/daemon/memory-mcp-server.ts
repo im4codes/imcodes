@@ -109,6 +109,7 @@ import { getSessionRuntimeType } from '../../shared/agent-types.js';
 import { enqueueDurableResend, recipientFromSessionRecord } from './transport-resend-queue.js';
 import { getTransportQueueStore } from './transport-queue-store.js';
 import {
+  createSupervisorDefaultsExecutionPoolDeps,
   registerExecutionPoolMcpTools,
   type ExecutionPoolMcpToolDeps,
   type ExecutionPoolTurnAccess,
@@ -121,13 +122,6 @@ import {
 import { registerP2pMcpTools, type P2pMcpToolDeps } from './p2p-mcp-tools.js';
 import { P2P_DAEMON_RPC_PATH, type P2pMcpToolName } from '../../shared/p2p-mcp-tools.js';
 import { probeExecutionPoolSdks, type ExecutionPoolSdkProbeResult } from './sdk-execution-pool-probe.js';
-import {
-  getCachedSupervisorDefaults,
-  getCachedSupervisorDefaultsMeta,
-  refreshSupervisorDefaultsCache,
-  updateSupervisorDefaultsCache,
-  updateSupervisorDefaultsCacheWithResult,
-} from './supervisor-defaults-cache.js';
 import { fileTransferMcpTimeoutMs } from '../../shared/transport/file-transfer.js';
 import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import {
@@ -649,7 +643,9 @@ export function createMemoryMcpServer(
   }
   const hasCustomExecutionPoolPersistence = Boolean(
     executionPoolToolDeps.getDefaults
+    || executionPoolToolDeps.getScopedDefaults
     || executionPoolToolDeps.setDefaults
+    || executionPoolToolDeps.setDefaultsWithResult
     || executionPoolToolDeps.loadKnowledge
     || executionPoolToolDeps.saveKnowledge,
   );
@@ -657,31 +653,30 @@ export function createMemoryMcpServer(
     loadSharedMachineAuthority: toolDeps.cronOptions?.loadSharedMachineAuthority,
     refreshSharedMachineAuthority: toolDeps.cronOptions?.refreshSharedMachineAuthority,
   };
+  const defaultExecutionPoolDeps = createSupervisorDefaultsExecutionPoolDeps(defaultsOptions);
   for (const [name, tool] of registerExecutionPoolMcpTools(server, caller, {
     ...(toolDeps.invokeDaemonExecutionPoolTool && !hasCustomExecutionPoolPersistence
       ? { invokeDaemonTool: toolDeps.invokeDaemonExecutionPoolTool }
       : {}),
-    getDefaults: executionPoolToolDeps.getDefaults ?? (async () => {
-      await refreshSupervisorDefaultsCache(defaultsOptions);
-      return getCachedSupervisorDefaults();
-    }),
-    ...(!executionPoolToolDeps.getDefaults ? { getDefaultsMeta: () => getCachedSupervisorDefaultsMeta() } : {}),
-    setDefaults: executionPoolToolDeps.setDefaults ?? ((_runtimeCaller, mutate, opts) =>
-      updateSupervisorDefaultsCache(mutate, {
-        ...defaultsOptions,
-        ...(opts?.scope ? { scope: opts.scope } : {}),
-        ...(opts?.auditSource ? { auditSource: opts.auditSource } : {}),
-      })),
-    ...(!executionPoolToolDeps.setDefaults
+    ...(executionPoolToolDeps.getDefaults
       ? {
-          setDefaultsWithResult: (_runtimeCaller, mutate, opts) =>
-            updateSupervisorDefaultsCacheWithResult(mutate, {
-              ...defaultsOptions,
-              ...(opts?.scope ? { scope: opts.scope } : {}),
-              ...(opts?.auditSource ? { auditSource: opts.auditSource } : {}),
-            }),
+          getDefaults: executionPoolToolDeps.getDefaults,
+          ...(executionPoolToolDeps.getScopedDefaults ? { getScopedDefaults: executionPoolToolDeps.getScopedDefaults } : {}),
         }
-      : {}),
+      : {
+          getDefaults: defaultExecutionPoolDeps.getDefaults,
+          getDefaultsMeta: defaultExecutionPoolDeps.getDefaultsMeta,
+          getScopedDefaults: executionPoolToolDeps.getScopedDefaults ?? defaultExecutionPoolDeps.getScopedDefaults,
+        }),
+    ...(executionPoolToolDeps.setDefaults
+      ? {
+          setDefaults: executionPoolToolDeps.setDefaults,
+          ...(executionPoolToolDeps.setDefaultsWithResult ? { setDefaultsWithResult: executionPoolToolDeps.setDefaultsWithResult } : {}),
+        }
+      : {
+          setDefaults: defaultExecutionPoolDeps.setDefaults,
+          setDefaultsWithResult: executionPoolToolDeps.setDefaultsWithResult ?? defaultExecutionPoolDeps.setDefaultsWithResult,
+        }),
     isProjectBrain: executionPoolToolDeps.isProjectBrain ?? supervisionToolDeps.isProjectBrain,
     participantTurnRequired: executionPoolToolDeps.participantTurnRequired ?? toolDeps.participantTurnRequired,
     resolveTurnAccess: executionPoolToolDeps.resolveTurnAccess ?? toolDeps.executionPoolTurnAccess,

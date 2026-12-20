@@ -362,7 +362,7 @@ function commitCachedSupervisorDefaults(
   }
 }
 
-interface SupervisorDefaultsRequestOptions {
+export interface SupervisorDefaultsRequestOptions {
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   scope?: SupervisorDefaultsWritableScope;

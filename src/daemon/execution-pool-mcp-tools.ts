@@ -5,9 +5,16 @@ import {
   SupervisorDefaultsAuthorityError,
   SupervisorDefaultsUnsupportedScopeError,
   getCachedNonDeveloperMode,
+  getCachedSupervisorDefaults,
+  getCachedSupervisorDefaultsMeta,
+  readSupervisorDefaultsForScope,
+  refreshSupervisorDefaultsCache,
+  updateSupervisorDefaultsCache,
+  updateSupervisorDefaultsCacheWithResult,
   type ScopedSupervisorDefaultsReadResult,
   type SupervisorDefaultsMetadata,
   type SupervisorDefaultsMutation,
+  type SupervisorDefaultsRequestOptions,
   type SupervisorDefaultsUpdateResult,
 } from './supervisor-defaults-cache.js';
 import { resolveUserUiMode } from '../../shared/non-developer-mode.js';
@@ -321,6 +328,42 @@ function applyPatch(current: SupervisorDefaultConfig, patch: ExecutionPoolMcpPat
   }
   if (patch.concurrencyCap !== undefined) next.pairMaxConcurrency = patch.concurrencyCap;
   return normalizeSupervisorDefaultConfig(next);
+}
+
+/**
+ * Shared production wiring for supervisor-defaults-backed execution pool MCP deps.
+ * Reused by both hook-server and memory-mcp-server so scoped dry-run reads and
+ * skipPutIfUnchanged no-op short-circuits never drift between local and RPC paths.
+ */
+export function createSupervisorDefaultsExecutionPoolDeps(
+  defaultsOptions: Pick<
+    SupervisorDefaultsRequestOptions,
+    'loadSharedMachineAuthority' | 'refreshSharedMachineAuthority'
+  > = {},
+): Pick<
+  ExecutionPoolMcpToolDeps,
+  'getDefaults' | 'getDefaultsMeta' | 'getScopedDefaults' | 'setDefaults' | 'setDefaultsWithResult'
+> {
+  return {
+    getDefaults: async () => {
+      await refreshSupervisorDefaultsCache(defaultsOptions);
+      return getCachedSupervisorDefaults();
+    },
+    getDefaultsMeta: () => getCachedSupervisorDefaultsMeta(),
+    getScopedDefaults: (_runtimeCaller, scope) => readSupervisorDefaultsForScope(scope, defaultsOptions),
+    setDefaults: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCache(mutate, {
+      ...defaultsOptions,
+      ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
+      ...(patchOpts?.auditSource ? { auditSource: patchOpts.auditSource } : {}),
+      ...(patchOpts?.skipPutIfUnchanged ? { skipPutIfUnchanged: true } : {}),
+    }),
+    setDefaultsWithResult: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCacheWithResult(mutate, {
+      ...defaultsOptions,
+      ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
+      ...(patchOpts?.auditSource ? { auditSource: patchOpts.auditSource } : {}),
+      ...(patchOpts?.skipPutIfUnchanged ? { skipPutIfUnchanged: true } : {}),
+    }),
+  };
 }
 
 export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, deps: ExecutionPoolMcpToolDeps = {}): Record<string, ToolHandler> {

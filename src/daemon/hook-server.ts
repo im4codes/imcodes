@@ -1640,21 +1640,12 @@ async function invokeDaemonExecutionPoolMcpTool(
   opts?: { verifyCliControl?: () => Promise<CliControlVerifyResult> },
 ): Promise<Record<string, unknown>> {
   const [
-    { createExecutionPoolMcpToolHandlers },
+    { createExecutionPoolMcpToolHandlers, createSupervisorDefaultsExecutionPoolDeps },
     { createSupervisionMcpToolDeps },
-    {
-      getCachedSupervisorDefaults,
-      getCachedSupervisorDefaultsMeta,
-      readSupervisorDefaultsForScope,
-      refreshSupervisorDefaultsCache,
-      updateSupervisorDefaultsCache,
-      updateSupervisorDefaultsCacheWithResult,
-    },
     { probeExecutionPoolSdks },
   ] = await Promise.all([
     import('./execution-pool-mcp-tools.js'),
     import('./supervision-registry-port.js'),
-    import('./supervisor-defaults-cache.js'),
     import('./sdk-execution-pool-probe.js'),
   ]);
   const supervisionDeps = createSupervisionMcpToolDeps();
@@ -1663,24 +1654,7 @@ async function invokeDaemonExecutionPoolMcpTool(
     refreshSharedMachineAuthority: createDaemonSessionSharedMachineAuthorityRefresher(caller, opts?.verifyCliControl),
   };
   const handlers = createExecutionPoolMcpToolHandlers(caller, {
-    getDefaults: async () => {
-      await refreshSupervisorDefaultsCache(defaultsOptions);
-      return getCachedSupervisorDefaults();
-    },
-    getDefaultsMeta: () => getCachedSupervisorDefaultsMeta(),
-    getScopedDefaults: (_runtimeCaller, scope) => readSupervisorDefaultsForScope(scope, defaultsOptions),
-    setDefaults: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCache(mutate, {
-      ...defaultsOptions,
-      ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
-      ...(patchOpts?.auditSource ? { auditSource: patchOpts.auditSource } : {}),
-      ...(patchOpts?.skipPutIfUnchanged ? { skipPutIfUnchanged: true } : {}),
-    }),
-    setDefaultsWithResult: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCacheWithResult(mutate, {
-      ...defaultsOptions,
-      ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
-      ...(patchOpts?.auditSource ? { auditSource: patchOpts.auditSource } : {}),
-      ...(patchOpts?.skipPutIfUnchanged ? { skipPutIfUnchanged: true } : {}),
-    }),
+    ...createSupervisorDefaultsExecutionPoolDeps(defaultsOptions),
     isProjectBrain: supervisionDeps.isProjectBrain,
     probeSdks: (runtimeCaller) => probeExecutionPoolSdks({ callerSessionName: runtimeCaller.sessionName ?? undefined }),
     switchMatchingSessions: async (params) => {
