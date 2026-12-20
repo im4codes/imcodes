@@ -6,7 +6,13 @@ import { AUDIT_SEVERITY_LEVELS, normalizeAuditBlockingSeverities, type AuditSeve
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
-import { patchSession, patchSubSession, type SessionSupervisorDefaultsState } from '../api.js';
+import {
+  patchSession,
+  patchSubSession,
+  switchExecutionPoolModels,
+  type ExecutionPoolBatchSwitchApiResult,
+  type SessionSupervisorDefaultsState,
+} from '../api.js';
 import { formatCodexPresetError } from './cc-preset-form.js';
 import { useSupervisorDefaults } from '../hooks/useSupervisorDefaults.js';
 import { formatTransportModelLabel, readCachedTransportModels, supportsDynamicTransportModels, useTransportModels } from '../hooks/useTransportModels.js';
@@ -35,10 +41,18 @@ import {
   resolveSupervisionAuditBlockingSeverities,
   DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_MODE,
   type SessionSupervisionSnapshot,
   type SupervisionMode,
+  type SupervisorDefaultsWritableScope,
 } from '@shared/supervision-config.js';
+import {
+  EXECUTION_POOL_SWITCH_POOL_TARGETS,
+  EXECUTION_POOL_SWITCH_ROLE_FILTERS,
+  type ExecutionPoolSwitchPoolTarget,
+  type ExecutionPoolSwitchRoleFilter,
+} from '@shared/execution-pool-mcp.js';
 import { TaskPairSettingsSection } from './TaskPairSettingsSection.js';
 import { CopyValueButton } from './CopyValueButton.js';
 import {
@@ -494,6 +508,280 @@ function SupervisionExecutionPoolsEditor({
   return <>{renderPool('primary')}{renderPool('economy')}</>;
 }
 
+function ExecutionPoolBatchSwitchPanel({
+  t,
+  serverId,
+  sessionName,
+  pools,
+  scope,
+  disabled,
+  hasUnsavedDraft,
+  onApplied,
+}: {
+  t: (key: string, params?: Record<string, unknown>) => string;
+  serverId: string;
+  sessionName: string;
+  pools: SupervisionExecutionPoolsConfig;
+  scope: SupervisorDefaultsWritableScope;
+  disabled: boolean;
+  hasUnsavedDraft: boolean;
+  onApplied: (result: ExecutionPoolBatchSwitchApiResult) => Promise<void> | void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [poolFilter, setPoolFilter] = useState<ExecutionPoolSwitchPoolTarget>('all');
+  const [roleFilter, setRoleFilter] = useState<ExecutionPoolSwitchRoleFilter>('any');
+  const [fromModel, setFromModel] = useState('');
+  const [toProvider, setToProvider] = useState('');
+  const [toModel, setToModel] = useState('');
+  const [switchSessions, setSwitchSessions] = useState(false);
+  const [skipBusySessions, setSkipBusySessions] = useState(true);
+  const [running, setRunning] = useState(false);
+  const [batchError, setBatchError] = useState('');
+  const [batchResult, setBatchResult] = useState<ExecutionPoolBatchSwitchApiResult | null>(null);
+
+  const distinctModels = useMemo(() => {
+    const models = new Set<string>();
+    for (const cfg of [...pools.primaryDevelopmentPool.configs, ...pools.economyTaskPool.configs]) {
+      if (cfg.model.trim()) models.add(cfg.model.trim());
+    }
+    return [...models].sort((a, b) => a.localeCompare(b));
+  }, [pools]);
+
+  const selectableProviders = useMemo(() => {
+    const providers = new Set<string>();
+    for (const cfg of [...pools.primaryDevelopmentPool.configs, ...pools.economyTaskPool.configs]) {
+      if (cfg.agentType) providers.add(cfg.agentType);
+    }
+    for (const agentType of SESSION_AGENT_TYPES) {
+      if (isSessionAgentTypeSelectable(agentType)) providers.add(agentType);
+    }
+    return [...providers].sort((a, b) => a.localeCompare(b));
+  }, [pools]);
+
+  const targetModelSuggestions = useMemo(() => {
+    const suggestions: string[] = [];
+    const providerHint = toProvider.trim().toLowerCase();
+    if (!providerHint || providerHint.includes('claude')) suggestions.push(...CLAUDE_CODE_MODEL_IDS);
+    if (!providerHint || providerHint.includes('codex')) suggestions.push(...CODEX_MODEL_IDS);
+    if (!providerHint || providerHint === AGY_SDK_PROVIDER_ID) suggestions.push(...AGY_MODEL_IDS);
+    if (!providerHint || providerHint === 'qwen') suggestions.push(...getKnownQwenModelOptions().map((o) => o.id));
+    return [...new Set(suggestions)];
+  }, [toProvider]);
+
+  const actionsDisabled = disabled || hasUnsavedDraft || running || !toModel.trim();
+  const listId = `pool-batch-switch-models-${sessionName.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+
+  const runSwitch = async (dryRun: boolean): Promise<void> => {
+    if (actionsDisabled) return;
+    setRunning(true);
+    setBatchError('');
+    try {
+      const rule = {
+        pool: poolFilter,
+        role: roleFilter,
+        ...(fromModel.trim() ? { fromModel: fromModel.trim() } : {}),
+        ...(toProvider.trim() ? { toProvider: toProvider.trim() } : {}),
+        toModel: toModel.trim(),
+      };
+      const result = await switchExecutionPoolModels(serverId, sessionName, {
+        switches: [rule],
+        switchSessions,
+        skipBusySessions,
+        dryRun,
+        scope,
+      });
+      setBatchResult(result);
+      if (!dryRun) {
+        await onApplied(result);
+      }
+    } catch (err) {
+      setBatchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div class="session-settings-subsection" data-testid="execution-pool-batch-switch">
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <div class="session-settings-subtitle">{t('session.supervision.batchSwitchTitle')}</div>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          data-testid="execution-pool-batch-switch-toggle"
+          disabled={disabled}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          {expanded ? t('session.supervision.batchSwitchHide') : t('session.supervision.batchSwitchOpen')}
+        </button>
+      </div>
+      {expanded && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+          <div class="session-settings-muted">{t('session.supervision.batchSwitchHelp')}</div>
+          {hasUnsavedDraft && (
+            <div style={{ color: 'var(--light-warn, #fbbf24)', fontSize: 12 }} role="alert" data-testid="execution-pool-batch-switch-unsaved">
+              {t('session.supervision.batchSwitchUnsavedWarning')}
+            </div>
+          )}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 8 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              <span>{t('session.supervision.batchSwitchPool')}</span>
+              <select
+                data-testid="batch-switch-pool"
+                value={poolFilter}
+                disabled={disabled || running}
+                onChange={(e) => setPoolFilter((e.target as HTMLSelectElement).value as ExecutionPoolSwitchPoolTarget)}
+              >
+                {EXECUTION_POOL_SWITCH_POOL_TARGETS.map((value) => (
+                  <option key={value} value={value}>{t(`session.supervision.batchSwitchPool_${value}`)}</option>
+                ))}
+              </select>
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              <span>{t('session.supervision.batchSwitchRole')}</span>
+              <select
+                data-testid="batch-switch-role"
+                value={roleFilter}
+                disabled={disabled || running}
+                onChange={(e) => setRoleFilter((e.target as HTMLSelectElement).value as ExecutionPoolSwitchRoleFilter)}
+              >
+                {EXECUTION_POOL_SWITCH_ROLE_FILTERS.map((value) => (
+                  <option key={value} value={value}>{t(`session.supervision.batchSwitchRole_${value}`)}</option>
+                ))}
+              </select>
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              <span>{t('session.supervision.batchSwitchFromModel')}</span>
+              <select
+                data-testid="batch-switch-from-model"
+                value={fromModel}
+                disabled={disabled || running}
+                onChange={(e) => setFromModel((e.target as HTMLSelectElement).value)}
+              >
+                <option value="">{t('session.supervision.batchSwitchAllMatching')}</option>
+                {distinctModels.map((model) => (
+                  <option key={model} value={model}>{model}</option>
+                ))}
+              </select>
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              <span>{t('session.supervision.batchSwitchToProvider')}</span>
+              <select
+                data-testid="batch-switch-to-provider"
+                value={toProvider}
+                disabled={disabled || running}
+                onChange={(e) => setToProvider((e.target as HTMLSelectElement).value)}
+              >
+                <option value="">{t('session.supervision.batchSwitchKeepProvider')}</option>
+                {selectableProviders.map((provider) => (
+                  <option key={provider} value={provider}>{labelForPoolAgentType(t, provider)}</option>
+                ))}
+              </select>
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              <span>{t('session.supervision.batchSwitchToModel')}</span>
+              <input
+                type="text"
+                list={listId}
+                data-testid="batch-switch-to-model"
+                value={toModel}
+                placeholder={t('session.supervision.batchSwitchToModelPlaceholder')}
+                disabled={disabled || running}
+                onInput={(e) => setToModel((e.target as HTMLInputElement).value)}
+              />
+              <datalist id={listId}>
+                {targetModelSuggestions.map((model) => (
+                  <option key={model} value={model} />
+                ))}
+              </datalist>
+            </label>
+          </div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+            <input
+              type="checkbox"
+              data-testid="batch-switch-sessions"
+              checked={switchSessions}
+              disabled={disabled || running}
+              onChange={(e) => setSwitchSessions((e.target as HTMLInputElement).checked)}
+            />
+            <span>{t('session.supervision.batchSwitchSessionsToggle')}</span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+            <input
+              type="checkbox"
+              data-testid="batch-switch-skip-busy"
+              checked={skipBusySessions}
+              disabled={disabled || running || !switchSessions}
+              onChange={(e) => setSkipBusySessions((e.target as HTMLInputElement).checked)}
+            />
+            <span>{t('session.supervision.batchSwitchSkipBusyToggle')}</span>
+          </label>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              data-testid="batch-switch-preview-btn"
+              disabled={actionsDisabled}
+              onClick={() => { void runSwitch(true); }}
+            >
+              {t('session.supervision.batchSwitchPreview')}
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              data-testid="batch-switch-apply-btn"
+              disabled={actionsDisabled}
+              onClick={() => { void runSwitch(false); }}
+            >
+              {running ? t('common.loading') : t('session.supervision.batchSwitchApply')}
+            </button>
+          </div>
+          {batchError && (
+            <div style={{ color: 'var(--light-danger, #f87171)', fontSize: 12 }} role="alert" data-testid="batch-switch-error">
+              {batchError}
+            </div>
+          )}
+          {batchResult && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }} data-testid="batch-switch-result">
+              <div class="session-settings-muted">
+                {batchResult.dryRun
+                  ? t('session.supervision.batchSwitchPreviewSummary', {
+                      updated: batchResult.updatedEntries.length,
+                      unchanged: batchResult.unchangedEntries.length,
+                      sessions: batchResult.sessionResults.length,
+                    })
+                  : t('session.supervision.batchSwitchApplySummary', {
+                      updated: batchResult.updatedEntries.length,
+                      unchanged: batchResult.unchangedEntries.length,
+                      sessions: batchResult.sessionResults.length,
+                    })}
+              </div>
+              {batchResult.sessionSwitchError && (
+                <div style={{ color: 'var(--light-danger, #f87171)' }} role="alert" data-testid="batch-switch-session-error">
+                  {t('session.supervision.batchSwitchSessionError', { error: batchResult.sessionSwitchError })}
+                </div>
+              )}
+              {batchResult.sessionResults.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }} data-testid="batch-switch-session-results">
+                  {batchResult.sessionResults.map((row) => (
+                    <div key={`${row.sessionName}:${row.pool}`} data-testid={`batch-switch-row-${row.sessionName}`}>
+                      <strong>{row.sessionName}</strong>
+                      {' · '}
+                      <span>{t(`session.supervision.batchSwitchStatus_${row.status}`)}</span>
+                      {row.reason && <span>{` (${t(`session.supervision.batchSwitchReason_${row.reason}`)})`}</span>}
+                      {row.error && <span style={{ color: 'var(--light-danger, #f87171)' }}>{` · ${row.error}`}</span>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Pair settings carried unchanged through every supervision draft rebuild. */
 function pairSettingsOf(draft: Pick<SupervisionDraft, 'pairEngine' | 'pairMaxConcurrency'>): Pick<SupervisionDraft, 'pairEngine' | 'pairMaxConcurrency'> {
   return {
@@ -823,6 +1111,7 @@ export function SessionSettingsDialog({
   } | null>(null);
   const [downgradeNotice, setDowngradeNotice] = useState('');
   const [copyGlobalNotice, setCopyGlobalNotice] = useState('');
+  const [batchSwitchAppliedScope, setBatchSwitchAppliedScope] = useState('');
 
   useEffect(() => {
     setEditedExecutionPools((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
@@ -830,6 +1119,7 @@ export function SessionSettingsDialog({
     setEditedAccountScope((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
     setDowngradeNotice('');
     setCopyGlobalNotice('');
+    setBatchSwitchAppliedScope((current) => (current === defaultsScopeKey ? current : ''));
     setError('');
   }, [defaultsScopeKey]);
 
@@ -1087,7 +1377,9 @@ export function SessionSettingsDialog({
     }
   };
 
-  const formatAccountDowngradeNotice = (savedState: SessionSupervisorDefaultsState | null): string => (
+  const formatAccountDowngradeNotice = (
+    savedState: Pick<SessionSupervisorDefaultsState, 'accountUpdateFailureReason'> | null,
+  ): string => (
     savedState?.accountUpdateFailureReason === SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
       ? t('session.supervision.accountUpdateDowngradedParticipant')
       : savedState?.accountUpdateFailureReason === DAEMON_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
@@ -1327,6 +1619,37 @@ export function SessionSettingsDialog({
           onAddPoolSession={onAddPoolSession}
           onChange={updateExecutionPoolsFromUser}
         />
+
+        {canControlAutomaticSupervision
+          && !accountDefaultsReadOnly
+          && (
+            (supervisorDefaultsLoadedOk
+              && (supervisorDefaultsExecutionPools.primaryDevelopmentPool.configs.length > 0
+                || supervisorDefaultsExecutionPools.economyTaskPool.configs.length > 0))
+            || (defaultsScopeKey !== '' && batchSwitchAppliedScope === defaultsScopeKey)
+          ) && (
+          <ExecutionPoolBatchSwitchPanel
+            t={t}
+            serverId={serverId}
+            sessionName={sessionName}
+            pools={supervisorDefaultsExecutionPools}
+            scope={activeDeviceOverrideEnabled ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT}
+            disabled={saving || supervisorDefaultsPending}
+            hasUnsavedDraft={activeEditedExecutionPools !== null}
+            onApplied={async (result) => {
+              // Keep the panel mounted across the reload below so the apply
+              // summary, per-session results, and sessionSwitchError stay visible.
+              setBatchSwitchAppliedScope(defaultsScopeKey);
+              setEditedExecutionPools(null);
+              setEditedDeviceOverride(null);
+              setEditedAccountScope(null);
+              if (result.accountUpdateFailed) {
+                setDowngradeNotice(formatAccountDowngradeNotice(result));
+              }
+              await supervisorDefaultsPref.reload().catch(() => undefined);
+            }}
+          />
+        )}
 
         {canControlAutomaticSupervision && supervisorDefaultsLoadFailed && (
           <div style={{ color: 'var(--light-warn, #fbbf24)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8 }} role="alert">

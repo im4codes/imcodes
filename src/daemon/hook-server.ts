@@ -28,6 +28,7 @@ import {
   EXECUTION_POOL_MCP_TOOLS,
   EXECUTION_POOL_SDKS_HOOK_PATH,
   isExecutionPoolDaemonRpcToolName,
+  validateExecutionPoolBatchSwitchRequest,
   validateExecutionPoolMcpPatch,
   type ExecutionPoolMcpToolName,
 } from '../../shared/execution-pool-mcp.js';
@@ -1678,6 +1679,10 @@ async function invokeDaemonExecutionPoolMcpTool(
     }),
     isProjectBrain: supervisionDeps.isProjectBrain,
     probeSdks: (runtimeCaller) => probeExecutionPoolSdks({ callerSessionName: runtimeCaller.sessionName ?? undefined }),
+    switchMatchingSessions: async (params) => {
+      const { switchMatchingPoolSubSessions } = await import('./execution-pool-session-switch.js');
+      return switchMatchingPoolSubSessions(params);
+    },
   });
   return handlers[tool](input);
 }
@@ -2102,6 +2107,33 @@ export async function startHookServer(
             return;
           }
           dispatchedTool = EXECUTION_POOL_MCP_TOOLS.SET;
+        } else if (body.tool === EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SWITCH_MODELS_SCOPED) {
+          const parsedSwitch = validateExecutionPoolBatchSwitchRequest(body.input);
+          if ('error' in parsedSwitch) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              result: {
+                status: 'error',
+                reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+                message: parsedSwitch.error,
+              },
+            }));
+            return;
+          }
+          if (parsedSwitch.scope === undefined) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              result: {
+                status: 'error',
+                reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+                message: `${EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SWITCH_MODELS_SCOPED} requires an explicit scope ("account" or "device")`,
+              },
+            }));
+            return;
+          }
+          dispatchedTool = EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS;
         } else {
           dispatchedTool = body.tool;
         }

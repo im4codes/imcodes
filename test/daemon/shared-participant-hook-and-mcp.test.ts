@@ -331,6 +331,29 @@ describe('hook-server shared participant isolation', () => {
     expect(invokeExecutionPoolMcpTool).toHaveBeenCalledTimes(2);
     expect(invokeExecutionPoolMcpTool.mock.calls[1]?.[1]).toBe('execution_pool_set');
     expect(invokeExecutionPoolMcpTool.mock.calls[1]?.[2]).toEqual({ concurrencyCap: 7, scope: 'device' });
+
+    // Scoped batch switch RPC maps to execution_pool_switch_models only when valid input and explicit scope are provided.
+    const scopedSwitchMissing = await requestHook(port, 'POST', EXECUTION_POOL_DAEMON_RPC_PATH, 'deck_shared_main', {
+      tool: 'execution_pool_switch_models_scoped',
+      input: { switches: [{ toModel: 'claude-sonnet-4-6' }] },
+    });
+    expect(scopedSwitchMissing.status).toBe(200);
+    expect(scopedSwitchMissing.body).toMatchObject({ ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED } });
+    const scopedSwitchInvalid = await requestHook(port, 'POST', EXECUTION_POOL_DAEMON_RPC_PATH, 'deck_shared_main', {
+      tool: 'execution_pool_switch_models_scoped',
+      input: { switches: [], scope: 'device' },
+    });
+    expect(scopedSwitchInvalid.status).toBe(200);
+    expect(scopedSwitchInvalid.body).toMatchObject({ ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED } });
+    const scopedSwitchValid = await requestHook(port, 'POST', EXECUTION_POOL_DAEMON_RPC_PATH, 'deck_shared_main', {
+      tool: 'execution_pool_switch_models_scoped',
+      input: { switches: [{ toModel: 'claude-sonnet-4-6' }], scope: 'device', dryRun: true },
+    });
+    expect(scopedSwitchValid.status).toBe(200);
+    expect(scopedSwitchValid.body).toMatchObject({ ok: true, result: { status: 'ok', writableScope: 'device' } });
+    expect(invokeExecutionPoolMcpTool).toHaveBeenCalledTimes(3);
+    expect(invokeExecutionPoolMcpTool.mock.calls[2]?.[1]).toBe('execution_pool_switch_models');
+    expect(invokeExecutionPoolMcpTool.mock.calls[2]?.[2]).toEqual({ switches: [{ toModel: 'claude-sonnet-4-6' }], scope: 'device', dryRun: true });
     expect(blockedPref.body).toMatchObject({
       ok: true,
       result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN },

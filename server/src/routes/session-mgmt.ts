@@ -103,6 +103,17 @@ import {
   SUPERVISION_AUTO_RESOLVE_MSG,
 } from '../../../shared/supervision-auto-resolve.js';
 import {
+  EXECUTION_POOL_SWITCH_MODELS_MSG,
+  applyExecutionPoolModelSwitches,
+  validateExecutionPoolBatchSwitchRequest,
+  type ExecutionPoolSessionSwitchResult,
+} from '../../../shared/execution-pool-mcp.js';
+import { evaluateSupervisionAutomationPoolGate } from '../../../shared/supervision-execution-pool.js';
+import {
+  SUPERVISION_AUDIT_SOURCE_TOOL_NAMES,
+  sanitizeSupervisionDefaultsAuditSource,
+} from '../../../shared/supervision-audit.js';
+import {
   buildTransportConfigWithSupervision,
   canSessionRoleOwnAutomaticSupervision,
   embedSessionSupervisionSnapshot,
@@ -896,6 +907,301 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
   });
   return c.json({
     ok: true,
+    ...outcome.resolution,
+    canEditAccountDefaults: !outcome.accountDefaultsWriteRestricted,
+    ...(outcome.downgradedFromAccount
+      ? {
+          accountUpdateFailed: true,
+          downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+          accountUpdateFailureReason: outcome.accountUpdateFailureReason,
+          notice: formatAccountDefaultsDowngradeNotice(outcome.accountUpdateFailureReason),
+        }
+      : {}),
+  });
+});
+
+sessionMgmtRoutes.post('/:id/sessions/:name/supervision/execution-pool/switch-models', async (c) => {
+  const resolved = await resolveSupervisorDefaultsOwner(c);
+  if (!resolved.ok) return resolved.response;
+  const serverId = c.req.param('id')!;
+  const sessionName = c.req.param('name')!;
+  let rawBody: unknown;
+  try {
+    rawBody = await c.req.json();
+  } catch {
+    return c.json({ error: 'invalid_json' }, 400);
+  }
+  const parsed = validateExecutionPoolBatchSwitchRequest(rawBody);
+  if ('error' in parsed) {
+    return c.json({ error: 'invalid_switch_request', message: parsed.error }, 400);
+  }
+
+  const userId = c.get('userId' as never) as string;
+  const isMachineOwner = resolved.access.membership === 'owner' && userId === resolved.ownerUserId;
+  const overrideKey = supervisorServerOverridePrefKey(serverId);
+  const attemptedAccountDefaultsMutation = parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+
+  if (parsed.dryRun) {
+    const isSharedHost = await isSharedOrContributedServer(c.env.DB, serverId);
+    const accountDefaultsWriteRestricted = !isMachineOwner || isSharedHost;
+    const downgradedFromAccount = accountDefaultsWriteRestricted && attemptedAccountDefaultsMutation;
+    const accountUpdateFailureReason = !isMachineOwner
+      ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+      : SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
+    const shouldEnableOverride = parsed.scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      || downgradedFromAccount
+      || parsed.scope === undefined;
+    const rawAccount = await getUserPref(c.env.DB, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+    const rawOverride = await getUserPref(c.env.DB, resolved.ownerUserId, overrideKey);
+    const accountDefaults = parseSupervisorDefaultsJson(rawAccount);
+    const serverOverride = parseSupervisorServerOverrideJson(rawOverride);
+    const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
+    const targetDefaults = shouldEnableOverride
+      ? (resolution.deviceOverrideEnabled ? resolution.deviceDefaults : resolution.defaults)
+      : accountDefaults;
+    if (!targetDefaults) {
+      return c.json({ error: 'execution_pool_not_configured', message: 'Execution pool is not configured.' }, 400);
+    }
+    const applied = applyExecutionPoolModelSwitches(targetDefaults.executionPools, parsed.switches);
+    if (!applied.ok) {
+      return c.json({ error: 'invalid_switch_request', message: applied.error }, 400);
+    }
+    if (targetDefaults.executionPools.state === 'configured' && applied.changed) {
+      const gate = evaluateSupervisionAutomationPoolGate(applied.nextPools);
+      if (!gate.ok) {
+        return c.json({ error: 'invalid_switch_request', message: `Resulting execution pool is not valid (${gate.reason}).` }, 400);
+      }
+    }
+    let sessionResults: ExecutionPoolSessionSwitchResult[] = [];
+    if (parsed.switchSessions && applied.matchedEntries.length > 0) {
+      try {
+        const reply = await WsBridge.get(serverId).sendMachineConfigRequest({
+          type: EXECUTION_POOL_SWITCH_MODELS_MSG.REQUEST,
+          requestId: randomHex(12),
+          brainSessionName: sessionName,
+          matchedEntries: applied.matchedEntries,
+          skipBusySessions: parsed.skipBusySessions,
+          ...(parsed.sessionNames !== undefined ? { sessionNames: parsed.sessionNames } : {}),
+          dryRun: true,
+        }, 60_000);
+        if (reply.ok !== true) {
+          return c.json({
+            error: 'session_switch_failed',
+            message: typeof reply.error === 'string' ? reply.error : 'Daemon failed to preview session switches.',
+          }, 502);
+        }
+        sessionResults = Array.isArray(reply.sessionResults)
+          ? reply.sessionResults as ExecutionPoolSessionSwitchResult[]
+          : [];
+      } catch (err) {
+        const isTimeout = err instanceof Error && err.message === 'timeout';
+        return c.json({
+          error: isTimeout ? SUPERVISION_AUTO_RESOLVE_ERROR.TIMEOUT : SUPERVISION_AUTO_RESOLVE_ERROR.DAEMON_OFFLINE,
+          message: isTimeout ? 'Timed out previewing session model switches on daemon.' : 'Daemon is offline.',
+        }, 502);
+      }
+    }
+    return c.json({
+      ok: true,
+      dryRun: true,
+      configUpdated: false,
+      changed: applied.changed,
+      updatedEntries: applied.updatedEntries,
+      unchangedEntries: applied.unchangedEntries,
+      matchedEntries: applied.matchedEntries,
+      sessionResults,
+      ...resolution,
+      canEditAccountDefaults: !accountDefaultsWriteRestricted,
+      ...(downgradedFromAccount
+        ? {
+            accountUpdateFailed: true,
+            downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+            accountUpdateFailureReason,
+            notice: formatAccountDefaultsDowngradeNotice(accountUpdateFailureReason),
+          }
+        : {}),
+    });
+  }
+
+  const outcome = await withOwnerSupervisionPrefsTransaction(c.env.DB, resolved.ownerUserId, async (tx) => {
+    const isSharedHost = await isSharedOrContributedServer(tx, serverId);
+    const accountDefaultsWriteRestricted = !isMachineOwner || isSharedHost;
+    const downgradedFromAccount = accountDefaultsWriteRestricted && attemptedAccountDefaultsMutation;
+    const accountUpdateFailureReason = !isMachineOwner
+      ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+      : SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON;
+    const rawAccount = await getUserPref(tx, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+    const rawOverride = await getUserPref(tx, resolved.ownerUserId, overrideKey);
+    let accountDefaults = parseSupervisorDefaultsJson(rawAccount);
+    let serverOverride = parseSupervisorServerOverrideJson(rawOverride);
+    const beforeAccountDefaults = accountDefaults;
+    const beforeResolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
+    const shouldEnableOverride = parsed.scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      || downgradedFromAccount
+      || parsed.scope === undefined;
+    const targetDefaults = shouldEnableOverride
+      ? (beforeResolution.deviceOverrideEnabled ? beforeResolution.deviceDefaults : beforeResolution.defaults)
+      : beforeAccountDefaults;
+    if (!targetDefaults) {
+      return {
+        ok: false as const,
+        response: c.json({ error: 'execution_pool_not_configured', message: 'Execution pool is not configured.' }, 400),
+      };
+    }
+    const applied = applyExecutionPoolModelSwitches(targetDefaults.executionPools, parsed.switches);
+    if (!applied.ok) {
+      return {
+        ok: false as const,
+        response: c.json({ error: 'invalid_switch_request', message: applied.error }, 400),
+      };
+    }
+    if (targetDefaults.executionPools.state === 'configured' && applied.changed) {
+      const gate = evaluateSupervisionAutomationPoolGate(applied.nextPools);
+      if (!gate.ok) {
+        return {
+          ok: false as const,
+          response: c.json({ error: 'invalid_switch_request', message: `Resulting execution pool is not valid (${gate.reason}).` }, 400),
+        };
+      }
+    }
+
+    if (!applied.changed) {
+      return {
+        ok: true as const,
+        applied,
+        resolution: beforeResolution,
+        beforeResolution,
+        savedScope: shouldEnableOverride ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+        beforeForAudit: targetDefaults,
+        afterForAudit: targetDefaults,
+        accountDefaults,
+        accountChanged: false,
+        revision: null as number | null,
+        accountDefaultsWriteRestricted,
+        downgradedFromAccount,
+        accountUpdateFailureReason,
+      };
+    }
+
+    const nextDefaults = normalizeSupervisorDefaultConfig({
+      ...targetDefaults,
+      executionPools: applied.nextPools,
+    });
+    let accountChanged = false;
+    if (shouldEnableOverride) {
+      serverOverride = { enabled: true, defaults: nextDefaults };
+      await setUserPref(tx, resolved.ownerUserId, overrideKey, JSON.stringify(serverOverride));
+    } else {
+      accountDefaults = nextDefaults;
+      await setUserPref(tx, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(accountDefaults));
+      accountChanged = true;
+    }
+
+    const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
+    const revision = await allocateSupervisionDefaultsRevision(tx, resolved.ownerUserId);
+    const savedScope = shouldEnableOverride
+      ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+    const beforeForAudit = shouldEnableOverride
+      ? (beforeResolution.deviceOverrideEnabled ? beforeResolution.deviceDefaults : beforeResolution.defaults)
+      : beforeAccountDefaults;
+    const afterForAudit = shouldEnableOverride ? resolution.deviceDefaults : accountDefaults;
+    return {
+      ok: true as const,
+      applied,
+      resolution,
+      beforeResolution,
+      savedScope,
+      beforeForAudit,
+      afterForAudit,
+      accountDefaults,
+      accountChanged,
+      revision,
+      accountDefaultsWriteRestricted,
+      downgradedFromAccount,
+      accountUpdateFailureReason,
+    };
+  });
+  if (!outcome.ok) return outcome.response;
+
+  if (outcome.applied.changed && outcome.revision !== null) {
+    const auditSource = sanitizeSupervisionDefaultsAuditSource({
+      toolName: SUPERVISION_AUDIT_SOURCE_TOOL_NAMES.EXECUTION_POOL_SWITCH_MODELS,
+      sourceSessionName: sessionName,
+    });
+    await recordSupervisionDefaultsAudit(c.env.DB, c, {
+      userId: resolved.ownerUserId,
+      serverId,
+      action: SUPERVISION_AUDIT_ACTIONS.DEFAULTS_UPDATE,
+      scope: outcome.savedScope,
+      revision: outcome.revision,
+      actorKind: !isMachineOwner
+        ? SUPERVISION_AUDIT_ACTOR_KINDS.SHARE_PARTICIPANT
+        : SUPERVISION_AUDIT_ACTOR_KINDS.OWNER,
+      actorUserId: userId,
+      route: 'POST /api/server/:id/sessions/:name/supervision/execution-pool/switch-models',
+      before: outcome.beforeForAudit,
+      after: outcome.afterForAudit,
+      deviceOverrideEnabledBefore: outcome.beforeResolution.deviceOverrideEnabled,
+      deviceOverrideEnabledAfter: outcome.resolution.deviceOverrideEnabled,
+      sourceServerId: serverId,
+      ...(auditSource ? { auditSource } : {}),
+      ...(outcome.downgradedFromAccount
+        ? {
+            downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+            accountUpdateFailureReason: outcome.accountUpdateFailureReason,
+          }
+        : {}),
+    });
+    await dispatchSupervisionDefaultsPush(c.env.DB, resolved.ownerUserId, {
+      sourceServerId: serverId,
+      sourceDefaults: outcome.resolution.defaults,
+      accountDefaults: outcome.accountDefaults,
+      accountChanged: outcome.accountChanged,
+      revision: outcome.revision,
+      findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+      fallbackSend: (id, payload) => WsBridge.get(id).sendToDaemon(payload),
+      rebalancer: daemonPodRebalancer,
+    });
+  }
+
+  let sessionResults: ExecutionPoolSessionSwitchResult[] = [];
+  let sessionSwitchError: string | undefined;
+  if (parsed.switchSessions && outcome.applied.changed && outcome.applied.matchedEntries.length > 0) {
+    try {
+      const reply = await WsBridge.get(serverId).sendMachineConfigRequest({
+        type: EXECUTION_POOL_SWITCH_MODELS_MSG.REQUEST,
+        requestId: randomHex(12),
+        brainSessionName: sessionName,
+        matchedEntries: outcome.applied.matchedEntries,
+        skipBusySessions: parsed.skipBusySessions,
+        ...(parsed.sessionNames !== undefined ? { sessionNames: parsed.sessionNames } : {}),
+        dryRun: false,
+      }, 60_000);
+      if (reply.ok === true) {
+        sessionResults = Array.isArray(reply.sessionResults)
+          ? reply.sessionResults as ExecutionPoolSessionSwitchResult[]
+          : [];
+      } else {
+        sessionSwitchError = typeof reply.error === 'string'
+          ? reply.error
+          : 'Daemon failed to switch matching sub-sessions.';
+      }
+    } catch (err) {
+      sessionSwitchError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return c.json({
+    ok: true,
+    dryRun: false,
+    configUpdated: outcome.applied.changed,
+    changed: outcome.applied.changed,
+    updatedEntries: outcome.applied.updatedEntries,
+    unchangedEntries: outcome.applied.unchangedEntries,
+    matchedEntries: outcome.applied.matchedEntries,
+    sessionResults,
+    ...(sessionSwitchError ? { sessionSwitchError } : {}),
     ...outcome.resolution,
     canEditAccountDefaults: !outcome.accountDefaultsWriteRestricted,
     ...(outcome.downgradedFromAccount

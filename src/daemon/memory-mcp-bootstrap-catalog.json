@@ -7097,6 +7097,94 @@
       }
     },
     {
+      "name": "execution_pool_switch_models",
+      "description": "Batch-switch execution pool entry models and optionally switch matching live sub-sessions.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "switches": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "properties": {
+                "pool": {
+                  "type": "string",
+                  "enum": [
+                    "primary",
+                    "economy",
+                    "all"
+                  ]
+                },
+                "fromModel": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "provider": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "executor",
+                    "auditor",
+                    "both",
+                    "any"
+                  ]
+                },
+                "toModel": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "toProvider": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "toModel"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "switchSessions": {
+            "type": "boolean"
+          },
+          "skipBusySessions": {
+            "type": "boolean"
+          },
+          "sessionNames": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "account",
+              "device"
+            ]
+          }
+        },
+        "required": [
+          "switches"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "p2p_start",
       "description": "Start Team P2P discussion (Brain-only).",
       "inputSchema": {

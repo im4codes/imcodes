@@ -23,6 +23,7 @@ const patchSubSessionMock = vi.fn();
 const fetchSupervisorDefaultsMock = vi.fn();
 const fetchExecutionPoolCatalogMock = vi.fn();
 const saveSupervisorDefaultsMock = vi.fn();
+const switchExecutionPoolModelsMock = vi.fn();
 const fetchSessionIdentityProfileMock = vi.fn();
 const saveSessionIdentityProfileMock = vi.fn();
 const clearSessionIdentityProfileMock = vi.fn();
@@ -51,6 +52,7 @@ vi.mock('../../src/api.js', () => ({
   fetchSessionSupervisorExecutionPoolCatalog: (...args: unknown[]) => fetchExecutionPoolCatalogMock(...args),
   saveSessionSupervisorDefaults: (_serverId: string, _sessionName: string, value: unknown) => saveSupervisorDefaultsMock(value),
   saveSupervisorDefaults: (...args: unknown[]) => saveSupervisorDefaultsMock(...args),
+  switchExecutionPoolModels: (...args: unknown[]) => switchExecutionPoolModelsMock(...args),
   getUserPref: (key?: string) => (
     key === 'non_developer_mode' || key === 'non_dev_supervision_disabled_sessions'
       ? Promise.resolve(null)
@@ -2529,5 +2531,132 @@ describe('SessionSettingsDialog supervision', () => {
     } finally {
       vi.restoreAllMocks();
     }
+  });
+
+  it('supports batch switching execution pool models with unsaved-draft guard, preview, apply, and per-session results', async () => {
+    switchExecutionPoolModelsMock.mockReset();
+    fetchSupervisorDefaultsMock.mockResolvedValue({
+      mode: 'supervised_audit',
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [
+            {
+              capabilityId: 'supervision-exec-v1:transport:claude-code-sdk:anthropic:claude-sonnet-4-5',
+              runtimeType: 'transport',
+              agentType: 'claude-code-sdk',
+              providerFamily: 'anthropic',
+              model: 'claude-sonnet-4-5',
+              role: 'executor',
+            },
+            {
+              capabilityId: 'supervision-exec-v1:transport:codex-sdk:openai:gpt-5.4',
+              runtimeType: 'transport',
+              agentType: 'codex-sdk',
+              providerFamily: 'openai',
+              model: 'gpt-5.4',
+              role: 'auditor',
+            },
+          ],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+        economyTaskPool: {
+          configs: [],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+      },
+    });
+    fetchExecutionPoolCatalogMock.mockResolvedValue([]);
+    switchExecutionPoolModelsMock.mockResolvedValueOnce({
+      ok: true,
+      dryRun: true,
+      configUpdated: false,
+      changed: true,
+      updatedEntries: [{ pool: 'primary', ruleIndex: 0 }],
+      unchangedEntries: [],
+      matchedEntries: [{ pool: 'primary', ruleIndex: 0 }],
+      sessionResults: [{
+        sessionName: 'deck_sub_1',
+        pool: 'primary',
+        fromProvider: 'claude-code-sdk',
+        toProvider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: 'claude-opus-4-6',
+        status: 'would_switch',
+      }],
+    }).mockResolvedValueOnce({
+      ok: true,
+      dryRun: false,
+      configUpdated: true,
+      changed: true,
+      updatedEntries: [{ pool: 'primary', ruleIndex: 0 }],
+      unchangedEntries: [],
+      matchedEntries: [{ pool: 'primary', ruleIndex: 0 }],
+      sessionResults: [{
+        sessionName: 'deck_sub_1',
+        pool: 'primary',
+        fromProvider: 'claude-code-sdk',
+        toProvider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: 'claude-opus-4-6',
+        status: 'skipped',
+        reason: 'session_busy',
+      }],
+      sessionSwitchError: 'daemon_offline',
+    });
+
+    render(
+      <SessionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggleBtn = await screen.findByTestId('execution-pool-batch-switch-toggle');
+    fireEvent.click(toggleBtn);
+    fireEvent.input(screen.getByTestId('batch-switch-to-model'), { target: { value: 'claude-opus-4-6' } });
+    fireEvent.click(screen.getByTestId('batch-switch-sessions'));
+
+    // Preview
+    fireEvent.click(screen.getByTestId('batch-switch-preview-btn'));
+    await waitFor(() => {
+      expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1);
+    });
+    expect(switchExecutionPoolModelsMock.mock.calls[0]?.[2]).toMatchObject({
+      switches: [{ pool: 'all', role: 'any', toModel: 'claude-opus-4-6' }],
+      switchSessions: true,
+      skipBusySessions: true,
+      dryRun: true,
+    });
+    expect(screen.getByTestId('batch-switch-row-deck_sub_1').textContent).toContain('batchSwitchStatus_would_switch');
+
+    // Apply
+    const loadsBeforeApply = fetchSupervisorDefaultsMock.mock.calls.length;
+    fireEvent.click(screen.getByTestId('batch-switch-apply-btn'));
+    await waitFor(() => {
+      expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2);
+    });
+    expect(switchExecutionPoolModelsMock.mock.calls[1]?.[2]).toMatchObject({ dryRun: false });
+    expect(await screen.findByTestId('batch-switch-session-error')).toBeTruthy();
+    expect(screen.getByTestId('batch-switch-row-deck_sub_1').textContent).toContain('batchSwitchStatus_skipped');
+    expect(screen.getByTestId('batch-switch-row-deck_sub_1').textContent).toContain('batchSwitchReason_session_busy');
+    await waitFor(() => {
+      expect(fetchSupervisorDefaultsMock.mock.calls.length).toBeGreaterThan(loadsBeforeApply);
+    });
+
+    // Unsaved draft guard disables preview & apply and displays warning
+    const checkbox = screen.getByLabelText('primary:configured:claude-code-sdk:claude-sonnet-4-5');
+    fireEvent.click(checkbox);
+    expect(screen.getByTestId('execution-pool-batch-switch-unsaved')).toBeTruthy();
+    expect((screen.getByTestId('batch-switch-preview-btn') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('batch-switch-apply-btn') as HTMLButtonElement).disabled).toBe(true);
   });
 });

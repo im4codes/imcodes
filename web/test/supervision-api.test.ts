@@ -21,6 +21,7 @@ import {
   saveSessionSupervisorDefaults,
   saveSessionSupervisorDefaultsState,
   saveSupervisorDefaults,
+  switchExecutionPoolModels,
 } from '../src/api.js';
 
 /**
@@ -378,5 +379,39 @@ describe('supervision API helpers', () => {
       accountUpdateFailureReason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
       notice: 'Failed to update account-wide defaults; applied locally.',
     });
+  });
+
+  it('calls POST /supervision/execution-pool/switch-models with URL-encoded server/session and request payload', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      ok: true,
+      dryRun: true,
+      configUpdated: false,
+      changed: true,
+      updatedEntries: [],
+      unchangedEntries: [],
+      matchedEntries: [],
+      sessionResults: [],
+    }));
+    const res = await switchExecutionPoolModels('srv owner', 'deck/proj brain', {
+      switches: [{ pool: 'primary', role: 'executor', fromModel: 'sonnet', toModel: 'claude-opus-4-6' }],
+      switchSessions: true,
+      skipBusySessions: true,
+      dryRun: true,
+      scope: 'device',
+    });
+    expect(res).toMatchObject({ ok: true, dryRun: true, changed: true });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/server/srv%20owner/sessions/deck%2Fproj%20brain/supervision/execution-pool/switch-models',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          switches: [{ pool: 'primary', role: 'executor', fromModel: 'sonnet', toModel: 'claude-opus-4-6' }],
+          switchSessions: true,
+          skipBusySessions: true,
+          dryRun: true,
+          scope: 'device',
+        }),
+      }),
+    );
   });
 });

@@ -5,11 +5,17 @@ import {
 import {
   MODEL_TIERS,
   buildSupervisionExecutionCapabilityId,
+  isExcludedDevelopmentModel,
   normalizeSupervisionExecutionModel,
+  supervisionExecutionConfigRole,
+  supervisionExecutionModelMatches,
   SUPERVISION_EXECUTION_POOL_ROLES,
   type ModelTier,
   type SupervisionExecutionConfig,
+  type SupervisionExecutionPoolDefinition,
+  type SupervisionExecutionPoolKind,
   type SupervisionExecutionPoolRole,
+  type SupervisionExecutionPoolsConfig,
 } from './supervision-execution-pool.js';
 import {
   getSessionRuntimeType,
@@ -18,6 +24,7 @@ import {
 } from './agent-types.js';
 import { resolvePeerAuditProviderFamily } from './peer-audit.js';
 import {
+  doesSharedContextBackendSupportPresets,
   inferSharedContextRuntimeBackend,
   normalizeSharedContextRuntimeBackend,
 } from './shared-context-runtime-config.js';
@@ -26,15 +33,22 @@ import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
 export const EXECUTION_POOL_MCP_TOOLS = {
   GET: 'execution_pool_get',
   SET: 'execution_pool_set',
+  SWITCH_MODELS: 'execution_pool_switch_models',
 } as const;
 export const EXECUTION_POOL_DAEMON_INTERNAL_TOOLS = {
   SET_SCOPED: 'execution_pool_set_scoped',
+  SWITCH_MODELS_SCOPED: 'execution_pool_switch_models_scoped',
+} as const;
+export const EXECUTION_POOL_SWITCH_MODELS_MSG = {
+  REQUEST: 'supervision.execution_pool_switch_models_request',
+  RESPONSE: 'supervision.execution_pool_switch_models_response',
 } as const;
 export const EXECUTION_POOL_SDKS_HOOK_PATH = '/execution-pool-sdks' as const;
 export const EXECUTION_POOL_DAEMON_RPC_PATH = '/execution-pool/tool' as const;
 export const EXECUTION_POOL_DAEMON_TOOL_NAMES = [
   EXECUTION_POOL_MCP_TOOLS.GET,
   EXECUTION_POOL_MCP_TOOLS.SET,
+  EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS,
 ] as const satisfies readonly ExecutionPoolMcpToolName[];
 export type ExecutionPoolMcpToolName = typeof EXECUTION_POOL_MCP_TOOLS[keyof typeof EXECUTION_POOL_MCP_TOOLS];
 const EXECUTION_POOL_DAEMON_TOOL_NAME_SET: ReadonlySet<string> = new Set(EXECUTION_POOL_DAEMON_TOOL_NAMES);
@@ -44,7 +58,9 @@ export function isExecutionPoolDaemonToolName(value: unknown): value is Executio
 export const EXECUTION_POOL_DAEMON_RPC_TOOL_NAMES = [
   EXECUTION_POOL_MCP_TOOLS.GET,
   EXECUTION_POOL_MCP_TOOLS.SET,
+  EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS,
   EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED,
+  EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SWITCH_MODELS_SCOPED,
 ] as const;
 export type ExecutionPoolDaemonRpcToolName = typeof EXECUTION_POOL_DAEMON_RPC_TOOL_NAMES[number];
 const EXECUTION_POOL_DAEMON_RPC_TOOL_NAME_SET: ReadonlySet<string> = new Set(EXECUTION_POOL_DAEMON_RPC_TOOL_NAMES);
@@ -53,7 +69,31 @@ export function isExecutionPoolDaemonRpcToolName(value: unknown): value is Execu
 }
 export const EXECUTION_POOL_MCP_ROLES = SUPERVISION_EXECUTION_POOL_ROLES;
 export type ExecutionPoolMcpRole = SupervisionExecutionPoolRole;
-export const EXECUTION_POOL_MCP_LIMITS = Object.freeze({ MAX_CONCURRENCY: 100, MAX_LEARNED_MODEL_TIERS: 100 });
+export const EXECUTION_POOL_MCP_LIMITS = Object.freeze({
+  MAX_CONCURRENCY: 100,
+  MAX_LEARNED_MODEL_TIERS: 100,
+  MAX_BATCH_SWITCH_RULES: 50,
+  MAX_BATCH_SWITCH_SESSIONS: 100,
+});
+export const EXECUTION_POOL_SWITCH_POOL_TARGETS = ['primary', 'economy', 'all'] as const;
+export type ExecutionPoolSwitchPoolTarget = typeof EXECUTION_POOL_SWITCH_POOL_TARGETS[number];
+export const EXECUTION_POOL_SWITCH_ROLE_FILTERS = ['executor', 'auditor', 'both', 'any'] as const;
+export type ExecutionPoolSwitchRoleFilter = typeof EXECUTION_POOL_SWITCH_ROLE_FILTERS[number];
+export const EXECUTION_POOL_SESSION_SWITCH_STATUSES = [
+  'switched',
+  'pending',
+  'skipped',
+  'failed',
+  'would_switch',
+] as const;
+export type ExecutionPoolSessionSwitchStatus = typeof EXECUTION_POOL_SESSION_SWITCH_STATUSES[number];
+export const EXECUTION_POOL_SESSION_SWITCH_SKIP_REASONS = [
+  'provider_changed_requires_recreate',
+  'already_on_target_model',
+  'session_busy',
+  'session_not_found',
+] as const;
+export type ExecutionPoolSessionSwitchSkipReason = typeof EXECUTION_POOL_SESSION_SWITCH_SKIP_REASONS[number];
 
 export interface ExecutionPoolMcpEntry {
   model: string;
@@ -241,4 +281,340 @@ export function validateExecutionPoolMcpPatch(input: unknown): ExecutionPoolMcpP
     patch.scope = value.scope;
   }
   return patch;
+}
+
+export interface ExecutionPoolModelSwitchRule {
+  pool?: ExecutionPoolSwitchPoolTarget;
+  fromModel?: string;
+  provider?: string;
+  role?: ExecutionPoolSwitchRoleFilter;
+  toModel: string;
+  toProvider?: string;
+}
+
+export interface ExecutionPoolBatchSwitchRequest {
+  switches: ExecutionPoolModelSwitchRule[];
+  switchSessions: boolean;
+  skipBusySessions: boolean;
+  sessionNames?: string[];
+  dryRun: boolean;
+  scope?: SupervisorDefaultsWritableScope;
+}
+
+export interface ExecutionPoolMatchedEntry {
+  pool: SupervisionExecutionPoolKind;
+  before: SupervisionExecutionConfig;
+  after: SupervisionExecutionConfig;
+  ruleIndex: number;
+}
+
+export interface ExecutionPoolSessionSwitchResult {
+  sessionName: string;
+  pool: SupervisionExecutionPoolKind;
+  fromProvider: string;
+  toProvider: string;
+  fromModel: string;
+  toModel: string;
+  status: ExecutionPoolSessionSwitchStatus;
+  reason?: ExecutionPoolSessionSwitchSkipReason;
+  error?: string;
+  previousModel?: string;
+  applied?: 'live' | 'next_start';
+}
+
+export type ExecutionPoolModelSwitchApplyResult =
+  | {
+      ok: true;
+      nextPools: SupervisionExecutionPoolsConfig;
+      changed: boolean;
+      updatedEntries: ExecutionPoolMatchedEntry[];
+      unchangedEntries: Array<{ pool: SupervisionExecutionPoolKind; entry: SupervisionExecutionConfig }>;
+      matchedEntries: ExecutionPoolMatchedEntry[];
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+function isRemovedProviderName(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  return lower === 'gemini' || lower === 'gemini-sdk';
+}
+
+export function validateExecutionPoolBatchSwitchRequest(
+  input: unknown,
+): ExecutionPoolBatchSwitchRequest | { error: string } {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { error: 'input must be an object' };
+  }
+  const value = input as Record<string, unknown>;
+  if (!Array.isArray(value.switches) || value.switches.length === 0) {
+    return { error: 'switches must be a non-empty array' };
+  }
+  if (value.switches.length > EXECUTION_POOL_MCP_LIMITS.MAX_BATCH_SWITCH_RULES) {
+    return { error: `switches supports at most ${EXECUTION_POOL_MCP_LIMITS.MAX_BATCH_SWITCH_RULES} rules` };
+  }
+  const switches: ExecutionPoolModelSwitchRule[] = [];
+  for (let i = 0; i < value.switches.length; i += 1) {
+    const raw = value.switches[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { error: `switches[${i}] must be an object` };
+    }
+    const item = raw as Record<string, unknown>;
+    if (typeof item.toModel !== 'string' || !item.toModel.trim()) {
+      return { error: `switches[${i}].toModel must be a non-empty string` };
+    }
+    const toModel = item.toModel.trim();
+    if (/\s/.test(toModel)) {
+      return { error: `switches[${i}].toModel must not contain whitespace` };
+    }
+    let pool: ExecutionPoolSwitchPoolTarget | undefined;
+    if (item.pool !== undefined) {
+      if (typeof item.pool !== 'string' || !(EXECUTION_POOL_SWITCH_POOL_TARGETS as readonly string[]).includes(item.pool)) {
+        return { error: `switches[${i}].pool must be one of ${EXECUTION_POOL_SWITCH_POOL_TARGETS.join(', ')}` };
+      }
+      pool = item.pool as ExecutionPoolSwitchPoolTarget;
+    }
+    let role: ExecutionPoolSwitchRoleFilter | undefined;
+    if (item.role !== undefined) {
+      if (typeof item.role !== 'string' || !(EXECUTION_POOL_SWITCH_ROLE_FILTERS as readonly string[]).includes(item.role)) {
+        return { error: `switches[${i}].role must be one of ${EXECUTION_POOL_SWITCH_ROLE_FILTERS.join(', ')}` };
+      }
+      role = item.role as ExecutionPoolSwitchRoleFilter;
+    }
+    let fromModel: string | undefined;
+    if (item.fromModel !== undefined) {
+      if (typeof item.fromModel !== 'string' || !item.fromModel.trim()) {
+        return { error: `switches[${i}].fromModel must be a non-empty string` };
+      }
+      fromModel = item.fromModel.trim();
+    }
+    let provider: string | undefined;
+    if (item.provider !== undefined) {
+      if (typeof item.provider !== 'string' || !item.provider.trim()) {
+        return { error: `switches[${i}].provider must be a non-empty string` };
+      }
+      provider = item.provider.trim();
+      if (isRemovedProviderName(provider)) {
+        return { error: `unsupported provider: ${provider}` };
+      }
+    }
+    let toProvider: string | undefined;
+    if (item.toProvider !== undefined) {
+      if (typeof item.toProvider !== 'string' || !item.toProvider.trim()) {
+        return { error: `switches[${i}].toProvider must be a non-empty string` };
+      }
+      toProvider = item.toProvider.trim();
+      if (isRemovedProviderName(toProvider)) {
+        return { error: `unsupported provider: ${toProvider}` };
+      }
+    }
+    switches.push({
+      ...(pool !== undefined ? { pool } : {}),
+      ...(fromModel !== undefined ? { fromModel } : {}),
+      ...(provider !== undefined ? { provider } : {}),
+      ...(role !== undefined ? { role } : {}),
+      toModel,
+      ...(toProvider !== undefined ? { toProvider } : {}),
+    });
+  }
+
+  for (const key of ['switchSessions', 'skipBusySessions', 'dryRun'] as const) {
+    if (value[key] !== undefined && typeof value[key] !== 'boolean') {
+      return { error: `${key} must be boolean` };
+    }
+  }
+  let sessionNames: string[] | undefined;
+  if (value.sessionNames !== undefined) {
+    if (!Array.isArray(value.sessionNames)) {
+      return { error: 'sessionNames must be an array' };
+    }
+    if (value.sessionNames.length > EXECUTION_POOL_MCP_LIMITS.MAX_BATCH_SWITCH_SESSIONS) {
+      return { error: `sessionNames supports at most ${EXECUTION_POOL_MCP_LIMITS.MAX_BATCH_SWITCH_SESSIONS} entries` };
+    }
+    const deduped = new Set<string>();
+    for (let i = 0; i < value.sessionNames.length; i += 1) {
+      const name = value.sessionNames[i];
+      if (typeof name !== 'string' || !name.trim()) {
+        return { error: `sessionNames[${i}] must be a non-empty string` };
+      }
+      deduped.add(name.trim());
+    }
+    sessionNames = [...deduped];
+  }
+
+  let scope: SupervisorDefaultsWritableScope | undefined;
+  if (value.scope !== undefined) {
+    if (value.scope !== SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && value.scope !== SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
+      return { error: `scope must be ${SUPERVISION_DEFAULTS_SCOPE.ACCOUNT} or ${SUPERVISION_DEFAULTS_SCOPE.DEVICE}` };
+    }
+    scope = value.scope;
+  }
+
+  return {
+    switches,
+    switchSessions: value.switchSessions === true,
+    skipBusySessions: value.skipBusySessions !== false,
+    ...(sessionNames !== undefined ? { sessionNames } : {}),
+    dryRun: value.dryRun === true,
+    ...(scope !== undefined ? { scope } : {}),
+  };
+}
+
+function mergePoolConfigsByCapability(configs: readonly SupervisionExecutionConfig[]): SupervisionExecutionConfig[] {
+  const byCapability = new Map<string, SupervisionExecutionConfig>();
+  for (const item of configs) {
+    const previous = byCapability.get(item.capabilityId);
+    if (!previous) {
+      byCapability.set(item.capabilityId, item);
+      continue;
+    }
+    const previousRole = previous.role;
+    const itemRole = item.role;
+    const mergedRole = previousRole === undefined
+      ? itemRole
+      : itemRole === undefined
+        ? previousRole
+        : previousRole === itemRole
+          ? previousRole
+          : 'both';
+    if (mergedRole === undefined || mergedRole === 'both') {
+      const { role: _role, ...withoutRole } = item;
+      byCapability.set(item.capabilityId, withoutRole);
+    } else {
+      byCapability.set(item.capabilityId, { ...item, role: mergedRole });
+    }
+  }
+  return [...byCapability.values()];
+}
+
+function matchesRuleProvider(entry: SupervisionExecutionConfig, filterProvider: string): boolean {
+  const trimmed = filterProvider.trim();
+  const lower = trimmed.toLowerCase();
+  if (entry.agentType.toLowerCase() === lower) return true;
+  if (lower === 'agy' && entry.agentType === AGY_SDK_PROVIDER_ID) return true;
+  const resolved = configFromExecutionPoolEntry({
+    provider: trimmed,
+    model: entry.model,
+    role: 'both',
+    enabled: true,
+  });
+  return resolved.agentType === entry.agentType;
+}
+
+/**
+ * Apply ordered batch model-switch rules to execution pools purely.
+ * - First matching rule wins per original entry (prevents A->B + B->C double-switching).
+ * - Rejects primary excluded development models and preset-incompatible target backends.
+ * - Deduplicates collapsed capabilityIds using normalizePool's role-widening semantics.
+ */
+export function applyExecutionPoolModelSwitches(
+  pools: SupervisionExecutionPoolsConfig,
+  rules: readonly ExecutionPoolModelSwitchRule[],
+): ExecutionPoolModelSwitchApplyResult {
+  const updatedEntries: ExecutionPoolMatchedEntry[] = [];
+  const unchangedEntries: Array<{ pool: SupervisionExecutionPoolKind; entry: SupervisionExecutionConfig }> = [];
+  const matchedEntries: ExecutionPoolMatchedEntry[] = [];
+
+  const transformPool = (
+    poolKind: SupervisionExecutionPoolKind,
+    poolDef: SupervisionExecutionPoolDefinition,
+  ): { ok: true; nextDef: SupervisionExecutionPoolDefinition; poolChanged: boolean } | { ok: false; error: string } => {
+    const transformed: SupervisionExecutionConfig[] = [];
+    let poolChanged = false;
+    for (const entry of poolDef.configs) {
+      const ruleIndex = rules.findIndex((rule) => {
+        if (rule.pool !== undefined && rule.pool !== 'all' && rule.pool !== poolKind) return false;
+        if (rule.role !== undefined && rule.role !== 'any' && supervisionExecutionConfigRole(entry) !== rule.role) {
+          return false;
+        }
+        if (rule.provider !== undefined && !matchesRuleProvider(entry, rule.provider)) return false;
+        if (rule.fromModel !== undefined && !supervisionExecutionModelMatches(entry.agentType, rule.fromModel, entry.model)) {
+          return false;
+        }
+        return true;
+      });
+      if (ruleIndex < 0) {
+        transformed.push(entry);
+        unchangedEntries.push({ pool: poolKind, entry });
+        continue;
+      }
+      const rule = rules[ruleIndex]!;
+      const resolvedTarget = configFromExecutionPoolEntry({
+        provider: rule.toProvider ?? entry.agentType,
+        model: rule.toModel,
+        role: entry.role ?? 'both',
+        enabled: true,
+      });
+      if (isRemovedProviderName(resolvedTarget.agentType)) {
+        return { ok: false, error: `unsupported provider: ${rule.toProvider ?? entry.agentType}` };
+      }
+      if (poolKind === 'primary' && isExcludedDevelopmentModel(resolvedTarget.model)) {
+        return {
+          ok: false,
+          error: `model "${resolvedTarget.model}" is excluded from the primary development pool`,
+        };
+      }
+      if (entry.ccPresetId !== undefined) {
+        const targetBackend = normalizeSharedContextRuntimeBackend(resolvedTarget.agentType);
+        if (!targetBackend || !doesSharedContextBackendSupportPresets(targetBackend)) {
+          return {
+            ok: false,
+            error: `cannot switch preset-backed entry (${entry.ccPresetId}) to backend "${resolvedTarget.agentType}" that does not support presets`,
+          };
+        }
+      }
+      const baseAfter: Omit<SupervisionExecutionConfig, 'capabilityId'> = {
+        agentType: resolvedTarget.agentType,
+        providerFamily: resolvedTarget.providerFamily,
+        runtimeType: resolvedTarget.runtimeType,
+        model: resolvedTarget.model,
+        ...(entry.ccPresetId !== undefined ? { ccPresetId: entry.ccPresetId } : {}),
+        ...(entry.role !== undefined ? { role: entry.role } : {}),
+      };
+      const after: SupervisionExecutionConfig = {
+        ...baseAfter,
+        capabilityId: buildSupervisionExecutionCapabilityId(baseAfter),
+      };
+      if (after.capabilityId === entry.capabilityId && after.role === entry.role) {
+        transformed.push(entry);
+        unchangedEntries.push({ pool: poolKind, entry });
+        continue;
+      }
+      poolChanged = true;
+      const match: ExecutionPoolMatchedEntry = { pool: poolKind, before: entry, after, ruleIndex };
+      updatedEntries.push(match);
+      matchedEntries.push(match);
+      transformed.push(after);
+    }
+    const merged = mergePoolConfigsByCapability(transformed);
+    if (merged.length !== poolDef.configs.length) {
+      poolChanged = true;
+    }
+    return {
+      ok: true,
+      nextDef: poolChanged ? { ...poolDef, configs: merged } : poolDef,
+      poolChanged,
+    };
+  };
+
+  const primaryRes = transformPool('primary', pools.primaryDevelopmentPool);
+  if (!primaryRes.ok) return primaryRes;
+  const economyRes = transformPool('economy', pools.economyTaskPool);
+  if (!economyRes.ok) return economyRes;
+  const changed = primaryRes.poolChanged || economyRes.poolChanged;
+  return {
+    ok: true,
+    nextPools: changed
+      ? {
+          ...pools,
+          primaryDevelopmentPool: primaryRes.nextDef,
+          economyTaskPool: economyRes.nextDef,
+        }
+      : pools,
+    changed,
+    updatedEntries,
+    unchangedEntries,
+    matchedEntries,
+  };
 }

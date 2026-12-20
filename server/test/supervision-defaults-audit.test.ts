@@ -9,6 +9,7 @@ import {
   sanitizeSupervisionDefaultsAuditSource,
 } from '../../shared/supervision-audit.js';
 import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../shared/supervision-auto-resolve.js';
+import { EXECUTION_POOL_SWITCH_MODELS_MSG } from '../../shared/execution-pool-mcp.js';
 import {
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
@@ -854,5 +855,172 @@ describe('supervision defaults & execution pool server audit logging', () => {
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toMatchObject({ ok: true, revision: 1 });
     expect(loggerErrorCalls.some((c) => c.msg === 'Supervision defaults audit log write failed')).toBe(true);
+  });
+
+  it('POST /supervision/execution-pool/switch-models supports dryRun non-mutation, persist+audit+push, daemon-offline handling, and participant downgrade', async () => {
+    const { sessionMgmtRoutes } = await import('../src/routes/session-mgmt.js');
+    const db = makeMockDb();
+    const app = new Hono<{ Bindings: { DB: typeof db }; Variables: { userId: string; role: string } }>()
+      .use('*', async (c, next) => {
+        c.set('userId', auditState.actorUserId);
+        c.set('role', 'user');
+        await next();
+      })
+      .route('/api/server', sessionMgmtRoutes as never);
+
+    const baseCfg = makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 });
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(baseCfg));
+    const initialAudits = auditInserts.length;
+
+    // 1. Invalid request (removed provider gemini) -> 400
+    const badRes = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ switches: [{ toProvider: 'gemini', toModel: 'x' }] }),
+      },
+      { DB: db },
+    );
+    expect(badRes.status).toBe(400);
+
+    // 2. dryRun with switchSessions=true when daemon offline -> 502, no DB/audit mutation
+    sendMachineConfigRequestMock.mockRejectedValueOnce(new Error('daemon_offline'));
+    const dryFailRes = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{ fromModel: 'claude-sonnet-4-5', toModel: 'claude-opus-4-6' }],
+          switchSessions: true,
+          dryRun: true,
+          scope: 'account',
+        }),
+      },
+      { DB: db },
+    );
+    expect(dryFailRes.status).toBe(502);
+    expect(auditInserts).toHaveLength(initialAudits);
+
+    // 3. dryRun with switchSessions=false -> 200, no DB/audit mutation
+    const dryOkRes = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{ fromModel: 'claude-sonnet-4-5', toModel: 'claude-opus-4-6' }],
+          dryRun: true,
+          scope: 'account',
+        }),
+      },
+      { DB: db },
+    );
+    expect(dryOkRes.status).toBe(200);
+    await expect(dryOkRes.json()).resolves.toMatchObject({
+      ok: true,
+      dryRun: true,
+      configUpdated: false,
+      changed: true,
+    });
+    expect(auditInserts).toHaveLength(initialAudits);
+
+    // 4. Apply with switchSessions=true when daemon returns results -> persists, audits with toolName, returns sessionResults
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+      requestId: 'req-switch-1',
+      ok: true,
+      sessionResults: [
+        {
+          sessionName: 'deck_sub_1',
+          pool: 'primary',
+          fromProvider: 'claude-code-sdk',
+          toProvider: 'claude-code-sdk',
+          fromModel: 'claude-sonnet-4-5',
+          toModel: 'claude-opus-4-6',
+          status: 'switched',
+          applied: 'live',
+        },
+      ],
+    });
+    const applyRes = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{ fromModel: 'claude-sonnet-4-5', toModel: 'claude-opus-4-6' }],
+          switchSessions: true,
+          scope: 'account',
+        }),
+      },
+      { DB: db },
+    );
+    expect(applyRes.status).toBe(200);
+    const applyJson = await applyRes.json() as Record<string, unknown>;
+    expect(applyJson).toMatchObject({
+      ok: true,
+      dryRun: false,
+      configUpdated: true,
+      changed: true,
+      sessionResults: [expect.objectContaining({ sessionName: 'deck_sub_1', status: 'switched' })],
+    });
+    expect(auditInserts).toHaveLength(initialAudits + 1);
+    const lastAudit = parseLastAuditRow();
+    expect(lastAudit.details).toMatchObject({
+      source: {
+        toolName: SUPERVISION_AUDIT_SOURCE_TOOL_NAMES.EXECUTION_POOL_SWITCH_MODELS,
+      },
+    });
+
+    // 5. Apply with switchSessions=true when daemon is offline -> config persists, sessionSwitchError surfaced explicitly
+    sendMachineConfigRequestMock.mockRejectedValueOnce(new Error('daemon_offline'));
+    const offlineApply = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{ fromModel: 'claude-opus-4-6', toModel: 'claude-opus-4-7' }],
+          switchSessions: true,
+          scope: 'account',
+        }),
+      },
+      { DB: db },
+    );
+    expect(offlineApply.status).toBe(200);
+    await expect(offlineApply.json()).resolves.toMatchObject({
+      ok: true,
+      configUpdated: true,
+      changed: true,
+      sessionResults: [],
+      sessionSwitchError: 'daemon_offline',
+    });
+
+    // 6. Participant requesting account scope downgrades to device override
+    auditState.actorUserId = 'part-1';
+    auditState.shareKind = 'share';
+    auditState.shareRole = 'participant';
+    const partRes = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{ fromModel: 'claude-opus-4-7', toModel: 'claude-sonnet-4-6' }],
+          scope: 'account',
+        }),
+      },
+      { DB: db },
+    );
+    expect(partRes.status).toBe(200);
+    await expect(partRes.json()).resolves.toMatchObject({
+      ok: true,
+      configUpdated: true,
+      accountUpdateFailed: true,
+      downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      accountUpdateFailureReason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+    });
   });
 });

@@ -21,11 +21,18 @@ import {
   EXECUTION_POOL_DAEMON_INTERNAL_TOOLS,
   EXECUTION_POOL_MCP_TOOLS,
   EXECUTION_POOL_MCP_LIMITS,
+  EXECUTION_POOL_SWITCH_POOL_TARGETS,
+  EXECUTION_POOL_SWITCH_ROLE_FILTERS,
+  applyExecutionPoolModelSwitches,
   configFromExecutionPoolEntry,
   executionPoolEntryFromConfig,
+  validateExecutionPoolBatchSwitchRequest,
   validateExecutionPoolMcpPatch,
   type ExecutionPoolDaemonRpcToolName,
+  type ExecutionPoolMatchedEntry,
   type ExecutionPoolMcpPatch,
+  type ExecutionPoolModelSwitchApplyResult,
+  type ExecutionPoolSessionSwitchResult,
 } from '../../shared/execution-pool-mcp.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import {
@@ -48,6 +55,7 @@ import {
   MODEL_TIERS,
   buildExecutionPoolRecommendations,
   classifySdkModelTiers,
+  evaluateSupervisionAutomationPoolGate,
   type ExecutionPoolRecommendationsResult,
   type LearnedModelTierRecord,
   type SupervisionExecutionPoolsConfig,
@@ -90,7 +98,31 @@ export interface ExecutionPoolMcpToolDeps {
   participantTurnRequired?: () => Promise<boolean>;
   /** Authoritative turn access distinguishing owner, verified shared participant (device-local), and forbidden turns. */
   resolveTurnAccess?: () => Promise<ExecutionPoolTurnAccess>;
+  /** Optional seam for switching live matching sub-sessions after persisting pool model updates (or previewing on dryRun). */
+  switchMatchingSessions?: (params: {
+    brainSessionName: string;
+    matchedEntries: readonly ExecutionPoolMatchedEntry[];
+    skipBusySessions: boolean;
+    sessionNames?: readonly string[];
+    dryRun: boolean;
+  }) => Promise<ExecutionPoolSessionSwitchResult[]>;
 }
+
+class ExecutionPoolBatchSwitchValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ExecutionPoolBatchSwitchValidationError';
+  }
+}
+
+const switchRuleSchema = z.strictObject({
+  pool: z.enum(EXECUTION_POOL_SWITCH_POOL_TARGETS).optional(),
+  fromModel: z.string().min(1).optional(),
+  provider: z.string().min(1).optional(),
+  role: z.enum(EXECUTION_POOL_SWITCH_ROLE_FILTERS).optional(),
+  toModel: z.string().min(1),
+  toProvider: z.string().min(1).optional(),
+});
 
 const poolEntrySchema = z.strictObject({
   model: z.string().min(1),
@@ -115,6 +147,14 @@ const schemas = {
     autoPairingEnabled: z.boolean().optional(),
     auditByDefault: z.boolean().optional(),
     concurrencyCap: z.number().int().min(1).max(EXECUTION_POOL_MCP_LIMITS.MAX_CONCURRENCY).optional(),
+    scope: z.enum(SUPERVISION_WRITABLE_SCOPES).optional(),
+  }),
+  [EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS]: z.strictObject({
+    switches: z.array(switchRuleSchema).min(1).max(EXECUTION_POOL_MCP_LIMITS.MAX_BATCH_SWITCH_RULES),
+    switchSessions: z.boolean().optional(),
+    skipBusySessions: z.boolean().optional(),
+    sessionNames: z.array(z.string().min(1)).max(EXECUTION_POOL_MCP_LIMITS.MAX_BATCH_SWITCH_SESSIONS).optional(),
+    dryRun: z.boolean().optional(),
     scope: z.enum(SUPERVISION_WRITABLE_SCOPES).optional(),
   }),
 };
@@ -405,31 +445,29 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     }
   };
 
-  const invokeSetThroughDaemon = async (input: unknown, localFallback: () => Promise<ToolResult>): Promise<ToolResult> => {
-    if (!authorized()) {
-      return error('execution pool changes require the project Brain/owner session', MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
-    }
+  const invokeScopedDaemonWrite = async (
+    scopedTool: typeof EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED | typeof EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SWITCH_MODELS_SCOPED,
+    input: unknown,
+    requestedScope: SupervisorDefaultsWritableScope | undefined,
+    localFallback: () => Promise<ToolResult>,
+  ): Promise<ToolResult> => {
     const turnAccess = await resolveTurnAccess();
     if (turnAccess.kind === 'forbidden') {
       return error('execution pool changes require the project Brain/owner or authorized shared participant session', MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
     }
-    const parsed = validateExecutionPoolMcpPatch(input);
-    if ('error' in parsed) return error(parsed.error);
     const participantDowngradedFromAccount = turnAccess.kind === 'participant'
-      && parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
-    // Always route delegated writes through SET_SCOPED with an explicit scope so older main
+      && requestedScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+    // Always route delegated writes through *_SCOPED with an explicit scope so older main
     // daemons never strip scope or default an omitted write to account-wide defaults.
-    // Non-participant owners requesting scope="account" keep scope="account" so the main daemon
-    // and server enforce shared-host/account policy authoritatively.
     const targetScope: SupervisorDefaultsWritableScope = turnAccess.kind === 'participant'
       ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
-      : (parsed.scope ?? SUPERVISION_DEFAULTS_SCOPE.DEVICE);
+      : (requestedScope ?? SUPERVISION_DEFAULTS_SCOPE.DEVICE);
     if (!deps.invokeDaemonTool) return localFallback();
     try {
       const scopedInput = input && typeof input === 'object' && !Array.isArray(input)
         ? { ...(input as Record<string, unknown>), scope: targetScope }
         : { scope: targetScope };
-      const rpcResult = await deps.invokeDaemonTool(EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED, scopedInput);
+      const rpcResult = await deps.invokeDaemonTool(scopedTool, scopedInput);
       if (rpcResult.status === 'ok' && participantDowngradedFromAccount && rpcResult.accountUpdateFailed !== true) {
         return {
           ...rpcResult,
@@ -445,7 +483,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       const classified = classifyExecutionPoolError(err);
       if (
         classified.kind === 'unsupported_daemon_rpc'
-        || (classified.kind === 'legacy_404' && (parsed.scope !== undefined || turnAccess.kind === 'participant'))
+        || (classified.kind === 'legacy_404' && (requestedScope !== undefined || turnAccess.kind === 'participant'))
       ) {
         return error(
           `running main daemon does not support explicit scope="${targetScope}" execution pool writes (${classified.message}); upgrade or restart the main daemon first`,
@@ -466,6 +504,29 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       }
       throw err;
     }
+  };
+
+  const invokeSetThroughDaemon = async (input: unknown, localFallback: () => Promise<ToolResult>): Promise<ToolResult> => {
+    if (!authorized()) {
+      return error('execution pool changes require the project Brain/owner session', MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
+    }
+    const parsed = validateExecutionPoolMcpPatch(input);
+    if ('error' in parsed) return error(parsed.error);
+    return invokeScopedDaemonWrite(EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED, input, parsed.scope, localFallback);
+  };
+
+  const invokeSwitchModelsThroughDaemon = async (input: unknown, localFallback: () => Promise<ToolResult>): Promise<ToolResult> => {
+    if (!authorized()) {
+      return error('execution pool changes require the project Brain/owner session', MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
+    }
+    const parsed = validateExecutionPoolBatchSwitchRequest(input);
+    if ('error' in parsed) return error(parsed.error);
+    return invokeScopedDaemonWrite(
+      EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SWITCH_MODELS_SCOPED,
+      input,
+      parsed.scope,
+      localFallback,
+    );
   };
 
   const withLocalAuthorityHandling = async (run: () => Promise<ToolResult>): Promise<ToolResult> => {
@@ -643,9 +704,188 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     );
   };
 
+  const localSwitchModels = async (input: unknown): Promise<ToolResult> => {
+    if (!authorized()) {
+      return error('execution pool changes require the project Brain/owner session', MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
+    }
+    const turnAccess = await resolveTurnAccess();
+    if (turnAccess.kind === 'forbidden') {
+      return error('execution pool changes require the project Brain/owner or authorized shared participant session', MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
+    }
+    const parsed = validateExecutionPoolBatchSwitchRequest(input);
+    if ('error' in parsed) return error(parsed.error);
+
+    const participantDowngradedFromAccount = turnAccess.kind === 'participant'
+      && parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+    const targetScope: SupervisorDefaultsWritableScope = turnAccess.kind === 'participant'
+      ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      : (parsed.scope ?? SUPERVISION_DEFAULTS_SCOPE.DEVICE);
+
+    const runValidatedSwitch = (current: SupervisorDefaultConfig) => {
+      const applied = applyExecutionPoolModelSwitches(current.executionPools, parsed.switches);
+      if (!applied.ok) throw new ExecutionPoolBatchSwitchValidationError(applied.error);
+      if (current.executionPools.state === 'configured' && applied.changed) {
+        const gate = evaluateSupervisionAutomationPoolGate(applied.nextPools);
+        if (!gate.ok) {
+          throw new ExecutionPoolBatchSwitchValidationError(`resulting execution pool is not valid (${gate.reason})`);
+        }
+      }
+      return applied;
+    };
+
+    const runLiveSwitch = async (matchedEntries: readonly ExecutionPoolMatchedEntry[], dryRun: boolean) => {
+      if (!parsed.switchSessions || matchedEntries.length === 0 || !caller.sessionName) {
+        return { sessionResults: [] as ExecutionPoolSessionSwitchResult[], sessionSwitchError: undefined as string | undefined };
+      }
+      if (!deps.switchMatchingSessions) {
+        return {
+          sessionResults: [] as ExecutionPoolSessionSwitchResult[],
+          sessionSwitchError: 'live session switcher is unavailable in this daemon context',
+        };
+      }
+      try {
+        const sessionResults = await deps.switchMatchingSessions({
+          brainSessionName: caller.sessionName,
+          matchedEntries,
+          skipBusySessions: parsed.skipBusySessions,
+          ...(parsed.sessionNames !== undefined ? { sessionNames: parsed.sessionNames } : {}),
+          dryRun,
+        });
+        return { sessionResults, sessionSwitchError: undefined as string | undefined };
+      } catch (err) {
+        return {
+          sessionResults: [] as ExecutionPoolSessionSwitchResult[],
+          sessionSwitchError: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    if (parsed.dryRun) {
+      const current = await getDefaults(caller);
+      if (!current) {
+        return error('execution pool defaults are not loaded yet', MCP_ERROR_REASONS.INTERNAL_ERROR);
+      }
+      let applied: Extract<ExecutionPoolModelSwitchApplyResult, { ok: true }>;
+      try {
+        applied = runValidatedSwitch(current);
+      } catch (err) {
+        if (err instanceof ExecutionPoolBatchSwitchValidationError) return error(err.message);
+        throw err;
+      }
+      const { sessionResults, sessionSwitchError } = await runLiveSwitch(applied.matchedEntries, true);
+      const meta = deps.getDefaultsMeta?.(caller) ?? null;
+      return {
+        status: 'ok',
+        dryRun: true,
+        configUpdated: false,
+        changed: applied.changed,
+        updatedEntries: applied.updatedEntries,
+        unchangedEntries: applied.unchangedEntries,
+        matchedEntries: applied.matchedEntries,
+        sessionResults,
+        ...(sessionSwitchError ? { sessionSwitchError } : {}),
+        ...(meta?.scope ? { scope: meta.scope } : {}),
+        writableScope: turnAccess.kind === 'participant'
+          ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+          : (meta?.writableScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE),
+      };
+    }
+
+    const auditSource = sanitizeSupervisionDefaultsAuditSource({
+      toolName: SUPERVISION_AUDIT_SOURCE_TOOL_NAMES.EXECUTION_POOL_SWITCH_MODELS,
+      ...(caller.sessionName ? { sourceSessionName: caller.sessionName } : {}),
+      ...(caller.projectName ? { sourceProjectName: caller.projectName } : {}),
+    });
+    const writeOpts = {
+      scope: targetScope,
+      ...(auditSource ? { auditSource } : {}),
+    };
+    let capturedApply: Extract<ExecutionPoolModelSwitchApplyResult, { ok: true }> | null = null;
+    const mutate: SupervisorDefaultsMutation = (current) => {
+      const applied = runValidatedSwitch(current);
+      capturedApply = applied;
+      if (!applied.changed) return current;
+      return normalizeSupervisorDefaultConfig({ ...current, executionPools: applied.nextPools });
+    };
+
+    let writeResult: SupervisorDefaultsUpdateResult | null = null;
+    let targetDefaults: SupervisorDefaultConfig | null = null;
+    try {
+      if (deps.setDefaultsWithResult) {
+        writeResult = await deps.setDefaultsWithResult(caller, mutate, writeOpts);
+        targetDefaults = writeResult?.defaults ?? null;
+      } else {
+        targetDefaults = await setDefaults(caller, mutate, writeOpts);
+      }
+    } catch (err) {
+      if (err instanceof ExecutionPoolBatchSwitchValidationError) return error(err.message);
+      throw err;
+    }
+
+    if (!targetDefaults || !capturedApply) {
+      return error('execution pool batch switch could not be confirmed; read execution_pool_get before retrying', MCP_ERROR_REASONS.INTERNAL_ERROR);
+    }
+    const finalApply: Extract<ExecutionPoolModelSwitchApplyResult, { ok: true }> = capturedApply;
+    const { sessionResults, sessionSwitchError } = finalApply.changed
+      ? await runLiveSwitch(finalApply.matchedEntries, false)
+      : { sessionResults: [] as ExecutionPoolSessionSwitchResult[], sessionSwitchError: undefined as string | undefined };
+
+    const meta = writeResult
+      ? {
+          ...(writeResult.scope ? { scope: writeResult.scope } : {}),
+          ...(writeResult.savedScope ? { savedScope: writeResult.savedScope } : {}),
+          ...(writeResult.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: writeResult.deviceOverrideEnabled } : {}),
+          ...(writeResult.writableScope ? { writableScope: writeResult.writableScope } : {}),
+        }
+      : (deps.getDefaultsMeta?.(caller) ?? null);
+    const savedScope = writeResult?.savedScope ?? meta?.savedScope ?? targetScope;
+    const downgradedFromAccount = Boolean(
+      participantDowngradedFromAccount
+      || writeResult?.accountUpdateFailed
+      || (parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE),
+    );
+    const accountUpdateFailureReason = writeResult?.accountUpdateFailureReason
+      ?? (downgradedFromAccount
+        ? (turnAccess.kind === 'participant'
+          ? SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON
+          : SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON)
+        : undefined);
+    const notice = downgradedFromAccount
+      ? (writeResult?.notice ?? formatAccountDefaultsDowngradeNotice(accountUpdateFailureReason))
+      : undefined;
+
+    return {
+      status: 'ok',
+      dryRun: false,
+      configUpdated: finalApply.changed,
+      changed: finalApply.changed,
+      updatedEntries: finalApply.updatedEntries,
+      unchangedEntries: finalApply.unchangedEntries,
+      matchedEntries: finalApply.matchedEntries,
+      sessionResults,
+      ...(sessionSwitchError ? { sessionSwitchError } : {}),
+      scope: savedScope,
+      savedScope,
+      ...(meta?.scope ? { effectiveScope: meta.scope } : {}),
+      ...(meta?.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: meta.deviceOverrideEnabled } : {}),
+      writableScope: turnAccess.kind === 'participant'
+        ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+        : (meta?.writableScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE),
+      ...(downgradedFromAccount
+        ? {
+            accountUpdateFailed: true,
+            downgradedFromScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+            ...(accountUpdateFailureReason ? { accountUpdateFailureReason } : {}),
+          }
+        : {}),
+      ...(notice ? { notice } : {}),
+    };
+  };
+
   return {
     [EXECUTION_POOL_MCP_TOOLS.GET]: () => invokeGetThroughDaemon(() => withLocalAuthorityHandling(localGet)),
     [EXECUTION_POOL_MCP_TOOLS.SET]: (input) => invokeSetThroughDaemon(input, () => withLocalAuthorityHandling(() => localSet(input))),
+    [EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS]: (input) => invokeSwitchModelsThroughDaemon(input, () => withLocalAuthorityHandling(() => localSwitchModels(input))),
   };
 }
 
@@ -654,9 +894,10 @@ export function registerExecutionPoolMcpTools(server: McpServer, caller: McpRunt
   const descriptions = {
     [EXECUTION_POOL_MCP_TOOLS.GET]: 'Read execution pool, policy, SDKs, unknown models, and presets.',
     [EXECUTION_POOL_MCP_TOOLS.SET]: 'Update execution pool, policy, scope, or learnedModelTiers.',
+    [EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS]: 'Batch-switch execution pool entry models and optionally switch matching live sub-sessions.',
   };
   const registered = new Map<string, RegisteredTool>();
-  for (const name of [EXECUTION_POOL_MCP_TOOLS.GET, EXECUTION_POOL_MCP_TOOLS.SET] as const) {
+  for (const name of [EXECUTION_POOL_MCP_TOOLS.GET, EXECUTION_POOL_MCP_TOOLS.SET, EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS] as const) {
     registered.set(name, server.registerTool(name, { description: descriptions[name], inputSchema: schemas[name] }, async (args: unknown) => result(await handlers[name](args))));
   }
   return registered;

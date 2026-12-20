@@ -16,6 +16,7 @@ export type SupervisionAuditActorKind = typeof SUPERVISION_AUDIT_ACTOR_KINDS[key
 
 export const SUPERVISION_AUDIT_SOURCE_TOOL_NAMES = {
   EXECUTION_POOL_SET: 'execution_pool_set',
+  EXECUTION_POOL_SWITCH_MODELS: 'execution_pool_switch_models',
 } as const;
 
 export interface SupervisionDefaultsAuditSource {

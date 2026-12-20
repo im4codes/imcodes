@@ -7,6 +7,11 @@ import {
   SUPERVISION_AUTO_RESOLVE_MSG,
   resolveSupervisorDefaultsFromSdks,
 } from '../../shared/supervision-auto-resolve.js';
+import {
+  EXECUTION_POOL_SWITCH_MODELS_MSG,
+  type ExecutionPoolMatchedEntry,
+} from '../../shared/execution-pool-mcp.js';
+import { switchMatchingPoolSubSessions } from './execution-pool-session-switch.js';
 import { resolvePeerAuditProviderFamily } from '../../shared/peer-audit.js';
 import { normalizeModelTierKnowledgeProvider } from '../../shared/supervision-execution-pool.js';
 import { loadModelTierKnowledge } from './model-tier-knowledge.js';
@@ -3347,6 +3352,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     case SUPERVISION_AUTO_RESOLVE_MSG.REQUEST:
       void handleSupervisionAutoResolveRequest(cmd, serverLink);
       break;
+    case EXECUTION_POOL_SWITCH_MODELS_MSG.REQUEST:
+      void handleExecutionPoolSwitchModelsRequest(cmd, serverLink);
+      break;
     case ENTERPRISE_DELEGATION_MSG.DELEGATION:
       void handleEnterpriseDelegation(cmd, serverLink);
       break;
@@ -3753,6 +3761,51 @@ async function handleSupervisionAutoResolveRequest(cmd: Record<string, unknown>,
       ok: false,
       error: 'auto_resolve_failed',
       message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+async function handleExecutionPoolSwitchModelsRequest(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
+  if (!requestId) return;
+  const brainSessionName = typeof cmd.brainSessionName === 'string' ? cmd.brainSessionName.trim() : '';
+  const matchedEntries = Array.isArray(cmd.matchedEntries) ? cmd.matchedEntries as ExecutionPoolMatchedEntry[] : [];
+  const skipBusySessions = cmd.skipBusySessions !== false;
+  const sessionNames = Array.isArray(cmd.sessionNames)
+    ? cmd.sessionNames.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+    : undefined;
+  const dryRun = cmd.dryRun === true;
+  if (!brainSessionName) {
+    serverLink?.send({
+      type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+      requestId,
+      ok: false,
+      error: 'brainSessionName is required',
+    });
+    return;
+  }
+  try {
+    const sessionResults = await switchMatchingPoolSubSessions({
+      brainSessionName,
+      matchedEntries,
+      skipBusySessions,
+      ...(sessionNames ? { sessionNames } : {}),
+      dryRun,
+      serverLink,
+    });
+    serverLink?.send({
+      type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+      requestId,
+      ok: true,
+      sessionResults,
+    });
+  } catch (err) {
+    logger.warn({ err, brainSessionName, requestId }, 'supervision.execution_pool_switch_models_request failed');
+    serverLink?.send({
+      type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+      requestId,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
     });
   }
 }

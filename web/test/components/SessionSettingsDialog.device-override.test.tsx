@@ -30,6 +30,7 @@ vi.mock('../../src/api.js', () => ({
   saveSessionSupervisorDefaultsState: (...args: unknown[]) => saveDefaultsStateMock(...args),
   fetchSessionSupervisorDefaults: vi.fn(),
   saveSessionSupervisorDefaults: vi.fn(),
+  switchExecutionPoolModels: vi.fn(),
   fetchSessionSupervisorExecutionPoolCatalog: (...args: unknown[]) => fetchExecutionPoolCatalogMock(...args),
   getUserPref: () => Promise.resolve(null),
   saveUserPref: () => Promise.resolve(),

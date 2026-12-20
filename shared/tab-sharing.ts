@@ -375,6 +375,7 @@ export const SHARE_HTTP_ROUTE_POLICY_INVENTORY = [
   { id: 'session-supervision', method: 'PATCH', pattern: '/api/server/:id/sessions/:name/supervision', command: SHARE_BROWSER_COMMANDS.SESSION_SUPERVISION, disposition: 'share-aware' },
   { id: 'session-supervision-defaults-read', method: 'GET', pattern: '/api/server/:id/sessions/:name/supervision/defaults', command: SHARE_BROWSER_COMMANDS.SESSION_SUPERVISION, disposition: 'share-aware' },
   { id: 'session-supervision-defaults-write', method: 'PUT', pattern: '/api/server/:id/sessions/:name/supervision/defaults', command: SHARE_BROWSER_COMMANDS.SESSION_SUPERVISION, disposition: 'share-aware' },
+  { id: 'session-supervision-execution-pool-switch-models', method: 'POST', pattern: '/api/server/:id/sessions/:name/supervision/execution-pool/switch-models', command: SHARE_BROWSER_COMMANDS.SESSION_SUPERVISION, disposition: 'share-aware' },
   { id: 'session-identity-read', method: 'GET', pattern: '/api/server/:id/sessions/:name/identity', command: SHARE_BROWSER_COMMANDS.SESSION_IDENTITY_REFRESH, disposition: 'share-aware' },
   { id: 'session-identity-write', method: 'PUT', pattern: '/api/server/:id/sessions/:name/identity', command: SHARE_BROWSER_COMMANDS.SESSION_IDENTITY_REFRESH, disposition: 'share-aware' },
   { id: 'session-identity-delete', method: 'DELETE', pattern: '/api/server/:id/sessions/:name/identity', command: SHARE_BROWSER_COMMANDS.SESSION_IDENTITY_REFRESH, disposition: 'share-aware' },

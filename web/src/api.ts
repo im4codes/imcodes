@@ -125,6 +125,11 @@ import {
   type SupervisorDefaultsEffectiveScope,
 } from '@shared/supervision-config.js';
 import { normalizeSupervisionExecutionConfig } from '@shared/supervision-execution-pool.js';
+import type {
+  ExecutionPoolBatchSwitchRequest,
+  ExecutionPoolMatchedEntry,
+  ExecutionPoolSessionSwitchResult,
+} from '@shared/execution-pool-mcp.js';
 import { normalizeShareTargetInput } from '@shared/tab-sharing.js';
 import type { ShareGrantSummary, ShareRole, ShareTarget } from './tab-sharing-ui.js';
 import {
@@ -3628,6 +3633,37 @@ export async function saveSessionSupervisorDefaults(
     },
   );
   return parseSupervisorDefaultConfig(response.defaults) ?? defaults;
+}
+
+export interface ExecutionPoolBatchSwitchApiResult {
+  ok: boolean;
+  dryRun: boolean;
+  configUpdated: boolean;
+  changed: boolean;
+  updatedEntries: ExecutionPoolMatchedEntry[];
+  unchangedEntries: Array<{ pool: 'primary' | 'economy'; entry: Record<string, unknown> }>;
+  matchedEntries: ExecutionPoolMatchedEntry[];
+  sessionResults: ExecutionPoolSessionSwitchResult[];
+  sessionSwitchError?: string;
+  canEditAccountDefaults?: boolean;
+  accountUpdateFailed?: boolean;
+  downgradedFromScope?: string;
+  accountUpdateFailureReason?: string;
+  notice?: string;
+}
+
+export async function switchExecutionPoolModels(
+  serverId: string,
+  sessionName: string,
+  request: Partial<ExecutionPoolBatchSwitchRequest> & Pick<ExecutionPoolBatchSwitchRequest, 'switches'>,
+): Promise<ExecutionPoolBatchSwitchApiResult> {
+  return apiFetch<ExecutionPoolBatchSwitchApiResult>(
+    `/api/server/${encodeURIComponent(serverId)}/sessions/${encodeURIComponent(sessionName)}/supervision/execution-pool/switch-models`,
+    {
+      method: 'POST',
+      body: JSON.stringify(request),
+    },
+  );
 }
 
 export type SupervisionAutoResolveResult =
