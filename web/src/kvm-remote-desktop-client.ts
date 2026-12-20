@@ -352,10 +352,6 @@ export class KvmRemoteDesktopClient {
       firstFramePresented: false,
       measuredFps: 0,
       bitrateBps: 0,
-      bytesSent: 0,
-      bytesReceived: 0,
-      totalBytes: 0,
-      droppedFrames: 0,
       connectedAt: null,
       error: null,
       message: null,
@@ -616,8 +612,6 @@ export class KvmRemoteDesktopClient {
         this.updateSnapshot({
           connectionState: 'connected',
           connectedAt: this.connectedAt,
-          bytesSent: this.bytesSent,
-          totalBytes: addTrafficBytes(this.bytesSent, this.bytesReceived),
           error: null,
           message: null,
           reconnectAttempt: 0,
@@ -1440,10 +1434,6 @@ export class KvmRemoteDesktopClient {
     this.updateSnapshot({
       measuredFps: this.frameTimestamps.length,
       bitrateBps: this.computeCurrentBitrateBps(now),
-      bytesSent: this.bytesSent,
-      bytesReceived: this.bytesReceived,
-      totalBytes: addTrafficBytes(this.bytesSent, this.bytesReceived),
-      droppedFrames: this.droppedFrames,
     });
   }
 
@@ -1508,10 +1498,6 @@ export class KvmRemoteDesktopClient {
         activeCodec: codec,
         measuredFps: this.frameTimestamps.length,
         bitrateBps: this.computeCurrentBitrateBps(now),
-        bytesSent: this.bytesSent,
-        bytesReceived: this.bytesReceived,
-        totalBytes: addTrafficBytes(this.bytesSent, this.bytesReceived),
-        droppedFrames: this.droppedFrames,
         firstFramePresented: true,
       });
       return;
@@ -1527,8 +1513,24 @@ export class KvmRemoteDesktopClient {
     }
   }
 
+  private cumulativeTrafficFields(): Pick<
+    KvmSnapshot,
+    'bytesSent' | 'bytesReceived' | 'totalBytes' | 'droppedFrames'
+  > {
+    return {
+      bytesSent: this.bytesSent,
+      bytesReceived: this.bytesReceived,
+      totalBytes: addTrafficBytes(this.bytesSent, this.bytesReceived),
+      droppedFrames: this.droppedFrames,
+    };
+  }
+
   private updateSnapshot(patch: Partial<KvmSnapshot>): void {
-    this.snapshot = { ...this.snapshot, ...patch };
+    this.snapshot = {
+      ...this.snapshot,
+      ...patch,
+      ...this.cumulativeTrafficFields(),
+    };
     this.deps.onSnapshot?.(this.snapshot);
   }
 }

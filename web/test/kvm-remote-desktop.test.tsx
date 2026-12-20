@@ -2480,6 +2480,114 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
     }
   });
 
+  it('publishes consistent trailing cumulative counters atomically on socket close and auto-reconnect inside throttle window (Round 2 P0)', async () => {
+    const origBitmap = (globalThis as { createImageBitmap?: unknown }).createImageBitmap;
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = vi.fn().mockResolvedValue({
+      width: 640,
+      height: 480,
+      close: vi.fn(),
+    });
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(9_000_000);
+      const sockets: FakeWebSocket[] = [];
+      const snapshots: KvmSnapshot[] = [];
+      const client = new KvmRemoteDesktopClient({
+        serverId: 'srv_close_flush',
+        initialCodec: KVM_VIDEO_CODEC.MJPEG,
+        initialCapabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+        fetchTicket: async () => 't-close-flush',
+        createSocket: (url) => {
+          const s = new FakeWebSocket(url);
+          sockets.push(s);
+          return s as unknown as WebSocket;
+        },
+        onSnapshot: (s) => snapshots.push(s),
+      });
+      const canvas = document.createElement('canvas');
+      (canvas as unknown as { getContext: () => unknown }).getContext = () => ({ drawImage: vi.fn() });
+      client.attachCanvas(canvas);
+      client.start();
+      await vi.waitFor(() => expect(sockets).toHaveLength(1));
+      const sock1 = sockets[0]!;
+      sock1.triggerOpen();
+
+      // Advance past initial throttle window so the 2-frame burst triggers a trailing emit timer
+      await vi.advanceTimersByTimeAsync(1_000);
+      const jpegBytes = new Uint8Array(65_536).fill(0x33);
+      let binary = '';
+      for (let i = 0; i < jpegBytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...jpegBytes.subarray(i, i + 0x8000));
+      }
+      const jpegB64 = btoa(binary);
+      const baselineSent = new TextEncoder().encode(sock1.sent.join('')).byteLength;
+
+      sock1.triggerJson({
+        type: KVM_MSG.FRAME,
+        mimeType: KVM_FRAME_MIME_TYPE.JPEG,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        seq: 1,
+        width: 640,
+        height: 480,
+        timestampMs: 100,
+        data: jpegB64,
+      });
+      await vi.advanceTimersByTimeAsync(33);
+      sock1.triggerJson({
+        type: KVM_MSG.FRAME,
+        mimeType: KVM_FRAME_MIME_TYPE.JPEG,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        seq: 2,
+        width: 640,
+        height: 480,
+        timestampMs: 133,
+        data: jpegB64,
+      });
+      client.sendKey('KeyA', KVM_INPUT_STATE.PRESSED);
+      const sentBeforeClose = sock1.sent.reduce((acc, s) => acc + new TextEncoder().encode(s).byteLength, 0);
+      expect(sentBeforeClose).toBeGreaterThan(baselineSent);
+
+      // Close 33ms later (inside the 500ms throttle window!)
+      await vi.advanceTimersByTimeAsync(33);
+      sock1.close();
+
+      // Immediately after close, snapshot must already carry exact final counters and 0 bitrate/fps
+      const afterClose = client.current();
+      expect(afterClose.bytesReceived).toBe(65_536 * 2);
+      expect(afterClose.bytesSent).toBe(sentBeforeClose);
+      expect(afterClose.totalBytes).toBe(afterClose.bytesSent + afterClose.bytesReceived);
+      expect(afterClose.bitrateBps).toBe(0);
+      expect(afterClose.measuredFps).toBe(0);
+
+      // Advance 1_100ms for auto-reconnect backoff (no traffic after open)
+      await vi.advanceTimersByTimeAsync(1_100);
+      await vi.waitFor(() => expect(sockets).toHaveLength(2));
+      const sock2 = sockets[1]!;
+      sock2.triggerOpen();
+      const sentAfterOpen = sentBeforeClose + sock2.sent.reduce((acc, s) => acc + new TextEncoder().encode(s).byteLength, 0);
+
+      const afterReopen = client.current();
+      expect(afterReopen.bytesReceived).toBe(65_536 * 2);
+      expect(afterReopen.bytesSent).toBe(sentAfterOpen);
+      expect(afterReopen.totalBytes).toBe(afterReopen.bytesSent + afterReopen.bytesReceived);
+      expect(afterReopen.bitrateBps).toBe(0);
+      expect(afterReopen.measuredFps).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Every single snapshot emitted throughout the session satisfies totalBytes === bytesSent + bytesReceived
+      for (const snap of snapshots) {
+        expect(snap.totalBytes).toBe(snap.bytesSent + snap.bytesReceived);
+      }
+
+      client.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origBitmap;
+    }
+  });
+
   it('renders aligned 14-item remote-desktop-footer, duration timer with cleanup, Nerd diagnostics, MJPEG warning toast, and H.264 unavailable fallback in KvmRemoteDesktopView', async () => {
     vi.useFakeTimers();
     try {
