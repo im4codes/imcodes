@@ -2852,9 +2852,10 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
     }
   });
 
-  it('resets H.264 decoder and awaits a fresh IDR when server auto-recovers from MJPEG to H.264', async () => {
+  it('resets H.264 decoder, drops stale async JPEG, ignores duplicate H.264 state, and renders fresh IDR on auto-recovery', async () => {
     const origVD = (globalThis as { VideoDecoder?: unknown }).VideoDecoder;
     const origEVC = (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk;
+    const origBitmap = (globalThis as { createImageBitmap?: unknown }).createImageBitmap;
     const closeMock = vi.fn();
     const configureMock = vi.fn();
     const decodeMock = vi.fn();
@@ -2862,6 +2863,14 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       output: (frame: { close: () => void; displayWidth?: number; displayHeight?: number }) => void;
       error: (err: Error) => void;
     } | null = null;
+
+    let resolveStaleBitmap!: (bmp: { width: number; height: number; close: () => void }) => void;
+    const staleBitmapClose = vi.fn();
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = vi.fn().mockImplementation(
+      () => new Promise<{ width: number; height: number; close: () => void }>((resolve) => {
+        resolveStaleBitmap = resolve;
+      }),
+    );
 
     class MockVideoDecoder {
       static isConfigSupported = vi.fn().mockResolvedValue({ supported: true });
@@ -2926,7 +2935,7 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       });
       await waitFor(() => expect(decodeMock).toHaveBeenCalledTimes(1));
 
-      // Server temporarily trips to MJPEG fallback.
+      // Server temporarily trips to MJPEG fallback and starts decoding an MJPEG frame that hangs.
       sock!.triggerJson({
         type: KVM_MSG.STATE,
         state: KVM_STREAM_STATE.STREAMING,
@@ -2937,6 +2946,18 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       });
       expect(client.current().activeCodec).toBe(KVM_VIDEO_CODEC.MJPEG);
       expect(closeMock).toHaveBeenCalledTimes(1);
+
+      sock!.triggerJson({
+        type: KVM_MSG.FRAME,
+        mimeType: KVM_FRAME_MIME_TYPE.JPEG,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        seq: 2,
+        width: 1280,
+        height: 720,
+        timestampMs: 1050,
+        data: toBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xd9])),
+      });
+      await waitFor(() => expect(resolveStaleBitmap).toBeTypeOf('function'));
 
       // Server automatically recovers back to H.264 without client resubscribe.
       const closeBeforeRecover = closeMock.mock.calls.length;
@@ -2953,7 +2974,6 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       expect(client.current().activeCodec).toBe(KVM_VIDEO_CODEC.H264);
       expect(client.current().encoder).toBe('native_v4l2m2m');
       expect(client.current().fps).toBe(10);
-      // Must NOT send a redundant START frame on server-initiated recovery.
       expect(starts()).toHaveLength(1);
       expect(closeMock.mock.calls.length).toBe(closeBeforeRecover);
 
@@ -2962,7 +2982,7 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
         type: KVM_MSG.FRAME,
         mimeType: KVM_FRAME_MIME_TYPE.H264,
         codec: KVM_VIDEO_CODEC.H264,
-        seq: 2,
+        seq: 3,
         width: 1280,
         height: 720,
         keyframe: false,
@@ -2972,12 +2992,12 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       await new Promise((r) => setTimeout(r, 10));
       expect(decodeMock.mock.calls.length).toBe(decodeBeforeRecover);
 
-      // Fresh IDR frame after recovery cleanly re-configures and decodes.
+      // Fresh IDR frame after recovery configures and begins decoding.
       sock!.triggerJson({
         type: KVM_MSG.FRAME,
         mimeType: KVM_FRAME_MIME_TYPE.H264,
         codec: KVM_VIDEO_CODEC.H264,
-        seq: 3,
+        seq: 4,
         width: 1280,
         height: 720,
         keyframe: true,
@@ -2985,6 +3005,26 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
         data: toBase64(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88])),
       });
       await waitFor(() => expect(decodeMock.mock.calls.length).toBe(decodeBeforeRecover + 1));
+
+      // Resolving the stale MJPEG bitmap MUST NOT overwrite activeCodec or draw to canvas.
+      resolveStaleBitmap({ width: 1280, height: 720, close: staleBitmapClose });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(staleBitmapClose).toHaveBeenCalledTimes(1);
+      expect(drawImage).toHaveBeenCalledTimes(0);
+      expect(client.current().activeCodec).toBe(KVM_VIDEO_CODEC.H264);
+
+      // Duplicate STREAMING(codec=h264) state refresh MUST NOT close the new H.264 decoder.
+      sock!.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STREAMING,
+        codec: KVM_VIDEO_CODEC.H264,
+        encoder: 'native_v4l2m2m',
+        fps: 10,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264],
+      });
+      expect(closeMock.mock.calls.length).toBe(closeBeforeRecover);
+
+      // Fresh IDR output now renders cleanly onto the canvas.
       const frameClose = vi.fn();
       decoderInit!.output({ close: frameClose, displayWidth: 1280, displayHeight: 720 });
       expect(drawImage).toHaveBeenCalledTimes(1);
@@ -2995,6 +3035,7 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
     } finally {
       (globalThis as { VideoDecoder?: unknown }).VideoDecoder = origVD;
       (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = origEVC;
+      (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origBitmap;
     }
   });
 });

@@ -930,6 +930,11 @@ impl KvmVideoController {
     }
 
     #[cfg(test)]
+    pub(super) fn latest_frame_for_test(&self) -> Arc<Mutex<Option<CachedJpegFrame>>> {
+        Arc::clone(&self.latest_frame)
+    }
+
+    #[cfg(test)]
     pub fn set_stream_idle_timeout_for_test(&self, stream_idle_timeout: Duration) {
         if let Ok(mut guard) = self.timings.write() {
             guard.stream_idle_timeout = stream_idle_timeout;
@@ -2056,6 +2061,43 @@ impl FrameEmitter {
         true
     }
 
+    async fn emit_cached_mjpeg_fallback(&mut self) -> bool {
+        let Some(cached) = self.latest_frame.lock().await.clone() else {
+            return true;
+        };
+        let fingerprint = sha256_bytes(&cached.bytes);
+        self.emit_mjpeg_frame(cached.bytes, cached.width, cached.height, fingerprint, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn trip_to_mjpeg_and_emit_cached(
+        &mut self,
+        encoder_proc: &mut Option<KvmH264EncoderProcess>,
+        overload: &mut OverloadMonitor,
+        auth_rx: &watch::Receiver<bool>,
+        out_tx: &mpsc::UnboundedSender<Value>,
+        caps: &[String],
+        backend_id: &str,
+        reason: &str,
+    ) -> bool {
+        if !self
+            .trip_to_mjpeg(
+                encoder_proc,
+                overload,
+                auth_rx,
+                out_tx,
+                caps,
+                backend_id,
+                reason,
+            )
+            .await
+        {
+            return false;
+        }
+        self.emit_cached_mjpeg_fallback().await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn attempt_h264_recovery(
         &mut self,
@@ -2077,6 +2119,10 @@ impl FrameEmitter {
         if let Some(old_proc) = encoder_proc.take() {
             old_proc.shutdown().await;
         }
+        // Snapshot latest cached frame BEFORE locking `self.state` so there is zero async gap
+        // between verifying the session generation and emitting `streaming/h264`.
+        let cached_frame = self.latest_frame.lock().await.clone();
+
         let mut st = self.state.lock().await;
         let is_current = st
             .runtime
@@ -2135,10 +2181,9 @@ impl FrameEmitter {
         }
         let vc = st.viewers.len();
         self.viewer_count_atomic.store(vc, Ordering::Release);
-        drop(st);
 
         // Seed latest cached frame so H.264 encoder restarts and emits a fresh IDR immediately.
-        if let Some(cached) = self.latest_frame.lock().await.clone() {
+        if let Some(cached) = cached_frame {
             self.deferred_frame = Some(KvmCapturedFrame {
                 jpeg_bytes: cached.bytes,
                 width: cached.width,
@@ -2524,7 +2569,7 @@ async fn handle_encoder_event(
                         }
                         OverloadDecision::TripCircuitBreaker { reason } => {
                             if !emitter
-                                .trip_to_mjpeg(
+                                .trip_to_mjpeg_and_emit_cached(
                                     encoder_proc,
                                     overload,
                                     auth_rx,
@@ -2545,7 +2590,7 @@ async fn handle_encoder_event(
         }
         Some(EncoderOutputEvent::Failed(reason)) => {
             emitter
-                .trip_to_mjpeg(
+                .trip_to_mjpeg_and_emit_cached(
                     encoder_proc,
                     overload,
                     auth_rx,
@@ -2559,7 +2604,7 @@ async fn handle_encoder_event(
         None => {
             if encoder_proc.is_some() {
                 emitter
-                    .trip_to_mjpeg(
+                    .trip_to_mjpeg_and_emit_cached(
                         encoder_proc,
                         overload,
                         auth_rx,
@@ -2769,7 +2814,7 @@ async fn run_video_capture_loop(
                     }
                 }
                 _ = optional_sleep_until(stall_deadline) => {
-                    if !emitter.trip_to_mjpeg(
+                    if !emitter.trip_to_mjpeg_and_emit_cached(
                         &mut encoder_proc,
                         &mut overload,
                         &auth_rx_err,
@@ -2989,7 +3034,7 @@ async fn run_video_capture_loop(
                             }
                         }
                         _ = optional_sleep_until(stall_deadline) => {
-                            if !emitter.trip_to_mjpeg(
+                            if !emitter.trip_to_mjpeg_and_emit_cached(
                                 &mut encoder_proc,
                                 &mut overload,
                                 &auth_rx_err,
@@ -3109,7 +3154,7 @@ async fn run_video_capture_loop(
                         }
                     }
                     _ = optional_sleep_until(stall_deadline) => {
-                        if !emitter.trip_to_mjpeg(
+                        if !emitter.trip_to_mjpeg_and_emit_cached(
                             &mut encoder_proc,
                             &mut overload,
                             &auth_rx_err,

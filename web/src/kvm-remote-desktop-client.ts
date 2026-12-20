@@ -267,6 +267,7 @@ export class KvmRemoteDesktopClient {
 
   private frameTimestamps: number[] = [];
   private preferredCodec: KvmVideoCodec;
+  private lastServerCodec: KvmVideoCodec | null = null;
   private bitrateSamples: Array<{ at: number; bytes: number }> = [];
   private bitrateWindowBytes = 0;
   private bytesSent = 0;
@@ -885,7 +886,7 @@ export class KvmRemoteDesktopClient {
 
     const serverRecoveredToH264 = msg.state === KVM_STREAM_STATE.STREAMING
       && msg.codec === KVM_VIDEO_CODEC.H264
-      && this.snapshot.activeCodec === KVM_VIDEO_CODEC.MJPEG;
+      && this.lastServerCodec === KVM_VIDEO_CODEC.MJPEG;
 
     if (msg.state === KVM_STREAM_STATE.STOPPED || msg.state === KVM_STREAM_STATE.ERROR) {
       this.resetDecoder();
@@ -899,8 +900,11 @@ export class KvmRemoteDesktopClient {
     ) {
       this.resetH264Decoder();
     } else if (serverRecoveredToH264) {
-      this.resetH264Decoder();
-      this.awaitingKeyframe = true;
+      // Invalidate any in-flight MJPEG decode/pending JPEG and reset H.264 to await a fresh IDR.
+      this.resetDecoder();
+    }
+    if (msg.state === KVM_STREAM_STATE.STREAMING && msg.codec) {
+      this.lastServerCodec = msg.codec;
     }
     if (codecTransition) {
       this.resetTrafficTelemetry(false);
@@ -1337,6 +1341,7 @@ export class KvmRemoteDesktopClient {
   private resetDecoder(): void {
     this.playbackGeneration += 1;
     this.pendingJpegFrame = null;
+    this.lastServerCodec = null;
     this.resetH264Decoder();
   }
 
