@@ -2664,7 +2664,7 @@ async fn handle_encoder_event(
             if let Some(deadline) = idle_deadline {
                 *deadline = tokio::time::Instant::now() + timings.stream_idle_timeout;
             }
-            if *h264_aus_emitted > 1 {
+            if *h264_aus_emitted > 1 && should_monitor_encode_time(&emitter.active_plan) {
                 if let Some(dur) = encode_dur {
                     emitter.sync_overload_policy(overload);
                     let effective_min_interval = emitter
@@ -4028,6 +4028,13 @@ pub(super) fn drain_raw_rx_latest(
             }
         }
     }
+}
+
+pub(super) fn should_monitor_encode_time(plan: &EncoderPlan) -> bool {
+    // NativeV4l2m2m already runs zero-backlog ring draining + latest-frame capture + bounded
+    // in-flight backpressure, so in high-FPS/uncapped mode (>= 60 fps) let the hardware stream
+    // at its natural sustainable rate instead of stepping down when hw_ms > 1.5 * (1000 / 240).
+    !(plan.backend == KvmEncoderBackend::NativeV4l2m2m && plan.fps >= 60)
 }
 
 pub(super) fn compute_min_interval_ms(

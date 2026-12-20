@@ -84,7 +84,7 @@ fn checkout_nv12_buf(pool: Option<&Nv12BufferPool>, len: usize) -> Vec<u8> {
 }
 
 pub(crate) fn native_v4l2m2m_gop(fps: u64) -> u32 {
-    (fps.max(1) * 2).clamp(2, 60) as u32
+    (fps.min(60).max(1) * 2).clamp(2, 120) as u32
 }
 
 /// Computes target even output dimensions bounded by `max_width x max_height` without upscaling.

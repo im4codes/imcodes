@@ -1220,9 +1220,12 @@ async fn run_video_rtp_pump(
         }
 
         let now = Instant::now();
-        let default_duration = Duration::from_millis((1000 / sample.fps.max(1)).clamp(16, 1000));
+        let default_duration = Duration::from_millis((1000 / sample.fps.max(1)).clamp(4, 1000));
         let frame_duration = last_sample_at
-            .map(|prev| now.saturating_duration_since(prev).clamp(Duration::from_millis(16), Duration::from_secs(1)))
+            .map(|prev| {
+                now.saturating_duration_since(prev)
+                    .clamp(Duration::from_millis(4), Duration::from_secs(1))
+            })
             .unwrap_or(default_duration);
         last_sample_at = Some(now);
         let rtp_sample = Sample {
@@ -2322,17 +2325,27 @@ mod tests {
         assert_eq!(status["qualityUltra"], json!(true));
         assert_eq!(status["qualityFpsUncapped"], json!(true));
 
+        assert_eq!(KVM_LIMIT_MAX_FPS, 240);
+        assert_eq!(DEFAULT_KVM_FPS, 240);
+
         let uncapped = json!({ "maxFps": 0, "maxBitrateBps": 0, "maxHeight": 0 });
         assert_eq!(
             parse_quality_preference_update(uncapped.as_object().unwrap()),
-            (Some(KVM_LIMIT_MAX_FPS), None, None)
+            (Some(240), None, None)
         );
         let capped = json!({ "maxFps": 15, "maxBitrateBps": 4_000_000, "maxHeight": 1080 });
         assert_eq!(
             parse_quality_preference_update(capped.as_object().unwrap()),
             (Some(15), Some(1080), Some(4_000))
         );
-        let min_nonzero = json!({ "maxFps": 120, "maxBitrateBps": 10_000 });
+        for fps in [60u64, 120, 240] {
+            let p = json!({ "maxFps": fps });
+            assert_eq!(
+                parse_quality_preference_update(p.as_object().unwrap()),
+                (Some(fps), None, None)
+            );
+        }
+        let min_nonzero = json!({ "maxFps": 480, "maxBitrateBps": 10_000 });
         assert_eq!(
             parse_quality_preference_update(min_nonzero.as_object().unwrap()),
             (Some(KVM_LIMIT_MAX_FPS), None, Some(KVM_LIMIT_MIN_BITRATE_KBPS))

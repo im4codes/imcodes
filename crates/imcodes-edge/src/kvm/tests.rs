@@ -17030,7 +17030,92 @@ fn overload_monitor_steps_30_to_20_to_15_smoothly_and_native_gop_scales_to_60() 
 
     assert_eq!(native_v4l2m2m_gop(15), 30);
     assert_eq!(native_v4l2m2m_gop(30), 60);
+    assert_eq!(native_v4l2m2m_gop(60), 120);
+    assert_eq!(native_v4l2m2m_gop(240), 120);
     assert_eq!(native_v4l2m2m_gop(1), 2);
+}
+
+#[test]
+fn uncapped_fps_policy_and_capture_frame_interval_selection() {
+    use super::encoder::{EncoderPlan, KvmEncoderBackend, KvmPerformanceTier, KvmVideoCodec};
+    use super::v4l2_capture::{
+        select_best_capture_timeperframe, CaptureFrameInterval, V4L2_CAPTURE_DEFAULT_FPS,
+    };
+    use super::video::should_monitor_encode_time;
+
+    assert_eq!(KVM_LIMIT_MAX_FPS, 240);
+    assert_eq!(V4L2_CAPTURE_DEFAULT_FPS, 60);
+
+    let make_plan = |backend, fps| EncoderPlan {
+        codec: KvmVideoCodec::H264,
+        backend,
+        performance_tier: KvmPerformanceTier::Standard,
+        fps,
+        max_width: 1920,
+        max_height: 1080,
+        max_bitrate_kbps: 2_000,
+        threads: None,
+        vaapi_device: None,
+        v4l2_m2m_device: None,
+        hw_mjpeg_decoder: None,
+    };
+    assert!(!should_monitor_encode_time(&make_plan(KvmEncoderBackend::NativeV4l2m2m, 60)));
+    assert!(!should_monitor_encode_time(&make_plan(KvmEncoderBackend::NativeV4l2m2m, 240)));
+    assert!(should_monitor_encode_time(&make_plan(KvmEncoderBackend::NativeV4l2m2m, 30)));
+    assert!(should_monitor_encode_time(&make_plan(KvmEncoderBackend::FfmpegLibx264, 240)));
+
+    assert_eq!(
+        select_best_capture_timeperframe(
+            &[
+                CaptureFrameInterval::Discrete { numerator: 1, denominator: 30 },
+                CaptureFrameInterval::Discrete { numerator: 1, denominator: 60 },
+            ],
+            240,
+        ),
+        Some((1, 60))
+    );
+    assert_eq!(
+        select_best_capture_timeperframe(
+            &[
+                CaptureFrameInterval::Discrete { numerator: 1, denominator: 30 },
+                CaptureFrameInterval::Discrete { numerator: 1001, denominator: 60000 },
+            ],
+            240,
+        ),
+        Some((1001, 60000))
+    );
+    assert_eq!(
+        select_best_capture_timeperframe(
+            &[CaptureFrameInterval::Discrete { numerator: 1, denominator: 30 }],
+            240,
+        ),
+        Some((1, 30))
+    );
+    assert_eq!(
+        select_best_capture_timeperframe(
+            &[CaptureFrameInterval::Range {
+                min_numerator: 1,
+                min_denominator: 300,
+                max_numerator: 1,
+                max_denominator: 15,
+            }],
+            240,
+        ),
+        Some((1, 240))
+    );
+    assert_eq!(
+        select_best_capture_timeperframe(
+            &[CaptureFrameInterval::Range {
+                min_numerator: 1,
+                min_denominator: 120,
+                max_numerator: 1,
+                max_denominator: 15,
+            }],
+            240,
+        ),
+        Some((1, 120))
+    );
+    assert_eq!(select_best_capture_timeperframe(&[], 240), None);
 }
 
 #[cfg(target_os = "linux")]

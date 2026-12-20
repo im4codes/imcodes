@@ -122,12 +122,21 @@ describe('shared/kvm protocol contract', () => {
   });
 
   it('validates inbound kvm.start/stop/hid/msd/atx messages and rejects boundary violations', () => {
+    expect(KVM_LIMITS.MAX_FPS).toBe(240);
     expect(validateKvmInboundMessage({
       type: KVM_MSG.START,
       viewerId: 'viewer-1',
       fps: KVM_LIMITS.ACTIVE_DEFAULT_FPS,
       idleFps: KVM_LIMITS.IDLE_MIN_FPS,
     })).toMatchObject({ ok: true });
+
+    for (const fps of [60, 120, 240]) {
+      expect(validateKvmInboundMessage({
+        type: KVM_MSG.START,
+        viewerId: 'viewer-1',
+        fps,
+      })).toMatchObject({ ok: true });
+    }
 
     expect(validateKvmInboundMessage({
       type: KVM_MSG.START,

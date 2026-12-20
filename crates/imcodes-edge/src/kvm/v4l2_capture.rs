@@ -1,6 +1,8 @@
 use super::driver::KvmCapturedFrame;
 use super::video::parse_jpeg_dimensions;
-use super::{KvmError, KVM_ERROR_STREAMER_UNAVAILABLE, KVM_LIMIT_MAX_FRAME_BYTES};
+use super::{
+    KvmError, KVM_ERROR_STREAMER_UNAVAILABLE, KVM_LIMIT_MAX_FPS, KVM_LIMIT_MAX_FRAME_BYTES,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -15,7 +17,7 @@ pub const V4L2_FOURCC_H264: u32 = u32::from_le_bytes(*b"H264");
 
 pub const V4L2_CAPTURE_DEFAULT_MAX_WIDTH: u32 = 1920;
 pub const V4L2_CAPTURE_DEFAULT_MAX_HEIGHT: u32 = 1080;
-pub const V4L2_CAPTURE_DEFAULT_FPS: u32 = 30;
+pub const V4L2_CAPTURE_DEFAULT_FPS: u32 = 60;
 const V4L2_CAPTURE_NBUFS: u32 = 3;
 const V4L2_CAPTURE_POLL_TIMEOUT_MS: i32 = 100;
 const V4L2_CAPTURE_RETRY_EMPTY_POLLS: usize = 30;
@@ -140,6 +142,83 @@ pub fn select_best_capture_dimensions(
         .iter()
         .copied()
         .min_by_key(|&(w, h)| (u64::from(w) * u64::from(h), w))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureFrameInterval {
+    Discrete {
+        numerator: u32,
+        denominator: u32,
+    },
+    Range {
+        min_numerator: u32,
+        min_denominator: u32,
+        max_numerator: u32,
+        max_denominator: u32,
+    },
+}
+
+/// Picks the `(numerator, denominator)` `timeperframe` yielding the highest supported capture
+/// FPS `<= max_fps`, or `None` if no valid interval fits (caller falls back to
+/// `(1, V4L2_CAPTURE_DEFAULT_FPS)`).
+pub fn select_best_capture_timeperframe(
+    intervals: &[CaptureFrameInterval],
+    max_fps: u32,
+) -> Option<(u32, u32)> {
+    let max_fps = max_fps.max(1);
+    let mut best: Option<(u32, u32)> = None;
+    let consider = |best: &mut Option<(u32, u32)>, num: u32, den: u32| {
+        if num == 0 || den == 0 {
+            return;
+        }
+        // Require fps = den / num <= max_fps
+        if u128::from(den) > u128::from(max_fps) * u128::from(num) {
+            return;
+        }
+        let replace = match *best {
+            None => true,
+            Some((bnum, bden)) => {
+                u128::from(den) * u128::from(bnum) > u128::from(bden) * u128::from(num)
+            }
+        };
+        if replace {
+            *best = Some((num, den));
+        }
+    };
+
+    for interval in intervals {
+        match *interval {
+            CaptureFrameInterval::Discrete {
+                numerator,
+                denominator,
+            } => {
+                consider(&mut best, numerator, denominator);
+            }
+            CaptureFrameInterval::Range {
+                min_numerator,
+                min_denominator,
+                max_numerator,
+                max_denominator,
+            } => {
+                if min_numerator == 0
+                    || min_denominator == 0
+                    || max_numerator == 0
+                    || max_denominator == 0
+                {
+                    continue;
+                }
+                // V4L2 semantics: min is shortest interval (highest FPS), max is longest (lowest FPS).
+                if u128::from(min_denominator) <= u128::from(max_fps) * u128::from(min_numerator) {
+                    consider(&mut best, min_numerator, min_denominator);
+                } else if u128::from(max_denominator)
+                    <= u128::from(max_fps) * u128::from(max_numerator)
+                {
+                    consider(&mut best, 1, max_fps);
+                }
+            }
+        }
+    }
+    best
 }
 
 // Standard MJPEG baseline Huffman tables (ITU-T.81 Annex K) injected when UVC webcams omit DHT.
@@ -982,6 +1061,9 @@ mod linux_impl {
     const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
     const V4L2_FRMSIZE_TYPE_CONTINUOUS: u32 = 2;
     const V4L2_FRMSIZE_TYPE_STEPWISE: u32 = 3;
+    const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
+    const V4L2_FRMIVAL_TYPE_CONTINUOUS: u32 = 2;
+    const V4L2_FRMIVAL_TYPE_STEPWISE: u32 = 3;
 
     const IOC_WRITE: u32 = 1;
     const IOC_READ: u32 = 2;
@@ -1012,6 +1094,8 @@ mod linux_impl {
         ioc(IOC_READ | IOC_WRITE, b'V', 22, std::mem::size_of::<V4l2StreamParm>());
     const VIDIOC_ENUM_FRAMESIZES: libc::Ioctl =
         ioc(IOC_READ | IOC_WRITE, b'V', 74, std::mem::size_of::<V4l2FrmsizeEnum>());
+    const VIDIOC_ENUM_FRAMEINTERVALS: libc::Ioctl =
+        ioc(IOC_READ | IOC_WRITE, b'V', 75, std::mem::size_of::<V4l2FrmivalEnum>());
 
     #[cfg(target_pointer_width = "32")]
     const VIDIOC_QUERYBUF_TIME32: libc::Ioctl = ioc(
@@ -1156,6 +1240,74 @@ mod linux_impl {
         ty: u32,
         u: V4l2FrmsizeUnion,
         reserved: [u32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct V4l2FrmivalStepwise {
+        min: V4l2Fract,
+        max: V4l2Fract,
+        step: V4l2Fract,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union V4l2FrmivalUnion {
+        discrete: V4l2Fract,
+        stepwise: V4l2FrmivalStepwise,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct V4l2FrmivalEnum {
+        index: u32,
+        pixel_format: u32,
+        width: u32,
+        height: u32,
+        ty: u32,
+        u: V4l2FrmivalUnion,
+        reserved: [u32; 2],
+    }
+
+    fn probe_best_timeperframe(fd: c_int, pixel_format: u32, width: u32, height: u32) -> (u32, u32) {
+        let mut intervals = Vec::new();
+        for index in 0..64u32 {
+            let mut fi: V4l2FrmivalEnum = unsafe { std::mem::zeroed() };
+            fi.index = index;
+            fi.pixel_format = pixel_format;
+            fi.width = width;
+            fi.height = height;
+            if xioctl(
+                fd,
+                VIDIOC_ENUM_FRAMEINTERVALS,
+                &mut fi as *mut _ as *mut c_void,
+            )
+            .is_err()
+            {
+                break;
+            }
+            unsafe {
+                if fi.ty == V4L2_FRMIVAL_TYPE_DISCRETE {
+                    intervals.push(CaptureFrameInterval::Discrete {
+                        numerator: fi.u.discrete.numerator,
+                        denominator: fi.u.discrete.denominator,
+                    });
+                } else if fi.ty == V4L2_FRMIVAL_TYPE_CONTINUOUS
+                    || fi.ty == V4L2_FRMIVAL_TYPE_STEPWISE
+                {
+                    intervals.push(CaptureFrameInterval::Range {
+                        min_numerator: fi.u.stepwise.min.numerator,
+                        min_denominator: fi.u.stepwise.min.denominator,
+                        max_numerator: fi.u.stepwise.max.numerator,
+                        max_denominator: fi.u.stepwise.max.denominator,
+                    });
+                    break;
+                }
+            }
+        }
+        let max_fps = u32::try_from(KVM_LIMIT_MAX_FPS).unwrap_or(V4L2_CAPTURE_DEFAULT_FPS);
+        select_best_capture_timeperframe(&intervals, max_fps)
+            .unwrap_or((1, V4L2_CAPTURE_DEFAULT_FPS))
     }
 
     #[repr(C)]
@@ -1464,12 +1616,20 @@ mod linux_impl {
             info.height = actual_pix.height;
             let bytes_per_line = actual_pix.bytesperline;
 
-            // Best-effort framerate request (30fps); devices that ignore S_PARM are fine.
+            // Best-effort framerate request using the highest supported frame interval up to
+            // KVM_LIMIT_MAX_FPS (falling back to V4L2_CAPTURE_DEFAULT_FPS); devices that ignore
+            // or clamp S_PARM are fine.
+            let (tpf_num, tpf_den) = probe_best_timeperframe(
+                fd.as_raw_fd(),
+                info.chosen_fourcc,
+                info.width,
+                info.height,
+            );
             let mut parm: V4l2StreamParm = unsafe { std::mem::zeroed() };
             parm.buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             parm.parm.capture.timeperframe = V4l2Fract {
-                numerator: 1,
-                denominator: V4L2_CAPTURE_DEFAULT_FPS,
+                numerator: tpf_num,
+                denominator: tpf_den,
             };
             let _ = xioctl(fd.as_raw_fd(), VIDIOC_S_PARM, &mut parm as *mut _ as *mut c_void);
 
