@@ -810,6 +810,10 @@ function isSingleLineSinglePipeToken(value: string): boolean {
   return firstPipe !== -1 && value.indexOf('|', firstPipe + 1) === -1;
 }
 
+function isSingleLinePipeToken(value: string): boolean {
+  return Boolean(value) && !value.includes('\n') && !value.includes('\r') && value.includes('|');
+}
+
 function protectCitationPipesInTableLine(line: string): string {
   if (
     !line.includes('[CloudDoc:')
@@ -843,7 +847,7 @@ function protectCitationPipesInTableLine(line: string): string {
           continue;
         }
         for (const serverSeg of splitTextByServerReferences(skillSeg.value)) {
-          out += serverSeg.type === 'server_ref' && isSingleLineSinglePipeToken(serverSeg.value)
+          out += serverSeg.type === 'server_ref' && isSingleLinePipeToken(serverSeg.value)
             ? escapeUnescapedPipes(serverSeg.value)
             : serverSeg.value;
         }

@@ -73,6 +73,14 @@ import { clearProcessAutomationQueuesForTest, handleWebCommand } from '../../src
 
 const flushAsync = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
+function getProcessSentText(): string {
+  const delayed = sendKeysDelayedEnterMock.mock.calls;
+  const direct = sendKeysMock.mock.calls;
+  expect(delayed.length + direct.length).toBeGreaterThan(0);
+  const entry = delayed[0] ?? direct[0];
+  return String(entry![1]);
+}
+
 describe('daemon referencedServers preamble injection', () => {
   const serverLink = {
     send: vi.fn(),
@@ -90,7 +98,7 @@ describe('daemon referencedServers preamble injection', () => {
     getTransportRuntimeMock.mockReturnValue(undefined);
   });
 
-  it('injects remote and self server guidance on transport send while keeping displayText untouched', async () => {
+  it('injects remote (targetServer vs server params) and self guidance on transport send while emitting clean user.message', async () => {
     const runtimeSend = vi.fn(() => 'sent' as const);
     getSessionMock.mockImplementation((name: string) =>
       name === 'deck_proj_brain'
@@ -123,28 +131,55 @@ describe('daemon referencedServers preamble injection', () => {
     expect(sentText).toBe(text);
     expect(sentPreamble).toContain('<imcodes-referenced-servers>');
     expect(sentPreamble).toContain('serverId="srv_remote" name="Mini" scope="remote" status="online" remark="macOS host"');
-    expect(sentPreamble).toContain(`targetServer="srv_remote"`);
-    expect(sentPreamble).toContain(COLLAB_MCP_TOOLS.SEND);
+    expect(sentPreamble).toContain(`${COLLAB_MCP_TOOLS.SEND}/${COLLAB_MCP_TOOLS.SESSION_HISTORY} with targetServer="srv_remote"`);
+    expect(sentPreamble).toContain(`${COLLAB_MCP_TOOLS.LIST_TARGETS}/${COLLAB_MCP_TOOLS.LIST_TASKS}/${COLLAB_MCP_TOOLS.GET_TASK} with server="srv_remote"`);
     expect(sentPreamble).toContain('serverId="srv_local" name="Self Box" scope="self" status="online"');
     expect(sentPreamble).toContain('send_im_message');
 
-    // Timeline display text keeps the exact user-composed text without XML injection.
-    const userEvent = timelineEmitMock.mock.calls
-      .map((c) => c[1])
-      .find((ev: any) => ev?.type === 'user.message' || ev?.payload?.text === text);
-    if (userEvent) {
-      expect(JSON.stringify(userEvent)).not.toContain('<imcodes-referenced-servers>');
-    }
+    // Timeline user.message must exist and carry exact unmodified display text.
+    const userEvent = timelineEmitMock.mock.calls.find(
+      (c) => c[0] === 'deck_proj_brain' && c[1] === 'user.message',
+    );
+    expect(userEvent).toBeDefined();
+    expect(userEvent![2]).toMatchObject({ text });
+    expect(JSON.stringify(userEvent![2])).not.toContain('<imcodes-referenced-servers>');
   });
 
-  it('skips server preamble for shell sessions, verbatim sends, and slash control commands', async () => {
+  it('leaves plain daemon transport sends unchanged with no server preamble', async () => {
     const runtimeSend = vi.fn(() => 'sent' as const);
-    getSessionMock.mockImplementation((name: string) => {
-      if (name === 'deck_proj_shell') {
-        return { name, projectName: 'proj', role: 'shell', agentType: 'shell', runtimeType: 'process', projectDir: '/tmp/proj', state: 'idle' };
-      }
-      return { name, projectName: 'proj', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', projectDir: '/tmp/proj', state: 'idle' };
+    getSessionMock.mockImplementation((name: string) =>
+      name === 'deck_proj_brain'
+        ? { name, projectName: 'proj', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', projectDir: '/tmp/proj', state: 'idle' }
+        : undefined,
+    );
+    getTransportRuntimeMock.mockReturnValue({
+      providerSessionId: 'prov-1',
+      send: runtimeSend,
+      isPending: false,
+      getSendStatus: () => 'idle',
     });
+
+    handleWebCommand({
+      type: 'session.send',
+      sessionName: 'deck_proj_brain',
+      text: 'ordinary message without markers',
+      commandId: 'cmd-srv-plain',
+    } as any, serverLink as any);
+
+    await flushAsync();
+    expect(runtimeSend).toHaveBeenCalledTimes(1);
+    const [sentText, , , rawPreamble] = runtimeSend.mock.calls[0] as unknown[];
+    expect(sentText).toBe('ordinary message without markers');
+    expect(String(rawPreamble ?? '')).not.toContain('<imcodes-referenced-servers>');
+  });
+
+  it('suppresses server preamble for slash control commands on transport', async () => {
+    const runtimeSend = vi.fn(() => 'sent' as const);
+    getSessionMock.mockImplementation((name: string) =>
+      name === 'deck_proj_brain'
+        ? { name, projectName: 'proj', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', projectDir: '/tmp/proj', state: 'idle' }
+        : undefined,
+    );
     getTransportRuntimeMock.mockReturnValue({
       providerSessionId: 'prov-1',
       send: runtimeSend,
@@ -159,21 +194,50 @@ describe('daemon referencedServers preamble injection', () => {
       commandId: 'cmd-srv-ctrl',
     } as any, serverLink as any);
     await flushAsync();
-    expect(String((runtimeSend.mock.calls[0] as unknown[] | undefined)?.[3] ?? '')).not.toContain('<imcodes-referenced-servers>');
+    expect(runtimeSend).toHaveBeenCalledTimes(1);
+    const [, , , rawPreamble] = runtimeSend.mock.calls[0] as unknown[];
+    expect(String(rawPreamble ?? '')).not.toContain('<imcodes-referenced-servers>');
+  });
+
+  it('suppresses server preamble for shell sessions independently of verbatim', async () => {
+    getSessionMock.mockImplementation((name: string) =>
+      name === 'deck_proj_shell'
+        ? { name, projectName: 'proj', role: 'shell', agentType: 'shell', runtimeType: 'process', projectDir: '/tmp/proj', state: 'idle' }
+        : undefined,
+    );
 
     handleWebCommand({
       type: 'session.send',
       sessionName: 'deck_proj_shell',
       text: 'echo ::(srv_remote)-(Mini)',
       commandId: 'cmd-srv-shell',
-      verbatim: true,
     } as any, serverLink as any);
     await flushAsync();
-    const sentShellText = sendKeysMock.mock.calls[0]?.[1] ?? sendKeysDelayedEnterMock.mock.calls[0]?.[1] ?? '';
-    expect(String(sentShellText)).not.toContain('<imcodes-referenced-servers>');
+    const sent = getProcessSentText();
+    expect(sent).toContain('echo ::(srv_remote)-(Mini)');
+    expect(sent).not.toContain('<imcodes-referenced-servers>');
   });
 
-  it('injects server preamble into process agent sends', async () => {
+  it('suppresses server preamble for script sessions independently of verbatim', async () => {
+    getSessionMock.mockImplementation((name: string) =>
+      name === 'deck_proj_script'
+        ? { name, projectName: 'proj', role: 'script', agentType: 'script', runtimeType: 'process', projectDir: '/tmp/proj', state: 'idle' }
+        : undefined,
+    );
+
+    handleWebCommand({
+      type: 'session.send',
+      sessionName: 'deck_proj_script',
+      text: 'run ::(srv_remote)-(Mini)',
+      commandId: 'cmd-srv-script',
+    } as any, serverLink as any);
+    await flushAsync();
+    const sent = getProcessSentText();
+    expect(sent).toContain('run ::(srv_remote)-(Mini)');
+    expect(sent).not.toContain('<imcodes-referenced-servers>');
+  });
+
+  it('suppresses server preamble when verbatim is true on a non-shell agent', async () => {
     getSessionMock.mockImplementation((name: string) =>
       name === 'deck_proj_proc'
         ? { name, projectName: 'proj', role: 'brain', agentType: 'claude-code', runtimeType: 'process', projectDir: '/tmp/proj', state: 'idle' }
@@ -183,7 +247,28 @@ describe('daemon referencedServers preamble injection', () => {
     handleWebCommand({
       type: 'session.send',
       sessionName: 'deck_proj_proc',
-      text: 'coordinate with ::(srv_remote)-(Mini)',
+      text: 'raw ::(srv_remote)-(Mini)',
+      commandId: 'cmd-srv-verbatim',
+      verbatim: true,
+    } as any, serverLink as any);
+    await flushAsync();
+    const sent = getProcessSentText();
+    expect(sent).toContain('raw ::(srv_remote)-(Mini)');
+    expect(sent).not.toContain('<imcodes-referenced-servers>');
+  });
+
+  it('injects server preamble into process agent sends and emits clean user.message', async () => {
+    getSessionMock.mockImplementation((name: string) =>
+      name === 'deck_proj_proc'
+        ? { name, projectName: 'proj', role: 'brain', agentType: 'claude-code', runtimeType: 'process', projectDir: '/tmp/proj', state: 'idle' }
+        : undefined,
+    );
+
+    const text = 'coordinate with ::(srv_remote)-(Mini)';
+    handleWebCommand({
+      type: 'session.send',
+      sessionName: 'deck_proj_proc',
+      text,
       commandId: 'cmd-srv-proc',
       [SERVER_SEND_FIELD]: {
         srv_remote: { name: 'Mini', online: false },
@@ -191,13 +276,18 @@ describe('daemon referencedServers preamble injection', () => {
     } as any, serverLink as any);
 
     await flushAsync();
-    const sent = String(
-      sendKeysDelayedEnterMock.mock.calls[0]?.[1]
-      ?? sendKeysMock.mock.calls[0]?.[1]
-      ?? '',
-    );
+    const sent = getProcessSentText();
     expect(sent).toContain('<imcodes-referenced-servers>');
     expect(sent).toContain('serverId="srv_remote" name="Mini" scope="remote" status="offline"');
-    expect(sent).toContain('coordinate with ::(srv_remote)-(Mini)');
+    expect(sent).toContain(`${COLLAB_MCP_TOOLS.SEND}/${COLLAB_MCP_TOOLS.SESSION_HISTORY} with targetServer="srv_remote"`);
+    expect(sent).toContain(`${COLLAB_MCP_TOOLS.LIST_TARGETS}/${COLLAB_MCP_TOOLS.LIST_TASKS}/${COLLAB_MCP_TOOLS.GET_TASK} with server="srv_remote"`);
+    expect(sent).toContain(text);
+
+    const userEvent = timelineEmitMock.mock.calls.find(
+      (c) => c[0] === 'deck_proj_proc' && c[1] === 'user.message',
+    );
+    expect(userEvent).toBeDefined();
+    expect(userEvent![2]).toMatchObject({ text });
+    expect(JSON.stringify(userEvent![2])).not.toContain('<imcodes-referenced-servers>');
   });
 });

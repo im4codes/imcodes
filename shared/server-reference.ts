@@ -381,7 +381,8 @@ export function buildReferencedServersPreamble(
   const selfId = typeof currentServerId === 'string' && currentServerId.trim()
     ? currentServerId.trim()
     : undefined;
-  const remoteTools = `${COLLAB_MCP_TOOLS.SEND}/${COLLAB_MCP_TOOLS.LIST_TARGETS}/${COLLAB_MCP_TOOLS.LIST_TASKS}/${COLLAB_MCP_TOOLS.GET_TASK}/${COLLAB_MCP_TOOLS.SESSION_HISTORY}`;
+  const targetServerTools = `${COLLAB_MCP_TOOLS.SEND}/${COLLAB_MCP_TOOLS.SESSION_HISTORY}`;
+  const serverFilterTools = `${COLLAB_MCP_TOOLS.LIST_TARGETS}/${COLLAB_MCP_TOOLS.LIST_TASKS}/${COLLAB_MCP_TOOLS.GET_TASK}`;
 
   const lines = refs.map((ref) => {
     const hint = resolvedServers && !FORBIDDEN_RECORD_KEYS.has(ref.serverId)
@@ -405,7 +406,7 @@ export function buildReferencedServersPreamble(
     ].join(' ');
     const guidance = isSelf
       ? `current local server; use local tools or send_im_message (do not use ${COLLAB_MCP_TOOLS.SEND} to self).`
-      : `remote server; use ${remoteTools} with targetServer="${ref.serverId}" (not local shell or send_im_message).`;
+      : `remote server; use ${targetServerTools} with targetServer="${ref.serverId}" and ${serverFilterTools} with server="${ref.serverId}" (not local shell or send_im_message).`;
     return `- ${attrs}: ${guidance}`;
   });
 

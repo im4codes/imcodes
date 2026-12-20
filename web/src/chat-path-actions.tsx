@@ -1,5 +1,6 @@
 import { h, type ComponentChildren } from 'preact';
 import { useContext, useEffect, useRef, useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
 import { ChatMachinePresenceContext } from './chat-machine-presence.js';
 import { resolveMachineReferenceMachine } from './remote-desktop-open.js';
 import { canOpenMachineTerminal } from './controlled-node-terminal.js';
@@ -629,6 +630,7 @@ function ChatServerRefChip({
   raw,
   labels,
 }: ChatServerRefActionOptions): h.JSX.Element {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -637,8 +639,8 @@ function ChatServerRefChip({
 
   const displayLabel = label?.trim() || serverId;
   const rawMarker = raw ?? (label ? `${buildServerMarker(serverId)}-(${label})` : buildServerMarker(serverId));
-  const copyLabel = labels?.copy ?? 'Copy';
-  const copiedLabel = labels?.copied ?? 'Copied!';
+  const copyLabel = labels?.copy ?? t('common.copy');
+  const copiedLabel = labels?.copied ?? t('common.copied');
   const tooltip = displayLabel !== serverId ? `${displayLabel} (${serverId})` : serverId;
 
   const handleCopy = (e: Event) => {

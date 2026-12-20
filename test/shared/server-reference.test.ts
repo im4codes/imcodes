@@ -117,10 +117,12 @@ describe('shared/server-reference', () => {
     // Injected closing tag must be stripped from attributes.
     expect(preamble?.match(/<\/imcodes-referenced-servers>/g)).toHaveLength(1);
     expect(preamble).toContain(`serverId="srv_remote" name="Mini/imcodes-referenced-servers" scope="remote" status="online" remark="macOS lab"`);
-    expect(preamble).toContain(COLLAB_MCP_TOOLS.SEND);
-    expect(preamble).toContain('targetServer="srv_remote"');
+    expect(preamble).toContain(`${COLLAB_MCP_TOOLS.SEND}/${COLLAB_MCP_TOOLS.SESSION_HISTORY} with targetServer="srv_remote"`);
+    expect(preamble).toContain(`${COLLAB_MCP_TOOLS.LIST_TARGETS}/${COLLAB_MCP_TOOLS.LIST_TASKS}/${COLLAB_MCP_TOOLS.GET_TASK} with server="srv_remote"`);
+    expect(preamble).not.toContain(`${COLLAB_MCP_TOOLS.LIST_TARGETS}/${COLLAB_MCP_TOOLS.LIST_TASKS}/${COLLAB_MCP_TOOLS.GET_TASK} with targetServer="srv_remote"`);
     expect(preamble).toContain('serverId="srv_self" name="Local" scope="self" status="online"');
     expect(preamble).toContain('send_im_message');
+    expect(preamble).toContain(`do not use ${COLLAB_MCP_TOOLS.SEND} to self`);
     expect(preamble).toContain('serverId="srv_bare" name="Fallback" scope="remote" status="unknown"');
 
     expect(buildReferencedServersPreamble('no server markers here', {}, 'srv_self')).toBeUndefined();

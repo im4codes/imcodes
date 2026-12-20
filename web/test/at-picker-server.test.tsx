@@ -24,8 +24,17 @@ if (typeof document !== 'undefined') {
   Object.defineProperty(document, 'execCommand', { value: execCommandMock, writable: true, configurable: true });
 }
 
+const mockTranslations: Record<string, string> = {
+  'common.copy': '复制',
+  'common.copied': '已复制！',
+};
+let useLocalizedCopyLabels = false;
+
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (k: string) => k, i18n: { language: 'en', changeLanguage: vi.fn() } }),
+  useTranslation: () => ({
+    t: (k: string) => (useLocalizedCopyLabels ? (mockTranslations[k] ?? k) : k),
+    i18n: { language: useLocalizedCopyLabels ? 'zh-CN' : 'en', changeLanguage: vi.fn() },
+  }),
 }));
 
 const serverListFixture: CollabServerOption[] = [
@@ -57,6 +66,8 @@ const serverListFixture: CollabServerOption[] = [
 
 let activeServers: CollabServerOption[] = serverListFixture;
 
+const refetchServersMock = vi.fn(async () => activeServers);
+
 vi.mock('../src/hooks/useCollabServers.js', async (importOriginal) => {
   const orig = await importOriginal<typeof import('../src/hooks/useCollabServers.js')>();
   return {
@@ -68,7 +79,7 @@ vi.mock('../src/hooks/useCollabServers.js', async (importOriginal) => {
       loading: false,
       error: null,
       stale: false,
-      refetch: vi.fn(async () => activeServers),
+      refetch: refetchServersMock,
     }),
   };
 });
@@ -80,6 +91,7 @@ vi.mock('../src/components/p2p-combos.js', () => ({
 import { AtPicker } from '../src/components/AtPicker.js';
 import { ChatMarkdown } from '../src/components/ChatMarkdown.js';
 import { SessionControls } from '../src/components/SessionControls.js';
+import { splitTextWithCloudDocsAndUrls } from '../src/chat-path-actions.js';
 import { filterCollabServers } from '../src/hooks/useCollabServers.js';
 import { buildServerSendExtra } from '../src/util/server-send.js';
 import { SERVER_SEND_FIELD } from '@shared/server-reference.js';
@@ -95,6 +107,7 @@ const quickData: UseQuickDataResult = {
 afterEach(() => {
   cleanup();
   activeServers = serverListFixture;
+  useLocalizedCopyLabels = false;
   localStorage.clear();
   vi.clearAllMocks();
 });
@@ -244,9 +257,82 @@ describe('SessionControls — server marker insertion & resolvedServers send ext
       },
     });
   });
+
+  it('supports multi-word remark search, pasted spaced marker, replacement, and Backspace behavior in SessionControls', async () => {
+    const { container, editor } = renderControls();
+
+    editor.textContent = '@';
+    fireEvent.input(editor);
+    await waitFor(() => expect(container.textContent).toContain('server_ref.category_desc'));
+    fireEvent.click(findChooserRow(container, 'server_ref.category_desc'));
+    await waitFor(() => expect(container.querySelector('[data-testid="at-picker-server-srv_k1"]')).not.toBeNull());
+    expect(refetchServersMock).toHaveBeenCalledTimes(1);
+
+    // Empty-query Backspace returns to chooser and prevents default deletion.
+    const emptyBs = new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true });
+    document.dispatchEvent(emptyBs);
+    expect(emptyBs.defaultPrevented).toBe(true);
+    await waitFor(() => expect(container.textContent).toContain('server_ref.category_desc'));
+
+    // Re-enter Servers, search multi-word remark.
+    fireEvent.click(findChooserRow(container, 'server_ref.category_desc'));
+    await waitFor(() => expect(container.querySelector('[data-testid="at-picker-server-srv_k1"]')).not.toBeNull());
+    editor.textContent = '@Primary Linux';
+    fireEvent.input(editor);
+    await waitFor(() => {
+      const options = container.querySelectorAll('[data-testid^="at-picker-server-srv_"]');
+      expect(options).toHaveLength(1);
+      expect(options[0]!.getAttribute('data-testid')).toBe('at-picker-server-srv_k1');
+    });
+
+    // Non-empty query Backspace is NOT intercepted.
+    const nonEmptyBs = new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true });
+    document.dispatchEvent(nonEmptyBs);
+    expect(nonEmptyBs.defaultPrevented).toBe(false);
+
+    // Pasted marker with spaces and nested parens keeps picker open and selects cleanly.
+    editor.textContent = '@::(srv_mini)-(mini (prod))';
+    fireEvent.input(editor);
+    await waitFor(() => {
+      const options = container.querySelectorAll('[data-testid^="at-picker-server-srv_"]');
+      expect(options).toHaveLength(1);
+      expect(options[0]!.getAttribute('data-testid')).toBe('at-picker-server-srv_mini');
+    });
+    fireEvent.click(container.querySelector('[data-testid="at-picker-server-srv_mini"]') as HTMLElement);
+    await waitFor(() => {
+      expect(editor.textContent).toBe('::(srv_mini)-(mini) ');
+    });
+  });
 });
 
 describe('ChatMarkdown — .chat-server-ref-chip rendering', () => {
+  it('renders multi-pipe server names inside Markdown tables without dropping label or adjacent columns', () => {
+    const md = [
+      '| Server | Status |',
+      '| --- | --- |',
+      '| ::(srv)-(prod|cn|gz) | next |',
+    ].join('\n');
+    const { container } = render(<ChatMarkdown text={md} />);
+    const cells = Array.from(container.querySelectorAll('tbody td'));
+    expect(cells).toHaveLength(2);
+    const chip = cells[0]!.querySelector('[data-testid="chat-server-ref-chip"]') as HTMLButtonElement | null;
+    expect(chip).not.toBeNull();
+    expect(chip!.textContent).toContain('prod|cn|gz');
+    expect(chip!.getAttribute('data-copy-text')).toBe('::(srv)-(prod|cn|gz)');
+    expect(cells[1]!.textContent?.trim()).toBe('next');
+  });
+
+  it('uses localized common.copy/common.copied fallback tooltips when labels are omitted', () => {
+    useLocalizedCopyLabels = true;
+    const nodes = splitTextWithCloudDocsAndUrls('Check ::(srv_mini)-(mini)', {
+      renderPlainText: (chunk) => [<span>{chunk}</span>],
+    });
+    const { container } = render(<div>{nodes}</div>);
+    const chip = container.querySelector('[data-testid="chat-server-ref-chip"]') as HTMLButtonElement | null;
+    expect(chip).not.toBeNull();
+    expect(chip!.getAttribute('title')).toContain('复制');
+    expect(chip!.getAttribute('title')).not.toContain('Copy');
+  });
   it('renders annotated and bare server chips alongside markdown, machine, alias, and skill markers', () => {
     const text = 'Ping **::(srv_mini)-(mini)** and ::(srv_off) plus ^^(1000000001)-(win) ;;(deploy) $$(review)';
     const { container } = render(<ChatMarkdown text={text} />);

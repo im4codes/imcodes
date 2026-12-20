@@ -4462,6 +4462,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [atPickerOpen, setAtPickerOpen] = useState(false);
   const [atQuery, setAtQuery] = useState('');
   const [atPickerStage, setAtPickerStage] = useState<'choose' | 'files' | 'agents' | 'mode' | 'team' | 'aliases' | 'machines' | 'servers' | 'skills'>('choose');
+  const atPickerStageRef = useRef(atPickerStage);
+  atPickerStageRef.current = atPickerStage;
+  const handleAtPickerStageChange = useCallback((stage: 'choose' | 'files' | 'agents' | 'mode' | 'team' | 'aliases' | 'machines' | 'servers' | 'skills') => {
+    atPickerStageRef.current = stage;
+    setAtPickerStage(stage);
+  }, []);
   const atJustClosedRef = useRef(false);
   const atSelectionLockRef = useRef(false);
   const atSelectionSnapshotRef = useRef('');
@@ -4645,6 +4651,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return null;
       }
       return { kind: 'task_pair', query: tail, trigger: active };
+    }
+    if (active.kind === 'at' && atPickerStageRef.current === 'servers') {
+      if (/[\r\n@\uFF20]/u.test(tail)) {
+        activeButtonTriggerRef.current = null;
+        return null;
+      }
+      return { kind: 'at', query: tail, trigger: active };
     }
     if (/[\s@\uFF20]/u.test(tail)) {
       activeButtonTriggerRef.current = null;
@@ -18128,7 +18141,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             serverId={serverId}
             p2pConfig={p2pSavedConfig}
             onClose={() => { clearButtonPickerSelection('at'); setAtPickerOpen(false); setAtPickerStage('choose'); }}
-            onStageChange={setAtPickerStage}
+            onStageChange={handleAtPickerStageChange}
             visible={true}
           />
         )}
@@ -19016,10 +19029,27 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 // Single @ / fullwidth ＠ → choose stage (files + agents menu).
                 // Allow bare `foo@` immediately, but close & suppress once an
                 // email-adjacent domain character follows `@` (e.g. `email@h`).
-                const singleAt = text.match(/[@\uFF20]([^\s@\uFF20]*)$/);
-                if (singleAt) {
-                  const query = singleAt[1];
-                  const atIndex = singleAt.index ?? Math.max(0, caretOffset - singleAt[0].length);
+                // When already inside the `servers` stage, allow spaces and
+                // pasted `::(<id>)-(<name>)` queries from the tracked `@` start
+                // through the caret without relaxing normal `@`/email rules.
+                const serverStageTrackedAt = ((): { index: number; query: string } | null => {
+                  if (!atPickerOpen || atPickerStageRef.current !== 'servers') return null;
+                  const tracked = inlineTriggerRangeRef.current?.owner === 'at'
+                    ? inlineTriggerRangeRef.current
+                    : null;
+                  const symbolStart = tracked?.symbolStart ?? -1;
+                  if (symbolStart < 0 || symbolStart >= caretOffset) return null;
+                  if (!/[@\uFF20]/u.test(text[symbolStart] ?? '')) return null;
+                  const serverQuery = text.slice(symbolStart + 1, caretOffset);
+                  if (/[\r\n@\uFF20]/u.test(serverQuery)) return null;
+                  return { index: symbolStart, query: serverQuery };
+                })();
+                const singleAt = serverStageTrackedAt ? null : text.match(/[@\uFF20]([^\s@\uFF20]*)$/);
+                if (serverStageTrackedAt || singleAt) {
+                  const query = serverStageTrackedAt ? serverStageTrackedAt.query : singleAt![1];
+                  const atIndex = serverStageTrackedAt
+                    ? serverStageTrackedAt.index
+                    : (singleAt!.index ?? Math.max(0, caretOffset - singleAt![0].length));
                   const charBeforeAt = atIndex > 0 ? text[atIndex - 1] : '';
                   const isEmailAdjacentAt = /[A-Za-z0-9._%+-]/u.test(charBeforeAt);
                   if (query.length > 0 && isEmailAdjacentAt) {

@@ -240,7 +240,7 @@ export function AtPicker({
   // rest of the picker uses. Selecting one inserts its `;;(name)` marker only.
   const { filtered: aliasResults } = useAliases(category === 'aliases' ? query : undefined);
   // FULL servers (daemon hosts) for cross-server collaboration references.
-  const { servers: serverAll, filtered: serverResults } = useCollabServers(category === 'servers' ? query : undefined);
+  const { servers: serverAll, filtered: serverResults, refetch: refetchServers } = useCollabServers(category === 'servers' ? query : undefined);
   // Machine list, filtered by the remembered group (when groups exist) plus the
   // same inline query. Online state is status context only: both online and
   // offline nodes can be referenced for a task that may run after reconnect.
@@ -354,6 +354,11 @@ export function AtPicker({
     selectableIndices: navigationSelectableIndices,
     setActiveIndex: setHighlightIdx,
   });
+
+  useEffect(() => {
+    if (!visible || category !== 'servers') return;
+    void refetchServers().catch(() => undefined);
+  }, [category, refetchServers, visible]);
 
   useEffect(() => {
     if (!visible || category !== 'skills' || !serverId) return;
@@ -532,6 +537,7 @@ export function AtPicker({
       if (category === 'servers') {
         const count = serverResults.length;
         if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(chooserIndexFor('servers')); return; }
+        if (e.key === 'Backspace' && !query) { e.preventDefault(); e.stopPropagation(); setCategory('choose'); setHighlightIdx(chooserIndexFor('servers')); return; }
         if (handleNavigationKey(e)) return;
         if ((e.key === 'Enter' || e.key === 'Tab') && count > 0) {
           e.preventDefault(); e.stopPropagation();
@@ -588,7 +594,7 @@ export function AtPicker({
         }
       }
     },
-    [visible, category, activeNavigationIndex, fileResults, delegateAgents, aliasResults, machineResults, machineAll, machineGroups.length, activeMachineGroup, setMachineGroup, serverResults, filteredSkills, teamRoundsIdx, teamComboOptions, chooserIndexFor, handleNavigationKey, onClose, onSelectFile, onSelectDelegateAgent, onSelectAlias, onSelectMachine, onSelectServer, onSelectSkill, onLaunchTeam],
+    [visible, category, query, activeNavigationIndex, fileResults, delegateAgents, aliasResults, machineResults, machineAll, machineGroups.length, activeMachineGroup, setMachineGroup, serverResults, filteredSkills, teamRoundsIdx, teamComboOptions, chooserIndexFor, handleNavigationKey, onClose, onSelectFile, onSelectDelegateAgent, onSelectAlias, onSelectMachine, onSelectServer, onSelectSkill, onLaunchTeam],
   );
 
   // Keep one capture listener for the lifetime of the open picker. Rebinding a
