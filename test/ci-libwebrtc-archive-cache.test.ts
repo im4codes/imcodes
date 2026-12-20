@@ -262,8 +262,78 @@ describe('CI libwebrtc archive cache and controlled-node upload wiring', () => {
       expect(uploadPath).toContain(required);
     }
 
+    // 3b. Both ci.yml and build-node-exe.yml retry large executable uploads 3 times with backoff,
+    // overwrite: true, identical with: inputs, and fail-closed attempt 3 (no always()).
+    type UploadStep = {
+      id?: string;
+      name?: string;
+      if?: string;
+      'continue-on-error'?: boolean;
+      shell?: string;
+      run?: string;
+      uses?: string;
+      with?: Record<string, unknown>;
+    };
+    const assertUploadRetries = (
+      steps: UploadStep[],
+      label: string,
+      ids: [string, string, string],
+      firstName: string,
+    ) => {
+      const idx1 = steps.findIndex((s) => s.id === ids[0]);
+      expect(idx1, `${label}: missing ${ids[0]}`).toBeGreaterThan(-1);
+      const s1 = steps[idx1]!;
+      const wait2 = steps[idx1 + 1]!;
+      const s2 = steps[idx1 + 2]!;
+      const wait3 = steps[idx1 + 3]!;
+      const s3 = steps[idx1 + 4]!;
+
+      expect(s1.name, `${label}: attempt 1 name`).toBe(firstName);
+      expect(s2.id, `${label}: attempt 2 id`).toBe(ids[1]);
+      expect(s3.id, `${label}: attempt 3 id`).toBe(ids[2]);
+
+      const expectedIf2 = `steps.${ids[0]}.outcome == 'failure'`;
+      const expectedIf3 = `steps.${ids[0]}.outcome == 'failure' && steps.${ids[1]}.outcome == 'failure'`;
+      expect(wait2.if, `${label}: wait2 if`).toBe(expectedIf2);
+      expect(wait2.shell, `${label}: wait2 shell`).toBe('bash');
+      expect(wait2.run, `${label}: wait2 sleep`).toBe('sleep 15');
+      expect(s2.if, `${label}: attempt 2 if`).toBe(expectedIf2);
+
+      expect(wait3.if, `${label}: wait3 if`).toBe(expectedIf3);
+      expect(wait3.shell, `${label}: wait3 shell`).toBe('bash');
+      expect(wait3.run, `${label}: wait3 sleep`).toBe('sleep 30');
+      expect(s3.if, `${label}: attempt 3 if`).toBe(expectedIf3);
+
+      expect(s1['continue-on-error'], `${label}: attempt 1 continue-on-error`).toBe(true);
+      expect(s2['continue-on-error'], `${label}: attempt 2 continue-on-error`).toBe(true);
+      expect(s3['continue-on-error'], `${label}: attempt 3 must fail closed`).toBeUndefined();
+
+      for (const [attempt, step] of [[1, s1], [2, s2], [3, s3]] as const) {
+        expect(step.uses, `${label}: attempt ${attempt} uses`).toBe('actions/upload-artifact@v4');
+        expect(step.with?.overwrite, `${label}: attempt ${attempt} overwrite`).toBe(true);
+        expect(step.with?.['if-no-files-found'], `${label}: attempt ${attempt} if-no-files-found`).toBe('error');
+        expect(step.with?.['retention-days'], `${label}: attempt ${attempt} retention-days`).toBe(30);
+        expect(String(step.if ?? ''), `${label}: attempt ${attempt} must not use always()`).not.toContain('always()');
+      }
+      expect(s2.with, `${label}: attempt 2 with parity`).toEqual(s1.with);
+      expect(s3.with, `${label}: attempt 3 with parity`).toEqual(s1.with);
+    };
+
+    assertUploadRetries(
+      cneSteps as UploadStep[],
+      'ci.yml',
+      ['upload_controlled_node_1', 'upload_controlled_node_2', 'upload_controlled_node_3'],
+      'Upload controlled-node executable',
+    );
+
     // 4. build-node-exe.yml mirrors macOS + Linux cache wiring and Windows retries
     const bneSteps = standalone.jobs[Object.keys(standalone.jobs)[0]!]?.steps ?? [];
+    assertUploadRetries(
+      bneSteps as UploadStep[],
+      'build-node-exe.yml',
+      ['upload_executable_1', 'upload_executable_2', 'upload_executable_3'],
+      'Upload executable artifact',
+    );
     for (const stepName of [
       'Build, sign and notarize the macOS remote-desktop components',
       'Build and test the Linux remote-desktop worker from the SDK',

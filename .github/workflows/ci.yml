@@ -2511,10 +2511,64 @@ jobs:
         # writing the bare SHA keeps the marker byte-identical on every runner.
         run: node -e "require('node:fs').writeFileSync('dist-node-exe/source-commit-${{ matrix.key }}.txt', process.env.GITHUB_SHA)"
       - name: Upload controlled-node executable
+        id: upload_controlled_node_1
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: controlled-node-${{ matrix.key }}
           compression-level: 0
+          overwrite: true
+          path: |
+            dist-node-exe/${{ matrix.artifact }}
+            dist-node-exe/${{ matrix.artifact }}.manifest.json
+            dist-node-exe/desktop-release*.manifest.json
+            dist-node-exe/source-commit-${{ matrix.key }}.txt
+            dist-node-exe/computer-use-helper/**
+            dist-node-exe/*.dmg
+            dist-node-exe/remote-desktop-worker/**
+            dist-node-exe/aidesk-local-ui/**
+            dist-node-exe/daemon-runtime/**
+            dist-node-exe/installers/**
+          if-no-files-found: error
+          retention-days: 30
+      - name: Wait before retrying controlled-node executable upload (attempt 2)
+        if: steps.upload_controlled_node_1.outcome == 'failure'
+        shell: bash
+        run: sleep 15
+      - name: Upload controlled-node executable (retry 2)
+        id: upload_controlled_node_2
+        if: steps.upload_controlled_node_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlled-node-${{ matrix.key }}
+          compression-level: 0
+          overwrite: true
+          path: |
+            dist-node-exe/${{ matrix.artifact }}
+            dist-node-exe/${{ matrix.artifact }}.manifest.json
+            dist-node-exe/desktop-release*.manifest.json
+            dist-node-exe/source-commit-${{ matrix.key }}.txt
+            dist-node-exe/computer-use-helper/**
+            dist-node-exe/*.dmg
+            dist-node-exe/remote-desktop-worker/**
+            dist-node-exe/aidesk-local-ui/**
+            dist-node-exe/daemon-runtime/**
+            dist-node-exe/installers/**
+          if-no-files-found: error
+          retention-days: 30
+      - name: Wait before retrying controlled-node executable upload (attempt 3)
+        if: steps.upload_controlled_node_1.outcome == 'failure' && steps.upload_controlled_node_2.outcome == 'failure'
+        shell: bash
+        run: sleep 30
+      - name: Upload controlled-node executable (retry 3)
+        id: upload_controlled_node_3
+        if: steps.upload_controlled_node_1.outcome == 'failure' && steps.upload_controlled_node_2.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlled-node-${{ matrix.key }}
+          compression-level: 0
+          overwrite: true
           path: |
             dist-node-exe/${{ matrix.artifact }}
             dist-node-exe/${{ matrix.artifact }}.manifest.json

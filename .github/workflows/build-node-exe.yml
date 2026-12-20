@@ -677,9 +677,59 @@ jobs:
             --target win32-x64
           if ($LASTEXITCODE -ne 0) { throw 'Windows desktop release manifest verification failed.' }
       - name: Upload executable artifact
+        id: upload_executable_1
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
+          overwrite: true
+          path: |
+            dist-node-exe/${{ matrix.artifact }}
+            dist-node-exe/${{ matrix.artifact }}.manifest.json
+            dist-node-exe/desktop-release*.manifest.json
+            dist-node-exe/computer-use-helper/**
+            dist-node-exe/*.dmg
+            dist-node-exe/remote-desktop-worker/**
+            dist-node-exe/aidesk-local-ui/**
+            dist-node-exe/daemon-runtime/**
+            dist-node-exe/installers/**
+          if-no-files-found: error
+          retention-days: 30
+      - name: Wait before retrying executable artifact upload (attempt 2)
+        if: steps.upload_executable_1.outcome == 'failure'
+        shell: bash
+        run: sleep 15
+      - name: Upload executable artifact (retry 2)
+        id: upload_executable_2
+        if: steps.upload_executable_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          overwrite: true
+          path: |
+            dist-node-exe/${{ matrix.artifact }}
+            dist-node-exe/${{ matrix.artifact }}.manifest.json
+            dist-node-exe/desktop-release*.manifest.json
+            dist-node-exe/computer-use-helper/**
+            dist-node-exe/*.dmg
+            dist-node-exe/remote-desktop-worker/**
+            dist-node-exe/aidesk-local-ui/**
+            dist-node-exe/daemon-runtime/**
+            dist-node-exe/installers/**
+          if-no-files-found: error
+          retention-days: 30
+      - name: Wait before retrying executable artifact upload (attempt 3)
+        if: steps.upload_executable_1.outcome == 'failure' && steps.upload_executable_2.outcome == 'failure'
+        shell: bash
+        run: sleep 30
+      - name: Upload executable artifact (retry 3)
+        id: upload_executable_3
+        if: steps.upload_executable_1.outcome == 'failure' && steps.upload_executable_2.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          overwrite: true
           path: |
             dist-node-exe/${{ matrix.artifact }}
             dist-node-exe/${{ matrix.artifact }}.manifest.json
