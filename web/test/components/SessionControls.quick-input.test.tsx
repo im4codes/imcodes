@@ -2505,6 +2505,233 @@ describe('mobile composer focus dual-row quick triggers', () => {
     }
   });
 
+  it('preserves trailing text on moved/lost caret, mid-draft typed /model, @@, ;, ^, $, suppresses char-by-char email @, and filters empty-composer clicks for all 5 buttons', async () => {
+    const apiMod = await import('../../src/api.js');
+    const apiFetchMock = vi.mocked(apiMod.apiFetch);
+    const listCloudDocsMock = vi.mocked(apiMod.listCloudDocsApi);
+    apiFetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/agent-skills')) {
+        return Promise.resolve({
+          skills: [{ name: 'review', description: 'Code review', source: 'project' }],
+        });
+      }
+      return Promise.resolve({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    });
+    listCloudDocsMock.mockResolvedValue({
+      docs: [
+        { id: 'cdoc_1', name: 'Spec.md', updatedAt: 200 },
+        { id: 'cdoc_2', name: 'Notes.md', updatedAt: 100 },
+      ],
+    } as any);
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    (window as any).__imcodesTaskPairSnapshot = {
+      serverId: 'srv-round2',
+      authoritative: true,
+      tasks: [
+        { taskId: 'tsk-a', title: 'Fix mobile bar', pair: { status: 'working' } },
+        { taskId: 'tsk-b', title: 'Deploy server', pair: { status: 'working' } },
+      ],
+    };
+    const setDraftAndCaret = (el: HTMLDivElement, text: string, start: number, end = start) => {
+      el.textContent = text;
+      const node = el.firstChild as Text;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+    };
+    const readCaret = (el: HTMLDivElement) => {
+      const sel = window.getSelection()!;
+      const r = sel.getRangeAt(0);
+      const pre = document.createRange();
+      pre.selectNodeContents(el);
+      pre.setEnd(r.startContainer, r.startOffset);
+      return pre.toString().length;
+    };
+    const typeCharByChar = (el: HTMLDivElement, chars: string) => {
+      for (const ch of chars) {
+        const caret = readCaret(el);
+        const current = el.textContent ?? '';
+        const next = `${current.slice(0, caret)}${ch}${current.slice(caret)}`;
+        setDraftAndCaret(el, next, caret + ch.length);
+        fireEvent.input(el, { inputType: 'insertText', data: ch });
+      }
+    };
+    const clickTrigger = (toolbar: Element, key: string) => {
+      const btn = toolbar.querySelector<HTMLButtonElement>(`[data-quick-trigger="${key}"]`)!;
+      fireEvent.click(btn);
+      return btn;
+    };
+    const ws = {
+      connected: true,
+      send: vi.fn(),
+      sendSessionCommand: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    const { container, unmount } = render(
+      <SessionControls
+        ws={ws}
+        connected
+        activeSession={makeSession({ name: 'sess-round2', agentType: 'claude-code-sdk', projectDir: '/repo' })}
+        quickData={withPhrases(['check errors', 'write tests'])}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-round2"
+      />,
+    );
+    try {
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+      const toolbar = container.querySelector('.controls-composer-quick-triggers')!;
+
+      // Load skills once so $re resolves synchronously below.
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      await waitFor(() => expect(document.body.querySelector('.qp-skill-item-btn')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+
+      // P0 #1a: moved caret to end before selecting &sp preserves trailing " After".
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'cloud_doc');
+      await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="cdoc_1"]')).toBeTruthy());
+      typeCharByChar(input, 'sp');
+      await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="cdoc_2"]')).toBeNull());
+      setDraftAndCaret(input, input.textContent ?? '', (input.textContent ?? '').length);
+      document.dispatchEvent(new Event('selectionchange'));
+      fireEvent.mouseDown(container.querySelector('[data-cloud-doc-id="cdoc_1"]')!);
+      expect(input.textContent).toBe('Before [CloudDoc: Spec.md | id=cdoc_1] After');
+
+      // P0 #1b: empty query switch after moving caret away cleans bare & cleanly.
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'cloud_doc');
+      expect(input.textContent).toBe('Before &After');
+      setDraftAndCaret(input, input.textContent ?? '', (input.textContent ?? '').length);
+      document.dispatchEvent(new Event('selectionchange'));
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('Before After %');
+      expect(input.textContent).not.toContain('&');
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('Before After');
+
+      // P0 #1c: lost selection still replaces recorded range cleanly without overwriting draft.
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'cloud_doc');
+      await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="cdoc_1"]')).toBeTruthy());
+      typeCharByChar(input, 'sp');
+      await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="cdoc_2"]')).toBeNull());
+      window.getSelection()?.removeAllRanges();
+      fireEvent.mouseDown(container.querySelector('[data-cloud-doc-id="cdoc_1"]')!);
+      expect(input.textContent).toBe('Before [CloudDoc: Spec.md | id=cdoc_1] After');
+
+      // P0 #2: typed /model two-stage preserves suffix for both "/mo| After" and "/mo|After".
+      setDraftAndCaret(input, '/mo After', 3);
+      fireEvent.input(input);
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('/model After');
+      expect(readCaret(input)).toBe('/model '.length);
+      fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+      expect(input.textContent).toBe('/model opus[1M] After');
+      expect(readCaret(input)).toBe('/model opus[1M] '.length);
+
+      setDraftAndCaret(input, '/moAfter', 3);
+      fireEvent.input(input);
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('/model After');
+      expect(readCaret(input)).toBe('/model '.length);
+      fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+      expect(input.textContent).toBe('/model opus[1M] After');
+      expect(readCaret(input)).toBe('/model opus[1M] '.length);
+
+      // P0 #3a: mid-draft typed @@ removes ONLY the @@ before caret and preserves suffix (including @@tail).
+      setDraftAndCaret(input, 'Before  After @@tail', 7);
+      typeCharByChar(input, '@@');
+      expect(input.textContent).toBe('Before  After @@tail');
+      expect(readCaret(input)).toBe(7);
+
+      // P0 #3b: mid-draft typed ;dep replaces ONLY ;dep and preserves trailing ;tail.
+      setDraftAndCaret(input, 'Before After ;tail', 7);
+      typeCharByChar(input, ';dep');
+      expect(container.querySelector('[data-alias-name="deploy-key"]')).toBeTruthy();
+      fireEvent.mouseDown(container.querySelector('[data-alias-name="deploy-key"]')!);
+      expect(input.textContent).toBe('Before ;;(deploy-key) After ;tail');
+
+      // P0 #3c: mid-draft typed ^off replaces ONLY ^off and preserves trailing ^tail.
+      setDraftAndCaret(input, 'Before After ^tail', 7);
+      typeCharByChar(input, '^off');
+      expect(container.querySelector(`[data-machine-node-id="${CONTROLLED_NODE_ID_MAX}"]`)).toBeTruthy();
+      fireEvent.mouseDown(container.querySelector(`[data-machine-node-id="${CONTROLLED_NODE_ID_MAX}"]`)!);
+      expect(input.textContent).toBe(`Before ^^(${CONTROLLED_NODE_ID_MAX})-(Offline Node) After ^tail`);
+
+      // P0 #3d: mid-draft typed $re replaces ONLY $re and preserves trailing $tail.
+      setDraftAndCaret(input, 'Before After $tail', 7);
+      typeCharByChar(input, '$re');
+      expect(container.querySelector('[data-skill-name="review"]')).toBeTruthy();
+      fireEvent.click(container.querySelector('[data-skill-name="review"]')!);
+      expect(input.textContent).toBe('Before $$(review@project) After $tail');
+
+      // P0 #4a: character-by-character typing email@host.com closes @ picker immediately after '@h'.
+      setDraftAndCaret(input, ' ', 0);
+      input.textContent = '';
+      window.getSelection()?.removeAllRanges();
+      setDraftAndCaret(input, 'x', 1);
+      input.textContent = '';
+      for (const ch of 'email@') {
+        const current = input.textContent ?? '';
+        setDraftAndCaret(input, `${current}${ch}`, current.length + 1);
+        fireEvent.input(input, { inputType: 'insertText', data: ch });
+      }
+      expect(container.querySelector('[data-testid="mock-at-picker"]')).toBeTruthy();
+      for (const ch of 'host.com') {
+        typeCharByChar(input, ch);
+        expect(container.querySelector('[data-testid="mock-at-picker"]'), `after ${ch}`).toBeNull();
+      }
+
+      // P0 #4b: empty-composer button click + char-by-char live filtering for the other 4 buttons.
+      input.textContent = '';
+      window.getSelection()?.removeAllRanges();
+      clickTrigger(toolbar, 'phrase');
+      expect(input.textContent).toBe('#');
+      typeCharByChar(input, 'wr');
+      expect(container.querySelector('[data-quick-phrase="write tests"]')).toBeTruthy();
+      expect(container.querySelector('[data-quick-phrase="check errors"]')).toBeNull();
+      clickTrigger(toolbar, 'phrase');
+
+      input.textContent = '';
+      window.getSelection()?.removeAllRanges();
+      clickTrigger(toolbar, 'cloud_doc');
+      await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="cdoc_1"]')).toBeTruthy());
+      expect(input.textContent).toBe('&');
+      typeCharByChar(input, 'sp');
+      await waitFor(() => {
+        expect(container.querySelector('[data-cloud-doc-id="cdoc_1"]')).toBeTruthy();
+        expect(container.querySelector('[data-cloud-doc-id="cdoc_2"]')).toBeNull();
+      });
+      clickTrigger(toolbar, 'cloud_doc');
+
+      input.textContent = '';
+      window.getSelection()?.removeAllRanges();
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('%');
+      typeCharByChar(input, 'de');
+      expect(container.querySelector('[data-task-pair-id="tsk-b"]')).toBeTruthy();
+      expect(container.querySelector('[data-task-pair-id="tsk-a"]')).toBeNull();
+      clickTrigger(toolbar, 'task_pair');
+
+      input.textContent = '';
+      window.getSelection()?.removeAllRanges();
+      clickTrigger(toolbar, 'command');
+      expect(input.textContent).toBe('/');
+      typeCharByChar(input, 'co');
+      expect(container.querySelector('[data-slash-command="/compact"]')).toBeTruthy();
+      clickTrigger(toolbar, 'command');
+    } finally {
+      apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+      listCloudDocsMock.mockResolvedValue({ docs: [] } as any);
+      unmount();
+    }
+  });
+
   it('gates shell-unsupported triggers and keeps desktop untouched', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     (window as any).__imcodesTaskPairSnapshot = {
