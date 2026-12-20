@@ -7113,6 +7113,15 @@
     "err_webrtc_session_required": "JetKVM ファームウェアには WebRTC セッションが必要です。",
     "err_capture_device_not_found": "V4L2 映像キャプチャデバイスが見つかりません。",
     "err_no_signal": "HDMI 映像信号がありません。ケーブルまたは EDID を確認してください。",
-    "err_hid_unavailable": "この KVM ノードで HID 入力デバイスを利用できません。"
+    "err_hid_unavailable": "この KVM ノードで HID 入力デバイスを利用できません。",
+    "target_os_label": "対象OS",
+    "target_os_auto": "自動",
+    "target_os_auto_detected": "自動 ({{os}})",
+    "target_os_windows": "Windows",
+    "target_os_macos": "macOS",
+    "target_os_linux": "Linux",
+    "target_os_prompt_label": "対象OSを選択",
+    "target_os_prompt_title": "ショートカットを合わせる対象OSを選択：",
+    "target_os_prompt_later": "後で"
   }
 }

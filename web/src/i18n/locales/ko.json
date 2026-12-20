@@ -7113,6 +7113,15 @@
     "err_webrtc_session_required": "JetKVM 펌웨어는 WebRTC 세션이 필요합니다.",
     "err_capture_device_not_found": "V4L2 비디오 캡처 장치를 찾을 수 없습니다.",
     "err_no_signal": "HDMI 비디오 신호가 감지되지 않았습니다. 케이블 또는 EDID를 확인하세요.",
-    "err_hid_unavailable": "이 KVM 노드에서 HID 입력 장치를 사용할 수 없습니다."
+    "err_hid_unavailable": "이 KVM 노드에서 HID 입력 장치를 사용할 수 없습니다.",
+    "target_os_label": "대상 OS",
+    "target_os_auto": "자동",
+    "target_os_auto_detected": "자동 ({{os}})",
+    "target_os_windows": "Windows",
+    "target_os_macos": "macOS",
+    "target_os_linux": "Linux",
+    "target_os_prompt_label": "대상 운영체제 선택",
+    "target_os_prompt_title": "단축키를 맞출 대상 OS를 선택하세요:",
+    "target_os_prompt_later": "나중에"
   }
 }

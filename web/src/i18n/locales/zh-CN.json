@@ -7113,6 +7113,15 @@
     "err_webrtc_session_required": "当前 JetKVM 固件需要建立 WebRTC 会话。",
     "err_capture_device_not_found": "未检测到 V4L2 视频采集卡，请检查插口连接。",
     "err_no_signal": "未检测到 HDMI 视频信号，请检查线缆或 EDID。",
-    "err_hid_unavailable": "当前 KVM 节点的 HID 输入设备不可用。"
+    "err_hid_unavailable": "当前 KVM 节点的 HID 输入设备不可用。",
+    "target_os_label": "目标系统",
+    "target_os_auto": "自动",
+    "target_os_auto_detected": "自动（{{os}}）",
+    "target_os_windows": "Windows",
+    "target_os_macos": "macOS",
+    "target_os_linux": "Linux",
+    "target_os_prompt_label": "选择被控机操作系统",
+    "target_os_prompt_title": "请选择被控机系统以对齐键盘快捷键：",
+    "target_os_prompt_later": "稍后"
   }
 }

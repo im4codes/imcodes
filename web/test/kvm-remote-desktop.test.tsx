@@ -22,7 +22,9 @@ import {
   KVM_MSG,
   KVM_PERFORMANCE_TIER,
   KVM_STREAM_STATE,
+  KVM_TARGET_OS,
   KVM_VIDEO_CODEC,
+  validateKvmOutboundMessage,
 } from '@shared/kvm.js';
 import {
   KvmRemoteDesktopClient,
@@ -100,8 +102,9 @@ afterAll(() => {
 });
 
 const i18nMock = vi.hoisted(() => ({
-  t: (key: string, opts?: Record<string, unknown>) => {
+  t: (key: string, opts?: Record<string, unknown> | string) => {
     if (!opts) return key;
+    if (typeof opts === 'string') return `${key}:${opts}`;
     if ('defaultValue' in opts && opts.defaultValue !== undefined) {
       return `${key}:${String(opts.defaultValue)}`;
     }
@@ -3067,5 +3070,331 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = origEVC;
       (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origBitmap;
     }
+  });
+});
+
+describe('AIKVM target OS detection and system-aligned keyboard mapping', () => {
+  it('validates targetOs in shared protocol, propagates from kvm.state, persists across partial updates, and resets on close', async () => {
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.IDLE,
+      capabilities: [KVM_CAPABILITY.AIKVM],
+      targetOs: KVM_TARGET_OS.MACOS,
+    }).ok).toBe(true);
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.IDLE,
+      capabilities: [KVM_CAPABILITY.AIKVM],
+      targetOs: 'plan9',
+    }).ok).toBe(false);
+
+    let sock: FakeWebSocket | null = null;
+    const client = new KvmRemoteDesktopClient({
+      serverId: 'srv-kvm-os',
+      fetchTicket: async () => 'tok',
+      createSocket: (url) => {
+        sock = new FakeWebSocket(url);
+        return sock as unknown as WebSocket;
+      },
+    });
+    expect(client.current().targetOs).toBeNull();
+    client.start();
+    await waitFor(() => expect(sock).not.toBeNull());
+    sock!.triggerOpen();
+
+    sock!.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.IDLE,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.HID],
+      targetOs: KVM_TARGET_OS.WINDOWS,
+    });
+    expect(client.current().targetOs).toBe(KVM_TARGET_OS.WINDOWS);
+
+    // Partial update omitting targetOs preserves the last known good value.
+    sock!.triggerJson({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.HID],
+      fps: 15,
+    });
+    expect(client.current().targetOs).toBe(KVM_TARGET_OS.WINDOWS);
+
+    // Disconnect clears stale targetOs.
+    sock!.close();
+    expect(client.current().targetOs).toBeNull();
+    client.dispose();
+  });
+
+  it('maps macOS controller shortcuts to Windows target by default, keeps Command on macOS target, and releases modifiers cleanly', async () => {
+    const origPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    localStorage.clear();
+
+    try {
+      const makeSnapshot = (targetOs: 'windows' | 'macos' | 'linux' | null): KvmSnapshot => ({
+        connectionState: 'connected',
+        streamState: KVM_STREAM_STATE.STREAMING,
+        backend: KVM_BACKEND.V4L2_HID,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+        hasLiveCapabilities: true,
+        requestedCodec: KVM_VIDEO_CODEC.MJPEG,
+        activeCodec: KVM_VIDEO_CODEC.MJPEG,
+        targetOs,
+        width: 1280,
+        height: 720,
+        fps: 15,
+        measuredFps: 15,
+        bitrateBps: 500_000,
+        bytesSent: 0,
+        bytesReceived: 1_000,
+        totalBytes: 1_000,
+        droppedFrames: 0,
+        rttMs: 10,
+        connectedAt: Date.now(),
+        firstFramePresented: true,
+        codecFallbackReason: null,
+        error: null,
+        message: null,
+        reconnectAttempt: 0,
+        reconnectCount: 0,
+      });
+
+      let currentSnap = makeSnapshot(KVM_TARGET_OS.WINDOWS);
+      const sendKey = vi.fn().mockReturnValue(true);
+      const sendKeyCombo = vi.fn().mockReturnValue(true);
+      const sendTypeText = vi.fn().mockReturnValue(true);
+      const sendReleaseAll = vi.fn().mockReturnValue(true);
+      const tapChords = vi.fn((chords: readonly (readonly { code: string; key: string }[])[]) => {
+        for (const chord of chords) {
+          const codes = chord.map((k) => k.code);
+          if (codes.length === 1) sendKey(codes[0], KVM_INPUT_STATE.CLICK);
+          else sendKeyCombo(codes);
+        }
+        return true;
+      });
+      const mockClient = {
+        current: () => currentSnap,
+        start: vi.fn(),
+        dispose: vi.fn(),
+        attachCanvas: vi.fn(),
+        reconnect: vi.fn(),
+        setRequestedCodec: vi.fn(),
+        sendMouseMoveAbs: vi.fn(),
+        sendMouseButton: vi.fn(),
+        sendMouseWheel: vi.fn(),
+        sendKey,
+        sendKeyCombo,
+        tapChords,
+        sendTypeText,
+        sendReleaseAll,
+        sendMsdAction: vi.fn(),
+        sendAtxAction: vi.fn(),
+      } as unknown as KvmRemoteDesktopClient;
+
+      let emitSnapshot: ((snap: KvmSnapshot) => void) | undefined;
+      const { getByTestId, unmount } = render(
+        h(KvmRemoteDesktopView, {
+          machine: makeKvmMachine({ serverId: 'srv-kvm-keys' }),
+          standalone: true,
+          clientFactory: (deps) => {
+            emitSnapshot = deps.onSnapshot;
+            deps.onSnapshot?.(currentSnap);
+            return mockClient;
+          },
+        }),
+      );
+
+      const stage = document.querySelector('.remote-desktop-stage') as HTMLElement;
+      expect(stage.getAttribute('data-target-platform')).toBe(KVM_TARGET_OS.WINDOWS);
+
+      // Detected targetOs suppresses the undetected prompt and labels Auto with detected OS.
+      expect(document.querySelector('[data-testid="kvm-target-os-prompt"]')).toBeNull();
+      expect(getByTestId('kvm-target-os-selector').textContent).toContain('kvm.target_os_auto_detected');
+
+      // Cmd+C on Windows target translates MetaLeft -> ControlLeft and releases cleanly.
+      fireEvent.keyDown(stage, { code: 'MetaLeft', key: 'Meta', metaKey: true });
+      fireEvent.keyDown(stage, { code: 'KeyC', key: 'c', metaKey: true });
+      fireEvent.keyUp(stage, { code: 'KeyC', key: 'c', metaKey: true });
+      fireEvent.keyUp(stage, { code: 'MetaLeft', key: 'Meta', metaKey: false });
+      expect(sendKey).toHaveBeenCalledWith('ControlLeft', KVM_INPUT_STATE.PRESSED);
+      expect(sendKey).toHaveBeenCalledWith('KeyC', KVM_INPUT_STATE.PRESSED);
+      expect(sendKey).toHaveBeenCalledWith('KeyC', KVM_INPUT_STATE.RELEASED);
+      expect(sendKey).toHaveBeenCalledWith('ControlLeft', KVM_INPUT_STATE.RELEASED);
+
+      // Cmd+Left releases held ControlLeft before tapping Home.
+      sendKey.mockClear();
+      sendKeyCombo.mockClear();
+      tapChords.mockClear();
+      fireEvent.keyDown(stage, { code: 'MetaLeft', key: 'Meta', metaKey: true });
+      fireEvent.keyDown(stage, { code: 'ArrowLeft', key: 'ArrowLeft', metaKey: true });
+      fireEvent.keyUp(stage, { code: 'ArrowLeft', key: 'ArrowLeft', metaKey: true });
+      fireEvent.keyUp(stage, { code: 'MetaLeft', key: 'Meta', metaKey: false });
+      expect(sendKey).toHaveBeenCalledWith('ControlLeft', KVM_INPUT_STATE.PRESSED);
+      expect(sendKey).toHaveBeenCalledWith('ControlLeft', KVM_INPUT_STATE.RELEASED);
+      expect(tapChords).toHaveBeenCalledWith([[{ code: 'Home', key: 'Home' }]]);
+
+      // Cmd+Shift+Z on Windows target releases held modifiers and taps Ctrl+Y.
+      sendKey.mockClear();
+      sendKeyCombo.mockClear();
+      tapChords.mockClear();
+      fireEvent.keyDown(stage, { code: 'MetaLeft', key: 'Meta', metaKey: true });
+      fireEvent.keyDown(stage, { code: 'ShiftLeft', key: 'Shift', metaKey: true, shiftKey: true });
+      fireEvent.keyDown(stage, { code: 'KeyZ', key: 'z', metaKey: true, shiftKey: true });
+      expect(sendKey).toHaveBeenCalledWith('ControlLeft', KVM_INPUT_STATE.RELEASED);
+      expect(sendKey).toHaveBeenCalledWith('ShiftLeft', KVM_INPUT_STATE.RELEASED);
+      expect(sendKeyCombo).toHaveBeenCalledWith(['ControlLeft', 'KeyY']);
+
+      // Direct KeyC with metaKey=true synthesizes ControlLeft; blur releases all to prevent stuck Ctrl.
+      sendKey.mockClear();
+      sendReleaseAll.mockClear();
+      stage.focus();
+      fireEvent.keyDown(stage, { code: 'KeyC', key: 'c', metaKey: true });
+      expect(sendKey).toHaveBeenCalledWith('ControlLeft', KVM_INPUT_STATE.PRESSED);
+      expect(sendKey).toHaveBeenCalledWith('KeyC', KVM_INPUT_STATE.PRESSED);
+      stage.blur();
+      expect(sendReleaseAll).toHaveBeenCalled();
+
+      // Window blur also releases any held synthetic modifier.
+      sendKey.mockClear();
+      sendReleaseAll.mockClear();
+      fireEvent.keyDown(stage, { code: 'KeyA', key: 'a', metaKey: true });
+      expect(sendKey).toHaveBeenCalledWith('ControlLeft', KVM_INPUT_STATE.PRESSED);
+      window.dispatchEvent(new Event('blur'));
+      expect(sendReleaseAll).toHaveBeenCalled();
+
+      // Cmd+V releases synthetic modifier and lets browser onPaste deliver clipboard without double-pasting.
+      sendKey.mockClear();
+      sendTypeText.mockClear();
+      fireEvent.keyDown(stage, { code: 'MetaLeft', key: 'Meta', metaKey: true });
+      fireEvent.keyDown(stage, { code: 'KeyV', key: 'v', metaKey: true });
+      fireEvent.keyUp(stage, { code: 'KeyV', key: 'v', metaKey: true });
+      fireEvent.paste(stage, { clipboardData: { getData: () => 'hello kvm' } });
+      expect(sendKey).not.toHaveBeenCalledWith('KeyV', KVM_INPUT_STATE.PRESSED);
+      expect(sendKey).not.toHaveBeenCalledWith('KeyV', KVM_INPUT_STATE.RELEASED);
+      expect(sendKey).toHaveBeenCalledWith('ControlLeft', KVM_INPUT_STATE.RELEASED);
+      expect(sendTypeText).toHaveBeenCalledWith('hello kvm');
+
+      // Manual override to macOS keeps MetaLeft as MetaLeft and skips Windows ArrowLeft translation.
+      const selectorButtons = getByTestId('kvm-target-os-selector').querySelectorAll('button');
+      fireEvent.click(selectorButtons[2]!); // macOS button
+      expect(stage.getAttribute('data-target-platform')).toBe(KVM_TARGET_OS.MACOS);
+      expect(localStorage.getItem('imcodes:kvm-target-os:srv-kvm-keys')).toBe(KVM_TARGET_OS.MACOS);
+
+      sendKey.mockClear();
+      tapChords.mockClear();
+      fireEvent.keyDown(stage, { code: 'MetaLeft', key: 'Meta', metaKey: true });
+      fireEvent.keyDown(stage, { code: 'ArrowLeft', key: 'ArrowLeft', metaKey: true });
+      expect(sendKey).toHaveBeenCalledWith('MetaLeft', KVM_INPUT_STATE.PRESSED);
+      expect(sendKey).toHaveBeenCalledWith('ArrowLeft', KVM_INPUT_STATE.PRESSED);
+      expect(tapChords).not.toHaveBeenCalled();
+
+      // MobileComputerKeyboard reflects effectiveTargetPlatform (macOS uses Option / ⌘ modifier caps).
+      const kbTrigger = document.querySelector('.remote-desktop-keyboard-trigger') as HTMLButtonElement;
+      fireEvent.click(kbTrigger);
+      await waitFor(() => expect(document.querySelector('.remote-desktop-mobile-keyboard')).toBeTruthy());
+      const keysTab = Array.from(document.querySelectorAll('.remote-desktop-mobile-keyboard button'))
+        .find((b) => b.getAttribute('aria-pressed') !== null || b.textContent?.includes('keys'));
+      if (keysTab) fireEvent.click(keysTab);
+      expect(document.querySelector('.remote-desktop-mobile-keyboard')?.textContent).toContain('⌘');
+
+      // Even if bridge reports linux while manual override is macOS, explicit override wins.
+      currentSnap = makeSnapshot(KVM_TARGET_OS.LINUX);
+      emitSnapshot?.(currentSnap);
+      await waitFor(() => expect(stage.getAttribute('data-target-platform')).toBe(KVM_TARGET_OS.MACOS));
+      unmount();
+    } finally {
+      if (origPlatform) Object.defineProperty(navigator, 'platform', origPlatform);
+      localStorage.clear();
+    }
+  });
+
+  it('prompts for target OS when undetected and unset, persists choice in localStorage, and does not re-prompt on remount', async () => {
+    localStorage.clear();
+    const undetectedSnap: KvmSnapshot = {
+      connectionState: 'connected',
+      streamState: KVM_STREAM_STATE.STREAMING,
+      backend: KVM_BACKEND.V4L2_HID,
+      capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+      hasLiveCapabilities: true,
+      requestedCodec: KVM_VIDEO_CODEC.MJPEG,
+      activeCodec: KVM_VIDEO_CODEC.MJPEG,
+      targetOs: null,
+      width: 1280,
+      height: 720,
+      fps: 15,
+      measuredFps: 15,
+      bitrateBps: 500_000,
+      bytesSent: 0,
+      bytesReceived: 1_000,
+      totalBytes: 1_000,
+      droppedFrames: 0,
+      rttMs: 10,
+      connectedAt: Date.now(),
+      firstFramePresented: true,
+      codecFallbackReason: null,
+      error: null,
+      message: null,
+      reconnectAttempt: 0,
+      reconnectCount: 0,
+    };
+    const mockClient = {
+      current: () => undetectedSnap,
+      start: vi.fn(),
+      dispose: vi.fn(),
+      attachCanvas: vi.fn(),
+      reconnect: vi.fn(),
+      setRequestedCodec: vi.fn(),
+      sendMouseMoveAbs: vi.fn(),
+      sendMouseButton: vi.fn(),
+      sendMouseWheel: vi.fn(),
+      sendKey: vi.fn().mockReturnValue(true),
+      sendKeyCombo: vi.fn().mockReturnValue(true),
+      sendTypeText: vi.fn().mockReturnValue(true),
+      sendReleaseAll: vi.fn().mockReturnValue(true),
+      sendMsdAction: vi.fn(),
+      sendAtxAction: vi.fn(),
+    } as unknown as KvmRemoteDesktopClient;
+
+    const first = render(
+      h(KvmRemoteDesktopView, {
+        machine: makeKvmMachine({ serverId: 'srv-kvm-prompt' }),
+        standalone: true,
+        clientFactory: (deps) => {
+          deps.onSnapshot?.(undetectedSnap);
+          return mockClient;
+        },
+      }),
+    );
+
+    const prompt = first.getByTestId('kvm-target-os-prompt');
+    expect(prompt.style.position).toBe('absolute');
+    // Defaults to PC-compatible windows before user selects.
+    const stage1 = first.container.querySelector('.remote-desktop-stage') as HTMLElement;
+    expect(stage1.getAttribute('data-target-platform')).toBe(KVM_TARGET_OS.WINDOWS);
+
+    // Choose Linux in the lightweight floating prompt -> persists & dismisses.
+    const linuxBtn = prompt.querySelectorAll('button')[2]!;
+    fireEvent.click(linuxBtn);
+    expect(localStorage.getItem('imcodes:kvm-target-os:srv-kvm-prompt')).toBe(KVM_TARGET_OS.LINUX);
+    expect(first.queryByTestId('kvm-target-os-prompt')).toBeNull();
+    expect(stage1.getAttribute('data-target-platform')).toBe(KVM_TARGET_OS.LINUX);
+    first.unmount();
+
+    // Remount reads persisted localStorage value and does NOT prompt again.
+    const second = render(
+      h(KvmRemoteDesktopView, {
+        machine: makeKvmMachine({ serverId: 'srv-kvm-prompt' }),
+        standalone: true,
+        clientFactory: (deps) => {
+          deps.onSnapshot?.(undetectedSnap);
+          return mockClient;
+        },
+      }),
+    );
+    expect(second.queryByTestId('kvm-target-os-prompt')).toBeNull();
+    const stage2 = second.container.querySelector('.remote-desktop-stage') as HTMLElement;
+    expect(stage2.getAttribute('data-target-platform')).toBe(KVM_TARGET_OS.LINUX);
+    second.unmount();
+    localStorage.clear();
   });
 });

@@ -181,6 +181,20 @@ export const KVM_PERFORMANCE_TIERS = [
   KVM_PERFORMANCE_TIER.STANDARD,
 ] as const;
 
+export const KVM_TARGET_OS = {
+  WINDOWS: 'windows',
+  MACOS: 'macos',
+  LINUX: 'linux',
+} as const;
+
+export type KvmTargetOs = typeof KVM_TARGET_OS[keyof typeof KVM_TARGET_OS];
+
+export const KVM_TARGET_OS_VALUES = [
+  KVM_TARGET_OS.WINDOWS,
+  KVM_TARGET_OS.MACOS,
+  KVM_TARGET_OS.LINUX,
+] as const;
+
 export const KVM_HID_EVENT = {
   MOUSE_MOVE_ABS: 'mouse_move_abs',
   MOUSE_MOVE: 'mouse_move',
@@ -463,6 +477,7 @@ export interface KvmStateMessage {
   codec?: KvmVideoCodec;
   encoder?: KvmEncoderBackend;
   performanceTier?: KvmPerformanceTier;
+  targetOs?: KvmTargetOs;
   diagnostics?: KvmDiagnostics;
   error?: KvmErrorCode;
   message?: string;
@@ -592,6 +607,7 @@ const VALID_VIDEO_CODECS = new Set<string>(KVM_VIDEO_CODECS);
 const VALID_FRAME_MIME_TYPES = new Set<string>(KVM_FRAME_MIME_TYPES);
 const VALID_ENCODER_BACKENDS = new Set<string>(KVM_ENCODER_BACKENDS);
 const VALID_PERFORMANCE_TIERS = new Set<string>(KVM_PERFORMANCE_TIERS);
+const VALID_TARGET_OS = new Set<string>(KVM_TARGET_OS_VALUES);
 const VALID_STREAM_STATES = new Set<string>(Object.values(KVM_STREAM_STATE));
 const VALID_ERRORS = new Set<string>(Object.values(KVM_ERROR));
 const VALID_DIAG_STATUSES = new Set<string>(Object.values(KVM_DIAG_STATUS));
@@ -706,6 +722,10 @@ export function isKvmEncoderBackend(value: unknown): value is KvmEncoderBackend 
 
 export function isKvmPerformanceTier(value: unknown): value is KvmPerformanceTier {
   return typeof value === 'string' && VALID_PERFORMANCE_TIERS.has(value);
+}
+
+export function isKvmTargetOs(value: unknown): value is KvmTargetOs {
+  return typeof value === 'string' && VALID_TARGET_OS.has(value);
 }
 
 /**
@@ -1098,6 +1118,9 @@ export function validateKvmOutboundMessage(
       if (raw.performanceTier !== undefined && !isKvmPerformanceTier(raw.performanceTier)) {
         return { ok: false, error: 'invalid_performanceTier' };
       }
+      if (raw.targetOs !== undefined && !isKvmTargetOs(raw.targetOs)) {
+        return { ok: false, error: 'invalid_targetOs' };
+      }
       let diagnostics: KvmDiagnostics | undefined;
       if (raw.diagnostics !== undefined) {
         const diagCheck = validateKvmDiagnostics(raw.diagnostics);
@@ -1128,6 +1151,7 @@ export function validateKvmOutboundMessage(
           ...(raw.codec !== undefined ? { codec: raw.codec } : {}),
           ...(raw.encoder !== undefined ? { encoder: raw.encoder } : {}),
           ...(raw.performanceTier !== undefined ? { performanceTier: raw.performanceTier } : {}),
+          ...(raw.targetOs !== undefined ? { targetOs: raw.targetOs } : {}),
           ...(diagnostics !== undefined ? { diagnostics } : {}),
           ...(raw.error !== undefined ? { error: raw.error as KvmErrorCode } : {}),
           ...(raw.message !== undefined ? { message: raw.message } : {}),

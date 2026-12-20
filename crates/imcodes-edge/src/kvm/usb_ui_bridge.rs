@@ -1,6 +1,8 @@
 #[cfg(not(target_os = "linux"))]
 use super::KVM_ERROR_KVM_UNAVAILABLE;
-use super::{KvmError, KVM_ERROR_TIMEOUT};
+use super::{
+    KvmError, KVM_ERROR_TIMEOUT, KVM_TARGET_OS_LINUX, KVM_TARGET_OS_MACOS, KVM_TARGET_OS_WINDOWS,
+};
 use imcodes_aikvm_bridge::protocol::{
     clamp_tree_limits, decode_frame, encode_frame, extract_foreground_context, normalize_scope,
     validate_type_text, BridgeRequest, BridgeResponse, LineFrameDecoder, TreeLimits,
@@ -21,6 +23,18 @@ pub const KVM_ERROR_UI_BRIDGE_CANCELLED: &str = "cancelled";
 
 const NEGATIVE_PROBE_CACHE_TTL: Duration = Duration::from_secs(3);
 const POSITIVE_PING_CACHE_TTL: Duration = Duration::from_secs(5);
+const TARGET_OS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Normalizes a raw target OS string reported by `imcodes-aikvm-bridge` into the
+/// canonical KVM wire identifier (`"windows" | "macos" | "linux"`).
+pub fn normalize_target_os(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win32" | "win" => Some(KVM_TARGET_OS_WINDOWS),
+        "macos" | "darwin" | "osx" => Some(KVM_TARGET_OS_MACOS),
+        "linux" => Some(KVM_TARGET_OS_LINUX),
+        _ => None,
+    }
+}
 /// Invalidates any half-written JSON frame (including a complete `{...}` missing only `\n`)
 /// and terminates the line so the next NDJSON request starts cleanly at column 0.
 pub(crate) const FRAME_RESYNC_BYTES: &[u8] = b"!\n";
@@ -626,6 +640,7 @@ struct CachedPing {
     connected_at: Instant,
     connected: bool,
     ui_access: bool,
+    target_os: Option<(Instant, &'static str)>,
     /// Separate freshness for ping-advertised `type_text` capability so `get_ui_tree`
     /// never marks an unprobed bridge as unsupported or extends a stale negative entry.
     type_text_cap: Option<(Instant, bool)>,
@@ -675,13 +690,30 @@ impl UsbUiBridgeClient {
         format!("{prefix}-{seq}")
     }
 
-    fn record_ping_cache(&self, connected: bool, ui_access: bool, supports_type_text: bool) {
+    fn record_ping_cache(
+        &self,
+        connected: bool,
+        ui_access: bool,
+        supports_type_text: bool,
+        target_os: Option<&'static str>,
+    ) {
         let now = Instant::now();
         if let Ok(mut g) = self.ping_cache.write() {
+            let next_target_os = if connected {
+                target_os.map(|os| (now, os)).or_else(|| {
+                    g.as_ref()
+                        .filter(|e| e.connected)
+                        .and_then(|e| e.target_os)
+                        .filter(|(os_at, _)| os_at.elapsed() <= TARGET_OS_CACHE_TTL)
+                })
+            } else {
+                None
+            };
             *g = Some(CachedPing {
                 connected_at: now,
                 connected,
                 ui_access,
+                target_os: next_target_os,
                 type_text_cap: if connected {
                     Some((now, supports_type_text))
                 } else {
@@ -698,10 +730,15 @@ impl UsbUiBridgeClient {
                 e.type_text_cap
                     .filter(|(cap_at, _)| cap_at.elapsed() <= POSITIVE_PING_CACHE_TTL)
             });
+            let prev_os = g.as_ref().and_then(|e| {
+                e.target_os
+                    .filter(|(os_at, _)| os_at.elapsed() <= TARGET_OS_CACHE_TTL)
+            });
             *g = Some(CachedPing {
                 connected_at: now,
                 connected: true,
                 ui_access,
+                target_os: prev_os,
                 type_text_cap: prev_cap,
             });
         }
@@ -711,12 +748,53 @@ impl UsbUiBridgeClient {
         let now = Instant::now();
         if let Ok(mut g) = self.ping_cache.write() {
             let ui_access = g.as_ref().map(|e| e.ui_access).unwrap_or(false);
+            let prev_os = g.as_ref().and_then(|e| {
+                e.target_os
+                    .filter(|(os_at, _)| os_at.elapsed() <= TARGET_OS_CACHE_TTL)
+            });
             *g = Some(CachedPing {
                 connected_at: now,
                 connected: true,
                 ui_access,
+                target_os: prev_os,
                 type_text_cap: Some((now, false)),
             });
+        }
+    }
+
+    /// Returns the last cached canonical target OS (`"windows" | "macos" | "linux"`), if still fresh.
+    pub fn cached_target_os(&self) -> Option<&'static str> {
+        let g = self.ping_cache.read().ok()?;
+        let entry = g.as_ref()?;
+        if !entry.connected {
+            return None;
+        }
+        let (os_at, os) = entry.target_os?;
+        if os_at.elapsed() <= TARGET_OS_CACHE_TTL {
+            Some(os)
+        } else {
+            None
+        }
+    }
+
+    /// Best-effort bounded target OS probe used asynchronously when a KVM session opens.
+    /// Returns immediately without stalling when the serial device is absent or recently unreachable.
+    pub async fn probe_target_os(&self, timeout: Duration) -> Option<&'static str> {
+        if let Some(os) = self.cached_target_os() {
+            return Some(os);
+        }
+        if let Some((false, _)) = self.cached_connected() {
+            return None;
+        }
+        if let Some(lt) = &self.linux_transport {
+            if !cfg!(target_os = "linux") || !lt.resolve_dev_path().exists() {
+                return None;
+            }
+        }
+        let bounded = timeout.min(Duration::from_millis(250));
+        match self.ping(bounded).await {
+            Ok(resp) if resp.ok => resp.os.as_deref().and_then(normalize_target_os),
+            _ => None,
         }
     }
 
@@ -784,8 +862,9 @@ impl UsbUiBridgeClient {
                 true,
                 r.ui_access.unwrap_or(false),
                 r.has_capability(CAP_TYPE_TEXT),
+                r.os.as_deref().and_then(normalize_target_os),
             ),
-            _ => self.record_ping_cache(false, false, false),
+            _ => self.record_ping_cache(false, false, false, None),
         }
         resp
     }
@@ -847,7 +926,7 @@ impl UsbUiBridgeClient {
 
         match res {
             Ok(resp) if resp.ok => {
-                self.record_ping_cache(true, resp.ui_access.unwrap_or(false), true);
+                self.record_ping_cache(true, resp.ui_access.unwrap_or(false), true, None);
                 Ok(resp)
             }
             Ok(resp) => {
@@ -881,7 +960,7 @@ impl UsbUiBridgeClient {
             )),
             Err(err) if err.code == ERR_PARTIAL_DELIVERY => Err(err),
             Err(err) => {
-                self.record_ping_cache(false, false, false);
+                self.record_ping_cache(false, false, false, None);
                 Err(err)
             }
         }
@@ -939,7 +1018,7 @@ impl UsbUiBridgeClient {
                 ))
             }
             Err(err) => {
-                self.record_ping_cache(false, false, false);
+                self.record_ping_cache(false, false, false, None);
                 Err(err)
             }
         }
@@ -1326,5 +1405,72 @@ mod tests {
         assert_eq!(*provider.typed.lock().unwrap(), vec!["NEW".to_string(), "NEW2".to_string()]);
         assert_eq!(replies2.len(), 1);
         assert_eq!(replies2[0].id, "type-new2");
+    }
+
+    #[test]
+    fn normalize_target_os_maps_known_aliases_and_rejects_unknown() {
+        assert_eq!(normalize_target_os("windows"), Some(KVM_TARGET_OS_WINDOWS));
+        assert_eq!(normalize_target_os("  Win32 "), Some(KVM_TARGET_OS_WINDOWS));
+        assert_eq!(normalize_target_os("win"), Some(KVM_TARGET_OS_WINDOWS));
+        assert_eq!(normalize_target_os("macos"), Some(KVM_TARGET_OS_MACOS));
+        assert_eq!(normalize_target_os("Darwin"), Some(KVM_TARGET_OS_MACOS));
+        assert_eq!(normalize_target_os("OSX"), Some(KVM_TARGET_OS_MACOS));
+        assert_eq!(normalize_target_os("linux"), Some(KVM_TARGET_OS_LINUX));
+        assert_eq!(normalize_target_os("LINUX"), Some(KVM_TARGET_OS_LINUX));
+        assert_eq!(normalize_target_os("freebsd"), None);
+        assert_eq!(normalize_target_os(""), None);
+    }
+
+    #[tokio::test]
+    async fn cached_target_os_tracks_ping_preserves_across_tree_and_clears_on_disconnect() {
+        let sample_tree = || {
+            BridgeResponse::ok_tree(
+                "tree-2".into(),
+                true,
+                Some("Finder".into()),
+                None,
+                Some(42),
+                UiNode {
+                    role: "window".into(),
+                    name: "Finder".into(),
+                    class_name: String::new(),
+                    automation_id: String::new(),
+                    pid: Some(42),
+                    enabled: true,
+                    focused: true,
+                    offscreen: false,
+                    bounds: None,
+                    children: vec![],
+                },
+                TreeLimits::default(),
+                false,
+            )
+        };
+        let tx = Arc::new(MockTransport::with_replies(vec![
+            Ok(BridgeResponse::ok_ping("ping-1".into(), "darwin", true, false)),
+            Ok(sample_tree()),
+            Err(KvmError::new(KVM_ERROR_UI_BRIDGE_UNAVAILABLE, "disconnected")),
+        ]));
+        let client = UsbUiBridgeClient::from_transport(Arc::clone(&tx) as Arc<dyn SerialBridgeTransport>);
+
+        assert_eq!(client.cached_target_os(), None);
+        assert_eq!(
+            client.probe_target_os(Duration::from_millis(250)).await,
+            Some(KVM_TARGET_OS_MACOS)
+        );
+        // Second call uses cache without sending another ping.
+        assert_eq!(
+            client.probe_target_os(Duration::from_millis(250)).await,
+            Some(KVM_TARGET_OS_MACOS)
+        );
+        assert_eq!(tx.captured.lock().unwrap().len(), 1);
+
+        // Tree query keeps cached target OS intact.
+        assert!(client.get_ui_tree(&Map::new(), Duration::from_secs(1)).await.is_ok());
+        assert_eq!(client.cached_target_os(), Some(KVM_TARGET_OS_MACOS));
+
+        // Disconnect clears cached target OS immediately.
+        assert!(client.get_ui_tree(&Map::new(), Duration::from_secs(1)).await.is_err());
+        assert_eq!(client.cached_target_os(), None);
     }
 }

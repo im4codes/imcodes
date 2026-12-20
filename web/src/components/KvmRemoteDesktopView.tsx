@@ -10,12 +10,14 @@ import {
   KVM_MSD_ACTION,
   KVM_PERFORMANCE_TIER,
   KVM_STREAM_STATE,
+  KVM_TARGET_OS,
   KVM_VIDEO_CODEC,
   type KvmDiagHint,
   type KvmDiagStatus,
   type KvmErrorCode,
   type KvmMouseButton,
   type KvmSubsystemDiagnostic,
+  type KvmTargetOs,
 } from '@shared/kvm.js';
 import { mapRemoteDesktopVideoPoint } from '@shared/remote-desktop.js';
 import { addTrafficBytes, formatRemoteDesktopBytes } from '@shared/remote-desktop-traffic.js';
@@ -25,9 +27,12 @@ import {
   formatKvmBitrate,
   isWebCodecsH264Supported,
   loadKvmCodecPreference,
+  loadKvmTargetOsPreference,
   saveKvmCodecPreference,
+  saveKvmTargetOsPreference,
   type KvmClientDeps,
   type KvmSnapshot,
+  type KvmTargetOsPreference,
 } from '../kvm-remote-desktop-client.js';
 import { resolveAikvmCapabilities } from '../remote-desktop-profile.js';
 import {
@@ -46,7 +51,7 @@ import {
   loadRemoteDesktopZoomPreference,
   saveRemoteDesktopZoomPreference,
 } from '../remote-desktop-zoom-preference.js';
-import { isPointOverRemoteDesktopOverlay } from '../remote-desktop-pointer-overlay.js';
+import { REMOTE_DESKTOP_POINTER_OVERLAY_CLASS, isPointOverRemoteDesktopOverlay } from '../remote-desktop-pointer-overlay.js';
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { useFullscreen } from '../hooks/useFullscreen.js';
 import { resolveExplicitTargetAccountScope } from '../api.js';
@@ -72,7 +77,15 @@ import {
   type MobileKeyboardTab,
 } from './MobileComputerKeyboard.js';
 import { QuickInputPanel } from './QuickInputPanel.js';
-import type { RemoteDesktopChordKey } from '../remote-desktop-keyboard.js';
+import {
+  mapRemoteDesktopKeyboardEvent,
+  readControllerPlatform,
+  remoteDesktopCommandBridge,
+  remoteDesktopModifierKind,
+  translateRemoteDesktopShortcut,
+  type RemoteDesktopChordKey,
+  type RemoteDesktopTargetPlatform,
+} from '../remote-desktop-keyboard.js';
 
 export {
   parseKvmAtxState,
@@ -125,12 +138,17 @@ export function KvmRemoteDesktopView({
   const [userSelectedCodec, setUserSelectedCodec] = useState<KvmSnapshot['requestedCodec']>(
     () => loadKvmCodecPreference(machine.serverId) ?? KVM_VIDEO_CODEC.H264,
   );
+  const [targetOsPref, setTargetOsPref] = useState<KvmTargetOsPreference>(
+    () => loadKvmTargetOsPreference(machine.serverId),
+  );
+  const [targetOsPromptDismissed, setTargetOsPromptDismissed] = useState(false);
   const [snapshot, setSnapshot] = useState<KvmSnapshot>(() => ({
     connectionState: 'connecting',
     streamState: KVM_STREAM_STATE.IDLE,
     capabilities: (machine.capabilities ?? []).filter((c): c is typeof c & string => typeof c === 'string') as never[],
     hasLiveCapabilities: false,
     requestedCodec: loadKvmCodecPreference(machine.serverId) ?? KVM_VIDEO_CODEC.H264,
+    targetOs: null,
     width: 0,
     height: 0,
     fps: 0,
@@ -197,6 +215,39 @@ export function KvmRemoteDesktopView({
   const ringDragRef = useRef<{ pointerId: number; startX: number; startY: number; moved: boolean; longPressTimer: ReturnType<typeof setTimeout> | null; firedRight: boolean } | null>(null);
   const virtualMouseDragRef = useRef<{ pointerId: number; lastX: number; lastY: number } | null>(null);
   const activeMousePointersRef = useRef(new Map<number, KvmMouseButton>());
+  const wireModifiersDownRef = useRef(new Set<string>());
+  const physicalModifierMapRef = useRef(new Map<string, string>());
+  const syntheticCommandControlRef = useRef(false);
+  const translatedKeyCodesRef = useRef(new Set<string>());
+  const consumedPasteKeyCodesRef = useRef(new Set<string>());
+
+  const clearTrackedKeyboardState = useCallback(() => {
+    wireModifiersDownRef.current.clear();
+    physicalModifierMapRef.current.clear();
+    syntheticCommandControlRef.current = false;
+    translatedKeyCodesRef.current.clear();
+    consumedPasteKeyCodesRef.current.clear();
+  }, []);
+
+  const releaseWireModifiersForChord = useCallback(() => {
+    for (const wireCode of wireModifiersDownRef.current) {
+      clientRef.current?.sendKey(wireCode, KVM_INPUT_STATE.RELEASED);
+    }
+    wireModifiersDownRef.current.clear();
+    syntheticCommandControlRef.current = false;
+  }, []);
+
+  const selectTargetOsPreference = useCallback((next: KvmTargetOsPreference) => {
+    setTargetOsPref(next);
+    saveKvmTargetOsPreference(machine.serverId, next);
+    if (next !== 'auto') {
+      setTargetOsPromptDismissed(true);
+    }
+  }, [machine.serverId]);
+
+  const effectiveTargetPlatform: Exclude<RemoteDesktopTargetPlatform, null> = targetOsPref !== 'auto'
+    ? targetOsPref
+    : (snapshot.targetOs ?? KVM_TARGET_OS.WINDOWS);
 
   const fullscreen = useFullscreen(panelRef);
   const liveCaps = useMemo(
@@ -287,6 +338,11 @@ export function KvmRemoteDesktopView({
   }, [machine.serverId, viewScale, viewport.scale]);
 
   useEffect(() => {
+    setTargetOsPref(loadKvmTargetOsPreference(machine.serverId));
+    setTargetOsPromptDismissed(false);
+  }, [machine.serverId]);
+
+  useEffect(() => {
     const deps: KvmClientDeps = {
       serverId: machine.serverId,
       ...(accountScope?.accountUserId !== undefined ? { accountUserId: accountScope.accountUserId } : {}),
@@ -322,6 +378,7 @@ export function KvmRemoteDesktopView({
     client.start();
     return () => {
       activeMousePointersRef.current.clear();
+      clearTrackedKeyboardState();
       client.dispose();
       if (clientRef.current === client) clientRef.current = null;
     };
@@ -334,9 +391,34 @@ export function KvmRemoteDesktopView({
   useEffect(() => {
     if (!inputEnabled) {
       activeMousePointersRef.current.clear();
+      clearTrackedKeyboardState();
       clientRef.current?.sendReleaseAll();
     }
-  }, [inputEnabled]);
+  }, [inputEnabled, clearTrackedKeyboardState]);
+
+  useEffect(() => {
+    if (wireModifiersDownRef.current.size > 0 || syntheticCommandControlRef.current) {
+      clearTrackedKeyboardState();
+      clientRef.current?.sendReleaseAll();
+    }
+  }, [effectiveTargetPlatform, clearTrackedKeyboardState]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const handleVisibilityOrBlur = () => {
+      if (document.visibilityState === 'hidden' || wireModifiersDownRef.current.size > 0 || syntheticCommandControlRef.current) {
+        activeMousePointersRef.current.clear();
+        clearTrackedKeyboardState();
+        clientRef.current?.sendReleaseAll();
+      }
+    };
+    window.addEventListener('blur', handleVisibilityOrBlur);
+    document.addEventListener('visibilitychange', handleVisibilityOrBlur);
+    return () => {
+      window.removeEventListener('blur', handleVisibilityOrBlur);
+      document.removeEventListener('visibilitychange', handleVisibilityOrBlur);
+    };
+  }, [clearTrackedKeyboardState]);
 
   useEffect(() => {
     if (!surfaceOperable) {
@@ -647,16 +729,144 @@ export function KvmRemoteDesktopView({
 
   const handleStageKey = (event: KeyboardEvent, down: boolean) => {
     if (!inputEnabled || !clientRef.current) return;
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'v' && down) {
-      // Allow browser onPaste event to deliver clipboard text cleanly without double-pasting.
+    const client = clientRef.current;
+    const code = event.code || event.key;
+    const hasGetMod = typeof event.getModifierState === 'function';
+    const authoritativeEvent = {
+      code,
+      key: event.key,
+      ctrlKey: hasGetMod ? event.getModifierState('Control') : Boolean(event.ctrlKey),
+      altKey: hasGetMod ? event.getModifierState('Alt') : Boolean(event.altKey),
+      shiftKey: hasGetMod ? event.getModifierState('Shift') : Boolean(event.shiftKey),
+      metaKey: hasGetMod ? event.getModifierState('Meta') : Boolean(event.metaKey),
+    };
+    const controllerPlatform = readControllerPlatform();
+    const commandBridge = remoteDesktopCommandBridge(controllerPlatform, effectiveTargetPlatform);
+    const mapped = mapRemoteDesktopKeyboardEvent(
+      authoritativeEvent,
+      controllerPlatform,
+      effectiveTargetPlatform,
+    );
+    if (!mapped) {
+      // Non-Apple controller's local Meta/Windows key is intentionally not forwarded.
       return;
     }
+
+    if (consumedPasteKeyCodesRef.current.has(code)) {
+      if (!down) consumedPasteKeyCodesRef.current.delete(code);
+      return;
+    }
+    const isPasteShortcut = down
+      && !authoritativeEvent.altKey
+      && !authoritativeEvent.shiftKey
+      && (authoritativeEvent.metaKey || authoritativeEvent.ctrlKey)
+      && (code === 'KeyV' || event.key.toLowerCase() === 'v');
+    if (isPasteShortcut) {
+      // Allow browser onPaste event to deliver clipboard text cleanly without double-pasting
+      // and release any held modifiers so pasted input never collides with a stuck Ctrl/Cmd.
+      releaseWireModifiersForChord();
+      consumedPasteKeyCodesRef.current.add(code);
+      return;
+    }
+
     event.preventDefault();
     event.stopPropagation();
-    clientRef.current.sendKey(
-      event.code || event.key,
-      down ? KVM_INPUT_STATE.PRESSED : KVM_INPUT_STATE.RELEASED,
-    );
+
+    if (!down && translatedKeyCodesRef.current.delete(code)) {
+      return;
+    }
+    if (down) {
+      const translated = translateRemoteDesktopShortcut(
+        authoritativeEvent,
+        controllerPlatform,
+        effectiveTargetPlatform,
+      );
+      if (translated) {
+        releaseWireModifiersForChord();
+        translatedKeyCodesRef.current.add(code);
+        if (typeof client.tapChords === 'function') {
+          client.tapChords(translated);
+        } else {
+          for (const chord of translated) {
+            const keys = chord.map((k) => k.code);
+            if (keys.length === 1) client.sendKey(keys[0]!, KVM_INPUT_STATE.CLICK);
+            else if (keys.length > 1) client.sendKeyCombo(keys);
+          }
+        }
+        return;
+      }
+    }
+
+    const sendModDown = (wireCode: string) => {
+      if (!wireModifiersDownRef.current.has(wireCode)) {
+        const sent = client.sendKey(wireCode, KVM_INPUT_STATE.PRESSED);
+        if (sent !== false) wireModifiersDownRef.current.add(wireCode);
+      }
+    };
+    const sendModUp = (wireCode: string) => {
+      if (wireModifiersDownRef.current.delete(wireCode)) {
+        client.sendKey(wireCode, KVM_INPUT_STATE.RELEASED);
+      }
+    };
+
+    const modKind = remoteDesktopModifierKind(code);
+    const isCommandEvent = code === 'MetaLeft' || code === 'MetaRight';
+    if (modKind !== null) {
+      if (down) {
+        physicalModifierMapRef.current.set(code, mapped.code);
+        if (isCommandEvent && mapped.usesCommandBridge && syntheticCommandControlRef.current) {
+          syntheticCommandControlRef.current = false;
+        }
+        sendModDown(mapped.code);
+      } else {
+        const prevWireCode = physicalModifierMapRef.current.get(code) ?? mapped.code;
+        physicalModifierMapRef.current.delete(code);
+        sendModUp(prevWireCode);
+        if (isCommandEvent && mapped.usesCommandBridge && syntheticCommandControlRef.current) {
+          sendModUp(commandBridge.code);
+          syntheticCommandControlRef.current = false;
+        }
+      }
+      return;
+    }
+
+    if (down && mapped.usesCommandBridge && authoritativeEvent.metaKey
+      && !wireModifiersDownRef.current.has(commandBridge.code)) {
+      sendModDown(commandBridge.code);
+      syntheticCommandControlRef.current = wireModifiersDownRef.current.has(commandBridge.code);
+    } else if (down && !mapped.usesCommandBridge && effectiveTargetPlatform === KVM_TARGET_OS.MACOS
+      && authoritativeEvent.ctrlKey
+      && !wireModifiersDownRef.current.has('MetaLeft')
+      && !wireModifiersDownRef.current.has('MetaRight')) {
+      sendModDown('MetaLeft');
+      syntheticCommandControlRef.current = wireModifiersDownRef.current.has('MetaLeft');
+    } else if (!authoritativeEvent.metaKey && mapped.usesCommandBridge && syntheticCommandControlRef.current) {
+      sendModUp(commandBridge.code);
+      syntheticCommandControlRef.current = false;
+    } else if (!authoritativeEvent.ctrlKey && !mapped.usesCommandBridge && effectiveTargetPlatform === KVM_TARGET_OS.MACOS && syntheticCommandControlRef.current) {
+      sendModUp('MetaLeft');
+      syntheticCommandControlRef.current = false;
+    }
+
+    if (down) {
+      if (authoritativeEvent.shiftKey
+        && !wireModifiersDownRef.current.has('ShiftLeft')
+        && !wireModifiersDownRef.current.has('ShiftRight')) {
+        sendModDown('ShiftLeft');
+      }
+      if (authoritativeEvent.altKey
+        && !wireModifiersDownRef.current.has('AltLeft')
+        && !wireModifiersDownRef.current.has('AltRight')) {
+        sendModDown('AltLeft');
+      }
+    }
+
+    client.sendKey(mapped.code, down ? KVM_INPUT_STATE.PRESSED : KVM_INPUT_STATE.RELEASED);
+
+    if (!down && mapped.usesCommandBridge && !authoritativeEvent.metaKey && syntheticCommandControlRef.current) {
+      sendModUp(commandBridge.code);
+      syntheticCommandControlRef.current = false;
+    }
   };
 
   const handleTouchRingDown = (event: PointerEvent) => {
@@ -743,6 +953,17 @@ export function KvmRemoteDesktopView({
   const bitrateDisplay = snapshot.bitrateBps > 0 ? formatKvmBitrate(snapshot.bitrateBps) : null;
   const trafficDisplay = totalTrafficBytes > 0 ? formatRemoteDesktopBytes(totalTrafficBytes) : null;
   const isConnected = snapshot.connectionState === 'connected';
+  const targetOsLabel = (os: KvmTargetOs) => t(`kvm.target_os_${os}`);
+  const targetOsAutoLabel = snapshot.targetOs
+    ? t('kvm.target_os_auto_detected', { os: targetOsLabel(snapshot.targetOs) })
+    : t('kvm.target_os_auto');
+  const showTargetOsPrompt = Boolean(
+    isConnected
+    && snapshot.hasLiveCapabilities
+    && snapshot.targetOs === null
+    && targetOsPref === 'auto'
+    && !targetOsPromptDismissed,
+  );
   const h264UnavailableFallback = snapshot.hasLiveCapabilities
     && !h264AllowedByDevice
     && userSelectedCodec !== KVM_VIDEO_CODEC.MJPEG
@@ -927,6 +1148,34 @@ export function KvmRemoteDesktopView({
                   clientRef.current?.setRequestedCodec(KVM_VIDEO_CODEC.H264);
                 }}
               >{t('kvm.codec_h264')}</button>
+            </div>
+
+            <div
+              class="remote-desktop-quality-switch kvm-target-os-switch"
+              role="group"
+              aria-label={t('kvm.target_os_label')}
+              data-testid="kvm-target-os-selector"
+            >
+              <button
+                type="button"
+                aria-pressed={targetOsPref === 'auto'}
+                onClick={() => selectTargetOsPreference('auto')}
+              >{targetOsAutoLabel}</button>
+              <button
+                type="button"
+                aria-pressed={targetOsPref === KVM_TARGET_OS.WINDOWS}
+                onClick={() => selectTargetOsPreference(KVM_TARGET_OS.WINDOWS)}
+              >{targetOsLabel(KVM_TARGET_OS.WINDOWS)}</button>
+              <button
+                type="button"
+                aria-pressed={targetOsPref === KVM_TARGET_OS.MACOS}
+                onClick={() => selectTargetOsPreference(KVM_TARGET_OS.MACOS)}
+              >{targetOsLabel(KVM_TARGET_OS.MACOS)}</button>
+              <button
+                type="button"
+                aria-pressed={targetOsPref === KVM_TARGET_OS.LINUX}
+                onClick={() => selectTargetOsPreference(KVM_TARGET_OS.LINUX)}
+              >{targetOsLabel(KVM_TARGET_OS.LINUX)}</button>
             </div>
 
             {!mobileDevice && (
@@ -1116,6 +1365,7 @@ export function KvmRemoteDesktopView({
       <div
         ref={stageRef}
         class={`remote-desktop-stage is-${viewScale} ${inputEnabled ? 'is-controlling' : 'is-viewing'}`}
+        data-target-platform={effectiveTargetPlatform}
         tabIndex={inputEnabled ? 0 : -1}
         onPointerDown={handleStagePointerDown}
         onPointerMove={handleStagePointerMove}
@@ -1127,6 +1377,7 @@ export function KvmRemoteDesktopView({
         onKeyUp={(e) => handleStageKey(e, false)}
         onBlur={() => {
           activeMousePointersRef.current.clear();
+          clearTrackedKeyboardState();
           clientRef.current?.sendReleaseAll();
         }}
         onContextMenu={(e) => e.preventDefault()}
@@ -1152,6 +1403,59 @@ export function KvmRemoteDesktopView({
             transformOrigin: 'center center',
           }}
         />
+
+        {showTargetOsPrompt && (
+          <div
+            class={REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}
+            data-testid="kvm-target-os-prompt"
+            role="region"
+            aria-label={t('kvm.target_os_prompt_label')}
+            style={{
+              position: 'absolute',
+              top: '8px',
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 36,
+              display: 'flex',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '6px',
+              maxWidth: 'calc(100% - 16px)',
+              padding: '5px 8px',
+              borderRadius: '8px',
+              border: '1px solid rgb(148 163 184 / 28%)',
+              background: 'rgb(9 15 26 / 92%)',
+              color: '#e2e8f0',
+              fontSize: '12px',
+              boxShadow: '0 6px 18px rgb(0 0 0 / 48%)',
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+            onKeyUp={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+          >
+            <span>{t('kvm.target_os_prompt_title')}</span>
+            <div class="remote-desktop-quality-switch" role="group" aria-label={t('kvm.target_os_label')}>
+              <button
+                type="button"
+                onClick={() => selectTargetOsPreference(KVM_TARGET_OS.WINDOWS)}
+              >{targetOsLabel(KVM_TARGET_OS.WINDOWS)}</button>
+              <button
+                type="button"
+                onClick={() => selectTargetOsPreference(KVM_TARGET_OS.MACOS)}
+              >{targetOsLabel(KVM_TARGET_OS.MACOS)}</button>
+              <button
+                type="button"
+                onClick={() => selectTargetOsPreference(KVM_TARGET_OS.LINUX)}
+              >{targetOsLabel(KVM_TARGET_OS.LINUX)}</button>
+            </div>
+            <button
+              type="button"
+              class="remote-desktop-files-trigger"
+              onClick={() => setTargetOsPromptDismissed(true)}
+            >{t('kvm.target_os_prompt_later')}</button>
+          </div>
+        )}
 
         {!snapshot.firstFramePresented && (
           <div class="remote-desktop-stage-placeholder" role="status">
@@ -1261,7 +1565,7 @@ export function KvmRemoteDesktopView({
       {mobileTextOpen && (
         <MobileComputerKeyboard
           inputEnabled={inputEnabled}
-          targetPlatform="linux"
+          targetPlatform={effectiveTargetPlatform}
           onClose={closeMobileKeyboard}
           capitals={computerKeyboardCapitals}
           onCapitalsChange={setComputerKeyboardCapitals}

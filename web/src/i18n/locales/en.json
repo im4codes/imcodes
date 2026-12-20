@@ -7113,6 +7113,15 @@
     "err_webrtc_session_required": "JetKVM firmware requires a WebRTC media/DataChannel session.",
     "err_capture_device_not_found": "No V4L2 video capture device found — check capture card connection.",
     "err_no_signal": "No HDMI video signal detected — check cable or EDID.",
-    "err_hid_unavailable": "HID input device is unavailable on this KVM node."
+    "err_hid_unavailable": "HID input device is unavailable on this KVM node.",
+    "target_os_label": "Target OS",
+    "target_os_auto": "Auto",
+    "target_os_auto_detected": "Auto ({{os}})",
+    "target_os_windows": "Windows",
+    "target_os_macos": "macOS",
+    "target_os_linux": "Linux",
+    "target_os_prompt_label": "Select target operating system",
+    "target_os_prompt_title": "Select target OS to align keyboard shortcuts:",
+    "target_os_prompt_later": "Later"
   }
 }

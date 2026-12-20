@@ -3,9 +3,11 @@ import {
   KVM_ERROR,
   KVM_FRAME_MIME_TYPE,
   KVM_HID_EVENT,
+  KVM_INPUT_STATE,
   KVM_LIMITS,
   KVM_MSG,
   KVM_STREAM_STATE,
+  KVM_TARGET_OS,
   KVM_VIDEO_CODEC,
   decodedBase64Bytes,
   hasKvmCapability,
@@ -27,8 +29,10 @@ import {
   type KvmPerformanceTier,
   type KvmStateMessage,
   type KvmStreamState,
+  type KvmTargetOs,
   type KvmVideoCodec,
 } from '@shared/kvm.js';
+import type { RemoteDesktopChordKey, RemoteDesktopTargetPlatform } from './remote-desktop-keyboard.js';
 import { addTrafficBytes } from '@shared/remote-desktop-traffic.js';
 import { apiFetch, getControlledNodeAccountUserId, getServerAccountUserId } from './api.js';
 import { getApiBaseUrl } from './api.js';
@@ -43,6 +47,7 @@ export interface KvmSnapshot {
   activeCodec?: KvmVideoCodec;
   encoder?: KvmEncoderBackend;
   performanceTier?: KvmPerformanceTier;
+  targetOs: RemoteDesktopTargetPlatform;
   width: number;
   height: number;
   fps: number;
@@ -94,6 +99,33 @@ export function formatKvmBitrate(bps: number): string {
 
 const KVM_CODEC_PREF_PREFIX = 'imcodes:kvm-codec:';
 const VALID_KVM_CODECS = new Set<string>(Object.values(KVM_VIDEO_CODEC));
+const KVM_TARGET_OS_PREF_PREFIX = 'imcodes:kvm-target-os:';
+export type KvmTargetOsPreference = 'auto' | KvmTargetOs;
+const VALID_KVM_TARGET_OS_PREFS = new Set<string>(['auto', ...Object.values(KVM_TARGET_OS)]);
+
+export function loadKvmTargetOsPreference(serverId: string): KvmTargetOsPreference {
+  try {
+    if (typeof localStorage === 'undefined') return 'auto';
+    const raw = localStorage.getItem(`${KVM_TARGET_OS_PREF_PREFIX}${serverId}`);
+    if (raw && VALID_KVM_TARGET_OS_PREFS.has(raw)) return raw as KvmTargetOsPreference;
+    return 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function saveKvmTargetOsPreference(serverId: string, pref: KvmTargetOsPreference): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (pref === 'auto') {
+      localStorage.removeItem(`${KVM_TARGET_OS_PREF_PREFIX}${serverId}`);
+    } else {
+      localStorage.setItem(`${KVM_TARGET_OS_PREF_PREFIX}${serverId}`, pref);
+    }
+  } catch {
+    // Ignore storage quota/access errors.
+  }
+}
 
 export function loadKvmCodecPreference(serverId: string): KvmVideoCodec | null {
   try {
@@ -298,6 +330,7 @@ export class KvmRemoteDesktopClient {
       capabilities: [...(deps.initialCapabilities ?? [KVM_CAPABILITY.AIKVM])],
       hasLiveCapabilities: false,
       requestedCodec: fallbackNotice ? KVM_VIDEO_CODEC.MJPEG : initialCodec,
+      targetOs: null,
       width: 0,
       height: 0,
       fps: 0,
@@ -354,6 +387,7 @@ export class KvmRemoteDesktopClient {
       measuredFps: 0,
       bitrateBps: 0,
       connectedAt: null,
+      targetOs: null,
       error: null,
       message: null,
       reconnectAttempt: 0,
@@ -512,6 +546,20 @@ export class KvmRemoteDesktopClient {
     });
   }
 
+  tapChords(chords: readonly (readonly RemoteDesktopChordKey[])[]): boolean {
+    let ok = true;
+    for (const chord of chords) {
+      const keys = chord.map((k) => k.code.trim()).filter(Boolean);
+      if (keys.length === 1) {
+        if (!this.sendKey(keys[0]!, KVM_INPUT_STATE.CLICK)) ok = false;
+      } else if (keys.length > 1) {
+        if (!this.sendKeyCombo(keys)) ok = false;
+      }
+    }
+    if (!ok) this.sendReleaseAll();
+    return ok;
+  }
+
   sendTypeText(text: string): boolean {
     if (!text) return false;
     const chunks = splitUtf8Chunks(text, KVM_LIMITS.HID_MAX_TYPE_TEXT_BYTES);
@@ -650,6 +698,7 @@ export class KvmRemoteDesktopClient {
           firstFramePresented: false,
           measuredFps: 0,
           bitrateBps: 0,
+          targetOs: null,
           error: KVM_ERROR.OFFLINE,
         });
         this.scheduleReconnect();
@@ -866,6 +915,7 @@ export class KvmRemoteDesktopClient {
         activeCodec: undefined,
         ...(nextCaps ? { capabilities: nextCaps, hasLiveCapabilities: true } : {}),
         ...(msg.backend ? { backend: msg.backend } : {}),
+        ...(msg.targetOs !== undefined ? { targetOs: msg.targetOs } : {}),
         requestedCodec: nextRequestedCodec,
         firstFramePresented: false,
         measuredFps: 0,
@@ -932,6 +982,7 @@ export class KvmRemoteDesktopClient {
       ...(msg.codec ? { activeCodec: msg.codec } : (clearActiveCodec ? { activeCodec: undefined } : {})),
       ...(msg.encoder ? { encoder: msg.encoder } : {}),
       ...(msg.performanceTier ? { performanceTier: msg.performanceTier } : {}),
+      ...(msg.targetOs !== undefined ? { targetOs: msg.targetOs } : {}),
       ...(typeof msg.width === 'number' && msg.width > 0 ? { width: msg.width } : {}),
       ...(typeof msg.height === 'number' && msg.height > 0 ? { height: msg.height } : {}),
       ...(typeof msg.fps === 'number' ? { fps: msg.fps } : {}),

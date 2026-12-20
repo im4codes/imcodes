@@ -7113,6 +7113,15 @@
     "err_webrtc_session_required": "El firmware de JetKVM requiere una sesión WebRTC.",
     "err_capture_device_not_found": "No se encontró capturadora de video V4L2.",
     "err_no_signal": "No se detectó señal HDMI: revisa el cable o EDID.",
-    "err_hid_unavailable": "El dispositivo HID no está disponible en este nodo KVM."
+    "err_hid_unavailable": "El dispositivo HID no está disponible en este nodo KVM.",
+    "target_os_label": "SO de destino",
+    "target_os_auto": "Auto",
+    "target_os_auto_detected": "Auto ({{os}})",
+    "target_os_windows": "Windows",
+    "target_os_macos": "macOS",
+    "target_os_linux": "Linux",
+    "target_os_prompt_label": "Seleccionar sistema operativo de destino",
+    "target_os_prompt_title": "Selecciona el SO de destino para alinear los atajos:",
+    "target_os_prompt_later": "Más tarde"
   }
 }

@@ -107,6 +107,10 @@ pub const KVM_ENCODER_BACKEND_FFMPEG_OPENH264: &str = "ffmpeg_openh264";
 pub const KVM_PERFORMANCE_TIER_CONSTRAINED: &str = "constrained";
 pub const KVM_PERFORMANCE_TIER_STANDARD: &str = "standard";
 
+pub const KVM_TARGET_OS_WINDOWS: &str = "windows";
+pub const KVM_TARGET_OS_MACOS: &str = "macos";
+pub const KVM_TARGET_OS_LINUX: &str = "linux";
+
 pub const KVM_HID_EVENT_MOUSE_MOVE_ABS: &str = "mouse_move_abs";
 pub const KVM_HID_EVENT_MOUSE_MOVE: &str = "mouse_move";
 pub const KVM_HID_EVENT_MOUSE_BUTTON: &str = "mouse_button";
@@ -530,15 +534,22 @@ impl KvmPlugin {
                 if loop_this.conn_gen.load(Ordering::Acquire) != my_gen || !*auth_rx.borrow() {
                     return;
                 }
-                let probe_sig = |p: &KvmProbeResult| -> (bool, Option<String>, Vec<String>, Option<Value>) {
+                let probe_sig = |p: &KvmProbeResult,
+                                 target_os: Option<&'static str>|
+                 -> (bool, Option<String>, Vec<String>, Option<Value>, Option<&'static str>) {
                     (
                         p.available,
                         p.backend.clone(),
                         p.to_capability_vec(),
                         p.diagnostics.as_ref().map(|d| d.to_json()),
+                        target_os,
                     )
                 };
-                let mut last_sig = probe_sig(&probed);
+                if let Some(dev) = loop_this.driver.ui_serial_dev() {
+                    loop_this.ui_bridge.set_discovered_dev(Some(dev));
+                }
+                let initial_target_os = loop_this.ui_bridge.cached_target_os();
+                let mut last_sig = probe_sig(&probed, initial_target_os);
                 if probed.available {
                     let mut state_msg = json!({
                         "type": KVM_MSG_STATE,
@@ -552,12 +563,80 @@ impl KvmPlugin {
                     {
                         obj.insert("backend".to_string(), json!(backend));
                     }
+                    if let (Some(target_os), Some(obj)) =
+                        (initial_target_os, state_msg.as_object_mut())
+                    {
+                        obj.insert("targetOs".to_string(), json!(target_os));
+                    }
                     if let (Some(diag), Some(obj)) =
                         (probed.diagnostics.as_ref(), state_msg.as_object_mut())
                     {
                         obj.insert("diagnostics".to_string(), diag.to_json());
                     }
                     let _ = out_tx.send(state_msg);
+
+                    if initial_target_os.is_none() {
+                        let bg_this = Arc::clone(&loop_this);
+                        let bg_tx = out_tx.clone();
+                        let bg_auth = auth_rx.clone();
+                        tokio::spawn(async move {
+                            let Some(detected_os) = bg_this
+                                .ui_bridge
+                                .probe_target_os(Duration::from_millis(250))
+                                .await
+                            else {
+                                return;
+                            };
+                            if bg_this.conn_gen.load(Ordering::Acquire) != my_gen
+                                || !*bg_auth.borrow()
+                            {
+                                return;
+                            }
+                            let cur_probed = bg_this
+                                .probed
+                                .read()
+                                .map(|p| p.clone())
+                                .unwrap_or_default();
+                            if !cur_probed.available {
+                                return;
+                            }
+                            let snap = bg_this.video.current_state_snapshot().await;
+                            let mut os_state_msg = json!({
+                                "type": KVM_MSG_STATE,
+                                "state": if snap.streaming { KVM_STREAM_STATE_STREAMING } else { KVM_STREAM_STATE_IDLE },
+                                "capabilities": cur_probed.to_capability_vec(),
+                                "viewerCount": snap.viewer_count,
+                                "performanceTier": snap.performance_tier,
+                                "targetOs": detected_os,
+                            });
+                            if snap.streaming {
+                                if let Some(obj) = os_state_msg.as_object_mut() {
+                                    obj.insert("fps".to_string(), json!(snap.fps));
+                                    if !snap.codec.is_empty() {
+                                        obj.insert("codec".to_string(), json!(snap.codec));
+                                    }
+                                    if !snap.encoder.is_empty() {
+                                        obj.insert("encoder".to_string(), json!(snap.encoder));
+                                    }
+                                    if let Some((w, h)) = snap.dims {
+                                        obj.insert("width".to_string(), json!(w));
+                                        obj.insert("height".to_string(), json!(h));
+                                    }
+                                }
+                            }
+                            if let (Some(backend), Some(obj)) =
+                                (cur_probed.backend.as_deref(), os_state_msg.as_object_mut())
+                            {
+                                obj.insert("backend".to_string(), json!(backend));
+                            }
+                            if let (Some(diag), Some(obj)) =
+                                (cur_probed.diagnostics.as_ref(), os_state_msg.as_object_mut())
+                            {
+                                obj.insert("diagnostics".to_string(), diag.to_json());
+                            }
+                            let _ = bg_tx.send(os_state_msg);
+                        });
+                    }
                 } else if loop_this.driver.has_explicit_configuration() {
                     let err = probed.diagnostic_error.clone().unwrap_or_else(|| {
                         KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "AIKVM backend is not available")
@@ -620,7 +699,11 @@ impl KvmPlugin {
                     if loop_this.conn_gen.load(Ordering::Acquire) != my_gen || !*auth_rx.borrow() {
                         break;
                     }
-                    let next_sig = probe_sig(&next_probed);
+                    if let Some(dev) = loop_this.driver.ui_serial_dev() {
+                        loop_this.ui_bridge.set_discovered_dev(Some(dev));
+                    }
+                    let next_target_os = loop_this.ui_bridge.cached_target_os();
+                    let next_sig = probe_sig(&next_probed, next_target_os);
                     if next_sig != last_sig {
                         last_sig = next_sig;
                         if next_probed.available {
@@ -652,6 +735,11 @@ impl KvmPlugin {
                                 (next_probed.backend.as_deref(), state_msg.as_object_mut())
                             {
                                 obj.insert("backend".to_string(), json!(backend));
+                            }
+                            if let (Some(target_os), Some(obj)) =
+                                (next_target_os, state_msg.as_object_mut())
+                            {
+                                obj.insert("targetOs".to_string(), json!(target_os));
                             }
                             if let (Some(diag), Some(obj)) =
                                 (next_probed.diagnostics.as_ref(), state_msg.as_object_mut())
@@ -853,6 +941,9 @@ impl KvmPlugin {
                         if let Some(obj) = state_msg.as_object_mut() {
                             if let Some(ref backend) = probed.backend {
                                 obj.insert("backend".to_string(), json!(backend));
+                            }
+                            if let Some(target_os) = self.ui_bridge.cached_target_os() {
+                                obj.insert("targetOs".to_string(), json!(target_os));
                             }
                             if let Some(ref diag) = probed.diagnostics {
                                 obj.insert("diagnostics".to_string(), diag.to_json());

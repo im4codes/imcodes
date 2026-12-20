@@ -7113,6 +7113,15 @@
     "err_webrtc_session_required": "Прошивка JetKVM требует сессию WebRTC.",
     "err_capture_device_not_found": "Карта видеозахвата V4L2 не найдена.",
     "err_no_signal": "Нет видеосигнала HDMI — проверьте кабель или EDID.",
-    "err_hid_unavailable": "Устройство ввода HID недоступно на этом узле KVM."
+    "err_hid_unavailable": "Устройство ввода HID недоступно на этом узле KVM.",
+    "target_os_label": "ОС цели",
+    "target_os_auto": "Авто",
+    "target_os_auto_detected": "Авто ({{os}})",
+    "target_os_windows": "Windows",
+    "target_os_macos": "macOS",
+    "target_os_linux": "Linux",
+    "target_os_prompt_label": "Выбор ОС удалённого устройства",
+    "target_os_prompt_title": "Выберите ОС удалённого устройства для клавиш:",
+    "target_os_prompt_later": "Позже"
   }
 }
