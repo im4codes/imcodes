@@ -19,7 +19,7 @@ IM.codes는 AI 에이전트, 원격 머신, 팀 문서를 하나의 실시간 �
 | **Task Pairs & 크로스 벤더 Execution Pool (`Pair`)** | 플래그십 Brain이 요구사항을 의존 Brief와 체크리스트로 분해하고 네이티브 Split View에서 격리된 `Executor × Auditor` 페어를 배치합니다. 단일 모델의 맹점을 보완하고 공급자 간 사용량을 분산하며 한도 도달 시 실행 풀 설정에 따라 전환해 구조화된 `PASS` / `REWORK`로 수렴합니다. |
 | **제어 노드 & AI Computer Use (`OCU`)** | 공인 IP, VPN, 포트 포워딩 없이 NAT 뒤 Linux / Windows / macOS 머신을 AI 조작 노드로 연결합니다. 범위 지정 `exec_remote`, 직접/릴레이 파일 전송, `computer_use_call` 기반 GUI·CDP 브라우저 자동화(`^^(nodeId)`)를 지원합니다. |
 | **내장 4K 원격 데스크톱(`AIDesk`) × `AIKVM`** | 별도 추가 요금 없이 기본 내장됩니다. 최대 **16**대 멀티 호스트 Desktop Wall과 **AIKVM(약 $15 AIKVMbox)** 연동으로 BIOS→OS 전 계층 제어를 지원합니다. |
-| **AIKVM (약 $15 AIKVMbox IP-KVM)** | 약 $15 **AIKVMbox**(레퍼런스 하드웨어: 중고 OneCloud + MS2109) 위에서 `imcodes-edge`로 제어하는 BIOS 수준 AI·사람 IP-KVM: `V4L2 M2M` H.264 + MJPEG 폴백, Virtual Media (MSD), ATX GPIO, 드라이버리스 CDC-ACM `imcodes-aikvm-bridge`, 멀티 백엔드 호환. 저장소: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
+| **AIKVM (약 $15 AIKVMbox IP-KVM)** | 약 $15 **AIKVMbox**(레퍼런스 하드웨어: 중고 OneCloud + MS2109) 위에서 `imcodes-edge`로 제어하는 BIOS 수준 AI·사람 IP-KVM: `V4L2 M2M` H.264 + MJPEG 폴백, Virtual Media (MSD), ATX GPIO, 드라이버리스 CDC-ACM `imcodes-aikvm-bridge`, 멀티 백엔드 호환. 공식 사이트: [AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · 저장소: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
 | **Cloud Docs & 협업 편집 (`ONLYOFFICE`)** | ONLYOFFICE와 DocBuilder를 통합한 Cloud Docs를 내장합니다. 사양서, 런북, AI Skills를 보관하고 `&` 피커로 채팅에 즉시 주입하며 DOCX/XLSX/PPTX/Markdown을 공동 편집·변환·공유합니다. |
 | **실시간 팀 협업 및 접근 제어** | 팀 개발 PC, 제어 노드, 라이브 세션/서브 세션, Cloud Docs에서 사용자·그룹 단위로 실시간 협업(`viewer` 또는 `participant`)하고 원클릭으로 회수합니다. 프라이빗 그룹으로 개인·가정용 머신을 깔끔하게 격리합니다. |
 | **3화면 연동 & iPhone Duo** | 데스크톱, 태블릿, **iPhone Duo / 폴더블 듀얼 스크린**, 모바일, Apple Watch 간 탭과 패널이 매끄럽게 동기화됩니다. |
@@ -96,7 +96,7 @@ Apple Watch에서는 세션 빠른 확인, 읽지 않음 개수, 푸시 알림, 
 
 ## AIKVM — BIOS 수준 IP-KVM (약 $15 AIKVMbox)
 
-약 $15 **AIKVMbox**(레퍼런스 하드웨어: 중고 Amlogic S805 + MS2109 HDMI 캡처 동글)를 `imcodes-edge`가 관리하는 BIOS 수준 AI·사람 IP-KVM 노드로 전환하세요(**Powered by IM.codes**). 저장소: [im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk).
+약 $15 **AIKVMbox**(레퍼런스 하드웨어: 중고 Amlogic S805 + MS2109 HDMI 캡처 동글)를 `imcodes-edge`가 관리하는 BIOS 수준 AI·사람 IP-KVM 노드로 전환하세요(**Powered by IM.codes**). 공식 사이트: [AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · 저장소: [im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk).
 
 - **WebRTC P2P/TURN 및 최대 60Hz 캡처:** `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1`을 선언하고 HTTP/WS 영상·입력 릴레이 없이 표준 화질 메뉴·FPS 설정·`relayBitrateCapBps` 대역폭 제어를 재사용합니다(MJPEG 자동 폴백 포함). 캡처 카드는 최대 **60Hz**(`1080p`/`720p`) 네이티브 지원(직결 P2P는 인위적 FPS 제한 없음, 릴레이는 대역폭 제어).
 - **USB OTG HID, 가상 미디어(MSD) & ATX:** USB OTG HID / CH9329 키보드·마우스, 이미지 업로드/원격 URL 마운트, 네이티브 `/dev/gpiochipN` ATX 전원 제어 + 기존 One-KVM SQLite 자동 호환, **7단계 하드웨어 시리얼 자동 명명**으로 여러 `AIKVMbox` 구분.

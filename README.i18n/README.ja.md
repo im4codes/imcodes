@@ -19,7 +19,7 @@ IM.codes は AI エージェント、リモートマシン、チームドキュ�
 | **Task Pairs & クロスベンダー Execution Pool（Pair）** | フラッグシップ Brain が要件を依存 Brief とチェックリストに分解し、ネイティブ Split View で独立した `Executor × Auditor` ペアを配車。単一モデルの盲点を補い、プロバイダー間で利用量を分散しレート制限時は実行プール設定に沿って切り替え、構造化 `PASS` / `REWORK` で収束させます。 |
 | **制御対象ノード & AI Computer Use（OCU）** | パブリック IP・VPN・ポート開放なしで、NAT 配下の Linux / Windows / macOS マシンを AI 操作ノード化。スコープ付き `exec_remote`、直接/リレーファイル転送、`computer_use_call` による GUI・CDP ブラウザ自動化（`^^(nodeId)`）。 |
 | **内蔵 4K リモートデスクトップ（`AIDesk`）× `AIKVM`** | 別途課金なしで標準内蔵。最大 **16** 台同時監視のマルチホスト Desktop Wall に加え、**AIKVM（約 $15 AIKVMbox）** 連携で BIOS→OS 全層をカバーします。 |
-| **AIKVM（約 $15 AIKVMbox IP-KVM）** | 約 $15 の **AIKVMbox**（参考ハードウェア：中古 OneCloud + MS2109）上で `imcodes-edge` が管理する BIOS レベル AI・人間 IP-KVM：`V4L2 M2M` H.264 + MJPEG 自動フォールバック、Virtual Media (MSD)、ATX GPIO、ドライバレス CDC-ACM `imcodes-aikvm-bridge`、マルチバックエンド対応。リポジトリ：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
+| **AIKVM（約 $15 AIKVMbox IP-KVM）** | 約 $15 の **AIKVMbox**（参考ハードウェア：中古 OneCloud + MS2109）上で `imcodes-edge` が管理する BIOS レベル AI・人間 IP-KVM：`V4L2 M2M` H.264 + MJPEG 自動フォールバック、Virtual Media (MSD)、ATX GPIO、ドライバレス CDC-ACM `imcodes-aikvm-bridge`、マルチバックエンド対応。公式サイト：[AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · リポジトリ：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
 | **Cloud Docs & 共同編集（ONLYOFFICE）** | Cloud Docs + ONLYOFFICE + DocBuilder を内蔵。仕様書・手順書・AI Skills を管理し、`&` ピッカーでチャットへ直接注入し、DOCX/XLSX/PPTX/Markdown を共同編集・変換・共有します。 |
 | **リアルタイムチーム共同作業** | チーム専用の開発PC、制御対象ノード、ライブセッション/サブセッション、Cloud Docs 上でユーザーやグループ単位にリアルタイム共同作業（`viewer` / `participant`）、ワンクリックで取り消し可能。プライベートグループで個人・自宅マシンを分離します。 |
 | **3画面連携 & iPhone Duo** | デスクトップ、タブレット、**iPhone Duo / 折りたたみデュアル画面**、モバイル、Apple Watch 間でタブやパネルをシームレスに同期します。 |
@@ -96,7 +96,7 @@ Apple Watch ではセッションの素早い確認、未読件数、プッシ�
 
 ## AIKVM — BIOS レベル IP-KVM（約 $15 AIKVMbox）
 
-約 $15 の **AIKVMbox**（参考ハードウェア：中古 Amlogic S805 + MS2109 HDMI キャプチャ）を `imcodes-edge` 管理の BIOS レベル AI・人間 IP-KVM ノードに変えます（**Powered by IM.codes**）。リポジトリ：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
+約 $15 の **AIKVMbox**（参考ハードウェア：中古 Amlogic S805 + MS2109 HDMI キャプチャ）を `imcodes-edge` 管理の BIOS レベル AI・人間 IP-KVM ノードに変えます（**Powered by IM.codes**）。公式サイト：[AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · リポジトリ：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。
 
 - **WebRTC P2P/TURN & 最大 60Hz キャプチャ：** `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1` を宣言し、HTTP/WS 映像・入力リレーゼロで画質・FPS 設定と `relayBitrateCapBps` 帯域制御を再利用（MJPEG 自動フォールバック付き）。キャプチャカードは最大 **60Hz**（`1080p`/`720p`）ネイティブ対応（直接 P2P は人為的 FPS 上限なし、リレーは帯域制御）。
 - **USB OTG HID・仮想メディア (MSD)・ATX：** USB OTG HID / CH9329 キーボード＆マウス、ISO アップロード／URL 取得マウント、ネイティブ `/dev/gpiochipN` ATX 制御＋既存 One-KVM SQLite 自動互換読込、**7 段階ハードウェアシリアル自動命名**で複数台の `AIKVMbox` を識別。

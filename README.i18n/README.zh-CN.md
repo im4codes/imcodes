@@ -19,7 +19,7 @@ IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工�
 | **Task Pairs 与跨厂商执行池（Pair）** | 旗舰 Brain 拆解需求为依赖 Brief 与编号清单，从跨厂商执行池调度隔离的 `Executor × Auditor` 配对（原生 Split View），消除单模型盲点，跨供应商分散使用量、遇限额按执行池配置切换，通过结构化 `PASS` / `REWORK` 收敛。 |
 | **受控节点与 AI Computer Use（OCU）** | 无需公网 IP、VPN 或端口映射，把内网 Linux、Windows、macOS 机器接入为 AI 可操作节点；支持有作用域的 `exec_remote`、直连/中继文件传输及 `computer_use_call` 类型化 GUI/CDP 浏览器自动化（`^^(nodeId)`）。 |
 | **内置 4K 远程桌面（`AIDesk`）× `AIKVM`** | 直接内置于 IM.codes，在许可范围内免费使用。浏览器或手机随时连接 Windows、macOS、Linux 桌面（多机桌面墙最多 **16** 台），并配合 **AIKVM（~$15 AIKVMbox）** 覆盖 BIOS→OS 全链路控机。 |
-| **AIKVM（约 $15 AIKVMbox IP-KVM）** | 基于约 $15 **AIKVMbox**（参考硬件：二手玩客云 + MS2109 采集卡）与 `imcodes-edge` 的 BIOS 级 AI 与人工 IP-KVM：支持 `V4L2 M2M` H.264 硬编及 MJPEG 回退、Virtual Media (MSD)、ATX GPIO、免驱 CDC-ACM `imcodes-aikvm-bridge` 及多后端兼容。独立仓：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
+| **AIKVM（约 $15 AIKVMbox IP-KVM）** | 基于约 $15 **AIKVMbox**（参考硬件：二手玩客云 + MS2109 采集卡）与 `imcodes-edge` 的 BIOS 级 AI 与人工 IP-KVM：支持 `V4L2 M2M` H.264 硬编及 MJPEG 回退、Virtual Media (MSD)、ATX GPIO、免驱 CDC-ACM `imcodes-aikvm-bridge` 及多后端兼容。官网：[AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · 独立仓：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
 | **云文档与协同编辑（ONLYOFFICE）** | 内置云文档 + ONLYOFFICE + DocBuilder。统一存放规范、Runbook 与 AI Skills，用 `&` 选择器直接注入对话，协同创建、转换、编辑与分享 DOCX/XLSX/PPTX/Markdown。 |
 | **电脑/桌面实时协作** | 按人或分组在团队开发机、受控节点、实时会话/子会话与云文档上实时协作（`viewer` 或 `participant`），支持一键撤销；私有分组可将个人与家庭设备彻底隔离。 |
 | **三屏协同与 iPhone Duo** | 桌面、平板、**iPhone Duo / 折叠屏双屏**、手机与 Apple Watch 无缝衔接，标签与面板跨端同步。 |
@@ -96,7 +96,7 @@ IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工�
 
 ## AIKVM — BIOS 级 IP-KVM（约 $15 AIKVMbox）
 
-将约 $15（¥100 以内）的 **AIKVMbox**（参考硬件：二手 Amlogic S805 + MS2109 HDMI 采集卡）变为由 `imcodes-edge` 管理的 BIOS 级 AI 与人工 IP-KVM 节点（**Powered by IM.codes**）。独立展示仓库：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
+将约 $15（¥100 以内）的 **AIKVMbox**（参考硬件：二手 Amlogic S805 + MS2109 HDMI 采集卡）变为由 `imcodes-edge` 管理的 BIOS 级 AI 与人工 IP-KVM 节点（**Powered by IM.codes**）。官网：[AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · 独立展示仓库：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
 
 - **WebRTC P2P/TURN 与最高 60Hz 采集：** 宣告 `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1`，零 HTTP/WS 视频或键鼠中转，100% 复用标准画质选单、帧率偏好与 `relayBitrateCapBps` 中转带宽控流（附 MJPEG 自动回退与退避恢复）。采集卡原生支持最高 **60Hz**（`1080p`/`720p`）：直连不设人为帧率上限，中转按带宽控流。
 - **USB OTG HID、虚拟介质 (MSD) 与 ATX：** 支持 USB OTG HID / CH9329 键鼠、镜像上传或远端 URL 拉取挂载，原生 `/dev/gpiochipN` ATX 电源控制并自动兼容读取既有 One-KVM SQLite 配置，支持 **7 级硬件序列号自动命名绑定**以区分多台 `AIKVMbox`。
