@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="AIKVM Hardware and Network Topology">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080b10"/>
+      <stop offset="50%" stop-color="#0c121b"/>
+      <stop offset="100%" stop-color="#090d14"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="20%" cy="20%" r="45%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowMid" cx="50%" cy="50%" r="38%">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#60a5fa" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="85%" cy="30%" r="42%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="glass" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1a2433" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#0f1621" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="glassAccent" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1e2f47" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#111b2a" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="wireBlue" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="wireGreen" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="420" rx="20" fill="url(#bg)"/>
+  <rect width="1200" height="420" rx="20" fill="url(#glowLeft)"/>
+  <rect width="1200" height="420" rx="20" fill="url(#glowMid)"/>
+  <rect width="1200" height="420" rx="20" fill="url(#glowRight)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="418.5" rx="19.25" fill="none" stroke="rgba(226,232,240,0.14)" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="40" y="42" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="700" letter-spacing="-0.02em">AIKVM Topology — ~$15 OneCloud IP-KVM Hardware Bridge</text>
+  <text x="40" y="64" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">BIOS-level video, HID, virtual media (MSD), ATX power, and CDC-ACM user-space bridge · Powered by IM.codes</text>
+
+  <!-- Node 1: Target Host -->
+  <g transform="translate(36, 108)">
+    <rect width="204" height="248" rx="16" fill="url(#glass)" stroke="rgba(226,232,240,0.16)" stroke-width="1.2"/>
+    <rect x="16" y="16" width="66" height="22" rx="11" fill="rgba(56,189,248,0.15)" stroke="rgba(56,189,248,0.35)" stroke-width="1"/>
+    <text x="49" y="31" text-anchor="middle" fill="#7dd3fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="600">TARGET</text>
+    <text x="16" y="62" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700">Target Host</text>
+    <text x="16" y="82" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">PC / Server / Bare Metal</text>
+
+    <rect x="16" y="102" width="172" height="32" rx="8" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.08)"/>
+    <text x="28" y="122" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">BIOS / UEFI / OS Screen</text>
+
+    <rect x="16" y="142" width="172" height="32" rx="8" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.08)"/>
+    <text x="28" y="162" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">USB Keyboard · Mouse · ISO</text>
+
+    <rect x="16" y="182" width="172" height="48" rx="8" fill="rgba(56,189,248,0.07)" stroke="rgba(56,189,248,0.22)"/>
+    <text x="28" y="201" fill="#93c5fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="600">imcodes-aikvm-bridge</text>
+    <text x="28" y="218" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.2">Driverless CDC-ACM · ui_tree</text>
+  </g>
+
+  <!-- Links: Target Host <-> OneCloud -->
+  <!-- HDMI Capture -->
+  <line x1="242" y1="158" x2="394" y2="158" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <rect x="260" y="130" width="120" height="22" rx="6" fill="#0f172a" stroke="rgba(56,189,248,0.4)"/>
+  <text x="320" y="145" text-anchor="middle" fill="#7dd3fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="600">HDMI → MS2109</text>
+
+  <!-- USB OTG HID / MSD / CDC-ACM -->
+  <line x1="242" y1="226" x2="394" y2="226" stroke="#818cf8" stroke-width="2" marker-start="url(#arrowBlue)" marker-end="url(#arrowBlue)"/>
+  <rect x="252" y="198" width="136" height="22" rx="6" fill="#0f172a" stroke="rgba(129,140,248,0.4)"/>
+  <text x="320" y="213" text-anchor="middle" fill="#c7d2fe" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="600">USB OTG (HID / MSD)</text>
+  <text x="320" y="242" text-anchor="middle" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="9.8">+ CDC-ACM / CH9329</text>
+
+  <!-- Optional GPIO ATX -->
+  <line x1="242" y1="296" x2="394" y2="296" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5 4" marker-start="url(#arrowAmber)"/>
+  <rect x="258" y="268" width="124" height="22" rx="6" fill="#0f172a" stroke="rgba(251,191,36,0.4)"/>
+  <text x="320" y="283" text-anchor="middle" fill="#fde68a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.2" font-weight="600">Optional GPIO ATX</text>
+  <text x="320" y="312" text-anchor="middle" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="9.8">/dev/gpiochipN · Power/Reset</text>
+
+  <!-- Node 2: OneCloud Appliance -->
+  <g transform="translate(398, 96)">
+    <rect width="268" height="272" rx="18" fill="url(#glassAccent)" stroke="rgba(96,165,250,0.42)" stroke-width="1.5"/>
+    <rect x="18" y="16" width="108" height="22" rx="11" fill="rgba(96,165,250,0.18)" stroke="rgba(96,165,250,0.45)" stroke-width="1"/>
+    <text x="72" y="31" text-anchor="middle" fill="#bfdbfe" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700">~$15 HARDWARE</text>
+    <text x="18" y="62" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" font-weight="700">OneCloud (imcodes-edge)</text>
+    <text x="18" y="81" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.2">Amlogic S805 · 1GB · 8GB eMMC · GbE</text>
+
+    <rect x="18" y="98" width="232" height="44" rx="9" fill="rgba(15,23,42,0.72)" stroke="rgba(148,163,184,0.18)"/>
+    <text x="30" y="116" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.2" font-weight="600">V4L2 M2M H.264 HW Encode</text>
+    <text x="30" y="133" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10">1080p capture + auto MJPEG fallback</text>
+
+    <rect x="18" y="150" width="232" height="44" rx="9" fill="rgba(15,23,42,0.72)" stroke="rgba(148,163,184,0.18)"/>
+    <text x="30" y="168" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.2" font-weight="600">Virtual Media (MSD) &amp; ATX</text>
+    <text x="30" y="185" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10">Upload / pull ISO · SQLite auto-detect</text>
+
+    <rect x="18" y="202" width="232" height="50" rx="9" fill="rgba(52,211,153,0.08)" stroke="rgba(52,211,153,0.28)"/>
+    <text x="30" y="220" fill="#a7f3d0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.2" font-weight="600">Multi-Backend KVM Adapter</text>
+    <text x="30" y="237" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10">One-KVM v2 · PiKVM kvmd · NanoKVM · JetKVM</text>
+  </g>
+
+  <!-- Link: OneCloud <-> NAT/Relay -->
+  <line x1="668" y1="232" x2="736" y2="232" stroke="url(#wireGreen)" stroke-width="2.2" marker-start="url(#arrowGreen)" marker-end="url(#arrowGreen)"/>
+
+  <!-- Node 3: NAT / Relay -->
+  <g transform="translate(740, 148)">
+    <rect width="160" height="168" rx="16" fill="url(#glass)" stroke="rgba(226,232,240,0.16)" stroke-width="1.2"/>
+    <rect x="16" y="16" width="84" height="22" rx="11" fill="rgba(167,139,250,0.16)" stroke="rgba(167,139,250,0.38)" stroke-width="1"/>
+    <text x="58" y="31" text-anchor="middle" fill="#ddd6fe" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.2" font-weight="600">TRANSPORT</text>
+    <text x="16" y="64" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700">NAT / Relay</text>
+    <text x="16" y="84" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">No Public IP / VPN</text>
+
+    <rect x="16" y="102" width="128" height="24" rx="6" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.08)"/>
+    <text x="80" y="118" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">WebRTC P2P / TURN</text>
+
+    <rect x="16" y="132" width="128" height="24" rx="6" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.08)"/>
+    <text x="80" y="148" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">WS Encrypted Relay</text>
+  </g>
+
+  <!-- Link: NAT/Relay <-> IM.codes -->
+  <line x1="902" y1="232" x2="958" y2="232" stroke="url(#wireGreen)" stroke-width="2.2" marker-start="url(#arrowGreen)" marker-end="url(#arrowGreen)"/>
+
+  <!-- Node 4: IM.codes Control Plane -->
+  <g transform="translate(962, 108)">
+    <rect width="202" height="248" rx="16" fill="url(#glass)" stroke="rgba(52,211,153,0.34)" stroke-width="1.3"/>
+    <rect x="16" y="16" width="84" height="22" rx="11" fill="rgba(52,211,153,0.16)" stroke="rgba(52,211,153,0.4)" stroke-width="1"/>
+    <text x="58" y="31" text-anchor="middle" fill="#a7f3d0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="600">IM.CODES</text>
+    <text x="16" y="62" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700">AI &amp; Human UI</text>
+    <text x="16" y="82" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Browser · Desktop · Mobile</text>
+
+    <rect x="16" y="102" width="170" height="40" rx="8" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.08)"/>
+    <text x="28" y="119" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.2" font-weight="600">AI Coding Agents</text>
+    <text x="28" y="134" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10">Vision · HID · ui_tree · type_text</text>
+
+    <rect x="16" y="150" width="170" height="40" rx="8" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.08)"/>
+    <text x="28" y="167" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.2" font-weight="600">Human Browser View</text>
+    <text x="28" y="182" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10">Live H.264 · Quick Input · MSD</text>
+
+    <rect x="16" y="198" width="170" height="34" rx="8" fill="rgba(52,211,153,0.08)" stroke="rgba(52,211,153,0.22)"/>
+    <text x="101" y="219" text-anchor="middle" fill="#a7f3d0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" font-weight="600">Self-Hosted · BSL 1.1</text>
+  </g>
+
+  <!-- Footer Note -->
+  <text x="40" y="396" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Protocol-compatible with One-KVM (AGPL-3.0), PiKVM kvmd (GPL-3.0), NanoKVM (GPL-3.0), and JetKVM (GPL-2.0) — zero GPL/AGPL source copied.</text>
+  <text x="1160" y="396" text-anchor="end" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">github.com/im4codes/aikvm</text>
+</svg>

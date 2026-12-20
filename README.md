@@ -19,6 +19,7 @@ IM.codes unifies your AI agents, computers, and team documents in one real-time 
 | **Task Pairs & Cross-Vendor Execution Pool (`Pair`)** | Flagship Brain decomposes goals into dependent Briefs & checklists, dispatches isolated `Executor × Auditor` pairs in native Split View, eliminates single-model blind spots, and spreads usage across providers and switches within your configured Execution Pool when rate limits occur with structured `PASS` / `REWORK` convergence. |
 | **Controlled Nodes & AI Computer Use (`OCU`)** | Turn behind-NAT Linux, Windows, and macOS machines into AI-operated nodes — no public IP, VPN, or port forwarding. Scoped `exec_remote`, direct/relay file transfers, and typed GUI/CDP browser automation via `computer_use_call` (`^^(nodeId)`). |
 | **Built-in 4K Remote Desktop** | Built directly into IM.codes with no separate remote-desktop add-on fees under your IM.codes license. Open live 4K desktops across Windows, macOS, and Linux from any browser or phone, monitor up to 4 hosts on the Desktop Wall, and stay in ultimate human control anytime. |
+| **AIKVM (~$15 OneCloud IP-KVM)** | BIOS-level AI & human IP-KVM powered by `imcodes-edge` on secondhand ~$15 OneCloud + MS2109 hardware: `V4L2 M2M` H.264 + MJPEG fallback, Virtual Media (MSD), ATX GPIO, driverless CDC-ACM `imcodes-aikvm-bridge`, and multi-backend compatibility. Showcase: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
 | **Cloud Docs & Collaborative Editing** | Built-in Cloud Docs + ONLYOFFICE + DocBuilder. Store specs, runbooks, and AI Skills, inject any doc straight into chat with `&`, and collaboratively create, convert, and edit DOCX/XLSX/PPTX/Markdown. |
 | **Real-Time Team Collaboration** | Collaborate in real time on team dev computers, Controlled Nodes, live sessions/sub-sessions, and Cloud Docs per user or group (`viewer` or `participant`) with one-click revoke; private groups keep personal and family machines isolated. |
 | **3-Screen & iPhone Duo Sync** | Seamless desktop, tablet, **iPhone Duo / Foldable** dual-screen span, mobile, and Apple Watch continuity with synced tabs, panels, and push notifications. |
@@ -92,6 +93,43 @@ Turn Linux, Windows, and macOS computers behind NAT into AI-operated nodes and h
 - **Built-in 4K Remote Desktop.** Open live remote desktops across Windows, macOS, and Linux right from your browser or phone with touch navigation, virtual mouse, and display/quality controls.
 - **4-Tile Multi-Host Desktop Wall.** Monitor and interact with up to four remote machines side-by-side on one screen — the human owner always stays in ultimate control.
 - **Scoped and revocable.** Every node uses independent credentials, remains isolated from normal server/session lists, and can have execution or remote desktop access disabled or revoked in one click.
+
+## AIKVM — BIOS-level IP-KVM (~$15 OneCloud Hardware)
+
+Turn a secondhand ~$15 Amlogic S805 OneCloud box and MS2109 HDMI capture dongle into a BIOS-level AI & human IP-KVM node managed by `imcodes-edge` — **Powered by IM.codes**. Showcase repositories: [im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk).
+
+- **Native V4L2 Capture & H.264 HW Encode:** `V4L2 M2M` H.264 encoding (1920×1080) with automatic MJPEG fallback and backoff recovery, streamed over WebRTC P2P/TURN or encrypted WS relay (`crates/imcodes-edge/src/kvm/`).
+- **USB OTG HID, Virtual Media (MSD) & ATX:** USB OTG HID / CH9329 keyboard & mouse, image upload or remote URL pull/mount for BIOS-level OS installs, and `/dev/gpiochipN` ATX power control with One-KVM SQLite auto-detection.
+- **Driverless User-Space Bridge:** `crates/imcodes-aikvm-bridge/` speaks Windows CDC-ACM serial to expose `ui_tree` and IME-bypassing `type_text` for AI agents.
+- **Multi-Backend & LAN Provisioning:** Compatible with One-KVM v2, PiKVM (`kvmd`), NanoKVM, and JetKVM adapters, plus `scripts/aikvm-lan-provision.mjs` for rapid LAN setup.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="landing/aikvm-control-h264.png" width="49%" alt="OneCloud 1920x1080 H.264 V4L2 M2M control view" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-virtual-media.png"><img src="landing/aikvm-virtual-media.png" width="49%" alt="Virtual Media MSD ISO mount UI" /></a>
+</p>
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-topology.svg"><img src="landing/aikvm-topology.svg" width="100%" alt="AIKVM topology diagram" /></a>
+</p>
+
+### Reference Hardware BOM (~$15 total, secondhand prices)
+
+| Component | Spec / Role | Est. Cost |
+|---|---|---|
+| OneCloud (玩客云) | Amlogic S805 · 1GB RAM · 8GB eMMC · GbE | ~$4–8 (¥20–50) |
+| MS2109 HDMI→USB | 1080p HDMI video capture dongle | ~$5–6 (¥30–40) |
+| Cables & ATX (opt.) | USB-A male-to-male OTG, HDMI, Ethernet, optional GPIO ATX | ~$3–5 |
+
+### Open-Source KVM References & License Notice
+
+| Project | Stars | License | Role |
+|---|---:|---|---|
+| [mofeng-git/One-KVM](https://github.com/mofeng-git/One-KVM) | 2,676 | AGPL-3.0 | OneCloud IP-KVM benchmark (`docs.one-kvm.cn`) |
+| [pikvm/pikvm](https://github.com/pikvm/pikvm) | 10,652 | GPL-3.0 | Raspberry Pi IP-KVM ecosystem (`kvmd`, `pikvm.org`) |
+| [sipeed/NanoKVM](https://github.com/sipeed/NanoKVM) | 6,667 | GPL-3.0 | Low-cost RISC-V SG2002 IP-KVM (`wiki.sipeed.com/nanokvm`) |
+| [jetkvm/kvm](https://github.com/jetkvm/kvm) | 5,596 | GPL-2.0 | Go + WebRTC H.264 IP-KVM (`jetkvm.com`) |
+
+> **License Compliance:** IM.codes is licensed under **BSL 1.1**. The projects above are listed strictly for ecosystem acknowledgment, comparison, and protocol interoperability — **zero GPL/AGPL source code is copied into IM.codes**.
 
 ## Cloud Docs & Collaborative Editing
 

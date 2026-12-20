@@ -19,6 +19,7 @@ IM.codes объединяет ваших ИИ-агентов, удалённые
 | **Task Pairs и Execution Pool (`Pair`)** | Флагманский Brain декомпозирует задачи на зависимые Brief и чеклисты, запуская изолированные пары `Executor × Auditor` в нативном Split View, закрывая слепые зоны одной модели , распределяя нагрузку между провайдерами и переключаясь по настройкам Execution Pool при лимитах со сходимостью `PASS` / `REWORK`. |
 | **Управляемые узлы и AI Computer Use (`OCU`)** | Превращает машины Linux, Windows и macOS за NAT в управляемые ИИ-узлы без белого IP, VPN и проброса портов. Ограниченный `exec_remote`, прямая/relay передача файлов и GUI/CDP-автоматизация через `computer_use_call` (`^^(nodeId)`). |
 | **Встроенный 4K Remote Desktop** | Встроен прямо в IM.codes без отдельной платы за удалённый рабочий стол в рамках вашей лицензии IM.codes. Подключайтесь к рабочим столам Windows, macOS и Linux из браузера или телефона в 4K, следите за 4 машинами на Стене экранов и сохраняйте контроль человека. |
+| **AIKVM (IP-KVM OneCloud ~$15)** | IP-KVM уровня BIOS для ИИ и человека под управлением `imcodes-edge` на б/у OneCloud + MS2109 (~$15): `V4L2 M2M` H.264 + откат MJPEG, Virtual Media (MSD), ATX GPIO, бездрайверный CDC-ACM `imcodes-aikvm-bridge` и мульти-бэкенд. Репозитории: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
 | **Cloud Docs и совместное редактирование (`ONLYOFFICE`)** | Встроенные Cloud Docs + ONLYOFFICE + DocBuilder. Храните спеки, runbooks и AI Skills, вставляйте любой документ через `&` в чат и совместно создавайте, конвертируйте и редактируйте DOCX/XLSX/PPTX/Markdown. |
 | **Совместная работа в реальном времени и контроль прав** | Работайте в реальном времени на командных компьютерах разработки, Управляемых узлах, живых сессиях/под-сессиях и Cloud Docs по пользователям или группам (`viewer` или `participant`) с отзывом в один клик; приватные группы изолируют личные и домашние машины. |
 | **3 экрана и iPhone Duo** | Бесшовная синхронизация между десктопом, планшетом, **iPhone Duo / складными экранами**, смартфоном и Apple Watch. |
@@ -92,6 +93,43 @@ IM.codes объединяет ваших ИИ-агентов, удалённые
 - **Встроенный 4K Remote Desktop.** Работайте с Windows, macOS и Linux из браузера или телефона (сенсорная навигация, виртуальная мышь).
 - **Стена из 4 экранов.** Наблюдайте до 4 хостов одновременно, сохраняя полный человеческий контроль.
 - **Независимые учётные данные и отзыв в один клик.**
+
+## AIKVM — IP-KVM уровня BIOS (железо OneCloud ~$15)
+
+Превратите б/у OneCloud (Amlogic S805) за ~$15 и карту захвата HDMI MS2109 в IP-KVM узел уровня BIOS под управлением `imcodes-edge` (**Powered by IM.codes**). Репозитории: [im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk).
+
+- **Нативный захват V4L2 и H.264:** `V4L2 M2M` H.264 (1920×1080) с автооткатом на MJPEG и восстановлением через WebRTC P2P/TURN или шифрованный WS-релей (`crates/imcodes-edge/src/kvm/`).
+- **USB OTG HID, Virtual Media (MSD) и ATX:** USB OTG HID / CH9329 клавиатура/мышь, загрузка или подтягивание ISO по URL, управление ATX через `/dev/gpiochipN` с автоопределением SQLite One-KVM.
+- **Бездрайверный мост:** `crates/imcodes-aikvm-bridge/` работает через Windows CDC-ACM serial и предоставляет `ui_tree` и `type_text` в обход IME.
+- **Мульти-бэкенд и LAN-настройка:** Совместим с One-KVM v2, PiKVM (`kvmd`), NanoKVM и JetKVM, плюс `scripts/aikvm-lan-provision.mjs`.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="Окно управления OneCloud 1920x1080 H.264 V4L2 M2M" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-virtual-media.png"><img src="../landing/aikvm-virtual-media.png" width="49%" alt="Интерфейс Virtual Media MSD" /></a>
+</p>
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-topology.svg"><img src="../landing/aikvm-topology.svg" width="100%" alt="Топология AIKVM" /></a>
+</p>
+
+### Ориентировочный список железа (~$15, цены б/у)
+
+| Компонент | Характеристики / роль | Цена |
+|---|---|---|
+| OneCloud | Amlogic S805 · 1 ГБ ОЗУ · 8 ГБ eMMC · GbE | ~$4–8 |
+| MS2109 HDMI→USB | USB-карта захвата HDMI 1080p | ~$5–6 |
+| Кабели и ATX (опц.) | USB OTG (папа-папа), HDMI, Ethernet, опц. GPIO ATX | ~$3–5 |
+
+### Ссылки на open-source KVM и уведомление о лицензиях
+
+| Проект | Stars | Лицензия | Роль |
+|---|---:|---|---|
+| [mofeng-git/One-KVM](https://github.com/mofeng-git/One-KVM) | 2,676 | AGPL-3.0 | Эталон IP-KVM на OneCloud (`docs.one-kvm.cn`) |
+| [pikvm/pikvm](https://github.com/pikvm/pikvm) | 10,652 | GPL-3.0 | Экосистема IP-KVM Raspberry Pi (`kvmd`, `pikvm.org`) |
+| [sipeed/NanoKVM](https://github.com/sipeed/NanoKVM) | 6,667 | GPL-3.0 | Бюджетный RISC-V SG2002 IP-KVM (`wiki.sipeed.com/nanokvm`) |
+| [jetkvm/kvm](https://github.com/jetkvm/kvm) | 5,596 | GPL-2.0 | Go + WebRTC H.264 IP-KVM (`jetkvm.com`) |
+
+> **Соблюдение лицензий:** IM.codes распространяется под **BSL 1.1**. Перечисленные проекты указаны только для благодарности, сравнения и совместимости протоколов — **код GPL/AGPL не копируется**.
 
 ## Cloud Docs и совместное редактирование
 

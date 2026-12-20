@@ -19,6 +19,7 @@ IM.codes は AI エージェント、リモートマシン、チームドキュ�
 | **Task Pairs & クロスベンダー Execution Pool（Pair）** | フラッグシップ Brain が要件を依存 Brief とチェックリストに分解し、ネイティブ Split View で独立した `Executor × Auditor` ペアを配車。単一モデルの盲点を補い、プロバイダー間で利用量を分散しレート制限時は実行プール設定に沿って切り替え、構造化 `PASS` / `REWORK` で収束させます。 |
 | **制御対象ノード & AI Computer Use（OCU）** | パブリック IP・VPN・ポート開放なしで、NAT 配下の Linux / Windows / macOS マシンを AI 操作ノード化。スコープ付き `exec_remote`、直接/リレーファイル転送、`computer_use_call` による GUI・CDP ブラウザ自動化（`^^(nodeId)`）。 |
 | **内蔵 4K リモートデスクトップ** | 別途リモートデスクトップ課金なしで標準内蔵。ブラウザやスマートフォンから Windows / macOS / Linux デスクトップを 4K 表示・操作でき、4 タイル Desktop Wall で同時監視し、最終制御権は常に人間が保持します。 |
+| **AIKVM（約 $15 OneCloud IP-KVM）** | 中古約 $15 OneCloud + MS2109 上で `imcodes-edge` が管理する BIOS レベル AI・人間 IP-KVM：`V4L2 M2M` H.264 + MJPEG 自動フォールバック、Virtual Media (MSD)、ATX GPIO、ドライバレス CDC-ACM `imcodes-aikvm-bridge`、マルチバックエンド対応。リポジトリ：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
 | **Cloud Docs & 共同編集（ONLYOFFICE）** | Cloud Docs + ONLYOFFICE + DocBuilder を内蔵。仕様書・手順書・AI Skills を管理し、`&` ピッカーでチャットへ直接注入し、DOCX/XLSX/PPTX/Markdown を共同編集・変換・共有します。 |
 | **リアルタイムチーム共同作業** | チーム専用の開発PC、制御対象ノード、ライブセッション/サブセッション、Cloud Docs 上でユーザーやグループ単位にリアルタイム共同作業（`viewer` / `participant`）、ワンクリックで取り消し可能。プライベートグループで個人・自宅マシンを分離します。 |
 | **3画面連携 & iPhone Duo** | デスクトップ、タブレット、**iPhone Duo / 折りたたみデュアル画面**、モバイル、Apple Watch 間でタブやパネルをシームレスに同期します。 |
@@ -92,6 +93,43 @@ Apple Watch ではセッションの素早い確認、未読件数、プッシ�
 - **内蔵 4K リモートデスクトップ。** ブラウザやスマートフォンから Windows / macOS / Linux デスクトップを 4K で操作可能。
 - **4タイル Desktop Wall。** 複数ホストの画面を 1 画面で同時監視・操作でき、最終制御権は常に人間が握ります。
 - **独立認証 & 即時取り消し。** ノードごとに独立資格情報を持ち、ワンクリックで無効化・取り消しできます。
+
+## AIKVM — BIOS レベル IP-KVM（約 $15 OneCloud ハードウェア）
+
+中古約 $15 の OneCloud（Amlogic S805）と MS2109 HDMI キャプチャを `imcodes-edge` 管理の BIOS レベル AI・人間 IP-KVM ノードに変えます（**Powered by IM.codes**）。リポジトリ：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
+
+- **ネイティブ V4L2 キャプチャ & H.264 ハードウェアエンコード：** `V4L2 M2M` H.264（1920×1080）とバックオフ付き MJPEG 自動フォールバックを WebRTC P2P/TURN または暗号化 WS リレーで配信（`crates/imcodes-edge/src/kvm/`）。
+- **USB OTG HID・仮想メディア (MSD)・ATX：** USB OTG HID / CH9329 キーボード＆マウス、ISO アップロード／URL 取得マウント、One-KVM SQLite 自動検出対応の `/dev/gpiochipN` ATX 制御。
+- **ドライバレスユーザー空間ブリッジ：** `crates/imcodes-aikvm-bridge/` が Windows CDC-ACM シリアル経由で `ui_tree` と IME バイパスの `type_text` を提供。
+- **マルチバックエンド & LAN セットアップ：** One-KVM v2、PiKVM（`kvmd`）、NanoKVM、JetKVM アダプタ対応＋`scripts/aikvm-lan-provision.mjs`。
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="OneCloud 1920x1080 H.264 V4L2 M2M 制御画面" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-virtual-media.png"><img src="../landing/aikvm-virtual-media.png" width="49%" alt="Virtual Media MSD 画面" /></a>
+</p>
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-topology.svg"><img src="../landing/aikvm-topology.svg" width="100%" alt="AIKVM トポロジー図" /></a>
+</p>
+
+### 参考ハードウェア構成（合計約 $15、中古相場）
+
+| 構成部品 | 仕様 / 役割 | 参考価格 |
+|---|---|---|
+| OneCloud | Amlogic S805 · 1GB RAM · 8GB eMMC · GbE | 約 $4–8 |
+| MS2109 HDMI→USB | 1080p HDMI キャプチャドングル | 約 $5–6 |
+| ケーブル・ATX（任意） | USB OTG 両端オス、HDMI、LAN、任意 GPIO ATX | 約 $3–5 |
+
+### オープンソース KVM 参照とライセンス表記
+
+| プロジェクト | Stars | ライセンス | 役割 |
+|---|---:|---|---|
+| [mofeng-git/One-KVM](https://github.com/mofeng-git/One-KVM) | 2,676 | AGPL-3.0 | OneCloud IP-KVM の定番（`docs.one-kvm.cn`） |
+| [pikvm/pikvm](https://github.com/pikvm/pikvm) | 10,652 | GPL-3.0 | Raspberry Pi IP-KVM エコシステム（`kvmd`, `pikvm.org`） |
+| [sipeed/NanoKVM](https://github.com/sipeed/NanoKVM) | 6,667 | GPL-3.0 | 低価格 RISC-V SG2002 IP-KVM（`wiki.sipeed.com/nanokvm`） |
+| [jetkvm/kvm](https://github.com/jetkvm/kvm) | 5,596 | GPL-2.0 | Go + WebRTC H.264 IP-KVM（`jetkvm.com`） |
+
+> **ライセンス準拠：** IM.codes は **BSL 1.1** です。上記プロジェクトはエコシステムへの謝辞、比較、プロトコル相互運用のみを目的とし、**GPL/AGPL ソースコードは一切コピーしていません**。
 
 ## Cloud Docs & 共同編集
 

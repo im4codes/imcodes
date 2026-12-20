@@ -19,6 +19,7 @@ IM.codes는 AI 에이전트, 원격 머신, 팀 문서를 하나의 실시간 �
 | **Task Pairs & 크로스 벤더 Execution Pool (`Pair`)** | 플래그십 Brain이 요구사항을 의존 Brief와 체크리스트로 분해하고 네이티브 Split View에서 격리된 `Executor × Auditor` 페어를 배치합니다. 단일 모델의 맹점을 보완하고 공급자 간 사용량을 분산하며 한도 도달 시 실행 풀 설정에 따라 전환해 구조화된 `PASS` / `REWORK`로 수렴합니다. |
 | **제어 노드 & AI Computer Use (`OCU`)** | 공인 IP, VPN, 포트 포워딩 없이 NAT 뒤 Linux / Windows / macOS 머신을 AI 조작 노드로 연결합니다. 범위 지정 `exec_remote`, 직접/릴레이 파일 전송, `computer_use_call` 기반 GUI·CDP 브라우저 자동화(`^^(nodeId)`)를 지원합니다. |
 | **내장 4K 원격 데스크톱** | 별도 원격 데스크톱 추가 요금 없이 기본 내장됩니다. 브라우저나 휴대폰에서 Windows / macOS / Linux 데스크톱을 4K로 제어하고, 4타일 Desktop Wall로 여러 호스트를 동시에 모니터링하며 최종 제어권은 항상 사람이 유지합니다. |
+| **AIKVM (약 $15 OneCloud IP-KVM)** | 약 $15 중고 OneCloud + MS2109 위에서 `imcodes-edge`로 제어하는 BIOS 수준 AI·사람 IP-KVM: `V4L2 M2M` H.264 + MJPEG 폴백, Virtual Media (MSD), ATX GPIO, 드라이버리스 CDC-ACM `imcodes-aikvm-bridge`, 멀티 백엔드 호환. 저장소: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
 | **Cloud Docs & 협업 편집 (`ONLYOFFICE`)** | ONLYOFFICE와 DocBuilder를 통합한 Cloud Docs를 내장합니다. 사양서, 런북, AI Skills를 보관하고 `&` 피커로 채팅에 즉시 주입하며 DOCX/XLSX/PPTX/Markdown을 공동 편집·변환·공유합니다. |
 | **실시간 팀 협업 및 접근 제어** | 팀 개발 PC, 제어 노드, 라이브 세션/서브 세션, Cloud Docs에서 사용자·그룹 단위로 실시간 협업(`viewer` 또는 `participant`)하고 원클릭으로 회수합니다. 프라이빗 그룹으로 개인·가정용 머신을 깔끔하게 격리합니다. |
 | **3화면 연동 & iPhone Duo** | 데스크톱, 태블릿, **iPhone Duo / 폴더블 듀얼 스크린**, 모바일, Apple Watch 간 탭과 패널이 매끄럽게 동기화됩니다. |
@@ -92,6 +93,43 @@ Apple Watch에서는 세션 빠른 확인, 읽지 않음 개수, 푸시 알림, 
 - **내장 4K 원격 데스크톱.** 브라우저나 휴대폰에서 Windows / macOS / Linux 데스크톱을 4K로 바로 제어합니다.
 - **4타일 멀티 호스트 Desktop Wall.** 최대 4대 호스트를 한 화면에 띄워 모니터링하며 최종 제어권은 항상 사람이 가집니다.
 - **독립 자격 증명 & 즉시 철회.** 노드별 독립 자격 증명으로 일반 세션 목록과 분리되며 클릭 한 번으로 권한을 철회할 수 있습니다.
+
+## AIKVM — BIOS 수준 IP-KVM (약 $15 OneCloud 하드웨어)
+
+약 $15 중고 OneCloud(Amlogic S805)와 MS2109 HDMI 캡처 동글을 `imcodes-edge`가 관리하는 BIOS 수준 AI·사람 IP-KVM 노드로 전환하세요(**Powered by IM.codes**). 저장소: [im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk).
+
+- **네이티브 V4L2 캡처 & H.264 인코딩:** `V4L2 M2M` H.264(1920×1080) 및 백오프 복구 기반 MJPEG 자동 폴백을 WebRTC P2P/TURN 또는 암호화 WS 릴레이로 전송(`crates/imcodes-edge/src/kvm/`).
+- **USB OTG HID, 가상 미디어(MSD) & ATX:** USB OTG HID / CH9329 키보드·마우스, 이미지 업로드/원격 URL 마운트, One-KVM SQLite 자동 감지 지원 `/dev/gpiochipN` ATX 전원 제어.
+- **드라이버리스 사용자 공간 브리지:** `crates/imcodes-aikvm-bridge/`가 Windows CDC-ACM 시리얼로 `ui_tree` 및 IME 우회 `type_text` 제공.
+- **멀티 백엔드 & LAN 프로비저닝:** One-KVM v2, PiKVM(`kvmd`), NanoKVM, JetKVM 호환 및 `scripts/aikvm-lan-provision.mjs` 지원.
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="OneCloud 1920x1080 H.264 V4L2 M2M 제어 화면" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-virtual-media.png"><img src="../landing/aikvm-virtual-media.png" width="49%" alt="Virtual Media MSD 인터페이스" /></a>
+</p>
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-topology.svg"><img src="../landing/aikvm-topology.svg" width="100%" alt="AIKVM 토폴로지" /></a>
+</p>
+
+### 참고 하드웨어 구성(총 약 $15, 중고 기준)
+
+| 구성품 | 사양 / 역할 | 예상 비용 |
+|---|---|---|
+| OneCloud | Amlogic S805 · 1GB RAM · 8GB eMMC · GbE | 약 $4–8 |
+| MS2109 HDMI→USB | 1080p HDMI 캡처 동글 | 약 $5–6 |
+| 케이블 & ATX(선택) | USB OTG 수-수, HDMI, 랜선, 선택형 GPIO ATX | 약 $3–5 |
+
+### 오픈소스 KVM 참고 및 라이선스 안내
+
+| 프로젝트 | Stars | 라이선스 | 역할 |
+|---|---:|---|---|
+| [mofeng-git/One-KVM](https://github.com/mofeng-git/One-KVM) | 2,676 | AGPL-3.0 | OneCloud IP-KVM 레퍼런스(`docs.one-kvm.cn`) |
+| [pikvm/pikvm](https://github.com/pikvm/pikvm) | 10,652 | GPL-3.0 | Raspberry Pi IP-KVM 생태계(`kvmd`, `pikvm.org`) |
+| [sipeed/NanoKVM](https://github.com/sipeed/NanoKVM) | 6,667 | GPL-3.0 | 저가형 RISC-V SG2002 IP-KVM(`wiki.sipeed.com/nanokvm`) |
+| [jetkvm/kvm](https://github.com/jetkvm/kvm) | 5,596 | GPL-2.0 | Go + WebRTC H.264 IP-KVM(`jetkvm.com`) |
+
+> **라이선스 준수:** IM.codes는 **BSL 1.1** 라이선스입니다. 위 프로젝트는 생태계 참고, 비교 및 프로토콜 상호운용성 목적으로만 언급되며 **GPL/AGPL 소스코드는 전혀 복사되지 않았습니다**.
 
 ## Cloud Docs & 협업 편집
 
