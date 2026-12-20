@@ -2,10 +2,10 @@ use super::driver::{KvmCapturedFrame, KvmDriver};
 use super::encoder::{
     compute_encoder_plan, probe_ffmpeg_capabilities, probe_host_system_ffmpeg_cached,
     read_mem_available_mib, AnnexBAccessUnit, AnnexBAccessUnitParser, DeviceProbeEnv,
-    EncoderOutputEvent, EncoderPlan,
-    EncoderProgressState, FfmpegCapabilities, HostProfile, KvmEncoderBackend, KvmEncoderOptions,
-    KvmFrameMimeType, KvmH264EncoderProcess, KvmVideoCodec, OverloadDecision, OverloadMonitor,
-    MAX_IN_FLIGHT_ENCODE_FRAMES,
+    EncoderOutputEvent, EncoderPlan, EncoderProgressState, FfmpegCapabilities, HostProfile,
+    KvmEncoderBackend, KvmEncoderOptions, KvmFrameMimeType, KvmH264EncoderProcess, KvmVideoCodec,
+    OverloadDecision, OverloadMonitor, MAX_IN_FLIGHT_ENCODE_FRAMES,
+    SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
 };
 use super::{
     is_non_empty_bounded_utf16, KvmError, KVM_CAPABILITY_VIDEO_H264, KVM_ERROR_AUTH_FAILED,
@@ -590,6 +590,8 @@ pub struct KvmVideoController {
     host_profile: Arc<RwLock<HostProfile>>,
     encoder_caps: Arc<RwLock<FfmpegCapabilities>>,
     encoder_probed: Arc<AtomicBool>,
+    encoder_negative_probed_at: Arc<RwLock<Option<Instant>>>,
+    negative_reprobe_cooldown: Arc<RwLock<Duration>>,
     encoder_probe_lock: Arc<Mutex<()>>,
     mock_caps_locked: Arc<AtomicBool>,
     probe_env: Arc<RwLock<DeviceProbeEnv>>,
@@ -669,6 +671,8 @@ impl KvmVideoController {
             host_profile: Arc::new(RwLock::new(host_profile)),
             encoder_caps: Arc::new(RwLock::new(FfmpegCapabilities::default())),
             encoder_probed: Arc::new(AtomicBool::new(false)),
+            encoder_negative_probed_at: Arc::new(RwLock::new(None)),
+            negative_reprobe_cooldown: Arc::new(RwLock::new(SYSTEM_PROBE_NEGATIVE_CACHE_TTL)),
             encoder_probe_lock: Arc::new(Mutex::new(())),
             mock_caps_locked: Arc::new(AtomicBool::new(false)),
             probe_env: Arc::new(RwLock::new(probe_env)),
@@ -690,8 +694,21 @@ impl KvmVideoController {
     }
 
     pub fn is_h264_probed(&self) -> bool {
-        self.mock_caps_locked.load(Ordering::Acquire)
+        if self.mock_caps_locked.load(Ordering::Acquire)
             || self.encoder_probed.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        let cooldown = self
+            .negative_reprobe_cooldown
+            .read()
+            .map(|d| *d)
+            .unwrap_or(SYSTEM_PROBE_NEGATIVE_CACHE_TTL);
+        self.encoder_negative_probed_at
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|at| at.elapsed() < cooldown)
     }
 
     pub fn cached_h264_available(&self) -> bool {
@@ -702,24 +719,12 @@ impl KvmVideoController {
     }
 
     pub async fn probe_h264_available(&self) -> bool {
-        if self.mock_caps_locked.load(Ordering::Acquire)
-            || self.encoder_probed.load(Ordering::Acquire)
-        {
-            return self
-                .encoder_caps
-                .read()
-                .map(|c| c.is_h264_available())
-                .unwrap_or(false);
+        if self.is_h264_probed() {
+            return self.cached_h264_available();
         }
         let _guard = self.encoder_probe_lock.lock().await;
-        if self.mock_caps_locked.load(Ordering::Acquire)
-            || self.encoder_probed.load(Ordering::Acquire)
-        {
-            return self
-                .encoder_caps
-                .read()
-                .map(|c| c.is_h264_available())
-                .unwrap_or(false);
+        if self.is_h264_probed() {
+            return self.cached_h264_available();
         }
         let caps = if self.encoder_opts.ffmpeg_path.is_none() {
             probe_host_system_ffmpeg_cached(&self.encoder_opts).await
@@ -731,7 +736,17 @@ impl KvmVideoController {
         if let Ok(mut guard) = self.encoder_caps.write() {
             *guard = caps;
         }
-        self.encoder_probed.store(true, Ordering::Release);
+        if available {
+            self.encoder_probed.store(true, Ordering::Release);
+            if let Ok(mut guard) = self.encoder_negative_probed_at.write() {
+                *guard = None;
+            }
+        } else {
+            self.encoder_probed.store(false, Ordering::Release);
+            if let Ok(mut guard) = self.encoder_negative_probed_at.write() {
+                *guard = Some(Instant::now());
+            }
+        }
         available
     }
 
@@ -764,6 +779,20 @@ impl KvmVideoController {
     pub fn set_host_profile_for_test(&self, host: HostProfile) {
         if let Ok(mut guard) = self.host_profile.write() {
             *guard = host;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_negative_reprobe_cooldown_for_test(&self, cooldown: Duration) {
+        if let Ok(mut guard) = self.negative_reprobe_cooldown.write() {
+            *guard = cooldown;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_probe_env_for_test(&self, env: DeviceProbeEnv) {
+        if let Ok(mut guard) = self.probe_env.write() {
+            *guard = env;
         }
     }
 
@@ -1066,7 +1095,7 @@ impl KvmVideoController {
         if matches!(
             requested_codec,
             Some(KvmVideoCodec::Auto | KvmVideoCodec::H264)
-        ) && !self.encoder_probed.load(Ordering::Acquire)
+        ) && !self.is_h264_probed()
         {
             let _ = self.probe_h264_available().await;
         }

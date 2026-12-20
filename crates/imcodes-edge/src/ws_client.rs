@@ -1645,11 +1645,21 @@ where
                 if kvm_cap_changed.is_ok()
                     && *auth_rx.borrow()
                     && !bridge.is_upgrade_blocked()
-                    && build_advertised_capabilities_with_kvm(bridge.as_ref(), Some(kvm_plugin.as_ref())) != sent_caps
                 {
-                    eprintln!("imcodes-edge: kvm capabilities changed, reconnecting to republish auth frame");
-                    let _ = auth_tx.send(false);
-                    break;
+                    let new_caps = build_advertised_capabilities_with_kvm(bridge.as_ref(), Some(kvm_plugin.as_ref()));
+                    if new_caps != sent_caps {
+                        let kvm_caps: Vec<&str> = new_caps
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|c| c.starts_with("kvm."))
+                            .collect();
+                        eprintln!(
+                            "imcodes-edge: kvm capabilities changed ({:?}), reconnecting to republish auth frame",
+                            kvm_caps
+                        );
+                        let _ = auth_tx.send(false);
+                        break;
+                    }
                 }
             }
             fence_changed = async {
@@ -2042,6 +2052,14 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     }
                 });
                 let sent_caps = build_advertised_capabilities_with_kvm(bridge.as_ref(), Some(kvm_plugin.as_ref()));
+                let kvm_caps: Vec<&str> = sent_caps
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|c| c.starts_with("kvm."))
+                    .collect();
+                if !kvm_caps.is_empty() {
+                    eprintln!("imcodes-edge: publishing auth frame with kvm capabilities: {:?}", kvm_caps);
+                }
                 let auth_frame = build_auth_frame_with_kvm(&cred_snapshot, bridge.as_ref(), Some(kvm_plugin.as_ref()));
                 let auth_send_res = tokio::select! {
                     res = ws_sink.send(Message::Text(auth_frame.to_string().into())) => DialStepOutcome::Ready(res),

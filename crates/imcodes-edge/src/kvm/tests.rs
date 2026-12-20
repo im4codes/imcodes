@@ -10395,7 +10395,7 @@ seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00])
 param_tag = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80])
 sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(param_tag))
 sys.stdout.buffer.flush()
-time.sleep(5)
+time.sleep(10)
 "#;
     std::fs::write(&mock_ffmpeg, script).unwrap();
     std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -10421,8 +10421,9 @@ time.sleep(5)
         "parameter-set-only Annex-B output without a VCL frame must fail smoke probe"
     );
     assert!(
-        elapsed >= Duration::from_millis(2_400),
-        "probe without VCL frame should exhaust LIVE_FLUSH_PROBE_TIMEOUT budget (~2500ms), elapsed={:?}",
+        elapsed >= super::encoder::LIVE_FLUSH_PROBE_TIMEOUT - Duration::from_millis(200),
+        "probe without VCL frame should exhaust LIVE_FLUSH_PROBE_TIMEOUT budget ({:?}), elapsed={:?}",
+        super::encoder::LIVE_FLUSH_PROBE_TIMEOUT,
         elapsed
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -13103,5 +13104,109 @@ async fn round2_auto_mode_selects_third_party_backends_preserves_kvmd_auth_and_l
     assert_eq!(emitted["diagnostics"]["hid"]["mode"], json!("ch9329"));
 
     plugin.on_disconnected().await;
+}
+
+#[test]
+fn system_probe_cache_ttl_uses_shorter_negative_retry_window() {
+    use super::encoder::{
+        system_probe_cache_ttl, FfmpegCapabilities, KvmEncoderBackend,
+        SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+    };
+
+    let neg = FfmpegCapabilities::default();
+    let pos = FfmpegCapabilities {
+        ffmpeg_bin: None,
+        selected_h264: Some(KvmEncoderBackend::NativeV4l2m2m),
+        available_h264_encoders: vec![KvmEncoderBackend::NativeV4l2m2m],
+        vaapi_device: None,
+        v4l2_m2m_device: Some("/dev/video0".to_string()),
+        hw_mjpeg_decoders: Vec::new(),
+    };
+    let neg_ttl = system_probe_cache_ttl(&neg);
+    let pos_ttl = system_probe_cache_ttl(&pos);
+    assert_eq!(neg_ttl, SYSTEM_PROBE_NEGATIVE_CACHE_TTL);
+    assert!(
+        neg_ttl < pos_ttl,
+        "negative probe cache TTL ({neg_ttl:?}) must be shorter than positive TTL ({pos_ttl:?})"
+    );
+    assert_eq!(pos_ttl, Duration::from_secs(60));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn video_controller_reprobes_h264_after_negative_cooldown_and_recovers() {
+    use super::encoder::{DeviceProbeEnv, KvmEncoderOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-reprobe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let count_file = dir.join("count.txt");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, sys, time
+count_path = {count_path:?}
+args = sys.argv[1:]
+if "-encoders" in args:
+    c = int(open(count_path).read().strip()) if os.path.exists(count_path) else 0
+    c += 1
+    with open(count_path, "w") as f:
+        f.write(str(c))
+    if c == 1:
+        sys.exit(1)
+    sys.stdout.write("Encoders:\n V..... libx264              libx264\n")
+    sys.exit(0)
+if "-decoders" in args or "-hwaccels" in args:
+    sys.exit(0)
+if "libx264" in args:
+    sys.stdin.buffer.read(128 * 128 * 3 // 2)
+    def flv_tag(body):
+        sz = len(body)
+        return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+    flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+    seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00])
+    tag1 = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84])
+    sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(tag1))
+    sys.stdout.buffer.flush()
+    time.sleep(5)
+"#,
+        count_path = count_file.to_string_lossy().to_string()
+    );
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let driver = create_kvm_driver(KvmConfig::default());
+    let controller = KvmVideoController::new_with_controllers_and_encoder(
+        driver,
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        None,
+        KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+    );
+    controller.set_probe_env_for_test(DeviceProbeEnv::default());
+    controller.set_negative_reprobe_cooldown_for_test(Duration::from_millis(120));
+
+    // First probe fails transiently: negative cooldown suppresses immediate spin-probing.
+    assert!(!controller.probe_h264_available().await);
+    assert!(controller.is_h264_probed());
+    assert!(!controller.probe_h264_available().await);
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
+    // Once cooldown expires, probe automatically retries and recovers H.264, latching positive.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(!controller.is_h264_probed());
+    assert!(controller.probe_h264_available().await);
+    assert!(controller.is_h264_probed());
+    assert!(controller.cached_h264_available());
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+
+    // Positive result stays cached without spawning another probe.
+    assert!(controller.probe_h264_available().await);
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 

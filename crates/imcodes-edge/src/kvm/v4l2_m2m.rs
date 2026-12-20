@@ -1166,17 +1166,29 @@ mod linux_v4l2 {
 
     pub fn probe_device(nodes: &[PathBuf]) -> Option<String> {
         for path in nodes {
-            if smoke_probe_node(path) {
-                return Some(path.to_string_lossy().to_string());
+            match smoke_probe_node(path) {
+                Ok(()) => {
+                    eprintln!(
+                        "imcodes-edge: kvm native v4l2_m2m probe ok on {}",
+                        path.display()
+                    );
+                    return Some(path.to_string_lossy().to_string());
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "imcodes-edge: kvm native v4l2_m2m probe failed on {}: {}",
+                        path.display(),
+                        reason
+                    );
+                }
             }
         }
         None
     }
 
-    fn smoke_probe_node(path: &Path) -> bool {
-        let Ok(mut sess) = M2mSession::open(path, 128, 128, 30, 2) else {
-            return false;
-        };
+    fn smoke_probe_node(path: &Path) -> Result<(), String> {
+        let mut sess = M2mSession::open(path, 128, 128, 30, 2)
+            .map_err(|e| format!("open: {e}"))?;
         let mut blank = vec![16u8; 128 * 128 + 128 * 64];
         blank[128 * 128..].fill(0x80);
         let frame = Nv12Frame {
@@ -1184,9 +1196,8 @@ mod linux_v4l2 {
             height: 128,
             data: blank,
         };
-        if sess.queue_output(0, &frame).is_err() {
-            return false;
-        }
+        sess.queue_output(0, &frame)
+            .map_err(|e| format!("queue_output: {e}"))?;
         let mut parser = AnnexBAccessUnitParser::new();
         let deadline = Instant::now() + LIVE_FLUSH_PROBE_TIMEOUT;
         while Instant::now() < deadline {
@@ -1194,22 +1205,23 @@ mod linux_v4l2 {
                 .saturating_duration_since(Instant::now())
                 .as_millis()
                 .clamp(1, 50) as i32;
-            if sess.poll_ready(false, remaining_ms).is_err() {
-                return false;
-            }
-            if sess.reclaim_outputs().is_err() {
-                return false;
-            }
+            sess.poll_ready(false, remaining_ms)
+                .map_err(|e| format!("poll_ready: {e}"))?;
+            sess.reclaim_outputs()
+                .map_err(|e| format!("reclaim_outputs: {e}"))?;
             match sess.drain_captures(&mut parser) {
                 Ok(aus) => {
                     if aus.iter().any(|au| au.keyframe && !au.data.is_empty()) {
-                        return true;
+                        return Ok(());
                     }
                 }
-                Err(_) => return false,
+                Err(e) => return Err(format!("drain_captures: {e}")),
             }
         }
-        false
+        Err(format!(
+            "timeout_no_idr_after_{}ms",
+            LIVE_FLUSH_PROBE_TIMEOUT.as_millis()
+        ))
     }
 
     struct DecodeJob {

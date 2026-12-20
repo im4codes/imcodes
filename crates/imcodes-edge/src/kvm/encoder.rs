@@ -32,8 +32,9 @@ pub const STANDARD_MAX_HEIGHT: u32 = 1_080;
 pub const ENCODE_LATENCY_OVERLOAD_FACTOR: f64 = 1.5;
 pub const MAX_IN_FLIGHT_ENCODE_FRAMES: usize = 16;
 
-const PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
-pub(crate) const LIVE_FLUSH_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(8_000);
+pub(crate) const LIVE_FLUSH_PROBE_TIMEOUT: Duration = Duration::from_millis(6_000);
+pub(crate) const SYSTEM_PROBE_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
 const DEFAULT_STDERR_TAIL_BYTES: usize = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -529,31 +530,38 @@ fn frame_mpjpeg_payload(jpeg: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn run_live_flush_probe(ffmpeg_bin: &str, args: Vec<String>, initial_payload: &[u8]) -> bool {
+async fn run_live_flush_probe(
+    ffmpeg_bin: &str,
+    args: Vec<String>,
+    initial_payload: &[u8],
+) -> Result<(), String> {
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn_error: {e}"))?;
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill().await;
         let _ = child.wait().await;
-        return false;
+        return Err("missing_stdin".to_string());
     };
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill().await;
         let _ = child.wait().await;
-        return false;
+        return Err("missing_stdout".to_string());
     };
     let mut stderr = child.stderr.take();
 
     let probe_fut = async {
-        if stdin.write_all(initial_payload).await.is_err() || stdin.flush().await.is_err() {
-            return false;
+        if let Err(e) = stdin.write_all(initial_payload).await {
+            return Err(format!("stdin_write_failed: {e}"));
+        }
+        if let Err(e) = stdin.flush().await {
+            return Err(format!("stdin_flush_failed: {e}"));
         }
         // Keep stdin open to confirm the encoder flushes Frame 1 live without buffering until
         // Frame 2 or EOF (required for static KVM screens).
@@ -566,11 +574,19 @@ async fn run_live_flush_probe(ffmpeg_bin: &str, args: Vec<String>, initial_paylo
             tokio::select! {
                 res = stdout.read(&mut buf) => {
                     match res {
-                        Ok(0) | Err(_) => return false,
+                        Ok(0) => {
+                            let tail = stderr_acc.trim();
+                            return if tail.is_empty() {
+                                Err("stdout_eof".to_string())
+                            } else {
+                                Err(format!("stdout_eof: {}", super::truncate_utf16_units(tail, 240)))
+                            };
+                        }
+                        Err(e) => return Err(format!("stdout_read_error: {e}")),
                         Ok(n) => match demuxer.push_bytes(&buf[..n]) {
-                            Ok(aus) if !aus.is_empty() => return true,
+                            Ok(aus) if !aus.is_empty() => return Ok(()),
                             Ok(_) => continue,
-                            Err(_) => return false,
+                            Err(e) => return Err(format!("parse_error: {e}")),
                         },
                     }
                 }
@@ -590,7 +606,10 @@ async fn run_live_flush_probe(ffmpeg_bin: &str, args: Vec<String>, initial_paylo
                                 stderr_acc.push_str(&String::from_utf8_lossy(&err_buf[..n]));
                             }
                             if is_ffmpeg_probe_fatal_stderr(&stderr_acc) {
-                                return false;
+                                return Err(format!(
+                                    "fatal_stderr: {}",
+                                    super::truncate_utf16_units(stderr_acc.trim(), 240)
+                                ));
                             }
                         }
                     }
@@ -598,13 +617,17 @@ async fn run_live_flush_probe(ffmpeg_bin: &str, args: Vec<String>, initial_paylo
             }
         }
     };
-    let ok = tokio::time::timeout(LIVE_FLUSH_PROBE_TIMEOUT, probe_fut)
-        .await
-        .unwrap_or(false);
+    let result = match tokio::time::timeout(LIVE_FLUSH_PROBE_TIMEOUT, probe_fut).await {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "timeout_after_{}ms",
+            LIVE_FLUSH_PROBE_TIMEOUT.as_millis()
+        )),
+    };
     drop(stdin);
     let _ = child.kill().await;
     let _ = child.wait().await;
-    ok
+    result
 }
 
 async fn smoke_probe_encoder(
@@ -676,7 +699,26 @@ async fn smoke_probe_encoder(
         "pipe:1".into(),
     ]);
     let dummy_raw_frame = vec![0u8; 128 * 128 * 3 / 2];
-    run_live_flush_probe(ffmpeg_bin, args, &dummy_raw_frame).await
+    let started = Instant::now();
+    match run_live_flush_probe(ffmpeg_bin, args, &dummy_raw_frame).await {
+        Ok(()) => {
+            eprintln!(
+                "imcodes-edge: kvm h264 smoke probe ok backend={} elapsed_ms={}",
+                backend.as_str(),
+                started.elapsed().as_millis()
+            );
+            true
+        }
+        Err(reason) => {
+            eprintln!(
+                "imcodes-edge: kvm h264 smoke probe failed backend={} elapsed_ms={} reason={}",
+                backend.as_str(),
+                started.elapsed().as_millis(),
+                reason
+            );
+            false
+        }
+    }
 }
 
 async fn smoke_probe_hw_mjpeg_encoder(
@@ -744,7 +786,7 @@ async fn smoke_probe_hw_mjpeg_encoder(
         "pipe:1".into(),
     ]);
     let payload = frame_mpjpeg_payload(SMOKE_PROBE_JPEG_128X128);
-    run_live_flush_probe(ffmpeg_bin, args, &payload).await
+    run_live_flush_probe(ffmpeg_bin, args, &payload).await.is_ok()
 }
 
 pub async fn probe_ffmpeg_capabilities(
@@ -773,6 +815,12 @@ pub async fn probe_ffmpeg_capabilities(
 
     let Some(ffmpeg_bin) = resolve_ffmpeg_executable(opts.ffmpeg_path.as_deref()) else {
         let selected_h264 = available_h264_encoders.first().copied();
+        eprintln!(
+            "imcodes-edge: kvm h264 probe done: ffmpeg=none selected={:?} available={:?} v4l2_m2m={:?}",
+            selected_h264.map(|b| b.as_str()),
+            available_h264_encoders.iter().map(|b| b.as_str()).collect::<Vec<_>>(),
+            v4l2_m2m_device.as_deref()
+        );
         return FfmpegCapabilities {
             ffmpeg_bin: None,
             selected_h264,
@@ -790,13 +838,27 @@ pub async fn probe_ffmpeg_capabilities(
     let mut list_hw_cmd = Command::new(&ffmpeg_bin);
     list_hw_cmd.args(["-hide_banner", "-hwaccels"]);
 
+    let list_started = Instant::now();
     let (enc_res, dec_res, hw_res) = tokio::join!(
         run_command_with_timeout(list_enc_cmd, None, PROBE_TIMEOUT),
         run_command_with_timeout(list_dec_cmd, None, PROBE_TIMEOUT),
         run_command_with_timeout(list_hw_cmd, None, PROBE_TIMEOUT),
     );
     let Some((true, enc_stdout)) = enc_res else {
+        let reason = match enc_res {
+            None => format!("timeout_or_spawn_error (timeout_ms={})", PROBE_TIMEOUT.as_millis()),
+            Some((false, _)) => "non_zero_exit".to_string(),
+            Some((true, _)) => unreachable!(),
+        };
         let selected_h264 = available_h264_encoders.first().copied();
+        eprintln!(
+            "imcodes-edge: kvm ffmpeg -encoders probe failed bin={} elapsed_ms={} reason={} selected={:?} v4l2_m2m={:?}",
+            ffmpeg_bin,
+            list_started.elapsed().as_millis(),
+            reason,
+            selected_h264.map(|b| b.as_str()),
+            v4l2_m2m_device.as_deref()
+        );
         return FfmpegCapabilities {
             ffmpeg_bin: None,
             selected_h264,
@@ -865,6 +927,13 @@ pub async fn probe_ffmpeg_capabilities(
     }
 
     let selected_h264 = available_h264_encoders.first().copied();
+    eprintln!(
+        "imcodes-edge: kvm h264 probe done: selected={:?} available={:?} v4l2_m2m={:?} ffmpeg={}",
+        selected_h264.map(|b| b.as_str()),
+        available_h264_encoders.iter().map(|b| b.as_str()).collect::<Vec<_>>(),
+        v4l2_m2m_device.as_deref(),
+        ffmpeg_bin
+    );
     FfmpegCapabilities {
         ffmpeg_bin: Some(ffmpeg_bin),
         selected_h264,
@@ -877,6 +946,14 @@ pub async fn probe_ffmpeg_capabilities(
 
 const SYSTEM_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 
+pub(crate) fn system_probe_cache_ttl(caps: &FfmpegCapabilities) -> Duration {
+    if caps.is_h264_available() {
+        SYSTEM_PROBE_CACHE_TTL
+    } else {
+        SYSTEM_PROBE_NEGATIVE_CACHE_TTL
+    }
+}
+
 pub async fn probe_host_system_ffmpeg_cached(opts: &KvmEncoderOptions) -> FfmpegCapabilities {
     if opts.ffmpeg_path.is_some() {
         let env = DeviceProbeEnv::probe_host();
@@ -886,7 +963,7 @@ pub async fn probe_host_system_ffmpeg_cached(opts: &KvmEncoderOptions) -> Ffmpeg
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().await;
     if let Some((probed_at, ref caps)) = *guard {
-        if probed_at.elapsed() < SYSTEM_PROBE_CACHE_TTL {
+        if probed_at.elapsed() < system_probe_cache_ttl(caps) {
             return caps.clone();
         }
     }
