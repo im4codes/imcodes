@@ -577,7 +577,7 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
             }
             let n = match guard.file.as_mut().unwrap().read(&mut read_buf) {
                 Ok(0) => {
-                    *guard = None;
+                    guard.file = None;
                     return Err(KvmError::new(
                         post_write_err_code,
                         format!("USB UIA serial {} closed (EOF)", path.display()),
@@ -586,7 +586,7 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(e) => {
-                    *guard = None;
+                    guard.file = None;
                     return Err(KvmError::new(
                         post_write_err_code,
                         format!("USB UIA serial {} read error: {e}", path.display()),
