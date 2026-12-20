@@ -252,6 +252,7 @@ describe('AG native transcript event bridge',()=>{
  });
 
  it('discovers a late-created transcript file and binds fileWatcher even when directory FSEvents are silent before start',async()=>{
+   watchGate.emulateHealthyWatcherOnHostEnospc=true;
    const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-late-silent-'));roots.push(home);
    const file=agyTranscriptFile(home,'fsevents-silent-before-start')!;
    const baseFileWatches=watchGate.fileWatchCount;
