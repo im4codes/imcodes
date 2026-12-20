@@ -11868,7 +11868,7 @@ async fn native_v4l2m2m_plan_selection_without_ffmpeg_and_fallback_when_absent()
     assert_eq!(plan.performance_tier, KvmPerformanceTier::Standard);
     assert_eq!(plan.fps, 15);
     assert_eq!((plan.max_width, plan.max_height), (1920, 1080));
-    assert_eq!(plan.threads, Some(3));
+    assert_eq!(plan.threads, Some(4));
     assert_eq!(plan.v4l2_m2m_device.as_deref(), Some("/dev/video0"));
     assert_eq!(plan.backend.as_str(), KVM_ENCODER_BACKEND_NATIVE_V4L2M2M);
 
@@ -16481,5 +16481,345 @@ async fn explicit_mjpeg_session_never_auto_upgrades_to_h264() {
 
     plugin.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v4l2_capture_drain_keeps_newest_requeues_stale_and_drops_on_full() {
+    use super::driver::KvmCapturedFrame;
+    use super::v4l2_capture::{
+        drain_latest_ready_buffer, try_send_frame_nonblocking, CaptureSendOutcome,
+    };
+
+    // Multiple ready buffers + empty buffer + EAGAIN: keep newest valid buffer, requeue stale/empty.
+    let mut dq_seq = std::collections::VecDeque::from([
+        Ok((1, 200)),
+        Ok((3, 0)),
+        Ok((2, 300)),
+        #[cfg(unix)]
+        Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+        #[cfg(not(unix))]
+        Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "would block")),
+    ]);
+    let mut requeued = Vec::new();
+    let (latest, err) = drain_latest_ready_buffer(
+        (0, 100),
+        || dq_seq.pop_front().unwrap(),
+        |idx| {
+            requeued.push(idx);
+            Ok(())
+        },
+    );
+    assert!(err.is_none());
+    assert_eq!(latest, Some((2, 300)));
+    assert_eq!(requeued, vec![0, 3, 1]);
+
+    // Fatal DQBUF error while draining still preserves latest valid buffer and surfaces the error.
+    let mut dq_err = std::collections::VecDeque::from([
+        Ok((1, 200)),
+        Err(std::io::Error::new(std::io::ErrorKind::Other, "device vanished")),
+    ]);
+    let mut requeued_err = Vec::new();
+    let (latest_err, surfaced) = drain_latest_ready_buffer(
+        (0, 100),
+        || dq_err.pop_front().unwrap(),
+        |idx| {
+            requeued_err.push(idx);
+            Ok(())
+        },
+    );
+    assert_eq!(latest_err, Some((1, 200)));
+    assert_eq!(requeued_err, vec![0]);
+    assert!(surfaced.is_some());
+
+    // Non-blocking frame delivery drops immediately when channel is full and respects stop/closed.
+    let (tx, rx) = mpsc::channel::<Result<KvmCapturedFrame, KvmError>>(1);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mk_frame = |tag: u8| KvmCapturedFrame {
+        jpeg_bytes: vec![tag],
+        width: Some(16),
+        height: Some(16),
+    };
+    assert_eq!(
+        try_send_frame_nonblocking(&tx, mk_frame(1), &stop_rx),
+        CaptureSendOutcome::Sent
+    );
+    assert_eq!(
+        try_send_frame_nonblocking(&tx, mk_frame(2), &stop_rx),
+        CaptureSendOutcome::DroppedFull
+    );
+    let _ = stop_tx.send(true);
+    assert_eq!(
+        try_send_frame_nonblocking(&tx, mk_frame(3), &stop_rx),
+        CaptureSendOutcome::Closed
+    );
+    let _ = stop_tx.send(false);
+    drop(rx);
+    assert_eq!(
+        try_send_frame_nonblocking(&tx, mk_frame(4), &stop_rx),
+        CaptureSendOutcome::Closed
+    );
+}
+
+#[test]
+fn raw_rx_drain_keeps_latest_counts_drops_and_preserves_trailing_error() {
+    use super::driver::KvmCapturedFrame;
+    use super::video::{drain_raw_rx_latest, DrainedRawFrame};
+
+    let (tx, mut rx) = mpsc::channel::<Result<KvmCapturedFrame, KvmError>>(4);
+    let mk = |tag: u8| KvmCapturedFrame {
+        jpeg_bytes: vec![tag],
+        width: Some(32),
+        height: Some(32),
+    };
+    tx.try_send(Ok(mk(2))).unwrap();
+    tx.try_send(Err(KvmError::new(KVM_ERROR_STREAMER_UNAVAILABLE, "boom")))
+        .unwrap();
+
+    match drain_raw_rx_latest(Some(Ok(mk(1))), &mut rx) {
+        DrainedRawFrame::Frame {
+            frame,
+            dropped,
+            trailing_err,
+        } => {
+            assert_eq!(frame.jpeg_bytes, vec![2]);
+            assert_eq!(dropped, 1);
+            assert_eq!(
+                trailing_err.as_ref().map(|e| e.code),
+                Some(KVM_ERROR_STREAMER_UNAVAILABLE)
+            );
+        }
+        other => panic!("expected DrainedRawFrame::Frame, got {}", match other {
+            DrainedRawFrame::Err(_) => "Err",
+            DrainedRawFrame::Closed => "Closed",
+            DrainedRawFrame::Frame { .. } => "Frame",
+        }),
+    }
+
+    assert!(matches!(
+        drain_raw_rx_latest(
+            Some(Err(KvmError::new(KVM_ERROR_STREAMER_UNAVAILABLE, "direct"))),
+            &mut rx
+        ),
+        DrainedRawFrame::Err(_)
+    ));
+    assert!(matches!(
+        drain_raw_rx_latest(None, &mut rx),
+        DrainedRawFrame::Closed
+    ));
+}
+
+#[test]
+fn fast_frame_fingerprint_detects_single_byte_and_length_changes_on_large_frame() {
+    use super::video::fast_frame_fingerprint;
+
+    let mut base = vec![0x5au8; 600 * 1024];
+    for (i, b) in base.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(31) ^ (i >> 7)) as u8;
+    }
+    let fp_base = fast_frame_fingerprint(&base);
+    assert_eq!(fp_base, fast_frame_fingerprint(&base));
+
+    for idx in [0usize, 300 * 1024, base.len() - 1] {
+        let mut flipped = base.clone();
+        flipped[idx] ^= 0x01;
+        assert_ne!(
+            fp_base,
+            fast_frame_fingerprint(&flipped),
+            "1-byte flip at offset {idx} must change fingerprint"
+        );
+    }
+
+    let mut with_zero_1 = base.clone();
+    with_zero_1.push(0);
+    assert_ne!(fp_base, fast_frame_fingerprint(&with_zero_1));
+
+    let mut with_zero_8 = base.clone();
+    with_zero_8.extend_from_slice(&[0u8; 8]);
+    assert_ne!(fp_base, fast_frame_fingerprint(&with_zero_8));
+    assert_ne!(
+        fast_frame_fingerprint(&[]),
+        fast_frame_fingerprint(&[0u8])
+    );
+}
+
+#[test]
+fn h264_pacing_ignores_idle_fps_while_mjpeg_preserves_idle_throttling() {
+    use super::encoder::KvmVideoCodec;
+    use super::video::compute_min_interval_ms;
+
+    assert_eq!(
+        compute_min_interval_ms(KvmVideoCodec::H264, 15, 2, 15, false),
+        Duration::from_millis(66)
+    );
+    assert_eq!(
+        compute_min_interval_ms(KvmVideoCodec::H264, 15, 2, 7, false),
+        Duration::from_millis(142)
+    );
+    assert_eq!(
+        compute_min_interval_ms(KvmVideoCodec::Mjpeg, 15, 2, 15, false),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        compute_min_interval_ms(KvmVideoCodec::Mjpeg, 15, 2, 15, true),
+        Duration::from_millis(66)
+    );
+}
+
+#[test]
+fn native_v4l2m2m_decode_workers_and_overload_step_up_hysteresis_and_non_backlog_pacing() {
+    use super::encoder::{
+        compute_encoder_plan, FfmpegCapabilities, HostProfile, KvmEncoderBackend, KvmVideoCodec,
+        OverloadDecision, OverloadMonitor,
+    };
+    use super::v4l2_m2m::{compute_native_service_duration, select_native_au_duration};
+    use std::time::Instant;
+
+    // 4-core host gets 4 decode workers (clamped to 2..=4).
+    let caps = FfmpegCapabilities {
+        selected_h264: Some(KvmEncoderBackend::NativeV4l2m2m),
+        available_h264_encoders: vec![KvmEncoderBackend::NativeV4l2m2m],
+        v4l2_m2m_device: Some("/dev/video0".to_string()),
+        ..Default::default()
+    };
+    for (cores, expected) in [(1usize, 2usize), (2, 2), (4, 4), (8, 4)] {
+        let host = HostProfile {
+            cpu_cores: cores,
+            arch: "armv7".to_string(),
+            mem_total_mib: Some(1024),
+            mem_available_mib: Some(768),
+        };
+        let plan = compute_encoder_plan(
+            &host,
+            &caps,
+            Some(KvmVideoCodec::Auto),
+            15,
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(plan.backend, KvmEncoderBackend::NativeV4l2m2m);
+        assert_eq!(plan.threads, Some(expected), "cores={cores}");
+    }
+
+    // Effective service time ignores sparse inter-AU pacing gaps and excludes cold-start AU #0.
+    let service = compute_native_service_duration(
+        Duration::from_millis(25),
+        Duration::from_millis(120),
+        Duration::from_millis(40),
+        4,
+    );
+    assert_eq!(service, Duration::from_millis(40));
+    assert_eq!(
+        select_native_au_duration(
+            true,
+            Some(service),
+            Duration::from_millis(500),
+            None,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        select_native_au_duration(
+            false,
+            Some(service),
+            Duration::from_millis(90),
+            Some(Duration::from_millis(450)),
+            false
+        ),
+        Some(service)
+    );
+    assert_eq!(
+        select_native_au_duration(
+            false,
+            None,
+            Duration::from_millis(60),
+            Some(Duration::from_millis(450)),
+            false
+        ),
+        Some(Duration::from_millis(60))
+    );
+
+    // Step-up hysteresis: 5 -> 7 -> 10 -> 15 with cooldown, memory gate, and ceiling at initial_fps.
+    let mut mon = OverloadMonitor::with_policy(15, false, false);
+    let mut now = Instant::now();
+    // Force step downs: 15 -> 7 -> 5.
+    for expected in [7u64, 5] {
+        let mut stepped = None;
+        for _ in 0..3 {
+            let d = mon.record_encode_duration_with_interval_at(
+                Duration::from_millis(500),
+                Duration::from_millis(66),
+                now,
+            );
+            if matches!(d, OverloadDecision::StepDown { .. }) {
+                stepped = Some(d);
+            }
+            now += Duration::from_millis(100);
+        }
+        assert!(matches!(stepped, Some(OverloadDecision::StepDown { new_fps, .. }) if new_fps == expected));
+    }
+
+    // Fast frames inside cooldown MUST NOT oscillate back up.
+    for _ in 0..12 {
+        assert_eq!(
+            mon.record_encode_duration_with_interval_at(
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+                now,
+            ),
+            OverloadDecision::Ok
+        );
+        now += Duration::from_millis(50);
+    }
+    assert_eq!(mon.current_fps(), 5);
+
+    // After cooldown, low memory blocks step-up.
+    now += Duration::from_secs(6);
+    assert_eq!(mon.record_mem_available(Some(80)), OverloadDecision::Ok);
+    for _ in 0..12 {
+        assert_eq!(
+            mon.record_encode_duration_with_interval_at(
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+                now,
+            ),
+            OverloadDecision::Ok
+        );
+        now += Duration::from_millis(50);
+    }
+    assert_eq!(mon.current_fps(), 5);
+
+    // Restore healthy memory and verify smooth recovery 5 -> 7 -> 10 -> 15, then clamp at 15.
+    assert_eq!(mon.record_mem_available(Some(700)), OverloadDecision::Ok);
+    for expected in [7u64, 10, 15] {
+        now += Duration::from_secs(6);
+        let mut last = OverloadDecision::Ok;
+        for _ in 0..10 {
+            last = mon.record_encode_duration_with_interval_at(
+                Duration::from_millis(20),
+                Duration::from_millis(66),
+                now,
+            );
+            now += Duration::from_millis(20);
+        }
+        assert!(
+            matches!(last, OverloadDecision::StepUp { new_fps, .. } if new_fps == expected),
+            "expected StepUp to {expected}, got {last:?}"
+        );
+    }
+    now += Duration::from_secs(10);
+    for _ in 0..12 {
+        assert_eq!(
+            mon.record_encode_duration_with_interval_at(
+                Duration::from_millis(10),
+                Duration::from_millis(66),
+                now,
+            ),
+            OverloadDecision::Ok
+        );
+    }
+    assert_eq!(mon.current_fps(), 15);
 }
 

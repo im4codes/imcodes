@@ -1278,7 +1278,7 @@ pub fn compute_encoder_plan(
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
                     .map(|n| n.clamp(1, 4));
-                Some(env_override.unwrap_or_else(|| host.cpu_cores.saturating_sub(1).clamp(2, 3)))
+                Some(env_override.unwrap_or_else(|| host.cpu_cores.clamp(2, 4)))
             } else {
                 Some(host.cpu_cores.clamp(1, 4))
             },
@@ -2259,20 +2259,29 @@ pub fn parse_h264_sps_dimensions(sps_nal: &[u8]) -> Option<(u32, u32)> {
         .then_some((width, height))
 }
 
+const STEP_UP_FAST_STREAK: u32 = 10;
+const STEP_UP_HEADROOM_FACTOR: f64 = 0.7;
+const STEP_UP_COOLDOWN: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverloadDecision {
     Ok,
     StepDown { new_fps: u64, reason: String },
+    StepUp { new_fps: u64, reason: String },
     TripCircuitBreaker { reason: String },
 }
 
 #[derive(Debug, Clone)]
 pub struct OverloadMonitor {
+    initial_fps: u64,
     current_fps: u64,
     ema_encode_ms: Option<f64>,
     samples: usize,
     slow_streak: u32,
+    fast_streak: u32,
     low_mem_streak: u32,
+    last_mem_available_mib: Option<u64>,
+    last_step_change_at: Option<Instant>,
     step_downs: u32,
     allow_slow_encode_trip: bool,
     allow_low_mem_trip: bool,
@@ -2288,12 +2297,17 @@ impl OverloadMonitor {
         allow_slow_encode_trip: bool,
         allow_low_mem_trip: bool,
     ) -> Self {
+        let clamped_initial = initial_fps.max(1);
         Self {
-            current_fps: initial_fps.max(1),
+            initial_fps: clamped_initial,
+            current_fps: clamped_initial,
             ema_encode_ms: None,
             samples: 0,
             slow_streak: 0,
+            fast_streak: 0,
             low_mem_streak: 0,
+            last_mem_available_mib: None,
+            last_step_change_at: None,
             step_downs: 0,
             allow_slow_encode_trip,
             allow_low_mem_trip,
@@ -2303,6 +2317,10 @@ impl OverloadMonitor {
     pub fn set_policy(&mut self, allow_slow_encode_trip: bool, allow_low_mem_trip: bool) {
         self.allow_slow_encode_trip = allow_slow_encode_trip;
         self.allow_low_mem_trip = allow_low_mem_trip;
+    }
+
+    pub fn initial_fps(&self) -> u64 {
+        self.initial_fps
     }
 
     pub fn current_fps(&self) -> u64 {
@@ -2323,15 +2341,43 @@ impl OverloadMonitor {
         }
     }
 
+    pub fn step_up_fps(fps: u64, max_fps: u64) -> Option<u64> {
+        if fps >= max_fps {
+            return None;
+        }
+        let next = match fps {
+            0..=1 => 2,
+            2..=4 => 5,
+            5..=6 => 7,
+            7..=9 => 10,
+            10..=14 => 15,
+            n => n.saturating_add(5),
+        };
+        Some(next.min(max_fps))
+    }
+
     pub fn record_encode_duration(&mut self, duration: Duration) -> OverloadDecision {
         let min_interval = Duration::from_secs_f64(1.0 / (self.current_fps.max(1) as f64));
-        self.record_encode_duration_with_interval(duration, min_interval)
+        self.record_encode_duration_with_interval_at(duration, min_interval, Instant::now())
     }
 
     pub fn record_encode_duration_with_interval(
         &mut self,
         duration: Duration,
         effective_min_interval: Duration,
+    ) -> OverloadDecision {
+        self.record_encode_duration_with_interval_at(
+            duration,
+            effective_min_interval,
+            Instant::now(),
+        )
+    }
+
+    pub fn record_encode_duration_with_interval_at(
+        &mut self,
+        duration: Duration,
+        effective_min_interval: Duration,
+        now: Instant,
     ) -> OverloadDecision {
         let ms = duration.as_secs_f64() * 1_000.0;
         let next_ema = match self.ema_encode_ms {
@@ -2345,6 +2391,7 @@ impl OverloadMonitor {
         let frame_interval_ms =
             base_interval_ms.max(effective_min_interval.as_secs_f64() * 1_000.0);
         if self.samples >= 2 && next_ema > frame_interval_ms * ENCODE_LATENCY_OVERLOAD_FACTOR {
+            self.fast_streak = 0;
             self.slow_streak += 1;
             if self.slow_streak >= 2 {
                 self.slow_streak = 0;
@@ -2354,20 +2401,59 @@ impl OverloadMonitor {
                         next_ema, ENCODE_LATENCY_OVERLOAD_FACTOR, frame_interval_ms
                     ),
                     self.allow_slow_encode_trip,
+                    now,
                 );
             }
+            return OverloadDecision::Ok;
+        }
+        self.slow_streak = 0;
+
+        if self.current_fps < self.initial_fps {
+            let mem_ok = self
+                .last_mem_available_mib
+                .is_none_or(|avail| avail >= LOW_MEMORY_THRESHOLD_MIB);
+            let cooldown_ok = self
+                .last_step_change_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= STEP_UP_COOLDOWN);
+            if mem_ok && cooldown_ok {
+                if let Some(next_fps) = Self::step_up_fps(self.current_fps, self.initial_fps) {
+                    let target_ms = (1_000.0 / (next_fps.max(1) as f64)) * STEP_UP_HEADROOM_FACTOR;
+                    if ms <= target_ms && next_ema <= target_ms {
+                        self.fast_streak += 1;
+                        if self.fast_streak >= STEP_UP_FAST_STREAK {
+                            self.fast_streak = 0;
+                            self.current_fps = next_fps;
+                            self.last_step_change_at = Some(now);
+                            if next_fps >= self.initial_fps {
+                                self.step_downs = 0;
+                            }
+                            return OverloadDecision::StepUp {
+                                new_fps: next_fps,
+                                reason: format!(
+                                    "H.264 encode avg {:.0}ms stayed below {:.0}ms headroom for {} consecutive frames",
+                                    next_ema, target_ms, STEP_UP_FAST_STREAK
+                                ),
+                            };
+                        }
+                        return OverloadDecision::Ok;
+                    }
+                }
+            }
+            self.fast_streak = 0;
         } else {
-            self.slow_streak = 0;
+            self.fast_streak = 0;
         }
         OverloadDecision::Ok
     }
 
     pub fn record_mem_available(&mut self, mem_available_mib: Option<u64>) -> OverloadDecision {
+        self.last_mem_available_mib = mem_available_mib;
         let Some(avail) = mem_available_mib else {
             self.low_mem_streak = 0;
             return OverloadDecision::Ok;
         };
         if avail < LOW_MEMORY_THRESHOLD_MIB {
+            self.fast_streak = 0;
             self.low_mem_streak += 1;
             if self.low_mem_streak >= LOW_MEMORY_STREAK_LIMIT {
                 self.low_mem_streak = 0;
@@ -2376,6 +2462,7 @@ impl OverloadMonitor {
                         "MemAvailable {avail} MiB below {LOW_MEMORY_THRESHOLD_MIB} MiB threshold for {LOW_MEMORY_STREAK_LIMIT} consecutive checks"
                     ),
                     self.allow_low_mem_trip,
+                    Instant::now(),
                 );
             }
             return OverloadDecision::Ok;
@@ -2384,7 +2471,12 @@ impl OverloadMonitor {
         OverloadDecision::Ok
     }
 
-    fn step_down_or_trip(&mut self, reason: String, allow_trip: bool) -> OverloadDecision {
+    fn step_down_or_trip(
+        &mut self,
+        reason: String,
+        allow_trip: bool,
+        now: Instant,
+    ) -> OverloadDecision {
         if allow_trip && self.step_downs >= 2 {
             return OverloadDecision::TripCircuitBreaker { reason };
         }
@@ -2393,6 +2485,8 @@ impl OverloadMonitor {
             self.step_downs += 1;
             self.ema_encode_ms = None;
             self.samples = 0;
+            self.fast_streak = 0;
+            self.last_step_change_at = Some(now);
             OverloadDecision::StepDown {
                 new_fps: next_fps,
                 reason,
@@ -2402,6 +2496,8 @@ impl OverloadMonitor {
         } else {
             self.ema_encode_ms = None;
             self.samples = 0;
+            self.fast_streak = 0;
+            self.last_step_change_at = Some(now);
             OverloadDecision::Ok
         }
     }
@@ -2679,9 +2775,16 @@ impl KvmH264EncoderProcess {
     }
 
     pub fn record_au_completed(&mut self) -> (Option<Duration>, Option<(u32, u32)>) {
+        self.record_au_completed_with_hint(None)
+    }
+
+    pub fn record_au_completed_with_hint(
+        &mut self,
+        reported_service_dur: Option<Duration>,
+    ) -> (Option<Duration>, Option<(u32, u32)>) {
         match self {
             Self::Ffmpeg(p) => p.record_au_completed(),
-            Self::NativeV4l2m2m(p) => p.record_au_completed(),
+            Self::NativeV4l2m2m(p) => p.record_au_completed_with_service_time(reported_service_dur),
         }
     }
 

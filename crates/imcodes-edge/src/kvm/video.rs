@@ -21,7 +21,6 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use reqwest::Response;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
@@ -1704,8 +1703,8 @@ struct FrameEmitter {
     chain_repair_pending: bool,
     deferred_frame: Option<KvmCapturedFrame>,
     deferred_for_backpressure: bool,
-    last_sent_hash: Option<[u8; 32]>,
-    last_fed_hash: Option<[u8; 32]>,
+    last_sent_hash: Option<[u8; 16]>,
+    last_fed_hash: Option<[u8; 16]>,
     last_sent_at: Option<Instant>,
     last_emit_at: Option<Instant>,
     active_plan: EncoderPlan,
@@ -1798,13 +1797,13 @@ impl FrameEmitter {
         let is_active =
             last_in > 0 && now_ms.saturating_sub(last_in) <= KVM_LIMIT_ACTIVE_INPUT_HOLD_MS;
         let cap = self.active_fps_cap(target_active_fps);
-        let target_fps = if is_active {
-            target_active_fps.min(cap)
-        } else {
-            target_idle_fps.min(cap)
-        }
-        .max(KVM_LIMIT_MIN_FPS);
-        Some(Duration::from_millis((1_000 / target_fps).max(1)))
+        Some(compute_min_interval_ms(
+            self.active_plan.codec,
+            target_active_fps,
+            target_idle_fps,
+            cap,
+            is_active,
+        ))
     }
 
     async fn stall_limit(&self, encoder_proc: Option<&KvmH264EncoderProcess>) -> Duration {
@@ -1820,7 +1819,7 @@ impl FrameEmitter {
         jpeg_bytes: Vec<u8>,
         width: Option<u32>,
         height: Option<u32>,
-        fingerprint: [u8; 32],
+        fingerprint: [u8; 16],
         heartbeat: bool,
     ) -> bool {
         let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1998,6 +1997,74 @@ impl FrameEmitter {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_step_up(
+        &mut self,
+        new_fps: u64,
+        auth_rx: &watch::Receiver<bool>,
+        out_tx: &mpsc::UnboundedSender<Value>,
+        caps: &[String],
+        backend_id: &str,
+        reason: &str,
+    ) -> bool {
+        let mut st = self.state.lock().await;
+        let is_current = st
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.generation == self.my_gen && rt.queue_gen == self.queue_gen);
+        if !is_current {
+            return false;
+        }
+        let viewer_max_active = st
+            .viewers
+            .values()
+            .map(|v| v.active_fps)
+            .max()
+            .unwrap_or(KVM_LIMIT_ACTIVE_DEFAULT_FPS)
+            .max(KVM_LIMIT_MIN_FPS);
+        let plan_ceiling = self
+            .h264_recovery_plan
+            .as_ref()
+            .map(|p| p.fps.max(KVM_LIMIT_MIN_FPS))
+            .unwrap_or(viewer_max_active);
+        let max_allowed = viewer_max_active.min(plan_ceiling).max(KVM_LIMIT_MIN_FPS);
+        let clamped_fps = new_fps.clamp(KVM_LIMIT_MIN_FPS, max_allowed);
+        if clamped_fps <= self.active_plan.fps {
+            return true;
+        }
+        self.active_plan.fps = clamped_fps;
+        self.overload_fps_cap = if clamped_fps >= plan_ceiling {
+            None
+        } else {
+            Some(clamped_fps)
+        };
+        if let Some(ref mut rt) = st.runtime {
+            rt.actual_fps = clamped_fps;
+        }
+        let vc = st.viewers.len();
+        self.viewer_count_atomic.store(vc, Ordering::Release);
+        let diag = self.latest_diagnostics.read().ok().and_then(|g| g.clone());
+        eprintln!(
+            "imcodes-edge: kvm video step up backend={} encoder={} fps={} reason={}",
+            backend_id,
+            self.active_plan.backend.as_str(),
+            clamped_fps,
+            reason
+        );
+        emit_video_streaming_state(
+            auth_rx,
+            out_tx,
+            caps,
+            backend_id,
+            vc,
+            clamped_fps,
+            &self.active_plan,
+            Some(reason),
+            diag.as_ref(),
+        );
+        true
+    }
+
     async fn trip_to_mjpeg(
         &mut self,
         encoder_proc: &mut Option<KvmH264EncoderProcess>,
@@ -2095,7 +2162,7 @@ impl FrameEmitter {
         let Some(cached) = self.latest_frame.lock().await.clone() else {
             return true;
         };
-        let fingerprint = sha256_bytes(&cached.bytes);
+        let fingerprint = fast_frame_fingerprint(&cached.bytes);
         self.emit_mjpeg_frame(cached.bytes, cached.width, cached.height, fingerprint, false)
             .await
     }
@@ -2374,7 +2441,7 @@ impl FrameEmitter {
 
             if self.active_plan.codec == KvmVideoCodec::H264 {
                 match overload.record_mem_available(mem_probe()) {
-                    OverloadDecision::Ok => {}
+                    OverloadDecision::Ok | OverloadDecision::StepUp { .. } => {}
                     OverloadDecision::StepDown { new_fps, reason } => {
                         if !self
                             .sync_step_down(new_fps, auth_rx, out_tx, caps, backend_id, &reason)
@@ -2403,7 +2470,7 @@ impl FrameEmitter {
             }
         }
 
-        let fingerprint = sha256_bytes(&frame.jpeg_bytes);
+        let fingerprint = fast_frame_fingerprint(&frame.jpeg_bytes);
         let is_duplicate = self.last_sent_hash == Some(fingerprint);
 
         if self.active_plan.codec != KvmVideoCodec::H264 {
@@ -2559,10 +2626,13 @@ async fn handle_encoder_event(
     timings: &StreamTimings,
 ) -> bool {
     match enc_event {
-        Some(EncoderOutputEvent::AccessUnit { au, .. }) => {
+        Some(EncoderOutputEvent::AccessUnit {
+            au,
+            encode_duration,
+        }) => {
             let (encode_dur, input_dims) = encoder_proc
                 .as_mut()
-                .map(|p| p.record_au_completed())
+                .map(|p| p.record_au_completed_with_hint(encode_duration))
                 .unwrap_or((None, None));
             if emitter.deferred_for_backpressure {
                 emitter.deferred_for_backpressure = false;
@@ -2606,6 +2676,14 @@ async fn handle_encoder_event(
                         OverloadDecision::StepDown { new_fps, reason } => {
                             if !emitter
                                 .sync_step_down(new_fps, auth_rx, out_tx, caps, backend_id, &reason)
+                                .await
+                            {
+                                return false;
+                            }
+                        }
+                        OverloadDecision::StepUp { new_fps, reason } => {
+                            if !emitter
+                                .sync_step_up(new_fps, auth_rx, out_tx, caps, backend_id, &reason)
                                 .await
                             {
                                 return false;
@@ -2760,7 +2838,7 @@ async fn run_video_capture_loop(
             break;
         }
 
-        let (raw_tx, mut raw_rx) = mpsc::channel::<Result<KvmCapturedFrame, KvmError>>(4);
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Result<KvmCapturedFrame, KvmError>>(2);
         let (h264_tx, mut h264_rx) = mpsc::channel::<Result<Vec<u8>, KvmError>>(8);
         let (attempt_stop_tx, attempt_stop_rx) = watch::channel(false);
         let use_raw_h264 =
@@ -2926,8 +3004,15 @@ async fn run_video_capture_loop(
                     break;
                 }
                 msg = raw_rx.recv(), if !use_raw_h264 => {
-                    match msg {
-                        Some(Ok(frame)) => {
+                    match drain_raw_rx_latest(msg, &mut raw_rx) {
+                        DrainedRawFrame::Frame {
+                            frame,
+                            dropped,
+                            trailing_err,
+                        } => {
+                            if dropped > 0 {
+                                emitter.dropped_total.fetch_add(dropped, Ordering::Relaxed);
+                            }
                             got_first_frame = true;
                             idle_deadline = tokio::time::Instant::now() + timings.stream_idle_timeout;
                             emitted_outage_err = false;
@@ -2949,8 +3034,19 @@ async fn run_video_capture_loop(
                                 let _ = driver_handle.await;
                                 break 'outer;
                             }
+                            if let Some(err) = trailing_err {
+                                if matches!(
+                                    err.code,
+                                    KVM_ERROR_AUTH_FAILED | KVM_ERROR_DRIVER_NOT_IMPLEMENTED
+                                ) {
+                                    fatal_err = Some(err);
+                                } else {
+                                    last_stream_err = Some(err);
+                                }
+                                break;
+                            }
                         }
-                        Some(Err(err)) => {
+                        DrainedRawFrame::Err(err) => {
                             if matches!(
                                 err.code,
                                 KVM_ERROR_AUTH_FAILED | KVM_ERROR_DRIVER_NOT_IMPLEMENTED
@@ -2961,7 +3057,7 @@ async fn run_video_capture_loop(
                             }
                             break;
                         }
-                        None => {
+                        DrainedRawFrame::Closed => {
                             break;
                         }
                     }
@@ -3889,12 +3985,116 @@ pub fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
+pub(super) enum DrainedRawFrame {
+    Frame {
+        frame: KvmCapturedFrame,
+        dropped: u64,
+        trailing_err: Option<KvmError>,
+    },
+    Err(KvmError),
+    Closed,
+}
+
+pub(super) fn drain_raw_rx_latest(
+    first: Option<Result<KvmCapturedFrame, KvmError>>,
+    raw_rx: &mut mpsc::Receiver<Result<KvmCapturedFrame, KvmError>>,
+) -> DrainedRawFrame {
+    let mut latest = match first {
+        Some(Ok(frame)) => frame,
+        Some(Err(err)) => return DrainedRawFrame::Err(err),
+        None => return DrainedRawFrame::Closed,
+    };
+    let mut dropped = 0u64;
+    loop {
+        match raw_rx.try_recv() {
+            Ok(Ok(newer)) => {
+                latest = newer;
+                dropped = dropped.saturating_add(1);
+            }
+            Ok(Err(err)) => {
+                return DrainedRawFrame::Frame {
+                    frame: latest,
+                    dropped,
+                    trailing_err: Some(err),
+                };
+            }
+            Err(mpsc::error::TryRecvError::Empty)
+            | Err(mpsc::error::TryRecvError::Disconnected) => {
+                return DrainedRawFrame::Frame {
+                    frame: latest,
+                    dropped,
+                    trailing_err: None,
+                };
+            }
+        }
+    }
+}
+
+pub(super) fn compute_min_interval_ms(
+    codec: KvmVideoCodec,
+    target_active_fps: u64,
+    target_idle_fps: u64,
+    active_fps_cap: u64,
+    is_active: bool,
+) -> Duration {
+    // H.264 already deduplicates unchanged frames to 0 encode / 0 network bytes, so
+    // changed frames MUST NOT be held back by idle_fps (e.g. 2 FPS / 500ms).
+    // Preserve idle_fps throttling for MJPEG passthrough where static/heartbeat frames
+    // carry full JPEG bandwidth.
+    let target_fps = if codec == KvmVideoCodec::H264 || is_active {
+        target_active_fps.min(active_fps_cap)
+    } else {
+        target_idle_fps.min(active_fps_cap)
+    }
+    .max(KVM_LIMIT_MIN_FPS);
+    Duration::from_millis((1_000 / target_fps).max(1))
+}
+
+pub(super) fn fast_frame_fingerprint(bytes: &[u8]) -> [u8; 16] {
+    // Deterministic 128-bit full-buffer fingerprint using two independent 64-bit
+    // word-chunked FNV/splitmix lanes seeded with exact byte length.
+    let len = bytes.len() as u64;
+    let mut h1 = len.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xcbf2_9ce4_8422_2325;
+    let mut h2 = len
+        .rotate_left(32)
+        .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ 0x94d0_49bb_1331_11eb;
+
+    let mut chunks = bytes.chunks_exact(16);
+    for chunk in &mut chunks {
+        let w0 = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        h1 = (h1 ^ w0).wrapping_mul(0x1000_0000_01b3);
+        h2 = (h2 ^ w1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h1 = h1.rotate_left(27) ^ h2;
+        h2 = h2.rotate_left(31).wrapping_add(w0);
+    }
+
+    let rem = chunks.remainder();
+    let mut tail_lo = 0u64;
+    let mut tail_hi = 0u64;
+    for (i, &b) in rem.iter().enumerate() {
+        if i < 8 {
+            tail_lo |= u64::from(b) << (i * 8);
+        } else {
+            tail_hi |= u64::from(b) << ((i - 8) * 8);
+        }
+    }
+    h1 ^= tail_lo ^ len.wrapping_mul(0x517c_c1b7_2722_0a95);
+    h2 ^= tail_hi ^ (len ^ 0xa076_1d64_78bd_642f);
+
+    h1 = (h1 ^ (h1 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h2 = (h2 ^ (h2 >> 30)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h1 ^= h2 >> 17;
+    h2 ^= h1 >> 23;
+    h1 = (h1 ^ (h1 >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h2 = (h2 ^ (h2 >> 27)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h1 ^= h1 >> 31;
+    h2 ^= h2 >> 31;
+
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&h1.to_le_bytes());
+    out[8..16].copy_from_slice(&h2.to_le_bytes());
     out
 }
 

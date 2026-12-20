@@ -62,6 +62,7 @@ pub fn decode_jpeg_to_nv12(
 ) -> Result<Nv12Frame, String> {
     let mut scratch = Vec::new();
     decode_jpeg_to_nv12_with_scratch(jpeg, max_width, max_height, &mut scratch)
+        .map(|(frame, _, _)| frame)
 }
 
 fn decode_jpeg_to_nv12_with_scratch(
@@ -69,11 +70,12 @@ fn decode_jpeg_to_nv12_with_scratch(
     max_width: u32,
     max_height: u32,
     scratch: &mut Vec<u8>,
-) -> Result<Nv12Frame, String> {
+) -> Result<(Nv12Frame, Duration, Duration), String> {
     if jpeg.is_empty() {
         return Err("empty JPEG payload".to_string());
     }
 
+    let decode_started = Instant::now();
     let base_options = DecoderOptions::default()
         .set_max_width(KVM_LIMIT_MAX_IMAGE_DIMENSION as usize)
         .set_max_height(KVM_LIMIT_MAX_IMAGE_DIMENSION as usize);
@@ -103,9 +105,11 @@ fn decode_jpeg_to_nv12_with_scratch(
     }
     dec.decode_into(&mut scratch[..needed])
         .map_err(|e| format!("zune-jpeg decode error: {e:?}"))?;
+    let decode_dur = decode_started.elapsed();
     let actual_out = dec.get_output_colorspace().unwrap_or(requested_out);
     let pixels = &scratch[..needed];
 
+    let pack_started = Instant::now();
     let data = match actual_out {
         ColorSpace::YCbCr => {
             pack_ycbcr_interleaved_to_nv12(pixels, src_w as usize, src_h as usize, dst_w as usize, dst_h as usize)?
@@ -120,12 +124,46 @@ fn decode_jpeg_to_nv12_with_scratch(
             return Err(format!("unsupported zune-jpeg output colorspace: {other:?}"));
         }
     };
+    let pack_dur = pack_started.elapsed();
 
-    Ok(Nv12Frame {
-        width: dst_w,
-        height: dst_h,
-        data,
-    })
+    Ok((
+        Nv12Frame {
+            width: dst_w,
+            height: dst_h,
+            data,
+        },
+        decode_dur,
+        pack_dur,
+    ))
+}
+
+pub(super) fn compute_native_service_duration(
+    hw_dur: Duration,
+    decode_dur: Duration,
+    pack_dur: Duration,
+    decode_workers: usize,
+) -> Duration {
+    let parallel_decode = (decode_dur + pack_dur).div_f64(decode_workers.max(1) as f64);
+    hw_dur.max(parallel_decode)
+}
+
+pub(super) fn select_native_au_duration(
+    is_cold_start_au: bool,
+    reported_service_dur: Option<Duration>,
+    in_flight_dur: Duration,
+    prev_au_elapsed: Option<Duration>,
+    had_backlog: bool,
+) -> Option<Duration> {
+    if is_cold_start_au {
+        return None;
+    }
+    if let Some(service_dur) = reported_service_dur {
+        return Some(service_dur);
+    }
+    if !had_backlog {
+        return Some(in_flight_dur);
+    }
+    prev_au_elapsed.map(|prev| prev.min(in_flight_dur))
 }
 
 fn alloc_nv12(dst_w: usize, dst_h: usize) -> (Vec<u8>, usize) {
@@ -155,13 +193,21 @@ fn pack_ycbcr_interleaved_to_nv12(
 
     if dst_w <= src_w && dst_h <= src_h && (src_w & !1) == dst_w && (src_h & !1) == dst_h {
         // Direct 1:1 path (zero resize; crops at most 1 odd border pixel cleanly).
-        for cy in 0..(dst_h / 2) {
-            let y0_idx = (cy * 2) * row_stride;
-            let y1_idx = y0_idx + row_stride;
-            let r0 = &src[y0_idx..y0_idx + dst_w * 3];
-            let r1 = &src[y1_idx..y1_idx + dst_w * 3];
-            let (dy0, dy1) = y_plane[(cy * 2) * dst_w..(cy * 2 + 2) * dst_w].split_at_mut(dst_w);
-            let duv = &mut uv_plane[cy * dst_w..(cy + 1) * dst_w];
+        // Chunk both source row-pairs and destination planes once per pair of rows to
+        // eliminate redundant per-row bounds checks in pure safe Rust.
+        let dst_w3 = dst_w * 3;
+        let half_h = dst_h / 2;
+        let src_pair_stride = row_stride * 2;
+        for ((src_pair, dst_y_pair), duv) in src
+            .chunks_exact(src_pair_stride)
+            .take(half_h)
+            .zip(y_plane.chunks_exact_mut(dst_w * 2))
+            .zip(uv_plane.chunks_exact_mut(dst_w))
+        {
+            let (srow0, srow1) = src_pair.split_at(row_stride);
+            let r0 = &srow0[..dst_w3];
+            let r1 = &srow1[..dst_w3];
+            let (dy0, dy1) = dst_y_pair.split_at_mut(dst_w);
 
             for (((p0, p1), (o0, o1)), uv) in r0
                 .chunks_exact(6)
@@ -359,15 +405,21 @@ mod linux_v4l2 {
     const V4L2_CTRL_CLASS_CODEC: u32 = 0x0099_0000;
     const V4L2_CID_CODEC_BASE: u32 = V4L2_CTRL_CLASS_CODEC | 0x0900;
     const V4L2_CID_MPEG_VIDEO_GOP_SIZE: u32 = V4L2_CID_CODEC_BASE + 203;
+    const V4L2_CID_MPEG_VIDEO_BITRATE: u32 = V4L2_CID_CODEC_BASE + 207;
     const V4L2_CID_MPEG_VIDEO_HEADER_MODE: u32 = V4L2_CID_CODEC_BASE + 216;
     const V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME: u32 = V4L2_CID_CODEC_BASE + 229;
+    const V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP: u32 = V4L2_CID_CODEC_BASE + 350;
+    const V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP: u32 = V4L2_CID_CODEC_BASE + 351;
     const V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR: u32 = V4L2_CID_CODEC_BASE + 644;
     const V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME: i32 = 1;
+    const DEFAULT_H264_I_FRAME_QP: i32 = 28;
+    const DEFAULT_H264_P_FRAME_QP: i32 = 30;
 
     const VIDEO_MAX_PLANES: usize = 8;
-    const NBUFS: usize = 3;
-    const DEFAULT_DECODE_WORKERS: usize = 2;
+    const NBUFS: usize = 2;
+    const DEFAULT_DECODE_WORKERS: usize = 4;
     const POLL_SLICE_MS: i32 = 20;
+    const PERF_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
     const IOC_NONE: u32 = 0;
     const IOC_WRITE: u32 = 1;
@@ -680,7 +732,7 @@ mod linux_v4l2 {
     }
 
     impl M2mSession {
-        fn open_verified(path: &Path, gop: u32) -> Result<Self, String> {
+        fn open_verified(path: &Path, gop: u32, max_bitrate_kbps: u32) -> Result<Self, String> {
             let c_path = CString::new(path.as_os_str().as_bytes())
                 .map_err(|_| format!("invalid device path {}", path.display()))?;
             let raw_fd = unsafe {
@@ -709,12 +761,19 @@ mod linux_v4l2 {
                 streaming: false,
             };
             session.verify_caps(path)?;
-            session.configure_controls(gop);
+            session.configure_controls(gop, max_bitrate_kbps);
             Ok(session)
         }
 
-        fn open(path: &Path, width: u32, height: u32, gop: u32, nbufs: usize) -> Result<Self, String> {
-            let mut session = Self::open_verified(path, gop)?;
+        fn open(
+            path: &Path,
+            width: u32,
+            height: u32,
+            gop: u32,
+            max_bitrate_kbps: u32,
+            nbufs: usize,
+        ) -> Result<Self, String> {
+            let mut session = Self::open_verified(path, gop, max_bitrate_kbps)?;
             session.configure_pipeline(width, height, nbufs)?;
             Ok(session)
         }
@@ -792,7 +851,7 @@ mod linux_v4l2 {
             .is_ok()
         }
 
-        fn configure_controls(&self, gop: u32) {
+        fn configure_controls(&self, gop: u32, max_bitrate_kbps: u32) {
             // Note: DO NOT touch V4L2_CID_MPEG_VIDEO_BITRATE_MODE so driver keeps
             // default Constant Quality (e.g. meson-venc BITRATE_MODE=0 VBR drops frames).
             let _ = self.try_set_ext_ctrl(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
@@ -801,6 +860,12 @@ mod linux_v4l2 {
                 V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
             );
             let _ = self.try_set_ext_ctrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, gop.clamp(1, 300) as i32);
+            if max_bitrate_kbps > 0 {
+                let target_bps = (max_bitrate_kbps as i32).saturating_mul(1_000);
+                let _ = self.try_set_ext_ctrl(V4L2_CID_MPEG_VIDEO_BITRATE, target_bps);
+            }
+            let _ = self.try_set_ext_ctrl(V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, DEFAULT_H264_I_FRAME_QP);
+            let _ = self.try_set_ext_ctrl(V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, DEFAULT_H264_P_FRAME_QP);
         }
 
         fn teardown_buffers(&mut self) {
@@ -1188,7 +1253,7 @@ mod linux_v4l2 {
     }
 
     fn smoke_probe_node(path: &Path) -> Result<(), String> {
-        let mut sess = M2mSession::open(path, 128, 128, 30, 2)
+        let mut sess = M2mSession::open(path, 128, 128, 30, 0, 2)
             .map_err(|e| format!("open: {e}"))?;
         let mut blank = vec![16u8; 128 * 128 + 128 * 64];
         blank[128 * 128..].fill(0x80);
@@ -1234,6 +1299,8 @@ mod linux_v4l2 {
 
     struct DecodedJob {
         seq: u64,
+        decode_dur: Duration,
+        pack_dur: Duration,
         result: Result<Nv12Frame, String>,
     }
 
@@ -1258,13 +1325,14 @@ mod linux_v4l2 {
             let active_guard = ActiveHwH264SessionGuard::acquire();
             let path = PathBuf::from(device_path);
             let gop = (plan.fps.max(1) * 2).clamp(2, 30) as u32;
+            let max_bitrate_kbps = plan.max_bitrate_kbps;
             let stop_flag = Arc::new(AtomicBool::new(false));
             let force_idr_pending = Arc::new(AtomicBool::new(false));
             let (out_tx, out_rx) = mpsc::channel(32);
 
             // Verify & configure device controls synchronously in spawn so failures fail fast,
             // deferring MMAP/STREAMON until Frame 0 supplies exact encoded dimensions.
-            let initial_session = M2mSession::open_verified(&path, gop)?;
+            let initial_session = M2mSession::open_verified(&path, gop, max_bitrate_kbps)?;
 
             let decode_workers = plan.threads.unwrap_or(DEFAULT_DECODE_WORKERS).clamp(1, 4);
             // Bounded queues matched to worker concurrency keep memory tight and prevent burst backlog.
@@ -1293,15 +1361,20 @@ mod linux_v4l2 {
                             if stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            let result = decode_jpeg_to_nv12_with_scratch(
+                            let (result, decode_dur, pack_dur) = match decode_jpeg_to_nv12_with_scratch(
                                 &job.jpeg,
                                 job.max_width,
                                 job.max_height,
                                 &mut scratch,
-                            );
+                            ) {
+                                Ok((frame, d, p)) => (Ok(frame), d, p),
+                                Err(e) => (Err(e), Duration::ZERO, Duration::ZERO),
+                            };
                             if d_tx
                                 .send(DecodedJob {
                                     seq: job.seq,
+                                    decode_dur,
+                                    pack_dur,
                                     result,
                                 })
                                 .is_err()
@@ -1323,6 +1396,8 @@ mod linux_v4l2 {
                     run_encoder_worker(
                         path,
                         gop,
+                        max_bitrate_kbps,
+                        decode_workers,
                         initial_session,
                         decoded_rx,
                         out_tx,
@@ -1359,17 +1434,29 @@ mod linux_v4l2 {
             self.has_emitted_au
         }
 
+        #[allow(dead_code)]
         pub fn record_au_completed(&mut self) -> (Option<Duration>, Option<(u32, u32)>) {
+            self.record_au_completed_with_service_time(None)
+        }
+
+        pub fn record_au_completed_with_service_time(
+            &mut self,
+            reported_service_dur: Option<Duration>,
+        ) -> (Option<Duration>, Option<(u32, u32)>) {
             self.has_emitted_au = true;
             let now = Instant::now();
             let prev_au = self.last_au_completed_at.replace(now);
             match self.in_flight_frames.pop_front() {
                 Some((t, dims)) => {
                     let in_flight_dur = now.saturating_duration_since(t);
-                    // Exclude AU #0 cold-start open/MMAP/STREAMON latency from OverloadMonitor;
-                    // for subsequent AUs, inter-AU cadence reflects steady pipeline throughput.
-                    let dur = prev_au
-                        .map(|prev| now.saturating_duration_since(prev).min(in_flight_dur));
+                    let had_backlog = !self.in_flight_frames.is_empty();
+                    let dur = select_native_au_duration(
+                        prev_au.is_none(),
+                        reported_service_dur,
+                        in_flight_dur,
+                        prev_au.map(|prev| now.saturating_duration_since(prev)),
+                        had_backlog,
+                    );
                     (dur, dims)
                 }
                 None => (None, None),
@@ -1381,7 +1468,7 @@ mod linux_v4l2 {
         }
 
         pub fn max_recommended_in_flight(&self) -> usize {
-            self.decode_workers.saturating_add(1)
+            self.decode_workers.max(1)
         }
 
         #[allow(dead_code)]
@@ -1462,9 +1549,12 @@ mod linux_v4l2 {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_encoder_worker(
         path: PathBuf,
         gop: u32,
+        max_bitrate_kbps: u32,
+        decode_workers: usize,
         mut session: M2mSession,
         decoded_rx: std::sync::mpsc::Receiver<DecodedJob>,
         out_tx: mpsc::Sender<EncoderOutputEvent>,
@@ -1472,10 +1562,57 @@ mod linux_v4l2 {
         force_idr: Arc<AtomicBool>,
     ) {
         let mut expected_seq = 0u64;
-        let mut reorder: BTreeMap<u64, Result<Nv12Frame, String>> = BTreeMap::new();
+        let mut reorder: BTreeMap<u64, (Result<Nv12Frame, String>, Duration, Duration)> =
+            BTreeMap::new();
+        let mut hw_in_flight: VecDeque<(Instant, Duration, Duration)> = VecDeque::new();
+        let mut last_stage_timings = (Duration::ZERO, Duration::ZERO);
+        let mut au_count = 0u64;
+        let mut last_perf_log: Option<Instant> = None;
         let mut parser = AnnexBAccessUnitParser::new();
         let mut configured_for_first_frame = false;
         let mut input_closed = false;
+
+        let emit_au = |au: super::super::encoder::AnnexBAccessUnit,
+                           hw_in_flight: &mut VecDeque<(Instant, Duration, Duration)>,
+                           last_stage_timings: &mut (Duration, Duration),
+                           au_count: &mut u64,
+                           last_perf_log: &mut Option<Instant>,
+                           width: u32,
+                           height: u32|
+         -> bool {
+            let now = Instant::now();
+            let (hw_dur, decode_dur, pack_dur) = match hw_in_flight.pop_front() {
+                Some((queued_at, d, p)) => {
+                    *last_stage_timings = (d, p);
+                    (now.saturating_duration_since(queued_at), d, p)
+                }
+                None => (Duration::ZERO, last_stage_timings.0, last_stage_timings.1),
+            };
+            *au_count = au_count.saturating_add(1);
+            let service_dur =
+                compute_native_service_duration(hw_dur, decode_dur, pack_dur, decode_workers);
+            let should_log = *au_count == 2
+                || last_perf_log.is_some_and(|t| now.saturating_duration_since(t) >= PERF_LOG_INTERVAL);
+            if should_log {
+                *last_perf_log = Some(now);
+                eprintln!(
+                    "imcodes-edge: kvm native_v4l2m2m perf dims={}x{} workers={} decode_ms={:.1} pack_ms={:.1} hw_ms={:.1} au_bytes={}",
+                    width,
+                    height,
+                    decode_workers,
+                    decode_dur.as_secs_f64() * 1_000.0,
+                    pack_dur.as_secs_f64() * 1_000.0,
+                    hw_dur.as_secs_f64() * 1_000.0,
+                    au.data.len(),
+                );
+            }
+            out_tx
+                .blocking_send(EncoderOutputEvent::AccessUnit {
+                    au,
+                    encode_duration: Some(service_dur),
+                })
+                .is_ok()
+        };
 
         while !stop.load(Ordering::Acquire) {
             // Pull newly decoded frames non-blocking if we already have pending work or hw in-flight,
@@ -1489,9 +1626,9 @@ mod linux_v4l2 {
                 };
                 match decoded_rx.recv_timeout(wait_timeout) {
                     Ok(msg) => {
-                        reorder.insert(msg.seq, msg.result);
+                        reorder.insert(msg.seq, (msg.result, msg.decode_dur, msg.pack_dur));
                         while let Ok(more) = decoded_rx.try_recv() {
-                            reorder.insert(more.seq, more.result);
+                            reorder.insert(more.seq, (more.result, more.decode_dur, more.pack_dur));
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1512,13 +1649,15 @@ mod linux_v4l2 {
             match session.drain_captures(&mut parser) {
                 Ok(aus) => {
                     for au in aus {
-                        if out_tx
-                            .blocking_send(EncoderOutputEvent::AccessUnit {
-                                au,
-                                encode_duration: None,
-                            })
-                            .is_err()
-                        {
+                        if !emit_au(
+                            au,
+                            &mut hw_in_flight,
+                            &mut last_stage_timings,
+                            &mut au_count,
+                            &mut last_perf_log,
+                            session.width,
+                            session.height,
+                        ) {
                             return;
                         }
                     }
@@ -1529,7 +1668,7 @@ mod linux_v4l2 {
                 }
             }
 
-            while let Some(res) = reorder.get(&expected_seq) {
+            while let Some((res, _, _)) = reorder.get(&expected_seq) {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -1555,10 +1694,15 @@ mod linux_v4l2 {
                             let _ = session.reclaim_outputs();
                             if let Ok(aus) = session.drain_captures(&mut parser) {
                                 for au in aus {
-                                    let _ = out_tx.blocking_send(EncoderOutputEvent::AccessUnit {
+                                    let _ = emit_au(
                                         au,
-                                        encode_duration: None,
-                                    });
+                                        &mut hw_in_flight,
+                                        &mut last_stage_timings,
+                                        &mut au_count,
+                                        &mut last_perf_log,
+                                        session.width,
+                                        session.height,
+                                    );
                                 }
                             }
                         }
@@ -1566,7 +1710,8 @@ mod linux_v4l2 {
                     let frame_w = frame.width;
                     let frame_h = frame.height;
                     parser = AnnexBAccessUnitParser::new();
-                    session.configure_controls(gop);
+                    hw_in_flight.clear();
+                    session.configure_controls(gop, max_bitrate_kbps);
                     if let Err(err) = session.configure_pipeline(frame_w, frame_h, NBUFS) {
                         let _ = out_tx.blocking_send(EncoderOutputEvent::Failed(format!(
                             "reconfigure {} ({frame_w}x{frame_h}) failed: {err}",
@@ -1582,11 +1727,14 @@ mod linux_v4l2 {
                 if force_idr.swap(false, Ordering::AcqRel) {
                     let _ = session.try_set_ext_ctrl(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1);
                 }
-                let frame = reorder.remove(&expected_seq).unwrap().unwrap();
+                let (res, decode_dur, pack_dur) = reorder.remove(&expected_seq).unwrap();
+                let frame = res.unwrap();
+                let queued_at = Instant::now();
                 if let Err(err) = session.queue_output(out_idx, &frame) {
                     let _ = out_tx.blocking_send(EncoderOutputEvent::Failed(err));
                     return;
                 }
+                hw_in_flight.push_back((queued_at, decode_dur, pack_dur));
                 expected_seq = expected_seq.saturating_add(1);
             }
 
@@ -1630,14 +1778,21 @@ mod non_linux_stub {
         pub fn request_keyframe(&self) -> bool {
             false
         }
+        #[allow(dead_code)]
         pub fn record_au_completed(&mut self) -> (Option<Duration>, Option<(u32, u32)>) {
+            (None, None)
+        }
+        pub fn record_au_completed_with_service_time(
+            &mut self,
+            _reported_service_dur: Option<Duration>,
+        ) -> (Option<Duration>, Option<(u32, u32)>) {
             (None, None)
         }
         pub fn in_flight_count(&self) -> usize {
             0
         }
         pub fn max_recommended_in_flight(&self) -> usize {
-            3
+            4
         }
         #[allow(dead_code)]
         pub fn oldest_in_flight_elapsed(&self) -> Option<Duration> {

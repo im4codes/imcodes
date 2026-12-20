@@ -898,6 +898,72 @@ fn run_capture_loop_blocking(
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaptureSendOutcome {
+    Sent,
+    DroppedFull,
+    Closed,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn try_send_frame_nonblocking(
+    tx: &mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+    frame: KvmCapturedFrame,
+    stop_rx: &watch::Receiver<bool>,
+) -> CaptureSendOutcome {
+    if *stop_rx.borrow() {
+        return CaptureSendOutcome::Closed;
+    }
+    match tx.try_send(Ok(frame)) {
+        Ok(()) => CaptureSendOutcome::Sent,
+        Err(mpsc::error::TrySendError::Full(_)) => CaptureSendOutcome::DroppedFull,
+        Err(mpsc::error::TrySendError::Closed(_)) => CaptureSendOutcome::Closed,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn drain_latest_ready_buffer<D, Q>(
+    initial: (u32, usize),
+    mut dqbuf: D,
+    mut qbuf: Q,
+) -> (Option<(u32, usize)>, Option<std::io::Error>)
+where
+    D: FnMut() -> Result<(u32, usize), std::io::Error>,
+    Q: FnMut(u32) -> Result<(), std::io::Error>,
+{
+    let mut latest = if initial.1 > 0 {
+        Some(initial)
+    } else {
+        let _ = qbuf(initial.0);
+        None
+    };
+
+    loop {
+        match dqbuf() {
+            Ok((idx, bytesused)) => {
+                if bytesused == 0 {
+                    let _ = qbuf(idx);
+                    continue;
+                }
+                if let Some((old_idx, _)) = latest.replace((idx, bytesused)) {
+                    let _ = qbuf(old_idx);
+                }
+            }
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
+                return (latest, None);
+            }
+            #[cfg(not(unix))]
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return (latest, None);
+            }
+            Err(e) => {
+                return (latest, Some(e));
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
@@ -1673,46 +1739,90 @@ mod linux_impl {
             }
             match sess.dqbuf() {
                 Ok((idx, bytesused)) => {
-                    let region = &sess.bufs[idx as usize];
-                    let valid_len = bytesused.min(region.len);
-                    let raw = unsafe {
-                        std::slice::from_raw_parts(region.ptr as *const u8, valid_len)
-                    };
-                    if valid_len > 0 {
-                        if sess.info.chosen_format == V4l2CapturePixelFormat::H264 {
-                            if let Some(ref tx) = h264_tx {
+                    if sess.info.chosen_format == V4l2CapturePixelFormat::H264 {
+                        if let Some(ref tx) = h264_tx {
+                            let region = &sess.bufs[idx as usize];
+                            let valid_len = bytesused.min(region.len);
+                            if valid_len > 0 {
+                                let raw = unsafe {
+                                    std::slice::from_raw_parts(region.ptr as *const u8, valid_len)
+                                };
                                 let payload = raw.to_vec();
                                 let _ = sess.qbuf(idx);
+                                // Raw H.264 streams MUST NOT drop middle P-frames on a full channel.
                                 if !send_with_stop_check(tx, Ok(payload), &stop_rx) {
                                     break;
                                 }
                                 continue;
                             }
-                        }
-                        if let Some(ref tx) = frame_tx {
-                            let converted = convert_captured_payload_to_jpeg(
-                                sess.info.chosen_format,
-                                raw,
-                                sess.info.width,
-                                sess.info.height,
-                                sess.bytes_per_line,
-                            );
                             let _ = sess.qbuf(idx);
-                            if let Ok(ref ok_frame) = converted {
-                                let should_cache = last_cache_update
-                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
-                                if should_cache {
-                                    if let Ok(mut g) = latest_cache.lock() {
-                                        *g = Some((ok_frame.clone(), Instant::now()));
-                                        last_cache_update = Some(Instant::now());
+                            continue;
+                        }
+                    }
+
+                    if let Some(ref tx) = frame_tx {
+                        // Drain all already-queued V4L2 buffers non-blocking, returning older
+                        // ones to the driver without copying/converting so only the newest is processed.
+                        let (latest, pending_err) = super::drain_latest_ready_buffer(
+                            (idx, bytesused),
+                            || sess.dqbuf(),
+                            |old_idx| sess.qbuf(old_idx),
+                        );
+                        if let Some((latest_idx, latest_bytesused)) = latest {
+                            let region = &sess.bufs[latest_idx as usize];
+                            let valid_len = latest_bytesused.min(region.len);
+                            let converted = if valid_len > 0 {
+                                let raw = unsafe {
+                                    std::slice::from_raw_parts(region.ptr as *const u8, valid_len)
+                                };
+                                Some(convert_captured_payload_to_jpeg(
+                                    sess.info.chosen_format,
+                                    raw,
+                                    sess.info.width,
+                                    sess.info.height,
+                                    sess.bytes_per_line,
+                                ))
+                            } else {
+                                None
+                            };
+                            let _ = sess.qbuf(latest_idx);
+                            if let Some(res) = converted {
+                                match res {
+                                    Ok(ok_frame) => {
+                                        let should_cache = last_cache_update.is_none_or(|t| {
+                                            t.elapsed() >= Duration::from_millis(250)
+                                        });
+                                        if should_cache {
+                                            if let Ok(mut g) = latest_cache.lock() {
+                                                *g = Some((ok_frame.clone(), Instant::now()));
+                                                last_cache_update = Some(Instant::now());
+                                            }
+                                        }
+                                        // Drop stale frame immediately if downstream channel is full;
+                                        // never block-sleep the V4L2 capture ring.
+                                        if matches!(
+                                            super::try_send_frame_nonblocking(tx, ok_frame, &stop_rx),
+                                            super::CaptureSendOutcome::Closed
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        // Errors MUST still be delivered reliably.
+                                        if !send_with_stop_check(tx, Err(err), &stop_rx) {
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                            if !send_with_stop_check(tx, converted, &stop_rx) {
-                                break;
-                            }
-                            continue;
                         }
+                        if let Some(e) = pending_err {
+                            return Err(KvmError::new(
+                                KVM_ERROR_STREAMER_UNAVAILABLE,
+                                format!("V4L2 DQBUF failed: {e}"),
+                            ));
+                        }
+                        continue;
                     }
                     let _ = sess.qbuf(idx);
                 }
