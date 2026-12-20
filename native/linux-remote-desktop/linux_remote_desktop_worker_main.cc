@@ -19,9 +19,9 @@
 // regardless of input or network. A session the transport core ends on its
 // own (lease/route expiry, media stall, peer failure, ...) is now reported
 // to the Server as a TERMINAL instead of being silently forgotten. The data-channel wire
-// protocol's pointer/keyboard messages ARE wired to the input adapters now
-// (linux_remote_desktop_session.cc's own DataChannelObserver); clipboard,
-// display selection/mode/scale, and auto-unlock are not, exactly as
+// protocol's pointer/keyboard/clipboard/unlock messages ARE wired to the
+// input/clipboard adapters now (linux_remote_desktop_session.cc's own
+// DataChannelObserver); display selection/mode/scale is not, exactly as
 // documented in linux_remote_desktop_session.h's own header comment. One
 // process serves however many concurrent sessions PREPARE for, matching
 // RemoteDesktopWorkerHostCore's own multi-authority design on the other end
@@ -53,6 +53,7 @@
 #include "linux_platform_adapters.h"
 #include "linux_pulse_loopback_capture.h"
 #include "linux_remote_desktop_session.h"
+#include "linux_unlock_state.h"
 
 namespace rd = imcodes::remote_desktop::linux_platform;
 namespace common = imcodes::remote_desktop::common;
@@ -197,6 +198,7 @@ class WorkerSession {
                rd::LinuxPlatformAdapters& adapters,
                webrtc::Thread* signaling_thread,
                std::shared_ptr<rd::LinuxAudioCaptureLeaseTarget> audio_capture,
+               rd::LinuxUnlockRequester unlock_requester,
                imcodes::rd::Authority authority)
       : authority_(std::move(authority)) {
     session_ = rd::LinuxRemoteDesktopSession::Create(
@@ -208,6 +210,23 @@ class WorkerSession {
           WriteLine(ice);
         },
         std::move(audio_capture));
+    session_->SetUnlockRequester(std::move(unlock_requester));
+  }
+
+  void RequestUnlockStatus() { session_->RequestUnlockStatus(); }
+
+  bool OnUnlockReply(std::uint64_t request_id, bool configured,
+                     std::string secret) {
+    return session_->OnUnlockReply(request_id, configured, std::move(secret));
+  }
+
+  [[nodiscard]] bool unlock_available() const noexcept {
+    return session_->unlock_available();
+  }
+
+  [[nodiscard]] std::optional<std::uint64_t> pending_unlock_request_id()
+      const noexcept {
+    return session_->pending_unlock_request_id();
   }
 
   [[nodiscard]] bool Start(const imcodes::rd::Authority& authority) {
@@ -356,7 +375,11 @@ class Worker {
         // they are holding. See common/latched_modifiers.h.
         adapters_.input().ReleaseLatchedModifiers();
         auto session = std::make_shared<WorkerSession>(
-            factory_, adapters_, signaling_thread_, audio_capture_, signal.authority);
+            factory_, adapters_, signaling_thread_, audio_capture_,
+            [this](bool reveal, std::uint64_t* out_request_id) {
+              return SendUnlockRequest(reveal, out_request_id);
+            },
+            signal.authority);
         if (!session->Start(signal.authority)) {
           // "protocol_error": TransportSessionCore::Start() only refuses an
           // authority that fails its own validity check (bad identity,
@@ -367,6 +390,7 @@ class Worker {
           WriteLine(imcodes::rd::TerminalEnvelope(signal.authority, "protocol_error"));
           return;
         }
+        session->RequestUnlockStatus();
         sessions_.emplace(session_id, std::move(session));
         return;
       }
@@ -434,6 +458,26 @@ class Worker {
     }
   }
 
+  void HandleUnlockReply(std::uint64_t request_id, bool configured,
+                         std::string secret) {
+    for (auto& [_, route] : sessions_) {
+      if (!route || route->closed()) continue;
+      const bool match =
+          route->pending_unlock_request_id().has_value() &&
+          *route->pending_unlock_request_id() == request_id;
+      const bool changed =
+          match ? route->OnUnlockReply(request_id, configured, std::move(secret))
+                : route->OnUnlockReply(request_id, configured, std::string());
+      if (match) {
+        rd::WipeUnlockString(&secret);
+      }
+      if (changed) {
+        PublishStatusFor(*route);
+      }
+    }
+    rd::WipeUnlockString(&secret);
+  }
+
   /** One status line per still-live session; called on a fixed poll tick. */
   void PublishStatus() {
     for (auto it = sessions_.begin(); it != sessions_.end();) {
@@ -461,61 +505,66 @@ class Worker {
       for (const auto& sample : it->second->traffic_stats()) {
         WriteLine(imcodes::rd::TrafficEnvelope(it->second->authority(), sample, it->second->traffic_peer_id));
       }
-      const common::TransportDiagnostics diagnostics = it->second->diagnostics();
-      Json::Value status = imcodes::rd::BaseEnvelope(
-          imcodes::rd::kStatusType, it->second->authority());
-      status["mode"] = diagnostics.mode == common::TransportSessionMode::kControl
-          ? imcodes::rd::kControlMode : imcodes::rd::kViewMode;
-      status["inputEpoch"] = static_cast<Json::Int64>(it->second->authority().input_epoch);
-      status["state"] = StateFor(diagnostics);
-      status["peerConnected"] = diagnostics.peer_state == common::PeerConnectionState::kConnected;
-      status["dataChannelsReady"] = diagnostics.required_channels_ready;
-      // Honours set_quality_preference; the browser sends it only when true.
-      status["qualityPreference"] = true;
-      // ...including Ultra: maxHeight 2160 and a raised bitrate ceiling.
-      status["qualityUltra"] = true;
-      // ...and uncapped FPS (0/120/240) + uncapped direct P2P bitrate.
-      status["qualityFpsUncapped"] = true;
-      status["mediaStarted"] = diagnostics.last_outbound_video_bytes > 0;
-      // The fourth fact the Server requires before it disarms
-      // NEGOTIATION_TIMEOUT_MS and calls the session connected -- see
-      // LinuxRemoteDesktopSession::FramePresented()'s own comment. Left
-      // unset (permanently undefined over the wire, so === true always
-      // failed server-side) meant every Linux session, however healthy,
-      // was killed by the negotiation timeout exactly 45s after PREPARE.
-      status["firstFramePresented"] = it->second->FramePresented();
-      // Real now: linux_remote_desktop_session.cc's own DataChannelObserver
-      // dispatches pointer/keyboard once this is true. Conservative (not the
-      // full mode/channels/frame/state formula macOS's own EmitStatus uses)
-      // but never reports enabled before the browser could plausibly act on
-      // it: Control mode granted, and the keyboard/pointer/control channels
-      // all actually open. A hardcoded false here -- left over from when
-      // dispatch genuinely did not exist -- is exactly why a browser that
-      // reads this field to decide whether to show/send input at all kept
-      // finding nothing to do even after dispatch was wired.
-      status["inputEnabled"] =
-          diagnostics.mode == common::TransportSessionMode::kControl &&
-          diagnostics.required_channels_ready;
-      // The browser's own gate (remote-desktop-client.ts's
-      // statusMatchesConsumedTopology/statusMatchesPresentedFrame) refuses to
-      // enable input until a STATUS carries a selectedDisplayId/layoutRevision
-      // that matches what it already has and has itself presented a decoded
-      // frame for -- exactly like Windows' and macOS's own STATUS payloads
-      // already do. Leaving these two fields unset here (as this worker did
-      // until now) meant every browser session sat with inputEnabled=true
-      // over the wire but the client's own snapshot.inputEnabled permanently
-      // false: video visibly playing, every click/keystroke silently
-      // dropped by the client before it ever reached a data channel. Linux
-      // has exactly one fixed display, so "selected" is simply the one
-      // display topology already reports.
-      if (const common::DesktopTopology* topology = it->second->topology();
-          topology != nullptr && !topology->displays.empty()) {
-        status["selectedDisplayId"] = topology->displays.front().display_id;
-        status["layoutRevision"] = Json::UInt64(topology->revision);
-      }
-      WriteLine(status);
+      PublishStatusFor(*it->second);
       ++it;
     }
+  }
+
+  void PublishStatusFor(WorkerSession& session) {
+    const common::TransportDiagnostics diagnostics = session.diagnostics();
+    Json::Value status = imcodes::rd::BaseEnvelope(
+        imcodes::rd::kStatusType, session.authority());
+    status["mode"] = diagnostics.mode == common::TransportSessionMode::kControl
+        ? imcodes::rd::kControlMode : imcodes::rd::kViewMode;
+    status["inputEpoch"] = static_cast<Json::Int64>(session.authority().input_epoch);
+    status["state"] = StateFor(diagnostics);
+    status["peerConnected"] = diagnostics.peer_state == common::PeerConnectionState::kConnected;
+    status["dataChannelsReady"] = diagnostics.required_channels_ready;
+    // Honours set_quality_preference; the browser sends it only when true.
+    status["qualityPreference"] = true;
+    // ...including Ultra: maxHeight 2160 and a raised bitrate ceiling.
+    status["qualityUltra"] = true;
+    // ...and uncapped FPS (0/120/240) + uncapped direct P2P bitrate.
+    status["qualityFpsUncapped"] = true;
+    status["unlockAvailable"] = session.unlock_available();
+    status["mediaStarted"] = diagnostics.last_outbound_video_bytes > 0;
+    // The fourth fact the Server requires before it disarms
+    // NEGOTIATION_TIMEOUT_MS and calls the session connected -- see
+    // LinuxRemoteDesktopSession::FramePresented()'s own comment. Left
+    // unset (permanently undefined over the wire, so === true always
+    // failed server-side) meant every Linux session, however healthy,
+    // was killed by the negotiation timeout exactly 45s after PREPARE.
+    status["firstFramePresented"] = session.FramePresented();
+    // Real now: linux_remote_desktop_session.cc's own DataChannelObserver
+    // dispatches pointer/keyboard once this is true. Conservative (not the
+    // full mode/channels/frame/state formula macOS's own EmitStatus uses)
+    // but never reports enabled before the browser could plausibly act on
+    // it: Control mode granted, and the keyboard/pointer/control channels
+    // all actually open. A hardcoded false here -- left over from when
+    // dispatch genuinely did not exist -- is exactly why a browser that
+    // reads this field to decide whether to show/send input at all kept
+    // finding nothing to do even after dispatch was wired.
+    status["inputEnabled"] =
+        diagnostics.mode == common::TransportSessionMode::kControl &&
+        diagnostics.required_channels_ready;
+    // The browser's own gate (remote-desktop-client.ts's
+    // statusMatchesConsumedTopology/statusMatchesPresentedFrame) refuses to
+    // enable input until a STATUS carries a selectedDisplayId/layoutRevision
+    // that matches what it already has and has itself presented a decoded
+    // frame for -- exactly like Windows' and macOS's own STATUS payloads
+    // already do. Leaving these two fields unset here (as this worker did
+    // until now) meant every browser session sat with inputEnabled=true
+    // over the wire but the client's own snapshot.inputEnabled permanently
+    // false: video visibly playing, every click/keystroke silently
+    // dropped by the client before it ever reached a data channel. Linux
+    // has exactly one fixed display, so "selected" is simply the one
+    // display topology already reports.
+    if (const common::DesktopTopology* topology = session.topology();
+        topology != nullptr && !topology->displays.empty()) {
+      status["selectedDisplayId"] = topology->displays.front().display_id;
+      status["layoutRevision"] = Json::UInt64(topology->revision);
+    }
+    WriteLine(status);
   }
 
   /**
@@ -543,6 +592,23 @@ class Worker {
   }
 
  private:
+  bool SendUnlockRequest(bool reveal, std::uint64_t* out_request_id) {
+    const std::uint64_t request_id =
+        next_unlock_request_id_.fetch_add(1, std::memory_order_relaxed);
+    if (request_id == 0 || request_id > rd::kMaxUnlockIpcSafeInt) {
+      return false;
+    }
+    Json::Value req(Json::objectValue);
+    req["type"] = rd::kLinuxUnlockRequestType;
+    req["requestId"] = Json::UInt64(request_id);
+    req["reveal"] = reveal;
+    WriteLine(req);
+    if (out_request_id != nullptr) {
+      *out_request_id = request_id;
+    }
+    return true;
+  }
+
   WorkerSession* Find(const std::string& session_id) {
     auto it = sessions_.find(session_id);
     return it == sessions_.end() ? nullptr : it->second.get();
@@ -552,6 +618,7 @@ class Worker {
   rd::LinuxPlatformAdapters& adapters_;
   webrtc::Thread* signaling_thread_;
   std::shared_ptr<rd::LinuxAudioCaptureLeaseTarget> audio_capture_;
+  std::atomic<std::uint64_t> next_unlock_request_id_{1};
   std::unordered_map<std::string, std::shared_ptr<WorkerSession>> sessions_;
 };
 
@@ -646,6 +713,44 @@ int main(int argc, char** argv) {
     if (root["type"].asString() == common::kLocalAccessStateType &&
         root["paused"].isBool()) {
       adapters->disclosure().SetAccessPaused(root["paused"].asBool());
+      continue;
+    }
+    if (root.isObject() && root["type"].isString() &&
+        root["type"].asString() == rd::kLinuxUnlockReplyType) {
+      const bool valid_id =
+          (root["requestId"].isUInt64() &&
+           root["requestId"].asUInt64() >= 1 &&
+           root["requestId"].asUInt64() <= rd::kMaxUnlockIpcSafeInt) ||
+          (root["requestId"].isInt64() && root["requestId"].asInt64() >= 1 &&
+           static_cast<std::uint64_t>(root["requestId"].asInt64()) <=
+               rd::kMaxUnlockIpcSafeInt);
+      const bool valid_configured = root["configured"].isBool();
+      const bool valid_secret =
+          !root.isMember("secret") || root["secret"].isString();
+      if (valid_id && valid_configured && valid_secret) {
+        const std::uint64_t request_id = root["requestId"].isUInt64()
+            ? root["requestId"].asUInt64()
+            : static_cast<std::uint64_t>(root["requestId"].asInt64());
+        const bool configured = root["configured"].asBool();
+        auto secret_buf = std::shared_ptr<std::string>(
+            new std::string(root.isMember("secret")
+                                ? root["secret"].asString()
+                                : std::string()),
+            [](std::string* value) {
+              rd::WipeUnlockString(value);
+              delete value;
+            });
+        root = Json::Value();
+        rd::WipeUnlockString(&line);
+        signaling_thread->PostTask([&worker, request_id, configured,
+                                    secret_buf = std::move(secret_buf)]() {
+          worker.HandleUnlockReply(request_id, configured, *secret_buf);
+          rd::WipeUnlockString(secret_buf.get());
+        });
+      } else {
+        root = Json::Value();
+        rd::WipeUnlockString(&line);
+      }
       continue;
     }
     auto signal = imcodes::rd::ParseServiceSignal(root, NowUnixMs());

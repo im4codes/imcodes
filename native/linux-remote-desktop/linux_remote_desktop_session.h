@@ -33,13 +33,11 @@
 // would be a divergence in what each platform accepts as input" -- that
 // header's own comment), then routed through this session's own
 // SessionCore/InputLedger, exactly as ApplyPointerMove/ApplyKey/etc.'s own
-// header comment already promised they would be. NOT YET DONE, scoped as a
-// real follow-up: display selection/mode/scale and auto-unlock. Linux now
-// routes bounded clipboard copy/paste through its X11 adapter; it still does
-// not advertise CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY, so that control kind
-// remains silently ignored (an unknown-but-well-formed control kind), matching
-// this file's established "never claim readiness this session cannot back"
-// convention.
+// header comment already promised they would be. Linux routes bounded
+// clipboard copy/paste through its X11 adapter and supports explicit
+// "unlock" password entry over the daemon stdio pipe (advertising
+// REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY and STATUS unlockAvailable). Display
+// selection/mode/scale remains a scoped follow-up.
 //
 // DELIBERATELY NOT YET DONE, scoped as follow-up: the daemon-side worker
 // process/challenge/generation protocol.
@@ -65,11 +63,14 @@
 #include "linux_native_video_source.h"
 #include "linux_platform_adapters.h"
 #include "linux_pulse_loopback_capture.h"
+#include "linux_unlock_state.h"
 
 namespace imcodes::remote_desktop::linux_platform {
 
 using LinuxEmitIceCandidate =
     std::function<void(const std::string& mid, const std::string& sdp)>;
+using LinuxUnlockRequester =
+    std::function<bool(bool reveal, std::uint64_t* out_request_id)>;
 
 // common::PlatformAdapters (and therefore common::SessionCore, which this
 // session uses for the SAME input-ledger-backed dispatch macOS's
@@ -171,6 +172,23 @@ class LinuxRemoteDesktopSession final
   // StartTransport()'s own comment for why never wiring these in mattered.
   void SetIceServers(std::vector<imcodes::rd::IceServer> ice_servers) {
     ice_servers_ = std::move(ice_servers);
+  }
+  void SetUnlockRequester(LinuxUnlockRequester requester) {
+    unlock_requester_ = std::move(requester);
+  }
+  void RequestUnlockStatus();
+  bool SetUnlockConfigured(bool configured) noexcept {
+    return unlock_state_.ApplyConfigured(configured);
+  }
+  // Returns true if unlockAvailable changed so the worker can emit STATUS.
+  bool OnUnlockReply(std::uint64_t request_id, bool configured,
+                     std::string secret);
+  [[nodiscard]] bool unlock_available() const noexcept {
+    return unlock_state_.configured;
+  }
+  [[nodiscard]] std::optional<std::uint64_t> pending_unlock_request_id()
+      const noexcept {
+    return unlock_state_.pending_request_id;
   }
   bool Tick(common::TransportTime now);
   // LEASE: push the renewable deadline forward. Thin pass-through to
@@ -435,6 +453,9 @@ class LinuxRemoteDesktopSession final
   LinuxNoopEncoderAdapter noop_encoder_;
   LinuxSessionCaptureView capture_view_;
   common::SessionCore core_;
+  LinuxUnlockRequester unlock_requester_;
+  LinuxUnlockState unlock_state_;
+  std::uint64_t unlock_input_sequence_ = 0;
   std::optional<std::uint64_t> clipboard_sync_input_epoch_;
   std::chrono::steady_clock::time_point next_clipboard_poll_{};
   bool core_started_ = false;

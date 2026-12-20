@@ -55,6 +55,8 @@ pub const MACOS_IPC_MSG_VIRTUAL_DISPLAY_REPLY: &str =
     "remote_desktop.macos_ipc.virtual_display_reply";
 pub const MACOS_IPC_MSG_UNLOCK_REQUEST: &str = "remote_desktop.macos_ipc.unlock_request";
 pub const MACOS_IPC_MSG_UNLOCK_REPLY: &str = "remote_desktop.macos_ipc.unlock_reply";
+pub const LINUX_IPC_MSG_UNLOCK_REQUEST: &str = "worker.unlock_secret.request";
+pub const LINUX_IPC_MSG_UNLOCK_REPLY: &str = "worker.unlock_secret.reply";
 pub const MACOS_IPC_MSG_PRIVACY_REQUEST: &str = "remote_desktop.macos_ipc.privacy_request";
 pub const MACOS_IPC_MSG_PRIVACY_REPLY: &str = "remote_desktop.macos_ipc.privacy_reply";
 
@@ -2495,18 +2497,43 @@ pub fn frame_jsonl_serializable<T: Serialize + ?Sized>(
     value: &T,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let serialized = serde_json::to_string(value).map_err(|e| format!("json_encode:{e}"))?;
-    let bytes = serialized.as_bytes();
-    if bytes.iter().any(|&b| b == b'\n' || b == b'\r' || b == b'\0') {
-        return Err("jsonl_control_char_forbidden".to_string());
+    frame_jsonl_serializable_impl(value, max_bytes, false)
+}
+
+fn frame_jsonl_serializable_zeroizing<T: Serialize + ?Sized>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    frame_jsonl_serializable_impl(value, max_bytes, true)
+}
+
+fn frame_jsonl_serializable_impl<T: Serialize + ?Sized>(
+    value: &T,
+    max_bytes: usize,
+    zeroize_intermediate: bool,
+) -> Result<Vec<u8>, String> {
+    let mut serialized = serde_json::to_string(value).map_err(|e| format!("json_encode:{e}"))?;
+    let res = {
+        let bytes = serialized.as_bytes();
+        if bytes.iter().any(|&b| b == b'\n' || b == b'\r' || b == b'\0') {
+            Err("jsonl_control_char_forbidden".to_string())
+        } else if bytes.len() + 1 > max_bytes {
+            Err("jsonl_frame_too_large".to_string())
+        } else {
+            let mut out = Vec::with_capacity(bytes.len() + 1);
+            out.extend_from_slice(bytes);
+            out.push(b'\n');
+            Ok(out)
+        }
+    };
+    if zeroize_intermediate {
+        // Safety: overwrites UTF-8 serialized buffer bytes with zeros in-place
+        // before freeing; length stays unchanged so UTF-8 invariant holds.
+        unsafe {
+            zeroize_bytes(serialized.as_bytes_mut());
+        }
     }
-    if bytes.len() + 1 > max_bytes {
-        return Err("jsonl_frame_too_large".to_string());
-    }
-    let mut out = Vec::with_capacity(bytes.len() + 1);
-    out.extend_from_slice(bytes);
-    out.push(b'\n');
-    Ok(out)
+    res
 }
 
 /// Frames one JSON value as a single bounded `\n`-delimited JSONL frame.
@@ -4169,6 +4196,29 @@ struct MacosUnlockReplyEnvelope {
     secret: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LinuxUnlockReplyEnvelope {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    request_id: u64,
+    configured: bool,
+    secret: String,
+}
+
+fn validate_linux_unlock_request(env: &Value) -> Result<(u64, bool), &'static str> {
+    let obj = env.as_object().ok_or("invalid_unlock_request")?;
+    if !has_exact_json_keys(obj, &["type", "requestId", "reveal"]) {
+        return Err("invalid_unlock_keys");
+    }
+    if obj["type"].as_str() != Some(LINUX_IPC_MSG_UNLOCK_REQUEST) {
+        return Err("invalid_unlock_type");
+    }
+    let rid = is_valid_ipc_safe_int(&obj["requestId"]).ok_or("invalid_unlock_request_id")?;
+    let reveal = obj["reveal"].as_bool().ok_or("invalid_unlock_reveal")?;
+    Ok((rid, reveal))
+}
+
 pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe {
@@ -5764,6 +5814,18 @@ pub(crate) async fn accept_uds_worker_with_verifier(
         resolve_linux_worker_audio_env_with(&display_env, &audio_opts, default_linux_runtime_path_stat)
     }
 
+async fn resolve_linux_worker_env_default() -> HashMap<String, String> {
+    #[cfg(unix)]
+    {
+        let base: HashMap<String, String> = std::env::vars().collect();
+        resolve_linux_worker_runtime_env(&base, Path::new(X11_SOCKET_DIR)).await
+    }
+    #[cfg(not(unix))]
+    {
+        HashMap::<String, String>::new()
+    }
+}
+
 /// Spawns `imcodes-linux-remote-desktop-worker` using stdio JSONL pipes (matching `linux-remote-desktop-worker-host.ts`).
 #[allow(dead_code)]
 pub async fn spawn_linux_stdio_worker(
@@ -5771,19 +5833,15 @@ pub async fn spawn_linux_stdio_worker(
     connection_generation: u64,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
 ) -> Result<WorkerSessionHandle, String> {
-    let resolved_env = {
-        #[cfg(unix)]
-        {
-            let base: HashMap<String, String> = std::env::vars().collect();
-            resolve_linux_worker_runtime_env(&base, Path::new(X11_SOCKET_DIR)).await
-        }
-        #[cfg(not(unix))]
-        {
-            HashMap::<String, String>::new()
-        }
-    };
-    spawn_linux_stdio_worker_with_env(worker_path, connection_generation, event_tx, &resolved_env)
-        .await
+    let resolved_env = resolve_linux_worker_env_default().await;
+    spawn_linux_stdio_worker_with_unlock_dir(
+        worker_path,
+        connection_generation,
+        event_tx,
+        &resolved_env,
+        None,
+    )
+    .await
 }
 
 #[allow(dead_code)]
@@ -5792,6 +5850,23 @@ pub async fn spawn_linux_stdio_worker_with_env(
     connection_generation: u64,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
     env_overrides: &HashMap<String, String>,
+) -> Result<WorkerSessionHandle, String> {
+    spawn_linux_stdio_worker_with_unlock_dir(
+        worker_path,
+        connection_generation,
+        event_tx,
+        env_overrides,
+        None,
+    )
+    .await
+}
+
+pub async fn spawn_linux_stdio_worker_with_unlock_dir(
+    worker_path: &Path,
+    connection_generation: u64,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    env_overrides: &HashMap<String, String>,
+    unlock_dir: Option<PathBuf>,
 ) -> Result<WorkerSessionHandle, String> {
     let mut cmd = tokio::process::Command::new(worker_path);
     cmd.envs(env_overrides)
@@ -5841,6 +5916,43 @@ pub async fn spawn_linux_stdio_worker_with_env(
                 line = read_bounded_jsonl_line(&mut reader, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES) => {
                     match line {
                         Ok(Some(txt)) => {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&txt) {
+                                if parsed.get("type").and_then(Value::as_str) == Some(LINUX_IPC_MSG_UNLOCK_REQUEST) {
+                                    if let Ok((rid, reveal)) = validate_linux_unlock_request(&parsed) {
+                                        let (configured, secret) = match unlock_dir.as_deref() {
+                                            Some(dir) => read_macos_unlock_secret(dir, reveal),
+                                            None => (false, String::new()),
+                                        };
+                                        let mut reply = LinuxUnlockReplyEnvelope {
+                                            msg_type: LINUX_IPC_MSG_UNLOCK_REPLY,
+                                            request_id: rid,
+                                            configured,
+                                            secret,
+                                        };
+                                        let framed = frame_jsonl_serializable_zeroizing(
+                                            &reply,
+                                            REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
+                                        );
+                                        // Safety: overwrites UTF-8 secret buffer bytes with zeros in-place
+                                        // before freeing; length stays unchanged so UTF-8 invariant holds.
+                                        unsafe {
+                                            zeroize_bytes(reply.secret.as_bytes_mut());
+                                        }
+                                        if let Ok(mut bytes) = framed {
+                                            let write_ok = writer.write_all(&bytes).await.is_ok()
+                                                && writer.flush().await.is_ok();
+                                            zeroize_bytes(&mut bytes);
+                                            if !write_ok {
+                                                *closed_clone.lock().unwrap() = true;
+                                                let _ = event_tx.send(WorkerEvent::Disconnected("linux_stdin_write_failed".to_string()));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    // Never forward internal unlock requests (valid or malformed) to event_tx/Server.
+                                    continue;
+                                }
+                            }
                             let _ = event_tx.send(WorkerEvent::Line(txt));
                         }
                         Ok(None) => {
@@ -6845,7 +6957,16 @@ impl WorkerLauncher for PlatformWorkerLauncher {
 
             #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
             {
-                let handle = spawn_linux_stdio_worker(&exe, connection_generation, event_tx).await?;
+                let resolved_env = resolve_linux_worker_env_default().await;
+                let unlock_dir = self.state_dir.join(MACOS_UNLOCK_SECRET_DIR);
+                let handle = spawn_linux_stdio_worker_with_unlock_dir(
+                    &exe,
+                    connection_generation,
+                    event_tx,
+                    &resolved_env,
+                    Some(unlock_dir),
+                )
+                .await?;
                 Ok((handle, None))
             }
         })
@@ -7770,6 +7891,127 @@ mod tests {
             }
             WorkerEvent::Disconnected(e) => panic!("unexpected disconnect: {e}"),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_stdio_worker_unlock_secret_ipc_replies_and_never_forwards() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rd_linux_unlock_{}", Uuid::new_v4()));
+        let unlock_dir = dir.join(MACOS_UNLOCK_SECRET_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        let secret = "S3cr3t!Pass_#1";
+        let expected_b64 = URL_SAFE_NO_PAD.encode(secret.as_bytes());
+        assert!(store_macos_unlock_secret(&unlock_dir, secret));
+
+        let capture_file = dir.join("replies.jsonl");
+        let script = dir.join("fake-linux-unlock-worker.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+printf '{{\"type\":\"worker.unlock_secret.request\",\"requestId\":1,\"reveal\":false}}\\n'\n\
+IFS= read -r r1\n\
+printf '%s\\n' \"$r1\" >> '{cap}'\n\
+printf '{{\"type\":\"worker.unlock_secret.request\",\"requestId\":2,\"reveal\":true}}\\n'\n\
+IFS= read -r r2\n\
+printf '%s\\n' \"$r2\" >> '{cap}'\n\
+printf '{{\"type\":\"worker.unlock_secret.request\",\"requestId\":3,\"reveal\":\"bad\"}}\\n'\n\
+printf '{{\"type\":\"worker.unlock_secret.request\",\"requestId\":0,\"reveal\":true}}\\n'\n\
+printf '{{\"type\":\"remote_desktop.answer\",\"requestId\":\"req_1\",\"sessionId\":\"s1\",\"capability\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sdp\":\"v=0\"}}\\n'\n",
+                cap = capture_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let _handle = spawn_linux_stdio_worker_with_unlock_dir(
+            &script,
+            1,
+            ev_tx,
+            &HashMap::new(),
+            Some(unlock_dir.clone()),
+        )
+        .await
+        .unwrap();
+
+        match tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            WorkerEvent::Line(line) => {
+                assert!(!line.contains(LINUX_IPC_MSG_UNLOCK_REQUEST));
+                assert!(!line.contains(secret));
+                assert!(!line.contains(&expected_b64));
+                let v: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(v["type"], "remote_desktop.answer");
+            }
+            WorkerEvent::Disconnected(e) => panic!("unexpected disconnect: {e}"),
+        }
+
+        let captured = fs::read_to_string(&capture_file).unwrap();
+        let lines: Vec<&str> = captured.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r1["type"], LINUX_IPC_MSG_UNLOCK_REPLY);
+        assert_eq!(r1["requestId"], 1);
+        assert_eq!(r1["configured"], true);
+        assert_eq!(r1["secret"], "");
+        let r2: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(r2["type"], LINUX_IPC_MSG_UNLOCK_REPLY);
+        assert_eq!(r2["requestId"], 2);
+        assert_eq!(r2["configured"], true);
+        assert_eq!(r2["secret"], expected_b64);
+
+        // Unconfigured / None unlock_dir replies configured=false with empty secret.
+        let capture_empty = dir.join("replies-empty.jsonl");
+        let script_empty = dir.join("fake-linux-unlock-empty.sh");
+        fs::write(
+            &script_empty,
+            format!(
+                "#!/bin/sh\n\
+printf '{{\"type\":\"worker.unlock_secret.request\",\"requestId\":7,\"reveal\":true}}\\n'\n\
+IFS= read -r r1\n\
+printf '%s\\n' \"$r1\" >> '{cap}'\n\
+printf '{{\"type\":\"remote_desktop.answer\",\"requestId\":\"req_2\",\"sessionId\":\"s2\",\"capability\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sdp\":\"v=0\"}}\\n'\n",
+                cap = capture_empty.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script_empty, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ev_tx2, mut ev_rx2) = mpsc::unbounded_channel();
+        let _handle2 = spawn_linux_stdio_worker_with_unlock_dir(
+            &script_empty,
+            1,
+            ev_tx2,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), ev_rx2.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            WorkerEvent::Line(line) => {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(v["type"], "remote_desktop.answer");
+            }
+            WorkerEvent::Disconnected(e) => panic!("unexpected disconnect: {e}"),
+        }
+        let empty_reply: Value =
+            serde_json::from_str(fs::read_to_string(&capture_empty).unwrap().trim()).unwrap();
+        assert_eq!(empty_reply["type"], LINUX_IPC_MSG_UNLOCK_REPLY);
+        assert_eq!(empty_reply["requestId"], 7);
+        assert_eq!(empty_reply["configured"], false);
+        assert_eq!(empty_reply["secret"], "");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

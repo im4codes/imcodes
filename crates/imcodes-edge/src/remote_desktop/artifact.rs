@@ -3643,6 +3643,7 @@ pub fn linux_verified_capabilities() -> Vec<String> {
         REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string(),
         REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT.to_string(),
         REMOTE_DESKTOP_ADAPTER_INPUT.to_string(),
+        REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY.to_string(),
         CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
         REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string(),
     ]
@@ -6624,14 +6625,14 @@ mod tests {
     }
 
     #[test]
-    fn verified_capability_sets_include_auto_unlock_for_win_and_mac_only() {
+    fn verified_capability_sets_include_auto_unlock_across_all_platforms() {
         assert!(windows_verified_capabilities()
             .iter()
             .any(|c| c == REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY));
         assert!(macos_verified_capabilities()
             .iter()
             .any(|c| c == REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY));
-        assert!(!linux_verified_capabilities()
+        assert!(linux_verified_capabilities()
             .iter()
             .any(|c| c == REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY));
     }

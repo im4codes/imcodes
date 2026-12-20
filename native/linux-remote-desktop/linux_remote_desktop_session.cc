@@ -230,6 +230,11 @@ bool LinuxRemoteDesktopSession::RenewLease(const common::RouteAuthority& renewal
 bool LinuxRemoteDesktopSession::UpdateMode(const common::RouteAuthority& update,
                                            common::TransportTime now) {
   if (closed_ || !transport_core_.UpdateMode(update, now)) return false;
+  if (update.mode != common::TransportSessionMode::kControl ||
+      (unlock_state_.pending_input_epoch.has_value() &&
+       *unlock_state_.pending_input_epoch != update.input_epoch)) {
+    unlock_state_.CancelPending();
+  }
   // The transport core has already released every physically held key/
   // button on a control->view switch or a control epoch advance (its
   // ReleaseControlAuthority -> this class's adapter seam). SessionCore keeps
@@ -239,6 +244,63 @@ bool LinuxRemoteDesktopSession::UpdateMode(const common::RouteAuthority& update,
   if (!core_started_) return true;
   return core_.SetControlActive(update.mode ==
                                 common::TransportSessionMode::kControl);
+}
+
+void LinuxRemoteDesktopSession::RequestUnlockStatus() {
+  if (closed_ || !unlock_requester_) return;
+  std::uint64_t request_id = 0;
+  (void)unlock_requester_(false, &request_id);
+}
+
+bool LinuxRemoteDesktopSession::OnUnlockReply(std::uint64_t request_id,
+                                              bool configured,
+                                              std::string secret) {
+  const common::TransportTime now = SampleNow();
+  const common::RouteAuthority* authority = transport_core_.authority();
+  const bool has_control_authority =
+      !closed_ && authority != nullptr &&
+      authority->mode == common::TransportSessionMode::kControl &&
+      core_.state() == common::SessionState::kControlling;
+  const std::uint64_t current_input_epoch =
+      authority != nullptr ? authority->input_epoch : 0;
+  const bool authority_alive =
+      !closed_ && authority != nullptr &&
+      now.unix_ms < authority->expires_at_unix_ms &&
+      now.unix_ms < authority->lease_expires_at_unix_ms;
+  if (closed_) {
+    unlock_state_.CancelPending();
+  }
+  bool changed = false;
+  const LinuxUnlockReplyResolution resolution =
+      unlock_state_.ResolveUnlockReply(request_id, configured, !secret.empty(),
+                                       has_control_authority,
+                                       current_input_epoch, authority_alive,
+                                       &changed);
+  if (resolution == LinuxUnlockReplyResolution::kTypeSecret) {
+    std::string decoded;
+    if (DecodeBase64Url(secret, &decoded) && !decoded.empty()) {
+      const common::DesktopTopology* topology = core_.topology();
+      if (topology != nullptr && !topology->displays.empty()) {
+        const auto stamp = [&]() {
+          return common::InputStamp{
+              .controller_id = "unlock",
+              .epoch = current_input_epoch,
+              .sequence = ++unlock_input_sequence_,
+              .topology_revision = topology->revision,
+          };
+        };
+        if (ApplyText({stamp(), decoded}) == InputResult::kApplied) {
+          const InputResult down = ApplyKey({stamp(), "Enter", true});
+          if (down == InputResult::kApplied) {
+            (void)ApplyKey({stamp(), "Enter", false});
+          }
+        }
+      }
+    }
+    WipeUnlockString(&decoded);
+  }
+  WipeUnlockString(&secret);
+  return changed;
 }
 
 namespace {
@@ -309,6 +371,7 @@ void LinuxRemoteDesktopSession::HandleMediaStats(
 }
 
 void LinuxRemoteDesktopSession::Stop() noexcept {
+  unlock_state_.CancelPending();
   if (closed_) return;
   transport_core_.Stop();
 }
@@ -687,6 +750,7 @@ void LinuxRemoteDesktopSession::OnChannelReady(DataChannelKind kind) {
     }
     control_channel_announced_ = true;
     SendTopology();
+    RequestUnlockStatus();
     RequestImmediateVideoKeyframe();
   }
 }
@@ -1151,6 +1215,33 @@ void LinuxRemoteDesktopSession::HandleDataChannelMessage(
               message.control.kind == imcodes::rd::kKeepaliveKind)) {
     // The browser's 30 s data keepalive is what keeps an open-but-idle
     // session inside the core's idle timeout, as on macOS/Windows.
+    if (message.control.kind == imcodes::rd::kHelloKind) {
+      RequestUnlockStatus();
+    }
+    accepted = true;
+  } else if (message.kind == imcodes::rd::DataChannelMessageKind::kControl &&
+             channel == DataChannelKind::kControl &&
+             message.control.kind == "unlock") {
+    if (authority->mode != common::TransportSessionMode::kControl ||
+        core_.state() != common::SessionState::kControlling) {
+      (void)SendControlRejected("unlock", imcodes::rd::kRejectNotPermitted);
+      return;
+    }
+    const common::TransportTime now = SampleNow();
+    if (now.unix_ms >= authority->expires_at_unix_ms ||
+        now.unix_ms >= authority->lease_expires_at_unix_ms) {
+      (void)SendControlRejected("unlock", imcodes::rd::kRejectNotPermitted);
+      return;
+    }
+    std::uint64_t request_id = 0;
+    if (!unlock_state_.CanBeginManualAttempt(now.monotonic_ms) ||
+        !unlock_requester_ || !unlock_requester_(true, &request_id)) {
+      (void)SendControlRejected("unlock",
+                                imcodes::rd::kRejectUnlockUnavailable);
+    } else {
+      unlock_state_.BeginManualAttempt(request_id, authority->input_epoch,
+                                       now.monotonic_ms);
+    }
     accepted = true;
   } else if (message.kind == imcodes::rd::DataChannelMessageKind::kControl &&
              channel == DataChannelKind::kControl &&
@@ -1183,7 +1274,7 @@ void LinuxRemoteDesktopSession::HandleDataChannelMessage(
     presented_layout_revision_ = topology->revision;
     accepted = true;
   }
-  // Other "control" kinds (display/unlock-shaped) are parsed but
+  // Other "control" kinds (display-shaped) are parsed but
   // not acted on -- see this file's header comment for why those have
   // nothing to route to yet on Linux. Silently accepting rather than closing
   // the channel: an unimplemented-but-well-formed control kind is not a
