@@ -103,18 +103,16 @@ Convierte un **AIKVMbox** de ~$15 (hardware de referencia: Amlogic S805 usado + 
 - **Puente IA sin drivers y mapas de teclado:** `crates/imcodes-aikvm-bridge/` usa serial CDC-ACM en Windows para árbol UI y `OP_TYPE_TEXT` sin IME (fallback automático a USB HID), más autodetección/memoria por equipo para `macOS ↔ Windows/macOS/Linux`.
 - **Operación y consola:** Terminal directo a root shell omitiendo asistentes de contraseña inicial (detección Armbian de solo lectura), barra fija de una línea, One-KVM v2 / PiKVM (`kvmd`) / NanoKVM / JetKVM y `scripts/aikvm-lan-provision.mjs`.
 
-### Benchmarks medidos (hardware real `AIKVMbox`)
+### Resumen (`AIKVMbox`)
 
-Binario estático musl ARMv7 (**7.5 MB**, 0 dependencias `.so`; sin `libyuv`), `1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264:
+| Especificación | Destacado |
+|---|---|
+| **Resolución y FPS** | **`1080p · Hasta 60 FPS`** — sin límite artificial de FPS en WebRTC P2P directo; relay adaptado al ancho de banda |
+| **Streaming de video** | **`H.264 por hardware`** — baja latencia y fluidez, con respaldo y recuperación automática a MJPEG |
+| **Hardware de referencia** | **`~$15 AIKVMbox`** — control a nivel BIOS, ISO virtual, energía ATX y USB HID |
+| **Tamaño del binario** | **`7.5 MB`** — un único archivo estático, cero dependencias, conectar y listo |
 
-| Métrica | Resultado medido |
-|---|---:|
-| `decode_ms` (1080p, 1 núcleo) | **49.0–67.4 ms** (~12–17 ms/frame en 4 núcleos, `libjpeg-turbo` NEON) |
-| `pack_ms` (YUV→NV12) | **16.3–23.8 ms** |
-| `hw_ms` (Meson V4L2 M2M) | **19.0–21.4 ms** |
-| Caídas / CPU / RAM | **0 caídas** · ~15.5% CPU (61.9%/400%) · **39.8 MB** activo (**7.5 MB** en reposo) |
-
-*Nota: La capturadora soporta nativamente hasta **60Hz** (`1080p`/`720p`); sin límite artificial de FPS en P2P directo y limitación de banda en TURN (`relayBitrateCapBps`).*
+*Nota: La capturadora admite nativamente hasta **60Hz** (`1080p`/`720p`); la tasa de fotogramas real varía según el hardware (ARMv7 / ARM64 / x86).*
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="Vista de control AIKVMbox 1920x1080 H.264 V4L2 M2M" /></a>

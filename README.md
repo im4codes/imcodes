@@ -103,18 +103,16 @@ Turn a ~$15 **AIKVMbox** (DIY reference hardware: secondhand Amlogic S805 + MS21
 - **Driverless AI Bridge & Cross-OS Keymap:** `crates/imcodes-aikvm-bridge/` speaks Windows CDC-ACM serial to expose UI tree inspection and IME-bypassing `OP_TYPE_TEXT` (automatic USB HID fallback), plus target OS auto-detection / manual per-machine memory aligning `macOS ↔ Windows/macOS/Linux` keymaps.
 - **Ops & Console Polish:** Terminal skips first-boot password wizards straight into a root shell (read-only Armbian hook detection), fixed single-line status bar preserving full video height, multi-backend compatibility (One-KVM v2, PiKVM `kvmd`, NanoKVM, JetKVM), and `scripts/aikvm-lan-provision.mjs` for rapid LAN setup.
 
-### Measured Pipeline Benchmarks (Real `AIKVMbox` Hardware)
+### At a Glance (`AIKVMbox`)
 
-Static musl ARMv7 binary (**7.5 MB**, zero system `.so` deps; no `libyuv`), `1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264:
+| Spec | Highlight |
+|---|---|
+| **Resolution & Frame Rate** | **`1080p · Up to 60 FPS`** — no artificial FPS cap on direct WebRTC P2P; relay paced by bandwidth |
+| **Video Streaming** | **`Hardware H.264`** — low-latency streaming with automatic MJPEG fallback & recovery |
+| **Reference Hardware** | **`~$15 AIKVMbox`** — BIOS-level control, virtual ISO media, ATX power & USB HID |
+| **Binary Footprint** | **`7.5 MB`** — single static file, zero system dependencies, plug and play |
 
-| Metric | Measured Result |
-|---|---:|
-| `decode_ms` (1080p, 1-core) | **49.0–67.4 ms** (~12–17 ms/frame on 4 cores, `libjpeg-turbo` NEON) |
-| `pack_ms` (YUV→NV12) | **16.3–23.8 ms** |
-| `hw_ms` (Meson V4L2 M2M) | **19.0–21.4 ms** |
-| Drops / CPU / RSS | **0 drops** · ~15.5% CPU (61.9%/400%) · **39.8 MB** active (**7.5 MB** idle) |
-
-*Note: The capture card natively supports up to **60Hz** (`1080p`/`720p`); direct P2P has no artificial FPS cap, while TURN relay is capped by bandwidth (`relayBitrateCapBps`).*
+*Note: The capture card natively supports up to **60Hz** (`1080p`/`720p`); actual frame rate varies by hardware (ARMv7 / ARM64 / x86).*
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M control view" /></a>

@@ -103,18 +103,16 @@ Apple Watch에서는 세션 빠른 확인, 읽지 않음 개수, 푸시 알림, 
 - **드라이버리스 AI 브리지 & 크로스 OS 키맵:** `crates/imcodes-aikvm-bridge/`가 Windows CDC-ACM 시리얼로 UI 트리 수집과 IME 우회 `OP_TYPE_TEXT`를 제공(미연결 시 USB HID 자동 폴백), OS 자동 감지/기기별 저장으로 `macOS ↔ Windows/macOS/Linux` 키맵 정렬.
 - **운영 & 콘솔 개선:** 첫 부팅 비밀번호 마법사를 건너뛰고 바로 root 셸로 진입(Armbian 훅 읽기 전용 감지), 영상 높이를 유지하는 고정 1줄 상태바, One-KVM v2 / PiKVM(`kvmd`) / NanoKVM / JetKVM 호환 및 `scripts/aikvm-lan-provision.mjs`.
 
-### 실측 파이프라인 벤치마크 (실기 `AIKVMbox`)
+### 핵심 요약 (`AIKVMbox`)
 
-정적 musl ARMv7 단일 바이너리(**7.5 MB**, 시스템 `.so` 의존성 0, `libyuv` 미사용), `1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264:
+| 항목 | 특징 |
+|---|---|
+| **해상도 및 프레임레이트** | **`1080p · 최대 60 FPS`** — WebRTC P2P 직결은 인위적 FPS 제한 없음, 릴레이는 대역폭 기반 제어 |
+| **비디오 스트리밍** | **`하드웨어 H.264`** — 저지연 부드러운 화면, 장애 시 MJPEG 자동 폴백 및 복구 |
+| **레퍼런스 하드웨어** | **`약 $15 AIKVMbox`** — BIOS 수준 제어, 가상 ISO, ATX 전원 및 USB HID |
+| **바이너리 크기** | **`7.5 MB`** — 단일 정적 파일, 시스템 의존성 제로, 플러그 앤 플레이 |
 
-| 지표 | 실측 결과 |
-|---|---:|
-| `decode_ms` (1080p 1코어) | **49.0–67.4 ms** (4코어 약 12–17 ms/프레임, `libjpeg-turbo` NEON) |
-| `pack_ms` (YUV→NV12) | **16.3–23.8 ms** |
-| `hw_ms` (Meson V4L2 M2M) | **19.0–21.4 ms** |
-| 드롭 / CPU / 메모리 | **0 드롭** · 약 15.5% CPU (61.9%/400%) · 활성 **39.8 MB** (대기 **7.5 MB**) |
-
-*참고: 캡처 카드는 최대 **60Hz**(`1080p`/`720p`)를 네이티브 지원하며, 직결 P2P는 인위적 FPS 제한 없이 TURN 릴레이는 대역폭 제어(`relayBitrateCapBps`)를 적용합니다.*
+*참고: 캡처 카드는 네이티브 최대 **60Hz**(`1080p`/`720p`)를 지원하며 실제 프레임레이트는 하드웨어 성능에 따라 달라집니다(ARMv7 / ARM64 / x86).*
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M 제어 화면" /></a>

@@ -103,18 +103,16 @@ IM.codes 將 AI Agent、遠端電腦與團隊文件統一至同一座即時工�
 - **免驅 AI 序列橋與跨系統鍵位：** `crates/imcodes-aikvm-bridge/` 透過 Windows CDC-ACM 序列埠提供 UI 樹擷取與繞過中文輸入法的 `OP_TYPE_TEXT`（無橋接自動回退 USB HID），並支援被控機系統自動偵測 / 手動按機記憶及 `macOS ↔ Windows/macOS/Linux` 鍵位對齊。
 - **維運與主控台體驗：** 終端跳過首次設密精靈直接進 root Shell（唯讀識別 Armbian 鉤子），固定單行狀態列不擠佔畫面高度；相容 One-KVM v2、PiKVM（`kvmd`）、NanoKVM 與 JetKVM 介面卡，附 `scripts/aikvm-lan-provision.mjs`。
 
-### 實測管線基準（真實 `AIKVMbox` 硬體）
+### 核心亮點（`AIKVMbox`）
 
-靜態 musl ARMv7 單檔（**7.5 MB**，零系統 `.so` 依賴；未引入 `libyuv`），`1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M 硬編 H.264：
+| 規格 | 亮點 |
+|---|---|
+| **解析度與幀率** | **`1080p · 最高 60 FPS`** — WebRTC P2P 直連不設人為幀率上限，中轉依頻寬自適應控流 |
+| **視訊編碼與畫質** | **`硬體 H.264`** — 低延遲流暢畫面，異常自動回退 MJPEG 並自動復原 |
+| **參考硬體成本** | **`約 $15 AIKVMbox`** — BIOS 級控機、虛擬光碟 ISO、ATX 電源與 USB HID |
+| **程式體積** | **`7.5 MB`** — 單一靜態檔案，零系統相依，隨插即用 |
 
-| 指標 | 實測結果 |
-|---|---:|
-| `decode_ms`（1080p 單核） | **49.0–67.4 ms**（4 核約 12–17 ms/幀，`libjpeg-turbo` NEON） |
-| `pack_ms`（YUV→NV12） | **16.3–23.8 ms** |
-| `hw_ms`（Meson V4L2 M2M 硬編） | **19.0–21.4 ms** |
-| 降幀 / CPU / 記憶體 | **0 降幀** · 約 15.5% CPU（61.9%/400%）· 活躍 **39.8 MB**（待機 **7.5 MB**） |
-
-*說明：擷取卡原生支援最高 **60Hz**（`1080p`/`720p`）；直連不設人為幀率上限，TURN 中轉按頻寬控流（`relayBitrateCapBps`）。*
+*說明：擷取卡原生支援最高 **60Hz**（`1080p`/`720p`），實際幀率隨硬體效能變化（ARMv7 / ARM64 / x86）。*
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M 控制畫面" /></a>

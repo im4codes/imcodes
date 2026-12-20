@@ -1219,35 +1219,35 @@ footer {
     <div class="hero-badges" style="margin-bottom:10px;">
       <span class="status-pill pill-active" data-i18n="aikvm_badge_hw">~$15 AIKVMbox</span>
       <span class="status-pill pill-pass" data-i18n="aikvm_badge_60hz">Up to 60Hz Capture · WebRTC P2P/TURN</span>
-      <span class="status-pill pill-pass" data-i18n="aikvm_badge_bios">Static libjpeg-turbo NEON (7.5 MB)</span>
+      <span class="status-pill pill-pass" data-i18n="aikvm_badge_bios">7.5 MB Static Binary</span>
       <span class="status-pill" data-i18n="aikvm_badge_powered">Powered by IM.codes</span>
     </div>
     <p style="color:var(--fg);" data-i18n="aikvm_intro">
-      Turn a ~$15 AIKVMbox (DIY reference hardware: secondhand Amlogic S805 + MS2109 HDMI capture dongle) into a BIOS-level AI &amp; human IP-KVM node managed by <code>imcodes-edge</code>. Uses standard WebRTC P2P/TURN (<code>remote.desktop.session.v3</code>, <code>capture.kvm.v1</code>, <code>encoder.h264.v1</code>, <code>input.v1</code>) with zero HTTP/WS video or input relay, native <code>1080p</code>/<code>720p</code> capture up to 60Hz (no artificial FPS cap on direct links; relay bitrate-capped via <code>relayBitrateCapBps</code>), and a 7.5 MB static musl ARMv7 binary powered by <code>libjpeg-turbo</code> NEON.
+      Turn a ~$15 AIKVMbox (DIY reference hardware: secondhand Amlogic S805 + MS2109 HDMI capture dongle) into a BIOS-level AI &amp; human IP-KVM node managed by <code>imcodes-edge</code>. Uses standard WebRTC P2P/TURN (<code>remote.desktop.session.v3</code>, <code>capture.kvm.v1</code>, <code>encoder.h264.v1</code>, <code>input.v1</code>) with zero HTTP/WS video or input relay, native <code>1080p</code>/<code>720p</code> capture up to 60Hz (no artificial FPS cap on direct links; relay bitrate-capped via <code>relayBitrateCapBps</code>), and a single 7.5 MB static binary with zero dependencies.
     </p>
     <div class="aikvm-bench-grid">
       <div class="aikvm-bench-card">
-        <div class="aikvm-bench-label" data-i18n="aikvm_b1_l">1080p Decode (1-core)</div>
-        <div class="aikvm-bench-value">49.0–67.4 ms</div>
-        <div class="aikvm-bench-sub" data-i18n="aikvm_b1_s">~12–17 ms/frame across 4 cores (libjpeg-turbo NEON)</div>
+        <div class="aikvm-bench-label" data-i18n="aikvm_b1_l">Resolution &amp; Frame Rate</div>
+        <div class="aikvm-bench-value" data-i18n="aikvm_b1_v">1080p · Up to 60 FPS</div>
+        <div class="aikvm-bench-sub" data-i18n="aikvm_b1_s">No artificial FPS cap on direct WebRTC P2P; relay paced by bandwidth</div>
       </div>
       <div class="aikvm-bench-card">
-        <div class="aikvm-bench-label" data-i18n="aikvm_b2_l">Pack + HW H.264</div>
-        <div class="aikvm-bench-value">16.3–23.8 / 19.0–21.4 ms</div>
-        <div class="aikvm-bench-sub" data-i18n="aikvm_b2_s">YUV→NV12 pack + Meson V4L2 M2M HW H.264 encode</div>
+        <div class="aikvm-bench-label" data-i18n="aikvm_b2_l">Video Streaming</div>
+        <div class="aikvm-bench-value" data-i18n="aikvm_b2_v">Hardware H.264</div>
+        <div class="aikvm-bench-sub" data-i18n="aikvm_b2_s">Low-latency streaming with automatic MJPEG fallback &amp; recovery</div>
       </div>
       <div class="aikvm-bench-card">
-        <div class="aikvm-bench-label" data-i18n="aikvm_b3_l">Stability &amp; CPU</div>
-        <div class="aikvm-bench-value" data-i18n="aikvm_b3_v">0 drops · ~15.5% CPU</div>
-        <div class="aikvm-bench-sub" data-i18n="aikvm_b3_s">Active streaming 61.9%/400% · zero-backlog pipeline</div>
+        <div class="aikvm-bench-label" data-i18n="aikvm_b3_l">Reference Hardware</div>
+        <div class="aikvm-bench-value" data-i18n="aikvm_b3_v">~$15 AIKVMbox</div>
+        <div class="aikvm-bench-sub" data-i18n="aikvm_b3_s">BIOS-level control, virtual ISO media, ATX power &amp; USB HID</div>
       </div>
       <div class="aikvm-bench-card">
-        <div class="aikvm-bench-label" data-i18n="aikvm_b4_l">Static Binary / RAM</div>
-        <div class="aikvm-bench-value">7.5 MB / 39.8 MB</div>
-        <div class="aikvm-bench-sub" data-i18n="aikvm_b4_s">ARMv7 musl (0 .so deps) · 7.5 MB idle RSS</div>
+        <div class="aikvm-bench-label" data-i18n="aikvm_b4_l">Binary Footprint</div>
+        <div class="aikvm-bench-value" data-i18n="aikvm_b4_v">7.5 MB</div>
+        <div class="aikvm-bench-sub" data-i18n="aikvm_b4_s">Single static file, zero system dependencies, plug and play</div>
       </div>
     </div>
-    <p class="aikvm-bench-note" data-i18n="aikvm_bench_note">Measured on real AIKVMbox hardware (1920×1080 MJPG 4:2:2 → /dev/video0 Meson V4L2 M2M H.264). Capture card natively supports up to 60Hz (1080p/720p); direct P2P has no artificial FPS cap, and TURN relay adapts via bandwidth capping (no libyuv dependency).</p>
+    <p class="aikvm-bench-note" data-i18n="aikvm_bench_note">Capture card natively supports up to 60Hz (1080p/720p); actual frame rate varies by hardware (ARMv7 / ARM64 / x86).</p>
     <ul class="reqs" style="margin-top:12px;">
       <li data-i18n="aikvm_f1"><strong>WebRTC P2P/TURN &amp; Up to 60Hz Capture:</strong> Declares <code>remote.desktop.session.v3</code> / <code>capture.kvm.v1</code> / <code>encoder.h264.v1</code> / <code>input.v1</code>, reusing the standard quality menu, FPS preference, and <code>relayBitrateCapBps</code> throttling with automatic MJPEG fallback and backoff recovery.</li>
       <li data-i18n="aikvm_f2"><strong>ATX Power &amp; Multi-Box Naming:</strong> Native <code>/dev/gpiochipN</code> ATX power control with automatic One-KVM SQLite config compatibility, plus 7-tier hardware serial auto-naming to distinguish multiple AIKVMbox units.</li>
@@ -1865,19 +1865,22 @@ const I18N = {
     h_aikvm: "AIDesk × AIKVM · BIOS 级 IP-KVM（约 $15 AIKVMbox）",
     aikvm_badge_hw: "约 $15 AIKVMbox",
     aikvm_badge_60hz: "最高 60Hz 采集 · WebRTC P2P/TURN",
-    aikvm_badge_bios: "静态 libjpeg-turbo NEON (7.5 MB)",
+    aikvm_badge_bios: "7.5 MB 单文件",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "将约 $15（¥100 以内）的 AIKVMbox（参考硬件：二手 Amlogic S805 + MS2109 HDMI 采集卡）变为由 <code>imcodes-edge</code> 驱动的 BIOS 级 AI 与人工 IP-KVM 节点。接入标准远桌 WebRTC P2P/TURN（<code>remote.desktop.session.v3</code>、<code>capture.kvm.v1</code>、<code>encoder.h264.v1</code>、<code>input.v1</code>），零 HTTP/WS 视频或键鼠中转；采集卡原生支持最高 60Hz（<code>1080p</code>/<code>720p</code>，直连不设人为帧率上限、中转按 <code>relayBitrateCapBps</code> 带宽控流），并搭载 7.5 MB 静态 musl ARMv7 单文件与 <code>libjpeg-turbo</code> NEON。",
-    aikvm_b1_l: "1080p 解码（单核）",
-    aikvm_b1_s: "4 核并行约 12–17 ms/帧（libjpeg-turbo NEON）",
-    aikvm_b2_l: "打包 + 硬编 H.264",
-    aikvm_b2_s: "YUV→NV12 打包 + Meson V4L2 M2M 硬编",
-    aikvm_b3_l: "稳定性与 CPU",
-    aikvm_b3_v: "0 降帧 · 约 15.5% CPU",
-    aikvm_b3_s: "活跃推流 61.9%/400% · 零积压管线",
-    aikvm_b4_l: "单文件 / 常驻内存",
-    aikvm_b4_s: "ARMv7 musl（零 .so 依赖）· 待机 7.5 MB",
-    aikvm_bench_note: "实测自真实 AIKVMbox 硬件（1920×1080 MJPG 4:2:2 → /dev/video0 Meson V4L2 M2M H.264）。采集卡原生支持最高 60Hz（1080p/720p）；直连不设人为帧率上限，TURN 中转按带宽控流（未引入 libyuv）。",
+    aikvm_intro: "将约 $15（¥100 以内）的 AIKVMbox（参考硬件：二手 Amlogic S805 + MS2109 HDMI 采集卡）变为由 <code>imcodes-edge</code> 驱动的 BIOS 级 AI 与人工 IP-KVM 节点。接入标准远桌 WebRTC P2P/TURN（<code>remote.desktop.session.v3</code>、<code>capture.kvm.v1</code>、<code>encoder.h264.v1</code>、<code>input.v1</code>），零 HTTP/WS 视频或键鼠中转；采集卡原生支持最高 60Hz（<code>1080p</code>/<code>720p</code>，直连不设人为帧率上限、中转按 <code>relayBitrateCapBps</code> 带宽控流），单文件 7.5 MB 零依赖。",
+    aikvm_b1_l: "分辨率与帧率",
+    aikvm_b1_v: "1080p · 最高 60 FPS",
+    aikvm_b1_s: "WebRTC P2P 直连不设人为帧率上限，中转按带宽自适应控流",
+    aikvm_b2_l: "视频编码与画质",
+    aikvm_b2_v: "硬件 H.264",
+    aikvm_b2_s: "低延迟流畅画面，异常自动回退 MJPEG 并自动恢复",
+    aikvm_b3_l: "参考硬件成本",
+    aikvm_b3_v: "约 $15 AIKVMbox",
+    aikvm_b3_s: "BIOS 级控机、虚拟光驱 ISO、ATX 电源与 USB HID",
+    aikvm_b4_l: "程序体积",
+    aikvm_b4_v: "7.5 MB",
+    aikvm_b4_s: "单个静态文件，零系统依赖，即插即用",
+    aikvm_bench_note: "采集卡原生支持最高 60Hz（1080p/720p），实际帧率随硬件性能变化（ARMv7 / ARM64 / x86）。",
     aikvm_f1: "<strong>WebRTC P2P/TURN 与最高 60Hz 采集：</strong> 宣告 <code>remote.desktop.session.v3</code> / <code>capture.kvm.v1</code> / <code>encoder.h264.v1</code> / <code>input.v1</code>，复用标准画质选单、帧率偏好与 <code>relayBitrateCapBps</code> 控流，支持 MJPEG 自动回退与退避恢复。",
     aikvm_f2: "<strong>ATX 电源与多机自动命名：</strong> 原生 <code>/dev/gpiochipN</code> ATX 电源控制并自动兼容既有 One-KVM SQLite 配置；支持 7 级硬件序列号自动命名绑定，便于区分多台 AIKVMbox。",
     aikvm_f3: "<strong>免驱 AI 串口桥与跨系统键位：</strong> Windows CDC-ACM <code>imcodes-aikvm-bridge</code> 支持绕过中文输入法的 <code>OP_TYPE_TEXT</code> 与 UI 树采集（无桥接自动回退 USB HID）；被控机系统自动探测 / 手动按机记住并对齐 <code>macOS ↔ Windows/macOS/Linux</code> 键位。",
@@ -2054,19 +2057,22 @@ const I18N = {
     h_aikvm: "AIDesk × AIKVM · BIOS 級 IP-KVM（約 $15 AIKVMbox）",
     aikvm_badge_hw: "約 $15 AIKVMbox",
     aikvm_badge_60hz: "最高 60Hz 擷取 · WebRTC P2P/TURN",
-    aikvm_badge_bios: "靜態 libjpeg-turbo NEON (7.5 MB)",
+    aikvm_badge_bios: "7.5 MB 單檔",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "將約 $15 的 AIKVMbox（參考硬體：二手 Amlogic S805 + MS2109 HDMI 擷取卡）打造成由 <code>imcodes-edge</code> 驅動的 BIOS 級 AI 與人工 IP-KVM 節點。接入標準遠桌 WebRTC P2P/TURN（<code>remote.desktop.session.v3</code>、<code>capture.kvm.v1</code>、<code>encoder.h264.v1</code>、<code>input.v1</code>），零 HTTP/WS 視訊或鍵鼠中轉；擷取卡原生支援最高 60Hz（<code>1080p</code>/<code>720p</code>，直連不設人為幀率上限、中轉按 <code>relayBitrateCapBps</code> 頻寬控流），並搭載 7.5 MB 靜態 musl ARMv7 單檔與 <code>libjpeg-turbo</code> NEON。",
-    aikvm_b1_l: "1080p 解碼（單核）",
-    aikvm_b1_s: "4 核並行約 12–17 ms/幀（libjpeg-turbo NEON）",
-    aikvm_b2_l: "打包 + 硬編 H.264",
-    aikvm_b2_s: "YUV→NV12 打包 + Meson V4L2 M2M 硬編",
-    aikvm_b3_l: "穩定性與 CPU",
-    aikvm_b3_v: "0 降幀 · 約 15.5% CPU",
-    aikvm_b3_s: "活躍串流 61.9%/400% · 零積壓管線",
-    aikvm_b4_l: "單檔 / 常駐記憶體",
-    aikvm_b4_s: "ARMv7 musl（零 .so 依賴）· 待機 7.5 MB",
-    aikvm_bench_note: "實測自真實 AIKVMbox 硬體（1920×1080 MJPG 4:2:2 → /dev/video0 Meson V4L2 M2M H.264）。擷取卡原生支援最高 60Hz（1080p/720p）；直連不設人為幀率上限，TURN 中轉按頻寬控流（未引入 libyuv）。",
+    aikvm_intro: "將約 $15 的 AIKVMbox（參考硬體：二手 Amlogic S805 + MS2109 HDMI 擷取卡）打造成由 <code>imcodes-edge</code> 驅動的 BIOS 級 AI 與人工 IP-KVM 節點。接入標準遠桌 WebRTC P2P/TURN（<code>remote.desktop.session.v3</code>、<code>capture.kvm.v1</code>、<code>encoder.h264.v1</code>、<code>input.v1</code>），零 HTTP/WS 視訊或鍵鼠中轉；擷取卡原生支援最高 60Hz（<code>1080p</code>/<code>720p</code>，直連不設人為幀率上限、中轉按 <code>relayBitrateCapBps</code> 頻寬控流），單檔 7.5 MB 零相依。",
+    aikvm_b1_l: "解析度與幀率",
+    aikvm_b1_v: "1080p · 最高 60 FPS",
+    aikvm_b1_s: "WebRTC P2P 直連不設人為幀率上限，中轉依頻寬自適應控流",
+    aikvm_b2_l: "視訊編碼與畫質",
+    aikvm_b2_v: "硬體 H.264",
+    aikvm_b2_s: "低延遲流暢畫面，異常自動回退 MJPEG 並自動復原",
+    aikvm_b3_l: "參考硬體成本",
+    aikvm_b3_v: "約 $15 AIKVMbox",
+    aikvm_b3_s: "BIOS 級控機、虛擬光碟 ISO、ATX 電源與 USB HID",
+    aikvm_b4_l: "程式體積",
+    aikvm_b4_v: "7.5 MB",
+    aikvm_b4_s: "單一靜態檔案，零系統相依，隨插即用",
+    aikvm_bench_note: "擷取卡原生支援最高 60Hz（1080p/720p），實際幀率隨硬體效能變化（ARMv7 / ARM64 / x86）。",
     aikvm_f1: "<strong>WebRTC P2P/TURN 與最高 60Hz 擷取：</strong> 宣告 <code>remote.desktop.session.v3</code> / <code>capture.kvm.v1</code> / <code>encoder.h264.v1</code> / <code>input.v1</code>，複用標準畫質選單、幀率偏好與 <code>relayBitrateCapBps</code> 控流，支援 MJPEG 自動回退與退避恢復。",
     aikvm_f2: "<strong>ATX 電源與多機自動命名：</strong> 原生 <code>/dev/gpiochipN</code> ATX 電源控制並自動相容既有 One-KVM SQLite 設定；支援 7 級硬體序號自動命名綁定，便於區分多台 AIKVMbox。",
     aikvm_f3: "<strong>免驅 AI 序列橋與跨系統鍵位：</strong> Windows CDC-ACM <code>imcodes-aikvm-bridge</code> 支援繞過中文輸入法的 <code>OP_TYPE_TEXT</code> 與 UI 樹擷取（無橋接自動回退 USB HID）；被控機系統自動偵測 / 手動按機記憶並對齊 <code>macOS ↔ Windows/macOS/Linux</code> 鍵位。",
@@ -2243,19 +2249,22 @@ const I18N = {
     h_aikvm: "AIDesk × AIKVM · BIOS レベル IP-KVM（約 $15 AIKVMbox）",
     aikvm_badge_hw: "約 $15 AIKVMbox",
     aikvm_badge_60hz: "最大 60Hz キャプチャ · WebRTC P2P/TURN",
-    aikvm_badge_bios: "静的 libjpeg-turbo NEON (7.5 MB)",
+    aikvm_badge_bios: "7.5 MB 単一バイナリ",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "約 $15 の AIKVMbox（参考ハードウェア：中古 Amlogic S805 + MS2109 HDMI キャプチャ）を <code>imcodes-edge</code> 管理の BIOS レベル AI・人間対応 IP-KVM ノードに変えます。標準 WebRTC P2P/TURN（<code>remote.desktop.session.v3</code>、<code>capture.kvm.v1</code>、<code>encoder.h264.v1</code>、<code>input.v1</code>）により HTTP/WS 映像・入力リレーゼロ、最大 60Hz（<code>1080p</code>/<code>720p</code>）ネイティブキャプチャ（直接接続は FPS 上限なし、リレーは <code>relayBitrateCapBps</code> 制御）、7.5 MB 静的 musl ARMv7 バイナリ＋<code>libjpeg-turbo</code> NEON を搭載。",
-    aikvm_b1_l: "1080p デコード（1 コア）",
-    aikvm_b1_s: "4 コア並列約 12–17 ms/フレーム（libjpeg-turbo NEON）",
-    aikvm_b2_l: "パック + HW H.264",
-    aikvm_b2_s: "YUV→NV12 パック + Meson V4L2 M2M エンコード",
-    aikvm_b3_l: "安定性と CPU",
-    aikvm_b3_v: "ドロップ 0 · 約 15.5% CPU",
-    aikvm_b3_s: "配信時 61.9%/400% · ゼロバックログ設計",
-    aikvm_b4_l: "バイナリ / メモリ",
-    aikvm_b4_s: "ARMv7 musl（.so 依存なし）· 待機 7.5 MB",
-    aikvm_bench_note: "AIKVMbox 実機計測（1920×1080 MJPG 4:2:2 → /dev/video0 Meson V4L2 M2M H.264）。キャプチャカードは最大 60Hz（1080p/720p）にネイティブ対応；直接 P2P は人為的 FPS 上限なし、TURN リレーは帯域制御（libyuv 不使用）。",
+    aikvm_intro: "約 $15 の AIKVMbox（参考ハードウェア：中古 Amlogic S805 + MS2109 HDMI キャプチャ）を <code>imcodes-edge</code> 管理の BIOS レベル AI・人間対応 IP-KVM ノードに変えます。標準 WebRTC P2P/TURN（<code>remote.desktop.session.v3</code>、<code>capture.kvm.v1</code>、<code>encoder.h264.v1</code>、<code>input.v1</code>）により HTTP/WS 映像・入力リレーゼロ、最大 60Hz（<code>1080p</code>/<code>720p</code>）ネイティブキャプチャ（直接接続は FPS 上限なし、リレーは <code>relayBitrateCapBps</code> 制御）、7.5 MB の単一静的バイナリで依存ゼロ。",
+    aikvm_b1_l: "解像度・フレームレート",
+    aikvm_b1_v: "1080p · 最大 60 FPS",
+    aikvm_b1_s: "WebRTC P2P 直結は人為的な FPS 上限なし、リレーは帯域に応じて制御",
+    aikvm_b2_l: "映像ストリーミング",
+    aikvm_b2_v: "ハードウェア H.264",
+    aikvm_b2_s: "低遅延で滑らかな映像、異常時は MJPEG 自動フォールバック＆復旧",
+    aikvm_b3_l: "参考ハードウェア",
+    aikvm_b3_v: "約 $15 AIKVMbox",
+    aikvm_b3_s: "BIOS レベル操作、仮想 ISO、ATX 電源、USB HID",
+    aikvm_b4_l: "バイナリサイズ",
+    aikvm_b4_v: "7.5 MB",
+    aikvm_b4_s: "単一の静的ファイル、依存ゼロ、プラグ＆プレイ",
+    aikvm_bench_note: "キャプチャカードはネイティブ最大 60Hz（1080p/720p）対応。実際のフレームレートはハードウェア性能により異なります（ARMv7 / ARM64 / x86）。",
     aikvm_f1: "<strong>WebRTC P2P/TURN & 最大 60Hz キャプチャ：</strong> <code>remote.desktop.session.v3</code> / <code>capture.kvm.v1</code> / <code>encoder.h264.v1</code> / <code>input.v1</code> を宣言し、画質・FPS 設定と <code>relayBitrateCapBps</code> 帯域制御を再利用（MJPEG 自動フォールバック付き）。",
     aikvm_f2: "<strong>ATX 電源と複数台自動命名：</strong> ネイティブ <code>/dev/gpiochipN</code> ATX 制御＋既存 One-KVM SQLite 設定の自動互換読込、7 段階ハードウェアシリアル自動命名で複数台の AIKVMbox を識別。",
     aikvm_f3: "<strong>ドライバレス AI ブリッジ & OS キー配列：</strong> Windows CDC-ACM <code>imcodes-aikvm-bridge</code> が IME 回避の <code>OP_TYPE_TEXT</code> と UI ツリー取得を提供（未接続時は USB HID に自動フォールバック）；OS 自動検出・個別記憶で <code>macOS ↔ Windows/macOS/Linux</code> キー配列を整合。",
@@ -2432,19 +2441,22 @@ const I18N = {
     h_aikvm: "AIDesk × AIKVM · BIOS 수준 IP-KVM(약 $15 AIKVMbox)",
     aikvm_badge_hw: "약 $15 AIKVMbox",
     aikvm_badge_60hz: "최대 60Hz 캡처 · WebRTC P2P/TURN",
-    aikvm_badge_bios: "정적 libjpeg-turbo NEON (7.5 MB)",
+    aikvm_badge_bios: "7.5 MB 단일 바이너리",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "약 $15 AIKVMbox(레퍼런스 하드웨어: 중고 Amlogic S805 + MS2109 HDMI 캡처 카드)를 <code>imcodes-edge</code>가 관리하는 BIOS 수준 AI·사람 IP-KVM 노드로 전환하세요. 표준 WebRTC P2P/TURN(<code>remote.desktop.session.v3</code>, <code>capture.kvm.v1</code>, <code>encoder.h264.v1</code>, <code>input.v1</code>)으로 HTTP/WS 영상·입력 릴레이가 없으며, 최대 60Hz(<code>1080p</code>/<code>720p</code>) 네이티브 캡처(직결 FPS 제한 없음, 릴레이는 <code>relayBitrateCapBps</code> 대역폭 제한)와 7.5 MB 정적 musl ARMv7 바이너리 + <code>libjpeg-turbo</code> NEON을 사용합니다.",
-    aikvm_b1_l: "1080p 디코드 (1코어)",
-    aikvm_b1_s: "4코어 병렬 약 12–17 ms/프레임 (libjpeg-turbo NEON)",
-    aikvm_b2_l: "패킹 + HW H.264",
-    aikvm_b2_s: "YUV→NV12 패킹 + Meson V4L2 M2M 인코딩",
-    aikvm_b3_l: "안정성 및 CPU",
-    aikvm_b3_v: "드롭 0 · 약 15.5% CPU",
-    aikvm_b3_s: "스트리밍 61.9%/400% · 제로 백로그 파이프라인",
-    aikvm_b4_l: "바이너리 / 메모리",
-    aikvm_b4_s: "ARMv7 musl(.so 의존성 0) · 대기 7.5 MB",
-    aikvm_bench_note: "AIKVMbox 실기 측정(1920×1080 MJPG 4:2:2 → /dev/video0 Meson V4L2 M2M H.264). 캡처 카드는 최대 60Hz(1080p/720p) 네이티브 지원; 직결 P2P는 인위적 FPS 제한 없음, TURN 릴레이는 대역폭 제어(libyuv 미사용).",
+    aikvm_intro: "약 $15 AIKVMbox(레퍼런스 하드웨어: 중고 Amlogic S805 + MS2109 HDMI 캡처 카드)를 <code>imcodes-edge</code>가 관리하는 BIOS 수준 AI·사람 IP-KVM 노드로 전환하세요. 표준 WebRTC P2P/TURN(<code>remote.desktop.session.v3</code>, <code>capture.kvm.v1</code>, <code>encoder.h264.v1</code>, <code>input.v1</code>)으로 HTTP/WS 영상·입력 릴레이가 없으며, 최대 60Hz(<code>1080p</code>/<code>720p</code>) 네이티브 캡처(직결 FPS 제한 없음, 릴레이는 <code>relayBitrateCapBps</code> 대역폭 제한)와 의존성 없는 7.5 MB 단일 정적 바이너리를 사용합니다.",
+    aikvm_b1_l: "해상도 및 프레임레이트",
+    aikvm_b1_v: "1080p · 최대 60 FPS",
+    aikvm_b1_s: "WebRTC P2P 직결은 인위적 FPS 제한 없음, 릴레이는 대역폭 기반 제어",
+    aikvm_b2_l: "비디오 스트리밍",
+    aikvm_b2_v: "하드웨어 H.264",
+    aikvm_b2_s: "저지연 부드러운 화면, 장애 시 MJPEG 자동 폴백 및 복구",
+    aikvm_b3_l: "레퍼런스 하드웨어",
+    aikvm_b3_v: "약 $15 AIKVMbox",
+    aikvm_b3_s: "BIOS 수준 제어, 가상 ISO, ATX 전원 및 USB HID",
+    aikvm_b4_l: "바이너리 크기",
+    aikvm_b4_v: "7.5 MB",
+    aikvm_b4_s: "단일 정적 파일, 시스템 의존성 제로, 플러그 앤 플레이",
+    aikvm_bench_note: "캡처 카드는 네이티브 최대 60Hz(1080p/720p)를 지원하며 실제 프레임레이트는 하드웨어 성능에 따라 달라집니다(ARMv7 / ARM64 / x86).",
     aikvm_f1: "<strong>WebRTC P2P/TURN 및 최대 60Hz 캡처:</strong> <code>remote.desktop.session.v3</code> / <code>capture.kvm.v1</code> / <code>encoder.h264.v1</code> / <code>input.v1</code>을 선언하고 표준 화질 메뉴·FPS 설정·<code>relayBitrateCapBps</code> 제어를 재사용(MJPEG 자동 폴백 포함).",
     aikvm_f2: "<strong>ATX 전원 및 다중 박스 자동 명명:</strong> 네이티브 <code>/dev/gpiochipN</code> ATX 제어와 기존 One-KVM SQLite 자동 호환, 7단계 하드웨어 시리얼 자동 명명으로 여러 AIKVMbox를 구분.",
     aikvm_f3: "<strong>드라이버리스 AI 브리지 및 OS 키맵:</strong> Windows CDC-ACM <code>imcodes-aikvm-bridge</code>가 IME 우회 <code>OP_TYPE_TEXT</code>와 UI 트리 수집을 제공(미연결 시 USB HID 자동 폴백); OS 자동 감지/기기별 저장으로 <code>macOS ↔ Windows/macOS/Linux</code> 키맵 정렬.",
@@ -2621,19 +2633,22 @@ const I18N = {
     h_aikvm: "AIDesk × AIKVM · IP-KVM a nivel BIOS (~$15 AIKVMbox)",
     aikvm_badge_hw: "AIKVMbox ~$15",
     aikvm_badge_60hz: "Captura hasta 60Hz · WebRTC P2P/TURN",
-    aikvm_badge_bios: "libjpeg-turbo NEON estático (7.5 MB)",
+    aikvm_badge_bios: "Binario estático de 7.5 MB",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "Convierte un AIKVMbox de ~$15 (hardware de referencia: Amlogic S805 usado + capturadora HDMI MS2109) en un nodo IP-KVM a nivel BIOS gestionado por <code>imcodes-edge</code>. Usa WebRTC P2P/TURN estándar (<code>remote.desktop.session.v3</code>, <code>capture.kvm.v1</code>, <code>encoder.h264.v1</code>, <code>input.v1</code>) sin relay HTTP/WS de video o entrada, captura nativa <code>1080p</code>/<code>720p</code> hasta 60Hz (sin límite artificial de FPS en P2P directo; relay limitado por <code>relayBitrateCapBps</code>) y un binario estático musl ARMv7 de 7.5 MB con <code>libjpeg-turbo</code> NEON.",
-    aikvm_b1_l: "Decod. 1080p (1 núcleo)",
-    aikvm_b1_s: "~12–17 ms/frame en 4 núcleos (libjpeg-turbo NEON)",
-    aikvm_b2_l: "Pack + H.264 HW",
-    aikvm_b2_s: "Empaquetado YUV→NV12 + codificación Meson V4L2 M2M",
-    aikvm_b3_l: "Estabilidad y CPU",
-    aikvm_b3_v: "0 caídas · ~15.5% CPU",
-    aikvm_b3_s: "Streaming activo 61.9%/400% · pipeline sin acumulación",
-    aikvm_b4_l: "Binario / RAM",
-    aikvm_b4_s: "ARMv7 musl (0 deps .so) · 7.5 MB en reposo",
-    aikvm_bench_note: "Medido en hardware real AIKVMbox (1920×1080 MJPG 4:2:2 → /dev/video0 Meson V4L2 M2M H.264). La capturadora soporta hasta 60Hz nativos (1080p/720p); sin límite artificial en P2P directo y control de ancho de banda en TURN (sin libyuv).",
+    aikvm_intro: "Convierte un AIKVMbox de ~$15 (hardware de referencia: Amlogic S805 usado + capturadora HDMI MS2109) en un nodo IP-KVM a nivel BIOS gestionado por <code>imcodes-edge</code>. Usa WebRTC P2P/TURN estándar (<code>remote.desktop.session.v3</code>, <code>capture.kvm.v1</code>, <code>encoder.h264.v1</code>, <code>input.v1</code>) sin relay HTTP/WS de video o entrada, captura nativa <code>1080p</code>/<code>720p</code> hasta 60Hz (sin límite artificial de FPS en P2P directo; relay limitado por <code>relayBitrateCapBps</code>) y un único binario estático de 7.5 MB sin dependencias.",
+    aikvm_b1_l: "Resolución y FPS",
+    aikvm_b1_v: "1080p · Hasta 60 FPS",
+    aikvm_b1_s: "Sin límite artificial de FPS en WebRTC P2P directo; relay adaptado al ancho de banda",
+    aikvm_b2_l: "Streaming de video",
+    aikvm_b2_v: "H.264 por hardware",
+    aikvm_b2_s: "Baja latencia y fluidez, con respaldo y recuperación automática a MJPEG",
+    aikvm_b3_l: "Hardware de referencia",
+    aikvm_b3_v: "~$15 AIKVMbox",
+    aikvm_b3_s: "Control a nivel BIOS, ISO virtual, energía ATX y USB HID",
+    aikvm_b4_l: "Tamaño del binario",
+    aikvm_b4_v: "7.5 MB",
+    aikvm_b4_s: "Un único archivo estático, cero dependencias, conectar y listo",
+    aikvm_bench_note: "La capturadora admite nativamente hasta 60Hz (1080p/720p); la tasa de fotogramas real varía según el hardware (ARMv7 / ARM64 / x86).",
     aikvm_f1: "<strong>WebRTC P2P/TURN y captura hasta 60Hz:</strong> Declara <code>remote.desktop.session.v3</code> / <code>capture.kvm.v1</code> / <code>encoder.h264.v1</code> / <code>input.v1</code>, reutilizando calidad, FPS y <code>relayBitrateCapBps</code> con fallback automático a MJPEG.",
     aikvm_f2: "<strong>Energía ATX y nombres automáticos:</strong> Control ATX nativo por <code>/dev/gpiochipN</code> compatible con SQLite de One-KVM y autonumeración de 7 niveles por serie de hardware para distinguir múltiples AIKVMbox.",
     aikvm_f3: "<strong>Puente IA sin drivers y mapas de teclado:</strong> <code>imcodes-aikvm-bridge</code> (CDC-ACM) ofrece <code>OP_TYPE_TEXT</code> sin IME y árbol UI (fallback automático a USB HID); autodetección/memoria por equipo para <code>macOS ↔ Windows/macOS/Linux</code>.",
@@ -2810,19 +2825,22 @@ const I18N = {
     h_aikvm: "AIDesk × AIKVM · IP-KVM уровня BIOS (~$15 AIKVMbox)",
     aikvm_badge_hw: "AIKVMbox ~$15",
     aikvm_badge_60hz: "Захват до 60Hz · WebRTC P2P/TURN",
-    aikvm_badge_bios: "Статич. libjpeg-turbo NEON (7.5 MB)",
+    aikvm_badge_bios: "Статический файл 7.5 MB",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "Превратите AIKVMbox за ~$15 (эталонное железо: б/у Amlogic S805 + карта захвата HDMI MS2109) в IP-KVM узел уровня BIOS под управлением <code>imcodes-edge</code>. Использует стандартный WebRTC P2P/TURN (<code>remote.desktop.session.v3</code>, <code>capture.kvm.v1</code>, <code>encoder.h264.v1</code>, <code>input.v1</code>) без HTTP/WS-релея видео и ввода, нативный захват <code>1080p</code>/<code>720p</code> до 60Hz (без искусственного лимита FPS на P2P; ограничение полосы релея через <code>relayBitrateCapBps</code>) и статический ARMv7 musl бинарник 7.5 MB с <code>libjpeg-turbo</code> NEON.",
-    aikvm_b1_l: "Декод 1080p (1 ядро)",
-    aikvm_b1_s: "~12–17 ms/кадр на 4 ядрах (libjpeg-turbo NEON)",
-    aikvm_b2_l: "Pack + HW H.264",
-    aikvm_b2_s: "Упаковка YUV→NV12 + кодирование Meson V4L2 M2M",
-    aikvm_b3_l: "Стабильность и CPU",
-    aikvm_b3_v: "0 дропов · ~15.5% CPU",
-    aikvm_b3_s: "Активный поток 61.9%/400% · без очереди кадров",
-    aikvm_b4_l: "Бинарник / RAM",
-    aikvm_b4_s: "ARMv7 musl (0 .so зав.) · 7.5 MB в простое",
-    aikvm_bench_note: "Замеры на реальном AIKVMbox (1920×1080 MJPG 4:2:2 → /dev/video0 Meson V4L2 M2M H.264). Карта захвата поддерживает до 60Hz (1080p/720p); без искусственного лимита FPS в P2P, TURN ограничивается по полосе (без libyuv).",
+    aikvm_intro: "Превратите AIKVMbox за ~$15 (эталонное железо: б/у Amlogic S805 + карта захвата HDMI MS2109) в IP-KVM узел уровня BIOS под управлением <code>imcodes-edge</code>. Использует стандартный WebRTC P2P/TURN (<code>remote.desktop.session.v3</code>, <code>capture.kvm.v1</code>, <code>encoder.h264.v1</code>, <code>input.v1</code>) без HTTP/WS-релея видео и ввода, нативный захват <code>1080p</code>/<code>720p</code> до 60Hz (без искусственного лимита FPS на P2P; ограничение полосы релея через <code>relayBitrateCapBps</code>) и один статический файл 7.5 MB без зависимостей.",
+    aikvm_b1_l: "Разрешение и FPS",
+    aikvm_b1_v: "1080p · До 60 FPS",
+    aikvm_b1_s: "Без искусственного лимита FPS в WebRTC P2P; релей адаптируется по полосе",
+    aikvm_b2_l: "Видеопоток",
+    aikvm_b2_v: "Аппаратный H.264",
+    aikvm_b2_s: "Низкая задержка и плавность, автооткат на MJPEG и восстановление",
+    aikvm_b3_l: "Эталонное железо",
+    aikvm_b3_v: "~$15 AIKVMbox",
+    aikvm_b3_s: "Управление уровня BIOS, виртуальные ISO, ATX и USB HID",
+    aikvm_b4_l: "Размер бинарника",
+    aikvm_b4_v: "7.5 MB",
+    aikvm_b4_s: "Один статический файл, ноль зависимостей, готов к работе",
+    aikvm_bench_note: "Карта захвата нативно поддерживает до 60Hz (1080p/720p); фактический FPS зависит от железа (ARMv7 / ARM64 / x86).",
     aikvm_f1: "<strong>WebRTC P2P/TURN и захват до 60Hz:</strong> Объявляются <code>remote.desktop.session.v3</code> / <code>capture.kvm.v1</code> / <code>encoder.h264.v1</code> / <code>input.v1</code> с переиспользованием качества, FPS и <code>relayBitrateCapBps</code> (автооткат на MJPEG).",
     aikvm_f2: "<strong>ATX и автоименование устройств:</strong> Нативное управление ATX через <code>/dev/gpiochipN</code> с чтением SQLite One-KVM и 7-уровневое автоименование по серийному номеру железа для нескольких AIKVMbox.",
     aikvm_f3: "<strong>Бездрайверный мост ИИ и раскладки ОС:</strong> Windows CDC-ACM <code>imcodes-aikvm-bridge</code> даёт <code>OP_TYPE_TEXT</code> в обход IME и дерево UI (автооткат на USB HID); автоопределение/память ОС выравнивает <code>macOS ↔ Windows/macOS/Linux</code>.",

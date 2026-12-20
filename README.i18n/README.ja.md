@@ -103,18 +103,16 @@ Apple Watch ではセッションの素早い確認、未読件数、プッシ�
 - **ドライバレス AI ブリッジ & クロス OS キー配列：** `crates/imcodes-aikvm-bridge/` が Windows CDC-ACM 経由で UI ツリー取得と IME 回避 `OP_TYPE_TEXT` を提供（未接続時は USB HID 自動フォールバック）；OS 自動検出／個別記憶で `macOS ↔ Windows/macOS/Linux` キー配列を整合。
 - **運用とコンソール改善：** 初回パスワード設定をスキップし直接 root シェルへ入る端末（Armbian フック読取専用判定）、映像高さを保つ固定 1 行ステータスバー、One-KVM v2 / PiKVM（`kvmd`）/ NanoKVM / JetKVM アダプタ対応＋`scripts/aikvm-lan-provision.mjs`。
 
-### 実測パイプラインベンチマーク（実機 `AIKVMbox`）
+### 主な仕様（`AIKVMbox`）
 
-静的 musl ARMv7 単一バイナリ（**7.5 MB**、`.so` 依存ゼロ、`libyuv` 不使用）、`1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264：
+| 項目 | 概要 |
+|---|---|
+| **解像度・フレームレート** | **`1080p · 最大 60 FPS`** — WebRTC P2P 直結は人為的な FPS 上限なし、リレーは帯域に応じて制御 |
+| **映像ストリーミング** | **`ハードウェア H.264`** — 低遅延で滑らかな映像、異常時は MJPEG 自動フォールバック＆復旧 |
+| **参考ハードウェア** | **`約 $15 AIKVMbox`** — BIOS レベル操作、仮想 ISO、ATX 電源、USB HID |
+| **バイナリサイズ** | **`7.5 MB`** — 単一の静的ファイル、依存ゼロ、プラグ＆プレイ |
 
-| 指標 | 実測結果 |
-|---|---:|
-| `decode_ms`（1080p 単コア） | **49.0–67.4 ms**（4 コア約 12–17 ms/フレーム、`libjpeg-turbo` NEON） |
-| `pack_ms`（YUV→NV12） | **16.3–23.8 ms** |
-| `hw_ms`（Meson V4L2 M2M） | **19.0–21.4 ms** |
-| ドロップ / CPU / メモリ | **0 ドロップ** · 約 15.5% CPU（61.9%/400%）· 稼働 **39.8 MB**（待機 **7.5 MB**） |
-
-*注記：キャプチャカードは最大 **60Hz**（`1080p`/`720p`）ネイティブ対応。直接 P2P に人為的 FPS 上限はなく、TURN リレーは帯域制御（`relayBitrateCapBps`）を行います。*
+*注記：キャプチャカードはネイティブ最大 **60Hz**（`1080p`/`720p`）対応。実際のフレームレートはハードウェア性能により異なります（ARMv7 / ARM64 / x86）。*
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M 制御画面" /></a>
