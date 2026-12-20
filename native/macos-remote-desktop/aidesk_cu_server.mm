@@ -1917,6 +1917,52 @@ bool MapModifierToken(NSString* raw, CGEventFlags* outFlag, CGKeyCode* outKeyCod
   return false;
 }
 
+NSString* ClassifyInputFailure(bool dispatchedAny, NSString* preDispatchCode) {
+  return dispatchedAny ? @"direct_input_partial_delivery" : preDispatchCode;
+}
+
+template <typename AllocPairFn, typename PostMoveFn, typename CommitGateFn, typename PostPairFn, typename ReleasePairFn>
+NSString* RunClickDispatchSequence(
+    int clicks,
+    AllocPairFn&& allocPair,
+    PostMoveFn&& postMove,
+    CommitGateFn&& commitGate,
+    PostPairFn&& postPair,
+    ReleasePairFn&& releasePair,
+    bool* outCancelled,
+    bool* outTimedOut) {
+  struct ClickPair {
+    void* down;
+    void* up;
+  };
+  std::vector<ClickPair> pairs;
+  pairs.reserve(static_cast<size_t>(clicks));
+  for (int state = 1; state <= clicks; ++state) {
+    void* down = nullptr;
+    void* up = nullptr;
+    if (!allocPair(state, &down, &up)) {
+      for (auto& p : pairs) releasePair(p.down, p.up);
+      return @"cgevent_mouse_create_failed";
+    }
+    pairs.push_back(ClickPair{down, up});
+  }
+  if (NSString* err = commitGate(false, outCancelled, outTimedOut)) {
+    for (auto& p : pairs) releasePair(p.down, p.up);
+    return err;
+  }
+  bool dispatchedAny = postMove();
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    if (NSString* err = commitGate(dispatchedAny, outCancelled, outTimedOut)) {
+      for (size_t j = i; j < pairs.size(); ++j) releasePair(pairs[j].down, pairs[j].up);
+      return err;
+    }
+    postPair(pairs[i].down, pairs[i].up);
+    dispatchedAny = true;
+    releasePair(pairs[i].down, pairs[i].up);
+  }
+  return nil;
+}
+
 void HandleClick(NSDictionary* req) {
   id reqId = req[@"id"] ?: @(0);
   auto deadline = ComputeInputDeadline(req);
@@ -1953,46 +1999,59 @@ void HandleClick(NSDictionary* req) {
   }
 
   CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
-  if (!CheckAndWriteCommitGateFailure(reqId, deadline, false)) {
-    if (src) CFRelease(src);
+  bool cancelled = false;
+  bool timedOut = false;
+  NSString* failCode = RunClickDispatchSequence(
+      clicks,
+      [&](int state, void** outDown, void** outUp) -> bool {
+        CGEventRef down = CGEventCreateMouseEvent(src, downType, pt, btn);
+        CGEventRef up = CGEventCreateMouseEvent(src, upType, pt, btn);
+        if (!down || !up) {
+          if (down) CFRelease(down);
+          if (up) CFRelease(up);
+          return false;
+        }
+        CGEventSetFlags(down, 0);
+        CGEventSetFlags(up, 0);
+        CGEventSetIntegerValueField(down, kCGMouseEventClickState, state);
+        CGEventSetIntegerValueField(up, kCGMouseEventClickState, state);
+        *outDown = down;
+        *outUp = up;
+        return true;
+      },
+      [&]() -> bool {
+        CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+        if (!moveEv) return false;
+        CGEventSetFlags(moveEv, 0);
+        CGEventPost(kCGHIDEventTap, moveEv);
+        CFRelease(moveEv);
+        return true;
+      },
+      [&](bool dispatchedAny, bool* outC, bool* outT) -> NSString* {
+        return CheckInputCommitGate(deadline, dispatchedAny, outC, outT);
+      },
+      [&](void* downPtr, void* upPtr) {
+        CGEventPost(kCGHIDEventTap, static_cast<CGEventRef>(downPtr));
+        CGEventPost(kCGHIDEventTap, static_cast<CGEventRef>(upPtr));
+      },
+      [&](void* downPtr, void* upPtr) {
+        CFRelease(static_cast<CGEventRef>(downPtr));
+        CFRelease(static_cast<CGEventRef>(upPtr));
+      },
+      &cancelled,
+      &timedOut);
+  if (src) CFRelease(src);
+  if (failCode) {
+    NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : failCode,
+    }];
+    if (cancelled) resp[@"cancelled"] = @(true);
+    if (timedOut) resp[@"timedOut"] = @(true);
+    WriteJsonLine(resp);
     return;
   }
-  bool dispatchedAny = false;
-  CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
-  if (moveEv) {
-    CGEventSetFlags(moveEv, 0);
-    CGEventPost(kCGHIDEventTap, moveEv);
-    CFRelease(moveEv);
-  }
-  for (int state = 1; state <= clicks; ++state) {
-    if (!CheckAndWriteCommitGateFailure(reqId, deadline, dispatchedAny)) {
-      if (src) CFRelease(src);
-      return;
-    }
-    CGEventRef down = CGEventCreateMouseEvent(src, downType, pt, btn);
-    CGEventRef up = CGEventCreateMouseEvent(src, upType, pt, btn);
-    if (!down || !up) {
-      if (down) CFRelease(down);
-      if (up) CFRelease(up);
-      if (src) CFRelease(src);
-      WriteJsonLine(@{
-        @"id" : reqId,
-        @"ok" : @(false),
-        @"code" : dispatchedAny ? @"direct_input_partial_delivery" : @"cgevent_mouse_create_failed",
-      });
-      return;
-    }
-    CGEventSetFlags(down, 0);
-    CGEventSetFlags(up, 0);
-    CGEventSetIntegerValueField(down, kCGMouseEventClickState, state);
-    CGEventSetIntegerValueField(up, kCGMouseEventClickState, state);
-    CGEventPost(kCGHIDEventTap, down);
-    CGEventPost(kCGHIDEventTap, up);
-    dispatchedAny = true;
-    CFRelease(down);
-    CFRelease(up);
-  }
-  if (src) CFRelease(src);
   WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
 }
 
@@ -2257,6 +2316,61 @@ bool ParsePressOrHoldKeyPlan(
 }
 
 #ifdef AIDESK_CU_SERVER_UNIT_TEST
+extern "C" int AideskCuTestClickDispatchSequence(
+    int clicks,
+    int failAllocAtState,
+    bool movePosts,
+    bool cancelBeforeFirstPair,
+    char* outCodeBuf,
+    size_t outCodeLen,
+    int* outMoved,
+    int* outPostedPairs,
+    int* outReleasedPairs) {
+  @autoreleasepool {
+    if (outCodeBuf && outCodeLen > 0) outCodeBuf[0] = '\0';
+    int moved = 0;
+    int posted = 0;
+    int released = 0;
+    int alloced = 0;
+    bool cancelled = false;
+    bool timedOut = false;
+    NSString* failCode = RunClickDispatchSequence(
+        clicks,
+        [&](int state, void** outDown, void** outUp) -> bool {
+          if (state == failAllocAtState) return false;
+          alloced++;
+          *outDown = reinterpret_cast<void*>(static_cast<uintptr_t>(state * 2));
+          *outUp = reinterpret_cast<void*>(static_cast<uintptr_t>(state * 2 + 1));
+          return true;
+        },
+        [&]() -> bool {
+          if (!movePosts) return false;
+          moved = 1;
+          return true;
+        },
+        [&](bool dispatchedAny, bool* outC, bool* outT) -> NSString* {
+          if (cancelBeforeFirstPair && dispatchedAny && posted == 0) {
+            if (outC) *outC = true;
+            return ClassifyInputFailure(dispatchedAny, @"authority_revoked");
+          }
+          (void)outT;
+          return nil;
+        },
+        [&](void*, void*) { posted++; },
+        [&](void*, void*) { released++; },
+        &cancelled,
+        &timedOut);
+    if (outMoved) *outMoved = moved;
+    if (outPostedPairs) *outPostedPairs = posted;
+    if (outReleasedPairs) *outReleasedPairs = released;
+    if (failCode && outCodeBuf && outCodeLen > 0 && failCode.UTF8String) {
+      std::strncpy(outCodeBuf, failCode.UTF8String, outCodeLen - 1);
+      outCodeBuf[outCodeLen - 1] = '\0';
+    }
+    return (alloced == released) ? (failCode ? 0 : 1) : -1;
+  }
+}
+
 extern "C" int AideskCuTestDeadlineAndCommitGate(
     int64_t deadlineOffsetMs,
     bool simulateCancel,
@@ -2833,6 +2947,17 @@ int CuServerMain(int argc, char* argv[]) {
 }  // namespace imcodes::aidesk::cu_server
 
 #ifdef AIDESK_CU_SERVER_UNIT_TEST
+extern "C" int AideskCuTestClickDispatchSequence(
+    int clicks,
+    int failAllocAtState,
+    bool movePosts,
+    bool cancelBeforeFirstPair,
+    char* outCodeBuf,
+    size_t outCodeLen,
+    int* outMoved,
+    int* outPostedPairs,
+    int* outReleasedPairs);
+
 extern "C" int AideskCuTestDeadlineAndCommitGate(
     int64_t deadlineOffsetMs,
     bool simulateCancel,
