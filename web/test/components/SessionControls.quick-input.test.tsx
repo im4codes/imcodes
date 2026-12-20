@@ -2779,6 +2779,122 @@ describe('mobile composer focus dual-row quick triggers', () => {
       fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
       expect(input.textContent).toBe('Before /model opus[1M]  After');
       expect(readCaret(input)).toBe('Before /model opus[1M]'.length);
+
+      // Round 4 P0: borrowed /model separator ownership across button backspace, switch, and typed filtering.
+      const backspaceOne = () => {
+        const cur = input.textContent ?? '';
+        const pos = readCaret(input) ?? cur.length;
+        if (pos <= 0) return;
+        const next = `${cur.slice(0, pos - 1)}${cur.slice(pos)}`;
+        setDraftAndCaret(input, next, pos - 1);
+        fireEvent.input(input, { inputType: 'deleteContentBackward' });
+      };
+
+      // (d) Button Before| After -> / -> /model -> backspace 6x to bare / -> toggle off & switch restore original space.
+      setDraftAndCaret(input, 'Before After', 6);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('Before /model After');
+      for (let i = 0; i < 6; i++) backspaceOne();
+      expect(input.textContent).toBe('Before /After');
+      clickTrigger(toolbar, 'command');
+      expect(input.textContent).toBe('Before After');
+      expect(readCaret(input)).toBe(6);
+
+      setDraftAndCaret(input, 'Before After', 6);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      for (let i = 0; i < 6; i++) backspaceOne();
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('Before % After');
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('Before After');
+
+      // (e) Button Before|  After (two spaces) -> / -> /model -> backspace 6x -> toggle off & switch preserve both spaces.
+      setDraftAndCaret(input, 'Before  After', 6);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('Before /model  After');
+      for (let i = 0; i < 6; i++) backspaceOne();
+      expect(input.textContent).toBe('Before / After');
+      clickTrigger(toolbar, 'command');
+      expect(input.textContent).toBe('Before  After');
+
+      setDraftAndCaret(input, 'Before  After', 6);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      for (let i = 0; i < 6; i++) backspaceOne();
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('Before %  After');
+      clickTrigger(toolbar, 'task_pair');
+      expect(input.textContent).toBe('Before  After');
+
+      // (f) Button Before|  After -> / -> /model -> type filter "op" -> pick opus[1M] preserves both spaces & caret.
+      setDraftAndCaret(input, 'Before  After', 6);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      typeCharByChar(input, 'op');
+      expect(input.textContent).toBe('Before /model op After');
+      fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+      expect(input.textContent).toBe('Before /model opus[1M]  After');
+      expect(readCaret(input)).toBe('Before /model opus[1M]'.length);
+
+      // (g) Typed /mo|  After -> /model -> type "op" -> pick opus[1M] preserves both spaces & caret before them.
+      setDraftAndCaret(input, '/mo  After', 3);
+      fireEvent.input(input);
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('/model  After');
+      typeCharByChar(input, 'op');
+      expect(input.textContent).toBe('/model op After');
+      fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+      expect(input.textContent).toBe('/model opus[1M]  After');
+      expect(readCaret(input)).toBe('/model opus[1M]'.length);
+
+      // (h) Typed /mo| After -> /model -> type "op" -> pick opus[1M] preserves space & keeps caret at 15.
+      setDraftAndCaret(input, '/mo After', 3);
+      fireEvent.input(input);
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('/model After');
+      typeCharByChar(input, 'op');
+      expect(input.textContent).toBe('/model opAfter');
+      fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+      expect(input.textContent).toBe('/model opus[1M] After');
+      expect(readCaret(input)).toBe('/model opus[1M]'.length);
+
+      // (i) Typed /mo| After -> /model -> backspace borrowed space -> re-type space -> filter "op" -> pick opus[1M].
+      setDraftAndCaret(input, '/mo After', 3);
+      fireEvent.input(input);
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      backspaceOne();
+      expect(input.textContent).toBe('/modelAfter');
+      typeCharByChar(input, ' op');
+      expect(input.textContent).toBe('/model opAfter');
+      fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+      expect(input.textContent).toBe('/model opus[1M] After');
+      expect(readCaret(input)).toBe('/model opus[1M]'.length);
+
+      // (j) Non-duplicate guard: caret moved left before intact original space, then backspaced to bare /.
+      setDraftAndCaret(input, 'Before After', 6);
+      clickTrigger(toolbar, 'command');
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      setDraftAndCaret(input, input.textContent ?? '', 'Before /model'.length);
+      document.dispatchEvent(new Event('selectionchange'));
+      typeCharByChar(input, 'x');
+      for (let i = 0; i < 6; i++) backspaceOne();
+      expect(input.textContent).toBe('Before / After');
+      clickTrigger(toolbar, 'command');
+      expect(input.textContent).toBe('Before After');
+
+      // (k) Suffix mismatch drops stale borrow context without corrupting modified suffix.
+      setDraftAndCaret(input, '/mo After', 3);
+      fireEvent.input(input);
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      setDraftAndCaret(input, '/model Later', '/model '.length);
+      fireEvent.input(input);
+      typeCharByChar(input, 'op');
+      fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+      expect(input.textContent).toBe('/model opus[1M] Later');
+      expect(readCaret(input)).toBe('/model opus[1M] '.length);
     } finally {
       apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
       listCloudDocsMock.mockResolvedValue({ docs: [] } as any);

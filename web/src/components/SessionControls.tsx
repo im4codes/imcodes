@@ -2192,6 +2192,41 @@ function matchesQuickTriggerSymbol(ch: string | undefined, kind: QuickTriggerBut
   }
 }
 
+interface ModelSeparatorBorrow {
+  /** Exact text before the trigger's `start` offset (for typed `/model`, `''`). */
+  prefix: string;
+  /** Exact original suffix after the borrowed leading space (`originalSuffix === ' ' + remainingSuffix`). */
+  remainingSuffix: string;
+  /** True once the borrowed space was deleted (e.g. user backspaced past `/model `). */
+  spaceDeleted?: boolean;
+}
+
+function matchesModelBorrowPrefix(
+  text: string,
+  start: number,
+  borrow: ModelSeparatorBorrow | undefined,
+): borrow is ModelSeparatorBorrow {
+  return borrow !== undefined && text.slice(0, start) === borrow.prefix;
+}
+
+function reconcileModelBorrow(
+  text: string,
+  start: number,
+  caretOffset: number,
+  borrow: ModelSeparatorBorrow | undefined,
+  inModelStage: boolean,
+): ModelSeparatorBorrow | undefined {
+  if (!matchesModelBorrowPrefix(text, start, borrow)) return undefined;
+  const tail = text.slice(caretOffset);
+  if (tail === borrow.remainingSuffix) {
+    return { ...borrow, spaceDeleted: !inModelStage };
+  }
+  if (!inModelStage && tail === ` ${borrow.remainingSuffix}`) {
+    return { ...borrow, spaceDeleted: false };
+  }
+  return undefined;
+}
+
 interface ActiveButtonTrigger {
   kind: QuickTriggerButtonKind;
   owner: InlinePickerOwner;
@@ -2207,8 +2242,8 @@ interface ActiveButtonTrigger {
   /** Composer snapshot captured when the bare trigger was inserted/updated. */
   textSnapshot: string;
   inModelStage?: boolean;
-  /** True when `/model` stage-1 reused an existing space from the original suffix. */
-  borrowedTrailingSpace?: boolean;
+  /** Set when `/model` stage-1 reused an existing leading space from the original suffix. */
+  modelBorrow?: ModelSeparatorBorrow;
 }
 
 type InlineTriggerRangeKind = QuickTriggerButtonKind | 'model' | 'alias' | 'machine' | 'skill';
@@ -2224,8 +2259,8 @@ interface RecordedInlineTriggerRange {
   end: number;
   /** Exact preserveEditingLines composer text snapshot when the range was recorded. */
   textSnapshot: string;
-  /** True when `/model` stage-1 reused an existing space from the original suffix. */
-  borrowedTrailingSpace?: boolean;
+  /** Set when `/model` stage-1 reused an existing leading space from the original suffix. */
+  modelBorrow?: ModelSeparatorBorrow;
 }
 
 interface SavedPickerSelection {
@@ -4573,7 +4608,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       if (active.inModelStage) {
         active.inModelStage = false;
-        active.borrowedTrailingSpace = false;
       }
       if (/[\s/\uFF0F]/u.test(tail)) {
         activeButtonTriggerRef.current = null;
@@ -7931,9 +7965,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     const liveSel = getComposerSelectionOffsets(el);
     const before = current.slice(0, active.start);
-    const after = current.slice(end);
+    const baseAfter = current.slice(end);
+    const restoreBorrowedSpace = Boolean(
+      active.modelBorrow?.spaceDeleted
+      && matchesModelBorrowPrefix(current, active.start, active.modelBorrow)
+      && baseAfter === active.modelBorrow.remainingSuffix,
+    );
+    const after = restoreBorrowedSpace ? ` ${baseAfter}` : baseAfter;
     const nextText = `${before}${active.replacedText}${after}`;
-    const delta = active.insertedText.length - active.replacedText.length;
+    const delta = active.insertedText.length - active.replacedText.length - (restoreBorrowedSpace ? 1 : 0);
     writeComposerManualText(el, nextText);
     if (liveSel && liveSel.start === liveSel.end && liveSel.end > end) {
       setComposerCaretOffset(el, Math.max(0, liveSel.end - delta));
@@ -7976,6 +8016,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const inserted = borrowedTrailingSpace ? SESSION_MODEL_COMMAND : `${SESSION_MODEL_COMMAND} `;
         const nextText = `${range.text.slice(0, range.start)}${inserted}${after}`;
         const modelRangeEnd = range.start + SESSION_MODEL_COMMAND.length + 1;
+        const triggerStart = activeTrigger ? activeTrigger.start : range.start;
+        const modelBorrow: ModelSeparatorBorrow | undefined = borrowedTrailingSpace
+          ? {
+            prefix: range.text.slice(0, triggerStart),
+            remainingSuffix: after.slice(1),
+            spaceDeleted: false,
+          }
+          : undefined;
         const el = divRef.current;
         if (el) {
           writeComposerManualText(el, nextText);
@@ -7992,17 +8040,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             insertedText: `${activeTrigger.addedLeadingSpace ? ' ' : ''}${inserted}`,
             textSnapshot: nextText,
             inModelStage: true,
-            borrowedTrailingSpace,
+            modelBorrow,
           };
         }
         setInlineTriggerRange({
           owner: 'quick',
           kind: 'model',
-          start: activeTrigger ? activeTrigger.start : range.start,
+          start: triggerStart,
           symbolStart: range.start,
           end: modelRangeEnd,
           textSnapshot: nextText,
-          borrowedTrailingSpace,
+          ...(modelBorrow ? { modelBorrow } : {}),
         });
         setQuickSuggestionKind('model');
         setQuickSuggestionQuery('');
@@ -8029,9 +8077,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const triggerKind: QuickTriggerButtonKind = quickSuggestionKind === 'phrase' ? 'phrase' : 'command';
     const range = resolveTriggerReplaceRange(triggerKind, activeTrigger, { recorded: recordedRange });
     if (range) {
+      const borrowCandidate = recordedRange?.modelBorrow ?? activeTrigger?.modelBorrow;
+      const borrowStart = recordedRange?.start ?? activeTrigger?.start ?? range.start;
       const restoreBorrowedSpace = Boolean(
         quickSuggestionKind === 'model'
-        && (recordedRange?.borrowedTrailingSpace || activeTrigger?.borrowedTrailingSpace),
+        && borrowCandidate
+        && matchesModelBorrowPrefix(range.text, borrowStart, borrowCandidate)
+        && range.text.slice(range.end) === borrowCandidate.remainingSuffix,
       );
       consumeActiveButtonTrigger();
       consumeButtonPickerSelection('quick');
@@ -18674,11 +18726,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 setP2pOpen(true);
               } else if (activeBtnTrigger) {
                 const { kind, query, trigger } = activeBtnTrigger;
-                const borrowedTrailingSpace = kind === 'model' ? Boolean(trigger.borrowedTrailingSpace) : false;
+                const nextModelBorrow = (kind === 'model' || kind === 'command')
+                  ? reconcileModelBorrow(editingText, trigger.start, caretOffset, trigger.modelBorrow, kind === 'model')
+                  : undefined;
                 let nextInsertedText = trigger.insertedText;
                 if (kind === 'model' && query === '') {
                   const fullSpan = editingText.slice(trigger.start, caretOffset);
-                  nextInsertedText = borrowedTrailingSpace ? fullSpan.slice(0, -1) : fullSpan;
+                  nextInsertedText = nextModelBorrow ? fullSpan.slice(0, -1) : fullSpan;
                 } else if (kind === 'command' && query === '') {
                   nextInsertedText = `${trigger.addedLeadingSpace ? ' ' : ''}${editingText.slice(trigger.symbolStart, caretOffset)}`;
                 }
@@ -18686,7 +18740,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   ...trigger,
                   insertedText: nextInsertedText,
                   textSnapshot: editingText,
-                  borrowedTrailingSpace,
+                  modelBorrow: nextModelBorrow,
                 };
                 const rangeOwner: InlinePickerOwner = (kind === 'phrase' || kind === 'command' || kind === 'model') ? 'quick' : kind;
                 setInlineTriggerRange({
@@ -18696,7 +18750,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   symbolStart: trigger.symbolStart,
                   end: caretOffset,
                   textSnapshot: editingText,
-                  ...(borrowedTrailingSpace ? { borrowedTrailingSpace: true } : {}),
+                  ...(nextModelBorrow ? { modelBorrow: nextModelBorrow } : {}),
                 });
                 if (kind === 'cloud_doc') {
                   closeCompetingPickersForCloudDoc();
@@ -18774,6 +18828,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 const slashTrigger = inputIsComposing ? null : matchSlashCommandTrigger(text);
                 const hasSkillSuggestions = skillTrigger !== null
                   && filterAgentSkills(agentSkills, skillTrigger).length > 0;
+                const prevQuickRange = inlineTriggerRangeRef.current?.owner === 'quick'
+                  ? inlineTriggerRangeRef.current
+                  : null;
                 if (skillTrigger !== null && hasSkillSuggestions) {
                   const symbolStart = Math.max(0, caretOffset - skillTrigger.length - 1);
                   setInlineTriggerRange({
@@ -18788,6 +18845,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   setQuickSuggestionQuery(skillTrigger);
                   setQuickSuggestionHighlightIdx(0);
                 } else if (modelTrigger !== null) {
+                  const nextModelBorrow = prevQuickRange?.symbolStart === 0
+                    && (prevQuickRange.kind === 'model' || prevQuickRange.kind === 'command')
+                    ? reconcileModelBorrow(editingText, 0, caretOffset, prevQuickRange.modelBorrow, true)
+                    : undefined;
                   setInlineTriggerRange({
                     owner: 'quick',
                     kind: 'model',
@@ -18795,11 +18856,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     symbolStart: 0,
                     end: caretOffset,
                     textSnapshot: editingText,
+                    ...(nextModelBorrow ? { modelBorrow: nextModelBorrow } : {}),
                   });
                   setQuickSuggestionKind('model');
                   setQuickSuggestionQuery(modelTrigger);
                   setQuickSuggestionHighlightIdx(0);
                 } else if (slashTrigger !== null) {
+                  const nextModelBorrow = prevQuickRange?.symbolStart === 0
+                    && (prevQuickRange.kind === 'model' || prevQuickRange.kind === 'command')
+                    ? reconcileModelBorrow(editingText, 0, caretOffset, prevQuickRange.modelBorrow, false)
+                    : undefined;
                   setInlineTriggerRange({
                     owner: 'quick',
                     kind: 'command',
@@ -18807,6 +18873,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     symbolStart: 0,
                     end: caretOffset,
                     textSnapshot: editingText,
+                    ...(nextModelBorrow ? { modelBorrow: nextModelBorrow } : {}),
                   });
                   setQuickSuggestionKind('command');
                   setQuickSuggestionQuery(slashTrigger);
@@ -18829,8 +18896,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     setQuickSuggestionKind('phrase');
                     setQuickSuggestionQuery(phraseTrigger);
                     setQuickSuggestionHighlightIdx(0);
-                  } else if (quickSuggestionKind !== null) {
-                    closeQuickSuggestions();
+                  } else {
+                    clearInlineTriggerRange('quick');
+                    if (quickSuggestionKind !== null) {
+                      closeQuickSuggestions();
+                    }
                   }
                 }
 
