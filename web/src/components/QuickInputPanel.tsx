@@ -4352,7 +4352,13 @@ export function QuickInputPanel({
                       ? (machine.remark ? `${machine.displayName} — ${machine.remark}` : machine.displayName)
                       : t('machine.offline_hint')}
                     onClick={() => {
-                      if (machine.nodeId) onInsertMachine?.(machine.nodeId, machine.displayName, machine.capabilities);
+                      if (machine.nodeId) {
+                        if (machine.capabilities !== undefined) {
+                          onInsertMachine?.(machine.nodeId, machine.displayName, machine.capabilities);
+                        } else {
+                          onInsertMachine?.(machine.nodeId, machine.displayName);
+                        }
+                      }
                       onClose();
                     }}
                   >

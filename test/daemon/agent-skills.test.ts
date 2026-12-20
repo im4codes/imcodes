@@ -696,6 +696,8 @@ setInterval(() => {}, 1000);
     const natRenameGate = new Promise<void>((r) => { renameNatStarted = r; });
     const { rename: fsRename } = await import('node:fs/promises');
     const cliInvokedSources: string[] = [];
+    let blockerEnteredCliResolve!: () => void;
+    const blockerEnteredCli = new Promise<void>((r) => { blockerEnteredCliResolve = r; });
     let releaseBlocker!: () => void;
 
     const queueRunner = createAgentSkillsRunner({
@@ -717,11 +719,12 @@ setInterval(() => {}, 1000);
         const src = args[1] ?? '';
         cliInvokedSources.push(src);
         if (src.includes('team/blocker')) {
+          blockerEnteredCliResolve();
           await new Promise<void>((r) => { releaseBlocker = r; });
         }
         return { ok: true, output: `cli ${src}` };
       },
-      timeoutMs: 80,
+      timeoutMs: 250,
       env: {},
     });
 
@@ -732,6 +735,7 @@ setInterval(() => {}, 1000);
     const pBlocker = queueRunner({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://gitlab.com/team/blocker', opId: 'op-cli-blocker' });
     await new Promise((r) => setTimeout(r, 15));
     releaseNatRename();
+    await blockerEnteredCli;
 
     const hybridTimeoutRes = await pHybridTimeout;
     expect(hybridTimeoutRes).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT, opId: 'op-hybrid-queue-timeout' });

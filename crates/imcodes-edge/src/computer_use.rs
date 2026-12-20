@@ -41176,9 +41176,30 @@ done
 
         // Exercise real normalize_ocu_result + compress_desktop_images_if_needed with PNG (Linux keeps PNG).
         // Windows invokes PowerShell System.Drawing to re-encode PNG->JPEG, which can exceed 600ms on cold CI runners.
-        let desktop_unchanged_timeout_ms = if cfg!(target_os = "windows") { 5_000 } else { 600 };
-        let desktop_changed_timeout_ms = if cfg!(target_os = "windows") { 10_000 } else { 2_000 };
-        let desktop_outer_timeout = Duration::from_secs(if cfg!(target_os = "windows") { 20 } else { 5 });
+        #[cfg(target_os = "windows")]
+        {
+            let (_w_tx, mut w_rx) = watch::channel(0u64);
+            let warm_raw = json!({
+                "content": [{
+                    "type": "image",
+                    "data": BASE64_STANDARD.encode(PNG_16X16_DARK),
+                    "mimeType": "image/png"
+                }]
+            });
+            let mut warm_args = Map::new();
+            warm_args.insert("imageFormat".to_string(), json!("jpeg"));
+            let mut warm_payload = normalize_ocu_result("screenshot", &warm_args, &warm_raw);
+            compress_desktop_images_if_needed(
+                &mut warm_payload,
+                &warm_args,
+                Instant::now() + Duration::from_secs(20),
+                &mut w_rx,
+            )
+            .await;
+        }
+        let desktop_unchanged_timeout_ms = if cfg!(target_os = "windows") { 8_000 } else { 600 };
+        let desktop_changed_timeout_ms = if cfg!(target_os = "windows") { 15_000 } else { 2_000 };
+        let desktop_outer_timeout = Duration::from_secs(if cfg!(target_os = "windows") { 30 } else { 5 });
         let (_c_tx, mut c_rx) = watch::channel(0u64);
         let c_rx_poll = c_rx.clone();
         let desktop_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

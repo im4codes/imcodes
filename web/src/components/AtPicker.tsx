@@ -509,7 +509,11 @@ export function AtPicker({
           e.preventDefault(); e.stopPropagation();
           const entry = machineResults[activeNavigationIndex];
           if (entry?.machine.nodeId) {
-            onSelectMachine?.(entry.machine.nodeId, entry.machine.displayName, entry.machine.capabilities);
+            if (entry.machine.capabilities !== undefined) {
+              onSelectMachine?.(entry.machine.nodeId, entry.machine.displayName, entry.machine.capabilities);
+            } else {
+              onSelectMachine?.(entry.machine.nodeId, entry.machine.displayName);
+            }
           }
           return;
         }
@@ -693,7 +697,11 @@ export function AtPicker({
                 data-hl={hl ? 'true' : undefined}
                 data-other-group={isOtherGroup ? 'true' : undefined}
                 style={hl ? itemHighlightStyle : itemStyle}
-                onClick={() => { if (m.nodeId) onSelectMachine?.(m.nodeId, m.displayName, m.capabilities); }}
+                onClick={() => {
+                  if (!m.nodeId) return;
+                  if (m.capabilities !== undefined) onSelectMachine?.(m.nodeId, m.displayName, m.capabilities);
+                  else onSelectMachine?.(m.nodeId, m.displayName);
+                }}
                 onMouseEnter={() => setHighlightIdx(idx)}
               >
                 <span
