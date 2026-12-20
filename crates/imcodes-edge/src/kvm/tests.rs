@@ -3761,10 +3761,16 @@ fn overload_monitor_steps_down_and_trips_circuit_breaker() {
     let d1 = mon.record_encode_duration(Duration::from_millis(360));
     assert!(matches!(d1, OverloadDecision::StepDown { new_fps: 2, .. }), "d1={d1:?}");
 
-    // Low memory < 120 MiB steps down 2 -> 1 fps, then trips circuit breaker to mjpeg_passthrough
-    let d2 = mon.record_mem_available(Some(100));
+    // Low memory < 120 MiB requires consecutive samples before stepping down 2 -> 1 fps,
+    // and then consecutive samples again before tripping circuit breaker to mjpeg_passthrough.
+    assert_eq!(mon.record_mem_available(Some(100)), OverloadDecision::Ok);
+    let recovered = mon.record_mem_available(Some(500));
+    assert_eq!(recovered, OverloadDecision::Ok);
+    assert_eq!(mon.record_mem_available(Some(100)), OverloadDecision::Ok);
+    let d2 = mon.record_mem_available(Some(90));
     assert!(matches!(d2, OverloadDecision::StepDown { new_fps: 1, .. }), "d2={d2:?}");
-    let d3 = mon.record_mem_available(Some(90));
+    assert_eq!(mon.record_mem_available(Some(85)), OverloadDecision::Ok);
+    let d3 = mon.record_mem_available(Some(80));
     assert!(matches!(d3, OverloadDecision::TripCircuitBreaker { .. }), "d3={d3:?}");
 }
 
@@ -13129,7 +13135,7 @@ fn system_probe_cache_ttl_uses_shorter_negative_retry_window() {
         neg_ttl < pos_ttl,
         "negative probe cache TTL ({neg_ttl:?}) must be shorter than positive TTL ({pos_ttl:?})"
     );
-    assert_eq!(pos_ttl, Duration::from_secs(60));
+    assert_eq!(pos_ttl, Duration::from_secs(30 * 60));
 }
 
 #[cfg(unix)]
@@ -13207,6 +13213,594 @@ if "libx264" in args:
     assert!(controller.probe_h264_available().await);
     assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn system_probe_cache_skips_reprobe_while_hw_h264_active_and_releases_on_guard_drop() {
+    use super::encoder::{
+        probe_system_ffmpeg_cached_with, ActiveHwH264SessionGuard, FfmpegCapabilities,
+        KvmEncoderBackend, SYSTEM_PROBE_CACHE_TTL, SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    let cache: Mutex<Option<(std::time::Instant, FfmpegCapabilities)>> = Mutex::new(None);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let probes = Arc::new(AtomicUsize::new(0));
+
+    let pos_caps = FfmpegCapabilities {
+        ffmpeg_bin: None,
+        selected_h264: Some(KvmEncoderBackend::NativeV4l2m2m),
+        available_h264_encoders: vec![KvmEncoderBackend::NativeV4l2m2m],
+        vaapi_device: None,
+        v4l2_m2m_device: Some("/dev/video0".to_string()),
+        hw_mjpeg_decoders: Vec::new(),
+    };
+
+    // Cold probe populates positive NativeV4l2m2m cache.
+    let probes_c = Arc::clone(&probes);
+    let pos_c = pos_caps.clone();
+    let first = probe_system_ffmpeg_cached_with(&cache, counter.load(Ordering::Acquire), || async move {
+        probes_c.fetch_add(1, Ordering::AcqRel);
+        pos_c
+    })
+    .await;
+    assert_eq!(first.selected_h264, Some(KvmEncoderBackend::NativeV4l2m2m));
+    assert_eq!(probes.load(Ordering::Acquire), 1);
+
+    // Expire positive cache past 30m TTL while an active hardware H.264 session holds a guard.
+    let guard1 = ActiveHwH264SessionGuard::acquire_on(Arc::clone(&counter));
+    assert_eq!(counter.load(Ordering::Acquire), 1);
+    {
+        let mut g = cache.lock().await;
+        if let Some((ref mut at, _)) = *g {
+            *at = std::time::Instant::now() - SYSTEM_PROBE_CACHE_TTL - Duration::from_secs(60);
+        }
+    }
+    let probes_c = Arc::clone(&probes);
+    let cached_during_active = probe_system_ffmpeg_cached_with(
+        &cache,
+        counter.load(Ordering::Acquire),
+        || async move {
+            probes_c.fetch_add(1, Ordering::AcqRel);
+            FfmpegCapabilities::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        cached_during_active.selected_h264,
+        Some(KvmEncoderBackend::NativeV4l2m2m),
+        "active HW H.264 session must preserve positive cache and never re-probe into EBUSY"
+    );
+    assert_eq!(probes.load(Ordering::Acquire), 1);
+
+    // Panic while holding a second guard must still decrement count cleanly on unwind.
+    let counter_panic = Arc::clone(&counter);
+    let panic_res = std::panic::catch_unwind(move || {
+        let _guard2 = ActiveHwH264SessionGuard::acquire_on(counter_panic);
+        panic!("simulated encoder panic");
+    });
+    assert!(panic_res.is_err());
+    assert_eq!(counter.load(Ordering::Acquire), 1);
+
+    // Dropping the last guard frees active count and allows expired positive cache to refresh.
+    drop(guard1);
+    assert_eq!(counter.load(Ordering::Acquire), 0);
+    let probes_c = Arc::clone(&probes);
+    let pos_c = pos_caps.clone();
+    let refreshed = probe_system_ffmpeg_cached_with(
+        &cache,
+        counter.load(Ordering::Acquire),
+        || async move {
+            probes_c.fetch_add(1, Ordering::AcqRel);
+            pos_c
+        },
+    )
+    .await;
+    assert_eq!(refreshed.selected_h264, Some(KvmEncoderBackend::NativeV4l2m2m));
+    assert_eq!(probes.load(Ordering::Acquire), 2);
+
+    // Negative cache still uses short TTL (10s) and refreshes once elapsed.
+    let neg_cache: Mutex<Option<(std::time::Instant, FfmpegCapabilities)>> = Mutex::new(Some((
+        std::time::Instant::now() - SYSTEM_PROBE_NEGATIVE_CACHE_TTL - Duration::from_secs(1),
+        FfmpegCapabilities::default(),
+    )));
+    let neg_probes = Arc::new(AtomicUsize::new(0));
+    let neg_probes_c = Arc::clone(&neg_probes);
+    let recovered = probe_system_ffmpeg_cached_with(&neg_cache, 0, || async move {
+        neg_probes_c.fetch_add(1, Ordering::AcqRel);
+        pos_caps
+    })
+    .await;
+    assert_eq!(recovered.selected_h264, Some(KvmEncoderBackend::NativeV4l2m2m));
+    assert_eq!(neg_probes.load(Ordering::Acquire), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_ffmpeg_capabilities_short_circuits_with_zero_ffmpeg_calls_when_native_v4l2m2m_succeeds() {
+    use super::encoder::{
+        probe_ffmpeg_capabilities_with_native_result, DeviceProbeEnv, KvmEncoderBackend,
+        KvmEncoderOptions,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-native-shortcircuit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let calls_log = dir.join("ffmpeg_calls.log");
+    let spy_ffmpeg = dir.join("spy-ffmpeg");
+    let script = format!(
+        r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in
+  *"-encoders"*)
+    printf 'Encoders:\n V..... libx264 libx264\n'
+    exit 0
+    ;;
+  *"-decoders"*|*"-hwaccels"*)
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        log = calls_log.display()
+    );
+    std::fs::write(&spy_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&spy_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let opts = KvmEncoderOptions {
+        ffmpeg_path: Some(spy_ffmpeg.to_string_lossy().to_string()),
+        allow_constrained_1080p: false,
+    };
+    let env = DeviceProbeEnv {
+        v4l2_nodes: vec![std::path::PathBuf::from("/dev/video0")],
+        vaapi_render_nodes: Vec::new(),
+        is_macos: false,
+    };
+
+    // Native V4L2 M2M succeeded -> must return immediately with zero ffmpeg invocations,
+    // even when an explicit ffmpeg_path is configured.
+    let native_caps = probe_ffmpeg_capabilities_with_native_result(
+        &opts,
+        &env,
+        Some("/dev/video0".to_string()),
+    )
+    .await;
+    assert_eq!(native_caps.selected_h264, Some(KvmEncoderBackend::NativeV4l2m2m));
+    assert_eq!(
+        native_caps.available_h264_encoders,
+        vec![KvmEncoderBackend::NativeV4l2m2m]
+    );
+    assert_eq!(native_caps.v4l2_m2m_device.as_deref(), Some("/dev/video0"));
+    assert!(native_caps.ffmpeg_bin.is_none());
+    assert!(
+        !calls_log.exists(),
+        "ffmpeg must never be invoked when NativeV4l2m2m probe succeeds"
+    );
+
+    // Without Native V4L2 M2M -> falls back to probing ffmpeg as before.
+    let fallback_caps = probe_ffmpeg_capabilities_with_native_result(&opts, &env, None).await;
+    assert_eq!(
+        fallback_caps.ffmpeg_bin.as_deref(),
+        Some(spy_ffmpeg.to_string_lossy().as_ref())
+    );
+    assert!(calls_log.exists(), "ffmpeg must be probed when NativeV4l2m2m is absent");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encoder_admission_and_forward_progress_prevent_false_stall_while_catching_true_hang() {
+    use super::encoder::{
+        compute_progress_stall_deadline, compute_progress_stall_elapsed, EncoderProgressState,
+        MAX_IN_FLIGHT_ENCODE_FRAMES,
+    };
+    use super::video::{
+        compute_encoder_stall_limit, evaluate_encoder_admission, EncoderAdmissionDecision,
+    };
+
+    struct StubNative {
+        emitted: bool,
+    }
+    impl EncoderProgressState for StubNative {
+        fn has_emitted_au(&self) -> bool {
+            self.emitted
+        }
+        fn in_flight_count(&self) -> usize {
+            3
+        }
+        fn is_native_v4l2m2m(&self) -> bool {
+            true
+        }
+    }
+
+    // Native V4L2 M2M gets 3.5s cold-start grace and 3.0s steady floor (vs 1.5s for FFmpeg).
+    assert_eq!(
+        compute_encoder_stall_limit(Duration::from_millis(100), Some(&StubNative { emitted: false })),
+        Duration::from_millis(3_500)
+    );
+    assert_eq!(
+        compute_encoder_stall_limit(Duration::from_millis(100), Some(&StubNative { emitted: true })),
+        Duration::from_millis(3_000)
+    );
+
+    // Admission: Native backpressure defers instead of stalling when forward progress is healthy.
+    let limit = Duration::from_millis(3_000);
+    assert_eq!(
+        evaluate_encoder_admission(2, Some(3), Some(Duration::from_millis(400)), limit),
+        EncoderAdmissionDecision::Feed
+    );
+    assert_eq!(
+        evaluate_encoder_admission(3, Some(3), Some(Duration::from_millis(400)), limit),
+        EncoderAdmissionDecision::DeferForBackpressure
+    );
+    // True hang (> stall_limit) still trips even under backpressure.
+    assert_eq!(
+        evaluate_encoder_admission(3, Some(3), Some(Duration::from_millis(3_100)), limit),
+        EncoderAdmissionDecision::TripStall
+    );
+    // FFmpeg preserves 16-frame hard cap.
+    assert_eq!(
+        evaluate_encoder_admission(
+            MAX_IN_FLIGHT_ENCODE_FRAMES,
+            None,
+            Some(Duration::from_millis(500)),
+            Duration::from_millis(1_500)
+        ),
+        EncoderAdmissionDecision::TripStall
+    );
+
+    // Forward-progress elapsed/deadline calculations.
+    let base = std::time::Instant::now();
+    // Cold start (no AU emitted yet): uses oldest in-flight frame.
+    let oldest = base;
+    let now = base + Duration::from_millis(2_000);
+    assert_eq!(
+        compute_progress_stall_elapsed(Some(oldest), None, now),
+        Some(Duration::from_millis(2_000))
+    );
+    // Steady pipeline: oldest frame is 2500ms old, but AU arrived 200ms ago -> no false stall.
+    let recent_au = base + Duration::from_millis(2_300);
+    let now_steady = base + Duration::from_millis(2_500);
+    assert_eq!(
+        compute_progress_stall_elapsed(Some(oldest), Some(recent_au), now_steady),
+        Some(Duration::from_millis(200))
+    );
+    assert_eq!(
+        compute_progress_stall_deadline(Some(oldest), Some(recent_au), limit),
+        Some(tokio::time::Instant::from_std(recent_au + limit))
+    );
+    // Idle-then-burst: stale last_au older than oldest in-flight frame must NOT mask a hang.
+    let stale_au = base;
+    let burst_oldest = base + Duration::from_millis(10_000);
+    let now_hung = base + Duration::from_millis(13_500);
+    assert_eq!(
+        compute_progress_stall_elapsed(Some(burst_oldest), Some(stale_au), now_hung),
+        Some(Duration::from_millis(3_500))
+    );
+    assert_eq!(
+        compute_progress_stall_deadline(Some(burst_oldest), Some(stale_au), limit),
+        Some(tokio::time::Instant::from_std(burst_oldest + limit))
+    );
+}
+
+#[test]
+fn overload_monitor_hw_and_explicit_h264_step_down_to_1fps_without_tripping_and_ignore_idle_fps() {
+    use super::encoder::{OverloadDecision, OverloadMonitor};
+
+    // Hardware H.264: steps all the way down 15 -> 7 -> 5 -> 2 -> 1 and stays on H.264.
+    let mut hw = OverloadMonitor::with_policy(15, false, false);
+    for expected_fps in [7u64, 5, 2, 1] {
+        assert_eq!(hw.record_encode_duration(Duration::from_millis(1_500)), OverloadDecision::Ok);
+        assert_eq!(hw.record_encode_duration(Duration::from_millis(1_500)), OverloadDecision::Ok);
+        let d = hw.record_encode_duration(Duration::from_millis(1_500));
+        assert!(
+            matches!(d, OverloadDecision::StepDown { new_fps, .. } if new_fps == expected_fps),
+            "expected step down to {expected_fps}, got {d:?}"
+        );
+    }
+    // Further slow encodes and sustained low memory at 1 fps keep H.264 without tripping.
+    assert_eq!(hw.record_encode_duration(Duration::from_millis(5_000)), OverloadDecision::Ok);
+    assert_eq!(hw.record_encode_duration(Duration::from_millis(5_000)), OverloadDecision::Ok);
+    assert_eq!(hw.record_encode_duration(Duration::from_millis(5_000)), OverloadDecision::Ok);
+    assert_eq!(hw.record_mem_available(Some(80)), OverloadDecision::Ok);
+    assert_eq!(hw.record_mem_available(Some(80)), OverloadDecision::Ok);
+    assert_eq!(hw.current_fps(), 1);
+
+    // Software + explicit H.264: slow encodes step down to 1 fps without tripping,
+    // while sustained low memory still trips for OOM safety.
+    let mut sw_explicit = OverloadMonitor::with_policy(2, false, true);
+    assert_eq!(
+        sw_explicit.record_encode_duration(Duration::from_millis(1_000)),
+        OverloadDecision::Ok
+    );
+    assert_eq!(
+        sw_explicit.record_encode_duration(Duration::from_millis(1_000)),
+        OverloadDecision::Ok
+    );
+    assert!(matches!(
+        sw_explicit.record_encode_duration(Duration::from_millis(1_000)),
+        OverloadDecision::StepDown { new_fps: 1, .. }
+    ));
+    assert_eq!(
+        sw_explicit.record_encode_duration(Duration::from_millis(5_000)),
+        OverloadDecision::Ok
+    );
+    assert_eq!(
+        sw_explicit.record_encode_duration(Duration::from_millis(5_000)),
+        OverloadDecision::Ok
+    );
+    assert_eq!(
+        sw_explicit.record_encode_duration(Duration::from_millis(5_000)),
+        OverloadDecision::Ok
+    );
+    assert_eq!(sw_explicit.record_mem_available(Some(90)), OverloadDecision::Ok);
+    assert!(matches!(
+        sw_explicit.record_mem_available(Some(85)),
+        OverloadDecision::TripCircuitBreaker { .. }
+    ));
+
+    // Idle low-fps interval (idle_fps=2 => 500ms) prevents 250ms encode from tripping 10fps monitor.
+    let mut idle_mon = OverloadMonitor::with_policy(10, false, false);
+    for _ in 0..6 {
+        assert_eq!(
+            idle_mon.record_encode_duration_with_interval(
+                Duration::from_millis(250),
+                Duration::from_millis(500),
+            ),
+            OverloadDecision::Ok
+        );
+    }
+    assert_eq!(idle_mon.current_fps(), 10);
+    // When active interval returns to 100ms, EMA is already warmed (~250ms > 150ms),
+    // so 2 consecutive active samples step down 10 -> 5 fps.
+    assert_eq!(
+        idle_mon.record_encode_duration_with_interval(
+            Duration::from_millis(250),
+            Duration::from_millis(100),
+        ),
+        OverloadDecision::Ok
+    );
+    assert!(matches!(
+        idle_mon.record_encode_duration_with_interval(
+            Duration::from_millis(250),
+            Duration::from_millis(100),
+        ),
+        OverloadDecision::StepDown { new_fps: 5, .. }
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn circuit_broken_session_restarts_on_explicit_h264_but_not_on_auto_join_and_respects_mjpeg_viewer() {
+    use super::encoder::{
+        EncoderPlan, FfmpegCapabilities, HostProfile, KvmEncoderBackend, KvmEncoderOptions,
+        KvmPerformanceTier, KvmVideoCodec,
+    };
+    use super::video::should_restart_session_on_viewer_start;
+    use std::os::unix::fs::PermissionsExt;
+
+    let h264_plan = EncoderPlan {
+        codec: KvmVideoCodec::H264,
+        backend: KvmEncoderBackend::FfmpegVaapi,
+        performance_tier: KvmPerformanceTier::Standard,
+        fps: 10,
+        max_width: 1280,
+        max_height: 720,
+        max_bitrate_kbps: 2000,
+        threads: None,
+        vaapi_device: Some("/dev/dri/renderD128".to_string()),
+        v4l2_m2m_device: None,
+        hw_mjpeg_decoder: None,
+    };
+    let mjpeg_plan = EncoderPlan {
+        codec: KvmVideoCodec::Mjpeg,
+        backend: KvmEncoderBackend::MjpegPassthrough,
+        ..h264_plan.clone()
+    };
+
+    assert!(should_restart_session_on_viewer_start(
+        true,
+        &h264_plan,
+        &h264_plan,
+        Some(KvmVideoCodec::H264),
+        true,
+    ));
+    assert!(!should_restart_session_on_viewer_start(
+        true,
+        &h264_plan,
+        &h264_plan,
+        Some(KvmVideoCodec::H264),
+        false,
+    ));
+    assert!(!should_restart_session_on_viewer_start(
+        true,
+        &h264_plan,
+        &h264_plan,
+        Some(KvmVideoCodec::Auto),
+        true,
+    ));
+    assert!(!should_restart_session_on_viewer_start(
+        true,
+        &h264_plan,
+        &h264_plan,
+        Some(KvmVideoCodec::Auto),
+        false,
+    ));
+    assert!(!should_restart_session_on_viewer_start(
+        true,
+        &h264_plan,
+        &h264_plan,
+        None,
+        true,
+    ));
+    assert!(should_restart_session_on_viewer_start(
+        true,
+        &h264_plan,
+        &mjpeg_plan,
+        Some(KvmVideoCodec::Mjpeg),
+        false,
+    ));
+
+    // End-to-end controller verification with a mock ffmpeg that fails on attempt 1 (causing
+    // circuit_broken_to_mjpeg=true) and succeeds on attempt 2 (after explicit H.264 restart).
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-cb-recover-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let count_file = dir.join("spawn_count.txt");
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, sys, time
+cf = {cf:?}
+n = 0
+if os.path.exists(cf):
+    with open(cf, "r") as f:
+        n = int(f.read().strip() or "0")
+n += 1
+with open(cf, "w") as f:
+    f.write(str(n))
+if n == 1:
+    sys.stderr.write("transient encoder failure\n")
+    sys.stderr.flush()
+    sys.exit(1)
+# Attempt 2+: emit valid FLV header + SPS/PPS + IDR and stay alive
+def flv_tag(body):
+    sz = len(body)
+    return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0xC0, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x1F, 0x01, 0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80])
+tag1 = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 3, 0x65, 0x88, 0x84])
+sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(tag1))
+sys.stdout.buffer.flush()
+while sys.stdin.buffer.read(4096):
+    time.sleep(0.05)
+"#,
+        cf = count_file.to_string_lossy().to_string()
+    );
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let f1 = minimal_jpeg_with_dimensions(640, 360);
+    let (_auth_tx, auth_rx) = tokio::sync::watch::channel(true);
+    let driver = Arc::new(SequenceMockDriver {
+        frames: vec![(f1.clone(), 640, 360)],
+        latest_raw: f1,
+        frame_interval: Duration::from_millis(50),
+        repeat_tail: true,
+        fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+        driver,
+        KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+    ));
+    plugin.video.set_host_profile_for_test(HostProfile {
+        cpu_cores: 8,
+        arch: "x64".to_string(),
+        mem_total_mib: Some(8192),
+        mem_available_mib: Some(4096),
+    });
+    plugin.video.set_encoder_caps_for_test(FfmpegCapabilities {
+        ffmpeg_bin: Some(mock_ffmpeg.to_string_lossy().to_string()),
+        selected_h264: Some(KvmEncoderBackend::FfmpegVaapi),
+        available_h264_encoders: vec![KvmEncoderBackend::FfmpegVaapi],
+        vaapi_device: Some("/dev/dri/renderD128".to_string()),
+        ..Default::default()
+    });
+    plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v1", "requestId": "r1", "codec": "h264", "fps": 10 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let init = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(init["codec"], json!(KVM_VIDEO_CODEC_H264));
+
+    // Wait for attempt 1 failure to trip circuit breaker to MJPEG.
+    let mut tripped = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(200), out_rx.recv()).await {
+            if ev.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_MJPEG) {
+                tripped = true;
+                break;
+            }
+        }
+    }
+    assert!(tripped, "first encoder failure must trip session to MJPEG");
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
+    // Joining with Auto must NOT restart the circuit-broken session.
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-auto", "requestId": "r2", "codec": "auto", "fps": 10 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let auto_reply = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(auto_reply["codec"], json!(KVM_VIDEO_CODEC_MJPEG));
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
+    // Explicitly clicking H.264 resets circuit breaker and restarts H.264.
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v1", "requestId": "r3", "codec": "h264", "fps": 10 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let mut recovered_h264 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(200), out_rx.recv()).await {
+            if ev.get("requestId").and_then(|v| v.as_str()) == Some("r3")
+                && ev.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_H264)
+            {
+                recovered_h264 = true;
+                break;
+            }
+        }
+    }
+    assert!(recovered_h264, "explicit h264 start must reset circuit breaker and restart H.264");
+    let wait_spawn = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < wait_spawn {
+        if std::fs::read_to_string(&count_file).ok().as_deref().map(str::trim) == Some("2") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+
+    // Adding an MJPEG viewer must still negotiate MJPEG for all viewers.
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-mjpeg", "requestId": "r4", "codec": "mjpeg", "fps": 10 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let mut negotiated_mjpeg = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(200), out_rx.recv()).await {
+            if ev.get("requestId").and_then(|v| v.as_str()) == Some("r4")
+                && ev.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_MJPEG)
+            {
+                negotiated_mjpeg = true;
+                break;
+            }
+        }
+    }
+    assert!(negotiated_mjpeg, "mixed h264+mjpeg viewers must negotiate MJPEG");
+
+    plugin.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

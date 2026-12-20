@@ -1,4 +1,5 @@
 use super::encoder::{
+    compute_progress_stall_deadline, compute_progress_stall_elapsed, ActiveHwH264SessionGuard,
     AnnexBAccessUnitParser, EncoderOutputEvent, EncoderPlan, LIVE_FLUSH_PROBE_TIMEOUT,
 };
 use super::KVM_LIMIT_MAX_IMAGE_DIMENSION;
@@ -1241,17 +1242,20 @@ mod linux_v4l2 {
         force_idr_pending: Arc<AtomicBool>,
         max_width: u32,
         max_height: u32,
+        decode_workers: usize,
         next_seq: AtomicU64,
         job_tx: Option<std::sync::mpsc::SyncSender<DecodeJob>>,
         in_flight_frames: VecDeque<(Instant, Option<(u32, u32)>)>,
         has_emitted_au: bool,
         last_au_completed_at: Option<Instant>,
         workers: Vec<JoinHandle<()>>,
+        _active_guard: ActiveHwH264SessionGuard,
         pub out_rx: mpsc::Receiver<EncoderOutputEvent>,
     }
 
     impl NativeV4l2m2mEncoderProcess {
         pub fn spawn(device_path: &str, plan: &EncoderPlan) -> Result<Self, String> {
+            let active_guard = ActiveHwH264SessionGuard::acquire();
             let path = PathBuf::from(device_path);
             let gop = (plan.fps.max(1) * 2).clamp(2, 30) as u32;
             let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1334,12 +1338,14 @@ mod linux_v4l2 {
                 force_idr_pending,
                 max_width: plan.max_width,
                 max_height: plan.max_height,
+                decode_workers,
                 next_seq: AtomicU64::new(0),
                 job_tx: Some(job_tx),
                 in_flight_frames: VecDeque::new(),
                 has_emitted_au: false,
                 last_au_completed_at: None,
                 workers,
+                _active_guard: active_guard,
                 out_rx,
             })
         }
@@ -1374,14 +1380,29 @@ mod linux_v4l2 {
             self.in_flight_frames.len()
         }
 
+        pub fn max_recommended_in_flight(&self) -> usize {
+            self.decode_workers.saturating_add(1)
+        }
+
+        #[allow(dead_code)]
         pub fn oldest_in_flight_elapsed(&self) -> Option<Duration> {
             self.in_flight_frames.front().map(|(t, _)| t.elapsed())
         }
 
+        pub fn stall_elapsed(&self) -> Option<Duration> {
+            compute_progress_stall_elapsed(
+                self.in_flight_frames.front().map(|(t, _)| *t),
+                self.last_au_completed_at,
+                Instant::now(),
+            )
+        }
+
         pub fn in_flight_stall_deadline(&self, stall_limit: Duration) -> Option<tokio::time::Instant> {
-            self.in_flight_frames
-                .front()
-                .map(|(t, _)| tokio::time::Instant::from_std(*t + stall_limit))
+            compute_progress_stall_deadline(
+                self.in_flight_frames.front().map(|(t, _)| *t),
+                self.last_au_completed_at,
+                stall_limit,
+            )
         }
 
         pub async fn write_jpeg(
@@ -1615,7 +1636,14 @@ mod non_linux_stub {
         pub fn in_flight_count(&self) -> usize {
             0
         }
+        pub fn max_recommended_in_flight(&self) -> usize {
+            3
+        }
+        #[allow(dead_code)]
         pub fn oldest_in_flight_elapsed(&self) -> Option<Duration> {
+            None
+        }
+        pub fn stall_elapsed(&self) -> Option<Duration> {
             None
         }
         pub fn in_flight_stall_deadline(&self, _stall_limit: Duration) -> Option<tokio::time::Instant> {

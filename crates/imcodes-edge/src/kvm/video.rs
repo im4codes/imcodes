@@ -38,17 +38,65 @@ const DEFAULT_STREAM_RETRY_MIN: Duration = Duration::from_millis(1_500);
 const DEFAULT_STREAM_RETRY_MAX: Duration = Duration::from_millis(15_000);
 pub(crate) const DEFAULT_ENCODER_WRITE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEFAULT_ENCODER_STEADY_STALL_MIN: Duration = Duration::from_millis(1_500);
+const DEFAULT_NATIVE_ENCODER_STEADY_STALL_MIN: Duration = Duration::from_millis(3_000);
 pub(crate) const DEFAULT_ENCODER_COLD_START_STALL_GRACE: Duration = Duration::from_millis(3_500);
 
 pub(crate) fn compute_encoder_stall_limit(
     min_interval: Duration,
     encoder_proc: Option<&dyn EncoderProgressState>,
 ) -> Duration {
-    let base = min_interval.saturating_mul(3).max(DEFAULT_ENCODER_STEADY_STALL_MIN);
+    let steady_min = if encoder_proc.is_some_and(|proc| proc.is_native_v4l2m2m()) {
+        DEFAULT_NATIVE_ENCODER_STEADY_STALL_MIN
+    } else {
+        DEFAULT_ENCODER_STEADY_STALL_MIN
+    };
+    let base = min_interval.saturating_mul(3).max(steady_min);
     if encoder_proc.is_some_and(|proc| !proc.has_emitted_au()) {
         base.max(DEFAULT_ENCODER_COLD_START_STALL_GRACE)
     } else {
         base
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EncoderAdmissionDecision {
+    Feed,
+    DeferForBackpressure,
+    TripStall,
+}
+
+pub(crate) fn evaluate_encoder_admission(
+    in_flight_count: usize,
+    max_recommended_in_flight: Option<usize>,
+    stall_elapsed: Option<Duration>,
+    stall_limit: Duration,
+) -> EncoderAdmissionDecision {
+    if stall_elapsed.is_some_and(|elapsed| elapsed > stall_limit) {
+        return EncoderAdmissionDecision::TripStall;
+    }
+    if let Some(soft_cap) = max_recommended_in_flight {
+        if in_flight_count >= soft_cap {
+            return EncoderAdmissionDecision::DeferForBackpressure;
+        }
+        return EncoderAdmissionDecision::Feed;
+    }
+    if in_flight_count >= MAX_IN_FLIGHT_ENCODE_FRAMES {
+        return EncoderAdmissionDecision::TripStall;
+    }
+    EncoderAdmissionDecision::Feed
+}
+
+pub(crate) fn should_restart_session_on_viewer_start(
+    circuit_broken_to_mjpeg: bool,
+    requested_plan: &EncoderPlan,
+    new_plan: &EncoderPlan,
+    viewer_requested_codec: Option<KvmVideoCodec>,
+    is_existing_viewer: bool,
+) -> bool {
+    if circuit_broken_to_mjpeg && new_plan.codec == KvmVideoCodec::H264 {
+        is_existing_viewer && viewer_requested_codec == Some(KvmVideoCodec::H264)
+    } else {
+        requested_plan != new_plan
     }
 }
 
@@ -579,6 +627,7 @@ pub struct KvmVideoController {
     queue_gen_atomic: Arc<AtomicU64>,
     latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
     viewer_count_atomic: Arc<AtomicUsize>,
+    has_explicit_h264_viewer: Arc<AtomicBool>,
     last_input_epoch_ms: Arc<AtomicU64>,
     seq: Arc<AtomicU64>,
     dropped_frames_total: Arc<AtomicU64>,
@@ -660,6 +709,7 @@ impl KvmVideoController {
             queue_gen_atomic: Arc::new(AtomicU64::new(0)),
             latest_frame: Arc::new(Mutex::new(None)),
             viewer_count_atomic: Arc::new(AtomicUsize::new(0)),
+            has_explicit_h264_viewer: Arc::new(AtomicBool::new(false)),
             last_input_epoch_ms: Arc::new(AtomicU64::new(0)),
             seq: Arc::new(AtomicU64::new(0)),
             dropped_frames_total: Arc::new(AtomicU64::new(0)),
@@ -1132,6 +1182,7 @@ impl KvmVideoController {
             .get("webrtcOnly")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let is_existing_viewer = st.viewers.contains_key(&viewer_id);
         st.viewers.insert(
             viewer_id,
             ViewerSubscription {
@@ -1146,6 +1197,12 @@ impl KvmVideoController {
         );
         let viewer_count = st.viewers.len();
         self.viewer_count_atomic.store(viewer_count, Ordering::Release);
+        self.has_explicit_h264_viewer.store(
+            st.viewers
+                .values()
+                .any(|v| v.requested_codec == Some(KvmVideoCodec::H264)),
+            Ordering::Release,
+        );
         // Give newly attached viewers an immediate active burst before decaying to idle_fps.
         self.record_input_activity();
 
@@ -1156,11 +1213,13 @@ impl KvmVideoController {
         );
 
         let need_restart = st.runtime.as_ref().is_some_and(|rt| {
-            if rt.circuit_broken_to_mjpeg && plan.codec == KvmVideoCodec::H264 {
-                false
-            } else {
-                rt.requested_plan != plan
-            }
+            should_restart_session_on_viewer_start(
+                rt.circuit_broken_to_mjpeg,
+                &rt.requested_plan,
+                &plan,
+                requested_codec,
+                is_existing_viewer,
+            )
         });
         if need_restart {
             let q = self.frame_queue();
@@ -1245,6 +1304,7 @@ impl KvmVideoController {
             let seq = Arc::clone(&self.seq);
             let dropped_total = Arc::clone(&self.dropped_frames_total);
             let viewer_count_atomic = Arc::clone(&self.viewer_count_atomic);
+            let has_explicit_h264_viewer = Arc::clone(&self.has_explicit_h264_viewer);
             let caps_for_err = effective_caps.clone();
             let out_tx_err = out_tx.clone();
             let auth_rx_err = auth_rx.clone();
@@ -1279,6 +1339,7 @@ impl KvmVideoController {
                     seq,
                     dropped_total,
                     viewer_count_atomic,
+                    has_explicit_h264_viewer,
                     caps_for_err,
                     out_tx_err,
                     auth_rx_err,
@@ -1449,6 +1510,12 @@ impl KvmVideoController {
             st.viewers.remove(viewer_id);
             let remaining = st.viewers.len();
             self.viewer_count_atomic.store(remaining, Ordering::Release);
+            self.has_explicit_h264_viewer.store(
+                st.viewers
+                    .values()
+                    .any(|v| v.requested_codec == Some(KvmVideoCodec::H264)),
+                Ordering::Release,
+            );
             let (sess, rel_rx) = if remaining == 0 {
                 let q = self.frame_queue();
                 st.bump_queue_gen(&q, &self.queue_gen_atomic);
@@ -1488,6 +1555,7 @@ impl KvmVideoController {
             let mut st = self.state.lock().await;
             st.viewers.clear();
             self.viewer_count_atomic.store(0, Ordering::Release);
+            self.has_explicit_h264_viewer.store(false, Ordering::Release);
             let q = self.frame_queue();
             st.bump_queue_gen(&q, &self.queue_gen_atomic);
             st.runtime = None;
@@ -1560,10 +1628,12 @@ struct FrameEmitter {
     dropped_total: Arc<AtomicU64>,
     state: Arc<Mutex<VideoSessionState>>,
     viewer_count_atomic: Arc<AtomicUsize>,
+    has_explicit_h264_viewer: Arc<AtomicBool>,
     handled_force_idr_seq: u64,
     force_idr_on_next_change: bool,
     chain_repair_pending: bool,
     deferred_frame: Option<KvmCapturedFrame>,
+    deferred_for_backpressure: bool,
     last_sent_hash: Option<[u8; 32]>,
     last_fed_hash: Option<[u8; 32]>,
     last_sent_at: Option<Instant>,
@@ -1578,8 +1648,15 @@ impl FrameEmitter {
         self.last_fed_hash = None;
         self.last_emit_at = None;
         self.deferred_frame = None;
+        self.deferred_for_backpressure = false;
         self.chain_repair_pending = false;
         self.force_idr_on_next_change = false;
+    }
+
+    fn sync_overload_policy(&self, overload: &mut OverloadMonitor) {
+        let is_hw = self.active_plan.backend.is_hardware();
+        let explicit_h264 = self.has_explicit_h264_viewer.load(Ordering::Acquire);
+        overload.set_policy(!is_hw && !explicit_h264, !is_hw);
     }
 
     fn current_queue(&self) -> Option<Arc<BoundedDropOldestFrameQueue>> {
@@ -1821,6 +1898,13 @@ impl FrameEmitter {
         let vc = st.viewers.len();
         self.viewer_count_atomic.store(vc, Ordering::Release);
         let diag = self.latest_diagnostics.read().ok().and_then(|g| g.clone());
+        eprintln!(
+            "imcodes-edge: kvm video step down backend={} encoder={} fps={} reason={}",
+            backend_id,
+            self.active_plan.backend.as_str(),
+            clamped_fps,
+            reason
+        );
         emit_video_streaming_state(
             auth_rx,
             out_tx,
@@ -1856,6 +1940,7 @@ impl FrameEmitter {
         if !is_current {
             return false;
         }
+        let prev_encoder = self.active_plan.backend.as_str();
         let fallback_fps = overload.current_fps().max(KVM_LIMIT_MIN_FPS);
         self.active_plan.codec = KvmVideoCodec::Mjpeg;
         self.active_plan.backend = KvmEncoderBackend::MjpegPassthrough;
@@ -1864,6 +1949,7 @@ impl FrameEmitter {
         self.last_fed_hash = None;
         self.last_sent_hash = None;
         self.deferred_frame = None;
+        self.deferred_for_backpressure = false;
         self.force_idr_on_next_change = false;
         self.chain_repair_pending = false;
         let new_qgen = if let Some(q) = self.current_queue() {
@@ -1887,6 +1973,10 @@ impl FrameEmitter {
         let vc = st.viewers.len();
         self.viewer_count_atomic.store(vc, Ordering::Release);
         let diag = self.latest_diagnostics.read().ok().and_then(|g| g.clone());
+        eprintln!(
+            "imcodes-edge: kvm video trip_to_mjpeg backend={} prev_encoder={} fallback_fps={} reason={}",
+            backend_id, prev_encoder, fallback_fps, reason
+        );
         emit_video_streaming_state(
             auth_rx,
             out_tx,
@@ -1944,10 +2034,12 @@ impl FrameEmitter {
                 // Coalesce intermediate capture frames before min_interval without paying
                 // redundant 280KB memcpy + SHA-256 hashing CPU cost on every dropped frame.
                 self.deferred_frame = Some(frame);
+                self.deferred_for_backpressure = false;
                 return true;
             }
         }
         self.deferred_frame = None;
+        self.deferred_for_backpressure = false;
 
         // Cache the original lossless JPEG frame for OCU screenshot() and late-joiner previews.
         *self.latest_frame.lock().await = Some(CachedJpegFrame {
@@ -1956,7 +2048,6 @@ impl FrameEmitter {
             height,
             captured_at: Instant::now(),
         });
-        let fingerprint = sha256_bytes(&frame.jpeg_bytes);
 
         {
             let st = self.state.lock().await;
@@ -1974,30 +2065,41 @@ impl FrameEmitter {
         }
 
         if self.active_plan.codec == KvmVideoCodec::H264 {
-            // Check in-flight encoder stall or full queue before feeding more work.
+            self.sync_overload_policy(overload);
+            // Check in-flight encoder progress/stall and soft backpressure before hashing/feeding.
             let stall_limit = compute_encoder_stall_limit(
                 min_interval,
                 encoder_proc.as_ref().map(|p| p as &dyn EncoderProgressState),
             );
             if let Some(ref proc) = encoder_proc {
-                let stalled = proc.in_flight_count() >= MAX_IN_FLIGHT_ENCODE_FRAMES
-                    || proc
-                        .oldest_in_flight_elapsed()
-                        .is_some_and(|elapsed| elapsed > stall_limit);
-                if stalled
-                    && !self
-                        .trip_to_mjpeg(
-                            encoder_proc,
-                            overload,
-                            auth_rx,
-                            out_tx,
-                            caps,
-                            backend_id,
-                            "H.264 encoder stalled; falling back to MJPEG passthrough",
-                        )
-                        .await
-                {
-                    return false;
+                match evaluate_encoder_admission(
+                    proc.in_flight_count(),
+                    proc.max_recommended_in_flight(),
+                    proc.stall_elapsed(),
+                    stall_limit,
+                ) {
+                    EncoderAdmissionDecision::Feed => {}
+                    EncoderAdmissionDecision::DeferForBackpressure => {
+                        self.deferred_frame = Some(frame);
+                        self.deferred_for_backpressure = true;
+                        return true;
+                    }
+                    EncoderAdmissionDecision::TripStall => {
+                        if !self
+                            .trip_to_mjpeg(
+                                encoder_proc,
+                                overload,
+                                auth_rx,
+                                out_tx,
+                                caps,
+                                backend_id,
+                                "H.264 encoder stalled; falling back to MJPEG passthrough",
+                            )
+                            .await
+                        {
+                            return false;
+                        }
+                    }
                 }
             }
 
@@ -2032,6 +2134,7 @@ impl FrameEmitter {
             }
         }
 
+        let fingerprint = sha256_bytes(&frame.jpeg_bytes);
         let is_duplicate = self.last_sent_hash == Some(fingerprint);
 
         if self.active_plan.codec != KvmVideoCodec::H264 {
@@ -2192,6 +2295,9 @@ async fn handle_encoder_event(
                 .as_mut()
                 .map(|p| p.record_au_completed())
                 .unwrap_or((None, None));
+            if emitter.deferred_for_backpressure {
+                emitter.deferred_for_backpressure = false;
+            }
             let dims = au.width.zip(au.height).or_else(|| {
                 input_dims.map(|(w, h)| {
                     scaled_dimensions(w, h, emitter.active_plan.max_width, emitter.active_plan.max_height)
@@ -2206,7 +2312,12 @@ async fn handle_encoder_event(
             }
             if *h264_aus_emitted > 1 {
                 if let Some(dur) = encode_dur {
-                    match overload.record_encode_duration(dur) {
+                    emitter.sync_overload_policy(overload);
+                    let effective_min_interval = emitter
+                        .min_interval_ms()
+                        .await
+                        .unwrap_or_else(|| Duration::from_millis(1_000 / KVM_LIMIT_MIN_FPS));
+                    match overload.record_encode_duration_with_interval(dur, effective_min_interval) {
                         OverloadDecision::Ok => {}
                         OverloadDecision::StepDown { new_fps, reason } => {
                             if !emitter
@@ -2292,6 +2403,7 @@ async fn run_video_capture_loop(
     seq: Arc<AtomicU64>,
     dropped_total: Arc<AtomicU64>,
     viewer_count_atomic: Arc<AtomicUsize>,
+    has_explicit_h264_viewer: Arc<AtomicBool>,
     caps_for_err: Vec<String>,
     out_tx_err: mpsc::UnboundedSender<Value>,
     auth_rx_err: watch::Receiver<bool>,
@@ -2304,7 +2416,13 @@ async fn run_video_capture_loop(
     write_timeout: Duration,
     latest_diagnostics: Arc<RwLock<Option<super::driver::KvmDiagnostics>>>,
 ) {
-    let mut overload = OverloadMonitor::new(initial_plan.fps);
+    let initial_is_hw = initial_plan.backend.is_hardware();
+    let initial_explicit_h264 = has_explicit_h264_viewer.load(Ordering::Acquire);
+    let mut overload = OverloadMonitor::with_policy(
+        initial_plan.fps,
+        !initial_is_hw && !initial_explicit_h264,
+        !initial_is_hw,
+    );
     let mut emitter = FrameEmitter {
         my_gen,
         queue_gen: initial_queue_gen,
@@ -2317,10 +2435,12 @@ async fn run_video_capture_loop(
         dropped_total,
         state: Arc::clone(&state),
         viewer_count_atomic,
+        has_explicit_h264_viewer,
         handled_force_idr_seq,
         force_idr_on_next_change: false,
         chain_repair_pending: false,
         deferred_frame: None,
+        deferred_for_backpressure: false,
         last_sent_hash: None,
         last_fed_hash: None,
         last_sent_at: None,
@@ -2389,7 +2509,7 @@ async fn run_video_capture_loop(
             let stall_deadline = encoder_proc
                 .as_ref()
                 .and_then(|p| p.in_flight_stall_deadline(stall_limit));
-            let deferred_deadline = if emitter.deferred_frame.is_some() {
+            let deferred_deadline = if emitter.deferred_frame.is_some() && !emitter.deferred_for_backpressure {
                 let Some(min_int) = emitter.min_interval_ms().await else {
                     let _ = attempt_stop_tx.send(true);
                     driver_handle.abort();
@@ -2726,7 +2846,7 @@ async fn run_video_capture_loop(
                 let stall_deadline = encoder_proc
                     .as_ref()
                     .and_then(|p| p.in_flight_stall_deadline(stall_limit));
-                let deferred_deadline = if emitter.deferred_frame.is_some() {
+                let deferred_deadline = if emitter.deferred_frame.is_some() && !emitter.deferred_for_backpressure {
                     let Some(min_int) = emitter.min_interval_ms().await else {
                         break 'outer;
                     };

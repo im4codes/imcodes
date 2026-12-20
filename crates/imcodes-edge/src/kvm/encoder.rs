@@ -12,14 +12,73 @@ use super::{
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 
+static ACTIVE_HW_H264_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug)]
+pub(crate) struct ActiveHwH264SessionGuard {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
+impl ActiveHwH264SessionGuard {
+    pub(crate) fn acquire() -> Self {
+        ACTIVE_HW_H264_SESSIONS.fetch_add(1, Ordering::AcqRel);
+        Self { counter: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acquire_on(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter: Some(counter),
+        }
+    }
+}
+
+impl Drop for ActiveHwH264SessionGuard {
+    fn drop(&mut self) {
+        let target = self.counter.as_deref().unwrap_or(&ACTIVE_HW_H264_SESSIONS);
+        let _ = target.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_sub(1))
+        });
+    }
+}
+
+pub(crate) fn compute_progress_stall_elapsed(
+    oldest_in_flight: Option<Instant>,
+    last_au_completed_at: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    let oldest = oldest_in_flight?;
+    let oldest_elapsed = now.saturating_duration_since(oldest);
+    Some(match last_au_completed_at {
+        Some(last_au) => oldest_elapsed.min(now.saturating_duration_since(last_au)),
+        None => oldest_elapsed,
+    })
+}
+
+pub(crate) fn compute_progress_stall_deadline(
+    oldest_in_flight: Option<Instant>,
+    last_au_completed_at: Option<Instant>,
+    stall_limit: Duration,
+) -> Option<tokio::time::Instant> {
+    let oldest = oldest_in_flight?;
+    let progress_base = match last_au_completed_at {
+        Some(last_au) if last_au > oldest => last_au,
+        _ => oldest,
+    };
+    Some(tokio::time::Instant::from_std(progress_base + stall_limit))
+}
+
 pub const LOW_MEMORY_THRESHOLD_MIB: u64 = 120;
+pub const LOW_MEMORY_STREAK_LIMIT: u32 = 2;
 pub const CONSTRAINED_MEM_TOTAL_THRESHOLD_MIB: u64 = 1_536;
 pub const CONSTRAINED_SW_MAX_FPS: u64 = 5;
 pub const CONSTRAINED_SW_MAX_BITRATE_KBPS: u32 = 400;
@@ -802,7 +861,14 @@ pub async fn probe_ffmpeg_capabilities(
             .ok()
             .flatten()
     };
+    probe_ffmpeg_capabilities_with_native_result(opts, env, v4l2_m2m_device).await
+}
 
+pub(crate) async fn probe_ffmpeg_capabilities_with_native_result(
+    opts: &KvmEncoderOptions,
+    env: &DeviceProbeEnv,
+    v4l2_m2m_device: Option<String>,
+) -> FfmpegCapabilities {
     let mut available_h264_encoders = Vec::new();
     if v4l2_m2m_device.is_some() {
         available_h264_encoders.push(KvmEncoderBackend::NativeV4l2m2m);
@@ -812,6 +878,24 @@ pub async fn probe_ffmpeg_capabilities(
         .vaapi_render_nodes
         .first()
         .map(|p| p.to_string_lossy().to_string());
+
+    if v4l2_m2m_device.is_some() {
+        let selected_h264 = available_h264_encoders.first().copied();
+        eprintln!(
+            "imcodes-edge: kvm h264 probe done: selected={:?} available={:?} v4l2_m2m={:?} ffmpeg=skipped",
+            selected_h264.map(|b| b.as_str()),
+            available_h264_encoders.iter().map(|b| b.as_str()).collect::<Vec<_>>(),
+            v4l2_m2m_device.as_deref()
+        );
+        return FfmpegCapabilities {
+            ffmpeg_bin: None,
+            selected_h264,
+            available_h264_encoders,
+            vaapi_device,
+            v4l2_m2m_device,
+            hw_mjpeg_decoders: Vec::new(),
+        };
+    }
 
     let Some(ffmpeg_bin) = resolve_ffmpeg_executable(opts.ffmpeg_path.as_deref()) else {
         let selected_h264 = available_h264_encoders.first().copied();
@@ -944,7 +1028,7 @@ pub async fn probe_ffmpeg_capabilities(
     }
 }
 
-const SYSTEM_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+pub(crate) const SYSTEM_PROBE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) fn system_probe_cache_ttl(caps: &FfmpegCapabilities) -> Duration {
     if caps.is_h264_available() {
@@ -954,6 +1038,29 @@ pub(crate) fn system_probe_cache_ttl(caps: &FfmpegCapabilities) -> Duration {
     }
 }
 
+pub(crate) async fn probe_system_ffmpeg_cached_with<F, Fut>(
+    cache: &Mutex<Option<(Instant, FfmpegCapabilities)>>,
+    active_hw_sessions: usize,
+    probe_fn: F,
+) -> FfmpegCapabilities
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = FfmpegCapabilities>,
+{
+    let mut guard = cache.lock().await;
+    if let Some((probed_at, ref caps)) = *guard {
+        if caps.is_h264_available() && active_hw_sessions > 0 {
+            return caps.clone();
+        }
+        if probed_at.elapsed() < system_probe_cache_ttl(caps) {
+            return caps.clone();
+        }
+    }
+    let caps = probe_fn().await;
+    *guard = Some((Instant::now(), caps.clone()));
+    caps
+}
+
 pub async fn probe_host_system_ffmpeg_cached(opts: &KvmEncoderOptions) -> FfmpegCapabilities {
     if opts.ffmpeg_path.is_some() {
         let env = DeviceProbeEnv::probe_host();
@@ -961,16 +1068,12 @@ pub async fn probe_host_system_ffmpeg_cached(opts: &KvmEncoderOptions) -> Ffmpeg
     }
     static CACHE: OnceLock<Mutex<Option<(Instant, FfmpegCapabilities)>>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().await;
-    if let Some((probed_at, ref caps)) = *guard {
-        if probed_at.elapsed() < system_probe_cache_ttl(caps) {
-            return caps.clone();
-        }
-    }
-    let env = DeviceProbeEnv::probe_host();
-    let caps = probe_ffmpeg_capabilities(opts, &env).await;
-    *guard = Some((Instant::now(), caps.clone()));
-    caps
+    let active_hw_sessions = ACTIVE_HW_H264_SESSIONS.load(Ordering::Acquire);
+    probe_system_ffmpeg_cached_with(lock, active_hw_sessions, || async {
+        let env = DeviceProbeEnv::probe_host();
+        probe_ffmpeg_capabilities(opts, &env).await
+    })
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2059,10 +2162,20 @@ pub struct OverloadMonitor {
     slow_streak: u32,
     low_mem_streak: u32,
     step_downs: u32,
+    allow_slow_encode_trip: bool,
+    allow_low_mem_trip: bool,
 }
 
 impl OverloadMonitor {
     pub fn new(initial_fps: u64) -> Self {
+        Self::with_policy(initial_fps, true, true)
+    }
+
+    pub fn with_policy(
+        initial_fps: u64,
+        allow_slow_encode_trip: bool,
+        allow_low_mem_trip: bool,
+    ) -> Self {
         Self {
             current_fps: initial_fps.max(1),
             ema_encode_ms: None,
@@ -2070,7 +2183,14 @@ impl OverloadMonitor {
             slow_streak: 0,
             low_mem_streak: 0,
             step_downs: 0,
+            allow_slow_encode_trip,
+            allow_low_mem_trip,
         }
+    }
+
+    pub fn set_policy(&mut self, allow_slow_encode_trip: bool, allow_low_mem_trip: bool) {
+        self.allow_slow_encode_trip = allow_slow_encode_trip;
+        self.allow_low_mem_trip = allow_low_mem_trip;
     }
 
     pub fn current_fps(&self) -> u64 {
@@ -2092,6 +2212,15 @@ impl OverloadMonitor {
     }
 
     pub fn record_encode_duration(&mut self, duration: Duration) -> OverloadDecision {
+        let min_interval = Duration::from_secs_f64(1.0 / (self.current_fps.max(1) as f64));
+        self.record_encode_duration_with_interval(duration, min_interval)
+    }
+
+    pub fn record_encode_duration_with_interval(
+        &mut self,
+        duration: Duration,
+        effective_min_interval: Duration,
+    ) -> OverloadDecision {
         let ms = duration.as_secs_f64() * 1_000.0;
         let next_ema = match self.ema_encode_ms {
             Some(prev) => prev * 0.6 + ms * 0.4,
@@ -2100,15 +2229,20 @@ impl OverloadMonitor {
         self.ema_encode_ms = Some(next_ema);
         self.samples += 1;
 
-        let frame_interval_ms = 1_000.0 / (self.current_fps.max(1) as f64);
+        let base_interval_ms = 1_000.0 / (self.current_fps.max(1) as f64);
+        let frame_interval_ms =
+            base_interval_ms.max(effective_min_interval.as_secs_f64() * 1_000.0);
         if self.samples >= 2 && next_ema > frame_interval_ms * ENCODE_LATENCY_OVERLOAD_FACTOR {
             self.slow_streak += 1;
             if self.slow_streak >= 2 {
                 self.slow_streak = 0;
-                return self.step_down_or_trip(format!(
-                    "FFmpeg H.264 encode avg {:.0}ms exceeded 1.5x frame interval ({:.0}ms)",
-                    next_ema, frame_interval_ms
-                ));
+                return self.step_down_or_trip(
+                    format!(
+                        "H.264 encode avg {:.0}ms exceeded {:.1}x frame interval ({:.0}ms)",
+                        next_ema, ENCODE_LATENCY_OVERLOAD_FACTOR, frame_interval_ms
+                    ),
+                    self.allow_slow_encode_trip,
+                );
             }
         } else {
             self.slow_streak = 0;
@@ -2123,16 +2257,23 @@ impl OverloadMonitor {
         };
         if avail < LOW_MEMORY_THRESHOLD_MIB {
             self.low_mem_streak += 1;
-            return self.step_down_or_trip(format!(
-                "MemAvailable {avail} MiB below {LOW_MEMORY_THRESHOLD_MIB} MiB threshold"
-            ));
+            if self.low_mem_streak >= LOW_MEMORY_STREAK_LIMIT {
+                self.low_mem_streak = 0;
+                return self.step_down_or_trip(
+                    format!(
+                        "MemAvailable {avail} MiB below {LOW_MEMORY_THRESHOLD_MIB} MiB threshold for {LOW_MEMORY_STREAK_LIMIT} consecutive checks"
+                    ),
+                    self.allow_low_mem_trip,
+                );
+            }
+            return OverloadDecision::Ok;
         }
         self.low_mem_streak = 0;
         OverloadDecision::Ok
     }
 
-    fn step_down_or_trip(&mut self, reason: String) -> OverloadDecision {
-        if self.step_downs >= 2 {
+    fn step_down_or_trip(&mut self, reason: String, allow_trip: bool) -> OverloadDecision {
+        if allow_trip && self.step_downs >= 2 {
             return OverloadDecision::TripCircuitBreaker { reason };
         }
         if let Some(next_fps) = Self::step_down_fps(self.current_fps) {
@@ -2144,8 +2285,12 @@ impl OverloadMonitor {
                 new_fps: next_fps,
                 reason,
             }
-        } else {
+        } else if allow_trip {
             OverloadDecision::TripCircuitBreaker { reason }
+        } else {
+            self.ema_encode_ms = None;
+            self.samples = 0;
+            OverloadDecision::Ok
         }
     }
 }
@@ -2165,6 +2310,7 @@ pub struct FfmpegEncoderProcess {
     stdin: Option<ChildStdin>,
     in_flight_frames: VecDeque<(Instant, Option<(u32, u32)>)>,
     has_emitted_au: bool,
+    last_au_completed_at: Option<Instant>,
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
     pub out_rx: mpsc::Receiver<EncoderOutputEvent>,
@@ -2266,6 +2412,7 @@ impl FfmpegEncoderProcess {
             stdin: Some(stdin),
             in_flight_frames: VecDeque::new(),
             has_emitted_au: false,
+            last_au_completed_at: None,
             stdout_task: Some(stdout_task),
             stderr_task: Some(stderr_task),
             out_rx,
@@ -2282,8 +2429,10 @@ impl FfmpegEncoderProcess {
 
     pub fn record_au_completed(&mut self) -> (Option<Duration>, Option<(u32, u32)>) {
         self.has_emitted_au = true;
+        let now = Instant::now();
+        self.last_au_completed_at = Some(now);
         match self.in_flight_frames.pop_front() {
-            Some((t, dims)) => (Some(t.elapsed()), dims),
+            Some((t, dims)) => (Some(now.saturating_duration_since(t)), dims),
             None => (None, None),
         }
     }
@@ -2292,14 +2441,25 @@ impl FfmpegEncoderProcess {
         self.in_flight_frames.len()
     }
 
+    #[allow(dead_code)]
     pub fn oldest_in_flight_elapsed(&self) -> Option<Duration> {
         self.in_flight_frames.front().map(|(t, _)| t.elapsed())
     }
 
+    pub fn stall_elapsed(&self) -> Option<Duration> {
+        compute_progress_stall_elapsed(
+            self.in_flight_frames.front().map(|(t, _)| *t),
+            self.last_au_completed_at,
+            Instant::now(),
+        )
+    }
+
     pub fn in_flight_stall_deadline(&self, stall_limit: Duration) -> Option<tokio::time::Instant> {
-        self.in_flight_frames
-            .front()
-            .map(|(t, _)| tokio::time::Instant::from_std(*t + stall_limit))
+        compute_progress_stall_deadline(
+            self.in_flight_frames.front().map(|(t, _)| *t),
+            self.last_au_completed_at,
+            stall_limit,
+        )
     }
 
     pub async fn write_jpeg(
@@ -2420,10 +2580,25 @@ impl KvmH264EncoderProcess {
         }
     }
 
+    pub fn max_recommended_in_flight(&self) -> Option<usize> {
+        match self {
+            Self::Ffmpeg(_) => None,
+            Self::NativeV4l2m2m(p) => Some(p.max_recommended_in_flight()),
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn oldest_in_flight_elapsed(&self) -> Option<Duration> {
         match self {
             Self::Ffmpeg(p) => p.oldest_in_flight_elapsed(),
             Self::NativeV4l2m2m(p) => p.oldest_in_flight_elapsed(),
+        }
+    }
+
+    pub fn stall_elapsed(&self) -> Option<Duration> {
+        match self {
+            Self::Ffmpeg(p) => p.stall_elapsed(),
+            Self::NativeV4l2m2m(p) => p.stall_elapsed(),
         }
     }
 
@@ -2464,6 +2639,9 @@ impl KvmH264EncoderProcess {
 pub(crate) trait EncoderProgressState {
     fn has_emitted_au(&self) -> bool;
     fn in_flight_count(&self) -> usize;
+    fn is_native_v4l2m2m(&self) -> bool {
+        false
+    }
 }
 
 impl EncoderProgressState for FfmpegEncoderProcess {
@@ -2481,5 +2659,8 @@ impl EncoderProgressState for KvmH264EncoderProcess {
     }
     fn in_flight_count(&self) -> usize {
         self.in_flight_count()
+    }
+    fn is_native_v4l2m2m(&self) -> bool {
+        matches!(self, Self::NativeV4l2m2m(_))
     }
 }
