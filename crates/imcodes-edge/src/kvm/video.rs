@@ -35,6 +35,13 @@ const DEFAULT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(2_500);
 const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_STREAM_RETRY_MIN: Duration = Duration::from_millis(1_500);
 const DEFAULT_STREAM_RETRY_MAX: Duration = Duration::from_millis(15_000);
+const DEFAULT_H264_RECOVERY_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+const DEFAULT_H264_STABLE_RESET_DURATION: Duration = Duration::from_secs(60);
+const DEFAULT_H264_STABLE_MIN_AUS: u64 = 2;
 pub(crate) const DEFAULT_ENCODER_WRITE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEFAULT_ENCODER_STEADY_STALL_MIN: Duration = Duration::from_millis(1_500);
 const DEFAULT_NATIVE_ENCODER_STEADY_STALL_MIN: Duration = Duration::from_millis(3_000);
@@ -604,12 +611,15 @@ impl BoundedDropOldestFrameQueue {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StreamTimings {
     first_frame_timeout: Duration,
     stream_idle_timeout: Duration,
     retry_min: Duration,
     retry_max: Duration,
+    h264_recovery_backoffs: Vec<Duration>,
+    h264_stable_reset_duration: Duration,
+    h264_stable_min_aus: u64,
 }
 
 impl Default for StreamTimings {
@@ -619,6 +629,9 @@ impl Default for StreamTimings {
             stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             retry_min: DEFAULT_STREAM_RETRY_MIN,
             retry_max: DEFAULT_STREAM_RETRY_MAX,
+            h264_recovery_backoffs: DEFAULT_H264_RECOVERY_BACKOFFS.to_vec(),
+            h264_stable_reset_duration: DEFAULT_H264_STABLE_RESET_DURATION,
+            h264_stable_min_aus: DEFAULT_H264_STABLE_MIN_AUS,
         }
     }
 }
@@ -896,13 +909,23 @@ impl KvmVideoController {
         retry_max: Duration,
     ) {
         if let Ok(mut guard) = self.timings.write() {
-            let idle = guard.stream_idle_timeout;
-            *guard = StreamTimings {
-                first_frame_timeout,
-                stream_idle_timeout: idle,
-                retry_min,
-                retry_max,
-            };
+            guard.first_frame_timeout = first_frame_timeout;
+            guard.retry_min = retry_min;
+            guard.retry_max = retry_max;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_h264_recovery_timings_for_test(
+        &self,
+        h264_recovery_backoffs: Vec<Duration>,
+        h264_stable_reset_duration: Duration,
+        h264_stable_min_aus: u64,
+    ) {
+        if let Ok(mut guard) = self.timings.write() {
+            guard.h264_recovery_backoffs = h264_recovery_backoffs;
+            guard.h264_stable_reset_duration = h264_stable_reset_duration;
+            guard.h264_stable_min_aus = h264_stable_min_aus;
         }
     }
 
@@ -1322,7 +1345,7 @@ impl KvmVideoController {
             let caps_for_err = effective_caps.clone();
             let out_tx_err = out_tx.clone();
             let auth_rx_err = auth_rx.clone();
-            let timings = self.timings.read().map(|t| *t).unwrap_or_default();
+            let timings = self.timings.read().map(|t| t.clone()).unwrap_or_default();
             let ffmpeg_bin = enc_caps.ffmpeg_bin.clone();
             let session_plan = plan.clone();
             let mem_probe = self
@@ -1653,6 +1676,13 @@ struct FrameEmitter {
     last_sent_at: Option<Instant>,
     last_emit_at: Option<Instant>,
     active_plan: EncoderPlan,
+    h264_recovery_plan: Option<EncoderPlan>,
+    h264_recovery_backoffs: Vec<Duration>,
+    h264_stable_reset_duration: Duration,
+    h264_stable_min_aus: u64,
+    consecutive_h264_trips: u32,
+    h264_recovery_deadline: Option<tokio::time::Instant>,
+    h264_active_since: Option<Instant>,
     overload_fps_cap: Option<u64>,
     latest_diagnostics: Arc<RwLock<Option<super::driver::KvmDiagnostics>>>,
 }
@@ -1954,6 +1984,7 @@ impl FrameEmitter {
         if !is_current {
             return false;
         }
+        let prev_codec = self.active_plan.codec;
         let prev_encoder = self.active_plan.backend.as_str();
         let fallback_fps = overload.current_fps().max(KVM_LIMIT_MIN_FPS);
         self.active_plan.codec = KvmVideoCodec::Mjpeg;
@@ -1966,6 +1997,26 @@ impl FrameEmitter {
         self.deferred_for_backpressure = false;
         self.force_idr_on_next_change = false;
         self.chain_repair_pending = false;
+        self.h264_active_since = None;
+        let recover_status = if prev_codec == KvmVideoCodec::H264 && self.h264_recovery_plan.is_some() {
+            self.consecutive_h264_trips = self.consecutive_h264_trips.saturating_add(1);
+            let idx = self.consecutive_h264_trips.saturating_sub(1) as usize;
+            if let Some(&delay) = self.h264_recovery_backoffs.get(idx) {
+                self.h264_recovery_deadline = Some(tokio::time::Instant::now() + delay);
+                format!(
+                    "auto_recover_attempt={}/{} auto_recover_in_ms={}",
+                    self.consecutive_h264_trips,
+                    self.h264_recovery_backoffs.len(),
+                    delay.as_millis()
+                )
+            } else {
+                self.h264_recovery_deadline = None;
+                "auto_recover=exhausted".to_string()
+            }
+        } else {
+            self.h264_recovery_deadline = None;
+            "auto_recover=disabled".to_string()
+        };
         let new_qgen = if let Some(q) = self.current_queue() {
             st.bump_queue_gen(&q, &self.queue_gen_atomic)
         } else {
@@ -1988,8 +2039,8 @@ impl FrameEmitter {
         self.viewer_count_atomic.store(vc, Ordering::Release);
         let diag = self.latest_diagnostics.read().ok().and_then(|g| g.clone());
         eprintln!(
-            "imcodes-edge: kvm video trip_to_mjpeg backend={} prev_encoder={} fallback_fps={} reason={}",
-            backend_id, prev_encoder, fallback_fps, reason
+            "imcodes-edge: kvm video trip_to_mjpeg backend={} prev_encoder={} fallback_fps={} {} reason={}",
+            backend_id, prev_encoder, fallback_fps, recover_status, reason
         );
         emit_video_streaming_state(
             auth_rx,
@@ -2000,6 +2051,120 @@ impl FrameEmitter {
             fallback_fps,
             &self.active_plan,
             Some(reason),
+            diag.as_ref(),
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt_h264_recovery(
+        &mut self,
+        encoder_proc: &mut Option<KvmH264EncoderProcess>,
+        overload: &mut OverloadMonitor,
+        h264_aus_emitted: &mut u64,
+        auth_rx: &watch::Receiver<bool>,
+        out_tx: &mpsc::UnboundedSender<Value>,
+        caps: &[String],
+        backend_id: &str,
+    ) -> bool {
+        self.h264_recovery_deadline = None;
+        let Some(plan) = self.h264_recovery_plan.clone() else {
+            return true;
+        };
+        if self.active_plan.codec == KvmVideoCodec::H264 {
+            return true;
+        }
+        if let Some(old_proc) = encoder_proc.take() {
+            old_proc.shutdown().await;
+        }
+        let mut st = self.state.lock().await;
+        let is_current = st
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.generation == self.my_gen && rt.queue_gen == self.queue_gen);
+        if !is_current {
+            return false;
+        }
+        // Respect current viewer codec preferences: never override an MJPEG viewer.
+        let all_allow_h264 = !st.viewers.is_empty()
+            && st.viewers.values().all(|v| {
+                matches!(
+                    v.requested_codec,
+                    Some(KvmVideoCodec::Auto | KvmVideoCodec::H264)
+                )
+            });
+        if !all_allow_h264 {
+            self.h264_recovery_plan = None;
+            return true;
+        }
+        let explicit_h264 = st
+            .viewers
+            .values()
+            .any(|v| v.requested_codec == Some(KvmVideoCodec::H264));
+        let is_hw = plan.backend.is_hardware();
+        self.active_plan = plan.clone();
+        *overload = OverloadMonitor::with_policy(plan.fps, !is_hw && !explicit_h264, !is_hw);
+        self.overload_fps_cap = None;
+        self.last_fed_hash = None;
+        self.last_sent_hash = None;
+        self.last_emit_at = None;
+        self.deferred_frame = None;
+        self.deferred_for_backpressure = false;
+        self.chain_repair_pending = false;
+        self.force_idr_on_next_change = true;
+        *h264_aus_emitted = 0;
+        self.h264_active_since = Some(Instant::now());
+
+        let new_qgen = if let Some(q) = self.current_queue() {
+            st.bump_queue_gen(&q, &self.queue_gen_atomic)
+        } else {
+            st.queue_gen = st.queue_gen.wrapping_add(1);
+            self.queue_gen_atomic.store(st.queue_gen, Ordering::Release);
+            st.queue_gen
+        };
+        self.queue_gen = new_qgen;
+        if let Some(ref mut rt) = st.runtime {
+            rt.queue_gen = new_qgen;
+            rt.actual_codec = KvmVideoCodec::H264;
+            rt.actual_backend = plan.backend;
+            rt.actual_fps = plan.fps;
+            rt.circuit_broken_to_mjpeg = false;
+            rt.cached_gop.clear();
+            rt.cached_gop_bytes = 0;
+            rt.gop_incomplete = false;
+        }
+        let vc = st.viewers.len();
+        self.viewer_count_atomic.store(vc, Ordering::Release);
+        drop(st);
+
+        // Seed latest cached frame so H.264 encoder restarts and emits a fresh IDR immediately.
+        if let Some(cached) = self.latest_frame.lock().await.clone() {
+            self.deferred_frame = Some(KvmCapturedFrame {
+                jpeg_bytes: cached.bytes,
+                width: cached.width,
+                height: cached.height,
+            });
+            self.deferred_for_backpressure = false;
+        }
+
+        let diag = self.latest_diagnostics.read().ok().and_then(|g| g.clone());
+        eprintln!(
+            "imcodes-edge: kvm video auto_recover_h264 backend={} encoder={} fps={} attempt={}/{}",
+            backend_id,
+            plan.backend.as_str(),
+            plan.fps,
+            self.consecutive_h264_trips,
+            self.h264_recovery_backoffs.len(),
+        );
+        emit_video_streaming_state(
+            auth_rx,
+            out_tx,
+            caps,
+            backend_id,
+            vc,
+            plan.fps,
+            &self.active_plan,
+            Some("Automatically recovering H.264 stream"),
             diag.as_ref(),
         );
         true
@@ -2322,6 +2487,21 @@ async fn handle_encoder_event(
             if !emitter.enqueue_h264_au(au, dims).await {
                 return false;
             }
+            if emitter.consecutive_h264_trips > 0
+                && *h264_aus_emitted >= emitter.h264_stable_min_aus
+                && emitter
+                    .h264_active_since
+                    .is_some_and(|t| t.elapsed() >= emitter.h264_stable_reset_duration)
+            {
+                eprintln!(
+                    "imcodes-edge: kvm video h264_recovery_reset backend={} encoder={} aus={} prev_trips={}",
+                    backend_id,
+                    emitter.active_plan.backend.as_str(),
+                    *h264_aus_emitted,
+                    emitter.consecutive_h264_trips,
+                );
+                emitter.consecutive_h264_trips = 0;
+            }
             if let Some(deadline) = idle_deadline {
                 *deadline = tokio::time::Instant::now() + timings.stream_idle_timeout;
             }
@@ -2438,6 +2618,10 @@ async fn run_video_capture_loop(
         !initial_is_hw && !initial_explicit_h264,
         !initial_is_hw,
     );
+    let h264_recovery_plan = (initial_plan.codec == KvmVideoCodec::H264
+        && !driver.supports_raw_h264_capture())
+    .then(|| initial_plan.clone());
+    let h264_active_since = (initial_plan.codec == KvmVideoCodec::H264).then(Instant::now);
     let mut emitter = FrameEmitter {
         my_gen,
         queue_gen: initial_queue_gen,
@@ -2461,6 +2645,13 @@ async fn run_video_capture_loop(
         last_sent_at: None,
         last_emit_at: None,
         active_plan: initial_plan,
+        h264_recovery_plan,
+        h264_recovery_backoffs: timings.h264_recovery_backoffs.clone(),
+        h264_stable_reset_duration: timings.h264_stable_reset_duration,
+        h264_stable_min_aus: timings.h264_stable_min_aus,
+        consecutive_h264_trips: 0,
+        h264_recovery_deadline: None,
+        h264_active_since,
         overload_fps_cap: None,
         latest_diagnostics,
     };
@@ -2586,6 +2777,22 @@ async fn run_video_capture_loop(
                         &caps_for_err,
                         &backend_id,
                         "FFmpeg encoder stalled; falling back to MJPEG passthrough",
+                    ).await {
+                        let _ = attempt_stop_tx.send(true);
+                        driver_handle.abort();
+                        let _ = driver_handle.await;
+                        break 'outer;
+                    }
+                }
+                _ = optional_sleep_until(emitter.h264_recovery_deadline) => {
+                    if !emitter.attempt_h264_recovery(
+                        &mut encoder_proc,
+                        &mut overload,
+                        &mut h264_aus_emitted,
+                        &auth_rx_err,
+                        &out_tx_err,
+                        &caps_for_err,
+                        &backend_id,
                     ).await {
                         let _ = attempt_stop_tx.send(true);
                         driver_handle.abort();
@@ -2910,6 +3117,19 @@ async fn run_video_capture_loop(
                             &caps_for_err,
                             &backend_id,
                             "H.264 encoder stalled; falling back to MJPEG passthrough",
+                        ).await {
+                            break 'outer;
+                        }
+                    }
+                    _ = optional_sleep_until(emitter.h264_recovery_deadline) => {
+                        if !emitter.attempt_h264_recovery(
+                            &mut encoder_proc,
+                            &mut overload,
+                            &mut h264_aus_emitted,
+                            &auth_rx_err,
+                            &out_tx_err,
+                            &caps_for_err,
+                            &backend_id,
                         ).await {
                             break 'outer;
                         }

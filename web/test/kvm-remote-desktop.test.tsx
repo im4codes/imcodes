@@ -2851,4 +2851,150 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       vi.useRealTimers();
     }
   });
+
+  it('resets H.264 decoder and awaits a fresh IDR when server auto-recovers from MJPEG to H.264', async () => {
+    const origVD = (globalThis as { VideoDecoder?: unknown }).VideoDecoder;
+    const origEVC = (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk;
+    const closeMock = vi.fn();
+    const configureMock = vi.fn();
+    const decodeMock = vi.fn();
+    let decoderInit: {
+      output: (frame: { close: () => void; displayWidth?: number; displayHeight?: number }) => void;
+      error: (err: Error) => void;
+    } | null = null;
+
+    class MockVideoDecoder {
+      static isConfigSupported = vi.fn().mockResolvedValue({ supported: true });
+      state = 'configured';
+      constructor(init: typeof decoderInit) {
+        decoderInit = init;
+      }
+      configure(cfg: unknown) { configureMock(cfg); }
+      decode(chunk: unknown) { decodeMock(chunk); }
+      reset() {}
+      close() { this.state = 'closed'; closeMock(); }
+    }
+    class MockEncodedVideoChunk {
+      constructor(public init: { type: string; timestamp: number; data: Uint8Array }) {}
+    }
+
+    (globalThis as { VideoDecoder?: unknown }).VideoDecoder = MockVideoDecoder;
+    (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = MockEncodedVideoChunk;
+
+    try {
+      const canvas = document.createElement('canvas');
+      const drawImage = vi.fn();
+      vi.spyOn(canvas, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+
+      let sock: FakeWebSocket | null = null;
+      const client = new KvmRemoteDesktopClient({
+        serverId: 'srv_auto_recover_h264',
+        initialCapabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264],
+        fetchTicket: async () => 'ticket-ar',
+        createSocket: (url) => {
+          sock = new FakeWebSocket(url);
+          return sock as unknown as WebSocket;
+        },
+      });
+      client.attachCanvas(canvas);
+      client.start();
+      await waitFor(() => expect(sock).not.toBeNull());
+      sock!.triggerOpen();
+
+      const starts = () => sock!.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === KVM_MSG.START);
+      expect(starts()).toHaveLength(1);
+
+      // Server starts H.264 and decodes one IDR frame so decoder is active.
+      sock!.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STREAMING,
+        codec: KVM_VIDEO_CODEC.H264,
+        encoder: 'native_v4l2m2m',
+        fps: 10,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264],
+      });
+      sock!.triggerJson({
+        type: KVM_MSG.FRAME,
+        mimeType: KVM_FRAME_MIME_TYPE.H264,
+        codec: KVM_VIDEO_CODEC.H264,
+        seq: 1,
+        width: 1280,
+        height: 720,
+        keyframe: true,
+        timestampMs: 1000,
+        data: toBase64(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88])),
+      });
+      await waitFor(() => expect(decodeMock).toHaveBeenCalledTimes(1));
+
+      // Server temporarily trips to MJPEG fallback.
+      sock!.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STREAMING,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        encoder: 'mjpeg_passthrough',
+        fps: 10,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264],
+      });
+      expect(client.current().activeCodec).toBe(KVM_VIDEO_CODEC.MJPEG);
+      expect(closeMock).toHaveBeenCalledTimes(1);
+
+      // Server automatically recovers back to H.264 without client resubscribe.
+      const closeBeforeRecover = closeMock.mock.calls.length;
+      const decodeBeforeRecover = decodeMock.mock.calls.length;
+      sock!.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STREAMING,
+        codec: KVM_VIDEO_CODEC.H264,
+        encoder: 'native_v4l2m2m',
+        fps: 10,
+        message: 'Automatically recovering H.264 stream',
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264],
+      });
+      expect(client.current().activeCodec).toBe(KVM_VIDEO_CODEC.H264);
+      expect(client.current().encoder).toBe('native_v4l2m2m');
+      expect(client.current().fps).toBe(10);
+      // Must NOT send a redundant START frame on server-initiated recovery.
+      expect(starts()).toHaveLength(1);
+      expect(closeMock.mock.calls.length).toBe(closeBeforeRecover);
+
+      // Leading P-frame after recovery MUST be dropped while awaitingKeyframe=true.
+      sock!.triggerJson({
+        type: KVM_MSG.FRAME,
+        mimeType: KVM_FRAME_MIME_TYPE.H264,
+        codec: KVM_VIDEO_CODEC.H264,
+        seq: 2,
+        width: 1280,
+        height: 720,
+        keyframe: false,
+        timestampMs: 1100,
+        data: toBase64(new Uint8Array([0, 0, 0, 1, 0x41, 0x9a])),
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(decodeMock.mock.calls.length).toBe(decodeBeforeRecover);
+
+      // Fresh IDR frame after recovery cleanly re-configures and decodes.
+      sock!.triggerJson({
+        type: KVM_MSG.FRAME,
+        mimeType: KVM_FRAME_MIME_TYPE.H264,
+        codec: KVM_VIDEO_CODEC.H264,
+        seq: 3,
+        width: 1280,
+        height: 720,
+        keyframe: true,
+        timestampMs: 1200,
+        data: toBase64(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88])),
+      });
+      await waitFor(() => expect(decodeMock.mock.calls.length).toBe(decodeBeforeRecover + 1));
+      const frameClose = vi.fn();
+      decoderInit!.output({ close: frameClose, displayWidth: 1280, displayHeight: 720 });
+      expect(drawImage).toHaveBeenCalledTimes(1);
+      expect(frameClose).toHaveBeenCalledTimes(1);
+      expect(client.current().activeCodec).toBe(KVM_VIDEO_CODEC.H264);
+
+      client.dispose();
+    } finally {
+      (globalThis as { VideoDecoder?: unknown }).VideoDecoder = origVD;
+      (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = origEVC;
+    }
+  });
 });

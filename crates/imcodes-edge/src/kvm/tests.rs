@@ -15361,3 +15361,491 @@ c4.commit(); c4.close()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn h264_auto_recovers_after_transient_failure_and_emits_fresh_idr_from_cached_frame() {
+    use super::encoder::{FfmpegCapabilities, HostProfile, KvmEncoderBackend, KvmEncoderOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-autorec-ok-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let count_file = dir.join("spawn_count.txt");
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, sys, time
+cf = {cf:?}
+n = int(open(cf).read().strip() or "0") if os.path.exists(cf) else 0
+n += 1
+with open(cf, "w") as f:
+    f.write(str(n))
+if n == 1:
+    sys.stderr.write("transient encoder failure\n")
+    sys.stderr.flush()
+    sys.exit(1)
+def flv_tag(body):
+    sz = len(body)
+    return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0xC0, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x1F, 0x01, 0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80])
+idr = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 3, 0x65, 0x88, 0x84])
+# Wait for first frame header, then emit SPS/PPS + IDR and keep alive.
+sys.stdin.buffer.read1(4096)
+sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(idr))
+sys.stdout.buffer.flush()
+while sys.stdin.buffer.read1(4096):
+    time.sleep(0.05)
+"#,
+        cf = count_file.to_string_lossy().to_string(),
+    );
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Completely static single frame: auto recovery MUST re-seed latest_frame and emit a fresh IDR.
+    let f1 = minimal_jpeg_with_dimensions(640, 360);
+    let (_auth_tx, auth_rx) = tokio::sync::watch::channel(true);
+    let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+        Arc::new(SequenceMockDriver {
+            frames: vec![(f1.clone(), 640, 360)],
+            latest_raw: f1,
+            frame_interval: Duration::from_millis(40),
+            repeat_tail: true,
+            fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+        KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+    ));
+    plugin.video.set_host_profile_for_test(HostProfile {
+        cpu_cores: 8,
+        arch: "x64".to_string(),
+        mem_total_mib: Some(8192),
+        mem_available_mib: Some(4096),
+    });
+    plugin.video.set_encoder_caps_for_test(FfmpegCapabilities {
+        ffmpeg_bin: Some(mock_ffmpeg.to_string_lossy().to_string()),
+        selected_h264: Some(KvmEncoderBackend::FfmpegVaapi),
+        available_h264_encoders: vec![KvmEncoderBackend::FfmpegVaapi],
+        vaapi_device: Some("/dev/dri/renderD128".to_string()),
+        ..Default::default()
+    });
+    plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+    plugin.video.set_h264_recovery_timings_for_test(
+        vec![Duration::from_millis(120), Duration::from_millis(240)],
+        Duration::from_secs(60),
+        2,
+    );
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let q = plugin.frame_queue();
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-ar", "requestId": "rar", "codec": "h264", "fps": 10 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let init = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(init["codec"], json!(KVM_VIDEO_CODEC_H264));
+
+    let mut saw_mjpeg = false;
+    let mut saw_recovered_h264 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(200), out_rx.recv()).await {
+            let codec = ev.get("codec").and_then(|v| v.as_str());
+            if !saw_mjpeg && codec == Some(KVM_VIDEO_CODEC_MJPEG) {
+                saw_mjpeg = true;
+            } else if saw_mjpeg && codec == Some(KVM_VIDEO_CODEC_H264) {
+                saw_recovered_h264 = true;
+                assert!(
+                    ev.get("message")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m.contains("Automatically recovering")),
+                    "expected auto recovery message, got {ev}"
+                );
+                break;
+            }
+        }
+    }
+    assert!(saw_mjpeg, "transient failure must fall back to MJPEG first");
+    assert!(saw_recovered_h264, "H.264 must automatically recover after backoff");
+
+    // Verify a fresh H.264 IDR frame is actually emitted from the cached static frame.
+    let mut saw_h264_idr = false;
+    let f_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < f_deadline {
+        if let Ok(Some(frame)) = timeout(Duration::from_millis(200), q.pop()).await {
+            if frame.mime_type.as_str() == KVM_FRAME_MIME_H264 && frame.keyframe == Some(true) {
+                saw_h264_idr = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_h264_idr, "auto-recovered H.264 must emit a fresh IDR from cached frame");
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+
+    plugin.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn h264_auto_recovery_stops_after_bounded_retries_and_allows_manual_h264_retry() {
+    use super::encoder::{FfmpegCapabilities, HostProfile, KvmEncoderBackend, KvmEncoderOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-autorec-cap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let count_file = dir.join("spawn_count.txt");
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, sys, time
+cf = {cf:?}
+n = int(open(cf).read().strip() or "0") if os.path.exists(cf) else 0
+n += 1
+with open(cf, "w") as f:
+    f.write(str(n))
+if n <= 3:
+    sys.stderr.write("persistent encoder failure\n")
+    sys.stderr.flush()
+    sys.exit(1)
+def flv_tag(body):
+    sz = len(body)
+    return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0xC0, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x1F, 0x01, 0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80])
+idr = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 3, 0x65, 0x88, 0x84])
+sys.stdin.buffer.read1(4096)
+sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(idr))
+sys.stdout.buffer.flush()
+while sys.stdin.buffer.read1(4096):
+    time.sleep(0.05)
+"#,
+        cf = count_file.to_string_lossy().to_string(),
+    );
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let f1 = minimal_jpeg_with_dimensions(640, 360);
+    let (_auth_tx, auth_rx) = tokio::sync::watch::channel(true);
+    let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+        Arc::new(SequenceMockDriver {
+            frames: vec![(f1.clone(), 640, 360)],
+            latest_raw: f1,
+            frame_interval: Duration::from_millis(40),
+            repeat_tail: true,
+            fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+        KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+    ));
+    plugin.video.set_host_profile_for_test(HostProfile {
+        cpu_cores: 8,
+        arch: "x64".to_string(),
+        mem_total_mib: Some(8192),
+        mem_available_mib: Some(4096),
+    });
+    plugin.video.set_encoder_caps_for_test(FfmpegCapabilities {
+        ffmpeg_bin: Some(mock_ffmpeg.to_string_lossy().to_string()),
+        selected_h264: Some(KvmEncoderBackend::FfmpegVaapi),
+        available_h264_encoders: vec![KvmEncoderBackend::FfmpegVaapi],
+        vaapi_device: Some("/dev/dri/renderD128".to_string()),
+        ..Default::default()
+    });
+    plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+    // 2 auto retries => 3 total spawns (initial + retry 1 + retry 2), then exhausted.
+    plugin.video.set_h264_recovery_timings_for_test(
+        vec![Duration::from_millis(80), Duration::from_millis(120)],
+        Duration::from_secs(60),
+        2,
+    );
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-cap", "requestId": "rcap", "codec": "h264", "fps": 10 }),
+        &out_tx,
+        &auth_rx,
+    );
+
+    let mut mjpeg_trips = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && mjpeg_trips < 3 {
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(200), out_rx.recv()).await {
+            if ev.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_MJPEG) {
+                mjpeg_trips += 1;
+            }
+        }
+    }
+    assert_eq!(mjpeg_trips, 3, "expected initial + 2 auto retries to trip to MJPEG");
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "3");
+
+    // Wait well past max backoff: must NOT spawn a 4th automatic attempt.
+    tokio::time::sleep(Duration::from_millis(360)).await;
+    assert_eq!(
+        std::fs::read_to_string(&count_file).unwrap().trim(),
+        "3",
+        "exhausted auto-recovery must stop retrying and stay on MJPEG"
+    );
+
+    // Explicit manual H.264 click MUST still trigger a fresh attempt (#4) and recover.
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-cap", "requestId": "rmanual", "codec": "h264", "fps": 10 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let mut manual_h264 = false;
+    let m_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < m_deadline {
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(200), out_rx.recv()).await {
+            if ev.get("requestId").and_then(|v| v.as_str()) == Some("rmanual")
+                && ev.get("codec").and_then(|v| v.as_str()) == Some(KVM_VIDEO_CODEC_H264)
+            {
+                manual_h264 = true;
+                break;
+            }
+        }
+    }
+    assert!(manual_h264, "manual H.264 click must still recover after auto-recovery exhaustion");
+    let wait_spawn = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < wait_spawn {
+        if std::fs::read_to_string(&count_file).ok().as_deref().map(str::trim) == Some("4") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "4");
+
+    plugin.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn h264_auto_recovery_resets_backoff_count_after_stable_window() {
+    use super::encoder::{FfmpegCapabilities, HostProfile, KvmEncoderBackend, KvmEncoderOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-autorec-rst-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let count_file = dir.join("spawn_count.txt");
+    let fail_second_flag = dir.join("fail_second");
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, sys, time
+cf = {cf:?}
+fs = {fs:?}
+n = int(open(cf).read().strip() or "0") if os.path.exists(cf) else 0
+n += 1
+with open(cf, "w") as f:
+    f.write(str(n))
+if n == 1:
+    sys.stderr.write("first transient failure\n")
+    sys.stderr.flush()
+    sys.exit(1)
+def flv_tag(body):
+    sz = len(body)
+    return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
+flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0xC0, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x1F, 0x01, 0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80])
+idr = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 3, 0x65, 0x88, 0x84])
+sys.stdin.buffer.read1(4096)
+sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(idr))
+sys.stdout.buffer.flush()
+while True:
+    if n == 2 and os.path.exists(fs):
+        sys.stderr.write("second transient failure after stability\n")
+        sys.stderr.flush()
+        sys.exit(1)
+    time.sleep(0.06)
+    sys.stdout.buffer.write(flv_tag(idr))
+    sys.stdout.buffer.flush()
+"#,
+        cf = count_file.to_string_lossy().to_string(),
+        fs = fail_second_flag.to_string_lossy().to_string(),
+    );
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let f1 = minimal_jpeg_with_dimensions(640, 360);
+    let (_auth_tx, auth_rx) = tokio::sync::watch::channel(true);
+    let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+        Arc::new(SequenceMockDriver {
+            frames: vec![(f1.clone(), 640, 360)],
+            latest_raw: f1,
+            frame_interval: Duration::from_millis(40),
+            repeat_tail: true,
+            fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+        KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+    ));
+    plugin.video.set_host_profile_for_test(HostProfile {
+        cpu_cores: 8,
+        arch: "x64".to_string(),
+        mem_total_mib: Some(8192),
+        mem_available_mib: Some(4096),
+    });
+    plugin.video.set_encoder_caps_for_test(FfmpegCapabilities {
+        ffmpeg_bin: Some(mock_ffmpeg.to_string_lossy().to_string()),
+        selected_h264: Some(KvmEncoderBackend::FfmpegVaapi),
+        available_h264_encoders: vec![KvmEncoderBackend::FfmpegVaapi],
+        vaapi_device: Some("/dev/dri/renderD128".to_string()),
+        ..Default::default()
+    });
+    plugin.video.set_mem_available_probe_for_test(Arc::new(|| Some(4096)));
+    // Only 1 backoff slot! If the counter was NOT reset after stability, the 2nd trip would be exhausted.
+    plugin.video.set_h264_recovery_timings_for_test(
+        vec![Duration::from_millis(80)],
+        Duration::from_millis(160),
+        2,
+    );
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-rst", "requestId": "rrst", "codec": "h264", "fps": 10 }),
+        &out_tx,
+        &auth_rx,
+    );
+
+    // Wait until attempt 2 auto-recovers.
+    let mut recovered_once = false;
+    let d1 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < d1 {
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(200), out_rx.recv()).await {
+            if ev.get("message")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.contains("Automatically recovering"))
+            {
+                recovered_once = true;
+                break;
+            }
+        }
+    }
+    assert!(recovered_once, "first failure must auto-recover (attempt 2)");
+
+    // Let attempt 2 run stably past 160ms with multiple AUs so consecutive_h264_trips resets to 0.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    // Trigger a 2nd transient failure; because counter reset, it MUST auto-recover again (attempt 3).
+    std::fs::write(&fail_second_flag, "1").unwrap();
+
+    let mut recovered_twice = false;
+    let d2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < d2 {
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(200), out_rx.recv()).await {
+            if ev.get("message")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.contains("Automatically recovering"))
+            {
+                recovered_twice = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        recovered_twice,
+        "after stable window, consecutive_h264_trips must reset so a later fault auto-recovers again"
+    );
+    let wait_spawn = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < wait_spawn {
+        if std::fs::read_to_string(&count_file).ok().as_deref().map(str::trim) == Some("3") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "3");
+
+    plugin.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_mjpeg_session_never_auto_upgrades_to_h264() {
+    use super::encoder::{FfmpegCapabilities, HostProfile, KvmEncoderBackend, KvmEncoderOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-mjpeg-stay-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let count_file = dir.join("spawn_count.txt");
+    let mock_ffmpeg = dir.join("mock-ffmpeg");
+    let script = format!(
+        "#!/bin/sh\necho 1 >> \"{cf}\"\nexit 1\n",
+        cf = count_file.display()
+    );
+    std::fs::write(&mock_ffmpeg, script).unwrap();
+    std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let f1 = minimal_jpeg_with_dimensions(640, 360);
+    let (_auth_tx, auth_rx) = tokio::sync::watch::channel(true);
+    let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+        Arc::new(SequenceMockDriver {
+            frames: vec![(f1.clone(), 640, 360)],
+            latest_raw: f1,
+            frame_interval: Duration::from_millis(40),
+            repeat_tail: true,
+            fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+        KvmEncoderOptions {
+            ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+    ));
+    plugin.video.set_host_profile_for_test(HostProfile {
+        cpu_cores: 8,
+        arch: "x64".to_string(),
+        mem_total_mib: Some(8192),
+        mem_available_mib: Some(4096),
+    });
+    plugin.video.set_encoder_caps_for_test(FfmpegCapabilities {
+        ffmpeg_bin: Some(mock_ffmpeg.to_string_lossy().to_string()),
+        selected_h264: Some(KvmEncoderBackend::FfmpegVaapi),
+        available_h264_encoders: vec![KvmEncoderBackend::FfmpegVaapi],
+        vaapi_device: Some("/dev/dri/renderD128".to_string()),
+        ..Default::default()
+    });
+    plugin.video.set_h264_recovery_timings_for_test(
+        vec![Duration::from_millis(60)],
+        Duration::from_secs(60),
+        2,
+    );
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-mj", "requestId": "rmj", "codec": "mjpeg", "fps": 10 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let init = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(init["codec"], json!(KVM_VIDEO_CODEC_MJPEG));
+
+    let hold_until = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < hold_until {
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(60), out_rx.recv()).await {
+            assert_ne!(
+                ev.get("codec").and_then(|v| v.as_str()),
+                Some(KVM_VIDEO_CODEC_H264),
+                "explicit MJPEG session must never auto-upgrade to H.264: {ev}"
+            );
+        }
+    }
+    assert!(!count_file.exists(), "explicit MJPEG session must never spawn H.264 encoder");
+
+    plugin.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

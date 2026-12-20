@@ -883,6 +883,10 @@ export class KvmRemoteDesktopClient {
     const liveCapsList = nextCaps ?? [];
     const codecTransition = h264Removed || shouldUpgradeToH264;
 
+    const serverRecoveredToH264 = msg.state === KVM_STREAM_STATE.STREAMING
+      && msg.codec === KVM_VIDEO_CODEC.H264
+      && this.snapshot.activeCodec === KVM_VIDEO_CODEC.MJPEG;
+
     if (msg.state === KVM_STREAM_STATE.STOPPED || msg.state === KVM_STREAM_STATE.ERROR) {
       this.resetDecoder();
       this.resetTrafficTelemetry(false);
@@ -894,6 +898,9 @@ export class KvmRemoteDesktopClient {
         && (this.decoder || this.pendingDecodeQueue.length > 0 || this.currentDrainToken !== null))
     ) {
       this.resetH264Decoder();
+    } else if (serverRecoveredToH264) {
+      this.resetH264Decoder();
+      this.awaitingKeyframe = true;
     }
     if (codecTransition) {
       this.resetTrafficTelemetry(false);
