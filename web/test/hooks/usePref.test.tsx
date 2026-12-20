@@ -548,4 +548,268 @@ describe('usePref', () => {
       vi.useRealTimers();
     }
   });
+
+  it('retries ApiError(0, request_timeout) via backoff and excludes AbortError and other status=0 errors', async () => {
+    vi.useFakeTimers();
+    try {
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      };
+      const timeoutErr = Object.assign(new Error('API 0: request_timeout'), { status: 0, body: 'request_timeout' });
+      getUserPrefMock.mockRejectedValueOnce(timeoutErr).mockResolvedValueOnce(false);
+
+      function BoolProbe({ prefKey }: { prefKey: string }) {
+        const pref = usePref<boolean>(prefKey, { parse: parseBooleanish });
+        return <div data-testid="bool-probe">{String(pref.value)}:{String(pref.loaded)}</div>;
+      }
+
+      const v1 = render(<BoolProbe prefKey="timeout-k" />);
+      await act(flushMicrotasks);
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('bool-probe').textContent).toBe('null:false');
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      await act(flushMicrotasks);
+      expect(getUserPrefMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('bool-probe').textContent).toBe('false:true');
+      v1.unmount();
+
+      for (const nonRetryable of [
+        Object.assign(new Error('Aborted'), { name: 'AbortError' }),
+        Object.assign(new Error('API 0: other'), { status: 0, body: 'other' }),
+      ]) {
+        __resetPrefCacheForTests();
+        getUserPrefMock.mockReset();
+        getUserPrefMock.mockRejectedValue(nonRetryable);
+        const v = render(<Probe prefKey="no-retry-k" />);
+        await act(flushMicrotasks);
+        expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+        await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+        await act(async () => {
+          window.dispatchEvent(new Event('online'));
+          await flushMicrotasks();
+        });
+        expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+        v.unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores stale GET 502 failures after local set, pending save, or primary event without retrying or overwriting', async () => {
+    vi.useFakeTimers();
+    try {
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      };
+      const err502 = Object.assign(new Error('API 502'), { status: 502 });
+
+      // 1) pending GET -> set('set-local') -> stale GET rejects 502
+      const dSet = deferred<unknown>();
+      getUserPrefMock.mockReturnValueOnce(dSet.promise).mockResolvedValue('old');
+      const vSet = render(<Probe prefKey="stale-set" />);
+      await act(flushMicrotasks);
+      act(() => { screen.getByTestId('value-set').click(); });
+      expect(screen.getByTestId('value').textContent).toBe('set-local:true');
+      await act(async () => {
+        dSet.reject(err502);
+        await flushMicrotasks();
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+        await flushMicrotasks();
+      });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('value').textContent).toBe('set-local:true');
+      vSet.unmount();
+      render(<Probe prefKey="stale-set" />);
+      await act(flushMicrotasks);
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('value').textContent).toBe('set-local:true');
+
+      // 2) pending GET -> save('saved') (PUT pending) -> stale GET rejects 502
+      cleanup();
+      __resetPrefCacheForTests();
+      getUserPrefMock.mockReset();
+      const dSave = deferred<unknown>();
+      const dPut = deferred<void>();
+      getUserPrefMock.mockReturnValueOnce(dSave.promise).mockResolvedValue(null);
+      saveUserPrefMock.mockReturnValueOnce(dPut.promise);
+      const vSave = render(<Probe prefKey="stale-save" />);
+      await act(flushMicrotasks);
+      await act(async () => {
+        screen.getByTestId('value-save').click();
+        await flushMicrotasks();
+      });
+      expect(screen.getByTestId('value').textContent).toBe('saved:true');
+      await act(async () => {
+        dSave.reject(err502);
+        await flushMicrotasks();
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+        await flushMicrotasks();
+      });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('value').textContent).toBe('saved:true');
+      dPut.resolve();
+      vSave.unmount();
+
+      // 3) pending GET -> primary broadcast event -> stale GET rejects 502
+      __resetPrefCacheForTests();
+      getUserPrefMock.mockReset();
+      const dEvt = deferred<unknown>();
+      getUserPrefMock.mockReturnValueOnce(dEvt.promise).mockResolvedValue(null);
+      render(<Probe prefKey="stale-evt" />);
+      await act(flushMicrotasks);
+      emitPrefChanged('stale-evt', 'from-event', 'broadcast');
+      expect(screen.getByTestId('value').textContent).toBe('from-event:true');
+      await act(async () => {
+        dEvt.reject(err502);
+        await flushMicrotasks();
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('value').textContent).toBe('from-event:true');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers after >30s backoff exhaustion on remount or visibilitychange while staying bounded on persistent 502', async () => {
+    vi.useFakeTimers();
+    try {
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      };
+      const err502 = Object.assign(new Error('API 502'), { status: 502 });
+      getUserPrefMock.mockRejectedValue(err502);
+
+      // Exhaust initial 1 + 5 retries (6 calls)
+      const v1 = render(<Probe prefKey="exhaust-remount" />);
+      await act(flushMicrotasks);
+      for (const delay of [1_000, 2_000, 4_000, 8_000, 15_000]) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(delay); });
+      }
+      expect(getUserPrefMock).toHaveBeenCalledTimes(6);
+      v1.unmount();
+
+      // Server recovers; remount fetches once and recovers immediately
+      getUserPrefMock.mockResolvedValueOnce('recovered-remount');
+      const v2 = render(<Probe prefKey="exhaust-remount" />);
+      await act(flushMicrotasks);
+      expect(getUserPrefMock).toHaveBeenCalledTimes(7);
+      expect(screen.getByTestId('value').textContent).toBe('recovered-remount:true');
+      v2.unmount();
+
+      // Exhausted while mounted -> visibilitychange to visible recovers
+      __resetPrefCacheForTests();
+      getUserPrefMock.mockReset();
+      getUserPrefMock.mockRejectedValue(err502);
+      const v3 = render(<Probe prefKey="exhaust-vis" />);
+      await act(flushMicrotasks);
+      for (const delay of [1_000, 2_000, 4_000, 8_000, 15_000]) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(delay); });
+      }
+      expect(getUserPrefMock).toHaveBeenCalledTimes(6);
+      getUserPrefMock.mockResolvedValueOnce('recovered-visible');
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await flushMicrotasks();
+      });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(7);
+      expect(screen.getByTestId('value').textContent).toBe('recovered-visible:true');
+      v3.unmount();
+
+      // Persistent 502 after remount still stops after 1 bounded cycle (6 more calls, total 12)
+      __resetPrefCacheForTests();
+      getUserPrefMock.mockReset();
+      getUserPrefMock.mockRejectedValue(err502);
+      const v4 = render(<Probe prefKey="exhaust-cap" />);
+      await act(flushMicrotasks);
+      for (const delay of [1_000, 2_000, 4_000, 8_000, 15_000]) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(delay); });
+      }
+      expect(getUserPrefMock).toHaveBeenCalledTimes(6);
+      v4.unmount();
+      const v5 = render(<Probe prefKey="exhaust-cap" />);
+      await act(flushMicrotasks);
+      for (const delay of [1_000, 2_000, 4_000, 8_000, 15_000]) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(delay); });
+      }
+      expect(getUserPrefMock).toHaveBeenCalledTimes(12);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(12);
+      v5.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cleans up retry timers, online/visibility listeners, and late failures when __resetSharedResourcesForTests is called directly', async () => {
+    vi.useFakeTimers();
+    try {
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      };
+      const err502 = Object.assign(new Error('API 502'), { status: 502 });
+      const winAdd = vi.spyOn(window, 'addEventListener');
+      const winRemove = vi.spyOn(window, 'removeEventListener');
+      const docAdd = vi.spyOn(document, 'addEventListener');
+      const docRemove = vi.spyOn(document, 'removeEventListener');
+
+      getUserPrefMock.mockRejectedValue(err502);
+      const v = render(<Probe prefKey="dispose-k" />);
+      await act(flushMicrotasks);
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(winAdd.mock.calls.filter(([t]) => t === 'online').length).toBe(1);
+      expect(docAdd.mock.calls.filter(([t]) => t === 'visibilitychange').length).toBe(1);
+
+      // Call __resetSharedResourcesForTests directly while consumer is still mounted
+      __resetSharedResourcesForTests();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(winRemove.mock.calls.filter(([t]) => t === 'online').length).toBe(1);
+      expect(docRemove.mock.calls.filter(([t]) => t === 'visibilitychange').length).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+        document.dispatchEvent(new Event('visibilitychange'));
+        await flushMicrotasks();
+      });
+      expect(getUserPrefMock).toHaveBeenCalledTimes(1);
+      v.unmount();
+
+      // Late in-flight rejection after __resetSharedResourcesForTests must not re-arm timers/listeners
+      winAdd.mockClear();
+      winRemove.mockClear();
+      docAdd.mockClear();
+      docRemove.mockClear();
+      const pending = deferred<unknown>();
+      getUserPrefMock.mockReset();
+      getUserPrefMock.mockReturnValueOnce(pending.promise);
+      const vLate = render(<Probe prefKey="dispose-late-k" />);
+      await act(flushMicrotasks);
+      __resetSharedResourcesForTests();
+      await act(async () => {
+        pending.reject(err502);
+        await flushMicrotasks();
+      });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(winAdd.mock.calls.filter(([t]) => t === 'online').length).toBe(0);
+      expect(docAdd.mock.calls.filter(([t]) => t === 'visibilitychange').length).toBe(0);
+      vLate.unmount();
+
+      winAdd.mockRestore();
+      winRemove.mockRestore();
+      docAdd.mockRestore();
+      docRemove.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
