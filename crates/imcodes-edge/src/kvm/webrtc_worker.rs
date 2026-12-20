@@ -33,6 +33,7 @@ use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264};
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice::candidate::CandidateType as IceCandidateType;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
@@ -873,21 +874,7 @@ async fn handle_offer(
         Box::pin(async move {
             match pc_state {
                 RTCPeerConnectionState::Connected => {
-                    sess.peer_connected.store(true, Ordering::Release);
-                    if let Some(pc_strong) = pc_weak.upgrade() {
-                        let (_, _, is_relayed) = inspect_peer_stats(&pc_strong).await;
-                        *sess.route_kind.lock().unwrap() = if is_relayed {
-                            "relay".to_string()
-                        } else {
-                            "direct".to_string()
-                        };
-                        if is_relayed {
-                            apply_video_constraints(&kvm, &sess).await;
-                        }
-                    }
-                    let _ = ready_tx.send(true);
-                    kvm.video_controller().request_force_idr().await;
-                    emit_worker_msg(&ev_tx, &sess.status_payload(&kvm, None));
+                    mark_peer_connected(&kvm, &sess, &ev_tx, &pc_weak, &ready_tx).await;
                 }
                 RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
                     sess.peer_connected.store(false, Ordering::Release);
@@ -921,6 +908,12 @@ async fn handle_offer(
             }
         })
     }));
+    if pc.connection_state() == RTCPeerConnectionState::Connected
+        && !sess.peer_connected.load(Ordering::Acquire)
+    {
+        let pc_weak = Arc::downgrade(&pc);
+        mark_peer_connected(kvm, sess, event_tx, &pc_weak, &ready_tx).await;
+    }
 
     // DataChannel handler (browser creates imcodes-rd-control, imcodes-rd-keyboard, imcodes-rd-pointer)
     let dc_sess = Arc::clone(sess);
@@ -937,6 +930,35 @@ async fn handle_offer(
             if label == RD_CHANNEL_CONTROL {
                 *sess.control_dc.lock().await = Some(Arc::clone(&dc));
             }
+            let msg_sess = Arc::clone(&sess);
+            let msg_kvm = Arc::clone(&kvm);
+            let msg_ev_tx = ev_tx.clone();
+            let msg_dc = Arc::clone(&dc);
+            let msg_label = label.clone();
+            let msg_ready_tx = ready_tx.clone();
+            dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                let sess = Arc::clone(&msg_sess);
+                let kvm = Arc::clone(&msg_kvm);
+                let ev_tx = msg_ev_tx.clone();
+                let dc = Arc::clone(&msg_dc);
+                let ch_label = msg_label.clone();
+                let ready_tx = msg_ready_tx.clone();
+                Box::pin(async move {
+                    if !sess.open_channels.lock().unwrap().contains(&ch_label) {
+                        mark_data_channel_open(
+                            &kvm,
+                            &sess,
+                            &ev_tx,
+                            Some(&dc),
+                            &ch_label,
+                            &ready_tx,
+                        )
+                        .await;
+                    }
+                    handle_data_channel_message(&kvm, &sess, &ev_tx, &ch_label, &msg).await;
+                })
+            }));
+
             let open_sess = Arc::clone(&sess);
             let open_kvm = Arc::clone(&kvm);
             let open_ev_tx = ev_tx.clone();
@@ -951,52 +973,14 @@ async fn handle_offer(
                 let ch_label = open_label.clone();
                 let ready_tx = open_ready_tx.clone();
                 Box::pin(async move {
-                    let all_ready = {
-                        let mut set = sess.open_channels.lock().unwrap();
-                        set.insert(ch_label.clone());
-                        set.contains(RD_CHANNEL_CONTROL)
-                            && set.contains(RD_CHANNEL_KEYBOARD)
-                            && set.contains(RD_CHANNEL_POINTER)
-                    };
-                    if all_ready {
-                        sess.data_channels_ready.store(true, Ordering::Release);
-                    }
-                    if ch_label == RD_CHANNEL_CONTROL {
-                        let (w, h) = kvm
-                            .video_controller()
-                            .latest_dimensions()
-                            .await
-                            .unwrap_or((1920, 1080));
-                        let topo = build_display_topology_msg(
-                            &sess.session_id,
-                            sess.next_data_seq(),
-                            sess.layout_revision.load(Ordering::Acquire),
-                            w,
-                            h,
-                        );
-                        if let Ok(text) = serde_json::to_string(&topo) {
-                            let _ = dc.send_text(text).await;
-                        }
-                        let _ = ready_tx.send(true);
-                        kvm.video_controller().request_force_idr().await;
-                    }
-                    emit_worker_msg(&ev_tx, &sess.status_payload(&kvm, None));
+                    mark_data_channel_open(&kvm, &sess, &ev_tx, Some(&dc), &ch_label, &ready_tx)
+                        .await;
                 })
             }));
 
-            let msg_sess = Arc::clone(&sess);
-            let msg_kvm = Arc::clone(&kvm);
-            let msg_ev_tx = ev_tx.clone();
-            let msg_label = label.clone();
-            dc.on_message(Box::new(move |msg: DataChannelMessage| {
-                let sess = Arc::clone(&msg_sess);
-                let kvm = Arc::clone(&msg_kvm);
-                let ev_tx = msg_ev_tx.clone();
-                let ch_label = msg_label.clone();
-                Box::pin(async move {
-                    handle_data_channel_message(&kvm, &sess, &ev_tx, &ch_label, &msg).await;
-                })
-            }));
+            if dc.ready_state() == RTCDataChannelState::Open {
+                mark_data_channel_open(&kvm, &sess, &ev_tx, Some(&dc), &label, &ready_tx).await;
+            }
         })
     }));
 
@@ -1158,7 +1142,13 @@ async fn run_video_rtp_pump(
     let mut last_dims: Option<(u32, u32)> = None;
     let mut last_encoder_key: Option<(String, bool, u32)> = None;
     let mut last_sample_at: Option<Instant> = None;
-    let mut last_quality_emit = Instant::now() - Duration::from_secs(10);
+    let mut last_is_hw = false;
+    let mut last_dropped_frames: u64 = 0;
+    let mut window_frames: u64 = 0;
+    let mut window_bytes: u64 = 0;
+    let mut window_started: Option<Instant> = None;
+    let mut quality_ticker = tokio::time::interval(Duration::from_secs(1));
+    quality_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         if *stop_rx.borrow() {
@@ -1169,6 +1159,29 @@ async fn run_video_rtp_pump(
         } else {
             tokio::select! {
                 _ = stop_rx.changed() => break,
+                _ = quality_ticker.tick(), if seen_idr => {
+                    if let Some(started) = window_started {
+                        let elapsed = started.elapsed();
+                        let (measured_fps, measured_kbps) =
+                            compute_measured_window_metrics(window_frames, window_bytes, elapsed);
+                        window_frames = 0;
+                        window_bytes = 0;
+                        window_started = Some(Instant::now());
+                        let (qw, qh) = last_dims.unwrap_or((1920, 1080));
+                        let quality_msg = build_quality_msg(
+                            &sess.session_id,
+                            sess.next_data_seq(),
+                            qw,
+                            qh,
+                            measured_fps,
+                            measured_kbps,
+                            last_is_hw,
+                            last_dropped_frames,
+                        );
+                        sess.send_control_msg(&quality_msg).await;
+                    }
+                    continue;
+                }
                 maybe_sample = sample_rx.recv() => {
                     let Some(s) = maybe_sample else {
                         break;
@@ -1228,6 +1241,7 @@ async fn run_video_rtp_pump(
             })
             .unwrap_or(default_duration);
         last_sample_at = Some(now);
+        let sample_bytes = sample.data.len() as u64;
         let rtp_sample = Sample {
             data: Bytes::from(sample.data),
             duration: frame_duration,
@@ -1237,26 +1251,43 @@ async fn run_video_rtp_pump(
             continue;
         }
 
+        if window_started.is_none() {
+            window_started = Some(Instant::now());
+            quality_ticker.reset();
+        }
+        window_frames += 1;
+        window_bytes = window_bytes.saturating_add(sample_bytes);
+        last_is_hw = is_hw;
+        last_dropped_frames = sample.dropped_frames;
+
         let was_started = sess.media_started.swap(true, Ordering::AcqRel);
         if !was_started {
             sess.first_frame_presented.store(true, Ordering::Release);
             emit_worker_msg(&event_tx, &sess.status_payload(&kvm, None));
         }
 
-        if last_quality_emit.elapsed() >= Duration::from_secs(1) {
-            last_quality_emit = Instant::now();
-            let (qw, qh) = last_dims.unwrap_or((1920, 1080));
-            let quality_msg = build_quality_msg(
-                &sess.session_id,
-                sess.next_data_seq(),
-                qw,
-                qh,
-                sample.fps,
-                sample.bitrate_kbps,
-                is_hw,
-                sample.dropped_frames,
-            );
-            sess.send_control_msg(&quality_msg).await;
+        if let Some(started) = window_started {
+            let elapsed = started.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                let (measured_fps, measured_kbps) =
+                    compute_measured_window_metrics(window_frames, window_bytes, elapsed);
+                window_frames = 0;
+                window_bytes = 0;
+                window_started = Some(Instant::now());
+                quality_ticker.reset();
+                let (qw, qh) = last_dims.unwrap_or((1920, 1080));
+                let quality_msg = build_quality_msg(
+                    &sess.session_id,
+                    sess.next_data_seq(),
+                    qw,
+                    qh,
+                    measured_fps,
+                    measured_kbps,
+                    last_is_hw,
+                    last_dropped_frames,
+                );
+                sess.send_control_msg(&quality_msg).await;
+            }
         }
     }
 }
@@ -1709,6 +1740,93 @@ fn build_encoder_info_msg(
     })
 }
 
+async fn mark_peer_connected(
+    kvm: &Arc<KvmPlugin>,
+    sess: &Arc<ActiveKvmSession>,
+    ev_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    pc_weak: &std::sync::Weak<RTCPeerConnection>,
+    ready_tx: &watch::Sender<bool>,
+) {
+    if sess.peer_connected.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(pc_strong) = pc_weak.upgrade() {
+        let (_, _, is_relayed) = inspect_peer_stats(&pc_strong).await;
+        *sess.route_kind.lock().unwrap() = if is_relayed {
+            "relay".to_string()
+        } else {
+            "direct".to_string()
+        };
+        if is_relayed {
+            apply_video_constraints(kvm, sess).await;
+        }
+    }
+    let _ = ready_tx.send(true);
+    kvm.video_controller().request_force_idr().await;
+    emit_worker_msg(ev_tx, &sess.status_payload(kvm, None));
+}
+
+async fn mark_data_channel_open(
+    kvm: &Arc<KvmPlugin>,
+    sess: &Arc<ActiveKvmSession>,
+    ev_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    dc: Option<&Arc<RTCDataChannel>>,
+    ch_label: &str,
+    ready_tx: &watch::Sender<bool>,
+) -> bool {
+    let (inserted, all_ready) = {
+        let mut set = sess.open_channels.lock().unwrap();
+        let inserted = set.insert(ch_label.to_string());
+        let all_ready = set.contains(RD_CHANNEL_CONTROL)
+            && set.contains(RD_CHANNEL_KEYBOARD)
+            && set.contains(RD_CHANNEL_POINTER);
+        (inserted, all_ready)
+    };
+    if !inserted {
+        return false;
+    }
+    if all_ready {
+        sess.data_channels_ready.store(true, Ordering::Release);
+    }
+    if ch_label == RD_CHANNEL_CONTROL {
+        let (w, h) = kvm
+            .video_controller()
+            .latest_dimensions()
+            .await
+            .unwrap_or((1920, 1080));
+        let topo = build_display_topology_msg(
+            &sess.session_id,
+            sess.next_data_seq(),
+            sess.layout_revision.load(Ordering::Acquire),
+            w,
+            h,
+        );
+        if let Some(control_dc) = dc {
+            if let Ok(text) = serde_json::to_string(&topo) {
+                let _ = control_dc.send_text(text).await;
+            }
+        } else {
+            sess.send_control_msg(&topo).await;
+        }
+        let _ = ready_tx.send(true);
+        kvm.video_controller().request_force_idr().await;
+    }
+    emit_worker_msg(ev_tx, &sess.status_payload(kvm, None));
+    true
+}
+
+fn compute_measured_window_metrics(frames: u64, bytes: u64, elapsed: Duration) -> (u64, u32) {
+    let secs = elapsed.as_secs_f64();
+    if frames == 0 || secs <= 0.0 || !secs.is_finite() {
+        return (0, 0);
+    }
+    let fps = ((frames as f64) / secs).round().clamp(0.0, 240.0) as u64;
+    let bitrate_kbps = ((bytes as f64) * 8.0 / 1000.0 / secs)
+        .round()
+        .clamp(0.0, (MAX_VIDEO_BITRATE_BPS / 1000) as f64) as u32;
+    (fps, bitrate_kbps)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_quality_msg(
     session_id: &str,
@@ -1736,7 +1854,7 @@ fn build_quality_msg(
         _ => "360p30",
     };
     let encoder_class = if is_hardware { "hardware" } else { "software" };
-    let bitrate_bps = (u64::from(bitrate_kbps) * 1000).clamp(100_000, MAX_VIDEO_BITRATE_BPS);
+    let bitrate_bps = (u64::from(bitrate_kbps) * 1000).min(MAX_VIDEO_BITRATE_BPS);
     json!({
         "type": "remote_desktop.data.quality",
         "protocolVersion": REMOTE_DESKTOP_PROTOCOL_VERSION,
@@ -2380,5 +2498,138 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&mjpeg_dir);
+    }
+
+    #[test]
+    fn measured_window_metrics_and_quality_msg_match_schema_and_idle_zero() {
+        assert_eq!(
+            compute_measured_window_metrics(45, 250_000, Duration::from_secs(1)),
+            (45, 2_000)
+        );
+        assert_eq!(
+            compute_measured_window_metrics(60, 500_000, Duration::from_secs(2)),
+            (30, 2_000)
+        );
+        assert_eq!(
+            compute_measured_window_metrics(0, 0, Duration::from_secs(1)),
+            (0, 0)
+        );
+        assert_eq!(
+            compute_measured_window_metrics(10, 100_000, Duration::ZERO),
+            (0, 0)
+        );
+        // Sub-100kbps real measurement must not be inflated to 100_000 bps.
+        assert_eq!(
+            compute_measured_window_metrics(2, 2_500, Duration::from_secs(1)),
+            (2, 20)
+        );
+
+        let expected_keys: std::collections::BTreeSet<&str> = [
+            "type",
+            "protocolVersion",
+            "sessionId",
+            "sequence",
+            "preset",
+            "encoderClass",
+            "width",
+            "height",
+            "fps",
+            "bitrateBps",
+            "droppedFrames",
+            "rttMs",
+        ]
+        .into_iter()
+        .collect();
+
+        let active = build_quality_msg("sess-1", 7, 1920, 1080, 45, 2_000, true, 3);
+        let active_obj = active.as_object().unwrap();
+        let active_keys: std::collections::BTreeSet<&str> =
+            active_obj.keys().map(String::as_str).collect();
+        assert_eq!(active_keys, expected_keys);
+        assert_eq!(active["type"], json!("remote_desktop.data.quality"));
+        assert_eq!(active["preset"], json!("1080p30"));
+        assert_eq!(active["encoderClass"], json!("hardware"));
+        assert_eq!(active["fps"], json!(45));
+        assert_eq!(active["bitrateBps"], json!(2_000_000));
+        assert_eq!(active["droppedFrames"], json!(3));
+        assert_eq!(active["rttMs"], json!(0));
+
+        let idle = build_quality_msg("sess-1", 8, 1920, 1080, 0, 0, true, 3);
+        let idle_obj = idle.as_object().unwrap();
+        let idle_keys: std::collections::BTreeSet<&str> =
+            idle_obj.keys().map(String::as_str).collect();
+        assert_eq!(idle_keys, expected_keys);
+        assert_eq!(idle["preset"], json!("1080p15"));
+        assert_eq!(idle["fps"], json!(0));
+        assert_eq!(idle["bitrateBps"], json!(0));
+
+        let low = build_quality_msg("sess-1", 9, 1920, 1080, 2, 20, true, 3);
+        assert_eq!(low["fps"], json!(2));
+        assert_eq!(low["bitrateBps"], json!(20_000));
+    }
+
+    #[tokio::test]
+    async fn mark_data_channel_open_is_idempotent_and_enables_input_when_all_three_open() {
+        let kvm = Arc::new(KvmPlugin::from_driver(Arc::new(LoopbackKvmDriver {
+            has_hid: true,
+            has_h264: true,
+            hid_log: Arc::new(StdMutex::new(Vec::new())),
+        })));
+        kvm.probe_capabilities().await;
+        let sess = Arc::new(ActiveKvmSession::new(
+            "req-dc-race".to_string(),
+            "sess-dc-race".to_string(),
+            REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+            "control".to_string(),
+            1,
+            Vec::new(),
+            None,
+        ));
+        sess.peer_connected.store(true, Ordering::Release);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = watch::channel(false);
+
+        // 1. Control opens first: emits 1 status, bumps data_seq once for topology, signals ready_tx.
+        assert!(mark_data_channel_open(&kvm, &sess, &ev_tx, None, RD_CHANNEL_CONTROL, &ready_tx).await);
+        assert!(*ready_rx.borrow());
+        assert!(!sess.data_channels_ready.load(Ordering::Acquire));
+        let seq_after_ctrl = sess.data_seq.load(Ordering::Acquire);
+        let ev1 = ev_rx.try_recv().expect("expected status after control open");
+        assert!(ev_rx.try_recv().is_err());
+        let st1: Value = match ev1 {
+            WorkerEvent::Line(line) => serde_json::from_str(&line).unwrap(),
+            other => panic!("expected WorkerEvent::Line, got {other:?}"),
+        };
+        assert_eq!(st1["dataChannelsReady"], json!(false));
+        assert_eq!(st1["inputEnabled"], json!(false));
+
+        // 2. Duplicate control open is a no-op (no extra topology seq bump or status event).
+        assert!(!mark_data_channel_open(&kvm, &sess, &ev_tx, None, RD_CHANNEL_CONTROL, &ready_tx).await);
+        assert_eq!(sess.data_seq.load(Ordering::Acquire), seq_after_ctrl);
+        assert!(ev_rx.try_recv().is_err());
+
+        // 3. Keyboard opens: still waiting for pointer.
+        assert!(mark_data_channel_open(&kvm, &sess, &ev_tx, None, RD_CHANNEL_KEYBOARD, &ready_tx).await);
+        assert!(!sess.data_channels_ready.load(Ordering::Acquire));
+        let _ev2 = ev_rx.try_recv().expect("expected status after keyboard open");
+        assert!(ev_rx.try_recv().is_err());
+
+        // 4. Pointer opens: all 3 ready -> dataChannelsReady=true & inputEnabled=true.
+        assert!(mark_data_channel_open(&kvm, &sess, &ev_tx, None, RD_CHANNEL_POINTER, &ready_tx).await);
+        assert!(sess.data_channels_ready.load(Ordering::Acquire));
+        let ev3 = ev_rx.try_recv().expect("expected status after pointer open");
+        assert!(ev_rx.try_recv().is_err());
+        let st3: Value = match ev3 {
+            WorkerEvent::Line(line) => serde_json::from_str(&line).unwrap(),
+            other => panic!("expected WorkerEvent::Line, got {other:?}"),
+        };
+        assert_eq!(st3["dataChannelsReady"], json!(true));
+        assert_eq!(st3["inputEnabled"], json!(true));
+
+        // 5. Re-marking any channel keeps state intact without duplicate events.
+        assert!(!mark_data_channel_open(&kvm, &sess, &ev_tx, None, RD_CHANNEL_POINTER, &ready_tx).await);
+        assert!(sess.data_channels_ready.load(Ordering::Acquire));
+        assert_eq!(sess.data_seq.load(Ordering::Acquire), seq_after_ctrl);
+        assert!(ev_rx.try_recv().is_err());
     }
 }
