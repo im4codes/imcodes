@@ -2337,6 +2337,8 @@ impl OverloadMonitor {
             2 => Some(1),
             3..=5 => Some(2),
             6..=10 => Some(5),
+            16..=20 => Some(15),
+            21..=30 => Some(20),
             n => Some((n / 2).max(5)),
         }
     }

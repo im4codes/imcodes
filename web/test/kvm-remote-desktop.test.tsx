@@ -16,6 +16,7 @@ import {
   KVM_FRAME_MIME_TYPE,
   KVM_HID_EVENT,
   KVM_INPUT_STATE,
+  KVM_LIMITS,
   KVM_MOUSE_BUTTON,
   KVM_MSD_ACTION,
   KVM_MSD_DRIVE_MODE,
@@ -32,6 +33,7 @@ import {
   isWebCodecsH264Supported,
   loadKvmCodecPreference,
   parseH264AvcCodecString,
+  resolveDefaultStartFps,
   saveKvmCodecPreference,
   splitUtf8Chunks,
   type KvmClientDeps,
@@ -3396,5 +3398,73 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
     expect(stage2.getAttribute('data-target-platform')).toBe(KVM_TARGET_OS.LINUX);
     second.unmount();
     localStorage.clear();
+  });
+
+  it('requests 30 FPS by default for H.264 and keeps 15 FPS for MJPEG', async () => {
+    expect(KVM_LIMITS.H264_DEFAULT_FPS).toBe(30);
+    expect(KVM_LIMITS.ACTIVE_DEFAULT_FPS).toBe(15);
+
+    const h264Caps = [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264];
+    const mjpegOnlyCaps = [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG];
+    expect(resolveDefaultStartFps(KVM_VIDEO_CODEC.H264, h264Caps)).toBe(30);
+    expect(resolveDefaultStartFps(KVM_VIDEO_CODEC.H264, mjpegOnlyCaps)).toBe(30);
+    expect(resolveDefaultStartFps(KVM_VIDEO_CODEC.AUTO, h264Caps)).toBe(30);
+    expect(resolveDefaultStartFps(KVM_VIDEO_CODEC.AUTO, mjpegOnlyCaps)).toBe(15);
+    expect(resolveDefaultStartFps(KVM_VIDEO_CODEC.MJPEG, h264Caps)).toBe(15);
+
+    const origVideoDecoder = (globalThis as { VideoDecoder?: unknown }).VideoDecoder;
+    const origChunk = (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk;
+    try {
+      (globalThis as { VideoDecoder?: unknown }).VideoDecoder = class {
+        static isConfigSupported = vi.fn().mockResolvedValue({ supported: true });
+      };
+      (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = class {};
+
+      const captureStartFps = async (
+        initialCapabilities: (typeof h264Caps)[number][],
+        initialCodec?: typeof KVM_VIDEO_CODEC[keyof typeof KVM_VIDEO_CODEC],
+      ) => {
+        let sock: FakeWebSocket | null = null;
+        const client = new KvmRemoteDesktopClient({
+          serverId: 'srv_kvm_fps',
+          initialCapabilities,
+          initialCodec,
+          fetchTicket: async () => 'ticket-fps',
+          createSocket: (url) => {
+            sock = new FakeWebSocket(url);
+            return sock as unknown as WebSocket;
+          },
+        });
+        client.start();
+        await waitFor(() => expect(sock).not.toBeNull());
+        sock!.triggerOpen();
+        const start = sock!.sent.map((raw) => JSON.parse(raw)).find((m) => m.type === KVM_MSG.START);
+        client.dispose();
+        return start;
+      };
+
+      const h264Start = await captureStartFps(h264Caps, KVM_VIDEO_CODEC.H264);
+      expect(h264Start?.codec).toBe(KVM_VIDEO_CODEC.H264);
+      expect(h264Start?.fps).toBe(30);
+
+      const defaultH264Start = await captureStartFps(h264Caps);
+      expect(defaultH264Start?.codec).toBe(KVM_VIDEO_CODEC.H264);
+      expect(defaultH264Start?.fps).toBe(30);
+
+      const autoH264Start = await captureStartFps(h264Caps, KVM_VIDEO_CODEC.AUTO);
+      expect(autoH264Start?.codec).toBe(KVM_VIDEO_CODEC.AUTO);
+      expect(autoH264Start?.fps).toBe(30);
+
+      const mjpegStart = await captureStartFps(h264Caps, KVM_VIDEO_CODEC.MJPEG);
+      expect(mjpegStart?.codec).toBe(KVM_VIDEO_CODEC.MJPEG);
+      expect(mjpegStart?.fps).toBe(15);
+
+      const autoMjpegOnlyStart = await captureStartFps(mjpegOnlyCaps, KVM_VIDEO_CODEC.AUTO);
+      expect(autoMjpegOnlyStart?.codec).toBe(KVM_VIDEO_CODEC.AUTO);
+      expect(autoMjpegOnlyStart?.fps).toBe(15);
+    } finally {
+      (globalThis as { VideoDecoder?: unknown }).VideoDecoder = origVideoDecoder;
+      (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = origChunk;
+    }
   });
 });

@@ -37,6 +37,19 @@ import { addTrafficBytes } from '@shared/remote-desktop-traffic.js';
 import { apiFetch, getControlledNodeAccountUserId, getServerAccountUserId } from './api.js';
 import { getApiBaseUrl } from './api.js';
 
+export function resolveDefaultStartFps(
+  requestedCodec: KvmVideoCodec,
+  capabilities: readonly KvmCapability[],
+): number {
+  if (
+    requestedCodec === KVM_VIDEO_CODEC.H264
+    || (requestedCodec === KVM_VIDEO_CODEC.AUTO && hasKvmCapability(capabilities, KVM_CAPABILITY.VIDEO_H264))
+  ) {
+    return KVM_LIMITS.H264_DEFAULT_FPS;
+  }
+  return KVM_LIMITS.ACTIVE_DEFAULT_FPS;
+}
+
 export interface KvmSnapshot {
   connectionState: 'connecting' | 'connected' | 'reconnecting' | 'error' | 'closed';
   streamState: KvmStreamState;
@@ -773,7 +786,7 @@ export class KvmRemoteDesktopClient {
       type: KVM_MSG.START,
       viewerId: this.viewerId,
       codec: this.snapshot.requestedCodec,
-      fps: KVM_LIMITS.ACTIVE_DEFAULT_FPS,
+      fps: resolveDefaultStartFps(this.snapshot.requestedCodec, this.snapshot.capabilities),
       idleFps: KVM_LIMITS.IDLE_MAX_FPS,
       requestId,
     });

@@ -20,6 +20,73 @@ pub struct Nv12Frame {
     pub data: Vec<u8>,
 }
 
+/// Cap recycled buffer capacity so an outlier frame cannot remain pinned indefinitely
+/// (covers up to 4K NV12 with headroom: 3840 * 2160 * 3 / 2 = 12,441,600 bytes).
+const MAX_RECYCLED_NV12_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const DEFAULT_NV12_POOL_EXTRA_BUFFERS: usize = 4;
+
+/// Bounded pool of reusable NV12 frame buffers to eliminate per-frame 3MB malloc/memset/munmap
+/// overhead during steady-state streaming.
+pub(crate) struct Nv12BufferPool {
+    buffers: std::sync::Mutex<Vec<Vec<u8>>>,
+    max_buffers: usize,
+}
+
+impl Nv12BufferPool {
+    pub(crate) fn new(max_buffers: usize) -> Self {
+        Self {
+            buffers: std::sync::Mutex::new(Vec::with_capacity(max_buffers)),
+            max_buffers,
+        }
+    }
+
+    pub(crate) fn checkout(&self, len: usize) -> Vec<u8> {
+        if let Ok(mut pool) = self.buffers.lock() {
+            if let Some(pos) = pool.iter().position(|b| b.len() == len) {
+                return pool.swap_remove(pos);
+            }
+            if let Some(pos) = pool.iter().position(|b| b.capacity() >= len) {
+                let mut buf = pool.swap_remove(pos);
+                buf.resize(len, 0);
+                return buf;
+            }
+            if let Some(mut buf) = pool.pop() {
+                buf.resize(len, 0);
+                return buf;
+            }
+        }
+        vec![0u8; len]
+    }
+
+    pub(crate) fn recycle(&self, buf: Vec<u8>) {
+        if self.max_buffers == 0 || buf.capacity() == 0 || buf.capacity() > MAX_RECYCLED_NV12_BYTES {
+            return;
+        }
+        if let Ok(mut pool) = self.buffers.lock() {
+            if pool.len() < self.max_buffers {
+                pool.push(buf);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.buffers.lock().map(|p| p.len()).unwrap_or(0)
+    }
+}
+
+fn checkout_nv12_buf(pool: Option<&Nv12BufferPool>, len: usize) -> Vec<u8> {
+    match pool {
+        Some(p) => p.checkout(len),
+        None => vec![0u8; len],
+    }
+}
+
+pub(crate) fn native_v4l2m2m_gop(fps: u64) -> u32 {
+    (fps.max(1) * 2).clamp(2, 60) as u32
+}
+
 /// Computes target even output dimensions bounded by `max_width x max_height` without upscaling.
 pub(crate) fn constrain_nv12_dimensions(
     src_w: u32,
@@ -66,9 +133,9 @@ pub fn decode_jpeg_to_nv12(
     #[cfg(target_os = "linux")]
     let mut tj = turbojpeg::Decompressor::new().ok();
     #[cfg(target_os = "linux")]
-    let res = decode_jpeg_to_nv12_with_worker(&mut tj, jpeg, max_width, max_height, &mut scratch);
+    let res = decode_jpeg_to_nv12_with_worker(&mut tj, jpeg, max_width, max_height, &mut scratch, None);
     #[cfg(not(target_os = "linux"))]
-    let res = decode_jpeg_to_nv12_with_worker(jpeg, max_width, max_height, &mut scratch);
+    let res = decode_jpeg_to_nv12_with_worker(jpeg, max_width, max_height, &mut scratch, None);
     res.map(|(frame, _, _, _)| frame)
 }
 
@@ -79,6 +146,7 @@ fn decode_jpeg_to_nv12_with_worker(
     max_width: u32,
     max_height: u32,
     scratch: &mut Vec<u8>,
+    pool: Option<&Nv12BufferPool>,
 ) -> Result<(Nv12Frame, Duration, Duration, &'static str), String> {
     if jpeg.is_empty() {
         return Err("empty JPEG payload".to_string());
@@ -90,6 +158,7 @@ fn decode_jpeg_to_nv12_with_worker(
             max_width,
             max_height,
             scratch,
+            pool,
         ) {
             linux_turbojpeg::TurboJpegOutcome::Ok(frame, decode_dur, pack_dur) => {
                 return Ok((frame, decode_dur, pack_dur, "turbojpeg"));
@@ -98,7 +167,7 @@ fn decode_jpeg_to_nv12_with_worker(
             linux_turbojpeg::TurboJpegOutcome::FallbackToZune => {}
         }
     }
-    decode_jpeg_to_nv12_zune_with_scratch(jpeg, max_width, max_height, scratch)
+    decode_jpeg_to_nv12_zune_with_scratch(jpeg, max_width, max_height, scratch, pool)
         .map(|(frame, decode_dur, pack_dur)| (frame, decode_dur, pack_dur, "zune-jpeg"))
 }
 
@@ -108,14 +177,46 @@ fn decode_jpeg_to_nv12_with_worker(
     max_width: u32,
     max_height: u32,
     scratch: &mut Vec<u8>,
+    pool: Option<&Nv12BufferPool>,
 ) -> Result<(Nv12Frame, Duration, Duration, &'static str), String> {
-    decode_jpeg_to_nv12_zune_with_scratch(jpeg, max_width, max_height, scratch)
+    decode_jpeg_to_nv12_zune_with_scratch(jpeg, max_width, max_height, scratch, pool)
         .map(|(frame, decode_dur, pack_dur)| (frame, decode_dur, pack_dur, "zune-jpeg"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn decode_jpeg_to_nv12_for_test(
+    tj: &mut Option<turbojpeg::Decompressor>,
+    jpeg: &[u8],
+    max_width: u32,
+    max_height: u32,
+    scratch: &mut Vec<u8>,
+    pool: Option<&Nv12BufferPool>,
+) -> Result<(Nv12Frame, Duration, Duration, &'static str), String> {
+    decode_jpeg_to_nv12_with_worker(tj, jpeg, max_width, max_height, scratch, pool)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn pack_planar_yuv_to_nv12_for_test(
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    v_plane: &[u8],
+    uv_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    subsamp: turbojpeg::Subsamp,
+    pool: Option<&Nv12BufferPool>,
+) -> Result<Vec<u8>, String> {
+    linux_turbojpeg::pack_planar_yuv_to_nv12(
+        y_plane, y_stride, u_plane, v_plane, uv_stride, src_w, src_h, dst_w, dst_h, subsamp, pool,
+    )
 }
 
 #[cfg(target_os = "linux")]
 mod linux_turbojpeg {
-    use super::{constrain_nv12_dimensions, Nv12Frame};
+    use super::{checkout_nv12_buf, constrain_nv12_dimensions, Nv12BufferPool, Nv12Frame};
     use std::time::{Duration, Instant};
     use turbojpeg::{Colorspace, Decompressor, Subsamp, YuvImage};
 
@@ -131,6 +232,7 @@ mod linux_turbojpeg {
         max_width: u32,
         max_height: u32,
         scratch: &mut Vec<u8>,
+        pool: Option<&Nv12BufferPool>,
     ) -> TurboJpegOutcome {
         let decode_started = Instant::now();
         let header = match decompressor.read_header(jpeg) {
@@ -228,6 +330,7 @@ mod linux_turbojpeg {
             dst_w as usize,
             dst_h as usize,
             subsamp,
+            pool,
         ) {
             Ok(buf) => buf,
             Err(_) => return TurboJpegOutcome::FallbackToZune,
@@ -246,7 +349,7 @@ mod linux_turbojpeg {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn pack_planar_yuv_to_nv12(
+    pub(super) fn pack_planar_yuv_to_nv12(
         y_plane: &[u8],
         y_stride: usize,
         u_plane: &[u8],
@@ -257,14 +360,21 @@ mod linux_turbojpeg {
         dst_w: usize,
         dst_h: usize,
         subsamp: Subsamp,
+        pool: Option<&Nv12BufferPool>,
     ) -> Result<Vec<u8>, String> {
+        if !matches!(
+            subsamp,
+            Subsamp::Gray | Subsamp::Sub2x2 | Subsamp::Sub2x1 | Subsamp::None
+        ) {
+            return Err(format!("unsupported TurboJPEG subsampling: {subsamp:?}"));
+        }
         let y_out_len = dst_w
             .checked_mul(dst_h)
             .ok_or_else(|| "NV12 Y plane overflow".to_string())?;
         let uv_out_len = dst_w
             .checked_mul(dst_h / 2)
             .ok_or_else(|| "NV12 UV plane overflow".to_string())?;
-        let mut out = vec![0u8; y_out_len + uv_out_len];
+        let mut out = checkout_nv12_buf(pool, y_out_len + uv_out_len);
         let (dst_y, dst_uv) = out.split_at_mut(y_out_len);
 
         let direct_1to1 = dst_w <= src_w
@@ -293,16 +403,38 @@ mod linux_turbojpeg {
                     dst_uv.fill(0x80);
                 }
                 Subsamp::Sub2x2 => {
-                    // 4:2:0 planar -> interleaved NV12 UV.
+                    // 4:2:0 planar -> interleaved NV12 UV (8-pair chunks for tight vectorization).
                     for ((u_row, v_row), duv_row) in u_plane
                         .chunks_exact(uv_stride)
                         .take(half_h)
                         .zip(v_plane.chunks_exact(uv_stride).take(half_h))
                         .zip(dst_uv.chunks_exact_mut(dst_w))
                     {
-                        for (uv, (&u, &v)) in duv_row
+                        let mut u_chunks = u_row[..half_w].chunks_exact(8);
+                        let mut v_chunks = v_row[..half_w].chunks_exact(8);
+                        let mut d_chunks = duv_row[..dst_w].chunks_exact_mut(16);
+                        for ((uc, vc), dc) in (&mut u_chunks).zip(&mut v_chunks).zip(&mut d_chunks) {
+                            dc[0] = uc[0];
+                            dc[1] = vc[0];
+                            dc[2] = uc[1];
+                            dc[3] = vc[1];
+                            dc[4] = uc[2];
+                            dc[5] = vc[2];
+                            dc[6] = uc[3];
+                            dc[7] = vc[3];
+                            dc[8] = uc[4];
+                            dc[9] = vc[4];
+                            dc[10] = uc[5];
+                            dc[11] = vc[5];
+                            dc[12] = uc[6];
+                            dc[13] = vc[6];
+                            dc[14] = uc[7];
+                            dc[15] = vc[7];
+                        }
+                        for (uv, (&u, &v)) in d_chunks
+                            .into_remainder()
                             .chunks_exact_mut(2)
-                            .zip(u_row[..half_w].iter().zip(&v_row[..half_w]))
+                            .zip(u_chunks.remainder().iter().zip(v_chunks.remainder()))
                         {
                             uv[0] = u;
                             uv[1] = v;
@@ -310,7 +442,8 @@ mod linux_turbojpeg {
                     }
                 }
                 Subsamp::Sub2x1 => {
-                    // 4:2:2 planar (MS2109 native) -> average vertical pairs into NV12 UV.
+                    // 4:2:2 planar (MS2109 native) -> average vertical pairs into NV12 UV
+                    // using 8-pair chunks to eliminate per-pixel bounds checks.
                     for ((u_pair, v_pair), duv_row) in u_plane
                         .chunks_exact(uv_stride * 2)
                         .take(half_h)
@@ -319,11 +452,30 @@ mod linux_turbojpeg {
                     {
                         let (u0, u1) = u_pair.split_at(uv_stride);
                         let (v0, v1) = v_pair.split_at(uv_stride);
-                        for (((uv, (&ua, &ub)), &va), &vb) in duv_row
+                        let mut u0_chunks = u0[..half_w].chunks_exact(8);
+                        let mut u1_chunks = u1[..half_w].chunks_exact(8);
+                        let mut v0_chunks = v0[..half_w].chunks_exact(8);
+                        let mut v1_chunks = v1[..half_w].chunks_exact(8);
+                        let mut d_chunks = duv_row[..dst_w].chunks_exact_mut(16);
+                        for ((((u0c, u1c), v0c), v1c), dc) in (&mut u0_chunks)
+                            .zip(&mut u1_chunks)
+                            .zip(&mut v0_chunks)
+                            .zip(&mut v1_chunks)
+                            .zip(&mut d_chunks)
+                        {
+                            for i in 0..8 {
+                                dc[i * 2] =
+                                    ((u16::from(u0c[i]) + u16::from(u1c[i]) + 1) >> 1) as u8;
+                                dc[i * 2 + 1] =
+                                    ((u16::from(v0c[i]) + u16::from(v1c[i]) + 1) >> 1) as u8;
+                            }
+                        }
+                        for (((uv, (&ua, &ub)), &va), &vb) in d_chunks
+                            .into_remainder()
                             .chunks_exact_mut(2)
-                            .zip(u0[..half_w].iter().zip(&u1[..half_w]))
-                            .zip(&v0[..half_w])
-                            .zip(&v1[..half_w])
+                            .zip(u0_chunks.remainder().iter().zip(u1_chunks.remainder()))
+                            .zip(v0_chunks.remainder())
+                            .zip(v1_chunks.remainder())
                         {
                             uv[0] = ((u16::from(ua) + u16::from(ub) + 1) >> 1) as u8;
                             uv[1] = ((u16::from(va) + u16::from(vb) + 1) >> 1) as u8;
@@ -464,6 +616,7 @@ fn decode_jpeg_to_nv12_zune_with_scratch(
     max_width: u32,
     max_height: u32,
     scratch: &mut Vec<u8>,
+    pool: Option<&Nv12BufferPool>,
 ) -> Result<(Nv12Frame, Duration, Duration), String> {
     if jpeg.is_empty() {
         return Err("empty JPEG payload".to_string());
@@ -505,15 +658,30 @@ fn decode_jpeg_to_nv12_zune_with_scratch(
 
     let pack_started = Instant::now();
     let data = match actual_out {
-        ColorSpace::YCbCr => {
-            pack_ycbcr_interleaved_to_nv12(pixels, src_w as usize, src_h as usize, dst_w as usize, dst_h as usize)?
-        }
-        ColorSpace::Luma => {
-            pack_luma_to_nv12(pixels, src_w as usize, src_h as usize, dst_w as usize, dst_h as usize)?
-        }
-        ColorSpace::RGB => {
-            pack_rgb_to_nv12(pixels, src_w as usize, src_h as usize, dst_w as usize, dst_h as usize)?
-        }
+        ColorSpace::YCbCr => pack_ycbcr_interleaved_to_nv12(
+            pixels,
+            src_w as usize,
+            src_h as usize,
+            dst_w as usize,
+            dst_h as usize,
+            pool,
+        )?,
+        ColorSpace::Luma => pack_luma_to_nv12(
+            pixels,
+            src_w as usize,
+            src_h as usize,
+            dst_w as usize,
+            dst_h as usize,
+            pool,
+        )?,
+        ColorSpace::RGB => pack_rgb_to_nv12(
+            pixels,
+            src_w as usize,
+            src_h as usize,
+            dst_w as usize,
+            dst_h as usize,
+            pool,
+        )?,
         other => {
             return Err(format!("unsupported zune-jpeg output colorspace: {other:?}"));
         }
@@ -560,10 +728,10 @@ pub(super) fn select_native_au_duration(
     prev_au_elapsed.map(|prev| prev.min(in_flight_dur))
 }
 
-fn alloc_nv12(dst_w: usize, dst_h: usize) -> (Vec<u8>, usize) {
+fn alloc_nv12(pool: Option<&Nv12BufferPool>, dst_w: usize, dst_h: usize) -> (Vec<u8>, usize) {
     let y_len = dst_w * dst_h;
     let total = y_len + dst_w * (dst_h / 2);
-    (vec![0u8; total], y_len)
+    (checkout_nv12_buf(pool, total), y_len)
 }
 
 fn pack_ycbcr_interleaved_to_nv12(
@@ -572,6 +740,7 @@ fn pack_ycbcr_interleaved_to_nv12(
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
+    pool: Option<&Nv12BufferPool>,
 ) -> Result<Vec<u8>, String> {
     let expected = src_w.saturating_mul(src_h).saturating_mul(3);
     if src.len() < expected {
@@ -581,7 +750,7 @@ fn pack_ycbcr_interleaved_to_nv12(
             expected
         ));
     }
-    let (mut out, y_len) = alloc_nv12(dst_w, dst_h);
+    let (mut out, y_len) = alloc_nv12(pool, dst_w, dst_h);
     let (y_plane, uv_plane) = out.split_at_mut(y_len);
     let row_stride = src_w * 3;
 
@@ -679,6 +848,7 @@ fn pack_luma_to_nv12(
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
+    pool: Option<&Nv12BufferPool>,
 ) -> Result<Vec<u8>, String> {
     let expected = src_w.saturating_mul(src_h);
     if src.len() < expected {
@@ -688,7 +858,7 @@ fn pack_luma_to_nv12(
             expected
         ));
     }
-    let (mut out, y_len) = alloc_nv12(dst_w, dst_h);
+    let (mut out, y_len) = alloc_nv12(pool, dst_w, dst_h);
     let (y_plane, uv_plane) = out.split_at_mut(y_len);
     if dst_w <= src_w && dst_h <= src_h && (src_w & !1) == dst_w && (src_h & !1) == dst_h {
         for y in 0..dst_h {
@@ -727,6 +897,7 @@ fn pack_rgb_to_nv12(
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
+    pool: Option<&Nv12BufferPool>,
 ) -> Result<Vec<u8>, String> {
     let expected = src_w.saturating_mul(src_h).saturating_mul(3);
     if src.len() < expected {
@@ -736,7 +907,7 @@ fn pack_rgb_to_nv12(
             expected
         ));
     }
-    let (mut out, y_len) = alloc_nv12(dst_w, dst_h);
+    let (mut out, y_len) = alloc_nv12(pool, dst_w, dst_h);
     let (y_plane, uv_plane) = out.split_at_mut(y_len);
     let row_stride = src_w * 3;
     let x_map: Vec<usize> = (0..dst_w)
@@ -1719,7 +1890,7 @@ mod linux_v4l2 {
         pub fn spawn(device_path: &str, plan: &EncoderPlan) -> Result<Self, String> {
             let active_guard = ActiveHwH264SessionGuard::acquire();
             let path = PathBuf::from(device_path);
-            let gop = (plan.fps.max(1) * 2).clamp(2, 30) as u32;
+            let gop = native_v4l2m2m_gop(plan.fps);
             let max_bitrate_kbps = plan.max_bitrate_kbps;
             let stop_flag = Arc::new(AtomicBool::new(false));
             let force_idr_pending = Arc::new(AtomicBool::new(false));
@@ -1730,6 +1901,9 @@ mod linux_v4l2 {
             let initial_session = M2mSession::open_verified(&path, gop, max_bitrate_kbps)?;
 
             let decode_workers = plan.threads.unwrap_or(DEFAULT_DECODE_WORKERS).clamp(1, 4);
+            let buffer_pool = Arc::new(Nv12BufferPool::new(
+                decode_workers + DEFAULT_NV12_POOL_EXTRA_BUFFERS,
+            ));
             // Bounded queues matched to worker concurrency keep memory tight and prevent burst backlog.
             let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(decode_workers);
             let shared_job_rx = Arc::new(std::sync::Mutex::new(job_rx));
@@ -1739,6 +1913,7 @@ mod linux_v4l2 {
                 let rx_ref = Arc::clone(&shared_job_rx);
                 let d_tx = decoded_tx.clone();
                 let stop = Arc::clone(&stop_flag);
+                let pool = Arc::clone(&buffer_pool);
                 let h = std::thread::Builder::new()
                     .name(format!("kvm-jpeg-dec-{idx}"))
                     .spawn(move || {
@@ -1764,20 +1939,21 @@ mod linux_v4l2 {
                                     job.max_width,
                                     job.max_height,
                                     &mut scratch,
+                                    Some(&pool),
                                 ) {
                                     Ok((frame, d, p, dec)) => (Ok(frame), d, p, dec),
                                     Err(e) => (Err(e), Duration::ZERO, Duration::ZERO, "error"),
                                 };
-                            if d_tx
-                                .send(DecodedJob {
-                                    seq: job.seq,
-                                    decoder,
-                                    decode_dur,
-                                    pack_dur,
-                                    result,
-                                })
-                                .is_err()
-                            {
+                            if let Err(send_err) = d_tx.send(DecodedJob {
+                                seq: job.seq,
+                                decoder,
+                                decode_dur,
+                                pack_dur,
+                                result,
+                            }) {
+                                if let Ok(frame) = send_err.0.result {
+                                    pool.recycle(frame.data);
+                                }
                                 break;
                             }
                         }
@@ -1789,6 +1965,7 @@ mod linux_v4l2 {
 
             let stop_enc = Arc::clone(&stop_flag);
             let force_idr_enc = Arc::clone(&force_idr_pending);
+            let pool_enc = Arc::clone(&buffer_pool);
             let enc_handle = std::thread::Builder::new()
                 .name("kvm-v4l2m2m-enc".to_string())
                 .spawn(move || {
@@ -1799,6 +1976,7 @@ mod linux_v4l2 {
                         decode_workers,
                         initial_session,
                         decoded_rx,
+                        pool_enc,
                         out_tx,
                         stop_enc,
                         force_idr_enc,
@@ -1956,6 +2134,7 @@ mod linux_v4l2 {
         decode_workers: usize,
         mut session: M2mSession,
         decoded_rx: std::sync::mpsc::Receiver<DecodedJob>,
+        buffer_pool: Arc<Nv12BufferPool>,
         out_tx: mpsc::Sender<EncoderOutputEvent>,
         stop: Arc<AtomicBool>,
         force_idr: Arc<AtomicBool>,
@@ -2142,7 +2321,9 @@ mod linux_v4l2 {
                 let (res, decode_dur, pack_dur, decoder) = reorder.remove(&expected_seq).unwrap();
                 let frame = res.unwrap();
                 let queued_at = Instant::now();
-                if let Err(err) = session.queue_output(out_idx, &frame) {
+                let queue_res = session.queue_output(out_idx, &frame);
+                buffer_pool.recycle(frame.data);
+                if let Err(err) = queue_res {
                     let _ = out_tx.blocking_send(EncoderOutputEvent::Failed(err));
                     return;
                 }
@@ -2160,6 +2341,16 @@ mod linux_v4l2 {
                     let _ = out_tx.blocking_send(EncoderOutputEvent::Failed(err));
                     break;
                 }
+            }
+        }
+        for (_, (res, _, _, _)) in reorder {
+            if let Ok(frame) = res {
+                buffer_pool.recycle(frame.data);
+            }
+        }
+        while let Ok(msg) = decoded_rx.try_recv() {
+            if let Ok(frame) = msg.result {
+                buffer_pool.recycle(frame.data);
             }
         }
     }

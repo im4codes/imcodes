@@ -16951,3 +16951,185 @@ fn turbojpeg_planar_yuv_to_nv12_formats_alignment_downscale_and_errors() {
     assert!(decode_jpeg_to_nv12(&valid[..valid.len() / 2], 1920, 1080).is_err());
 }
 
+#[test]
+fn nv12_buffer_pool_reuses_exact_allocation_handles_resize_and_caps_size() {
+    use super::v4l2_m2m::Nv12BufferPool;
+
+    let pool = Nv12BufferPool::new(2);
+    let len_1080 = 1920 * 1080 * 3 / 2;
+    let len_720 = 1280 * 720 * 3 / 2;
+
+    // Steady-state same-size checkout/recycle reuses exact allocation pointer with zero reallocation.
+    let mut b1 = pool.checkout(len_1080);
+    let ptr1 = b1.as_ptr();
+    b1.fill(0xAA);
+    pool.recycle(b1);
+    assert_eq!(pool.len(), 1);
+    let b2 = pool.checkout(len_1080);
+    assert_eq!(b2.len(), len_1080);
+    assert_eq!(b2.as_ptr(), ptr1, "same-size recycle must reuse exact buffer allocation");
+    pool.recycle(b2);
+
+    // Resolution switch 1080p -> 720p -> 1080p reuses capacity without panic or realloc.
+    let b_720 = pool.checkout(len_720);
+    assert_eq!(b_720.len(), len_720);
+    assert_eq!(b_720.as_ptr(), ptr1);
+    pool.recycle(b_720);
+    let b_1080_again = pool.checkout(len_1080);
+    assert_eq!(b_1080_again.len(), len_1080);
+    assert_eq!(b_1080_again.as_ptr(), ptr1);
+    pool.recycle(b_1080_again);
+
+    // Pool cap limits retained buffer count.
+    let a = pool.checkout(len_720);
+    let b = pool.checkout(len_720);
+    let c = pool.checkout(len_720);
+    pool.recycle(a);
+    pool.recycle(b);
+    pool.recycle(c);
+    assert_eq!(pool.len(), 2);
+
+    // Oversized outlier buffer (> 16 MiB) must not be pinned in the pool.
+    let pool_empty = Nv12BufferPool::new(2);
+    let huge = vec![0u8; 17 * 1024 * 1024];
+    pool_empty.recycle(huge);
+    assert_eq!(pool_empty.len(), 0);
+}
+
+#[test]
+fn overload_monitor_steps_30_to_20_to_15_smoothly_and_native_gop_scales_to_60() {
+    use super::encoder::OverloadMonitor;
+    use super::v4l2_m2m::native_v4l2m2m_gop;
+
+    assert_eq!(OverloadMonitor::step_down_fps(30), Some(20));
+    assert_eq!(OverloadMonitor::step_down_fps(25), Some(20));
+    assert_eq!(OverloadMonitor::step_down_fps(20), Some(15));
+    assert_eq!(OverloadMonitor::step_down_fps(15), Some(7));
+    assert_eq!(OverloadMonitor::step_up_fps(15, 30), Some(20));
+    assert_eq!(OverloadMonitor::step_up_fps(20, 30), Some(25));
+    assert_eq!(OverloadMonitor::step_up_fps(25, 30), Some(30));
+    assert_eq!(OverloadMonitor::step_up_fps(30, 30), None);
+
+    assert_eq!(native_v4l2m2m_gop(15), 30);
+    assert_eq!(native_v4l2m2m_gop(30), 60);
+    assert_eq!(native_v4l2m2m_gop(1), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn turbojpeg_chunked_uv_pack_matches_scalar_reference_and_overwrites_poisoned_pool_buffer() {
+    use super::v4l2_m2m::{decode_jpeg_to_nv12, Nv12BufferPool};
+    use turbojpeg::{Compressor, Image, PixelFormat, Subsamp};
+
+    // Build an odd/non-8-multiple gradient test image for Sub2x1 and Sub2x2 and verify
+    // decoding through a poisoned recycled Nv12BufferPool buffer overwrites every byte identically.
+    for (src_w, src_h) in [(19usize, 15usize), (62, 34), (1366, 768)] {
+        let mut pixels = vec![0u8; src_w * src_h * 3];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let off = (y * src_w + x) * 3;
+                pixels[off] = ((x * 13 + y * 7) % 256) as u8;
+                pixels[off + 1] = ((x * 5 + y * 17) % 256) as u8;
+                pixels[off + 2] = ((x * 11 + y * 3) % 256) as u8;
+            }
+        }
+        let img = Image {
+            pixels: pixels.as_slice(),
+            width: src_w,
+            pitch: src_w * 3,
+            height: src_h,
+            format: PixelFormat::RGB,
+        };
+        for subsamp in [Subsamp::Sub2x1, Subsamp::Sub2x2] {
+            let mut comp = Compressor::new().unwrap();
+            comp.set_quality(90).unwrap();
+            comp.set_subsamp(subsamp).unwrap();
+            let jpeg = comp.compress_to_vec(img).unwrap();
+
+            let unpooled = decode_jpeg_to_nv12(&jpeg, 1920, 1080).unwrap();
+            let pool = Nv12BufferPool::new(1);
+            let poison = vec![0xAAu8; unpooled.data.len()];
+            let poison_ptr = poison.as_ptr();
+            pool.recycle(poison);
+
+            let mut scratch = Vec::new();
+            let mut tj = turbojpeg::Decompressor::new().ok();
+            let (pooled, _, _, dec) = super::v4l2_m2m::decode_jpeg_to_nv12_for_test(
+                &mut tj,
+                &jpeg,
+                1920,
+                1080,
+                &mut scratch,
+                Some(&pool),
+            )
+            .unwrap();
+            assert_eq!(dec, "turbojpeg");
+            assert_eq!(pooled.data.as_ptr(), poison_ptr);
+            assert_eq!(pooled.width, unpooled.width);
+            assert_eq!(pooled.height, unpooled.height);
+            assert_eq!(pooled.data, unpooled.data);
+        }
+    }
+
+    // Direct bit-exact comparison of chunked Sub2x1 / Sub2x2 packing against scalar reference
+    // across odd/non-8-multiple half_w (9, 31, 683) and padded strides.
+    for (src_w, src_h) in [(19usize, 15usize), (62, 34), (1366, 768)] {
+        let dst_w = src_w & !1;
+        let dst_h = src_h & !1;
+        let half_w = dst_w / 2;
+        let half_h = dst_h / 2;
+        let y_stride = src_w + 3;
+        let uv_stride = src_w.div_ceil(2) + 2;
+        let y_plane: Vec<u8> = (0..(y_stride * src_h)).map(|i| (i * 29 + 7) as u8).collect();
+        for subsamp in [Subsamp::Sub2x1, Subsamp::Sub2x2] {
+            let uv_h = if subsamp == Subsamp::Sub2x1 { src_h } else { src_h.div_ceil(2) };
+            let u_plane: Vec<u8> = (0..(uv_stride * uv_h)).map(|i| (i * 17 + 3) as u8).collect();
+            let v_plane: Vec<u8> = (0..(uv_stride * uv_h)).map(|i| (i * 31 + 11) as u8).collect();
+
+            let mut expected = vec![0u8; dst_w * dst_h + dst_w * half_h];
+            for y in 0..dst_h {
+                expected[y * dst_w..(y + 1) * dst_w]
+                    .copy_from_slice(&y_plane[y * y_stride..y * y_stride + dst_w]);
+            }
+            let uv_off = dst_w * dst_h;
+            for cy in 0..half_h {
+                for cx in 0..half_w {
+                    let (u, v) = if subsamp == Subsamp::Sub2x2 {
+                        (u_plane[cy * uv_stride + cx], v_plane[cy * uv_stride + cx])
+                    } else {
+                        let u0 = u16::from(u_plane[(cy * 2) * uv_stride + cx]);
+                        let u1 = u16::from(u_plane[(cy * 2 + 1) * uv_stride + cx]);
+                        let v0 = u16::from(v_plane[(cy * 2) * uv_stride + cx]);
+                        let v1 = u16::from(v_plane[(cy * 2 + 1) * uv_stride + cx]);
+                        (((u0 + u1 + 1) >> 1) as u8, ((v0 + v1 + 1) >> 1) as u8)
+                    };
+                    expected[uv_off + cy * dst_w + cx * 2] = u;
+                    expected[uv_off + cy * dst_w + cx * 2 + 1] = v;
+                }
+            }
+
+            let pool = Nv12BufferPool::new(1);
+            let poison = vec![0x55u8; expected.len()];
+            let poison_ptr = poison.as_ptr();
+            pool.recycle(poison);
+
+            let got = super::v4l2_m2m::pack_planar_yuv_to_nv12_for_test(
+                &y_plane,
+                y_stride,
+                &u_plane,
+                &v_plane,
+                uv_stride,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                subsamp,
+                Some(&pool),
+            )
+            .unwrap();
+            assert_eq!(got.as_ptr(), poison_ptr);
+            assert_eq!(got, expected, "bit-exact mismatch for {src_w}x{src_h} {subsamp:?}");
+        }
+    }
+}
+
