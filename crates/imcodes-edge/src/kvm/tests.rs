@@ -16823,3 +16823,131 @@ fn native_v4l2m2m_decode_workers_and_overload_step_up_hysteresis_and_non_backlog
     assert_eq!(mon.current_fps(), 15);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn turbojpeg_planar_yuv_to_nv12_formats_alignment_downscale_and_errors() {
+    use super::v4l2_m2m::decode_jpeg_to_nv12;
+    use turbojpeg::{Compressor, Image, PixelFormat, Subsamp};
+
+    let encode_split_rgb = |w: usize, h: usize, subsamp: Subsamp| -> Vec<u8> {
+        let mut pixels = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 3;
+                // Top half pure red (high Cr, low Cb), bottom half pure blue (high Cb, low Cr).
+                if y < h / 2 {
+                    pixels[off] = 255;
+                    pixels[off + 1] = 0;
+                    pixels[off + 2] = 0;
+                } else {
+                    pixels[off] = 0;
+                    pixels[off + 1] = 0;
+                    pixels[off + 2] = 255;
+                }
+            }
+        }
+        let img = Image {
+            pixels: pixels.as_slice(),
+            width: w,
+            pitch: w * 3,
+            height: h,
+            format: PixelFormat::RGB,
+        };
+        let mut comp = Compressor::new().unwrap();
+        comp.set_quality(95).unwrap();
+        comp.set_subsamp(subsamp).unwrap();
+        comp.compress_to_vec(img).unwrap()
+    };
+
+    let encode_gray = |w: usize, h: usize| -> Vec<u8> {
+        let mut pixels = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                pixels[y * w + x] = if y < h / 2 { 200 } else { 40 };
+            }
+        }
+        let img = Image {
+            pixels: pixels.as_slice(),
+            width: w,
+            pitch: w,
+            height: h,
+            format: PixelFormat::GRAY,
+        };
+        let mut comp = Compressor::new().unwrap();
+        comp.set_quality(95).unwrap();
+        comp.set_subsamp(Subsamp::Gray).unwrap();
+        comp.compress_to_vec(img).unwrap()
+    };
+
+    let assert_split_chroma = |frame: &super::v4l2_m2m::Nv12Frame, label: &str| {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        assert_eq!(frame.data.len(), w * h + w * (h / 2), "{label}: bad NV12 size");
+        let uv_off = w * h;
+        // Sample safely at top/bottom edges away from the horizontal color seam.
+        let top_cy = 0;
+        let bot_cy = (h / 2).saturating_sub(1);
+        let sample_cx = (w / 4).max(1).min((w / 2).saturating_sub(1));
+        let top_idx = uv_off + top_cy * w + sample_cx * 2;
+        let (top_cb, top_cr) = (frame.data[top_idx], frame.data[top_idx + 1]);
+        assert!(
+            top_cr > 190 && top_cb < 110,
+            "{label}: expected red top half (low Cb, high Cr), got Cb={top_cb} Cr={top_cr}"
+        );
+        // Only check bottom chroma when height is large enough to have distinct bottom row.
+        if bot_cy > top_cy + 1 {
+            let bot_idx = uv_off + bot_cy * w + sample_cx * 2;
+            let (bot_cb, bot_cr) = (frame.data[bot_idx], frame.data[bot_idx + 1]);
+            assert!(
+                bot_cb > 190 && bot_cr < 110,
+                "{label}: expected blue bottom half (high Cb, low Cr), got Cb={bot_cb} Cr={bot_cr}"
+            );
+        }
+    };
+
+    // 1. All color subsamplings across odd, non-4-aligned, and 1366x768 dimensions.
+    for (src_w, src_h, exp_w, exp_h) in [
+        (19usize, 15usize, 18u32, 14u32),
+        (62, 34, 62, 34),
+        (1366, 768, 1366, 768),
+    ] {
+        for subsamp in [Subsamp::Sub2x1, Subsamp::Sub2x2, Subsamp::None] {
+            let jpeg = encode_split_rgb(src_w, src_h, subsamp);
+            let frame = decode_jpeg_to_nv12(&jpeg, 1920, 1080).unwrap();
+            assert_eq!((frame.width, frame.height), (exp_w, exp_h));
+            assert_split_chroma(&frame, &format!("{src_w}x{src_h} {subsamp:?}"));
+        }
+
+        let gray_jpeg = encode_gray(src_w, src_h);
+        let gray_frame = decode_jpeg_to_nv12(&gray_jpeg, 1920, 1080).unwrap();
+        assert_eq!((gray_frame.width, gray_frame.height), (exp_w, exp_h));
+        let y_len = (exp_w as usize) * (exp_h as usize);
+        assert_eq!(gray_frame.data.len(), y_len + y_len / 2);
+        assert!(gray_frame.data[0] > 180, "expected bright gray top row");
+        assert!(gray_frame.data[y_len - 1] < 60, "expected dark gray bottom row");
+        assert!(
+            gray_frame.data[y_len..].iter().all(|&v| v == 0x80),
+            "gray NV12 UV plane must be neutral 0x80"
+        );
+    }
+
+    // 2. Downscale 320x240 -> 160x120 across all 4 formats.
+    for subsamp in [Subsamp::Sub2x1, Subsamp::Sub2x2, Subsamp::None] {
+        let jpeg = encode_split_rgb(320, 240, subsamp);
+        let frame = decode_jpeg_to_nv12(&jpeg, 160, 120).unwrap();
+        assert_eq!((frame.width, frame.height), (160, 120));
+        assert_split_chroma(&frame, &format!("downscale {subsamp:?}"));
+    }
+    let gray_ds = decode_jpeg_to_nv12(&encode_gray(320, 240), 160, 120).unwrap();
+    assert_eq!((gray_ds.width, gray_ds.height), (160, 120));
+    assert_eq!(gray_ds.data.len(), 160 * 120 + 160 * 60);
+    assert!(gray_ds.data[0] > 180 && gray_ds.data[160 * 120 - 1] < 60);
+    assert!(gray_ds.data[160 * 120..].iter().all(|&v| v == 0x80));
+
+    // 3. Empty, corrupted, and truncated JPEGs return Err without panicking.
+    assert!(decode_jpeg_to_nv12(&[], 1920, 1080).is_err());
+    assert!(decode_jpeg_to_nv12(b"not-a-jpeg-at-all", 1920, 1080).is_err());
+    let valid = encode_split_rgb(64, 48, Subsamp::Sub2x1);
+    assert!(decode_jpeg_to_nv12(&valid[..valid.len() / 2], 1920, 1080).is_err());
+}
+
