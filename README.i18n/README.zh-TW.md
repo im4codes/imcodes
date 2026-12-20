@@ -98,10 +98,23 @@ IM.codes 將 AI Agent、遠端電腦與團隊文件統一至同一座即時工�
 
 將約 $15 的 **AIKVMbox**（參考硬體：二手 Amlogic S805 + MS2109 HDMI 擷取卡）變為由 `imcodes-edge` 管理的 BIOS 級 AI 與人工 IP-KVM 節點（**Powered by IM.codes**）。獨立展示倉庫：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
 
-- **原生 V4L2 擷取與 H.264 硬編：** `V4L2 M2M` H.264 硬編（1920×1080）及 MJPEG 自動回退與退避恢復，經 WebRTC P2P/TURN 或加密 WS 中繼傳輸（`crates/imcodes-edge/src/kvm/`）。
-- **USB OTG HID、虛擬媒體 (MSD) 與 ATX：** 支援 USB OTG HID / CH9329 鍵鼠、映像上傳或遠端 URL 拉取掛載，以及 `/dev/gpiochipN` ATX 電源控制（自動識別 One-KVM SQLite）。
-- **免驅使用者態橋接：** `crates/imcodes-aikvm-bridge/` 透過 Windows CDC-ACM 序列埠為 AI 提供 `ui_tree` 與繞過輸入法的 `type_text`。
-- **多後端相容與區域網路設定：** 相容 One-KVM v2、PiKVM（`kvmd`）、NanoKVM 與 JetKVM 介面卡，附 `scripts/aikvm-lan-provision.mjs`。
+- **WebRTC P2P/TURN 與最高 60Hz 擷取：** 宣告 `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1`，零 HTTP/WS 視訊或鍵鼠中轉，複用標準畫質選單、幀率偏好與 `relayBitrateCapBps` 中轉頻寬控流（附 MJPEG 自動回退與退避恢復）。擷取卡原生支援最高 **60Hz**（`1080p`/`720p`）：直連不設人為幀率上限，中轉按頻寬控流。
+- **USB OTG HID、虛擬媒體 (MSD) 與 ATX：** 支援 USB OTG HID / CH9329 鍵鼠、映像上傳或遠端 URL 拉取掛載，原生 `/dev/gpiochipN` ATX 電源控制並自動相容讀取既有 One-KVM SQLite 設定，支援 **7 級硬體序號自動命名綁定**以區分多台 `AIKVMbox`。
+- **免驅 AI 序列橋與跨系統鍵位：** `crates/imcodes-aikvm-bridge/` 透過 Windows CDC-ACM 序列埠提供 UI 樹擷取與繞過中文輸入法的 `OP_TYPE_TEXT`（無橋接自動回退 USB HID），並支援被控機系統自動偵測 / 手動按機記憶及 `macOS ↔ Windows/macOS/Linux` 鍵位對齊。
+- **維運與主控台體驗：** 終端跳過首次設密精靈直接進 root Shell（唯讀識別 Armbian 鉤子），固定單行狀態列不擠佔畫面高度；相容 One-KVM v2、PiKVM（`kvmd`）、NanoKVM 與 JetKVM 介面卡，附 `scripts/aikvm-lan-provision.mjs`。
+
+### 實測管線基準（真實 `AIKVMbox` 硬體）
+
+靜態 musl ARMv7 單檔（**7.5 MB**，零系統 `.so` 依賴；未引入 `libyuv`），`1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M 硬編 H.264：
+
+| 指標 | 優化前（`zune-jpeg`） | 優化後（`libjpeg-turbo` NEON） |
+|---|---:|---:|
+| `decode_ms`（1080p 單核） | 206–421 ms | **49.0–67.4 ms**（快約 4.5×；4 核並行約 12–17 ms/幀） |
+| `pack_ms`（YUV→NV12） | 32.6–79.0 ms | **16.3–23.8 ms** |
+| `hw_ms`（Meson V4L2 M2M 硬編） | — | **19.0–21.4 ms** |
+| 降幀 / CPU / 記憶體 | — | **0 降幀** · 約 15.5% CPU（61.9%/400%）· 活躍 **39.8 MB**（待機 **7.5 MB**） |
+
+*說明：擷取卡原生支援最高 **60Hz**（`1080p`/`720p`）；直連不設人為幀率上限，TURN 中轉按頻寬控流（`relayBitrateCapBps`）。*
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M 控制畫面" /></a>

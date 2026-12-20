@@ -98,10 +98,23 @@ Apple Watch에서는 세션 빠른 확인, 읽지 않음 개수, 푸시 알림, 
 
 약 $15 **AIKVMbox**(레퍼런스 하드웨어: 중고 Amlogic S805 + MS2109 HDMI 캡처 동글)를 `imcodes-edge`가 관리하는 BIOS 수준 AI·사람 IP-KVM 노드로 전환하세요(**Powered by IM.codes**). 저장소: [im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk).
 
-- **네이티브 V4L2 캡처 & H.264 인코딩:** `V4L2 M2M` H.264(1920×1080) 및 백오프 복구 기반 MJPEG 자동 폴백을 WebRTC P2P/TURN 또는 암호화 WS 릴레이로 전송(`crates/imcodes-edge/src/kvm/`).
-- **USB OTG HID, 가상 미디어(MSD) & ATX:** USB OTG HID / CH9329 키보드·마우스, 이미지 업로드/원격 URL 마운트, One-KVM SQLite 자동 감지 지원 `/dev/gpiochipN` ATX 전원 제어.
-- **드라이버리스 사용자 공간 브리지:** `crates/imcodes-aikvm-bridge/`가 Windows CDC-ACM 시리얼로 `ui_tree` 및 IME 우회 `type_text` 제공.
-- **멀티 백엔드 & LAN 프로비저닝:** One-KVM v2, PiKVM(`kvmd`), NanoKVM, JetKVM 호환 및 `scripts/aikvm-lan-provision.mjs` 지원.
+- **WebRTC P2P/TURN 및 최대 60Hz 캡처:** `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1`을 선언하고 HTTP/WS 영상·입력 릴레이 없이 표준 화질 메뉴·FPS 설정·`relayBitrateCapBps` 대역폭 제어를 재사용합니다(MJPEG 자동 폴백 포함). 캡처 카드는 최대 **60Hz**(`1080p`/`720p`) 네이티브 지원(직결 P2P는 인위적 FPS 제한 없음, 릴레이는 대역폭 제어).
+- **USB OTG HID, 가상 미디어(MSD) & ATX:** USB OTG HID / CH9329 키보드·마우스, 이미지 업로드/원격 URL 마운트, 네이티브 `/dev/gpiochipN` ATX 전원 제어 + 기존 One-KVM SQLite 자동 호환, **7단계 하드웨어 시리얼 자동 명명**으로 여러 `AIKVMbox` 구분.
+- **드라이버리스 AI 브리지 & 크로스 OS 키맵:** `crates/imcodes-aikvm-bridge/`가 Windows CDC-ACM 시리얼로 UI 트리 수집과 IME 우회 `OP_TYPE_TEXT`를 제공(미연결 시 USB HID 자동 폴백), OS 자동 감지/기기별 저장으로 `macOS ↔ Windows/macOS/Linux` 키맵 정렬.
+- **운영 & 콘솔 개선:** 첫 부팅 비밀번호 마법사를 건너뛰고 바로 root 셸로 진입(Armbian 훅 읽기 전용 감지), 영상 높이를 유지하는 고정 1줄 상태바, One-KVM v2 / PiKVM(`kvmd`) / NanoKVM / JetKVM 호환 및 `scripts/aikvm-lan-provision.mjs`.
+
+### 실측 파이프라인 벤치마크 (실기 `AIKVMbox`)
+
+정적 musl ARMv7 단일 바이너리(**7.5 MB**, 시스템 `.so` 의존성 0, `libyuv` 미사용), `1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264:
+
+| 지표 | 개선 전 (`zune-jpeg`) | 개선 후 (`libjpeg-turbo` NEON) |
+|---|---:|---:|
+| `decode_ms` (1080p 1코어) | 206–421 ms | **49.0–67.4 ms** (약 4.5×; 4코어 병렬 약 12–17 ms/프레임) |
+| `pack_ms` (YUV→NV12) | 32.6–79.0 ms | **16.3–23.8 ms** |
+| `hw_ms` (Meson V4L2 M2M) | — | **19.0–21.4 ms** |
+| 드롭 / CPU / 메모리 | — | **0 드롭** · 약 15.5% CPU (61.9%/400%) · 활성 **39.8 MB** (대기 **7.5 MB**) |
+
+*참고: 캡처 카드는 최대 **60Hz**(`1080p`/`720p`)를 네이티브 지원하며, 직결 P2P는 인위적 FPS 제한 없이 TURN 릴레이는 대역폭 제어(`relayBitrateCapBps`)를 적용합니다.*
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M 제어 화면" /></a>

@@ -98,10 +98,23 @@ Turn Linux, Windows, and macOS computers behind NAT into AI-operated nodes and h
 
 Turn a ~$15 **AIKVMbox** (DIY reference hardware: secondhand Amlogic S805 + MS2109 HDMI capture dongle) into a BIOS-level AI & human IP-KVM node managed by `imcodes-edge` — **Powered by IM.codes**. Showcase repositories: [im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk).
 
-- **Native V4L2 Capture & H.264 HW Encode:** `V4L2 M2M` H.264 encoding (1920×1080) with automatic MJPEG fallback and backoff recovery, streamed over WebRTC P2P/TURN or encrypted WS relay (`crates/imcodes-edge/src/kvm/`).
-- **USB OTG HID, Virtual Media (MSD) & ATX:** USB OTG HID / CH9329 keyboard & mouse, image upload or remote URL pull/mount for BIOS-level OS installs, and `/dev/gpiochipN` ATX power control with One-KVM SQLite auto-detection.
-- **Driverless User-Space Bridge:** `crates/imcodes-aikvm-bridge/` speaks Windows CDC-ACM serial to expose `ui_tree` and IME-bypassing `type_text` for AI agents.
-- **Multi-Backend & LAN Provisioning:** Compatible with One-KVM v2, PiKVM (`kvmd`), NanoKVM, and JetKVM adapters, plus `scripts/aikvm-lan-provision.mjs` for rapid LAN setup.
+- **WebRTC P2P/TURN & Up to 60Hz Capture:** Declares `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1` with zero HTTP/WS video or input relay, reusing standard quality menus, FPS preferences, and `relayBitrateCapBps` throttling (with automatic MJPEG fallback and backoff recovery). Capture card natively supports up to **60Hz** (`1080p`/`720p`): no artificial FPS cap on direct P2P; TURN relay adapts via bandwidth capping.
+- **USB OTG HID, Virtual Media (MSD) & ATX:** USB OTG HID / CH9329 keyboard & mouse, image upload or remote URL pull/mount for BIOS-level OS installs, native `/dev/gpiochipN` ATX power control with automatic One-KVM SQLite config compatibility, and **7-tier hardware serial auto-naming** to distinguish multiple `AIKVMbox` units.
+- **Driverless AI Bridge & Cross-OS Keymap:** `crates/imcodes-aikvm-bridge/` speaks Windows CDC-ACM serial to expose UI tree inspection and IME-bypassing `OP_TYPE_TEXT` (automatic USB HID fallback), plus target OS auto-detection / manual per-machine memory aligning `macOS ↔ Windows/macOS/Linux` keymaps.
+- **Ops & Console Polish:** Terminal skips first-boot password wizards straight into a root shell (read-only Armbian hook detection), fixed single-line status bar preserving full video height, multi-backend compatibility (One-KVM v2, PiKVM `kvmd`, NanoKVM, JetKVM), and `scripts/aikvm-lan-provision.mjs` for rapid LAN setup.
+
+### Measured Pipeline Benchmarks (Real `AIKVMbox` Hardware)
+
+Static musl ARMv7 binary (**7.5 MB**, zero system `.so` deps; no `libyuv`), `1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264:
+
+| Metric | Before (`zune-jpeg`) | After (`libjpeg-turbo` NEON) |
+|---|---:|---:|
+| `decode_ms` (1080p, 1-core) | 206–421 ms | **49.0–67.4 ms** (~4.5×; ~12–17 ms/frame on 4 cores) |
+| `pack_ms` (YUV→NV12) | 32.6–79.0 ms | **16.3–23.8 ms** |
+| `hw_ms` (Meson V4L2 M2M) | — | **19.0–21.4 ms** |
+| Drops / CPU / RSS | — | **0 drops** · ~15.5% CPU (61.9%/400%) · **39.8 MB** active (**7.5 MB** idle) |
+
+*Note: The capture card natively supports up to **60Hz** (`1080p`/`720p`); direct P2P has no artificial FPS cap, while TURN relay is capped by bandwidth (`relayBitrateCapBps`).*
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M control view" /></a>

@@ -98,10 +98,23 @@ IM.codes объединяет ваших ИИ-агентов, удалённые
 
 Превратите **AIKVMbox** за ~$15 (эталонное железо: б/у Amlogic S805 + карта захвата HDMI MS2109) в IP-KVM узел уровня BIOS под управлением `imcodes-edge` (**Powered by IM.codes**). Репозитории: [im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk).
 
-- **Нативный захват V4L2 и H.264:** `V4L2 M2M` H.264 (1920×1080) с автооткатом на MJPEG и восстановлением через WebRTC P2P/TURN или шифрованный WS-релей (`crates/imcodes-edge/src/kvm/`).
-- **USB OTG HID, Virtual Media (MSD) и ATX:** USB OTG HID / CH9329 клавиатура/мышь, загрузка или подтягивание ISO по URL, управление ATX через `/dev/gpiochipN` с автоопределением SQLite One-KVM.
-- **Бездрайверный мост:** `crates/imcodes-aikvm-bridge/` работает через Windows CDC-ACM serial и предоставляет `ui_tree` и `type_text` в обход IME.
-- **Мульти-бэкенд и LAN-настройка:** Совместим с One-KVM v2, PiKVM (`kvmd`), NanoKVM и JetKVM, плюс `scripts/aikvm-lan-provision.mjs`.
+- **WebRTC P2P/TURN и захват до 60Hz:** Объявляются `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1` без HTTP/WS-релея видео и ввода с переиспользованием качества, FPS и `relayBitrateCapBps` (автооткат на MJPEG). Карта захвата нативно поддерживает до **60Hz** (`1080p`/`720p`): без искусственного лимита FPS в P2P, TURN ограничивается по полосе.
+- **USB OTG HID, Virtual Media (MSD) и ATX:** USB OTG HID / CH9329 клавиатура/мышь, загрузка или подтягивание ISO по URL, нативное управление ATX через `/dev/gpiochipN` с чтением SQLite One-KVM и **7-уровневое автоименование по серийному номеру железа** для нескольких `AIKVMbox`.
+- **Бездрайверный мост ИИ и раскладки ОС:** `crates/imcodes-aikvm-bridge/` работает через Windows CDC-ACM serial и предоставляет дерево UI и `OP_TYPE_TEXT` в обход IME (автооткат на USB HID), плюс автоопределение/память ОС для `macOS ↔ Windows/macOS/Linux`.
+- **Эксплуатация и консоль:** Терминал сразу в root shell в обход мастера первого пароля (read-only проверка хуков Armbian), фиксированная однострочная строка состояния, One-KVM v2 / PiKVM (`kvmd`) / NanoKVM / JetKVM и `scripts/aikvm-lan-provision.mjs`.
+
+### Измеренные бенчмарки (реальный `AIKVMbox`)
+
+Статический ARMv7 musl бинарник (**7.5 MB**, 0 зависимостей `.so`; без `libyuv`), `1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264:
+
+| Метрика | До (`zune-jpeg`) | После (`libjpeg-turbo` NEON) |
+|---|---:|---:|
+| `decode_ms` (1080p, 1 ядро) | 206–421 ms | **49.0–67.4 ms** (~4.5×; ~12–17 ms/кадр на 4 ядрах) |
+| `pack_ms` (YUV→NV12) | 32.6–79.0 ms | **16.3–23.8 ms** |
+| `hw_ms` (Meson V4L2 M2M) | — | **19.0–21.4 ms** |
+| Дропы / CPU / RAM | — | **0 дропов** · ~15.5% CPU (61.9%/400%) · **39.8 MB** актив. (**7.5 MB** в простое) |
+
+*Примечание: карта захвата нативно поддерживает до **60Hz** (`1080p`/`720p`); в P2P нет искусственного лимита FPS, а TURN ограничивается по полосе (`relayBitrateCapBps`).*
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="Окно управления AIKVMbox 1920x1080 H.264 V4L2 M2M" /></a>

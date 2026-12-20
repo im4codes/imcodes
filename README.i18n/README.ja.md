@@ -98,10 +98,23 @@ Apple Watch ではセッションの素早い確認、未読件数、プッシ�
 
 約 $15 の **AIKVMbox**（参考ハードウェア：中古 Amlogic S805 + MS2109 HDMI キャプチャ）を `imcodes-edge` 管理の BIOS レベル AI・人間 IP-KVM ノードに変えます（**Powered by IM.codes**）。リポジトリ：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
 
-- **ネイティブ V4L2 キャプチャ & H.264 ハードウェアエンコード：** `V4L2 M2M` H.264（1920×1080）とバックオフ付き MJPEG 自動フォールバックを WebRTC P2P/TURN または暗号化 WS リレーで配信（`crates/imcodes-edge/src/kvm/`）。
-- **USB OTG HID・仮想メディア (MSD)・ATX：** USB OTG HID / CH9329 キーボード＆マウス、ISO アップロード／URL 取得マウント、One-KVM SQLite 自動検出対応の `/dev/gpiochipN` ATX 制御。
-- **ドライバレスユーザー空間ブリッジ：** `crates/imcodes-aikvm-bridge/` が Windows CDC-ACM シリアル経由で `ui_tree` と IME バイパスの `type_text` を提供。
-- **マルチバックエンド & LAN セットアップ：** One-KVM v2、PiKVM（`kvmd`）、NanoKVM、JetKVM アダプタ対応＋`scripts/aikvm-lan-provision.mjs`。
+- **WebRTC P2P/TURN & 最大 60Hz キャプチャ：** `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1` を宣言し、HTTP/WS 映像・入力リレーゼロで画質・FPS 設定と `relayBitrateCapBps` 帯域制御を再利用（MJPEG 自動フォールバック付き）。キャプチャカードは最大 **60Hz**（`1080p`/`720p`）ネイティブ対応（直接 P2P は人為的 FPS 上限なし、リレーは帯域制御）。
+- **USB OTG HID・仮想メディア (MSD)・ATX：** USB OTG HID / CH9329 キーボード＆マウス、ISO アップロード／URL 取得マウント、ネイティブ `/dev/gpiochipN` ATX 制御＋既存 One-KVM SQLite 自動互換読込、**7 段階ハードウェアシリアル自動命名**で複数台の `AIKVMbox` を識別。
+- **ドライバレス AI ブリッジ & クロス OS キー配列：** `crates/imcodes-aikvm-bridge/` が Windows CDC-ACM 経由で UI ツリー取得と IME 回避 `OP_TYPE_TEXT` を提供（未接続時は USB HID 自動フォールバック）；OS 自動検出／個別記憶で `macOS ↔ Windows/macOS/Linux` キー配列を整合。
+- **運用とコンソール改善：** 初回パスワード設定をスキップし直接 root シェルへ入る端末（Armbian フック読取専用判定）、映像高さを保つ固定 1 行ステータスバー、One-KVM v2 / PiKVM（`kvmd`）/ NanoKVM / JetKVM アダプタ対応＋`scripts/aikvm-lan-provision.mjs`。
+
+### 実測パイプラインベンチマーク（実機 `AIKVMbox`）
+
+静的 musl ARMv7 単一バイナリ（**7.5 MB**、`.so` 依存ゼロ、`libyuv` 不使用）、`1920×1080` MJPG 4:2:2 → `/dev/video0` Meson V4L2 M2M HW H.264：
+
+| 指標 | 改善前（`zune-jpeg`） | 改善後（`libjpeg-turbo` NEON） |
+|---|---:|---:|
+| `decode_ms`（1080p 単コア） | 206–421 ms | **49.0–67.4 ms**（約 4.5×；4 コア約 12–17 ms/フレーム） |
+| `pack_ms`（YUV→NV12） | 32.6–79.0 ms | **16.3–23.8 ms** |
+| `hw_ms`（Meson V4L2 M2M） | — | **19.0–21.4 ms** |
+| ドロップ / CPU / メモリ | — | **0 ドロップ** · 約 15.5% CPU（61.9%/400%）· 稼働 **39.8 MB**（待機 **7.5 MB**） |
+
+*注記：キャプチャカードは最大 **60Hz**（`1080p`/`720p`）ネイティブ対応。直接 P2P に人為的 FPS 上限はなく、TURN リレーは帯域制御（`relayBitrateCapBps`）を行います。*
 
 <p>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M 制御画面" /></a>
