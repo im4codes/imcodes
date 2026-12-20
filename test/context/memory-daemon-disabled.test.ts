@@ -326,6 +326,7 @@ describe('daemon-wide memory disable gate', () => {
     runMock.mockImplementation(async (op) => {
       ops.push(op);
       if (op === 'pruneArchiveIfDue') return { deleted: 0, skipped: true } as never;
+      if (op === 'pruneStalePendingForceFlushTargets') return [] as never;
       if (op === 'listDirtyTargets') {
         return [
           { target, eventCount: 3, oldestEventAt: 100, newestEventAt: 200 },
@@ -339,7 +340,7 @@ describe('daemon-wide memory disable gate', () => {
       throw new Error(`unexpected RPC after disable in scheduleDueTargets: ${op}`);
     });
     expect(await coordinator.scheduleDueTargets(5_000)).toEqual([]);
-    expect(ops).toEqual(['pruneArchiveIfDue', 'listDirtyTargets', 'estimateStagedTokenUpperBound']);
+    expect(ops).toEqual(['pruneArchiveIfDue', 'pruneStalePendingForceFlushTargets', 'listDirtyTargets', 'estimateStagedTokenUpperBound']);
 
     // 4. LiveContextIngestion.hasAnyActivity: getLatestRecentSummaryUpdatedAtForTarget flips switch -> listContextEvents & listArchivedEventsForTarget must NOT run.
     ops.length = 0;

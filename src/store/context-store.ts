@@ -553,7 +553,8 @@ function ensureDb(): DatabaseSyncInstance {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       attempt_count INTEGER NOT NULL,
-      error TEXT
+      error TEXT,
+      claim_owner TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_context_jobs_target_status
       ON context_jobs(target_key, status, created_at);
@@ -886,6 +887,7 @@ function ensureDb(): DatabaseSyncInstance {
   tryAlter(db, 'ALTER TABLE context_processed_local ADD COLUMN content_hash TEXT');
   tryAlter(db, 'ALTER TABLE context_processed_local ADD COLUMN origin TEXT');
   tryAlter(db, 'ALTER TABLE context_processed_local ADD COLUMN is_noise INTEGER NOT NULL DEFAULT 0');
+  tryAlter(db, 'ALTER TABLE context_jobs ADD COLUMN claim_owner TEXT');
   for (const table of ['context_staged_events', 'context_dirty_targets', 'context_jobs', 'context_processed_local']) {
     tryAlter(db, `ALTER TABLE ${table} ADD COLUMN scope TEXT`);
     tryAlter(db, `ALTER TABLE ${table} ADD COLUMN enterprise_id TEXT`);
@@ -959,7 +961,12 @@ function ensureDb(): DatabaseSyncInstance {
     // worker can answer interactive RPCs.  A bounded pass is resumed by the
     // normal idle maintenance loop; explicit repair callers retain the full
     // sweep behavior by omitting this option.
-    repairMaterializationStateForDb(db, { now: Date.now(), pollutedScanLimit: 256, dirtyReferenceScanLimit: 256 });
+    repairMaterializationStateForDb(db, {
+      now: Date.now(),
+      pollutedScanLimit: 256,
+      dirtyReferenceScanLimit: 256,
+      releaseClaimedOnOpen: true,
+    });
     materializationRepairRanForPath = dbPath;
   }
   // A brand-new store has nothing to scan, so its summary-lookup and recall
@@ -1880,6 +1887,10 @@ export interface MaterializationRepairOptions {
   pollutedScanLimit?: number;
   /** Limit startup's dirty-target reference scan; omitted means an unbounded repair pass. */
   dirtyReferenceScanLimit?: number;
+  /** Live claim owner that must never be reset as stale during repair. */
+  activeClaimOwner?: string;
+  /** Reset owner-stamped running jobs back to `pending` when a DB is freshly opened on startup. */
+  releaseClaimedOnOpen?: boolean;
 }
 
 export interface MaterializationRepairStats {
@@ -1938,16 +1949,56 @@ function repairMaterializationStateForDb(
     ? undefined
     : Math.max(1, Math.min(1000, Math.floor(options.dirtyReferenceScanLimit)));
 
+  let releasedOrphanedClaimed = 0;
+  if (options.releaseClaimedOnOpen) {
+    const releaseOrphansResult = options.activeClaimOwner
+      ? database.prepare(`
+          UPDATE context_jobs
+          SET status = 'pending',
+              updated_at = ?,
+              error = NULL,
+              claim_owner = NULL
+          WHERE status = 'running'
+            AND job_type IN ('materialize_session', 'materialize_project')
+            AND claim_owner IS NOT NULL
+            AND claim_owner <> ?
+        `).run(now, options.activeClaimOwner) as { changes?: number }
+      : database.prepare(`
+          UPDATE context_jobs
+          SET status = 'pending',
+              updated_at = ?,
+              error = NULL,
+              claim_owner = NULL
+          WHERE status = 'running'
+            AND job_type IN ('materialize_session', 'materialize_project')
+            AND claim_owner IS NOT NULL
+        `).run(now) as { changes?: number };
+    releasedOrphanedClaimed = releaseOrphansResult.changes ?? 0;
+  }
+
   const staleCutoff = now - staleRunningMs;
-  const staleRunningResult = database.prepare(`
-    UPDATE context_jobs
-    SET status = 'materialization_failed',
-        updated_at = ?,
-        error = COALESCE(error, 'stale running materialization job reset on daemon startup/repair')
-    WHERE status = 'running'
-      AND job_type IN ('materialize_session', 'materialize_project')
-      AND updated_at < ?
-  `).run(now, staleCutoff) as { changes?: number };
+  const staleRunningResult = options.activeClaimOwner
+    ? database.prepare(`
+        UPDATE context_jobs
+        SET status = 'materialization_failed',
+            updated_at = ?,
+            claim_owner = NULL,
+            error = COALESCE(error, 'stale running materialization job reset on daemon startup/repair')
+        WHERE status = 'running'
+          AND job_type IN ('materialize_session', 'materialize_project')
+          AND updated_at < ?
+          AND (claim_owner IS NULL OR claim_owner <> ?)
+      `).run(now, staleCutoff, options.activeClaimOwner) as { changes?: number }
+    : database.prepare(`
+        UPDATE context_jobs
+        SET status = 'materialization_failed',
+            updated_at = ?,
+            claim_owner = NULL,
+            error = COALESCE(error, 'stale running materialization job reset on daemon startup/repair')
+        WHERE status = 'running'
+          AND job_type IN ('materialize_session', 'materialize_project')
+          AND updated_at < ?
+      `).run(now, staleCutoff) as { changes?: number };
 
   const dirtyRows = database.prepare(`
     SELECT d.target_key, d.pending_job_id, j.status
@@ -2015,7 +2066,7 @@ function repairMaterializationStateForDb(
 
   internalSetContextMeta(database, 'last_materialization_repair_at', String(now));
   return {
-    staleRunningReset: staleRunningResult.changes ?? 0,
+    staleRunningReset: releasedOrphanedClaimed + (staleRunningResult.changes ?? 0),
     dirtyPendingRefsCleared,
     pollutedFallbackArchived,
     failedJobsPruned,
@@ -4009,35 +4060,50 @@ export function enqueueContextJob(target: ContextTargetRef, jobType: ContextJobT
  * caller that wins this pending -> running transition may read staged events
  * and invoke the compressor; every later caller observes `false` and stops.
  */
-export function claimContextJob(jobId: string, now = Date.now()): boolean {
+export function claimContextJob(jobId: string, now = Date.now(), claimOwner?: string): boolean {
   clearPanelReadCache();
   const database = ensureDb();
+  const normalizedOwner = typeof claimOwner === 'string' && claimOwner.trim().length > 0
+    ? claimOwner.trim()
+    : null;
   const result = database.prepare(`
     UPDATE context_jobs
     SET status = 'running',
         updated_at = ?,
         error = NULL,
-        attempt_count = attempt_count + 1
+        attempt_count = attempt_count + 1,
+        claim_owner = ?
     WHERE id = ? AND status = 'pending'
-  `).run(now, jobId) as { changes?: number };
+  `).run(now, normalizedOwner, jobId) as { changes?: number };
   return (result.changes ?? 0) === 1;
 }
 
 /**
  * Atomically return a running job claimed by this coordinator back to `pending`
- * (for example, when memory was disabled mid-materialization and is later
- * re-enabled). Never touches completed/failed rows.
+ * (for example, when memory was disabled mid-materialization or a shutdown
+ * budget timed out). When `expectedClaimOwner` is supplied, only releases if
+ * that exact claim still owns the row. Never touches completed/failed rows.
  */
-export function releaseClaimedContextJob(jobId: string, now = Date.now()): boolean {
+export function releaseClaimedContextJob(jobId: string, now = Date.now(), expectedClaimOwner?: string): boolean {
   clearPanelReadCache();
   const database = ensureDb();
-  const result = database.prepare(`
-    UPDATE context_jobs
-    SET status = 'pending',
-        updated_at = ?,
-        error = NULL
-    WHERE id = ? AND status = 'running'
-  `).run(now, jobId) as { changes?: number };
+  const result = expectedClaimOwner !== undefined
+    ? database.prepare(`
+        UPDATE context_jobs
+        SET status = 'pending',
+            updated_at = ?,
+            error = NULL,
+            claim_owner = NULL
+        WHERE id = ? AND status = 'running' AND claim_owner = ?
+      `).run(now, jobId, expectedClaimOwner) as { changes?: number }
+    : database.prepare(`
+        UPDATE context_jobs
+        SET status = 'pending',
+            updated_at = ?,
+            error = NULL,
+            claim_owner = NULL
+        WHERE id = ? AND status = 'running'
+      `).run(now, jobId) as { changes?: number };
   return (result.changes ?? 0) === 1;
 }
 
@@ -4046,16 +4112,34 @@ export function releaseClaimedContextJob(jobId: string, now = Date.now()): boole
  * directly on `database` with NO ensureDb. This function does not itself open a
  * transaction (the public wrapper did not either).
  */
-export function updateContextJobForDb(database: DatabaseSyncInstance, jobId: string, status: ContextJobStatus, updates?: { error?: string; attemptIncrement?: boolean; now?: number }): void {
+export function updateContextJobForDb(
+  database: DatabaseSyncInstance,
+  jobId: string,
+  status: ContextJobStatus,
+  updates?: { error?: string; attemptIncrement?: boolean; now?: number; expectedClaimOwner?: string },
+): void {
   const now = updates?.now ?? Date.now();
+  const clearOwner = status !== 'running';
+  if (updates?.expectedClaimOwner !== undefined) {
+    database.prepare(`
+      UPDATE context_jobs
+      SET status = ?, updated_at = ?, error = ?, attempt_count = attempt_count + ?${clearOwner ? ', claim_owner = NULL' : ''}
+      WHERE id = ? AND claim_owner = ?
+    `).run(status, now, updates?.error ?? null, updates?.attemptIncrement ? 1 : 0, jobId, updates.expectedClaimOwner);
+    return;
+  }
   database.prepare(`
     UPDATE context_jobs
-    SET status = ?, updated_at = ?, error = ?, attempt_count = attempt_count + ?
+    SET status = ?, updated_at = ?, error = ?, attempt_count = attempt_count + ?${clearOwner ? ', claim_owner = NULL' : ''}
     WHERE id = ?
   `).run(status, now, updates?.error ?? null, updates?.attemptIncrement ? 1 : 0, jobId);
 }
 
-export function updateContextJob(jobId: string, status: ContextJobStatus, updates?: { error?: string; attemptIncrement?: boolean; now?: number }): void {
+export function updateContextJob(
+  jobId: string,
+  status: ContextJobStatus,
+  updates?: { error?: string; attemptIncrement?: boolean; now?: number; expectedClaimOwner?: string },
+): void {
   clearPanelReadCache();
   const database = ensureDb();
   updateContextJobForDb(database, jobId, status, updates);
@@ -4385,6 +4469,8 @@ export interface MaterializationCommitInput {
   completeJobId: string;
   completedAt: number;
   clearDirty: ContextTargetRef;
+  /** Optional claim owner token that must still own `completeJobId` (`running`) when committing. */
+  expectedClaimOwner?: string;
 }
 
 export interface MaterializationCommitResult {
@@ -4401,11 +4487,14 @@ export interface MaterializationAbandonInput {
   completedAt: number;
   completionError?: string;
   clearDirty: ContextTargetRef;
+  /** Optional claim owner token that must still own `completeJobId` (`running`) when abandoning. */
+  expectedClaimOwner?: string;
 }
 
 export interface MaterializationAbandonResult {
   abandoned: boolean;
   paused?: boolean;
+  claimLost?: boolean;
 }
 
 function runImmediateWithBusyRetry<T>(
@@ -4560,6 +4649,29 @@ export function getSummaryBucket(
   };
 }
 
+function removePendingForceFlushTargetForDb(database: DatabaseSyncInstance, targetKey: string): string[] {
+  const trimmed = targetKey.trim();
+  const raw = internalGetContextMeta(database, PENDING_FORCE_FLUSH_TARGETS_META_KEY);
+  const current = parseJson<string[]>(raw, []).filter((k): k is string => typeof k === 'string' && k.length > 0);
+  const next = current.filter((k) => k !== trimmed);
+  if (next.length !== current.length) {
+    internalSetContextMeta(database, PENDING_FORCE_FLUSH_TARGETS_META_KEY, JSON.stringify(next));
+  }
+  return next;
+}
+
+function assertJobClaimOwnerForDb(
+  database: DatabaseSyncInstance,
+  jobId: string,
+  expectedClaimOwner: string | undefined,
+): boolean {
+  if (expectedClaimOwner === undefined) return true;
+  const row = database.prepare(
+    'SELECT status, claim_owner FROM context_jobs WHERE id = ?',
+  ).get(jobId) as { status?: string; claim_owner?: string | null } | undefined;
+  return row?.status === 'running' && row.claim_owner === expectedClaimOwner;
+}
+
 function reconcileDirtyTargetAfterDeleteForDb(database: DatabaseSyncInstance, target: ContextTargetRef): void {
   const targetKey = serializeContextTarget(target);
   const stats = database.prepare(`
@@ -4570,6 +4682,7 @@ function reconcileDirtyTargetAfterDeleteForDb(database: DatabaseSyncInstance, ta
   const count = Number(stats?.cnt ?? 0);
   if (count <= 0) {
     database.prepare('DELETE FROM context_dirty_targets WHERE target_key = ?').run(targetKey);
+    removePendingForceFlushTargetForDb(database, targetKey);
     return;
   }
   const namespaceKey = serializeContextNamespace(target.namespace);
@@ -4610,6 +4723,9 @@ export function commitMaterialization(input: MaterializationCommitInput): Materi
   assertMemoryDaemonEnabled();
   const database = ensureDb();
   return runImmediateWithBusyRetry(database, 'commitMaterialization', () => {
+    if (!assertJobClaimOwnerForDb(database, input.completeJobId, input.expectedClaimOwner)) {
+      throw new Error('materialization_job_claim_lost');
+    }
     archiveEventsForMaterializationForDb(database, input.archiveEvents, input.archivedAt);
     const resolvedSummary = resolveBucketProjectionInputForDb(database, input.summaryProjection, input.summaryBucket);
     const summary = writeProcessedProjectionForDb(database, resolvedSummary.input);
@@ -4672,6 +4788,9 @@ export function abandonMaterializationBatch(input: MaterializationAbandonInput):
   const database = ensureDb();
   return runImmediateWithBusyRetry(database, 'abandonMaterializationBatch', () => {
     if (!isMemoryDaemonEnabled()) return { abandoned: false, paused: true };
+    if (!assertJobClaimOwnerForDb(database, input.completeJobId, input.expectedClaimOwner)) {
+      return { abandoned: false, claimLost: true };
+    }
     if (input.deleteTentativeNamespace) {
       deleteTentativeProjectionsForDb(database, input.deleteTentativeNamespace, 'recent_summary');
     }
@@ -6772,12 +6891,20 @@ export function addPendingForceFlushTargets(targetKeys: readonly string[]): stri
 }
 
 export function removePendingForceFlushTarget(targetKey: string): string[] {
-  const trimmed = targetKey.trim();
   const database = ensureDb();
-  return runImmediateWithBusyRetry(database, 'removePendingForceFlushTarget', () => {
+  return runImmediateWithBusyRetry(database, 'removePendingForceFlushTarget', () =>
+    removePendingForceFlushTargetForDb(database, targetKey));
+}
+
+export function pruneStalePendingForceFlushTargets(): string[] {
+  const database = ensureDb();
+  return runImmediateWithBusyRetry(database, 'pruneStalePendingForceFlushTargets', () => {
     const raw = internalGetContextMeta(database, PENDING_FORCE_FLUSH_TARGETS_META_KEY);
     const current = parseJson<string[]>(raw, []).filter((k): k is string => typeof k === 'string' && k.length > 0);
-    const next = current.filter((k) => k !== trimmed);
+    if (current.length === 0) return [];
+    const liveRows = database.prepare('SELECT target_key FROM context_dirty_targets').all() as Array<{ target_key: string }>;
+    const liveKeys = new Set(liveRows.map((row) => row.target_key));
+    const next = current.filter((k) => liveKeys.has(k));
     if (next.length !== current.length) {
       internalSetContextMeta(database, PENDING_FORCE_FLUSH_TARGETS_META_KEY, JSON.stringify(next));
     }

@@ -15,11 +15,19 @@ import { MaterializationCoordinator } from '../../src/context/materialization-co
 import { LiveContextIngestion, registerActiveLiveContextIngestion } from '../../src/context/live-context-ingestion.js';
 import { closeSingleSession } from '../../src/agent/session-close.js';
 import { setContextModelRuntimeConfig } from '../../src/context/context-model-config.js';
-import { replicatePendingProcessedContext, requeueAllForReplication } from '../../src/context/processed-context-replication.js';
+import {
+  replicatePendingProcessedContext,
+  replicateProcessedProjectionDirect,
+  replicateSupersedeProjectionDirect,
+  requeueAllForReplication,
+} from '../../src/context/processed-context-replication.js';
 import {
   archiveMemory,
+  claimContextJob,
+  commitMaterialization,
   countStagedTokens,
   deleteMemory,
+  enqueueContextJob,
   ensureContextNamespace,
   estimateStagedTokenUpperBound,
   getProcessedProjectionById,
@@ -32,11 +40,14 @@ import {
   listProcessedProjections,
   pruneLocalMemory,
   pruneStaleLocalRecentSummaries,
+  repairMaterializationState,
+  resetContextStoreForTests,
   setReplicationState,
   updateProcessedProjectionSummary,
   writeContextObservation,
   writeProcessedProjection,
 } from '../../src/store/context-store.js';
+import { getContextStoreClient, resetContextStoreClientForTests } from '../../src/store/context-store-worker-client.js';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -821,5 +832,316 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
     expect(listProcessedProjections(ns2, 'recent_summary', { sessionName: 's2', excludeArchived: true })).toHaveLength(4);
     expect(getProcessedProjectionById(oldDurable.id)?.status).toBe('archived');
     expect(listContextObservations({ namespaceId: nsRow.id, state: 'candidate' }).map((o) => o.id)).not.toContain(oldObs.id);
+  });
+
+  it('R2-P0-1: releases timed-out claim on cancel and on DB reopen so fast restart actually writes once and rejects stale commits', async () => {
+    const now = Date.now();
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    const ingestion = new LiveContextIngestion({
+      sessionLookup: () => undefined,
+      resolveBootstrap: async () => ({ namespace, diagnostics: [] }),
+      sourceServerId: 'srv-r2-p1',
+      compressor: async () => {
+        await slowGate;
+        return {
+          summary: '## Done\nlate result',
+          model: 'm',
+          backend: 'b',
+          usedBackup: false,
+          fromSdk: true,
+          inputTokens: 10,
+          outputTokens: 10,
+          targetTokens: 50,
+          durationMs: 1,
+        };
+      },
+    });
+    await ingestion.coordinator.ingestEvent({ id: 'evt-r2p1-1', target, eventType: 'assistant.text', content: 'single turn', createdAt: now });
+
+    // Simulate shutdown timeout while compressor is stuck AND cancel release RPC fails transiently.
+    const client = getContextStoreClient();
+    const realRun = client.run.bind(client);
+    const runSpy = vi.spyOn(client, 'run').mockImplementation((op, args, opts) => {
+      if (op === 'releaseClaimedContextJob') return Promise.reject(new Error('worker busy'));
+      return realRun(op, args, opts);
+    });
+    const flushed = await ingestion.flushDirtyTargetsForShutdown(now, 80);
+    expect(flushed).toBe(0);
+    releaseSlow();
+    await new Promise((r) => setTimeout(r, 30));
+    runSpy.mockRestore();
+
+    // Verify job is currently stuck 'running' with a non-null claim_owner (worst-case crash before release).
+    const dbCheck = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    const rowBefore = dbCheck.prepare('SELECT id, status, claim_owner FROM context_jobs LIMIT 1').get() as { id: string; status: string; claim_owner: string | null };
+    expect(rowBefore.status).toBe('running');
+    expect(rowBefore.claim_owner).toBeTruthy();
+    // Same-process live claim_owner must NOT be stolen by repairMaterializationState.
+    const protectedRepair = repairMaterializationState({ now: now + 15 * 60_000, staleRunningMs: 10 * 60_000, activeClaimOwner: rowBefore.claim_owner! });
+    expect(protectedRepair.staleRunningReset).toBe(0);
+    dbCheck.close();
+
+    // Simulate full DB close + reopen (daemon restart) with a brand-new coordinator.
+    resetContextStoreClientForTests();
+    resetContextStoreForTests();
+    const restarted = new MaterializationCoordinator({
+      sourceServerId: 'srv-r2-p1',
+      compressor: makeOkCompressor('## Done\nrecovered on fast restart'),
+    });
+
+    // At +5s (well under the 10-minute staleRunningMs window) restart must claim and complete!
+    const due5s = await restarted.scheduleDueTargets(now + 5_000);
+    expect(due5s).toHaveLength(1);
+    expect(due5s[0]?.trigger).toBe('manual');
+    const res = await restarted.materializeTarget(due5s[0]!.target, due5s[0]!.trigger, now + 5_000);
+    expect(res.summaryProjection).toBeDefined();
+    expect(listContextEvents(target)).toHaveLength(0);
+    expect(listPendingForceFlushTargets()).toEqual([]);
+    expect(listProcessedProjections(namespace, 'recent_summary')).toHaveLength(1);
+
+    // At +750s nothing remains to schedule or re-run.
+    expect(await restarted.scheduleDueTargets(now + 750_000)).toHaveLength(0);
+
+    // Stale expectedClaimOwner must be rejected by commitMaterialization without overwriting state.
+    const job2 = enqueueContextJob(target, 'materialize_session', 'manual', now + 800_000);
+    expect(claimContextJob(job2.id, now + 800_000, 'new-owner')).toBe(true);
+    expect(() => commitMaterialization({
+      archiveEvents: [],
+      archivedAt: now + 800_000,
+      summaryProjection: {
+        namespace,
+        class: 'recent_summary',
+        origin: 'chat_compacted',
+        sourceEventIds: ['stale-evt'],
+        summary: 'should be rejected',
+        content: {},
+      },
+      replication: { namespace, priorPendingProjectionIds: [] },
+      deleteStagedEventIds: [],
+      completeJobId: job2.id,
+      completedAt: now + 800_000,
+      clearDirty: target,
+      expectedClaimOwner: 'stale-owner',
+    })).toThrow('materialization_job_claim_lost');
+    expect(listProcessedProjections(namespace, 'recent_summary')).toHaveLength(1);
+  });
+
+  it('R2-P0-2: consumes force-flush marker atomically on recovery commit so subsequent small events obey 120s cooldown, while keeping marker if tail events remain', async () => {
+    const t0 = 1_700_000_000_000;
+    const ingestion = new LiveContextIngestion({
+      sessionLookup: () => undefined,
+      resolveBootstrap: async () => ({ namespace, diagnostics: [] }),
+      sourceServerId: 'srv-r2-p2',
+      compressor: makeOkCompressor('## Done\nrecovered'),
+    });
+    await ingestion.coordinator.ingestEvent({ id: 'evt-r2p2-1', target, eventType: 'assistant.text', content: 'short', createdAt: t0 });
+    expect(await ingestion.flushDirtyTargetsForShutdown(t0, 0)).toBe(0);
+    expect(listPendingForceFlushTargets()).toContain(serializeContextTarget(target));
+
+    // Reopen DB and recover at +2s via flushDueTargets.
+    resetContextStoreClientForTests();
+    resetContextStoreForTests();
+    const restarted = new LiveContextIngestion({
+      sessionLookup: () => undefined,
+      resolveBootstrap: async () => ({ namespace, diagnostics: [] }),
+      sourceServerId: 'srv-r2-p2',
+      compressor: makeOkCompressor('## Done\nrecovered after reopen'),
+    });
+    await restarted.flushDueTargets(t0 + 2_000);
+    expect(listProcessedProjections(namespace, 'recent_summary')).toHaveLength(1);
+    expect(listPendingForceFlushTargets()).toEqual([]);
+
+    // Immediately append another small ordinary event at +3s; +4s scheduleDueTargets must NOT bypass cooldown!
+    await restarted.coordinator.ingestEvent({ id: 'evt-r2p2-2', target, eventType: 'assistant.text', content: 'ordinary small', createdAt: t0 + 3_000 });
+    expect(await restarted.coordinator.scheduleDueTargets(t0 + 4_000)).toEqual([]);
+
+    // Tail event arriving DURING a force-flush commit MUST preserve the marker until drained.
+    const tailTarget: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_tail' };
+    const tailCoord = new MaterializationCoordinator({
+      sourceServerId: 'srv-r2-p2',
+      compressor: async () => {
+        await tailCoord.ingestEvent({ id: 'evt-tail-b', target: tailTarget, eventType: 'assistant.text', content: 'tail', createdAt: t0 + 5_100 });
+        return {
+          summary: '## Done\nbatch A',
+          model: 'm',
+          backend: 'b',
+          usedBackup: false,
+          fromSdk: true,
+          inputTokens: 10,
+          outputTokens: 10,
+          targetTokens: 50,
+          durationMs: 1,
+        };
+      },
+    });
+    await tailCoord.ingestEvent({ id: 'evt-tail-a', target: tailTarget, eventType: 'assistant.text', content: 'head', createdAt: t0 + 5_000 });
+    const tailIngestion = new LiveContextIngestion({
+      sessionLookup: () => undefined,
+      resolveBootstrap: async () => ({ namespace, diagnostics: [] }),
+      sourceServerId: 'srv-r2-p2',
+    });
+    await tailIngestion.flushDirtyTargetsForShutdown(t0 + 5_000, 0);
+    expect(listPendingForceFlushTargets()).toContain(serializeContextTarget(tailTarget));
+    await tailCoord.materializeTarget(tailTarget, 'manual', t0 + 5_000);
+    expect(listDirtyTargets(namespace).map((d) => d.target.sessionName)).toContain('deck_cd_tail');
+    expect(listPendingForceFlushTargets()).toContain(serializeContextTarget(tailTarget));
+  });
+
+  it('R2-P0-3: drains in-flight sessionWork (delayed bootstrap) and retryBuffer during shutdown, and never starts materializeTarget at zero remaining budget', async () => {
+    const t0 = 1_700_000_000_000;
+    const session: SessionRecord = {
+      name: 'deck_cd_r2p3',
+      projectName: 'cd',
+      role: 'brain',
+      agentType: 'claude-code',
+      runtimeType: 'transport',
+      projectDir: '/tmp/cd',
+      state: 'idle',
+      restarts: 0,
+      createdAt: t0,
+      updatedAt: t0,
+    };
+    const compressor = makeOkCompressor('## Done\nfrom delayed sessionWork');
+    const ingestion = new LiveContextIngestion({
+      sessionLookup: (name) => (name === session.name ? session : undefined),
+      resolveBootstrap: async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return { namespace, diagnostics: [] };
+      },
+      sourceServerId: 'srv-r2-p3',
+      compressor,
+    });
+    // Event accepted right before shutdown while bootstrap takes 20ms.
+    const accepted = ingestion.handleTimelineEvent({
+      sessionId: session.name,
+      eventId: 'evt-delayed-user',
+      type: 'user.message',
+      ts: t0,
+      seq: 1,
+      epoch: 1,
+      payload: { text: 'important last message' },
+    });
+    const flushed = await ingestion.flushDirtyTargetsForShutdown(t0 + 100, 500);
+    await accepted;
+    expect(flushed).toBe(1);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: session.name })).toHaveLength(1);
+    expect(listContextEvents({ namespace, kind: 'session', sessionName: session.name })).toHaveLength(0);
+    expect(listPendingForceFlushTargets()).toEqual([]);
+
+    // Same test with budgetMs=0 on both shutdown and close MUST NOT invoke compressor at all.
+    const zeroCompressor = makeOkCompressor('## Done\nshould not run at 0ms');
+    const zeroSession: SessionRecord = { ...session, name: 'deck_cd_r2p3_zero' };
+    const zeroTarget: ContextTargetRef = { namespace, kind: 'session', sessionName: zeroSession.name };
+    const zeroIngestion = new LiveContextIngestion({
+      sessionLookup: (name) => (name === zeroSession.name ? zeroSession : undefined),
+      resolveBootstrap: async () => ({ namespace, diagnostics: [] }),
+      sourceServerId: 'srv-r2-p3',
+      compressor: zeroCompressor,
+    });
+    await zeroIngestion.coordinator.ingestEvent({ id: 'evt-zero-1', target: zeroTarget, eventType: 'assistant.text', content: 'last turn', createdAt: t0 + 200 });
+    expect(await zeroIngestion.flushSessionTargetForClose(zeroSession.name, t0 + 200, 0)).toBe(false);
+    expect(zeroCompressor).not.toHaveBeenCalled();
+    expect(listPendingForceFlushTargets()).toContain(serializeContextTarget(zeroTarget));
+    expect(await zeroIngestion.flushDirtyTargetsForShutdown(t0 + 200, 0)).toBe(0);
+    expect(zeroCompressor).not.toHaveBeenCalled();
+
+    // Delayed retryBuffer item must drain before snapshot when within budget.
+    const retrySession: SessionRecord = { ...session, name: 'deck_cd_r2p3_retry' };
+    let failFirst = true;
+    const retryIngestion = new LiveContextIngestion({
+      sessionLookup: (name) => (name === retrySession.name ? retrySession : undefined),
+      resolveBootstrap: async () => {
+        if (failFirst) {
+          failFirst = false;
+          throw Object.assign(new Error('transient'), { code: 'context_store_unavailable' });
+        }
+        return { namespace, diagnostics: [] };
+      },
+      sourceServerId: 'srv-r2-p3',
+      compressor: makeOkCompressor('## Done\ndrained from retry buffer'),
+    });
+    await retryIngestion.handleTimelineEvent({
+      sessionId: retrySession.name,
+      eventId: 'evt-retry-assistant',
+      type: 'assistant.text',
+      ts: t0 + 300,
+      seq: 2,
+      epoch: 1,
+      payload: { text: 'important retry assistant reply' },
+    });
+    const retryFlushed = await retryIngestion.flushDirtyTargetsForShutdown(t0 + 310, 500);
+    // Flushes both the previously preserved zeroTarget and the newly drained retrySession target.
+    expect(retryFlushed).toBe(2);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: zeroSession.name })).toHaveLength(1);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: retrySession.name })).toHaveLength(1);
+    expect(listPendingForceFlushTargets()).toEqual([]);
+  });
+
+  it('R2-P0-4: validates ack.ok and allowed ID scope before retiring or returning IDs across batch, direct, and supersede paths', async () => {
+    const t0 = 1_700_000_000_000;
+    const coord = new MaterializationCoordinator({
+      sourceServerId: 'srv-r2-p4',
+      compressor: makeOkCompressor('## Done\nbucketed'),
+    });
+    await coord.ingestEvent({ id: 'evt-r2p4-1', target, eventType: 'assistant.text', content: 'one', createdAt: t0 });
+    const mat = await coord.materializeTarget(target, 'manual', t0);
+    const p1 = mat.summaryProjection!;
+    const p2 = writeProcessedProjection({ namespace, class: 'recent_summary', origin: 'chat_compacted', sourceEventIds: ['e2'], summary: 'p2', content: {}, createdAt: t0 + 1, updatedAt: t0 + 1 });
+    const p3 = writeProcessedProjection({ namespace, class: 'recent_summary', origin: 'chat_compacted', sourceEventIds: ['e3'], summary: 'p3', content: {}, createdAt: t0 + 2, updatedAt: t0 + 2 });
+    const foreign = writeProcessedProjection({ namespace, class: 'recent_summary', origin: 'chat_compacted', sourceEventIds: ['ef'], summary: 'foreign', content: {}, createdAt: t0 + 3, updatedAt: t0 + 3 });
+    const bucketIdx = computeSummaryBucketIndex(t0, RECENT_SUMMARY_BUCKET_WINDOW_MS);
+    const targetKey = serializeContextTarget(target);
+    setReplicationState(namespace, { pendingProjectionIds: [p1.id, p2.id, p3.id] });
+
+    // 1. Batch path: HTTP 200 { ok: false, retiredIds: [p1.id] } must NOT retire p1, rotate bucket, or dequeue.
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ ok: false, retiredIds: [p1.id] }),
+      text: async () => '',
+    })));
+    const badBatch = await replicatePendingProcessedContext({ workerUrl: 'http://localhost:3000', serverId: 'srv-1', token: 'tok' });
+    expect(badBatch.retiredIds).toEqual([]);
+    expect(badBatch.failures[0]?.error).toBe('invalid_replication_ack');
+    expect(getProcessedProjectionById(p1.id)?.status).toBe('active');
+    expect(getSummaryBucket('srv-r2-p4', targetKey, bucketIdx)?.projectionId).toBe(p1.id);
+    expect(getReplicationState(namespace)?.pendingProjectionIds).toEqual(expect.arrayContaining([p1.id, p2.id, p3.id]));
+
+    // 2. Direct path: { ok: false, retiredIds: [p1.id] } rejects without returning retiredIds.
+    await expect(replicateProcessedProjectionDirect(
+      { workerUrl: 'http://localhost:3000', serverId: 'srv-1', token: 'tok' },
+      { namespace, projection: { ...p1, class: 'recent_summary' } },
+    )).rejects.toThrow('invalid_replication_ack');
+
+    // 3. Supersede path: { ok: false, acceptedIds: [p1.id], retiredIds: [p2.id] } rejects.
+    await expect(replicateSupersedeProjectionDirect(
+      { workerUrl: 'http://localhost:3000', serverId: 'srv-1', token: 'tok' },
+      { namespace, projection: { ...p1, class: 'recent_summary' }, supersedeTargetId: p2.id },
+    )).rejects.toThrow('invalid_replication_ack');
+
+    // 4. Batch path: valid partial ACK ignores foreign retiredIds, retires p2, dequeues p1, leaves p3 pending.
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ ok: true, acceptedIds: [p1.id], retiredIds: [p2.id, foreign.id] }),
+      text: async () => '',
+    })));
+    const partialOk = await replicatePendingProcessedContext({ workerUrl: 'http://localhost:3000', serverId: 'srv-1', token: 'tok' });
+    expect(partialOk.acceptedIds).toEqual([p1.id]);
+    expect(partialOk.retiredIds).toEqual([p2.id]);
+    expect(getProcessedProjectionById(foreign.id)?.status).toBe('active');
+    expect(getProcessedProjectionById(p2.id)).toBeUndefined();
+    expect(getReplicationState(namespace)?.pendingProjectionIds).toEqual([p3.id]);
+
+    // 5. Supersede path: ok=true filters foreign IDs while confirming exact scoped accepted+retired pair.
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ ok: true, acceptedIds: [p1.id, foreign.id], retiredIds: [p3.id, foreign.id] }),
+      text: async () => '',
+    })));
+    const supOk = await replicateSupersedeProjectionDirect(
+      { workerUrl: 'http://localhost:3000', serverId: 'srv-1', token: 'tok' },
+      { namespace, projection: { ...p1, class: 'recent_summary' }, supersedeTargetId: p3.id },
+    );
+    expect(supOk).toEqual({ acceptedIds: [p1.id], retiredIds: [p3.id] });
   });
 });

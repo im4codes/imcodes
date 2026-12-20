@@ -213,8 +213,9 @@ export class MaterializationCoordinator {
   private readonly _resolveUsageContext?: MaterializationCoordinatorOptions['resolveUsageContext'];
   private readonly _sourceServerId?: string;
   private readonly _bucketWindowMs: number;
+  private readonly _coordinatorId = `${process.pid}:${randomUUID()}`;
   private readonly skillReviewEvidenceByTarget = new Map<string, SkillReviewTriggerEvidence>();
-  private readonly pausedClaimedJobIds = new Set<string>();
+  private readonly pausedClaimedJobs = new Map<string, string>();
 
   get modelConfig(): ContextModelConfig {
     return this.explicitModelConfigOverride ?? getContextModelConfig();
@@ -369,6 +370,7 @@ export class MaterializationCoordinator {
       await client.run<void>('updateContextJob', [input.completeJobId, 'completed', {
         now: input.completedAt,
         ...(input.completionError ? { error: input.completionError } : {}),
+        ...(input.expectedClaimOwner !== undefined ? { expectedClaimOwner: input.expectedClaimOwner } : {}),
       }]);
       await client.run<void>('clearDirtyTarget', [input.clearDirty]);
       return { abandoned: true };
@@ -387,19 +389,29 @@ export class MaterializationCoordinator {
     }
   }
 
-  private pauseClaimedMaterializationJob(jobId: string): MaterializationResult {
-    this.pausedClaimedJobIds.add(jobId);
+  private pauseClaimedMaterializationJob(jobId: string, claimOwner: string): MaterializationResult {
+    this.pausedClaimedJobs.set(jobId, claimOwner);
+    return { replicationQueued: false, disabled: true };
+  }
+
+  private async releaseClaimedJobNow(jobId: string, claimOwner: string, now = Date.now()): Promise<MaterializationResult> {
+    try {
+      await getContextStoreClient().run<boolean>('releaseClaimedContextJob', [jobId, now, claimOwner]);
+      this.pausedClaimedJobs.delete(jobId);
+    } catch {
+      this.pausedClaimedJobs.set(jobId, claimOwner);
+    }
     return { replicationQueued: false, disabled: true };
   }
 
   private async releasePausedClaimedJobs(now = Date.now()): Promise<void> {
-    if (this.pausedClaimedJobIds.size === 0 || !isMemoryDaemonEnabled()) return;
+    if (this.pausedClaimedJobs.size === 0 || !isMemoryDaemonEnabled()) return;
     const client = getContextStoreClient();
-    for (const jobId of [...this.pausedClaimedJobIds]) {
+    for (const [jobId, claimOwner] of [...this.pausedClaimedJobs.entries()]) {
       if (!isMemoryDaemonEnabled()) return;
       try {
-        await client.run<boolean>('releaseClaimedContextJob', [jobId, now]);
-        this.pausedClaimedJobIds.delete(jobId);
+        await client.run<boolean>('releaseClaimedContextJob', [jobId, now, claimOwner]);
+        this.pausedClaimedJobs.delete(jobId);
       } catch {
         // Retain un-released job IDs so the next enabled pass can retry safely.
       }
@@ -410,7 +422,10 @@ export class MaterializationCoordinator {
     target: ContextTargetRef,
     trigger: ContextJobTrigger,
     now = Date.now(),
-    options?: { isCancelled?: () => boolean },
+    options?: {
+      isCancelled?: () => boolean;
+      onClaimed?: (jobId: string, claimOwner: string) => void;
+    },
   ): Promise<MaterializationResult> {
     const isCancelled = options?.isCancelled;
     if (!isMemoryDaemonEnabled() || isCancelled?.()) return { replicationQueued: false, disabled: true };
@@ -425,8 +440,9 @@ export class MaterializationCoordinator {
     const job = await client.run<ContextJobRecord>(
       'enqueueContextJob', [target, jobType, trigger, now],
     );
-    if (!isMemoryDaemonEnabled()) return { replicationQueued: false, disabled: true };
-    const claimed = await client.run<boolean>('claimContextJob', [job.id, now]);
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) return { replicationQueued: false, disabled: true };
+    const claimOwner = `${this._coordinatorId}:${randomUUID()}`;
+    const claimed = await client.run<boolean>('claimContextJob', [job.id, now, claimOwner]);
     if (!claimed) {
       // Another overlapping poll pass already owns this exact job. Returning
       // before the staged-event read is essential: compressor inputs capture
@@ -434,13 +450,22 @@ export class MaterializationCoordinator {
       // prevent the same batch from being processed repeatedly.
       return { replicationQueued: false };
     }
-    if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+    options?.onClaimed?.(job.id, claimOwner);
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+      return isCancelled?.()
+        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+    }
     // Heavy reads run in the worker when warm (staged events can be large), off
     // the daemon main thread; in-process fallback when not ready.
     const allEvents = await client.run<LocalContextEvent[]>(
       'listContextEvents', [target],
     );
-    if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+      return isCancelled?.()
+        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+    }
     // Only memory-eligible events are used for summary generation.
     // Streaming deltas, tool calls/results, and system events are excluded.
     const events = allEvents.filter((e) => {
@@ -462,8 +487,10 @@ export class MaterializationCoordinator {
         completeJobId: job.id,
         completedAt: now,
         clearDirty: target,
+        expectedClaimOwner: claimOwner,
       });
-      if (abandoned.paused) return this.pauseClaimedMaterializationJob(job.id);
+      if (abandoned.claimLost) return { replicationQueued: false };
+      if (abandoned.paused) return this.pauseClaimedMaterializationJob(job.id, claimOwner);
       return {
         replicationQueued: false,
         filteredOut: true,
@@ -478,7 +505,11 @@ export class MaterializationCoordinator {
     const previousProjections = await client.run<ProcessedContextProjection[]>(
       'listProcessedProjections', [target.namespace, 'recent_summary', { excludeArchived: true, limit: 1 } satisfies ListProcessedProjectionsOptions],
     );
-    if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+      return isCancelled?.()
+        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+    }
     const hadPreviousSummary = previousProjections.length > 0;
 
     // Compress with SDK (primary → backup). When all SDK attempts fail the
@@ -497,7 +528,11 @@ export class MaterializationCoordinator {
       const pinnedNotes = target.namespace.scope === 'personal'
         ? await collectPinnedNotesForNamespace(target.namespace)
         : [];
-      if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+      if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+        return isCancelled?.()
+          ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+          : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+      }
       compression = await compressFn({
         events,
         previousSummary: undefined,
@@ -522,10 +557,15 @@ export class MaterializationCoordinator {
         } : {}),
       });
     } catch (error) {
-      if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+      if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+        return isCancelled?.()
+          ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+          : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+      }
       if (error instanceof CompressionAdmissionClosedError) {
         await client.run<void>('updateContextJob', [job.id, 'materialization_failed', { now,
           error: `compression_admission_closed: ${error.reason} — kept raw events for retry`,
+          expectedClaimOwner: claimOwner,
         }]);
         incrementCounter('mem.materialization.compression_admission_closed', { reason: error.reason });
         // Round-2 audit (0699ea64-3e6 finding A2/Commit B): admission_closed
@@ -581,7 +621,11 @@ export class MaterializationCoordinator {
       };
     }
 
-    if (!isMemoryDaemonEnabled() || isCancelled?.()) return this.pauseClaimedMaterializationJob(job.id);
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+      return isCancelled?.()
+        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+    }
 
     // Persist a row in context_compression_runs so operators can query
     // model/token costs later. Best-effort — recording failures must never
@@ -622,7 +666,11 @@ export class MaterializationCoordinator {
         // Telemetry must never escape — recordCompressionRun already swallows
         // its own errors, but defense-in-depth.
       }
-      if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+      if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+        return isCancelled?.()
+          ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+          : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+      }
     }
 
     // Emit a `memory.compression` timeline event so the user can see in chat
@@ -680,8 +728,10 @@ export class MaterializationCoordinator {
         completeJobId: job.id,
         completedAt: now,
         clearDirty: target,
+        expectedClaimOwner: claimOwner,
       });
-      if (abandoned.paused) return this.pauseClaimedMaterializationJob(job.id);
+      if (abandoned.claimLost) return { replicationQueued: false };
+      if (abandoned.paused) return this.pauseClaimedMaterializationJob(job.id, claimOwner);
       return {
         replicationQueued: false,
         compression,
@@ -712,7 +762,11 @@ export class MaterializationCoordinator {
     // the user intent: "a period of backend downtime means a gap in memory,
     // not a scar."
     const priorFailures = await client.run<number>('countConsecutiveFailedJobs', [target]);
-    if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+      return isCancelled?.()
+        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+    }
     const sdkFailed = !compression.fromSdk;
 
     if (sdkFailed) {
@@ -739,8 +793,10 @@ export class MaterializationCoordinator {
           completedAt: now,
           completionError: `SDK compression abandoned after ${totalFailuresIncludingCurrent} consecutive failures — events discarded, no summary written`,
           clearDirty: target,
+          expectedClaimOwner: claimOwner,
         });
-        if (abandoned.paused) return this.pauseClaimedMaterializationJob(job.id);
+        if (abandoned.claimLost) return { replicationQueued: false, compression };
+        if (abandoned.paused) return this.pauseClaimedMaterializationJob(job.id, claimOwner);
         return {
           replicationQueued: false,
           compression,
@@ -752,12 +808,17 @@ export class MaterializationCoordinator {
       // scrubbed here — the new design never writes tentatives, so the only
       // tentative rows that can exist are pre-migration leftovers.
       await client.run<number>('deleteTentativeProjections', [target.namespace, 'recent_summary']);
-      if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+      if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+        return isCancelled?.()
+          ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+          : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+      }
 
       // Retry path: keep staged events, leave dirty target in place, mark
       // job materialization_failed so the next trigger retries SDK.
       await client.run<void>('updateContextJob', [job.id, 'materialization_failed', { now,
         error: `SDK compression unavailable (attempt ${totalFailuresIncludingCurrent}/${MAX_SDK_RETRY_ATTEMPTS}) — kept raw events for retry`,
+        expectedClaimOwner: claimOwner,
       }]);
       return {
         replicationQueued: false,
@@ -769,7 +830,11 @@ export class MaterializationCoordinator {
     // tentative rows that might have been left behind by prior code.
     if (priorFailures > 0) {
       await client.run<number>('deleteTentativeProjections', [target.namespace, 'recent_summary']);
-      if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+      if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+        return isCancelled?.()
+          ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+          : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+      }
     }
 
     // Build the summary projection input (written atomically below).
@@ -813,7 +878,11 @@ export class MaterializationCoordinator {
     const replicationState = await client.run<ContextReplicationState | undefined>(
       'getReplicationState', [target.namespace],
     );
-    if (!isMemoryDaemonEnabled() || isCancelled?.()) return this.pauseClaimedMaterializationJob(job.id);
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+      return isCancelled?.()
+        ? this.releaseClaimedJobNow(job.id, claimOwner, now)
+        : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+    }
 
     // Atomic commit bundle: archive events + write summary (+ durable) + set
     // replication + delete staged + complete job + clear dirty in ONE SQLite
@@ -844,15 +913,24 @@ export class MaterializationCoordinator {
         completeJobId: job.id,
         completedAt: now,
         clearDirty: target,
+        expectedClaimOwner: claimOwner,
       });
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes('materialization_job_claim_lost')) {
+        return {
+          replicationQueued: false,
+          compression,
+        };
+      }
       if (isMemoryDisabledError(error) || !isMemoryDaemonEnabled()) {
-        return this.pauseClaimedMaterializationJob(job.id);
+        return this.pauseClaimedMaterializationJob(job.id, claimOwner);
       }
       // The whole bundle rolled back atomically — staged events remain, so the
       // target re-materializes cleanly on retry (no duplicate).
       await client.run<void>('updateContextJob', [job.id, 'materialization_failed', { now,
-        error: `commit_failed: ${error instanceof Error ? error.message : String(error)}`,
+        error: `commit_failed: ${message}`,
+        expectedClaimOwner: claimOwner,
       }]);
       incrementCounter('mem.materialization.commit_failed', { source: 'materializeTarget' });
       warnOncePerHour('mem.materialization.commit_failed', { error: error instanceof Error ? error.message : String(error) });
@@ -900,14 +978,10 @@ export class MaterializationCoordinator {
     }
     if (!isMemoryDaemonEnabled()) return [];
     const queued: ContextJobRecord[] = [];
-    const pendingForceFlush = new Set(await client.run<string[]>('listPendingForceFlushTargets', []));
+    const pendingForceFlush = new Set(await client.run<string[]>('pruneStalePendingForceFlushTargets', []));
+    if (!isMemoryDaemonEnabled()) return [];
     const dirtyTargets = await client.run<ContextDirtyTarget[]>('listDirtyTargets', [undefined]);
-    const liveDirtyKeys = new Set(dirtyTargets.map((entry) => serializeContextTarget(entry.target)));
-    for (const staleKey of pendingForceFlush) {
-      if (!liveDirtyKeys.has(staleKey)) {
-        await client.run('removePendingForceFlushTarget', [staleKey]).catch(() => {});
-      }
-    }
+    if (!isMemoryDaemonEnabled()) return [];
     for (const target of dirtyTargets) {
       if (!isMemoryDaemonEnabled()) return queued;
       const targetKey = serializeContextTarget(target.target);

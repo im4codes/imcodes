@@ -399,7 +399,7 @@ describe('MaterializationCoordinator', () => {
       // Simulate the worker by running the real atomic commit in-process.
       (async (op: string, args: unknown[]) => {
         if (op === 'claimContextJob') {
-          return claimContextJob(args[0] as string, args[1] as number);
+          return claimContextJob(args[0] as string, args[1] as number, args[2] as string | undefined);
         }
         if (op === 'commitMaterialization') {
           return commitMaterialization(args[0] as Parameters<typeof commitMaterialization>[0]);

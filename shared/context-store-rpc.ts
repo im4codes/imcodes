@@ -121,6 +121,7 @@ export const CONTEXT_STORE_L1_OPS = [
   'requeueAllProjectionsForReplication',
   'addPendingForceFlushTargets',
   'removePendingForceFlushTarget',
+  'pruneStalePendingForceFlushTargets',
   'listPendingForceFlushTargets',
   'clearDirtyTarget',
   'setContextMeta',

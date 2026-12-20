@@ -53,26 +53,51 @@ export interface ProcessedContextReplicationResult {
 
 type ReplicableProcessedProjection = Omit<ProcessedContextProjection, 'class'> & { class: ReplicableProcessedContextClass };
 
-function resolveConfirmedAckIds(
+interface ValidatedReplicationAck {
+  acceptedIds: string[];
+  retiredIds: string[];
+  incomplete: boolean;
+  invalid: boolean;
+}
+
+function validateAndExtractReplicationAck(
   ack: ReplicationAck,
   uploadedIds: readonly string[],
-  retiredSet: ReadonlySet<string>,
-): { acceptedIds: string[]; incomplete: boolean; invalid: boolean } {
-  if (!ack || typeof ack !== 'object' || ack.ok !== true) {
-    return { acceptedIds: [], incomplete: true, invalid: true };
+  extraAllowedRetiredIds: readonly string[] = [],
+): ValidatedReplicationAck {
+  if (!ack || typeof ack !== 'object' || Array.isArray(ack) || ack.ok !== true) {
+    return { acceptedIds: [], retiredIds: [], incomplete: true, invalid: true };
   }
   const uploadedSet = new Set(uploadedIds);
+  const allowedRetiredSet = new Set([...uploadedIds, ...extraAllowedRetiredIds]);
+  const retiredDedup = new Set<string>();
+  if (Array.isArray(ack.retiredIds)) {
+    for (const id of ack.retiredIds) {
+      if (typeof id === 'string') {
+        const trimmed = id.trim();
+        if (trimmed.length > 0 && allowedRetiredSet.has(trimmed)) {
+          retiredDedup.add(trimmed);
+        }
+      }
+    }
+  }
+  const retiredIds = Array.from(retiredDedup);
+  const retiredSet = new Set(retiredIds);
   if (Array.isArray(ack.acceptedIds)) {
     const dedup = new Set<string>();
     for (const id of ack.acceptedIds) {
-      if (typeof id === 'string' && id.trim().length > 0 && uploadedSet.has(id) && !retiredSet.has(id)) {
-        dedup.add(id);
+      if (typeof id === 'string') {
+        const trimmed = id.trim();
+        if (trimmed.length > 0 && uploadedSet.has(trimmed) && !retiredSet.has(trimmed)) {
+          dedup.add(trimmed);
+        }
       }
     }
     const acceptedIds = Array.from(dedup);
     const expectedCount = uploadedIds.filter((id) => !retiredSet.has(id)).length;
     return {
       acceptedIds,
+      retiredIds,
       incomplete: acceptedIds.length < expectedCount,
       invalid: false,
     };
@@ -85,9 +110,9 @@ function resolveConfirmedAckIds(
     && Number.isInteger(ack.projectionCount)
     && ack.projectionCount === expectedIds.length
   ) {
-    return { acceptedIds: expectedIds, incomplete: false, invalid: false };
+    return { acceptedIds: expectedIds, retiredIds, incomplete: false, invalid: false };
   }
-  return { acceptedIds: [], incomplete: true, invalid: false };
+  return { acceptedIds: [], retiredIds, incomplete: true, invalid: false };
 }
 
 export async function replicatePendingProcessedContext(
@@ -158,21 +183,23 @@ export async function replicatePendingProcessedContext(
         namespace: state.namespace,
         projections: outboundProjections,
       });
-      const retiredIds = Array.isArray(ack.retiredIds)
-        ? ack.retiredIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-        : [];
-      if (retiredIds.length > 0) {
-        allRetiredIds.push(...retiredIds);
-        await client.run<number>('retireProcessedProjectionsByIds', [retiredIds]);
-      }
-      const retiredSet = new Set(retiredIds);
       const uploadedIds = outboundProjections.map((projection) => projection.id);
-      const resolvedAck = resolveConfirmedAckIds(ack, uploadedIds, retiredSet);
+      const extraAllowedRetiredIds = outboundProjections
+        .map((projection) => ('supersedeTargetId' in projection && typeof projection.supersedeTargetId === 'string'
+          ? projection.supersedeTargetId
+          : undefined))
+        .filter((id): id is string => Boolean(id));
+      const resolvedAck = validateAndExtractReplicationAck(ack, uploadedIds, extraAllowedRetiredIds);
       if (resolvedAck.invalid) {
         const invalidError = 'invalid_replication_ack';
         await recordReplError(state.namespace, invalidError);
         failures.push({ namespace: state.namespace, error: invalidError });
         continue;
+      }
+      const retiredIds = resolvedAck.retiredIds;
+      if (retiredIds.length > 0) {
+        allRetiredIds.push(...retiredIds);
+        await client.run<number>('retireProcessedProjectionsByIds', [retiredIds]);
       }
       const batchAcceptedIds = resolvedAck.acceptedIds;
       acceptedIds.push(...batchAcceptedIds);
@@ -358,12 +385,11 @@ export async function replicateProcessedProjectionDirect(
     namespace: input.namespace,
     projections: [sanitized],
   });
-  const retiredIds = Array.isArray(ack.retiredIds)
-    ? ack.retiredIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-    : [];
-  const retiredSet = new Set(retiredIds);
-  const resolved = resolveConfirmedAckIds(ack, [sanitized.id], retiredSet);
-  return { acceptedIds: resolved.acceptedIds, retiredIds };
+  const resolved = validateAndExtractReplicationAck(ack, [sanitized.id]);
+  if (resolved.invalid) {
+    throw new Error('invalid_replication_ack');
+  }
+  return { acceptedIds: resolved.acceptedIds, retiredIds: resolved.retiredIds };
 }
 
 /**
@@ -405,10 +431,12 @@ export async function replicateSupersedeProjectionDirect(
     throw new Error('invalid_replication_ack_json');
   }
   const ack = parsed as ReplicationAck;
-  const acceptedIds = Array.isArray(ack.acceptedIds) ? ack.acceptedIds : [];
-  const retiredIds = Array.isArray(ack.retiredIds) ? ack.retiredIds : [];
-  if (!acceptedIds.includes(sanitized.id) || !retiredIds.includes(input.supersedeTargetId)) {
+  const resolved = validateAndExtractReplicationAck(ack, [sanitized.id], [input.supersedeTargetId]);
+  if (resolved.invalid) {
+    throw new Error('invalid_replication_ack');
+  }
+  if (!resolved.acceptedIds.includes(sanitized.id) || !resolved.retiredIds.includes(input.supersedeTargetId)) {
     throw new Error('atomic_supersede_incomplete_server_ack');
   }
-  return { acceptedIds, retiredIds };
+  return { acceptedIds: resolved.acceptedIds, retiredIds: resolved.retiredIds };
 }
