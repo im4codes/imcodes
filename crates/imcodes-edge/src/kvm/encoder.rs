@@ -1035,6 +1035,7 @@ pub(crate) struct HostSystemProbeCache {
     pub(crate) native: Option<(Instant, FfmpegCapabilities)>,
     pub(crate) default_entry: Option<(Instant, FfmpegCapabilities)>,
     pub(crate) by_ffmpeg_path: HashMap<String, (Instant, FfmpegCapabilities)>,
+    default_probe_flight: Arc<Mutex<()>>,
 }
 
 fn cache_entry_for_path<'a>(
@@ -1077,6 +1078,36 @@ pub(crate) fn system_probe_cache_ttl(caps: &FfmpegCapabilities) -> Duration {
     effective_probe_cache_ttl(caps, SYSTEM_PROBE_NEGATIVE_CACHE_TTL)
 }
 
+fn check_probe_cache(
+    cache: &HostSystemProbeCache,
+    ffmpeg_path: Option<&str>,
+    negative_ttl: Duration,
+    active_hw_sessions: usize,
+) -> Option<FfmpegCapabilities> {
+    if active_hw_sessions > 0 {
+        if let Some((_, ref native_caps)) = cache.native {
+            return Some(native_caps.clone());
+        }
+        if let Some((_, ref slot_caps)) = cache_entry_for_path(cache, ffmpeg_path) {
+            if slot_caps.is_h264_available() {
+                return Some(slot_caps.clone());
+            }
+        }
+    }
+    // A fresh NativeV4l2m2m positive result short-circuits every caller regardless of ffmpeg_path.
+    if let Some((probed_at, ref native_caps)) = cache.native {
+        if probed_at.elapsed() < SYSTEM_PROBE_CACHE_TTL {
+            return Some(native_caps.clone());
+        }
+    }
+    if let Some((probed_at, ref slot_caps)) = cache_entry_for_path(cache, ffmpeg_path) {
+        if probed_at.elapsed() < effective_probe_cache_ttl(slot_caps, negative_ttl) {
+            return Some(slot_caps.clone());
+        }
+    }
+    None
+}
+
 pub(crate) async fn probe_system_ffmpeg_cached_with<G, F, Fut>(
     cache: &Mutex<HostSystemProbeCache>,
     ffmpeg_path: Option<&str>,
@@ -1089,31 +1120,36 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = FfmpegCapabilities>,
 {
-    let mut guard = cache.lock().await;
-    // Always read active hardware session count inside the cache lock (never a pre-lock snapshot).
-    if active_hw_sessions() > 0 {
-        if let Some((_, ref native_caps)) = guard.native {
-            return native_caps.clone();
+    let default_flight = {
+        let guard = cache.lock().await;
+        // Always read active hardware session count inside the cache lock (never a pre-lock snapshot).
+        if let Some(hit) = check_probe_cache(&guard, ffmpeg_path, negative_ttl, active_hw_sessions())
+        {
+            return hit;
         }
-        if let Some((_, ref slot_caps)) = cache_entry_for_path(&guard, ffmpeg_path) {
-            if slot_caps.is_h264_available() {
-                return slot_caps.clone();
-            }
+        ffmpeg_path
+            .is_none()
+            .then(|| Arc::clone(&guard.default_probe_flight))
+    };
+
+    // Only serialize cold default (`ffmpeg_path: None`) probes to avoid a thundering herd.
+    // Explicit `ffmpeg_path: Some(...)` probes never hold `cache` or `default_probe_flight`
+    // across `probe_fn().await`, so slow custom/mock binaries cannot block default probes.
+    let _default_flight_guard = if let Some(ref flight) = default_flight {
+        let flight_guard = flight.lock().await;
+        let guard = cache.lock().await;
+        if let Some(hit) = check_probe_cache(&guard, ffmpeg_path, negative_ttl, active_hw_sessions())
+        {
+            return hit;
         }
-    }
-    // A fresh NativeV4l2m2m positive result short-circuits every caller regardless of ffmpeg_path.
-    if let Some((probed_at, ref native_caps)) = guard.native {
-        if probed_at.elapsed() < SYSTEM_PROBE_CACHE_TTL {
-            return native_caps.clone();
-        }
-    }
-    if let Some((probed_at, ref slot_caps)) = cache_entry_for_path(&guard, ffmpeg_path) {
-        if probed_at.elapsed() < effective_probe_cache_ttl(slot_caps, negative_ttl) {
-            return slot_caps.clone();
-        }
-    }
+        Some(flight_guard)
+    } else {
+        None
+    };
+
     let caps = probe_fn().await;
     let now = Instant::now();
+    let mut guard = cache.lock().await;
     if caps.selected_h264 == Some(KvmEncoderBackend::NativeV4l2m2m) {
         guard.native = Some((now, caps.clone()));
         set_cache_entry_for_path(&mut guard, ffmpeg_path, (now, caps.clone()));

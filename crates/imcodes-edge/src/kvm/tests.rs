@@ -13959,6 +13959,305 @@ async fn system_probe_cache_skips_reprobe_while_hw_h264_active_and_releases_on_g
     assert_eq!(neg_probes.load(Ordering::Acquire), 1);
 }
 
+#[tokio::test]
+async fn slow_custom_ffmpeg_probe_does_not_block_default_or_other_path_and_preserves_native_cache() {
+    use super::encoder::{
+        probe_system_ffmpeg_cached_with, ActiveHwH264SessionGuard, FfmpegCapabilities,
+        HostSystemProbeCache, KvmEncoderBackend, SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{oneshot, Mutex};
+
+    let cache = Arc::new(Mutex::new(HostSystemProbeCache::default()));
+    let active_hw = Arc::new(AtomicUsize::new(0));
+    let (slow_entered_tx, slow_entered_rx) = oneshot::channel::<()>();
+    let (slow_release_tx, slow_release_rx) = oneshot::channel::<()>();
+
+    let slow_caps = FfmpegCapabilities {
+        ffmpeg_bin: Some("/tmp/slow-mock-ffmpeg".to_string()),
+        selected_h264: Some(KvmEncoderBackend::FfmpegLibx264),
+        available_h264_encoders: vec![KvmEncoderBackend::FfmpegLibx264],
+        ..Default::default()
+    };
+    let other_caps = FfmpegCapabilities {
+        ffmpeg_bin: Some("/tmp/other-fast-ffmpeg".to_string()),
+        selected_h264: Some(KvmEncoderBackend::FfmpegLibx264),
+        available_h264_encoders: vec![KvmEncoderBackend::FfmpegLibx264],
+        ..Default::default()
+    };
+    let native_caps = FfmpegCapabilities {
+        ffmpeg_bin: None,
+        selected_h264: Some(KvmEncoderBackend::NativeV4l2m2m),
+        available_h264_encoders: vec![KvmEncoderBackend::NativeV4l2m2m],
+        v4l2_m2m_device: Some("/dev/video0".to_string()),
+        ..Default::default()
+    };
+
+    // Task A: slow explicit `ffmpeg_path: Some(...)` blocks on barrier inside probe_fn.
+    let cache_a = Arc::clone(&cache);
+    let active_a = Arc::clone(&active_hw);
+    let slow_caps_a = slow_caps.clone();
+    let task_a = tokio::spawn(async move {
+        probe_system_ffmpeg_cached_with(
+            &cache_a,
+            Some("/tmp/slow-mock-ffmpeg"),
+            SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+            || active_a.load(Ordering::Acquire),
+            || async move {
+                let _ = slow_entered_tx.send(());
+                let _ = slow_release_rx.await;
+                slow_caps_a
+            },
+        )
+        .await
+    });
+
+    timeout(Duration::from_secs(2), slow_entered_rx)
+        .await
+        .expect("task A did not enter slow probe_fn")
+        .expect("slow_entered_tx dropped");
+
+    // Task C: different explicit `ffmpeg_path: Some(...)` must finish immediately while Task A is blocked.
+    let other_res = timeout(
+        Duration::from_millis(500),
+        probe_system_ffmpeg_cached_with(
+            &cache,
+            Some("/tmp/other-fast-ffmpeg"),
+            SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+            || active_hw.load(Ordering::Acquire),
+            || async { other_caps.clone() },
+        ),
+    )
+    .await
+    .expect("other explicit ffmpeg_path probe was blocked by slow custom probe");
+    assert_eq!(other_res.ffmpeg_bin.as_deref(), Some("/tmp/other-fast-ffmpeg"));
+
+    // Task B: default `ffmpeg_path: None` must finish immediately while Task A is blocked.
+    let default_res = timeout(
+        Duration::from_millis(500),
+        probe_system_ffmpeg_cached_with(
+            &cache,
+            None,
+            SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+            || active_hw.load(Ordering::Acquire),
+            || async { native_caps.clone() },
+        ),
+    )
+    .await
+    .expect("default ffmpeg_path: None probe was blocked by slow custom probe");
+    assert_eq!(default_res.selected_h264, Some(KvmEncoderBackend::NativeV4l2m2m));
+
+    // Subsequent explicit `ffmpeg_path` immediately hits the shared fresh NativeV4l2m2m cache.
+    let shared_hit_probes = Arc::new(AtomicUsize::new(0));
+    let shared_hit_probes_c = Arc::clone(&shared_hit_probes);
+    let shared_hit = probe_system_ffmpeg_cached_with(
+        &cache,
+        Some("/tmp/never-called-ffmpeg"),
+        SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+        || active_hw.load(Ordering::Acquire),
+        || async move {
+            shared_hit_probes_c.fetch_add(1, Ordering::AcqRel);
+            FfmpegCapabilities::default()
+        },
+    )
+    .await;
+    assert_eq!(shared_hit.selected_h264, Some(KvmEncoderBackend::NativeV4l2m2m));
+    assert_eq!(shared_hit_probes.load(Ordering::Acquire), 0);
+
+    // Activate a native HW session before releasing Task A: Task A's non-native writeback MUST
+    // return the cached native capability and NOT pollute `/tmp/slow-mock-ffmpeg` or overwrite `native`.
+    let hw_guard = ActiveHwH264SessionGuard::acquire_on(Arc::clone(&active_hw));
+    let _ = slow_release_tx.send(());
+    let task_a_res = timeout(Duration::from_secs(2), task_a)
+        .await
+        .expect("task A did not complete after barrier release")
+        .expect("task A panicked");
+    assert_eq!(task_a_res.selected_h264, Some(KvmEncoderBackend::NativeV4l2m2m));
+    {
+        let g = cache.lock().await;
+        assert_eq!(
+            g.native.as_ref().and_then(|(_, c)| c.selected_h264),
+            Some(KvmEncoderBackend::NativeV4l2m2m)
+        );
+        assert!(!g.by_ffmpeg_path.contains_key("/tmp/slow-mock-ffmpeg"));
+    }
+    drop(hw_guard);
+
+    // Without an active HW session, a slow non-native explicit probe writes its own slot while
+    // preserving the existing fresh `cache.native` entry.
+    let (slow2_entered_tx, slow2_entered_rx) = oneshot::channel::<()>();
+    let (slow2_release_tx, slow2_release_rx) = oneshot::channel::<()>();
+    let cache_a2 = Arc::clone(&cache);
+    let active_a2 = Arc::clone(&active_hw);
+    {
+        let mut g = cache_a2.lock().await;
+        g.native = Some((
+            std::time::Instant::now() - super::encoder::SYSTEM_PROBE_CACHE_TTL - Duration::from_secs(5),
+            native_caps.clone(),
+        ));
+    }
+
+    let task_a2 = tokio::spawn(async move {
+        probe_system_ffmpeg_cached_with(
+            &cache_a2,
+            Some("/tmp/slow-mock-ffmpeg-2"),
+            SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+            || active_a2.load(Ordering::Acquire),
+            || async move {
+                let _ = slow2_entered_tx.send(());
+                let _ = slow2_release_rx.await;
+                slow_caps
+            },
+        )
+        .await
+    });
+    timeout(Duration::from_secs(2), slow2_entered_rx)
+        .await
+        .expect("task A2 did not enter slow probe_fn")
+        .expect("slow2_entered_tx dropped");
+    // Refresh `native` concurrently while task A2 is in flight.
+    {
+        let mut g = cache.lock().await;
+        g.native = Some((std::time::Instant::now(), native_caps.clone()));
+    }
+    let _ = slow2_release_tx.send(());
+    let task_a2_res = timeout(Duration::from_secs(2), task_a2)
+        .await
+        .expect("task A2 did not finish")
+        .expect("task A2 panicked");
+    assert_eq!(task_a2_res.ffmpeg_bin.as_deref(), Some("/tmp/slow-mock-ffmpeg"));
+    {
+        let g = cache.lock().await;
+        assert_eq!(
+            g.native.as_ref().and_then(|(_, c)| c.selected_h264),
+            Some(KvmEncoderBackend::NativeV4l2m2m)
+        );
+        assert_eq!(
+            g.by_ffmpeg_path
+                .get("/tmp/slow-mock-ffmpeg-2")
+                .and_then(|(_, c)| c.ffmpeg_bin.as_deref()),
+            Some("/tmp/slow-mock-ffmpeg")
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_default_probes_deduplicate_and_cancel_leaves_cache_unlocked() {
+    use super::encoder::{
+        probe_system_ffmpeg_cached_with, FfmpegCapabilities, HostSystemProbeCache,
+        KvmEncoderBackend, SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{oneshot, Mutex};
+
+    let cache = Arc::new(Mutex::new(HostSystemProbeCache::default()));
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let native_caps = FfmpegCapabilities {
+        ffmpeg_bin: None,
+        selected_h264: Some(KvmEncoderBackend::NativeV4l2m2m),
+        available_h264_encoders: vec![KvmEncoderBackend::NativeV4l2m2m],
+        v4l2_m2m_device: Some("/dev/video0".to_string()),
+        ..Default::default()
+    };
+
+    let c1 = Arc::clone(&cache);
+    let p1 = Arc::clone(&probe_calls);
+    let n1 = native_caps.clone();
+    let t1 = tokio::spawn(async move {
+        probe_system_ffmpeg_cached_with(
+            &c1,
+            None,
+            SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+            || 0,
+            || async move {
+                p1.fetch_add(1, Ordering::AcqRel);
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                n1
+            },
+        )
+        .await
+    });
+
+    timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("first default probe did not start")
+        .expect("entered_tx dropped");
+
+    let c2 = Arc::clone(&cache);
+    let p2 = Arc::clone(&probe_calls);
+    let n2 = native_caps.clone();
+    let t2 = tokio::spawn(async move {
+        probe_system_ffmpeg_cached_with(
+            &c2,
+            None,
+            SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+            || 0,
+            || async move {
+                p2.fetch_add(1, Ordering::AcqRel);
+                n2
+            },
+        )
+        .await
+    });
+
+    // Yield so t2 parks on default_probe_flight before t1 completes.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = release_tx.send(());
+    let (r1, r2) = timeout(Duration::from_secs(2), async {
+        (t1.await.expect("t1 panic"), t2.await.expect("t2 panic"))
+    })
+    .await
+    .expect("concurrent default probes did not finish");
+    assert_eq!(r1.selected_h264, Some(KvmEncoderBackend::NativeV4l2m2m));
+    assert_eq!(r2.selected_h264, Some(KvmEncoderBackend::NativeV4l2m2m));
+    assert_eq!(
+        probe_calls.load(Ordering::Acquire),
+        1,
+        "concurrent cold default probes must deduplicate via default_probe_flight"
+    );
+
+    // Dropping/aborting an in-flight probe must leave both `cache` and `default_probe_flight` unlocked.
+    let cancel_cache = Arc::new(Mutex::new(HostSystemProbeCache::default()));
+    let (cancel_entered_tx, cancel_entered_rx) = oneshot::channel::<()>();
+    let cc = Arc::clone(&cancel_cache);
+    let aborted_task = tokio::spawn(async move {
+        probe_system_ffmpeg_cached_with(
+            &cc,
+            None,
+            SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+            || 0,
+            || async move {
+                let _ = cancel_entered_tx.send(());
+                std::future::pending::<FfmpegCapabilities>().await
+            },
+        )
+        .await
+    });
+    timeout(Duration::from_secs(2), cancel_entered_rx)
+        .await
+        .expect("cancelled probe did not enter probe_fn")
+        .expect("cancel_entered_tx dropped");
+    aborted_task.abort();
+    let _ = aborted_task.await;
+
+    let after_cancel = timeout(
+        Duration::from_millis(500),
+        probe_system_ffmpeg_cached_with(
+            &cancel_cache,
+            None,
+            SYSTEM_PROBE_NEGATIVE_CACHE_TTL,
+            || 0,
+            || async { native_caps },
+        ),
+    )
+    .await
+    .expect("probe after cancel was deadlocked");
+    assert_eq!(after_cancel.selected_h264, Some(KvmEncoderBackend::NativeV4l2m2m));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn probe_ffmpeg_capabilities_short_circuits_with_zero_ffmpeg_calls_when_native_v4l2m2m_succeeds() {
