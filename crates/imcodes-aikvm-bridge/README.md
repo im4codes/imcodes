@@ -8,19 +8,21 @@ Capabilities advertised in `ping`:
 
 ## 1. Enable `acm.usb0` in Linux ConfigFS Composite Gadget
 
-Add an ACM serial function alongside your existing HID/MSD functions inside the gadget directory (example paths shown for a generic ConfigFS gadget):
+Add an ACM serial function alongside your existing HID/MSD functions. Set `GADGET` to your existing composite gadget directory, save and unbind `UDC` before linking `acm.usb0`, then rebind `UDC`:
 
 ```sh
-GADGET=/sys/kernel/config/usb_gadget/<gadget>
+set -eu
+GADGET="${GADGET:?set GADGET to /sys/kernel/config/usb_gadget/<name>}"
+PREV_UDC="$(cat "$GADGET/UDC")"
+test -n "$PREV_UDC"
+printf '\n' > "$GADGET/UDC"
 mkdir -p "$GADGET/functions/acm.usb0"
-ln -s "$GADGET/functions/acm.usb0" "$GADGET/configs/c.1/"
-# Rebind UDC after changing functions
-UDC=$(cat "$GADGET/UDC")
-echo "" > "$GADGET/UDC"
-echo "$UDC" > "$GADGET/UDC"
+ln -sfn "$GADGET/functions/acm.usb0" "$GADGET/configs/c.1/acm.usb0"
+printf '%s\n' "$PREV_UDC" > "$GADGET/UDC"
+test -c /dev/ttyGS0 && echo "ACM serial ready at /dev/ttyGS0"
 ```
 
-After rebinding, the Linux host exposes `/dev/ttyGS0` (or override with `IMCODES_KVM_UI_SERIAL_DEV`). Windows automatically binds `usbser.sys` and exposes a `USB Serial Device (COMx)` matching the gadget VID/PID (`1d6b:0104` by default).
+You can override the Linux serial device path with `IMCODES_KVM_UI_SERIAL_DEV`. Windows automatically binds `usbser.sys` and exposes a `USB Serial Device (COMx)` matching the gadget VID/PID (`1d6b:0104` by default).
 
 ## 2. Run `imcodes-aikvm-bridge.exe` on Windows
 
@@ -43,4 +45,4 @@ Copy `imcodes-aikvm-bridge.exe` to the target Windows machine (for example via v
 - Standard interactive processes (`asInvoker`) can inspect and type into normal same-integrity windows immediately.
 - When the foreground window runs at a higher integrity level (for example an elevated prompt/installer) and the bridge lacks UIAccess or elevation, Windows UIPI blocks `SendInput` before posting any event. The bridge returns `input_blocked` (zero events sent), and `imcodes-edge` automatically falls back to physical USB HID.
 - When `/dev/ttyGS0` is absent, disconnected, or an older bridge omits `type_text` from `ping.capabilities`, `imcodes-edge` caches the negative result briefly (3s when absent) and routes typing directly through physical USB HID without extra per-call latency.
-- If a failure occurs *after* at least one input event has already been dispatched (or on post-write timeout/disconnect), the error is reported as `direct_input_partial_delivery` / `timeout` and `imcodes-edge` fails closed without replaying via physical USB HID.
+- If a failure occurs *after* at least one input event has already been dispatched (or on post-write timeout/disconnect), the error is reported as `direct_input_partial_delivery` (preserving timeout info) and `imcodes-edge` fails closed without retrying or replaying via physical USB HID.

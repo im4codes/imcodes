@@ -1190,12 +1190,32 @@ impl KvmPlugin {
                         );
                     }
                     self.video.record_input_activity();
+                    let bridge_ctx = usb_ui_bridge::UiBridgeCancelContext {
+                        cancel_flag: cancel_flag.clone(),
+                        conn_gen: Some(Arc::clone(&self.conn_gen)),
+                        expected_conn_gen,
+                        deadline: std::time::Instant::now() + Duration::from_millis(4_500),
+                    };
                     match self
                         .ui_bridge
-                        .type_text(text, Duration::from_millis(4_500))
+                        .type_text_cancellable(text, bridge_ctx)
                         .await
                     {
                         Ok(_) => {
+                            if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                                return ComputerUseResultPayload::failure(
+                                    "cancelled: action cancelled during type_text",
+                                    false,
+                                );
+                            }
+                            if expected_conn_gen
+                                .is_some_and(|g| self.conn_gen.load(Ordering::Acquire) != g)
+                            {
+                                return ComputerUseResultPayload::failure(
+                                    format!("{KVM_ERROR_KVM_UNAVAILABLE}: Connection closed during type_text"),
+                                    false,
+                                );
+                            }
                             let want_image =
                                 args.get("includeImage").and_then(|v| v.as_bool()) == Some(true)
                                     || args.get("returnStateAfter").and_then(|v| v.as_str())
@@ -1240,10 +1260,14 @@ impl KvmPlugin {
                             }
                         }
                         Err(err) => {
-                            // Fail closed on partial delivery, timeout, or uncertain errors (NEVER replay via HID).
+                            // Fail closed on partial delivery, timeout, cancel, or uncertain errors (NEVER replay via HID).
+                            let msg_lower = err.message.to_ascii_lowercase();
+                            let timed_out = err.code == KVM_ERROR_TIMEOUT
+                                || msg_lower.contains("timed out")
+                                || msg_lower.contains("timeout");
                             return ComputerUseResultPayload::failure(
                                 format!("{}: {}", err.code, err.message),
-                                err.code == KVM_ERROR_TIMEOUT,
+                                timed_out,
                             );
                         }
                     }

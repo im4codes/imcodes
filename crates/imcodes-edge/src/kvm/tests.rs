@@ -12977,6 +12977,265 @@ async fn kvm_plugin_routes_type_text_via_ui_bridge_with_safe_hid_fallback_and_no
         .await;
     assert!(!gen_res.ok);
     assert!(hid_gen.lock().unwrap().is_empty(), "conn_gen mismatch must NEVER fall back to HID");
+
+    // 8. Success reply where cancel changed mid-call fails closed (not ok: true).
+    let hid_late = Arc::new(StdMutex::new(Vec::new()));
+    let mut plugin_late = make_plugin(Arc::clone(&hid_late));
+    let late_cancel = Arc::new(AtomicBool::new(false));
+    let late_cancel_cb = Arc::clone(&late_cancel);
+    plugin_late.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        SeqTransport {
+            replies: StdMutex::new(
+                vec![
+                    Ok(BridgeResponse::ok_ping_with_caps(
+                        "ping-1".into(),
+                        "windows",
+                        true,
+                        false,
+                        vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+                    )),
+                    Ok(BridgeResponse::ok_type_text("type-2".into(), true)),
+                ]
+                .into(),
+            ),
+            ops: StdMutex::new(Vec::new()),
+            on_roundtrip: Some(Box::new(move |op| {
+                if op == OP_TYPE_TEXT {
+                    late_cancel_cb.store(true, Ordering::Release);
+                }
+            })),
+        },
+    ))));
+    let late_res = plugin_late
+        .execute_ocu_tool_cancellable("type_text", &text_args("abc"), Some(late_cancel), None)
+        .await;
+    assert!(!late_res.ok, "cancel during successful bridge type_text must fail closed");
+    assert!(hid_late.lock().unwrap().is_empty());
+
+    // 9. Explicit `retries: 2` action_batch where bridge type_text times out post-write:
+    //    must attempt EXACTLY ONCE and send ZERO HID commands!
+    let hid_batch = Arc::new(StdMutex::new(Vec::new()));
+    let mut plugin_batch = KvmPlugin::from_driver(Arc::new(RecordingDriver {
+        res: KvmProbeResult {
+            available: true,
+            backend: Some("rec".to_string()),
+            hid: true,
+            ..Default::default()
+        },
+        hid_cmds: Arc::clone(&hid_batch),
+    }));
+    let batch_tx = Arc::new(SeqTransport {
+        replies: StdMutex::new(
+            vec![
+                Ok(BridgeResponse::ok_ping_with_caps(
+                    "ping-1".into(),
+                    "windows",
+                    true,
+                    false,
+                    vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+                )),
+                Err(KvmError::new(
+                    KVM_ERROR_TIMEOUT,
+                    "USB UIA bridge type_text timed out waiting for reply",
+                )),
+            ]
+            .into(),
+        ),
+        ops: StdMutex::new(Vec::new()),
+        on_roundtrip: None,
+    });
+    plugin_batch.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(
+        Arc::clone(&batch_tx) as Arc<dyn SerialBridgeTransport>,
+    )));
+    let plugin_batch = Arc::new(plugin_batch);
+    let mut mgr_inner = ComputerUseManager::new().with_kvm_plugin(Arc::clone(&plugin_batch));
+    mgr_inner.test_force_missing_desktop_ocu = true;
+    let mgr = Arc::new(mgr_inner);
+    let (_ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+    let (auth_tx, auth_rx) = watch::channel(true);
+    plugin_batch.on_authenticated(_ws_tx, auth_rx.clone());
+    let _ = tokio::time::timeout(Duration::from_secs(5), ws_rx.recv()).await;
+    let _keep_auth = auth_tx;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    mgr.dispatch(
+        json!({
+            "type": COMPUTER_USE_MSG,
+            "correlationId": "corr_kvm_bridge_no_retry",
+            "tool": "action_batch",
+            "arguments": {
+                "returnStateAfter": "none",
+                "stopOnWindowChange": false,
+                "steps": [
+                    {
+                        "tool": "type_text",
+                        "retries": 2,
+                        "arguments": { "text": "no-double-type" }
+                    }
+                ]
+            },
+            "timeoutMs": 5000
+        }),
+        out_tx,
+        auth_rx,
+    )
+    .await;
+    let batch_res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch_res["ok"], false, "{batch_res}");
+    assert_eq!(batch_res["timedOut"], true, "{batch_res}");
+    let type_attempts = batch_tx
+        .ops
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|op| op.as_str() == OP_TYPE_TEXT)
+        .count();
+    assert_eq!(type_attempts, 1, "action_batch must NOT retry post-write bridge timeout");
+    assert!(
+        hid_batch.lock().unwrap().is_empty(),
+        "action_batch retry must NEVER fall back to HID after post-write bridge timeout"
+    );
+}
+
+#[tokio::test]
+async fn queued_bridge_type_text_aborts_before_dispatch_when_cancelled_behind_held_lock() {
+    use super::driver::{KvmCapturedFrame, KvmMsdRequest};
+    use super::usb_ui_bridge::{
+        SerialBridgeTransport, UiBridgeCancelContext, UsbUiBridgeClient,
+        KVM_ERROR_UI_BRIDGE_CANCELLED,
+    };
+    use futures_util::future::BoxFuture;
+    use imcodes_aikvm_bridge::protocol::{decode_frame, BridgeRequest, BridgeResponse, CAP_TYPE_TEXT, CAP_UI_TREE};
+    use std::sync::Mutex as StdMutex;
+
+    struct DummyDriver {
+        hid_cmds: Arc<StdMutex<Vec<KvmHidCommand>>>,
+    }
+    impl KvmDriver for DummyDriver {
+        fn driver_id(&self) -> &'static str { "dummy" }
+        fn backend_id(&self) -> String { "dummy".to_string() }
+        fn has_explicit_configuration(&self) -> bool { true }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            Box::pin(async {
+                KvmProbeResult {
+                    available: true,
+                    backend: Some("dummy".to_string()),
+                    hid: true,
+                    ..Default::default()
+                }
+            })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            Box::pin(async { Err(KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "no video")) })
+        }
+        fn start_stream(
+            &self,
+            _frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            _stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Err(KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "no stream")) })
+        }
+        fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            self.hid_cmds.lock().unwrap().push(cmd);
+            Box::pin(async { Ok(()) })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    struct LockedTransport {
+        lock: Arc<StdMutex<()>>,
+        dispatched_type_text: Arc<AtomicBool>,
+    }
+    impl SerialBridgeTransport for LockedTransport {
+        fn device_label(&self) -> String { "/dev/ttyGS-locked".to_string() }
+        fn roundtrip(&self, request_frame: &[u8], request_id: &str, _timeout: Duration) -> Result<BridgeResponse, KvmError> {
+            let line = request_frame.strip_suffix(b"\n").unwrap_or(request_frame);
+            let req: BridgeRequest = decode_frame(line).unwrap();
+            if req.op == "ping" {
+                return Ok(BridgeResponse::ok_ping_with_caps(
+                    request_id.to_string(),
+                    "windows",
+                    true,
+                    false,
+                    vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+                ));
+            }
+            self.dispatched_type_text.store(true, Ordering::Release);
+            Ok(BridgeResponse::ok_type_text(request_id.to_string(), true))
+        }
+        fn roundtrip_cancellable(
+            &self,
+            request_frame: &[u8],
+            request_id: &str,
+            ctx: &UiBridgeCancelContext,
+        ) -> Result<BridgeResponse, KvmError> {
+            let _guard = loop {
+                if ctx.is_cancelled() {
+                    return Err(KvmError::new(
+                        KVM_ERROR_UI_BRIDGE_CANCELLED,
+                        "cancelled while waiting for lock",
+                    ));
+                }
+                match self.lock.try_lock() {
+                    Ok(g) => break g,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if ctx.remaining().is_zero() {
+                            return Err(KvmError::new(KVM_ERROR_TIMEOUT, "lock timeout"));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => unreachable!(),
+                }
+            };
+            if ctx.is_cancelled() {
+                return Err(KvmError::new(KVM_ERROR_UI_BRIDGE_CANCELLED, "cancelled after lock"));
+            }
+            self.roundtrip(request_frame, request_id, ctx.remaining())
+        }
+    }
+
+    let hid_cmds = Arc::new(StdMutex::new(Vec::new()));
+    let lock = Arc::new(StdMutex::new(()));
+    let dispatched = Arc::new(AtomicBool::new(false));
+    let mut plugin = KvmPlugin::from_driver(Arc::new(DummyDriver {
+        hid_cmds: Arc::clone(&hid_cmds),
+    }));
+    let bridge = Arc::new(UsbUiBridgeClient::from_transport(Arc::new(LockedTransport {
+        lock: Arc::clone(&lock),
+        dispatched_type_text: Arc::clone(&dispatched),
+    })));
+    assert!(bridge.ensure_type_text_capability(Duration::from_secs(1)).await.unwrap());
+    plugin.set_ui_bridge_for_test(bridge);
+    let plugin = Arc::new(plugin);
+
+    // Hold the serial lock simulating a slow prior UI tree call.
+    let held = lock.lock().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let plugin_bg = Arc::clone(&plugin);
+    let mut m = Map::new();
+    m.insert("text".to_string(), json!("never-send"));
+    let task = tokio::spawn(async move {
+        plugin_bg
+            .execute_ocu_tool_cancellable("type_text", &m, Some(cancel_bg), None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    cancel.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(held);
+
+    let res = task.await.unwrap();
+    assert!(!res.ok, "{res:?}");
+    assert!(!dispatched.load(Ordering::Acquire), "queued type_text MUST NOT dispatch after cancel");
+    assert!(hid_cmds.lock().unwrap().is_empty(), "queued cancel MUST NOT fall back to HID");
 }
 
 #[tokio::test]

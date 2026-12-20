@@ -10,21 +10,84 @@ use imcodes_aikvm_bridge::protocol::{
 };
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const ENV_KVM_UI_SERIAL_DEV: &str = "IMCODES_KVM_UI_SERIAL_DEV";
 pub const DEFAULT_UI_SERIAL_DEV: &str = "/dev/ttyGS0";
 pub const KVM_ERROR_UI_BRIDGE_UNAVAILABLE: &str = "ui_bridge_unavailable";
+pub const KVM_ERROR_UI_BRIDGE_CANCELLED: &str = "cancelled";
 
 const NEGATIVE_PROBE_CACHE_TTL: Duration = Duration::from_secs(3);
 const POSITIVE_PING_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Caller-supplied cancellation, connection-generation, and enqueue-time deadline context
+/// shared across queueing, serial polling, and response validation for side-effecting ops.
+#[derive(Clone)]
+pub struct UiBridgeCancelContext {
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub conn_gen: Option<Arc<AtomicU64>>,
+    pub expected_conn_gen: Option<u64>,
+    pub deadline: Instant,
+}
+
+impl UiBridgeCancelContext {
+    pub fn from_timeout(timeout: Duration) -> Self {
+        Self {
+            cancel_flag: None,
+            conn_gen: None,
+            expected_conn_gen: None,
+            deadline: Instant::now() + timeout.min(Duration::from_millis(MAX_REQUEST_TIMEOUT_MS)),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        if self
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            return true;
+        }
+        if let (Some(gen), Some(expected)) = (&self.conn_gen, self.expected_conn_gen) {
+            if gen.load(Ordering::Acquire) != expected {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+}
 
 /// Pluggable framed serial transport so protocol, timeout, framing, and stale-reply behavior
 /// can be deterministically unit-tested without real USB hardware.
 pub trait SerialBridgeTransport: Send + Sync + 'static {
     fn roundtrip(&self, request_frame: &[u8], request_id: &str, timeout: Duration) -> Result<BridgeResponse, KvmError>;
+    fn roundtrip_cancellable(
+        &self,
+        request_frame: &[u8],
+        request_id: &str,
+        ctx: &UiBridgeCancelContext,
+    ) -> Result<BridgeResponse, KvmError> {
+        if ctx.is_cancelled() {
+            return Err(KvmError::new(
+                KVM_ERROR_UI_BRIDGE_CANCELLED,
+                "UI bridge request cancelled before dispatch",
+            ));
+        }
+        let rem = ctx.remaining();
+        if rem.is_zero() {
+            return Err(KvmError::new(
+                KVM_ERROR_TIMEOUT,
+                "UI bridge request deadline expired before dispatch",
+            ));
+        }
+        self.roundtrip(request_frame, request_id, rem)
+    }
     fn device_label(&self) -> String;
 }
 
@@ -138,8 +201,33 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
         request_id: &str,
         timeout: Duration,
     ) -> Result<BridgeResponse, KvmError> {
+        let ctx = UiBridgeCancelContext::from_timeout(timeout);
+        self.roundtrip_cancellable(request_frame, request_id, &ctx)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn roundtrip_cancellable(
+        &self,
+        request_frame: &[u8],
+        request_id: &str,
+        ctx: &UiBridgeCancelContext,
+    ) -> Result<BridgeResponse, KvmError> {
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
+
+        let is_side_effecting = request_id.starts_with("type-");
+        if ctx.is_cancelled() {
+            return Err(KvmError::new(
+                KVM_ERROR_UI_BRIDGE_CANCELLED,
+                "UI bridge request cancelled before dispatch",
+            ));
+        }
+        if ctx.remaining().is_zero() {
+            return Err(KvmError::new(
+                KVM_ERROR_TIMEOUT,
+                "UI bridge request deadline expired before dispatch",
+            ));
+        }
 
         let path = self.resolve_dev_path();
         if !path.exists() {
@@ -152,9 +240,41 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
             ));
         }
 
-        let mut guard = self.fd.lock().map_err(|_| {
-            KvmError::new(KVM_ERROR_UI_BRIDGE_UNAVAILABLE, "USB UIA transport lock poisoned")
-        })?;
+        // Bounded lock acquisition so queued side-effecting ops respect cancel/conn_gen/deadline
+        // before ever touching the serial fd.
+        let mut guard = loop {
+            if ctx.is_cancelled() {
+                return Err(KvmError::new(
+                    KVM_ERROR_UI_BRIDGE_CANCELLED,
+                    "UI bridge request cancelled while queued",
+                ));
+            }
+            match self.fd.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let rem = ctx.remaining();
+                    if rem.is_zero() {
+                        return Err(KvmError::new(
+                            KVM_ERROR_TIMEOUT,
+                            "Timed out waiting for USB UIA serial lock before dispatch",
+                        ));
+                    }
+                    std::thread::sleep(rem.min(Duration::from_millis(5)));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(KvmError::new(
+                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                        "USB UIA transport lock poisoned",
+                    ));
+                }
+            }
+        };
+        if ctx.is_cancelled() {
+            return Err(KvmError::new(
+                KVM_ERROR_UI_BRIDGE_CANCELLED,
+                "UI bridge request cancelled before open/drain",
+            ));
+        }
         if guard.is_none() {
             let file = open_tty_nonblock(&path).map_err(|e| {
                 KvmError::new(
@@ -165,12 +285,23 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
             *guard = Some(file);
         }
 
-        let deadline = Instant::now() + timeout;
         let raw_fd = guard.as_ref().unwrap().as_raw_fd();
 
         // Drain any stale buffered bytes left over from a previous timed-out request.
         let mut stale = [0u8; 4096];
         loop {
+            if ctx.is_cancelled() {
+                return Err(KvmError::new(
+                    KVM_ERROR_UI_BRIDGE_CANCELLED,
+                    "UI bridge request cancelled before write",
+                ));
+            }
+            if ctx.remaining().is_zero() {
+                return Err(KvmError::new(
+                    KVM_ERROR_TIMEOUT,
+                    "Timed out draining stale USB UIA bytes before dispatch",
+                ));
+            }
             match guard.as_mut().unwrap().read(&mut stale) {
                 Ok(0) => break,
                 Ok(_) => continue,
@@ -186,19 +317,41 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
         }
 
         // Write bounded request frame.
-        // Side-effecting type_text frames must NOT return replayable UI_BRIDGE_UNAVAILABLE once byte 0 is written.
-        let is_side_effecting = request_id.starts_with("type-");
+        // Side-effecting type_text frames must NOT return replayable errors once byte 0 is written.
         let mut written = 0usize;
         while written < request_frame.len() {
-            let rem = deadline.saturating_duration_since(Instant::now());
+            if ctx.is_cancelled() {
+                if written > 0 {
+                    *guard = None;
+                }
+                return Err(if is_side_effecting && written > 0 {
+                    KvmError::new(
+                        ERR_PARTIAL_DELIVERY,
+                        "UI bridge type_text cancelled after partial serial write",
+                    )
+                } else {
+                    KvmError::new(
+                        KVM_ERROR_UI_BRIDGE_CANCELLED,
+                        "UI bridge request cancelled before write",
+                    )
+                });
+            }
+            let rem = ctx.remaining();
             if rem.is_zero() {
                 *guard = None;
-                return Err(KvmError::new(
-                    KVM_ERROR_TIMEOUT,
-                    format!("Timed out writing to USB UIA bridge on {}", path.display()),
-                ));
+                return Err(if is_side_effecting && written > 0 {
+                    KvmError::new(
+                        ERR_PARTIAL_DELIVERY,
+                        format!("Timed out writing type_text to USB UIA bridge on {}", path.display()),
+                    )
+                } else {
+                    KvmError::new(
+                        KVM_ERROR_TIMEOUT,
+                        format!("Timed out writing to USB UIA bridge on {}", path.display()),
+                    )
+                });
             }
-            let revents = match poll_fd(raw_fd, libc::POLLOUT, rem.as_millis().clamp(1, 500) as i32) {
+            let revents = match poll_fd(raw_fd, libc::POLLOUT, rem.as_millis().clamp(1, 50) as i32) {
                 Ok(r) => r,
                 Err(e) => {
                     *guard = None;
@@ -227,6 +380,22 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
             }
             if (revents & libc::POLLOUT) == 0 {
                 continue;
+            }
+            if ctx.is_cancelled() {
+                if written > 0 {
+                    *guard = None;
+                }
+                return Err(if is_side_effecting && written > 0 {
+                    KvmError::new(
+                        ERR_PARTIAL_DELIVERY,
+                        "UI bridge type_text cancelled after partial serial write",
+                    )
+                } else {
+                    KvmError::new(
+                        KVM_ERROR_UI_BRIDGE_CANCELLED,
+                        "UI bridge request cancelled before write",
+                    )
+                });
             }
             match guard.as_mut().unwrap().write(&request_frame[written..]) {
                 Ok(0) => {
@@ -270,18 +439,40 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
         let mut decoder = LineFrameDecoder::new(MAX_FRAME_BYTES);
         let mut read_buf = [0u8; 4096];
         loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(KvmError::new(
-                    KVM_ERROR_TIMEOUT,
-                    format!(
-                        "USB UIA bridge did not respond within {}ms on {} (ensure {BRIDGE_BINARY_NAME} is running on target Windows host)",
-                        timeout.as_millis(),
-                        path.display()
-                    ),
-                ));
+            if ctx.is_cancelled() {
+                return Err(if is_side_effecting {
+                    KvmError::new(
+                        ERR_PARTIAL_DELIVERY,
+                        "UI bridge type_text cancelled after request write",
+                    )
+                } else {
+                    KvmError::new(
+                        KVM_ERROR_UI_BRIDGE_CANCELLED,
+                        "UI bridge request cancelled while waiting for reply",
+                    )
+                });
             }
-            let revents = match poll_fd(raw_fd, libc::POLLIN, rem.as_millis().clamp(1, 500) as i32) {
+            let rem = ctx.remaining();
+            if rem.is_zero() {
+                return Err(if is_side_effecting {
+                    KvmError::new(
+                        ERR_PARTIAL_DELIVERY,
+                        format!(
+                            "USB UIA bridge type_text timed out waiting for reply on {} (may already be delivered)",
+                            path.display()
+                        ),
+                    )
+                } else {
+                    KvmError::new(
+                        KVM_ERROR_TIMEOUT,
+                        format!(
+                            "USB UIA bridge did not respond before deadline on {} (ensure {BRIDGE_BINARY_NAME} is running on target Windows host)",
+                            path.display()
+                        ),
+                    )
+                });
+            }
+            let revents = match poll_fd(raw_fd, libc::POLLIN, rem.as_millis().clamp(1, 50) as i32) {
                 Ok(r) => r,
                 Err(e) => {
                     *guard = None;
@@ -352,10 +543,12 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
 }
 
 struct CachedPing {
-    at: Instant,
+    connected_at: Instant,
     connected: bool,
     ui_access: bool,
-    supports_type_text: bool,
+    /// Separate freshness for ping-advertised `type_text` capability so `get_ui_tree`
+    /// never marks an unprobed bridge as unsupported or extends a stale negative entry.
+    type_text_cap: Option<(Instant, bool)>,
 }
 
 pub struct UsbUiBridgeClient {
@@ -403,45 +596,51 @@ impl UsbUiBridgeClient {
     }
 
     fn record_ping_cache(&self, connected: bool, ui_access: bool, supports_type_text: bool) {
+        let now = Instant::now();
         if let Ok(mut g) = self.ping_cache.write() {
             *g = Some(CachedPing {
-                at: Instant::now(),
+                connected_at: now,
                 connected,
                 ui_access,
-                supports_type_text,
+                type_text_cap: if connected {
+                    Some((now, supports_type_text))
+                } else {
+                    None
+                },
             });
         }
     }
 
     fn record_tree_connected(&self, ui_access: bool) {
+        let now = Instant::now();
         if let Ok(mut g) = self.ping_cache.write() {
-            let prev_type_text = g
-                .as_ref()
-                .filter(|e| e.connected && e.at.elapsed() <= POSITIVE_PING_CACHE_TTL)
-                .map(|e| e.supports_type_text)
-                .unwrap_or(false);
+            let prev_cap = g.as_ref().and_then(|e| {
+                e.type_text_cap
+                    .filter(|(cap_at, _)| cap_at.elapsed() <= POSITIVE_PING_CACHE_TTL)
+            });
             *g = Some(CachedPing {
-                at: Instant::now(),
+                connected_at: now,
                 connected: true,
                 ui_access,
-                supports_type_text: prev_type_text,
+                type_text_cap: prev_cap,
             });
         }
     }
 
     fn mark_type_text_unsupported(&self) {
+        let now = Instant::now();
         if let Ok(mut g) = self.ping_cache.write() {
             let ui_access = g.as_ref().map(|e| e.ui_access).unwrap_or(false);
             *g = Some(CachedPing {
-                at: Instant::now(),
+                connected_at: now,
                 connected: true,
                 ui_access,
-                supports_type_text: false,
+                type_text_cap: Some((now, false)),
             });
         }
     }
 
-    fn cached_ping(&self) -> Option<(bool, bool, bool)> {
+    fn cached_connected(&self) -> Option<(bool, bool)> {
         let g = self.ping_cache.read().ok()?;
         let entry = g.as_ref()?;
         let ttl = if entry.connected {
@@ -449,16 +648,41 @@ impl UsbUiBridgeClient {
         } else {
             NEGATIVE_PROBE_CACHE_TTL
         };
-        if entry.at.elapsed() <= ttl {
-            Some((entry.connected, entry.ui_access, entry.supports_type_text))
+        if entry.connected_at.elapsed() <= ttl {
+            Some((entry.connected, entry.ui_access))
         } else {
             None
         }
     }
 
+    fn cached_type_text_cap(&self) -> Option<bool> {
+        let g = self.ping_cache.read().ok()?;
+        let entry = g.as_ref()?;
+        let (cap_at, supported) = entry.type_text_cap?;
+        if cap_at.elapsed() <= POSITIVE_PING_CACHE_TTL {
+            Some(supported)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub fn expire_type_text_cap_for_test(&self) {
+        if let Ok(mut g) = self.ping_cache.write() {
+            if let Some(entry) = g.as_mut() {
+                if let Some((cap_at, _)) = entry.type_text_cap.as_mut() {
+                    *cap_at = Instant::now() - POSITIVE_PING_CACHE_TTL - Duration::from_secs(1);
+                }
+            }
+        }
+    }
+
     pub async fn ensure_type_text_capability(&self, timeout: Duration) -> Result<bool, KvmError> {
-        if let Some((connected, _, supports_type_text)) = self.cached_ping() {
-            return Ok(connected && supports_type_text);
+        if let Some((false, _)) = self.cached_connected() {
+            return Ok(false);
+        }
+        if let Some(supported) = self.cached_type_text_cap() {
+            return Ok(supported);
         }
         match self.ping(timeout).await {
             Ok(r) if r.ok => Ok(r.has_capability(CAP_TYPE_TEXT)),
@@ -491,8 +715,29 @@ impl UsbUiBridgeClient {
         text: &str,
         timeout: Duration,
     ) -> Result<BridgeResponse, KvmError> {
+        let ctx = UiBridgeCancelContext::from_timeout(timeout);
+        self.type_text_cancellable(text, ctx).await
+    }
+
+    pub async fn type_text_cancellable(
+        &self,
+        text: &str,
+        ctx: UiBridgeCancelContext,
+    ) -> Result<BridgeResponse, KvmError> {
         validate_type_text(text).map_err(|msg| KvmError::new(super::KVM_ERROR_INVALID_REQUEST, msg))?;
-        if let Some((false, _, _)) = self.cached_ping() {
+        if ctx.is_cancelled() {
+            return Err(KvmError::new(
+                KVM_ERROR_UI_BRIDGE_CANCELLED,
+                "UI bridge type_text cancelled before dispatch",
+            ));
+        }
+        if ctx.remaining().is_zero() {
+            return Err(KvmError::new(
+                KVM_ERROR_TIMEOUT,
+                "UI bridge type_text deadline expired before dispatch",
+            ));
+        }
+        if let Some((false, _)) = self.cached_connected() {
             return Err(KvmError::new(
                 KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
                 format!(
@@ -501,15 +746,24 @@ impl UsbUiBridgeClient {
                 ),
             ));
         }
-        let clamped_timeout = timeout.min(Duration::from_millis(MAX_REQUEST_TIMEOUT_MS));
         let req_id = self.alloc_req_id("type");
         let req = BridgeRequest::type_text(req_id.clone(), text);
         let wire = encode_frame(&req)
             .map_err(|e| KvmError::new(KVM_ERROR_UI_BRIDGE_UNAVAILABLE, e.to_string()))?;
         let transport = Arc::clone(&self.transport);
-        let res = tokio::task::spawn_blocking(move || transport.roundtrip(&wire, &req_id, clamped_timeout))
-            .await
-            .map_err(|e| KvmError::new(ERR_PARTIAL_DELIVERY, format!("bridge task failed: {e}")))?;
+        let worker_ctx = ctx.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            transport.roundtrip_cancellable(&wire, &req_id, &worker_ctx)
+        })
+        .await
+        .map_err(|e| KvmError::new(ERR_PARTIAL_DELIVERY, format!("bridge task failed: {e}")))?;
+
+        if ctx.is_cancelled() {
+            return Err(KvmError::new(
+                KVM_ERROR_UI_BRIDGE_CANCELLED,
+                "UI bridge type_text cancelled or connection changed during execution",
+            ));
+        }
 
         match res {
             Ok(resp) if resp.ok => {
@@ -530,13 +784,22 @@ impl UsbUiBridgeClient {
                         Err(KvmError::new(ERR_UNSUPPORTED_OP, msg))
                     }
                     ERR_INPUT_BLOCKED => Err(KvmError::new(ERR_INPUT_BLOCKED, msg)),
-                    KVM_ERROR_TIMEOUT => Err(KvmError::new(KVM_ERROR_TIMEOUT, msg)),
+                    KVM_ERROR_TIMEOUT => Err(KvmError::new(
+                        ERR_PARTIAL_DELIVERY,
+                        format!("timed out after dispatch: {msg}"),
+                    )),
                     other => Err(KvmError::new(
                         ERR_PARTIAL_DELIVERY,
                         format!("{other}: {msg}"),
                     )),
                 }
             }
+            Err(err) if err.code == KVM_ERROR_UI_BRIDGE_CANCELLED => Err(err),
+            Err(err) if err.code == KVM_ERROR_TIMEOUT => Err(KvmError::new(
+                ERR_PARTIAL_DELIVERY,
+                format!("timed out during type_text: {}", err.message),
+            )),
+            Err(err) if err.code == ERR_PARTIAL_DELIVERY => Err(err),
             Err(err) => {
                 self.record_ping_cache(false, false, false);
                 Err(err)
@@ -607,7 +870,7 @@ impl UsbUiBridgeClient {
         timeout: Duration,
     ) -> Result<(String, Option<String>), KvmError> {
         // Avoid stalling every action_batch guard on a missing helper when recently probed absent.
-        if let Some((false, _, _)) = self.cached_ping() {
+        if let Some((false, _)) = self.cached_connected() {
             return Err(KvmError::new(
                 KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
                 format!(
@@ -816,5 +1079,87 @@ mod tests {
             false
         );
         assert!(client.get_ui_tree(&Map::new(), Duration::from_secs(1)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn tree_query_never_poisons_type_text_cap_and_upgrade_is_discovered_after_ttl() {
+        use imcodes_aikvm_bridge::protocol::{CAP_UI_TREE, OP_TYPE_TEXT};
+
+        let sample_tree = || {
+            BridgeResponse::ok_tree(
+                "tree".into(),
+                true,
+                Some("notepad.exe".into()),
+                None,
+                Some(1),
+                UiNode {
+                    role: "window".into(),
+                    name: "Doc".into(),
+                    class_name: String::new(),
+                    automation_id: String::new(),
+                    pid: Some(1),
+                    enabled: true,
+                    focused: true,
+                    offscreen: false,
+                    bounds: None,
+                    children: vec![],
+                },
+                TreeLimits::default(),
+                false,
+            )
+        };
+
+        // 1. get_ui_tree -> ensure_type_text_capability MUST still ping and discover `type_text`.
+        let tx = Arc::new(MockTransport::with_replies(vec![
+            Ok(sample_tree()),
+            Ok(BridgeResponse::ok_ping_with_caps(
+                "ping-2".into(),
+                "windows",
+                true,
+                false,
+                vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+            )),
+            Ok(BridgeResponse::err(
+                "type-3".into(),
+                OP_TYPE_TEXT.into(),
+                "timeout",
+                "bridge timed out",
+            )),
+            Err(KvmError::new(KVM_ERROR_TIMEOUT, "serial reply timed out")),
+        ]));
+        let client =
+            UsbUiBridgeClient::from_transport(Arc::clone(&tx) as Arc<dyn SerialBridgeTransport>);
+        assert!(client.get_ui_tree(&Map::new(), Duration::from_secs(1)).await.is_ok());
+        assert!(client.ensure_type_text_capability(Duration::from_secs(1)).await.unwrap());
+        assert_eq!(tx.captured.lock().unwrap()[1].op, "ping");
+
+        // Post-dispatch timeout (both bridge reply and transport error) MUST map to ERR_PARTIAL_DELIVERY.
+        let err1 = client.type_text("hi", Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(err1.code, ERR_PARTIAL_DELIVERY);
+        assert!(err1.message.to_ascii_lowercase().contains("timed out"));
+        let err2 = client.type_text("hi", Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(err2.code, ERR_PARTIAL_DELIVERY);
+        assert!(err2.message.to_ascii_lowercase().contains("timed out"));
+
+        // 2. Legacy ping (no caps) -> TTL expires -> get_ui_tree refreshes connected ONLY -> next check re-pings!
+        let upg_tx = Arc::new(MockTransport::with_replies(vec![
+            Ok(BridgeResponse::ok_ping("ping-1".into(), "windows", true, false)),
+            Ok(sample_tree()),
+            Ok(BridgeResponse::ok_ping_with_caps(
+                "ping-3".into(),
+                "windows",
+                true,
+                false,
+                vec![CAP_UI_TREE.into(), CAP_TYPE_TEXT.into()],
+            )),
+        ]));
+        let upg_client =
+            UsbUiBridgeClient::from_transport(Arc::clone(&upg_tx) as Arc<dyn SerialBridgeTransport>);
+        assert_eq!(upg_client.ensure_type_text_capability(Duration::from_secs(1)).await.unwrap(), false);
+        upg_client.expire_type_text_cap_for_test();
+        assert!(upg_client.get_ui_tree(&Map::new(), Duration::from_secs(1)).await.is_ok());
+        // Must re-ping even though get_ui_tree just refreshed `connected`.
+        assert!(upg_client.ensure_type_text_capability(Duration::from_secs(1)).await.unwrap());
+        assert_eq!(upg_tx.captured.lock().unwrap().len(), 3);
     }
 }
