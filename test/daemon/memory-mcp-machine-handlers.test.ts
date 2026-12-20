@@ -150,6 +150,10 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
     const r = await handlers[computerUseDocs]({ topic: 'workflow' });
     expect(r).toMatchObject({ status: 'ok', topic: 'workflow' });
     expect((r as { text: string }).text).toContain('get_app_state');
+    const tools = await handlers[computerUseDocs]({ topic: 'tools' });
+    expect(tools).toMatchObject({ status: 'ok', topic: 'tools' });
+    expect((tools as { text: string }).text).toContain('screen-absolute coordinates');
+    expect((tools as { text: string }).text).toContain('window-relative coordinates');
   });
 
   it('computer_use_call validates input before dispatching', async () => {

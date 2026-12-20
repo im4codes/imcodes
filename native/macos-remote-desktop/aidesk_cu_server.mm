@@ -1517,11 +1517,43 @@ bool CurrentCursorLocation(CGPoint* outPt) {
   return std::isfinite(outPt->x) && std::isfinite(outPt->y);
 }
 
+struct WindowCandidateRect {
+  CGRect bounds = CGRectZero;
+  NSString* title = nil;
+  NSUInteger index = 0;
+  pid_t pid = 0;
+};
+
+NSUInteger SelectTargetWindowCandidateIndex(
+    const std::vector<WindowCandidateRect>& candidates,
+    pid_t targetPid,
+    bool hasFocusedHint,
+    CGRect focusedFrame,
+    NSString* focusedTitle) {
+  if (candidates.empty()) return NSNotFound;
+  if (candidates.size() == 1 || !hasFocusedHint) {
+    return 0;
+  }
+  NSUInteger bestIdx = NSNotFound;
+  for (NSUInteger i = 0; i < candidates.size(); ++i) {
+    if (targetPid > 0 && candidates[i].pid != targetPid) continue;
+    if (!BoundsMatchFocusedWindow(candidates[i].bounds, focusedFrame)) continue;
+    NSString* cgTitle = candidates[i].title;
+    if (focusedTitle.length > 0 && cgTitle.length > 0 &&
+        [cgTitle isEqualToString:focusedTitle]) {
+      return i;
+    }
+    if (bestIdx == NSNotFound) bestIdx = i;
+  }
+  return bestIdx != NSNotFound ? bestIdx : 0;
+}
+
 bool ResolveScreenPointForRequest(
     NSDictionary* req,
     NSString* xKey,
     NSString* yKey,
     bool checkOcclusion,
+    std::chrono::steady_clock::time_point deadline,
     CGPoint* outPt,
     NSString** outErrCode) {
   double x = 0.0;
@@ -1566,8 +1598,7 @@ bool ResolveScreenPointForRequest(
       bundlePid = apps.firstObject.processIdentifier;
     }
   }
-  NSDictionary* matched = nil;
-  NSUInteger matchedIdx = NSNotFound;
+  std::vector<WindowCandidateRect> candidates;
   for (NSUInteger i = 0; i < arr.count; ++i) {
     NSDictionary* entry = arr[i];
     NSNumber* layer = entry[(id)kCGWindowLayer];
@@ -1581,12 +1612,16 @@ bool ResolveScreenPointForRequest(
     if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
     NSString* owner = entry[(id)kCGWindowOwnerName];
     if ([owner isKindOfClass:[NSString class]] && AppMatchesTarget(owner, app)) {
-      matched = entry;
-      matchedIdx = i;
-      break;
+      NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
+      candidates.push_back(WindowCandidateRect{
+          bounds,
+          SanitizeInlineText(entry[(id)kCGWindowName], 160),
+          i,
+          pidNum ? static_cast<pid_t>(pidNum.intValue) : 0,
+      });
     }
   }
-  if (!matched && bundlePid > 0) {
+  if (candidates.empty() && bundlePid > 0) {
     for (NSUInteger i = 0; i < arr.count; ++i) {
       NSDictionary* entry = arr[i];
       NSNumber* layer = entry[(id)kCGWindowLayer];
@@ -1600,17 +1635,47 @@ bool ResolveScreenPointForRequest(
         continue;
       }
       if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
-      matched = entry;
-      matchedIdx = i;
-      break;
+      candidates.push_back(WindowCandidateRect{
+          bounds,
+          SanitizeInlineText(entry[(id)kCGWindowName], 160),
+          i,
+          bundlePid,
+      });
     }
   }
-  if (!matched) {
+  if (candidates.empty()) {
     if (outErrCode) *outErrCode = @"window_not_found";
     return false;
   }
-  CGRect bounds = CGRectZero;
-  CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)matched[(id)kCGWindowBounds], &bounds);
+  NSUInteger selectedIdx = 0;
+  if (candidates.size() > 1) {
+    pid_t targetPid = candidates[0].pid;
+    if (bundlePid > 0) {
+      for (const auto& c : candidates) {
+        if (c.pid == bundlePid) {
+          targetPid = bundlePid;
+          break;
+        }
+      }
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      if (outErrCode) *outErrCode = @"deadline_exceeded";
+      return false;
+    }
+    CGRect focusedFrame = CGRectZero;
+    NSString* focusedTitle = nil;
+    bool axTimedOut = false;
+    bool hasFocusedHint =
+        QueryAxFocusedWindowHint(targetPid, deadline, &focusedFrame, &focusedTitle, &axTimedOut);
+    if (axTimedOut) {
+      if (outErrCode) *outErrCode = @"deadline_exceeded";
+      return false;
+    }
+    selectedIdx = SelectTargetWindowCandidateIndex(
+        candidates, targetPid, hasFocusedHint, focusedFrame, focusedTitle);
+  }
+  NSUInteger matchedIdx = candidates[selectedIdx].index;
+  CGRect bounds = candidates[selectedIdx].bounds;
   if (x > bounds.size.width || y > bounds.size.height) {
     if (outErrCode) *outErrCode = @"coords_out_of_window";
     return false;
@@ -1993,8 +2058,14 @@ void HandleClick(NSDictionary* req) {
   }
   CGPoint pt = CGPointZero;
   NSString* coordErr = nil;
-  if (!ResolveScreenPointForRequest(req, @"x", @"y", true, &pt, &coordErr)) {
-    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : coordErr ?: @"invalid_coordinates"});
+  if (!ResolveScreenPointForRequest(req, @"x", @"y", true, deadline, &pt, &coordErr)) {
+    NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : coordErr ?: @"invalid_coordinates",
+    }];
+    if ([coordErr isEqualToString:@"deadline_exceeded"]) resp[@"timedOut"] = @(true);
+    WriteJsonLine(resp);
     return;
   }
 
@@ -2438,6 +2509,51 @@ extern "C" int AideskCuTestBufferedCancel(
   return detected ? 1 : 0;
 }
 
+extern "C" int AideskCuTestSelectTargetWindow(
+    const char* candidatesJson,
+    int targetPid,
+    bool hasFocusedHint,
+    double fx,
+    double fy,
+    double fw,
+    double fh,
+    const char* focusedTitleUtf8) {
+  @autoreleasepool {
+    if (!candidatesJson) return -1;
+    NSData* data = [NSData dataWithBytes:candidatesJson length:std::strlen(candidatesJson)];
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSArray class]]) return -1;
+    std::vector<WindowCandidateRect> candidates;
+    NSUInteger i = 0;
+    for (id item in (NSArray*)parsed) {
+      if (![item isKindOfClass:[NSDictionary class]]) return -1;
+      NSDictionary* d = (NSDictionary*)item;
+      double x = 0, y = 0, w = 0, h = 0;
+      if (!ExtractFiniteDouble(d[@"x"], &x) || !ExtractFiniteDouble(d[@"y"], &y) ||
+          !ExtractFiniteDouble(d[@"w"], &w) || !ExtractFiniteDouble(d[@"h"], &h)) {
+        return -1;
+      }
+      NSString* title = [d[@"title"] isKindOfClass:[NSString class]] ? (NSString*)d[@"title"] : nil;
+      NSNumber* pidNum = [d[@"pid"] isKindOfClass:[NSNumber class]] ? (NSNumber*)d[@"pid"] : @(0);
+      candidates.push_back(WindowCandidateRect{
+          CGRectMake(x, y, w, h),
+          title,
+          i++,
+          static_cast<pid_t>(pidNum.intValue),
+      });
+    }
+    NSString* focusedTitle =
+        focusedTitleUtf8 ? [NSString stringWithUTF8String:focusedTitleUtf8] : nil;
+    NSUInteger sel = SelectTargetWindowCandidateIndex(
+        candidates,
+        static_cast<pid_t>(targetPid),
+        hasFocusedHint,
+        CGRectMake(fx, fy, fw, fh),
+        focusedTitle);
+    return sel == NSNotFound ? -1 : static_cast<int>(sel);
+  }
+}
+
 extern "C" int AideskCuTestKeyPlan(
     const char* keyJson,
     bool isHold,
@@ -2599,8 +2715,14 @@ void HandleMove(NSDictionary* req) {
   if (!CheckInputPreflightAndDeadline(reqId, deadline)) return;
   CGPoint pt = CGPointZero;
   NSString* coordErr = nil;
-  if (!ResolveScreenPointForRequest(req, @"x", @"y", false, &pt, &coordErr)) {
-    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : coordErr ?: @"invalid_coordinates"});
+  if (!ResolveScreenPointForRequest(req, @"x", @"y", false, deadline, &pt, &coordErr)) {
+    NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : coordErr ?: @"invalid_coordinates",
+    }];
+    if ([coordErr isEqualToString:@"deadline_exceeded"]) resp[@"timedOut"] = @(true);
+    WriteJsonLine(resp);
     return;
   }
   CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
@@ -2635,8 +2757,14 @@ void HandleMouseButtonEdge(NSDictionary* req, bool isDown) {
   CGPoint pt = CGPointZero;
   if ((req[@"x"] && req[@"x"] != (id)kCFNull) || (req[@"y"] && req[@"y"] != (id)kCFNull)) {
     NSString* coordErr = nil;
-    if (!ResolveScreenPointForRequest(req, @"x", @"y", isDown, &pt, &coordErr)) {
-      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : coordErr ?: @"invalid_coordinates"});
+    if (!ResolveScreenPointForRequest(req, @"x", @"y", isDown, deadline, &pt, &coordErr)) {
+      NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"id" : reqId,
+        @"ok" : @(false),
+        @"code" : coordErr ?: @"invalid_coordinates",
+      }];
+      if ([coordErr isEqualToString:@"deadline_exceeded"]) resp[@"timedOut"] = @(true);
+      WriteJsonLine(resp);
       return;
     }
   } else if (!CurrentCursorLocation(&pt)) {
@@ -2680,8 +2808,14 @@ void HandleScroll(NSDictionary* req) {
   CGPoint pt = CGPointZero;
   if (hasPt) {
     NSString* coordErr = nil;
-    if (!ResolveScreenPointForRequest(req, @"x", @"y", false, &pt, &coordErr)) {
-      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : coordErr ?: @"invalid_coordinates"});
+    if (!ResolveScreenPointForRequest(req, @"x", @"y", false, deadline, &pt, &coordErr)) {
+      NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"id" : reqId,
+        @"ok" : @(false),
+        @"code" : coordErr ?: @"invalid_coordinates",
+      }];
+      if ([coordErr isEqualToString:@"deadline_exceeded"]) resp[@"timedOut"] = @(true);
+      WriteJsonLine(resp);
       return;
     }
   }
@@ -2780,9 +2914,15 @@ void HandleDrag(NSDictionary* req) {
   CGPoint startPt = CGPointZero;
   CGPoint endPt = CGPointZero;
   NSString* errCode = nil;
-  if (!ResolveScreenPointForRequest(req, fxKey, fyKey, true, &startPt, &errCode) ||
-      !ResolveScreenPointForRequest(req, txKey, tyKey, false, &endPt, &errCode)) {
-    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : errCode ?: @"invalid_coordinates"});
+  if (!ResolveScreenPointForRequest(req, fxKey, fyKey, true, deadline, &startPt, &errCode) ||
+      !ResolveScreenPointForRequest(req, txKey, tyKey, false, deadline, &endPt, &errCode)) {
+    NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : errCode ?: @"invalid_coordinates",
+    }];
+    if ([errCode isEqualToString:@"deadline_exceeded"]) resp[@"timedOut"] = @(true);
+    WriteJsonLine(resp);
     return;
   }
   CGMouseButton btn = kCGMouseButtonLeft;
@@ -2969,6 +3109,16 @@ extern "C" int AideskCuTestBufferedCancel(
     const char* payload,
     size_t payloadLen,
     bool closeWriteEnd);
+
+extern "C" int AideskCuTestSelectTargetWindow(
+    const char* candidatesJson,
+    int targetPid,
+    bool hasFocusedHint,
+    double fx,
+    double fy,
+    double fw,
+    double fh,
+    const char* focusedTitleUtf8);
 
 extern "C" int AideskCuTestKeyPlan(
     const char* keyJson,

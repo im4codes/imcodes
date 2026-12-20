@@ -15668,6 +15668,25 @@ fn should_use_aidesk_cu_input(is_root: bool, direct_post_event_ok: bool) -> bool
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn is_aidesk_cu_fatal_preflight_error(code: &str) -> bool {
+    matches!(
+        code,
+        "window_occluded"
+            | "element_occluded"
+            | "coords_out_of_window"
+            | "window_not_found"
+            | "invalid_coordinates"
+            | "invalid_drag_coordinates"
+            | "invalid_mouse_button"
+            | "invalid_click_count"
+            | "invalid_scroll_args"
+            | "invalid_type_text_args"
+            | "invalid_hold_duration"
+            | "invalid_json_request"
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn classify_aidesk_cu_input_result(res: Result<Value, String>) -> (DirectInputOutcome, bool) {
     match res {
         Ok(val) => {
@@ -15701,6 +15720,14 @@ fn classify_aidesk_cu_input_result(res: Result<Value, String>) -> (DirectInputOu
                         error: "authority_revoked".to_string(),
                         timed_out: false,
                         cancelled: true,
+                    },
+                    false,
+                ),
+                c if is_aidesk_cu_fatal_preflight_error(c) => (
+                    DirectInputOutcome::Fatal {
+                        error: c.to_string(),
+                        timed_out: false,
+                        cancelled: false,
                     },
                     false,
                 ),
@@ -16785,6 +16812,13 @@ async fn run_direct_macos_extra_input(
     let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
     let payload = match build_macos_aidesk_extra_input_payload(tool, args, coords_are_screen, rem_ms) {
         Ok(p) => p,
+        Err(e) if is_aidesk_cu_fatal_preflight_error(e) => {
+            return DirectInputOutcome::Fatal {
+                error: e.to_string(),
+                timed_out: false,
+                cancelled: false,
+            };
+        }
         Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
     };
     dispatch_macos_aidesk_input(macos_aidesk_slot, payload, deadline, cancel_rx).await
@@ -17306,6 +17340,13 @@ async fn run_direct_macos_click(
         let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
         let req = match build_macos_aidesk_click_payload(args, rem_ms) {
             Ok(p) => p,
+            Err(e) if is_aidesk_cu_fatal_preflight_error(e) => {
+                return DirectInputOutcome::Fatal {
+                    error: e.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                };
+            }
             Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
         };
         match dispatch_macos_aidesk_input(macos_aidesk_slot, req, deadline, cancel_rx).await {
@@ -43562,6 +43603,47 @@ done
                 "code": "unknown_op"
             }))),
             (DirectInputOutcome::Fallback("unknown_op".to_string()), true)
+        );
+        for fatal_code in [
+            "window_occluded",
+            "element_occluded",
+            "coords_out_of_window",
+            "window_not_found",
+            "invalid_coordinates",
+            "invalid_drag_coordinates",
+            "invalid_mouse_button",
+            "invalid_click_count",
+            "invalid_scroll_args",
+            "invalid_type_text_args",
+            "invalid_hold_duration",
+            "invalid_json_request",
+        ] {
+            assert_eq!(
+                classify_aidesk_cu_input_result(Ok(json!({
+                    "ok": false,
+                    "code": fatal_code
+                }))),
+                (
+                    DirectInputOutcome::Fatal {
+                        error: fatal_code.to_string(),
+                        timed_out: false,
+                        cancelled: false,
+                    },
+                    false
+                ),
+                "{fatal_code} must fail closed instead of falling back to OCU"
+            );
+            assert!(is_aidesk_cu_fatal_preflight_error(fatal_code));
+        }
+        assert!(!is_aidesk_cu_fatal_preflight_error("macos_input_op_unsupported"));
+        assert!(!is_aidesk_cu_fatal_preflight_error("aidesk_cu_server_unsupported"));
+        assert!(!is_aidesk_cu_fatal_preflight_error("unknown_op"));
+        assert_eq!(
+            classify_aidesk_cu_input_result(Ok(json!({
+                "ok": false,
+                "code": "aidesk_cu_server_unsupported"
+            }))),
+            (DirectInputOutcome::Fallback("aidesk_cu_server_unsupported".to_string()), true)
         );
         assert_eq!(
             classify_aidesk_cu_input_result(Ok(json!({
