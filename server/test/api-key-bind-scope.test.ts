@@ -1123,9 +1123,20 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
 
     expect(desktopSpy).toHaveBeenCalledTimes(1);
     expect(streamSpy).toHaveBeenCalledTimes(1);
-    expect(fetchSpy).toHaveBeenCalledTimes(1); // JPush called via fetch (APNs/FCM creds not configured in this env)
-    const jpushBody = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body));
+    // JPush is delivered locally and iOS falls back to the default push relay when local APNs creds are absent.
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const jpushCall = fetchSpy.mock.calls.find(([url]) => String(url) === 'https://api.jpush.cn/v3/push');
+    expect(jpushCall).toBeDefined();
+    const jpushBody = JSON.parse(String(jpushCall?.[1]?.body));
     expect(jpushBody.notification.android.priority).toBe(2);
+
+    const iosRelayCall = fetchSpy.mock.calls.find(([url]) => String(url) === 'https://app.im.codes/api/push/relay');
+    expect(iosRelayCall).toBeDefined();
+    const iosRelayBody = JSON.parse(String(iosRelayCall?.[1]?.body));
+    expect(iosRelayBody.platform).toBe(PUSH_PLATFORM_IOS);
+    expect(iosRelayBody.token).toBe('a'.repeat(64));
+    expect(iosRelayBody.mandatory).toBe(true);
+    expect(iosRelayBody.type).toBe(PUSH_NOTIFICATION_TYPE_DEVICE_BIND);
 
     // APNs payload uses time-sensitive interruption-level
     const apnsPayload = buildApnsPayload({
