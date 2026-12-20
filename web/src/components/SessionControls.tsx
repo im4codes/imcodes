@@ -2209,6 +2209,20 @@ function matchesModelBorrowPrefix(
   return borrow !== undefined && text.slice(0, start) === borrow.prefix;
 }
 
+function restoreModelBorrowSuffix(
+  text: string,
+  start: number,
+  suffix: string,
+  borrow: ModelSeparatorBorrow | undefined,
+  opts?: { requireSpaceDeleted?: boolean },
+): { suffix: string; restored: boolean } {
+  const needsRestore = opts?.requireSpaceDeleted ? Boolean(borrow?.spaceDeleted) : Boolean(borrow);
+  if (needsRestore && matchesModelBorrowPrefix(text, start, borrow) && suffix === borrow.remainingSuffix) {
+    return { suffix: ` ${suffix}`, restored: true };
+  }
+  return { suffix, restored: false };
+}
+
 function reconcileModelBorrow(
   text: string,
   start: number,
@@ -7966,16 +7980,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const liveSel = getComposerSelectionOffsets(el);
     const before = current.slice(0, active.start);
     const baseAfter = current.slice(end);
-    const restoreBorrowedSpace = Boolean(
-      active.modelBorrow?.spaceDeleted
-      && matchesModelBorrowPrefix(current, active.start, active.modelBorrow)
-      && baseAfter === active.modelBorrow.remainingSuffix,
+    const { suffix: after, restored: restoreBorrowedSpace } = restoreModelBorrowSuffix(
+      current,
+      active.start,
+      baseAfter,
+      active.modelBorrow,
+      { requireSpaceDeleted: true },
     );
-    const after = restoreBorrowedSpace ? ` ${baseAfter}` : baseAfter;
     const nextText = `${before}${active.replacedText}${after}`;
     const delta = active.insertedText.length - active.replacedText.length - (restoreBorrowedSpace ? 1 : 0);
     writeComposerManualText(el, nextText);
-    if (liveSel && liveSel.start === liveSel.end && liveSel.end > end) {
+    const borrowCaretEnd = active.modelBorrow && !active.modelBorrow.spaceDeleted ? end + 1 : end;
+    if (liveSel && liveSel.start === liveSel.end && liveSel.end > borrowCaretEnd) {
       setComposerCaretOffset(el, Math.max(0, liveSel.end - delta));
     } else if (liveSel && liveSel.start === liveSel.end && liveSel.end <= active.start) {
       setComposerCaretOffset(el, liveSel.end);
@@ -8008,10 +8024,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       quickData.data,
       activeSessionIncognito ? undefined : activeSession?.name,
     );
+    const triggerKind: QuickTriggerButtonKind = quickSuggestionKind === 'phrase' ? 'phrase' : 'command';
+    const range = resolveTriggerReplaceRange(triggerKind, activeTrigger, { recorded: recordedRange });
+    const borrowCandidate = recordedRange?.modelBorrow ?? activeTrigger?.modelBorrow;
+    const borrowStart = recordedRange?.start ?? activeTrigger?.start ?? range?.start ?? 0;
+    const resolvedAfter = range && !range.stale && quickSuggestionKind !== 'phrase'
+      ? restoreModelBorrowSuffix(
+        range.text,
+        borrowStart,
+        range.text.slice(range.end),
+        borrowCandidate,
+        { requireSpaceDeleted: quickSuggestionKind !== 'model' },
+      )
+      : null;
     if (quickSuggestionKind === 'command' && value.toLocaleLowerCase() === SESSION_MODEL_COMMAND) {
-      const range = resolveTriggerReplaceRange('command', activeTrigger, { recorded: recordedRange });
       if (range && !range.stale) {
-        const after = range.text.slice(range.end);
+        const after = resolvedAfter ? resolvedAfter.suffix : range.text.slice(range.end);
         const borrowedTrailingSpace = after.startsWith(' ');
         const inserted = borrowedTrailingSpace ? SESSION_MODEL_COMMAND : `${SESSION_MODEL_COMMAND} `;
         const nextText = `${range.text.slice(0, range.start)}${inserted}${after}`;
@@ -8074,17 +8102,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     const nextValue = quickSuggestionKind === 'model' ? `${SESSION_MODEL_COMMAND} ${value}` : value;
-    const triggerKind: QuickTriggerButtonKind = quickSuggestionKind === 'phrase' ? 'phrase' : 'command';
-    const range = resolveTriggerReplaceRange(triggerKind, activeTrigger, { recorded: recordedRange });
     if (range) {
-      const borrowCandidate = recordedRange?.modelBorrow ?? activeTrigger?.modelBorrow;
-      const borrowStart = recordedRange?.start ?? activeTrigger?.start ?? range.start;
-      const restoreBorrowedSpace = Boolean(
-        quickSuggestionKind === 'model'
-        && borrowCandidate
-        && matchesModelBorrowPrefix(range.text, borrowStart, borrowCandidate)
-        && range.text.slice(range.end) === borrowCandidate.remainingSuffix,
-      );
+      const restoreBorrowedSpace = Boolean(resolvedAfter?.restored);
       consumeActiveButtonTrigger();
       consumeButtonPickerSelection('quick');
       clearInlineTriggerRange('quick');
@@ -8092,9 +8111,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setQuickSuggestionQuery('');
       setQuickSuggestionHighlightIdx(0);
       if (range.stale) return;
-      if (restoreBorrowedSpace) {
+      if (restoreBorrowedSpace && resolvedAfter) {
         const before = range.text.slice(0, range.start);
-        const after = ` ${range.text.slice(range.end)}`;
+        const after = resolvedAfter.suffix;
         const nextText = `${before}${nextValue}${after}`;
         const caretOffset = before.length + nextValue.length;
         const el = divRef.current;

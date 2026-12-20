@@ -2895,6 +2895,84 @@ describe('mobile composer focus dual-row quick triggers', () => {
       fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
       expect(input.textContent).toBe('/model opus[1M] Later');
       expect(readCaret(input)).toBe('/model opus[1M] '.length);
+
+      // Round 5 P0: re-selecting /model or another command after backspacing the borrowed separator.
+      for (const spaces of [' ', '  ']) {
+        const expectedOriginal = `Before${spaces}After`;
+        const expectedModel = `Before /model${spaces}After`;
+        const expectedSwitched = `Before %${spaces}After`;
+        const expectedPickedModel = `Before /model opus[1M]${spaces}After`;
+        const expectedCompact = `Before /compact${spaces}After`;
+
+        // 1) Button: backspace borrowed space -> re-select /model (2 cycles) -> toggle off preserves exact spaces.
+        setDraftAndCaret(input, expectedOriginal, 6);
+        clickTrigger(toolbar, 'command');
+        fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+        expect(input.textContent).toBe(expectedModel);
+        for (let cycle = 0; cycle < 2; cycle++) {
+          backspaceOne();
+          expect(input.textContent).toBe(`Before /model${spaces.slice(1)}After`);
+          fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+          expect(input.textContent).toBe(expectedModel);
+        }
+        clickTrigger(toolbar, 'command');
+        expect(input.textContent).toBe(expectedOriginal);
+        expect(readCaret(input)).toBe(6);
+
+        // 2) Button: backspace borrowed space -> re-select /model -> switch button & pick opus[1M].
+        setDraftAndCaret(input, expectedOriginal, 6);
+        clickTrigger(toolbar, 'command');
+        fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+        backspaceOne();
+        fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+        clickTrigger(toolbar, 'task_pair');
+        expect(input.textContent).toBe(expectedSwitched);
+        clickTrigger(toolbar, 'task_pair');
+        expect(input.textContent).toBe(expectedOriginal);
+
+        setDraftAndCaret(input, expectedOriginal, 6);
+        clickTrigger(toolbar, 'command');
+        fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+        backspaceOne();
+        fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+        fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+        expect(input.textContent).toBe(expectedPickedModel);
+        expect(readCaret(input)).toBe('Before /model opus[1M]'.length);
+
+        // 3) Button: backspace to bare / -> pick /compact restores exact spaces without duplication.
+        setDraftAndCaret(input, expectedOriginal, 6);
+        clickTrigger(toolbar, 'command');
+        fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+        for (let i = 0; i < 6; i++) backspaceOne();
+        expect(input.textContent).toBe(`Before /${spaces.slice(1)}After`);
+        fireEvent.click(container.querySelector('[data-slash-command="/compact"]')!);
+        expect(input.textContent).toBe(expectedCompact);
+        expect(readCaret(input)).toBe('Before /compact'.length);
+
+        // 4) Typed: /mo|<spaces>After -> /model -> backspace -> re-select /model (2 cycles) -> pick opus[1M].
+        setDraftAndCaret(input, `/mo${spaces}After`, 3);
+        fireEvent.input(input);
+        fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+        for (let cycle = 0; cycle < 2; cycle++) {
+          backspaceOne();
+          expect(input.textContent).toBe(`/model${spaces.slice(1)}After`);
+          fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+          expect(input.textContent).toBe(`/model${spaces}After`);
+        }
+        fireEvent.click(container.querySelector('[data-model-command="opus[1M]"]')!);
+        expect(input.textContent).toBe(`/model opus[1M]${spaces}After`);
+        expect(readCaret(input)).toBe('/model opus[1M]'.length);
+
+        // 5) Typed: /mo|<spaces>After -> /model -> backspace to bare / -> pick /compact preserves exact spaces.
+        setDraftAndCaret(input, `/mo${spaces}After`, 3);
+        fireEvent.input(input);
+        fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+        for (let i = 0; i < 6; i++) backspaceOne();
+        expect(input.textContent).toBe(`/${spaces.slice(1)}After`);
+        fireEvent.click(container.querySelector('[data-slash-command="/compact"]')!);
+        expect(input.textContent).toBe(`/compact${spaces}After`);
+        expect(readCaret(input)).toBe('/compact'.length);
+      }
     } finally {
       apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
       listCloudDocsMock.mockResolvedValue({ docs: [] } as any);
