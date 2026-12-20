@@ -8,6 +8,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <poll.h>
 #include <sysexits.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -666,6 +667,9 @@ void HandleAxTree(
     (__bridge id)kAXFocusedUIElementAttribute,
     (__bridge id)kAXMainWindowAttribute,
     (__bridge id)kAXWindowsAttribute,
+    (__bridge id)kAXMenuBarAttribute,
+    (__bridge id)kAXExtrasMenuBarAttribute,
+    (__bridge id)kAXChildrenAttribute,
   ];
   CFArrayRef rawAppVals = nullptr;
   AXError appValsErr = AXUIElementCopyMultipleAttributeValues(
@@ -693,6 +697,9 @@ void HandleAxTree(
   id focusedEl = appSafeAt(1);
   id mainWindow = appSafeAt(2);
   id allWindowsObj = appSafeAt(3);
+  id appMenuBar = appSafeAt(4);
+  id appExtrasMenuBar = appSafeAt(5);
+  id appChildrenObj = appSafeAt(6);
 
   auto isModalOrDialogWindow = [&](id winObj, BOOL fromSheets) -> BOOL {
     if (fromSheets) return YES;
@@ -783,6 +790,38 @@ void HandleAxTree(
       appendCandidate(w, NO, 3);
     }
   }
+  // Also inspect a bounded slice of direct AXApplication children so app-level
+  // dialogs/sheets exposed outside AXWindows are discovered even when normal windows exist.
+  if ([appChildrenObj isKindOfClass:[NSArray class]]) {
+    NSArray* appChildren = (NSArray*)appChildrenObj;
+    NSUInteger limit = std::min<NSUInteger>(appChildren.count, 32);
+    for (NSUInteger ci = 0; ci < limit && std::chrono::steady_clock::now() < deadline; ++ci) {
+      id child = appChildren[ci];
+      if (!child) continue;
+      BOOL alreadyCandidate = NO;
+      for (NSUInteger i = 0; i < candidateWindows.count; ++i) {
+        if (CFEqual((__bridge CFTypeRef)candidateWindows[i], (__bridge CFTypeRef)child)) {
+          alreadyCandidate = YES;
+          break;
+        }
+      }
+      if (alreadyCandidate) continue;
+      AXUIElementRef cAx = (__bridge AXUIElementRef)child;
+      AXUIElementSetMessagingTimeout(cAx, remTimeoutSec());
+      id roleObj = CopyAxAttr(cAx, kAXRoleAttribute);
+      if (![roleObj isKindOfClass:[NSString class]]) continue;
+      NSString* role = (NSString*)roleObj;
+      if ([role isEqualToString:@"AXMenuBar"] || [role isEqualToString:@"AXExtrasMenuBar"]) {
+        continue;
+      }
+      if ([role isEqualToString:@"AXWindow"] ||
+          [role isEqualToString:@"AXDialog"] ||
+          [role isEqualToString:@"AXSheet"]) {
+        appendSheetsOf(child);
+        appendCandidate(child, [role isEqualToString:@"AXSheet"], 3);
+      }
+    }
+  }
   if (std::chrono::steady_clock::now() >= deadline) {
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
     return;
@@ -835,15 +874,32 @@ void HandleAxTree(
 
   NSMutableArray* queueEls = [NSMutableArray array];
   NSMutableArray<NSNumber*>* queueDepths = [NSMutableArray array];
+  NSMutableArray* pendingRootEls = [NSMutableArray array];
   NSMutableArray* deferredEls = [NSMutableArray array];
   NSMutableArray<NSNumber*>* deferredDepths = [NSMutableArray array];
   NSMutableSet* visited = [NSMutableSet set];
   for (id r in roots) {
     if (![visited containsObject:r]) {
       [visited addObject:r];
-      [queueEls addObject:r];
-      [queueDepths addObject:@(0)];
+      if (queueEls.count == 0) {
+        [queueEls addObject:r];
+        [queueDepths addObject:@(0)];
+      } else {
+        [pendingRootEls addObject:r];
+      }
     }
+  }
+  // Always enqueue application-level menu bars into the deferred queue so
+  // expanded/visible menus stay reachable without crowding out dialogs/windows.
+  if (appMenuBar && ![visited containsObject:appMenuBar]) {
+    [visited addObject:appMenuBar];
+    [deferredEls addObject:appMenuBar];
+    [deferredDepths addObject:@(0)];
+  }
+  if (appExtrasMenuBar && ![visited containsObject:appExtrasMenuBar]) {
+    [visited addObject:appExtrasMenuBar];
+    [deferredEls addObject:appExtrasMenuBar];
+    [deferredDepths addObject:@(0)];
   }
 
   NSMutableArray* capturedEls = [NSMutableArray array];
@@ -853,23 +909,31 @@ void HandleAxTree(
   NSInteger focusedIdx = -1;
   BOOL timedOut = NO;
   size_t qIdx = 0;
+  size_t pIdx = 0;
   size_t dIdx = 0;
 
   while (true) {
     BOOL fromDeferred = NO;
     if (qIdx >= queueEls.count) {
-      if (dIdx >= deferredEls.count) break;
-      fromDeferred = YES;
+      if (pIdx < pendingRootEls.count && static_cast<int>(capturedEls.count) < maxNodes) {
+        [queueEls addObject:pendingRootEls[pIdx++]];
+        [queueDepths addObject:@(0)];
+      } else if (dIdx < deferredEls.count) {
+        fromDeferred = YES;
+      } else {
+        break;
+      }
     }
     size_t remainingPrimary = (queueEls.count > qIdx) ? (queueEls.count - qIdx) : 0;
+    size_t remainingPending = (pendingRootEls.count > pIdx) ? (pendingRootEls.count - pIdx) : 0;
     size_t remainingDeferred = (deferredEls.count > dIdx) ? (deferredEls.count - dIdx) : 0;
     if (std::chrono::steady_clock::now() >= deadline) {
       timedOut = YES;
-      omittedCount += remainingPrimary + remainingDeferred;
+      omittedCount += remainingPrimary + remainingPending + remainingDeferred;
       break;
     }
     if (static_cast<int>(capturedEls.count) >= maxNodes) {
-      omittedCount += remainingPrimary + remainingDeferred;
+      omittedCount += remainingPrimary + remainingPending + remainingDeferred;
       break;
     }
     id elObj = fromDeferred ? deferredEls[dIdx] : queueEls[qIdx];
@@ -976,6 +1040,7 @@ void HandleAxTree(
     size_t lineBytes = [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding] + 1;
     if (totalLineBytes + lineBytes + 256 > kMaxTextBytes) {
       size_t remAfter = ((queueEls.count > qIdx) ? (queueEls.count - qIdx) : 0) +
+                        ((pendingRootEls.count > pIdx) ? (pendingRootEls.count - pIdx) : 0) +
                         ((deferredEls.count > dIdx) ? (deferredEls.count - dIdx) : 0);
       omittedCount += 1 + remAfter;
       break;
@@ -1512,6 +1577,15 @@ bool ResolveScreenPointForRequest(
   return true;
 }
 
+bool IsStdinReadableOrClosed() {
+  struct pollfd pfd;
+  pfd.fd = STDIN_FILENO;
+  pfd.events = POLLIN | POLLHUP | POLLERR;
+  pfd.revents = 0;
+  int rc = poll(&pfd, 1, 0);
+  return rc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+}
+
 bool PostKeyCodeWithFlags(CGEventSourceRef src, CGKeyCode keyCode, bool down, CGEventFlags flags) {
   CGEventRef ev = CGEventCreateKeyboardEvent(src, keyCode, down);
   if (!ev) return false;
@@ -1827,16 +1901,31 @@ void HandleTypeText(NSDictionary* req) {
     return nil;
   };
 
+  bool cancelled = false;
   auto emitSpecialKey = [&](CGKeyCode code) -> NSString* {
     if (NSString* err = flushChunk()) return err;
+    if (IsStdinReadableOrClosed()) {
+      cancelled = true;
+      return dispatchedAny ? @"direct_input_partial_delivery" : @"authority_revoked";
+    }
     if (std::chrono::steady_clock::now() >= deadline) {
       return dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded";
     }
-    if (!PostKeyCodeWithFlags(src, code, true, 0)) {
+    // Pre-allocate both down and up events so a keyDown can never be posted without a guaranteed keyUp.
+    CGEventRef down = CGEventCreateKeyboardEvent(src, code, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, code, false);
+    if (!down || !up) {
+      if (down) CFRelease(down);
+      if (up) CFRelease(up);
       return dispatchedAny ? @"direct_input_partial_delivery" : @"cgevent_key_create_failed";
     }
+    CGEventSetFlags(down, 0);
+    CGEventSetFlags(up, 0);
+    CGEventPost(kCGHIDEventTap, down);
     dispatchedAny = true;
-    (void)PostKeyCodeWithFlags(src, code, false, 0);
+    CGEventPost(kCGHIDEventTap, up);
+    CFRelease(down);
+    CFRelease(up);
     return nil;
   };
 
@@ -1890,6 +1979,7 @@ void HandleTypeText(NSDictionary* req) {
       @"ok" : @(false),
       @"code" : failCode,
     }];
+    if (cancelled) resp[@"cancelled"] = @(true);
     if ([failCode isEqualToString:@"deadline_exceeded"] ||
         std::chrono::steady_clock::now() >= deadline) {
       resp[@"timedOut"] = @(true);
@@ -1900,18 +1990,37 @@ void HandleTypeText(NSDictionary* req) {
   WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
 }
 
-void HandlePressOrHoldKey(NSDictionary* req, bool isHold) {
-  id reqId = req[@"id"] ?: @(0);
-  auto deadline = ComputeInputDeadline(req);
-  if (!CheckInputPreflightAndDeadline(reqId, deadline)) return;
+}  // namespace
 
+struct KeyPressPlan {
+  std::vector<std::pair<CGEventFlags, CGKeyCode>> mods;
+  CGKeyCode main_code = 0;
+  int64_t hold_ms = 0;
+};
+
+#ifdef AIDESK_CU_SERVER_UNIT_TEST
+// Expose ParsePressOrHoldKeyPlan for headless unit testing.
+#endif
+namespace {
+
+bool ParsePressOrHoldKeyPlan(
+    NSDictionary* req,
+    bool isHold,
+    std::chrono::steady_clock::time_point deadline,
+    KeyPressPlan* outPlan,
+    NSString** outErrCode) {
+  if (!outPlan) {
+    if (outErrCode) *outErrCode = @"unsupported_key";
+    return false;
+  }
+  *outPlan = KeyPressPlan{};
   NSString* keySpec = [req[@"key"] isKindOfClass:[NSString class]] ? req[@"key"] : nil;
   NSMutableArray<NSString*>* rawMods = [NSMutableArray array];
   if ([req[@"modifiers"] isKindOfClass:[NSArray class]]) {
     for (id m in (NSArray*)req[@"modifiers"]) {
       if (![m isKindOfClass:[NSString class]]) {
-        WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
-        return;
+        if (outErrCode) *outErrCode = @"unsupported_key";
+        return false;
       }
       [rawMods addObject:(NSString*)m];
     }
@@ -1919,26 +2028,26 @@ void HandlePressOrHoldKey(NSDictionary* req, bool isHold) {
   if (!keySpec && [req[@"keys"] isKindOfClass:[NSArray class]]) {
     NSArray* arr = (NSArray*)req[@"keys"];
     if (arr.count == 0) {
-      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
-      return;
+      if (outErrCode) *outErrCode = @"unsupported_key";
+      return false;
     }
     for (NSUInteger idx = 0; idx + 1 < arr.count; ++idx) {
       if (![arr[idx] isKindOfClass:[NSString class]]) {
-        WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
-        return;
+        if (outErrCode) *outErrCode = @"unsupported_key";
+        return false;
       }
       [rawMods addObject:(NSString*)arr[idx]];
     }
     id last = arr.lastObject;
     if (![last isKindOfClass:[NSString class]]) {
-      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
-      return;
+      if (outErrCode) *outErrCode = @"unsupported_key";
+      return false;
     }
     keySpec = (NSString*)last;
   }
   if (!keySpec.length) {
-    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
-    return;
+    if (outErrCode) *outErrCode = @"unsupported_key";
+    return false;
   }
 
   // Split combo strings like "cmd+shift+s" (leaving literal "+" untouched).
@@ -1971,8 +2080,8 @@ void HandlePressOrHoldKey(NSDictionary* req, bool isHold) {
     if (rawDur && rawDur != (id)kCFNull) {
       double d = 0.0;
       if (!ExtractFiniteDouble(rawDur, &d) || d < 0.0 || d > static_cast<double>(kMaxHoldKeyDurationMs)) {
-        WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_hold_duration"});
-        return;
+        if (outErrCode) *outErrCode = @"invalid_hold_duration";
+        return false;
       }
       holdMs = static_cast<int64_t>(std::llround(d));
     } else {
@@ -1982,95 +2091,169 @@ void HandlePressOrHoldKey(NSDictionary* req, bool isHold) {
                      deadline - std::chrono::steady_clock::now())
                      .count();
     if (holdMs >= remMs) {
-      WriteJsonLine(@{
-        @"id" : reqId,
-        @"ok" : @(false),
-        @"code" : @"deadline_exceeded",
-        @"timedOut" : @(true),
-      });
-      return;
+      if (outErrCode) *outErrCode = @"deadline_exceeded";
+      return false;
     }
   }
 
-  std::vector<std::pair<CGEventFlags, CGKeyCode>> mods;
   CGEventFlags combinedFlags = 0;
   for (NSString* m in rawMods) {
     CGEventFlags f = 0;
     CGKeyCode c = 0;
     if (!MapModifierToken(m, &f, &c)) {
-      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
-      return;
+      if (outErrCode) *outErrCode = @"unsupported_key";
+      return false;
     }
     if ((combinedFlags & f) == 0) {
       combinedFlags |= f;
-      mods.emplace_back(f, c);
+      outPlan->mods.emplace_back(f, c);
     }
   }
 
   CGKeyCode mainCode = 0;
   bool needsShift = false;
   if (!MapKeyNameToMacKeyCode(mainKey, &mainCode, &needsShift)) {
-    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"unsupported_key"});
-    return;
+    if (outErrCode) *outErrCode = @"unsupported_key";
+    return false;
   }
   if (needsShift && (combinedFlags & kCGEventFlagMaskShift) == 0) {
     combinedFlags |= kCGEventFlagMaskShift;
-    mods.emplace_back(kCGEventFlagMaskShift, 56);
+    outPlan->mods.emplace_back(kCGEventFlagMaskShift, 56);
+  }
+  outPlan->main_code = mainCode;
+  outPlan->hold_ms = holdMs;
+  return true;
+}
+
+#ifdef AIDESK_CU_SERVER_UNIT_TEST
+extern "C" int AideskCuTestKeyPlan(
+    const char* keyJson,
+    bool isHold,
+    int64_t remMs,
+    uint16_t* outMainCode,
+    size_t* outModCount,
+    char* outErrBuf,
+    size_t outErrLen) {
+  @autoreleasepool {
+    if (outErrBuf && outErrLen > 0) outErrBuf[0] = '\0';
+    NSData* data = [NSData dataWithBytes:keyJson length:std::strlen(keyJson)];
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSDictionary class]]) return -1;
+    KeyPressPlan plan;
+    NSString* err = nil;
+    auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(remMs);
+    bool ok = ParsePressOrHoldKeyPlan((NSDictionary*)parsed, isHold, dl, &plan, &err);
+    if (outMainCode) *outMainCode = plan.main_code;
+    if (outModCount) *outModCount = plan.mods.size();
+    if (!ok && outErrBuf && outErrLen > 0 && err.UTF8String) {
+      std::strncpy(outErrBuf, err.UTF8String, outErrLen - 1);
+      outErrBuf[outErrLen - 1] = '\0';
+    }
+    return ok ? 1 : 0;
+  }
+}
+#endif
+
+void HandlePressOrHoldKey(NSDictionary* req, bool isHold) {
+  id reqId = req[@"id"] ?: @(0);
+  auto deadline = ComputeInputDeadline(req);
+  if (!CheckInputPreflightAndDeadline(reqId, deadline)) return;
+
+  KeyPressPlan plan;
+  NSString* planErr = nil;
+  if (!ParsePressOrHoldKeyPlan(req, isHold, deadline, &plan, &planErr)) {
+    NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : planErr ?: @"unsupported_key",
+    }];
+    if ([planErr isEqualToString:@"deadline_exceeded"]) resp[@"timedOut"] = @(true);
+    WriteJsonLine(resp);
+    return;
   }
 
   CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
-  std::vector<std::pair<CGEventFlags, CGKeyCode>> postedMods;
+  struct PairedKeyEvents {
+    CGEventFlags flag = 0;
+    CGEventRef down = nullptr;
+    CGEventRef up = nullptr;
+  };
+  std::vector<PairedKeyEvents> modEvents;
+  modEvents.reserve(plan.mods.size());
   CGEventFlags activeFlags = 0;
-  bool dispatchedAny = false;
-  bool mainDownPosted = false;
-  NSString* failCode = nil;
-
-  for (const auto& [f, c] : mods) {
-    if (std::chrono::steady_clock::now() >= deadline) {
-      failCode = dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded";
-      break;
-    }
+  bool allocOk = true;
+  for (const auto& [f, c] : plan.mods) {
     activeFlags |= f;
-    if (!PostKeyCodeWithFlags(src, c, true, activeFlags)) {
-      failCode = dispatchedAny ? @"direct_input_partial_delivery" : @"cgevent_key_create_failed";
+    PairedKeyEvents pair;
+    pair.flag = f;
+    pair.down = CGEventCreateKeyboardEvent(src, c, true);
+    pair.up = CGEventCreateKeyboardEvent(src, c, false);
+    if (!pair.down || !pair.up) {
+      if (pair.down) CFRelease(pair.down);
+      if (pair.up) CFRelease(pair.up);
+      allocOk = false;
       break;
     }
-    dispatchedAny = true;
-    postedMods.emplace_back(f, c);
+    CGEventSetFlags(pair.down, activeFlags);
+    CGEventSetFlags(pair.up, activeFlags & ~f);
+    modEvents.push_back(pair);
   }
-
-  if (!failCode) {
-    if (std::chrono::steady_clock::now() >= deadline) {
-      failCode = dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded";
-    } else if (!PostKeyCodeWithFlags(src, mainCode, true, activeFlags)) {
-      failCode = dispatchedAny ? @"direct_input_partial_delivery" : @"cgevent_key_create_failed";
-    } else {
-      dispatchedAny = true;
-      mainDownPosted = true;
+  CGEventRef mainDown = allocOk ? CGEventCreateKeyboardEvent(src, plan.main_code, true) : nullptr;
+  CGEventRef mainUp = allocOk ? CGEventCreateKeyboardEvent(src, plan.main_code, false) : nullptr;
+  if (!allocOk || !mainDown || !mainUp) {
+    if (mainDown) CFRelease(mainDown);
+    if (mainUp) CFRelease(mainUp);
+    for (auto& pair : modEvents) {
+      CFRelease(pair.down);
+      CFRelease(pair.up);
     }
+    if (src) CFRelease(src);
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_key_create_failed"});
+    return;
   }
+  CGEventSetFlags(mainDown, activeFlags);
+  CGEventSetFlags(mainUp, activeFlags);
 
-  if (!failCode && isHold && holdMs > 0) {
+  // All keyDown and keyUp events are now pre-allocated; post downs and guarantee reverse ups.
+  for (const auto& pair : modEvents) {
+    CGEventPost(kCGHIDEventTap, pair.down);
+  }
+  CGEventPost(kCGHIDEventTap, mainDown);
+
+  NSString* failCode = nil;
+  bool cancelled = false;
+  if (isHold && plan.hold_ms > 0) {
     auto waitUntil = std::min(
         deadline,
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(holdMs));
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(plan.hold_ms));
     while (std::chrono::steady_clock::now() < waitUntil) {
+      if (IsStdinReadableOrClosed()) {
+        cancelled = true;
+        failCode = @"direct_input_partial_delivery";
+        break;
+      }
       auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
                      waitUntil - std::chrono::steady_clock::now())
                      .count();
       if (rem <= 0) break;
-      useconds_t sleepUs = static_cast<useconds_t>(std::min<int64_t>(rem, 20) * 1000);
+      useconds_t sleepUs = static_cast<useconds_t>(std::min<int64_t>(rem, 10) * 1000);
       usleep(sleepUs);
+    }
+    if (!failCode && std::chrono::steady_clock::now() >= deadline) {
+      failCode = @"direct_input_partial_delivery";
     }
   }
 
-  // Always release main key and modifiers in reverse order so no key stays stuck.
-  if (mainDownPosted) {
-    (void)PostKeyCodeWithFlags(src, mainCode, false, activeFlags);
+  // Always release main key and modifiers in reverse order using pre-allocated events.
+  CGEventPost(kCGHIDEventTap, mainUp);
+  for (auto it = modEvents.rbegin(); it != modEvents.rend(); ++it) {
+    CGEventPost(kCGHIDEventTap, it->up);
   }
-  for (auto it = postedMods.rbegin(); it != postedMods.rend(); ++it) {
-    activeFlags &= ~(it->first);
-    (void)PostKeyCodeWithFlags(src, it->second, false, activeFlags);
+  CFRelease(mainDown);
+  CFRelease(mainUp);
+  for (auto& pair : modEvents) {
+    CFRelease(pair.down);
+    CFRelease(pair.up);
   }
   if (src) CFRelease(src);
 
@@ -2080,10 +2263,8 @@ void HandlePressOrHoldKey(NSDictionary* req, bool isHold) {
       @"ok" : @(false),
       @"code" : failCode,
     }];
-    if ([failCode isEqualToString:@"deadline_exceeded"] ||
-        std::chrono::steady_clock::now() >= deadline) {
-      resp[@"timedOut"] = @(true);
-    }
+    if (cancelled) resp[@"cancelled"] = @(true);
+    if (std::chrono::steady_clock::now() >= deadline) resp[@"timedOut"] = @(true);
     WriteJsonLine(resp);
     return;
   }
@@ -2272,17 +2453,21 @@ void HandleDrag(NSDictionary* req) {
   }
 
   CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  // Pre-allocate both down and up events before posting mouseDown so mouseUp can never fail to allocate.
+  CGEventRef downEv = CGEventCreateMouseEvent(src, downType, startPt, btn);
+  CGEventRef upEv = CGEventCreateMouseEvent(src, upType, endPt, btn);
+  if (!downEv || !upEv) {
+    if (downEv) CFRelease(downEv);
+    if (upEv) CFRelease(upEv);
+    if (src) CFRelease(src);
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_mouse_create_failed"});
+    return;
+  }
   CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, startPt, kCGMouseButtonLeft);
   if (moveEv) {
     CGEventSetFlags(moveEv, 0);
     CGEventPost(kCGHIDEventTap, moveEv);
     CFRelease(moveEv);
-  }
-  CGEventRef downEv = CGEventCreateMouseEvent(src, downType, startPt, btn);
-  if (!downEv) {
-    if (src) CFRelease(src);
-    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_mouse_create_failed"});
-    return;
   }
   CGEventSetFlags(downEv, 0);
   CGEventPost(kCGHIDEventTap, downEv);
@@ -2291,7 +2476,13 @@ void HandleDrag(NSDictionary* req) {
   constexpr int kSteps = 4;
   CGPoint lastPt = startPt;
   NSString* failCode = nil;
+  bool cancelled = false;
   for (int i = 1; i <= kSteps; ++i) {
+    if (IsStdinReadableOrClosed()) {
+      cancelled = true;
+      failCode = @"direct_input_partial_delivery";
+      break;
+    }
     if (std::chrono::steady_clock::now() >= deadline) {
       failCode = @"direct_input_partial_delivery";
       break;
@@ -2311,13 +2502,11 @@ void HandleDrag(NSDictionary* req) {
     lastPt = p;
   }
 
-  // Always post mouseUp so button is never left held down.
-  CGEventRef upEv = CGEventCreateMouseEvent(src, upType, failCode ? lastPt : endPt, btn);
-  if (upEv) {
-    CGEventSetFlags(upEv, 0);
-    CGEventPost(kCGHIDEventTap, upEv);
-    CFRelease(upEv);
-  }
+  // Always post the pre-allocated mouseUp so button is never left held down.
+  if (failCode) CGEventSetLocation(upEv, lastPt);
+  CGEventSetFlags(upEv, 0);
+  CGEventPost(kCGHIDEventTap, upEv);
+  CFRelease(upEv);
   if (src) CFRelease(src);
   if (failCode) {
     NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
@@ -2325,6 +2514,7 @@ void HandleDrag(NSDictionary* req) {
       @"ok" : @(false),
       @"code" : failCode,
     }];
+    if (cancelled) resp[@"cancelled"] = @(true);
     if (std::chrono::steady_clock::now() >= deadline) resp[@"timedOut"] = @(true);
     WriteJsonLine(resp);
     return;
@@ -2391,6 +2581,8 @@ int CuServerMain(int argc, char* argv[]) {
         HandleScroll(req);
       } else if ([op isEqualToString:@"drag"]) {
         HandleDrag(req);
+      } else if ([op isEqualToString:@"cancel"]) {
+        WriteJsonLine(@{@"id" : req[@"id"] ?: @(0), @"ok" : @(true)});
       } else if ([op isEqualToString:@"ping"]) {
         WriteJsonLine(@{@"id" : req[@"id"] ?: @(0), @"ok" : @(true)});
       } else {
@@ -2402,3 +2594,14 @@ int CuServerMain(int argc, char* argv[]) {
 }
 
 }  // namespace imcodes::aidesk::cu_server
+
+#ifdef AIDESK_CU_SERVER_UNIT_TEST
+extern "C" int AideskCuTestKeyPlan(
+    const char* keyJson,
+    bool isHold,
+    int64_t remMs,
+    uint16_t* outMainCode,
+    size_t* outModCount,
+    char* outErrBuf,
+    size_t outErrLen);
+#endif

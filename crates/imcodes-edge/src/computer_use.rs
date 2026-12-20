@@ -14512,8 +14512,9 @@ struct AxBfsNodeOutput<E> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn run_ax_bfs_with_deferral<E, FExpand, FFetch>(
+fn run_ax_bfs_with_roots_and_deferral<E, FExpand, FFetch>(
     roots: Vec<E>,
+    initial_deferred: Vec<E>,
     max_nodes: usize,
     max_depth: usize,
     max_budget_bytes: usize,
@@ -14527,9 +14528,17 @@ where
     FFetch: FnMut(&E, usize, bool, usize, bool, bool) -> Result<Option<AxBfsNodeOutput<E>>, NativeAxRunError>,
 {
     let mut queue: VecDeque<(E, usize)> = VecDeque::new();
+    let mut pending_roots: VecDeque<E> = VecDeque::new();
     let mut deferred_queue: VecDeque<(E, usize)> = VecDeque::new();
-    for r in roots {
-        queue.push_back((r, 0));
+    for (idx, r) in roots.into_iter().enumerate() {
+        if idx == 0 {
+            queue.push_back((r, 0));
+        } else {
+            pending_roots.push_back(r);
+        }
+    }
+    for d in initial_deferred {
+        deferred_queue.push_back((d, 0));
     }
 
     let mut captured: Vec<E> = Vec::new();
@@ -14547,13 +14556,20 @@ where
         }
         let (el, depth, from_deferred) = if let Some((el, depth)) = queue.pop_front() {
             (el, depth, false)
-        } else if let Some((el, depth)) = deferred_queue.pop_front() {
-            (el, depth, true)
+        } else if captured.len() < max_nodes {
+            if let Some(next_root) = pending_roots.pop_front() {
+                (next_root, 0, false)
+            } else if let Some((el, depth)) = deferred_queue.pop_front() {
+                (el, depth, true)
+            } else {
+                break;
+            }
         } else {
+            omitted_count += pending_roots.len() + deferred_queue.len();
             break;
         };
         if captured.len() >= max_nodes {
-            omitted_count += 1 + queue.len() + deferred_queue.len();
+            omitted_count += 1 + queue.len() + pending_roots.len() + deferred_queue.len();
             break;
         }
 
@@ -14564,7 +14580,7 @@ where
         };
         let skip_children_enqueue =
             depth >= max_depth || (captured.len() + 1 + active_remaining) >= max_nodes;
-        let has_more_primary = !queue.is_empty();
+        let has_more_primary = !queue.is_empty() || !pending_roots.is_empty();
         let Some(out) = fetch_node(
             &el,
             depth,
@@ -14583,7 +14599,7 @@ where
 
         let line_bytes = out.line.len() + 1;
         if total_line_bytes + line_bytes > max_budget_bytes {
-            omitted_count += 1 + queue.len() + deferred_queue.len();
+            omitted_count += 1 + queue.len() + pending_roots.len() + deferred_queue.len();
             break;
         }
         if out.is_focused && focused_idx.is_none() {
@@ -14620,6 +14636,38 @@ where
         focused_idx,
         root_title,
     })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_ax_bfs_with_deferral<E, FExpand, FFetch>(
+    roots: Vec<E>,
+    max_nodes: usize,
+    max_depth: usize,
+    max_budget_bytes: usize,
+    already_expanded_other_windows: bool,
+    expand_other_windows: FExpand,
+    fetch_node: FFetch,
+) -> Result<BfsTruncationOutcome<E>, NativeAxRunError>
+where
+    E: Clone,
+    FExpand: FnMut(&mut VecDeque<(E, usize)>) -> Result<(), NativeAxRunError>,
+    FFetch: FnMut(&E, usize, bool, usize, bool, bool) -> Result<Option<AxBfsNodeOutput<E>>, NativeAxRunError>,
+{
+    run_ax_bfs_with_roots_and_deferral(
+        roots,
+        Vec::new(),
+        max_nodes,
+        max_depth,
+        max_budget_bytes,
+        already_expanded_other_windows,
+        expand_other_windows,
+        fetch_node,
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_app_level_window_role(role: &str) -> bool {
+    matches!(role, "AXWindow" | "AXDialog" | "AXSheet")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -14891,18 +14939,34 @@ fn macos_native_ax_tree_blocking(
     .ok_or_else(|| NativeAxRunError::Fallback("ax_app_create_failed".to_string()))?;
 
     ax_check_budget(deadline, cancel_flag)?;
-    let (focused_win, focused_el, main_win, all_windows) = unsafe {
+    let (focused_win, focused_el, main_win, all_windows, app_menu_bar, app_extras_menu_bar, app_children) = unsafe {
         ax_set_remaining_timeout(app_ax.as_ptr(), deadline);
         let k_fw = cf_string("AXFocusedWindow");
         let k_fe = cf_string("AXFocusedUIElement");
         let k_mw = cf_string("AXMainWindow");
         let k_ws = cf_string("AXWindows");
+        let k_mb = cf_string("AXMenuBar");
+        let k_emb = cf_string("AXExtrasMenuBar");
+        let k_ch = cf_string("AXChildren");
         let mut fw_out: Option<CfOwned> = None;
         let mut fe_out: Option<CfOwned> = None;
         let mut mw_out: Option<CfOwned> = None;
         let mut ws_out: Option<CfOwned> = None;
-        if let (Some(k_fw), Some(k_fe), Some(k_mw), Some(k_ws)) = (k_fw, k_fe, k_mw, k_ws) {
-            let ptrs = [k_fw.as_ptr(), k_fe.as_ptr(), k_mw.as_ptr(), k_ws.as_ptr()];
+        let mut mb_out: Option<CfOwned> = None;
+        let mut emb_out: Option<CfOwned> = None;
+        let mut ch_out: Option<CfOwned> = None;
+        if let (Some(k_fw), Some(k_fe), Some(k_mw), Some(k_ws), Some(k_mb), Some(k_emb), Some(k_ch)) =
+            (k_fw, k_fe, k_mw, k_ws, k_mb, k_emb, k_ch)
+        {
+            let ptrs = [
+                k_fw.as_ptr(),
+                k_fe.as_ptr(),
+                k_mw.as_ptr(),
+                k_ws.as_ptr(),
+                k_mb.as_ptr(),
+                k_emb.as_ptr(),
+                k_ch.as_ptr(),
+            ];
             if let Some(app_attrs_arr) = CfOwned::from_retained(macos_cgevent::CFArrayCreate(
                 macos_cgevent::kCFAllocatorDefault,
                 ptrs.as_ptr(),
@@ -14939,11 +15003,14 @@ fn macos_native_ax_tree_blocking(
                         fe_out = valid_el(1);
                         mw_out = valid_el(2);
                         ws_out = valid_el(3);
+                        mb_out = valid_el(4);
+                        emb_out = valid_el(5);
+                        ch_out = valid_el(6);
                     }
                 }
             }
         }
-        (fw_out, fe_out, mw_out, ws_out)
+        (fw_out, fe_out, mw_out, ws_out, mb_out, emb_out, ch_out)
     };
     ax_check_budget(deadline, cancel_flag)?;
 
@@ -15004,6 +15071,45 @@ fn macos_native_ax_tree_blocking(
                     if let Some(owned) = CfOwned::from_borrowed(elem) {
                         append_sheets(&mut candidates, &owned);
                         push_candidate(&mut candidates, owned, false, AxWindowPriorityTier::Other);
+                    }
+                }
+            }
+        }
+    }
+    // Also inspect a bounded slice of direct AXApplication children so app-level
+    // dialogs/sheets exposed outside AXWindows are discovered even when normal windows exist.
+    if let Some(children) = app_children {
+        unsafe {
+            if macos_cgevent::CFGetTypeID(children.as_ptr()) == macos_cgevent::CFArrayGetTypeID() {
+                let count = macos_cgevent::CFArrayGetCount(children.as_ptr()).min(32);
+                for i in 0..count {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let elem = macos_cgevent::CFArrayGetValueAtIndex(children.as_ptr(), i);
+                    let Some(owned) = CfOwned::from_borrowed(elem) else {
+                        continue;
+                    };
+                    if candidates.iter().any(|(existing, _, _)| {
+                        macos_cgevent::CFEqual(existing.as_ptr(), owned.as_ptr()) != 0
+                    }) {
+                        continue;
+                    }
+                    ax_set_remaining_timeout(owned.as_ptr(), deadline);
+                    let role_obj = ax_copy_attr_owned(owned.as_ptr(), "AXRole");
+                    let role_str = role_obj
+                        .as_ref()
+                        .and_then(|p| cf_extract_string(p.as_ptr(), 64));
+                    let Some(role) = role_str.as_deref() else {
+                        continue;
+                    };
+                    if is_deferred_ax_menu_bar_role(role) {
+                        continue;
+                    }
+                    if is_app_level_window_role(role) {
+                        append_sheets(&mut candidates, &owned);
+                        let is_sheet = role == "AXSheet";
+                        push_candidate(&mut candidates, owned, is_sheet, AxWindowPriorityTier::Other);
                     }
                 }
             }
@@ -15100,11 +15206,18 @@ fn macos_native_ax_tree_blocking(
             initial_roots.push(r);
         }
     }
+    let mut initial_deferred: Vec<CfOwned> = Vec::new();
+    for mb in [app_menu_bar, app_extras_menu_bar].into_iter().flatten() {
+        if mark_visited(&mb) {
+            initial_deferred.push(mb);
+        }
+    }
 
     let max_budget_bytes = COMPUTER_USE_MAX_TEXT_BYTES.saturating_sub(256);
 
-    let bfs = run_ax_bfs_with_deferral(
+    let bfs = run_ax_bfs_with_roots_and_deferral(
         initial_roots,
+        initial_deferred,
         max_nodes,
         max_depth,
         max_budget_bytes,
@@ -15587,8 +15700,8 @@ fn classify_aidesk_cu_input_result(res: Result<Value, String>) -> (DirectInputOu
                 },
                 false,
             ),
-            // EOF happens only after the request line was flushed -> never replay side-effecting input.
-            "aidesk_cu_eof" => (
+            // EOF or uncertain write happens after request dispatch started -> never replay side-effecting input.
+            "aidesk_cu_eof" | "aidesk_cu_write_uncertain" => (
                 DirectInputOutcome::Fatal {
                     error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
                     timed_out: false,
@@ -15721,12 +15834,31 @@ impl AideskCuServerClient {
                 }
             }
         }
+        let remaining_ms = remaining_until(deadline).as_millis();
+        if remaining_ms == 0 {
+            return Err("deadline_exceeded".to_string());
+        }
+        let is_side_effecting_input = matches!(
+            op_name.as_str(),
+            "click"
+                | "type_text"
+                | "press_key"
+                | "hold_key"
+                | "move"
+                | "mouse_down"
+                | "mouse_up"
+                | "scroll"
+                | "drag"
+        );
         let client = guard.client.as_mut().unwrap();
         let instance_id = client.instance_id;
         let req_id = client.next_id;
         client.next_id = client.next_id.saturating_add(1);
         let mut body = payload;
         body.insert("id".to_string(), json!(req_id));
+        if body.contains_key("timeoutMs") || is_side_effecting_input {
+            body.insert("timeoutMs".to_string(), json!(remaining_ms.max(1) as u64));
+        }
         let mut line = serde_json::to_string(&Value::Object(body))
             .map_err(|_| "aidesk_cu_serialize_failed".to_string())?;
         line.push('\n');
@@ -15742,15 +15874,38 @@ impl AideskCuServerClient {
         };
         if !matches!(wr, Ok(Ok(()))) {
             guard.client = None;
-            return Err("aidesk_cu_write_failed".to_string());
+            return Err(if is_side_effecting_input {
+                "aidesk_cu_write_uncertain".to_string()
+            } else {
+                "aidesk_cu_write_failed".to_string()
+            });
         }
         let mut resp_line = String::new();
         loop {
             resp_line.clear();
             let rr = tokio::select! {
                 _ = wait_cancel_changed(cancel_rx) => {
+                    if is_side_effecting_input {
+                        // Signal cooperative cancel so hold_key/drag release pre-allocated up events before reap.
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(50),
+                            async {
+                                let cancel_line = b"{\"op\":\"cancel\"}\n";
+                                let _ = client.stdin.write_all(cancel_line).await;
+                                let _ = client.stdin.flush().await;
+                            },
+                        ).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(150),
+                            client.stdout.read_line(&mut resp_line),
+                        ).await;
+                    }
                     guard.client = None;
-                    return Err("authority_revoked".to_string());
+                    return Err(if is_side_effecting_input {
+                        "aidesk_cu_eof".to_string()
+                    } else {
+                        "authority_revoked".to_string()
+                    });
                 }
                 res = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
@@ -15780,6 +15935,20 @@ impl AideskCuServerClient {
                     return Ok((instance_id, val));
                 }
                 Err(_) => {
+                    if is_side_effecting_input {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(50),
+                            async {
+                                let cancel_line = b"{\"op\":\"cancel\"}\n";
+                                let _ = client.stdin.write_all(cancel_line).await;
+                                let _ = client.stdin.flush().await;
+                            },
+                        ).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(150),
+                            client.stdout.read_line(&mut resp_line),
+                        ).await;
+                    }
                     guard.client = None;
                     return Err("deadline_exceeded".to_string());
                 }
@@ -16371,18 +16540,50 @@ async fn dispatch_macos_aidesk_input(
     outcome
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
-fn resolve_macos_point_for_aidesk(
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_aidesk_click_payload(
+    args: &CoordinateClickArgs,
+    rem_ms: u64,
+) -> Result<Map<String, Value>, &'static str> {
+    if !args.x.is_finite() || !args.y.is_finite() {
+        return Err("invalid_coordinates");
+    }
+    if args.x < 0.0 || args.y < 0.0 {
+        return Err("coords_out_of_window");
+    }
+    let btn_str = match args.button {
+        CoordinateClickButton::Left => "left",
+        CoordinateClickButton::Right => "right",
+        CoordinateClickButton::Middle => "middle",
+    };
+    let mut req = Map::new();
+    req.insert("op".to_string(), json!("click"));
+    // Send raw app + window-relative coordinates so the Aqua helper performs
+    // CGWindowListCopyWindowInfo resolution and occlusion checks inside the GUI session.
+    req.insert("app".to_string(), json!(args.app));
+    req.insert("x".to_string(), json!(args.x));
+    req.insert("y".to_string(), json!(args.y));
+    req.insert("button".to_string(), json!(btn_str));
+    req.insert("clicks".to_string(), json!(args.clicks));
+    req.insert("smooth".to_string(), json!(args.smooth));
+    req.insert("timeoutMs".to_string(), json!(rem_ms));
+    Ok(req)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_and_insert_raw_point_for_aidesk(
     args: &Map<String, Value>,
     x_key: &str,
     y_key: &str,
+    out_x_key: &str,
+    out_y_key: &str,
     coords_are_screen: bool,
-    check_occlusion: bool,
-) -> Result<Option<(f64, f64, bool)>, &'static str> {
+    payload: &mut Map<String, Value>,
+) -> Result<bool, &'static str> {
     let has_x = args.get(x_key).is_some_and(|v| !v.is_null());
     let has_y = args.get(y_key).is_some_and(|v| !v.is_null());
     if !has_x && !has_y {
-        return Ok(None);
+        return Ok(false);
     }
     if has_x != has_y {
         return Err("invalid_coordinates");
@@ -16393,62 +16594,32 @@ fn resolve_macos_point_for_aidesk(
     let Some(y) = args.get(y_key).and_then(|v| v.as_f64()).filter(|n| n.is_finite()) else {
         return Err("invalid_coordinates");
     };
+    let has_app = optional_nonempty_str(args, "app").is_some();
+    if !coords_are_screen && (x < 0.0 || y < 0.0) {
+        return Err(if has_app {
+            "coords_out_of_window"
+        } else {
+            "invalid_coordinates"
+        });
+    }
+    payload.insert(out_x_key.to_string(), json!(x));
+    payload.insert(out_y_key.to_string(), json!(y));
     if coords_are_screen {
-        return Ok(Some((x, y, true)));
+        payload.insert("screenCoords".to_string(), json!(true));
     }
-    let Some(app) = optional_nonempty_str(args, "app") else {
-        if x < 0.0 || y < 0.0 {
-            return Err("invalid_coordinates");
-        }
-        return Ok(Some((x, y, true)));
-    };
-    if !check_occlusion {
-        // Still convert window-relative -> screen coords when app is specified.
-        let windows = query_macos_on_screen_windows().map_err(|_| "macos_window_list_unavailable")?;
-        let pid = resolve_macos_bundle_pid(app);
-        let (sx, sy) = resolve_target_window_screen_point(&windows, app, x, y, pid)?;
-        return Ok(Some((sx, sy, true)));
-    }
-    let windows = query_macos_on_screen_windows().map_err(|_| "macos_window_list_unavailable")?;
-    let direct = resolve_target_window_screen_point(&windows, app, x, y, None);
-    let (sx, sy) = match direct {
-        Ok(pt) => pt,
-        Err("window_not_found") => {
-            let pid = resolve_macos_bundle_pid(app);
-            resolve_target_window_screen_point(&windows, app, x, y, pid)?
-        }
-        Err(e) => return Err(e),
-    };
-    Ok(Some((sx, sy, true)))
+    Ok(true)
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
-async fn run_direct_macos_extra_input(
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_aidesk_extra_input_payload(
     tool: &str,
     args: &Map<String, Value>,
     coords_are_screen: bool,
-    macos_aidesk_slot: MacosAideskCuSlot<'_>,
-    deadline: Instant,
-    cancel_rx: &mut watch::Receiver<u64>,
-) -> DirectInputOutcome {
-    if cancel_rx.has_changed().unwrap_or(false) {
-        return DirectInputOutcome::Fatal {
-            error: "authority_revoked".to_string(),
-            timed_out: false,
-            cancelled: true,
-        };
-    }
-    if remaining_until(deadline).is_zero() {
-        return DirectInputOutcome::Fatal {
-            error: "deadline_exceeded".to_string(),
-            timed_out: true,
-            cancelled: false,
-        };
-    }
+    rem_ms: u64,
+) -> Result<Map<String, Value>, &'static str> {
     let Some(op) = macos_aidesk_input_op_name(tool) else {
-        return DirectInputOutcome::Fallback("macos_input_op_unsupported".to_string());
+        return Err("macos_input_op_unsupported");
     };
-    let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
     let mut payload = Map::new();
     payload.insert("op".to_string(), json!(op));
     payload.insert("timeoutMs".to_string(), json!(rem_ms));
@@ -16464,14 +16635,8 @@ async fn run_direct_macos_extra_input(
             }
         }
         "move" => {
-            match resolve_macos_point_for_aidesk(args, "x", "y", coords_are_screen, false) {
-                Ok(Some((x, y, sc))) => {
-                    payload.insert("x".to_string(), json!(x));
-                    payload.insert("y".to_string(), json!(y));
-                    payload.insert("screenCoords".to_string(), json!(sc));
-                }
-                Ok(None) => return DirectInputOutcome::Fallback("invalid_coordinates".to_string()),
-                Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+            if !validate_and_insert_raw_point_for_aidesk(args, "x", "y", "x", "y", coords_are_screen, &mut payload)? {
+                return Err("invalid_coordinates");
             }
         }
         "mouse_down" | "mouse_up" => {
@@ -16481,26 +16646,10 @@ async fn run_direct_macos_extra_input(
             if let Some(c) = args.get("clickState").or_else(|| args.get("clicks")).or_else(|| args.get("click_count")) {
                 payload.insert("clickState".to_string(), c.clone());
             }
-            match resolve_macos_point_for_aidesk(args, "x", "y", coords_are_screen, op == "mouse_down") {
-                Ok(Some((x, y, sc))) => {
-                    payload.insert("x".to_string(), json!(x));
-                    payload.insert("y".to_string(), json!(y));
-                    payload.insert("screenCoords".to_string(), json!(sc));
-                }
-                Ok(None) => {}
-                Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
-            }
+            let _ = validate_and_insert_raw_point_for_aidesk(args, "x", "y", "x", "y", coords_are_screen, &mut payload)?;
         }
         "scroll" => {
-            match resolve_macos_point_for_aidesk(args, "x", "y", coords_are_screen, false) {
-                Ok(Some((x, y, sc))) => {
-                    payload.insert("x".to_string(), json!(x));
-                    payload.insert("y".to_string(), json!(y));
-                    payload.insert("screenCoords".to_string(), json!(sc));
-                }
-                Ok(None) => {}
-                Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
-            }
+            let _ = validate_and_insert_raw_point_for_aidesk(args, "x", "y", "x", "y", coords_are_screen, &mut payload)?;
             for k in ["deltaX", "deltaY", "dx", "dy", "direction", "amount", "unit"] {
                 if let Some(v) = args.get(k) {
                     payload.insert(k.to_string(), v.clone());
@@ -16536,23 +16685,48 @@ async fn run_direct_macos_extra_input(
             } else {
                 "end_y"
             };
-            let Ok(Some((fx, fy, sc))) = resolve_macos_point_for_aidesk(args, fx_key, fy_key, coords_are_screen, true) else {
-                return DirectInputOutcome::Fallback("invalid_drag_coordinates".to_string());
-            };
-            let Ok(Some((tx, ty, _))) = resolve_macos_point_for_aidesk(args, tx_key, ty_key, coords_are_screen, false) else {
-                return DirectInputOutcome::Fallback("invalid_drag_coordinates".to_string());
-            };
-            payload.insert("from_x".to_string(), json!(fx));
-            payload.insert("from_y".to_string(), json!(fy));
-            payload.insert("to_x".to_string(), json!(tx));
-            payload.insert("to_y".to_string(), json!(ty));
-            payload.insert("screenCoords".to_string(), json!(sc));
+            if !validate_and_insert_raw_point_for_aidesk(args, fx_key, fy_key, "from_x", "from_y", coords_are_screen, &mut payload)?
+                || !validate_and_insert_raw_point_for_aidesk(args, tx_key, ty_key, "to_x", "to_y", coords_are_screen, &mut payload)?
+            {
+                return Err("invalid_drag_coordinates");
+            }
             if let Some(b) = args.get("button").or_else(|| args.get("mouse_button")) {
                 payload.insert("button".to_string(), b.clone());
             }
         }
-        _ => return DirectInputOutcome::Fallback("macos_input_op_unsupported".to_string()),
+        _ => return Err("macos_input_op_unsupported"),
     }
+    Ok(payload)
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn run_direct_macos_extra_input(
+    tool: &str,
+    args: &Map<String, Value>,
+    coords_are_screen: bool,
+    macos_aidesk_slot: MacosAideskCuSlot<'_>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if remaining_until(deadline).is_zero() {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
+    let payload = match build_macos_aidesk_extra_input_payload(tool, args, coords_are_screen, rem_ms) {
+        Ok(p) => p,
+        Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+    };
     dispatch_macos_aidesk_input(macos_aidesk_slot, payload, deadline, cancel_rx).await
 }
 
@@ -16701,51 +16875,30 @@ async fn run_direct_macos_click(
                 cancelled: false,
             };
         }
-        let btn_str = match args.button {
-            CoordinateClickButton::Left => "left",
-            CoordinateClickButton::Right => "right",
-            CoordinateClickButton::Middle => "middle",
+        let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
+        let req = match build_macos_aidesk_click_payload(args, rem_ms) {
+            Ok(p) => p,
+            Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
         };
-        let mut click_args = Map::new();
-        click_args.insert("app".to_string(), json!(args.app));
-        click_args.insert("x".to_string(), json!(args.x));
-        click_args.insert("y".to_string(), json!(args.y));
-        match resolve_macos_point_for_aidesk(&click_args, "x", "y", false, true) {
-            Ok(Some((sx, sy, sc))) => {
-                let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
-                let mut req = Map::new();
-                req.insert("op".to_string(), json!("click"));
-                req.insert("app".to_string(), json!(args.app));
-                req.insert("x".to_string(), json!(sx));
-                req.insert("y".to_string(), json!(sy));
-                req.insert("screenCoords".to_string(), json!(sc));
-                req.insert("button".to_string(), json!(btn_str));
-                req.insert("clicks".to_string(), json!(args.clicks));
-                req.insert("smooth".to_string(), json!(args.smooth));
-                req.insert("timeoutMs".to_string(), json!(rem_ms));
-                match dispatch_macos_aidesk_input(macos_aidesk_slot, req, deadline, cancel_rx).await {
-                    DirectInputOutcome::Completed => return DirectInputOutcome::Completed,
-                    outcome @ DirectInputOutcome::Fatal { .. } => return outcome,
-                    DirectInputOutcome::Fallback(code) => {
-                        if !is_root
-                            || !matches!(
-                                code.as_str(),
-                                "aidesk_cu_server_op_unsupported"
-                                    | "unknown_op"
-                                    | "aidesk_cu_server_unsupported"
-                                    | "aidesk_cu_binary_unavailable"
-                                    | "not_aidesk_binary"
-                                    | "aidesk_cu_spawn_failed"
-                                    | "aidesk_cu_write_failed"
-                            )
-                        {
-                            return DirectInputOutcome::Fallback(code);
-                        }
-                    }
+        match dispatch_macos_aidesk_input(macos_aidesk_slot, req, deadline, cancel_rx).await {
+            DirectInputOutcome::Completed => return DirectInputOutcome::Completed,
+            outcome @ DirectInputOutcome::Fatal { .. } => return outcome,
+            DirectInputOutcome::Fallback(code) => {
+                if !is_root
+                    || !matches!(
+                        code.as_str(),
+                        "aidesk_cu_server_op_unsupported"
+                            | "unknown_op"
+                            | "aidesk_cu_server_unsupported"
+                            | "aidesk_cu_binary_unavailable"
+                            | "not_aidesk_binary"
+                            | "aidesk_cu_spawn_failed"
+                            | "aidesk_cu_write_failed"
+                    )
+                {
+                    return DirectInputOutcome::Fallback(code);
                 }
             }
-            Ok(None) => return DirectInputOutcome::Fallback("invalid_coordinates".to_string()),
-            Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
         }
     }
     if !is_root {
@@ -40477,5 +40630,148 @@ done
         .unwrap();
         assert!(expanded_bfs.captured.contains(&"hidden_item_1"));
         assert!(expanded_bfs.captured.contains(&"hidden_item_2"));
+
+        // P0 #4 regression: 1 modal dialog (3 buttons) + 4 background windows with max_nodes=5.
+        // Modal + all 3 buttons MUST expand before background window headers fill the budget!
+        let mut mr_nodes: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+        mr_nodes.insert("modal", vec!["m_dont_save", "m_cancel", "m_save"]);
+        mr_nodes.insert("bg1", vec!["bg1_child"]);
+        mr_nodes.insert("bg2", vec!["bg2_child"]);
+        mr_nodes.insert("bg3", vec!["bg3_child"]);
+        mr_nodes.insert("bg4", vec!["bg4_child"]);
+        let mr_bfs = run_ax_bfs_with_roots_and_deferral(
+            vec!["modal", "bg1", "bg2", "bg3", "bg4"],
+            vec![],
+            5,
+            10,
+            64 * 1024,
+            true,
+            |_| Ok(()),
+            |id, _depth, skip_children_enqueue, next_idx, _from_deferred, _has_more_primary| {
+                let ch = mr_nodes.get(id).cloned().unwrap_or_default();
+                let (children, direct_omitted) = if skip_children_enqueue {
+                    (Vec::new(), ch.len())
+                } else {
+                    (ch, 0)
+                };
+                Ok(Some(AxBfsNodeOutput {
+                    is_focused: false,
+                    root_title: None,
+                    line: format!("[{next_idx}] {id}"),
+                    children,
+                    direct_omitted,
+                    defer_node: false,
+                    defer_children: false,
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            mr_bfs.captured,
+            vec!["modal", "m_dont_save", "m_cancel", "m_save", "bg1"]
+        );
+        assert!(mr_bfs.omitted_count >= 3, "remaining background windows must be omitted");
+
+        // P0 #5 regression: normal AXFocusedWindow + app-level dialog + app-level expanded AXMenuBar
+        // discovered via initial_deferred (not sole menubar root).
+        assert!(is_app_level_window_role("AXDialog"));
+        assert!(is_app_level_window_role("AXSheet"));
+        assert!(is_app_level_window_role("AXWindow"));
+        assert!(!is_app_level_window_role("AXMenuBar"));
+        nodes.insert("focused_win", FakeAxNode {
+            id: "focused_win", role: "AXWindow", frame: Some((0.0, 24.0, 1280.0, 800.0)), expanded: false,
+            children: vec![],
+        });
+        let app_bfs_ok = run_ax_bfs_with_roots_and_deferral(
+            vec!["dialog", "focused_win"],
+            vec!["menubar"],
+            12,
+            10,
+            64 * 1024,
+            true,
+            |_| Ok(()),
+            |id, _depth, skip_children_enqueue, next_idx, _from_deferred, _has_more_primary| {
+                let n = nodes.get(id).unwrap();
+                let skip_menu = should_skip_ax_menu_children(n.role, n.frame, n.expanded);
+                let (children, direct_omitted) = if skip_menu || skip_children_enqueue {
+                    (Vec::new(), n.children.len())
+                } else {
+                    (n.children.clone(), 0)
+                };
+                Ok(Some(AxBfsNodeOutput {
+                    is_focused: false,
+                    root_title: None,
+                    line: format!("[{next_idx}] {}", n.id),
+                    children,
+                    direct_omitted,
+                    defer_node: false,
+                    defer_children: is_deferred_ax_menu_bar_role(n.role),
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(app_bfs_ok.captured[0], "dialog");
+        assert!(app_bfs_ok.captured.contains(&"btn_dont_save"));
+        assert!(app_bfs_ok.captured.contains(&"focused_win"));
+        assert!(app_bfs_ok.captured.contains(&"hidden_item_1"));
+        assert!(app_bfs_ok.captured.contains(&"hidden_item_2"));
+    }
+
+    #[test]
+    fn aidesk_cu_raw_app_coords_and_uncertain_write_never_bypass_aqua_or_replay() {
+        // P0 #1: root LaunchDaemon sends raw app + window-relative coords (NO screenCoords)
+        // so Aqua aidesk helper resolves CGWindowListCopyWindowInfo inside the GUI session.
+        let parsed = CoordinateClickArgs {
+            app: "LibreOffice".to_string(),
+            x: 66.0,
+            y: 202.0,
+            button: CoordinateClickButton::Left,
+            clicks: 1,
+            smooth: false,
+        };
+        let click_payload = build_macos_aidesk_click_payload(&parsed, 4500).unwrap();
+        assert_eq!(click_payload.get("app").and_then(|v| v.as_str()), Some("LibreOffice"));
+        assert_eq!(click_payload.get("x").and_then(|v| v.as_f64()), Some(66.0));
+        assert_eq!(click_payload.get("y").and_then(|v| v.as_f64()), Some(202.0));
+        assert!(
+            !click_payload.contains_key("screenCoords"),
+            "window-relative click must NOT set screenCoords=true"
+        );
+        let neg_click = CoordinateClickArgs { x: -5.0, ..parsed.clone() };
+        assert_eq!(build_macos_aidesk_click_payload(&neg_click, 4500), Err("coords_out_of_window"));
+        let nan_click = CoordinateClickArgs { y: f64::NAN, ..parsed };
+        assert_eq!(build_macos_aidesk_click_payload(&nan_click, 4500), Err("invalid_coordinates"));
+
+        let mut rel_drag = Map::new();
+        rel_drag.insert("app".to_string(), json!("LibreOffice"));
+        rel_drag.insert("from_x".to_string(), json!(10.0));
+        rel_drag.insert("from_y".to_string(), json!(20.0));
+        rel_drag.insert("to_x".to_string(), json!(30.0));
+        rel_drag.insert("to_y".to_string(), json!(40.0));
+        let drag_payload = build_macos_aidesk_extra_input_payload("drag", &rel_drag, false, 4500).unwrap();
+        assert!(!drag_payload.contains_key("screenCoords"));
+        assert_eq!(drag_payload.get("app").and_then(|v| v.as_str()), Some("LibreOffice"));
+
+        // Confirmed RewriteScroll element_frame screen coords DO set screenCoords=true.
+        let mut screen_scroll = Map::new();
+        screen_scroll.insert("app".to_string(), json!("LibreOffice"));
+        screen_scroll.insert("x".to_string(), json!(500.0));
+        screen_scroll.insert("y".to_string(), json!(600.0));
+        screen_scroll.insert("direction".to_string(), json!("down"));
+        let scroll_payload = build_macos_aidesk_extra_input_payload("scroll", &screen_scroll, true, 4500).unwrap();
+        assert_eq!(scroll_payload.get("screenCoords").and_then(|v| v.as_bool()), Some(true));
+
+        // P0 #3: uncertain write after dispatch started must NOT fall back / replay via OCU.
+        assert_eq!(
+            classify_aidesk_cu_input_result(Err("aidesk_cu_write_uncertain".to_string())),
+            (
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                },
+                false
+            )
+        );
     }
 }

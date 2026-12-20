@@ -274,11 +274,21 @@ export function parseComputerUseScreenRegion(raw: unknown): ComputerUseScreenReg
 }
 export const COMPUTER_USE_ACTION_BATCH_ALLOWED_STEP_TOOLS = [
   'click',
+  'move',
+  'mouse_down',
+  'mouse_up',
+  'right_click',
+  'double_click',
+  'triple_click',
+  'middle_click',
   'perform_secondary_action',
   'scroll',
   'drag',
+  'type',
   'type_text',
+  'key',
   'press_key',
+  'hold_key',
   'set_value',
   'sleep',
 ] as const;
@@ -844,7 +854,15 @@ export function validateComputerUseArguments(
       if (step.tool === 'sleep') {
         const sleepErr = validateSleepStep(step, stepArgs, i);
         if (sleepErr) return { ok: false, error: sleepErr };
-      } else if (step.tool === 'click' && stepArgs.smooth !== undefined && typeof stepArgs.smooth !== 'boolean') {
+      } else if (
+        (step.tool === 'click'
+          || step.tool === 'right_click'
+          || step.tool === 'double_click'
+          || step.tool === 'triple_click'
+          || step.tool === 'middle_click')
+        && stepArgs.smooth !== undefined
+        && typeof stepArgs.smooth !== 'boolean'
+      ) {
         return { ok: false, error: `invalid_smooth:${i}` };
       } else if (step.tool === 'drag' && stepArgs.duration_ms !== undefined) {
         const d = stepArgs.duration_ms;

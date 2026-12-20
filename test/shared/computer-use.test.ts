@@ -841,6 +841,31 @@ describe('computer use protocol', () => {
     expect(validateComputerUseArguments('action_batch', {
       steps: [{ tool: 'click', arguments: { x: 1, y: 2, smooth: 123 } }],
     })).toMatchObject({ ok: false, error: 'invalid_smooth:0' });
+    expect(validateComputerUseArguments('action_batch', {
+      steps: [
+        { tool: 'click', arguments: { app: 'LibreOffice', x: 1, y: 2 } },
+        { tool: 'right_click', arguments: { app: 'LibreOffice', x: 1, y: 2 } },
+        { tool: 'double_click', arguments: { app: 'LibreOffice', x: 1, y: 2 } },
+        { tool: 'triple_click', arguments: { app: 'LibreOffice', x: 1, y: 2 } },
+        { tool: 'middle_click', arguments: { app: 'LibreOffice', x: 1, y: 2 } },
+        { tool: 'move', arguments: { app: 'LibreOffice', x: 10, y: 20 } },
+        { tool: 'mouse_down', arguments: { app: 'LibreOffice', x: 10, y: 20 } },
+        { tool: 'mouse_up', arguments: { app: 'LibreOffice', x: 10, y: 20 } },
+        { tool: 'scroll', arguments: { app: 'LibreOffice', direction: 'down', amount: 3 } },
+        { tool: 'drag', arguments: { app: 'LibreOffice', from_x: 1, from_y: 2, to_x: 3, to_y: 4 } },
+        { tool: 'type', arguments: { text: 'a' } },
+        { tool: 'type_text', arguments: { text: 'b' } },
+        { tool: 'key', arguments: { key: 'Return' } },
+        { tool: 'press_key', arguments: { key: 'cmd+s' } },
+        { tool: 'hold_key', arguments: { key: 'shift', holdMs: 50 } },
+        { tool: 'set_value', arguments: { app: 'LibreOffice', element_index: 1, value: 'ok' } },
+        { tool: 'perform_secondary_action', arguments: { app: 'LibreOffice', element_index: 1 } },
+        { tool: 'sleep', arguments: { ms: 50 } },
+      ],
+    })).toMatchObject({ ok: true });
+    expect(validateComputerUseArguments('action_batch', {
+      steps: [{ tool: 'double_click', arguments: { x: 1, y: 2, smooth: 'bad' } }],
+    })).toMatchObject({ ok: false, error: 'invalid_smooth:0' });
 
     expect(parseFastCoordinateClickArgs('click', { app: 'LibreOffice', x: 10, y: 20, button: 'right', clicks: 2 })).toEqual({
       app: 'LibreOffice',
