@@ -35,6 +35,7 @@ vi.mock('../../src/components/VoiceInput.js', () => ({
 vi.mock('../../src/components/AtPicker.js', () => ({
   AtPicker: (props: {
     visible?: boolean;
+    query?: string;
     onSelectFile?: (path: string) => void;
     onSelectAgent?: (session: string, mode: string) => void;
     onSelectAllConfig?: (config: unknown, rounds: number, modeOverride: string) => void;
@@ -44,7 +45,7 @@ vi.mock('../../src/components/AtPicker.js', () => ({
     onSelectDelegateAgent?: (session: string) => void;
     onClose?: () => void;
   }) => (props.visible
-    ? h('div', { class: 'at-picker', 'data-testid': 'mock-at-picker' },
+    ? h('div', { class: 'at-picker', 'data-testid': 'mock-at-picker', 'data-mock-at-query': props.query ?? '' },
       h('button', { type: 'button', 'data-mock-at-file': 'src/app.ts', onClick: () => props.onSelectFile?.('src/app.ts') }, 'file'),
       h('button', { type: 'button', 'data-mock-at-agent': 'deck_w1', onClick: () => props.onSelectAgent?.('deck_w1', 'audit') }, 'agent'),
       h('button', { type: 'button', 'data-mock-at-all': 'config', onClick: () => props.onSelectAllConfig?.({}, 2, 'audit') }, 'all'),
@@ -2010,29 +2011,45 @@ describe('mobile composer focus dual-row quick triggers', () => {
     prevent(atBtn);
     expect(container.querySelector('.at-picker')).toBeTruthy();
     expect(atBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(input.textContent).toBe('@');
     prevent(atBtn);
     expect(container.querySelector('.at-picker')).toBeNull();
     expect(input.textContent).toBe('');
 
     prevent(cloudDocBtn);
     expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy();
+    expect(input.textContent).toBe('&');
     prevent(taskPairBtn);
     expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull();
     expect(container.querySelector('.controls-task-pair-picker')).toBeTruthy();
+    expect(input.textContent).toBe('%');
     prevent(phraseBtn);
     expect(container.querySelector('.controls-task-pair-picker')).toBeNull();
     expect(container.querySelector('.controls-slash-picker')).toBeTruthy();
     expect(container.querySelector('[data-quick-phrase="check errors"]')).toBeTruthy();
+    expect(input.textContent).toBe('#');
     prevent(commandBtn);
     expect(container.querySelector('[data-slash-command="/compact"]')).toBeTruthy();
+    expect(input.textContent).toBe('/');
     prevent(commandBtn);
     expect(container.querySelector('.controls-slash-picker')).toBeNull();
     expect(input.textContent).toBe('');
 
-    // 4. Selecting from % task-pair picker preserves preceding text with a separating space.
+    // 4. Selecting from % task-pair picker preserves preceding text with a separating space (and toggling off restores original text).
     input.textContent = 'Check this';
+    const checkRange = document.createRange();
+    checkRange.setStart(input.firstChild as Text, input.textContent.length);
+    checkRange.collapse(true);
+    const checkSel = window.getSelection()!;
+    checkSel.removeAllRanges();
+    checkSel.addRange(checkRange);
     fireEvent.input(input);
     prevent(taskPairBtn);
+    expect(input.textContent).toBe('Check this %');
+    prevent(taskPairBtn);
+    expect(input.textContent).toBe('Check this');
+    prevent(taskPairBtn);
+    expect(input.textContent).toBe('Check this %');
     const taskOpt = container.querySelector('[data-task-pair-id="tsk-1"]')!;
     fireEvent.mouseDown(taskOpt);
     expect(input.textContent).toBe('Check this %Fix mobile bar ');
@@ -2219,11 +2236,12 @@ describe('mobile composer focus dual-row quick triggers', () => {
         expect(readCaret(input), `${tc.name} caret`).toBe(tc.expectedCaret);
       }
 
-      // /model two-stage: intermediate selection keeps draft intact; cancel leaves zero intermediate text; final pick inserts at saved caret.
+      // /model two-stage: intermediate selection inserts `/model `; cancel removes bare `/model `; final pick replaces cleanly at caret.
       setDraftAndCaret(input, 'Before After', 7);
       clickTrigger(toolbar, 'command');
+      expect(input.textContent).toBe('Before /After');
       fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
-      expect(input.textContent).toBe('Before After');
+      expect(input.textContent).toBe('Before /model After');
       expect(container.querySelector('[data-model-command="opus[1M]"]')).toBeTruthy();
       clickTrigger(toolbar, 'command'); // cancel
       expect(input.textContent).toBe('Before After');
@@ -2236,7 +2254,12 @@ describe('mobile composer focus dual-row quick triggers', () => {
       expect(input.textContent).toBe('Before /model opus[1M] After');
       expect(readCaret(input)).toBe('Before /model opus[1M] '.length);
 
-      // Selected range replacement replaces ONLY the selected slice.
+      // Selected range replacement replaces ONLY the selected slice; empty toggle-off restores selected text.
+      setDraftAndCaret(input, 'Before Mid After', 7, 10);
+      clickTrigger(toolbar, 'phrase');
+      expect(input.textContent).toBe('Before # After');
+      clickTrigger(toolbar, 'phrase');
+      expect(input.textContent).toBe('Before Mid After');
       setDraftAndCaret(input, 'Before Mid After', 7, 10);
       clickTrigger(toolbar, 'phrase');
       fireEvent.click(container.querySelector('[data-quick-phrase="check errors"]')!);
@@ -2325,6 +2348,158 @@ describe('mobile composer focus dual-row quick triggers', () => {
     } finally {
       (document as any).execCommand = origExecCommand;
       apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+      listCloudDocsMock.mockResolvedValue({ docs: [] } as any);
+      unmount();
+    }
+  });
+
+  it('supports live typing search after clicking each of the 5 quick-trigger buttons on empty and mid-draft composers without breaking false-positive guards', async () => {
+    const apiMod = await import('../../src/api.js');
+    const listCloudDocsMock = vi.mocked(apiMod.listCloudDocsApi);
+    listCloudDocsMock.mockResolvedValue({
+      docs: [
+        { id: 'cdoc_1', name: 'Spec.md', updatedAt: 200 },
+        { id: 'cdoc_2', name: 'Notes.md', updatedAt: 100 },
+      ],
+    } as any);
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    (window as any).__imcodesTaskPairSnapshot = {
+      serverId: 'srv-mobile-search',
+      authoritative: true,
+      tasks: [
+        { taskId: 'tsk-a', title: 'Fix mobile bar', pair: { status: 'working' } },
+        { taskId: 'tsk-b', title: 'Deploy server', pair: { status: 'working' } },
+      ],
+    };
+    const setDraftAndCaret = (el: HTMLDivElement, text: string, start: number, end = start) => {
+      el.textContent = text;
+      const node = el.firstChild as Text;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+    };
+    const clickTrigger = (toolbar: Element, key: string) => {
+      const btn = toolbar.querySelector<HTMLButtonElement>(`[data-quick-trigger="${key}"]`)!;
+      fireEvent.click(btn);
+      return btn;
+    };
+    const typeAfterCaret = (el: HTMLDivElement, typed: string) => {
+      const sel = window.getSelection()!;
+      const r = sel.getRangeAt(0);
+      const pre = document.createRange();
+      pre.selectNodeContents(el);
+      pre.setEnd(r.startContainer, r.startOffset);
+      const caret = pre.toString().length;
+      const current = el.textContent ?? '';
+      const next = `${current.slice(0, caret)}${typed}${current.slice(caret)}`;
+      setDraftAndCaret(el, next, caret + typed.length);
+      fireEvent.input(el);
+    };
+
+    const ws = {
+      connected: true,
+      send: vi.fn(),
+      sendSessionCommand: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    const { container, unmount } = render(
+      <SessionControls
+        ws={ws}
+        connected
+        activeSession={makeSession({ name: 'sess-mobile-search', agentType: 'claude-code-sdk', projectDir: '/repo' })}
+        quickData={withPhrases(['check errors', 'write tests'])}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-mobile-search"
+      />,
+    );
+    try {
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+      const toolbar = container.querySelector('.controls-composer-quick-triggers')!;
+
+      // 1. @ live search (empty & mid-draft)
+      clickTrigger(toolbar, 'at');
+      expect(input.textContent).toBe('@');
+      expect(container.querySelector('[data-testid="mock-at-picker"]')).toBeTruthy();
+      typeAfterCaret(input, 'app');
+      expect(input.textContent).toBe('@app');
+      expect(container.querySelector('[data-testid="mock-at-picker"]')?.getAttribute('data-mock-at-query')).toBe('app');
+      // Toggle off after typing keeps user query intact instead of deleting only '@'
+      clickTrigger(toolbar, 'at');
+      expect(input.textContent).toBe('@app');
+
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'at');
+      expect(input.textContent).toBe('Before @After');
+      typeAfterCaret(input, 'src');
+      expect(container.querySelector('[data-testid="mock-at-picker"]')?.getAttribute('data-mock-at-query')).toBe('src');
+      fireEvent.click(container.querySelector('[data-mock-at-file="src/app.ts"]')!);
+      expect(input.textContent).toBe('Before @src/app.ts After');
+
+      // 2. # phrase live search (mid-draft, non-matching backspaced, selection preserves surrounding text)
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'phrase');
+      expect(input.textContent).toBe('Before #After');
+      typeAfterCaret(input, 'write');
+      expect(container.querySelector('[data-quick-phrase="write tests"]')).toBeTruthy();
+      expect(container.querySelector('[data-quick-phrase="check errors"]')).toBeNull();
+      fireEvent.click(container.querySelector('[data-quick-phrase="write tests"]')!);
+      expect(input.textContent).toBe('Before write tests After');
+
+      // Non-matching query keeps popup open with empty state so backspace recovers
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'phrase');
+      typeAfterCaret(input, 'zzz');
+      expect(container.querySelector('.controls-slash-picker')).toBeTruthy();
+      setDraftAndCaret(input, 'Before #After', 8);
+      fireEvent.input(input);
+      expect(container.querySelector('[data-quick-phrase="check errors"]')).toBeTruthy();
+      clickTrigger(toolbar, 'phrase');
+      expect(input.textContent).toBe('Before After');
+
+      // 3. & cloud doc live search (mid-draft)
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'cloud_doc');
+      await waitFor(() => expect(container.querySelector('[data-cloud-doc-id="cdoc_1"]')).toBeTruthy());
+      typeAfterCaret(input, 'sp');
+      await waitFor(() => {
+        expect(container.querySelector('[data-cloud-doc-id="cdoc_1"]')).toBeTruthy();
+        expect(container.querySelector('[data-cloud-doc-id="cdoc_2"]')).toBeNull();
+      });
+      fireEvent.mouseDown(container.querySelector('[data-cloud-doc-id="cdoc_1"]')!);
+      expect(input.textContent).toBe('Before [CloudDoc: Spec.md | id=cdoc_1] After');
+
+      // 4. % task pair live search (mid-draft)
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'task_pair');
+      typeAfterCaret(input, 'dep');
+      expect(container.querySelector('[data-task-pair-id="tsk-b"]')).toBeTruthy();
+      expect(container.querySelector('[data-task-pair-id="tsk-a"]')).toBeNull();
+      fireEvent.mouseDown(container.querySelector('[data-task-pair-id="tsk-b"]')!);
+      expect(input.textContent).toBe('Before %Deploy server After');
+
+      // 5. / command live search (mid-draft)
+      setDraftAndCaret(input, 'Before After', 7);
+      clickTrigger(toolbar, 'command');
+      typeAfterCaret(input, 'comp');
+      expect(container.querySelector('[data-slash-command="/compact"]')).toBeTruthy();
+      fireEvent.click(container.querySelector('[data-slash-command="/compact"]')!);
+      expect(input.textContent).toBe('Before /compact After');
+
+      // 6. Typed false-positive guards remain intact when no quick-trigger button was clicked.
+      for (const sample of ['C#', 'foo/bar', '#1:(/path)', 'user@host', 'R&D', '&&']) {
+        setDraftAndCaret(input, sample, sample.length);
+        fireEvent.input(input);
+        expect(container.querySelector('.at-picker'), sample).toBeNull();
+        expect(container.querySelector('.controls-slash-picker'), sample).toBeNull();
+        expect(container.querySelector('.controls-cloud-doc-picker'), sample).toBeNull();
+        expect(container.querySelector('.controls-task-pair-picker'), sample).toBeNull();
+      }
+    } finally {
       listCloudDocsMock.mockResolvedValue({ docs: [] } as any);
       unmount();
     }

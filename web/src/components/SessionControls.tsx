@@ -2171,6 +2171,41 @@ function dataTransferHasFiles(dataTransfer: DataTransfer | null | undefined): bo
 }
 
 type InlinePickerOwner = 'at' | 'alias' | 'machine' | 'cloud_doc' | 'task_pair' | 'quick';
+type QuickTriggerButtonKind = 'at' | 'phrase' | 'cloud_doc' | 'task_pair' | 'command';
+
+const QUICK_TRIGGER_SYMBOLS: Record<QuickTriggerButtonKind, string> = {
+  at: '@',
+  phrase: '#',
+  cloud_doc: '&',
+  task_pair: '%',
+  command: '/',
+};
+
+function matchesQuickTriggerSymbol(ch: string | undefined, kind: QuickTriggerButtonKind): boolean {
+  if (!ch) return false;
+  switch (kind) {
+    case 'at': return ch === '@' || ch === '\uFF20';
+    case 'phrase': return ch === '#' || ch === '\uFF03';
+    case 'cloud_doc': return ch === '&' || ch === '\uFF06';
+    case 'task_pair': return ch === '%' || ch === '\uFF05';
+    case 'command': return ch === '/' || ch === '\uFF0F';
+  }
+}
+
+interface ActiveButtonTrigger {
+  kind: QuickTriggerButtonKind;
+  owner: InlinePickerOwner;
+  /** Start offset in preserveEditingLines text (includes auto-prepended leading space, if any). */
+  start: number;
+  /** Offset of the trigger symbol itself (`start + (addedLeadingSpace ? 1 : 0)`). */
+  symbolStart: number;
+  /** Exact text inserted by the button (or `/model ` after entering model stage). */
+  insertedText: string;
+  addedLeadingSpace: boolean;
+  /** Original selected text replaced when the button was clicked, restored on empty toggle-off/switch. */
+  replacedText: string;
+  inModelStage?: boolean;
+}
 
 interface SavedPickerSelection {
   owner: InlinePickerOwner;
@@ -4440,9 +4475,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && (agentSkillsLoadingState.contextKey !== agentSkillsContextKey || agentSkillsLoadingState.loading);
   const agentSkillsReqGenRef = useRef(0);
   const buttonPickerSelectionRef = useRef<SavedPickerSelection | null>(null);
+  const activeButtonTriggerRef = useRef<ActiveButtonTrigger | null>(null);
   const clearButtonPickerSelection = useCallback((owner?: InlinePickerOwner) => {
     if (!owner || buttonPickerSelectionRef.current?.owner === owner) {
       buttonPickerSelectionRef.current = null;
+    }
+    if (!owner || activeButtonTriggerRef.current?.owner === owner) {
+      activeButtonTriggerRef.current = null;
     }
   }, []);
   const getButtonPickerSelection = useCallback((owner: InlinePickerOwner): SavedPickerSelection | null => (
@@ -4453,6 +4492,70 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!saved || saved.owner !== owner) return null;
     buttonPickerSelectionRef.current = null;
     return saved;
+  }, []);
+  const consumeActiveButtonTrigger = useCallback((kind?: QuickTriggerButtonKind): ActiveButtonTrigger | null => {
+    const active = activeButtonTriggerRef.current;
+    if (!active || (kind && active.kind !== kind)) return null;
+    activeButtonTriggerRef.current = null;
+    return active;
+  }, []);
+  const matchActiveButtonTrigger = useCallback((textBeforeCaret: string): {
+    kind: QuickTriggerButtonKind | 'model';
+    query: string;
+    trigger: ActiveButtonTrigger;
+  } | null => {
+    const active = activeButtonTriggerRef.current;
+    if (!active) return null;
+    if (textBeforeCaret.length < active.symbolStart + 1) {
+      activeButtonTriggerRef.current = null;
+      return null;
+    }
+    if (!matchesQuickTriggerSymbol(textBeforeCaret[active.symbolStart], active.kind)) {
+      activeButtonTriggerRef.current = null;
+      return null;
+    }
+    const tail = textBeforeCaret.slice(active.symbolStart + 1);
+    if (active.kind === 'phrase') {
+      if (/[\r\n]/u.test(tail)) {
+        activeButtonTriggerRef.current = null;
+        return null;
+      }
+      return { kind: 'phrase', query: tail, trigger: active };
+    }
+    if (active.kind === 'command') {
+      const modelMatch = /^model\s+([^\r\n]*)$/iu.exec(tail);
+      if (modelMatch) {
+        active.inModelStage = true;
+        return { kind: 'model', query: modelMatch[1] ?? '', trigger: active };
+      }
+      if (active.inModelStage) {
+        active.inModelStage = false;
+      }
+      if (/[\s/\uFF0F]/u.test(tail)) {
+        activeButtonTriggerRef.current = null;
+        return null;
+      }
+      return { kind: 'command', query: tail, trigger: active };
+    }
+    if (active.kind === 'cloud_doc') {
+      if (/[\s&\uFF06]/u.test(tail)) {
+        activeButtonTriggerRef.current = null;
+        return null;
+      }
+      return { kind: 'cloud_doc', query: tail, trigger: active };
+    }
+    if (active.kind === 'task_pair') {
+      if (/[\s%\uFF05]/u.test(tail)) {
+        activeButtonTriggerRef.current = null;
+        return null;
+      }
+      return { kind: 'task_pair', query: tail, trigger: active };
+    }
+    if (/[\s@\uFF20]/u.test(tail)) {
+      activeButtonTriggerRef.current = null;
+      return null;
+    }
+    return { kind: 'at', query: tail, trigger: active };
   }, []);
   const closeQuickSuggestions = useCallback(() => {
     clearButtonPickerSelection('quick');
@@ -6377,10 +6480,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [agentSkills, quickSuggestionKind, quickSuggestionQuery]);
   const quickSuggestionPickerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (quickSuggestionKind === 'phrase' && quickSuggestions.length === 0) {
+    if (
+      quickSuggestionKind === 'phrase'
+      && quickSuggestions.length === 0
+      && (activeButtonTriggerRef.current?.kind !== 'phrase' || quickData.data.phrases.length === 0)
+    ) {
       closeQuickSuggestions();
     }
-  }, [closeQuickSuggestions, quickSuggestionKind, quickSuggestions.length]);
+  }, [closeQuickSuggestions, quickData.data.phrases.length, quickSuggestionKind, quickSuggestions.length]);
   const {
     activeIndex: activeQuickSuggestionIndex,
     handleNavigationKey: handleQuickSuggestionNavigationKey,
@@ -7640,18 +7747,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     syncMobileComposerMetrics();
   }, [dismissInlineMachinePicker, focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
 
-  const applyButtonPickerInsertion = useCallback((
+  const replaceComposerRange = useCallback((
+    start: number,
+    end: number,
     rawSnippet: string,
-    saved: SavedPickerSelection,
-    opts?: { trailingSpace?: boolean | 'if_after'; syncHistory?: boolean },
+    opts?: { trailingSpace?: boolean | 'if_after'; leadingSpaceIfNeeded?: boolean; syncHistory?: boolean },
   ): string => {
     const el = divRef.current;
     const current = el ? readComposerElementText(el, { preserveEditingLines: true }) : '';
-    const start = Math.min(Math.max(0, saved.start), current.length);
-    const end = Math.min(Math.max(start, saved.end), current.length);
-    const before = current.slice(0, start);
-    const after = current.slice(end);
-    const leadSpace = before && !/\s$/.test(before) ? ' ' : '';
+    const safeStart = Math.min(Math.max(0, start), current.length);
+    const safeEnd = Math.min(Math.max(safeStart, end), current.length);
+    const before = current.slice(0, safeStart);
+    const after = current.slice(safeEnd);
+    const leadSpace = opts?.leadingSpaceIfNeeded && before && !/\s$/.test(before) ? ' ' : '';
     const afterStartsWithSpace = after.length > 0 && /^\s/.test(after);
     const trailingSpaceMode = opts?.trailingSpace ?? true;
     const tailSpace = trailingSpaceMode === 'if_after'
@@ -7688,8 +7796,94 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     writeComposerManualText,
   ]);
 
+  const applyButtonPickerInsertion = useCallback((
+    rawSnippet: string,
+    saved: SavedPickerSelection,
+    opts?: { trailingSpace?: boolean | 'if_after'; syncHistory?: boolean },
+  ): string => replaceComposerRange(saved.start, saved.end, rawSnippet, {
+    ...opts,
+    leadingSpaceIfNeeded: true,
+  }), [replaceComposerRange]);
+
+  const resolveTriggerReplaceRange = useCallback((
+    kind: QuickTriggerButtonKind,
+    active: ActiveButtonTrigger | null,
+    opts?: { includeLeadingSpace?: boolean },
+  ): { start: number; end: number; text: string } | null => {
+    const el = divRef.current;
+    if (!el) return null;
+    const text = readComposerElementText(el, { preserveEditingLines: true });
+    const caret = getComposerSelectionOffsets(el)?.end ?? text.length;
+    const textBeforeCaret = text.slice(0, caret);
+    if (
+      active
+      && active.kind === kind
+      && active.symbolStart < textBeforeCaret.length
+      && matchesQuickTriggerSymbol(textBeforeCaret[active.symbolStart], kind)
+    ) {
+      return {
+        start: opts?.includeLeadingSpace ? active.start : active.symbolStart,
+        end: caret,
+        text,
+      };
+    }
+    if (kind === 'at') {
+      const m = TRAILING_AT_TRIGGER_RE.exec(textBeforeCaret);
+      if (m) return { start: m.index, end: caret, text };
+    } else if (kind === 'cloud_doc') {
+      const q = matchInlineCloudDocTrigger(textBeforeCaret);
+      if (q !== null) return { start: Math.max(0, caret - q.length - 1), end: caret, text };
+    } else if (kind === 'task_pair') {
+      const q = matchTaskPairReferenceTrigger(textBeforeCaret);
+      if (q !== null) return { start: Math.max(0, caret - q.length - 1), end: caret, text };
+    } else if (kind === 'phrase') {
+      const q = matchQuickPhraseTrigger(textBeforeCaret);
+      if (q !== null) return { start: 0, end: caret, text };
+    } else if (kind === 'command') {
+      const mq = matchModelCommandTrigger(textBeforeCaret);
+      if (mq !== null) return { start: 0, end: caret, text };
+      const sq = matchSlashCommandTrigger(textBeforeCaret);
+      if (sq !== null) return { start: 0, end: caret, text };
+    }
+    return null;
+  }, []);
+
+  const removeBareActiveButtonTrigger = useCallback((onlyKind?: QuickTriggerButtonKind, currentQuery = ''): boolean => {
+    const active = activeButtonTriggerRef.current;
+    if (!active || (onlyKind && active.kind !== onlyKind)) return false;
+    activeButtonTriggerRef.current = null;
+    clearButtonPickerSelection(active.owner);
+    if (currentQuery.length > 0) return false;
+    const el = divRef.current;
+    if (!el) return false;
+    const current = readComposerElementText(el, { preserveEditingLines: true });
+    const end = active.start + active.insertedText.length;
+    const caret = getComposerSelectionOffsets(el)?.end ?? current.length;
+    if (caret !== end || current.slice(active.start, end) !== active.insertedText) return false;
+    const before = current.slice(0, active.start);
+    const after = current.slice(end);
+    const nextText = `${before}${active.replacedText}${after}`;
+    writeComposerManualText(el, nextText);
+    const nextCaret = active.start + active.replacedText.length;
+    if (active.replacedText.length > 0) {
+      setComposerSelectionOffsets(el, active.start, nextCaret);
+    } else {
+      setComposerCaretOffset(el, nextCaret);
+    }
+    const nextHasText = !!nextText.trim();
+    hasTextRef.current = nextHasText;
+    setHasText(nextHasText);
+    if (!nextHasText) setInlineVoiceExpanded(false);
+    publishComposerText(nextText);
+    syncMobileComposerMetrics();
+    return true;
+  }, [clearButtonPickerSelection, publishComposerText, syncMobileComposerMetrics, writeComposerManualText]);
+
   const selectQuickSuggestion = (value: string) => {
     const savedButtonSelection = getButtonPickerSelection('quick');
+    const activeTrigger = activeButtonTriggerRef.current?.owner === 'quick'
+      ? activeButtonTriggerRef.current
+      : null;
     const activeHistory = getNavigableHistory(
       quickData.data,
       activeSessionIncognito ? undefined : activeSession?.name,
@@ -7698,7 +7892,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setQuickSuggestionKind('model');
       setQuickSuggestionQuery('');
       setQuickSuggestionHighlightIdx(0);
-      if (!savedButtonSelection) {
+      if (activeTrigger) {
+        const range = resolveTriggerReplaceRange('command', activeTrigger);
+        if (range) {
+          replaceComposerRange(range.start, range.end, `${SESSION_MODEL_COMMAND} `, {
+            trailingSpace: false,
+            leadingSpaceIfNeeded: false,
+            syncHistory: true,
+          });
+          activeButtonTriggerRef.current = {
+            ...activeTrigger,
+            insertedText: `${activeTrigger.addedLeadingSpace ? ' ' : ''}${SESSION_MODEL_COMMAND} `,
+            inModelStage: true,
+          };
+        }
+      } else if (!savedButtonSelection) {
         const nextValue = `${SESSION_MODEL_COMMAND} `;
         fillInput(nextValue);
         syncHistoryEditOrDraft(nextValue, activeHistory);
@@ -7709,6 +7917,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     const nextValue = quickSuggestionKind === 'model' ? `${SESSION_MODEL_COMMAND} ${value}` : value;
+    const triggerKind: QuickTriggerButtonKind = quickSuggestionKind === 'phrase' ? 'phrase' : 'command';
+    if (activeTrigger) {
+      const range = resolveTriggerReplaceRange(triggerKind, activeTrigger);
+      consumeActiveButtonTrigger();
+      consumeButtonPickerSelection('quick');
+      setQuickSuggestionKind(null);
+      setQuickSuggestionQuery('');
+      setQuickSuggestionHighlightIdx(0);
+      if (range) {
+        replaceComposerRange(range.start, range.end, nextValue, {
+          trailingSpace: 'if_after',
+          leadingSpaceIfNeeded: false,
+          syncHistory: true,
+        });
+        return;
+      }
+    }
     if (savedButtonSelection) {
       consumeButtonPickerSelection('quick');
       setQuickSuggestionKind(null);
@@ -7717,8 +7942,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       applyButtonPickerInsertion(nextValue, savedButtonSelection, { trailingSpace: 'if_after', syncHistory: true });
       return;
     }
+    const range = resolveTriggerReplaceRange(triggerKind, null);
     setQuickSuggestionKind(null);
     setQuickSuggestionQuery('');
+    if (range) {
+      replaceComposerRange(range.start, range.end, nextValue, {
+        trailingSpace: 'if_after',
+        leadingSpaceIfNeeded: false,
+        syncHistory: true,
+      });
+      return;
+    }
     fillInput(nextValue);
     syncHistoryEditOrDraft(nextValue, activeHistory);
   };
@@ -7859,7 +8093,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     syncMobileComposerMetrics();
   }, [applyButtonPickerInsertion, focusComposerForTyping, invalidateInlineMachineIntent, publishComposerText, syncMobileComposerMetrics]);
 
-  const insertTaskPairReference = useCallback((title: string, savedButtonSelection?: SavedPickerSelection | null) => {
+  const insertTaskPairReference = useCallback((
+    title: string,
+    savedButtonSelection?: SavedPickerSelection | null,
+    activeTrigger?: ActiveButtonTrigger | null,
+  ) => {
+    const range = resolveTriggerReplaceRange('task_pair', activeTrigger ?? null);
+    if (range) {
+      replaceComposerRange(range.start, range.end, `%${title}`, {
+        trailingSpace: true,
+        leadingSpaceIfNeeded: false,
+      });
+      return;
+    }
     if (savedButtonSelection) {
       applyButtonPickerInsertion(`%${title}`, savedButtonSelection);
       return;
@@ -7867,9 +8113,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const el = divRef.current;
     const current = el ? readComposerElementText(el) : '';
     fillInput(replaceTaskPairReferenceTrigger(current, title));
-  }, [applyButtonPickerInsertion, fillInput]);
+  }, [applyButtonPickerInsertion, fillInput, replaceComposerRange, resolveTriggerReplaceRange]);
 
-  const insertCloudDocReference = useCallback((doc: { id: string; name: string }, savedButtonSelection?: SavedPickerSelection | null) => {
+  const insertCloudDocReference = useCallback((
+    doc: { id: string; name: string },
+    savedButtonSelection?: SavedPickerSelection | null,
+    activeTrigger?: ActiveButtonTrigger | null,
+  ) => {
+    const range = resolveTriggerReplaceRange('cloud_doc', activeTrigger ?? null);
+    if (range) {
+      replaceComposerRange(range.start, range.end, formatCloudDocCitation(doc.name, doc.id), {
+        trailingSpace: true,
+        leadingSpaceIfNeeded: false,
+      });
+      return;
+    }
     if (savedButtonSelection) {
       applyButtonPickerInsertion(formatCloudDocCitation(doc.name, doc.id), savedButtonSelection);
       return;
@@ -7877,7 +8135,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const el = divRef.current;
     const current = el ? readComposerElementText(el) : '';
     fillInput(replaceInlineCloudDocTrigger(current, doc));
-  }, [applyButtonPickerInsertion, fillInput]);
+  }, [applyButtonPickerInsertion, fillInput, replaceComposerRange, resolveTriggerReplaceRange]);
 
   /**
    * Insert a `^^(nodeId)-(displayName)` machine reference at the caret via the
@@ -12781,11 +13039,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         e.stopPropagation();
         const chosen = filteredTaskPairReferences[activeTaskPairIndex];
         const savedButtonSelection = consumeButtonPickerSelection('task_pair');
+        const activeTrigger = consumeActiveButtonTrigger('task_pair');
         setTaskPairPickerOpen(false);
         setTaskPairQuery('');
         taskPairJustClosedRef.current = true;
         setTimeout(() => { taskPairJustClosedRef.current = false; }, 150);
-        if (chosen) insertTaskPairReference(chosen.title, savedButtonSelection);
+        if (chosen) insertTaskPairReference(chosen.title, savedButtonSelection, activeTrigger);
         return;
       }
     }
@@ -12820,8 +13079,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         e.stopPropagation();
         const chosen = filteredCloudDocs[activeCloudDocIndex];
         const savedButtonSelection = consumeButtonPickerSelection('cloud_doc');
+        const activeTrigger = consumeActiveButtonTrigger('cloud_doc');
         closeCloudDocPicker(true);
-        if (chosen) insertCloudDocReference(chosen, savedButtonSelection);
+        if (chosen) insertCloudDocReference(chosen, savedButtonSelection, activeTrigger);
         return;
       }
       if (e.key === 'Enter' && !e.shiftKey) {
@@ -12829,8 +13089,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         e.stopPropagation();
         const chosen = filteredCloudDocs[activeCloudDocIndex];
         const savedButtonSelection = consumeButtonPickerSelection('cloud_doc');
+        const activeTrigger = consumeActiveButtonTrigger('cloud_doc');
         closeCloudDocPicker(true);
-        if (chosen) insertCloudDocReference(chosen, savedButtonSelection);
+        if (chosen) insertCloudDocReference(chosen, savedButtonSelection, activeTrigger);
         return;
       }
     }
@@ -14937,87 +15198,137 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, [clearButtonPickerSelection, closeCloudDocPicker, closeQuickSuggestions, dismissInlineMachinePicker]);
 
-  const handleQuickTriggerClick = useCallback((trigger: 'at' | 'cloud_doc' | 'task_pair' | 'phrase' | 'command') => {
+  const handleQuickTriggerClick = useCallback((trigger: QuickTriggerButtonKind) => {
     if (!activeSession || inputDisabledRef.current) return;
-    const el = divRef.current;
-    const fallbackEnd = el ? readComposerElementText(el, { preserveEditingLines: true }).length : 0;
-    const savedOffsets = (el ? getComposerSelectionOffsets(el) : null) ?? { start: fallbackEnd, end: fallbackEnd };
-    if (!composerFocusedRef.current && el) {
-      focusComposerForTyping();
-    }
-    if (trigger === 'at') {
-      if (atPickerOpen) {
+    const isSameOpen = (
+      (trigger === 'at' && atPickerOpen)
+      || (trigger === 'cloud_doc' && cloudDocPickerOpen)
+      || (trigger === 'task_pair' && taskPairPickerOpen)
+      || (trigger === 'phrase' && quickSuggestionKind === 'phrase')
+      || (trigger === 'command' && (quickSuggestionKind === 'command' || quickSuggestionKind === 'model'))
+    );
+    const closeTriggerPicker = (kind: QuickTriggerButtonKind) => {
+      if (kind === 'at') {
         clearButtonPickerSelection('at');
         setAtPickerOpen(false);
         setAtPickerStage('choose');
         setAtQuery('');
-        return;
+      } else if (kind === 'cloud_doc') {
+        closeCloudDocPicker(true);
+      } else if (kind === 'task_pair') {
+        clearButtonPickerSelection('task_pair');
+        setTaskPairPickerOpen(false);
+        setTaskPairQuery('');
+      } else {
+        closeQuickSuggestions();
       }
-      closeAllInlinePickers('at');
-      buttonPickerSelectionRef.current = { owner: 'at', ...savedOffsets };
+    };
+    const activeTriggerQuery = (kind: QuickTriggerButtonKind): string => {
+      if (kind === 'at') return atQuery;
+      if (kind === 'cloud_doc') return cloudDocQuery;
+      if (kind === 'task_pair') return taskPairQuery;
+      return quickSuggestionQuery;
+    };
+    if (isSameOpen) {
+      removeBareActiveButtonTrigger(trigger, activeTriggerQuery(trigger));
+      closeTriggerPicker(trigger);
+      return;
+    }
+
+    // Before inserting the new trigger symbol, clean up any bare symbol left by
+    // another quick-trigger button so rapid switching never leaves `@&%#/` junk.
+    const prevActive = activeButtonTriggerRef.current;
+    if (prevActive) {
+      removeBareActiveButtonTrigger(prevActive.kind, activeTriggerQuery(prevActive.kind));
+    }
+    const targetOwner: InlinePickerOwner = (trigger === 'phrase' || trigger === 'command') ? 'quick' : trigger;
+    closeAllInlinePickers(targetOwner);
+
+    const el = divRef.current;
+    if (!composerFocusedRef.current && el) {
+      focusComposerForTyping();
+    }
+    const currentText = el ? readComposerElementText(el, { preserveEditingLines: true }) : '';
+    const liveSel = el ? getComposerSelectionOffsets(el) : null;
+    const selStart = Math.min(Math.max(0, liveSel?.start ?? currentText.length), currentText.length);
+    const selEnd = Math.min(Math.max(selStart, liveSel?.end ?? selStart), currentText.length);
+    const before = currentText.slice(0, selStart);
+    const after = currentText.slice(selEnd);
+    const replacedText = currentText.slice(selStart, selEnd);
+    const symbol = QUICK_TRIGGER_SYMBOLS[trigger];
+    const addedLeadingSpace = before.length > 0 && !/\s$/u.test(before);
+    const insertedText = `${addedLeadingSpace ? ' ' : ''}${symbol}`;
+    const nextText = `${before}${insertedText}${after}`;
+    const symbolStart = before.length + (addedLeadingSpace ? 1 : 0);
+    const caretOffset = before.length + insertedText.length;
+
+    if (el) {
+      writeComposerManualText(el, nextText);
+      focusComposerForTyping();
+      setComposerCaretOffset(el, caretOffset);
+    }
+    const nextHasText = !!nextText.trim();
+    hasTextRef.current = nextHasText;
+    setHasText(nextHasText);
+    publishComposerText(nextText);
+    syncMobileComposerMetrics();
+
+    activeButtonTriggerRef.current = {
+      kind: trigger,
+      owner: targetOwner,
+      start: before.length,
+      symbolStart,
+      insertedText,
+      addedLeadingSpace,
+      replacedText,
+    };
+
+    if (trigger === 'at') {
       setAtPickerStage('choose');
       setAtQuery('');
       setAtPickerOpen(true);
       return;
     }
     if (trigger === 'cloud_doc') {
-      if (cloudDocPickerOpen) {
-        closeCloudDocPicker(true);
-        return;
-      }
-      closeAllInlinePickers('cloud_doc');
-      buttonPickerSelectionRef.current = { owner: 'cloud_doc', ...savedOffsets };
       setCloudDocQuery('');
       setCloudDocHighlightIdx(0);
       setCloudDocPickerOpen(true);
       return;
     }
     if (trigger === 'task_pair') {
-      if (taskPairPickerOpen) {
-        clearButtonPickerSelection('task_pair');
-        setTaskPairPickerOpen(false);
-        setTaskPairQuery('');
-        return;
-      }
-      closeAllInlinePickers('task_pair');
-      buttonPickerSelectionRef.current = { owner: 'task_pair', ...savedOffsets };
       setTaskPairQuery('');
       setTaskPairHighlightIdx(0);
       setTaskPairPickerOpen(true);
       return;
     }
     if (trigger === 'phrase') {
-      if (quickSuggestionKind === 'phrase') {
-        closeQuickSuggestions();
-        return;
-      }
-      closeAllInlinePickers('quick');
-      buttonPickerSelectionRef.current = { owner: 'quick', ...savedOffsets };
       setQuickSuggestionKind('phrase');
       setQuickSuggestionQuery('');
       setQuickSuggestionHighlightIdx(0);
       return;
     }
-    if (quickSuggestionKind === 'command' || quickSuggestionKind === 'model') {
-      closeQuickSuggestions();
-      return;
-    }
-    closeAllInlinePickers('quick');
-    buttonPickerSelectionRef.current = { owner: 'quick', ...savedOffsets };
     setQuickSuggestionKind('command');
     setQuickSuggestionQuery('');
     setQuickSuggestionHighlightIdx(0);
   }, [
     activeSession,
     atPickerOpen,
+    atQuery,
     clearButtonPickerSelection,
     closeAllInlinePickers,
     closeCloudDocPicker,
     closeQuickSuggestions,
     cloudDocPickerOpen,
+    cloudDocQuery,
     focusComposerForTyping,
+    publishComposerText,
     quickSuggestionKind,
+    quickSuggestionQuery,
+    removeBareActiveButtonTrigger,
+    syncMobileComposerMetrics,
     taskPairPickerOpen,
+    taskPairQuery,
+    writeComposerManualText,
   ]);
 
   const controlsClassName = `controls${isMobileLayout && mobileComposerMultiline ? ' controls-mobile-multiline' : ''}${mobileComposerDualRow ? ' controls-mobile-dual-row' : ''}`;
@@ -17097,8 +17408,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             sessionName={isShareScopedSession ? activeSession.name : undefined}
             onSelectFile={(path) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const range = resolveTriggerReplaceRange('at', activeTrigger);
               let nextText: string;
-              if (savedButtonSelection) {
+              if (range) {
+                nextText = replaceComposerRange(range.start, range.end, `@${path}`, {
+                  trailingSpace: true,
+                  leadingSpaceIfNeeded: false,
+                });
+              } else if (savedButtonSelection) {
                 nextText = applyButtonPickerInsertion(`@${path}`, savedButtonSelection);
               } else {
                 const text = divRef.current ? readComposerElementText(divRef.current) : '';
@@ -17125,9 +17443,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             }}
             onSelectDelegateAgent={(session) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
-              const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = savedButtonSelection ? text : text.replace(TRAILING_AT_TRIGGER_RE, '');
-              if (!savedButtonSelection && divRef.current) writeComposerManualText(divRef.current, before);
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const range = resolveTriggerReplaceRange('at', activeTrigger, { includeLeadingSpace: Boolean(activeTrigger) });
+              let before: string;
+              if (range) {
+                before = `${range.text.slice(0, range.start)}${range.text.slice(range.end)}`;
+                if (divRef.current) {
+                  writeComposerManualText(divRef.current, before);
+                  focusComposerForTyping();
+                  setComposerCaretOffset(divRef.current, range.start);
+                }
+                publishComposerText(before);
+                syncMobileComposerMetrics();
+              } else {
+                const text = divRef.current ? readComposerElementText(divRef.current) : '';
+                before = savedButtonSelection ? text : text.replace(TRAILING_AT_TRIGGER_RE, '');
+                if (!savedButtonSelection && divRef.current) writeComposerManualText(divRef.current, before);
+              }
               setPendingDelegateTarget({ session, label: buildDelegateLabel(session) });
               pendingAtTargetsRef.current = [];
               pendingConfigOverrideRef.current = null;
@@ -17138,27 +17470,34 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
               setHasText(!!before.trim());
-              if (savedButtonSelection) {
+              if (!range && savedButtonSelection) {
                 focusComposerForTyping();
                 if (divRef.current) setComposerCaretOffset(divRef.current, savedButtonSelection.end);
-              } else {
+              } else if (!range) {
                 try {
                   const sel = window.getSelection();
-                  const range = document.createRange();
-                  range.selectNodeContents(divRef.current!);
-                  range.collapse(false);
+                  const r = document.createRange();
+                  r.selectNodeContents(divRef.current!);
+                  r.collapse(false);
                   sel?.removeAllRanges();
-                  sel?.addRange(range);
+                  sel?.addRange(r);
                 } catch { /* jsdom lacks Selection API */ }
               }
             }}
             onSelectAgent={(session, mode) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const range = resolveTriggerReplaceRange('at', activeTrigger);
               setPendingDelegateTarget(null);
               // Show short @@label in input (double-@ = P2P, single-@ = file ref)
               const label = buildAgentLabel(session, mode);
               let nextText: string;
-              if (savedButtonSelection) {
+              if (range) {
+                nextText = replaceComposerRange(range.start, range.end, label, {
+                  trailingSpace: true,
+                  leadingSpaceIfNeeded: false,
+                });
+              } else if (savedButtonSelection) {
                 nextText = applyButtonPickerInsertion(label, savedButtonSelection);
               } else {
                 const text = divRef.current ? readComposerElementText(divRef.current) : '';
@@ -17186,12 +17525,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             }}
             onSelectAllConfig={(config, rounds, modeOverride) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const range = resolveTriggerReplaceRange('at', activeTrigger);
               setPendingDelegateTarget(null);
               // Show @@all(config) — daemon expands per config. Store custom rounds + config override.
               const labelMode = modeOverride === 'config' ? 'config' : modeOverride;
               const label = rounds > 1 ? `@@all(${labelMode} ×${rounds})` : `@@all(${labelMode})`;
               let nextText: string;
-              if (savedButtonSelection) {
+              if (range) {
+                nextText = replaceComposerRange(range.start, range.end, label, {
+                  trailingSpace: true,
+                  leadingSpaceIfNeeded: false,
+                });
+              } else if (savedButtonSelection) {
                 nextText = applyButtonPickerInsertion(label, savedButtonSelection);
               } else {
                 const text = divRef.current ? readComposerElementText(divRef.current) : '';
@@ -17220,10 +17566,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             }}
             onLaunchTeam={(modeKey, rounds) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const range = resolveTriggerReplaceRange('at', activeTrigger, { includeLeadingSpace: Boolean(activeTrigger) });
               // From the @ picker → TEAM stage: strip the @, close the picker,
               // and launch the discussion directly (reuses the member-gated
               // combo launcher with the chosen round count).
-              if (!savedButtonSelection) {
+              if (range) {
+                const before = `${range.text.slice(0, range.start)}${range.text.slice(range.end)}`;
+                if (divRef.current) writeComposerManualText(divRef.current, before);
+                setHasText(before.trim().length > 0);
+                publishComposerText(before);
+              } else if (!savedButtonSelection) {
                 const text = divRef.current ? readComposerElementText(divRef.current) : '';
                 const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
                 if (divRef.current) writeComposerManualText(divRef.current, before);
@@ -17237,6 +17590,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             }}
             onSelectAlias={(name) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const range = resolveTriggerReplaceRange('at', activeTrigger);
+              setAtPickerOpen(false);
+              setAtPickerStage('choose');
+              atJustClosedRef.current = true;
+              setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
+              if (range && (activeTrigger || range.end < range.text.length)) {
+                invalidateInlineMachineIntent();
+                replaceComposerRange(range.start, range.end, buildAliasMarker(name), {
+                  trailingSpace: true,
+                  leadingSpaceIfNeeded: false,
+                });
+                return;
+              }
               if (!savedButtonSelection) {
                 // @别名 → strip the trailing `@query` fragment, then insert the
                 // `;;(name)` marker via the shared value-secret helper.
@@ -17252,14 +17619,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   sel?.addRange(range);
                 } catch { /* jsdom lacks Selection API */ }
               }
-              setAtPickerOpen(false);
-              setAtPickerStage('choose');
-              atJustClosedRef.current = true;
-              setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
               insertAliasMarker(name, savedButtonSelection);
             }}
             onSelectMachine={(refName, displayName) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const range = resolveTriggerReplaceRange('at', activeTrigger);
+              setAtPickerOpen(false);
+              setAtPickerStage('choose');
+              atJustClosedRef.current = true;
+              setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
+              if (range && (activeTrigger || range.end < range.text.length)) {
+                invalidatePendingLocalNodeActivation();
+                replaceComposerRange(range.start, range.end, buildMachineComposerReference(refName, displayName), {
+                  trailingSpace: true,
+                  leadingSpaceIfNeeded: false,
+                });
+                return;
+              }
               if (!savedButtonSelection) {
                 // @machine → strip the trailing `@query` fragment, then insert the
                 // stable marker plus its human-readable display note.
@@ -17275,16 +17652,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   sel?.addRange(range);
                 } catch { /* jsdom lacks Selection API */ }
               }
-              setAtPickerOpen(false);
-              setAtPickerStage('choose');
-              atJustClosedRef.current = true;
-              setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
               insertMachineMarker(refName, displayName, savedButtonSelection);
             }}
             onSelectSkill={(skill) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const range = resolveTriggerReplaceRange('at', activeTrigger);
               let nextText: string;
-              if (savedButtonSelection) {
+              if (range) {
+                nextText = replaceComposerRange(range.start, range.end, buildAgentSkillMarker(skill, agentSkills), {
+                  trailingSpace: true,
+                  leadingSpaceIfNeeded: false,
+                });
+              } else if (savedButtonSelection) {
                 nextText = applyButtonPickerInsertion(buildAgentSkillMarker(skill, agentSkills), savedButtonSelection);
               } else {
                 const text = divRef.current ? readComposerElementText(divRef.current) : '';
@@ -17319,7 +17699,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
         {quickSuggestionKind !== null
           && activeSession
-          && (quickSuggestionKind === 'skill' || quickSuggestionKind !== 'phrase' || quickSuggestions.length > 0) && (
+          && (
+            quickSuggestionKind === 'skill'
+            || quickSuggestionKind !== 'phrase'
+            || quickSuggestions.length > 0
+            || activeButtonTriggerRef.current?.kind === 'phrase'
+          ) && (
           <div
             ref={quickSuggestionPickerRef}
             class="controls-slash-picker"
@@ -17665,11 +18050,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   onMouseDown={(event) => {
                     event.preventDefault();
                     const savedButtonSelection = consumeButtonPickerSelection('task_pair');
+                    const activeTrigger = consumeActiveButtonTrigger('task_pair');
                     setTaskPairPickerOpen(false);
                     setTaskPairQuery('');
                     taskPairJustClosedRef.current = true;
                     setTimeout(() => { taskPairJustClosedRef.current = false; }, 150);
-                    insertTaskPairReference(task.title, savedButtonSelection);
+                    insertTaskPairReference(task.title, savedButtonSelection, activeTrigger);
                   }}
                   onMouseEnter={() => setTaskPairHighlightIdx(idx)}
                 >
@@ -17724,8 +18110,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   onMouseDown={(event) => {
                     event.preventDefault();
                     const savedButtonSelection = consumeButtonPickerSelection('cloud_doc');
+                    const activeTrigger = consumeActiveButtonTrigger('cloud_doc');
                     closeCloudDocPicker(true);
-                    insertCloudDocReference(doc, savedButtonSelection);
+                    insertCloudDocReference(doc, savedButtonSelection, activeTrigger);
                   }}
                   onMouseEnter={() => setCloudDocHighlightIdx(idx)}
                 >
@@ -17911,15 +18298,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               if (!nextHasText) {
                 setInlineVoiceExpanded(false);
               }
-              if (divRef.current && !programmaticVoiceWriteRef.current) {
-                const liveSel = getComposerSelectionOffsets(divRef.current);
-                if (liveSel) {
-                  lastComposerSelectionRef.current = {
-                    start: liveSel.start,
-                    end: liveSel.end,
-                    textSnapshot: editingText,
-                  };
-                }
+              const liveSel = divRef.current && !programmaticVoiceWriteRef.current
+                ? getComposerSelectionOffsets(divRef.current)
+                : null;
+              if (liveSel) {
+                lastComposerSelectionRef.current = {
+                  start: liveSel.start,
+                  end: liveSel.end,
+                  textSnapshot: editingText,
+                };
               }
               publishComposerText(currentText);
               syncMobileComposerMetrics();
@@ -17929,9 +18316,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 atSelectionLockRef.current = false;
                 atSelectionSnapshotRef.current = currentText;
               }
-              // Detect @/@@: use end of text (contentEditable anchorOffset is unreliable)
-              const text = currentText;
+              // Match inline triggers strictly before the live caret so mid-draft
+              // typing (e.g. "Before &sp| After") filters live without breaking.
+              // On synthetic `el.textContent = ...` edits (jsdom / autofill),
+              // Selection may remain collapsed at 0 on a non-delete input event;
+              // fall back to end of text so trailing triggers still match.
               const inputEvent = event as InputEvent;
+              const isDeleteInput = typeof inputEvent.inputType === 'string' && inputEvent.inputType.startsWith('delete');
+              const caretOffset = liveSel && !(liveSel.start === 0 && liveSel.end === 0 && editingText.length > 0 && !isDeleteInput)
+                ? liveSel.end
+                : editingText.length;
+              const text = editingText.slice(0, caretOffset);
               if (imeComposingRef.current && shouldHealImeOnInputEvent(inputEvent)) {
                 imeComposingRef.current = false;
               }
@@ -17945,7 +18340,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               machinePasteSuppressRef.current = false;
               const cloudDocPasteSuppressed = cloudDocPasteSuppressRef.current;
               cloudDocPasteSuppressRef.current = false;
-              clearButtonPickerSelection();
+              // Clear legacy saved-selection fallback on input, while preserving
+              // activeButtonTriggerRef so button-inserted triggers drive live search.
+              if (buttonPickerSelectionRef.current) {
+                buttonPickerSelectionRef.current = null;
+              }
 
               const closeCompetingPickersForCloudDoc = () => {
                 setAtPickerOpen(false);
@@ -17965,7 +18364,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // had little value vs. the combo/flow team discussion.) Strip the
               // @@ trigger but keep the preceding text as the topic.
               const doubleAt = !inputIsComposing ? text.match(/[@\uFF20]{2}[\w-]*$/) : null;
-              const cloudDocTrigger = !doubleAt && !inputIsComposing && !cloudDocPasteSuppressed
+              const activeBtnTrigger = !doubleAt && !inputIsComposing
+                ? matchActiveButtonTrigger(text)
+                : null;
+              const cloudDocTrigger = !doubleAt && !inputIsComposing && !cloudDocPasteSuppressed && !activeBtnTrigger
                 ? matchInlineCloudDocTrigger(text)
                 : null;
               const keepCloudDocDuringComposition = !doubleAt
@@ -17974,7 +18376,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 && !cloudDocPasteSuppressed;
 
               if (doubleAt) {
-                const before = text.replace(/[@\uFF20]{2}[\w-]*$/, '');
+                activeButtonTriggerRef.current = null;
+                const before = currentText.replace(/[@\uFF20]{2}[\w-]*$/, '');
                 if (divRef.current) writeComposerManualText(divRef.current, before);
                 setHasText(!!before.trim());
                 closeCompetingPickersForCloudDoc();
@@ -17988,6 +18391,51 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   sel?.removeAllRanges();
                   sel?.addRange(range);
                 } catch { /* jsdom lacks Selection API */ }
+              } else if (activeBtnTrigger) {
+                const { kind, query } = activeBtnTrigger;
+                if (kind === 'cloud_doc') {
+                  closeCompetingPickersForCloudDoc();
+                  setCloudDocQuery(query);
+                  setCloudDocHighlightIdx(0);
+                  setCloudDocPickerOpen(true);
+                } else if (kind === 'task_pair') {
+                  if (cloudDocPickerOpen) closeCloudDocPicker();
+                  setAtPickerOpen(false);
+                  setAtPickerStage('choose');
+                  setAtQuery('');
+                  setAliasPickerOpen(false);
+                  setAliasQuery('');
+                  dismissInlineMachinePicker();
+                  setQuickSuggestionKind(null);
+                  setQuickSuggestionQuery('');
+                  setTaskPairQuery(query);
+                  setTaskPairHighlightIdx(0);
+                  setTaskPairPickerOpen(true);
+                } else if (kind === 'phrase' || kind === 'command' || kind === 'model') {
+                  if (cloudDocPickerOpen) closeCloudDocPicker();
+                  setAtPickerOpen(false);
+                  setAtPickerStage('choose');
+                  setAtQuery('');
+                  setAliasPickerOpen(false);
+                  setAliasQuery('');
+                  dismissInlineMachinePicker();
+                  setTaskPairPickerOpen(false);
+                  setTaskPairQuery('');
+                  setQuickSuggestionKind(kind);
+                  setQuickSuggestionQuery(query);
+                  setQuickSuggestionHighlightIdx(0);
+                } else {
+                  if (cloudDocPickerOpen) closeCloudDocPicker();
+                  setAliasPickerOpen(false);
+                  setAliasQuery('');
+                  dismissInlineMachinePicker();
+                  setTaskPairPickerOpen(false);
+                  setTaskPairQuery('');
+                  setQuickSuggestionKind(null);
+                  setQuickSuggestionQuery('');
+                  setAtPickerOpen(true);
+                  setAtQuery(query);
+                }
               } else if (cloudDocTrigger !== null) {
                 // Single-owner precedence: when `&` Cloud Docs owns the current tail
                 // (including queries containing `@`, e.g. `&@`), clear all competing
@@ -18000,6 +18448,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 // Keep open `&` dropdown intact during IME composition while
                 // preventing `@` or other triggers from opening alongside it.
                 closeCompetingPickersForCloudDoc();
+              } else if (inputIsComposing && activeButtonTriggerRef.current) {
+                // Keep any button-opened picker intact during IME composition.
               } else {
                 if (cloudDocPickerOpen) {
                   closeCloudDocPicker();
