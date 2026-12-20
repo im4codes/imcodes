@@ -57,12 +57,12 @@ import {
   isPushPlatform,
   isPushNotificationType,
   isPushTypeAllowedForPayload,
-  isPushTypeAllowedForUserAndTokens,
   isValidLiveActivityToken,
   LIVE_ACTIVITY_FENCE_TTL_MS,
   normalizeAndValidateLiveActivityBundleId,
   normalizeLiveActivityFencedOpIds,
   normalizeLiveActivityOpId,
+  resolveEffectiveUserPushTypes,
   sanitizePushEnabledServerIds,
   isPushEnabledForServer,
   resolvePushPayloadServerId,
@@ -105,15 +105,6 @@ export const pushRoutes = new Hono<{
 const APNS_DEVICE_TOKEN_RE = /^[0-9a-fA-F]{64,200}$/;
 const PUSH_UNREGISTER_JWT_TYPE = 'push-unregister';
 const PUSH_TOKEN_LATEST_ORDER_SQL = 'created_at DESC NULLS LAST, token ASC';
-
-function resolveEffectiveUserPushTypes(
-  userTypes: readonly string[] | null | undefined,
-  newestTokenTypes: readonly string[] | null | undefined,
-): readonly string[] {
-  if (Array.isArray(userTypes)) return userTypes;
-  if (Array.isArray(newestTokenTypes)) return newestTokenTypes;
-  return DEFAULT_PUSH_NOTIFICATION_TYPES;
-}
 const PUSH_UNREGISTER_TOKEN_TTL_SECS = 365 * 24 * 3600;
 const PUSH_REPLY_BINDING_TTL_MS = 7 * 24 * 3600 * 1000;
 const MAX_TRACKED_REPLY_INVALIDATIONS = 10_000;
@@ -1327,36 +1318,14 @@ export async function dispatchPush(
   const iosRelayUrl = !hasApns
     ? (relayUrl ?? (isAskQuestion && wantsLiveActivity ? (configuredRelayUrl || 'https://app.im.codes') : null))
     : null;
-  const canDispatchIosTokenPush = hasApns || Boolean(iosRelayUrl);
-  const hasIosTokenPush = wantsTokenMobile
-    && canDispatchIosTokenPush
-    && matchingTokens.some((t) => t.platform === PUSH_PLATFORM_IOS);
-  // ActivityKit Live Activity pushes (`apns-push-type: liveactivity`) cannot carry
-  // `aps.category = IMCODES_ASK_QUESTION*` or invoke Notification Content Extension /
-  // Watch interactive actions. When a deliverable regular iOS APNs push exists (direct or
-  // via the same central relay Live Activity uses), keep Live Activity updated silently
-  // (`attachAlert: false`, `suppressPushToStart: true`) and never suppress interactive APNs.
-  const keepInteractiveIosPush = isAskQuestion && hasIosTokenPush;
-  let suppressIosTokenPush = false;
+  // Live Activity pushes always refresh silently (`attachAlert: false`,
+  // `suppressPushToStart: true`) and never pop a dropdown banner or suppress
+  // regular APNs notifications (including ask.question, security alerts, and any
+  // notification types the user manually opted back in).
   let liveActivityPromise: Promise<{ dispatched: number; alertDelivered: boolean }> | null = null;
   if (wantsLiveActivity) {
     const tokenNotificationTypeLists = [effectiveGlobalTypes];
-    const alertAllowed = mandatory || isPushTypeAllowedForUserAndTokens(
-      rows[0].push_notification_types,
-      tokenNotificationTypeLists,
-      effectivePayload,
-    );
-    const laAttachAlert = alertAllowed && Boolean(effectivePayload.title?.trim()) && !keepInteractiveIosPush;
-    // Only await Live Activity before token delivery when its alert delivery can
-    // suppress the duplicate regular iOS banner. Interactive `ask.question`,
-    // mandatory, foreground-preserved, and silent LA updates must never block
-    // regular APNs behind a stalled Live Activity relay.
-    const canSuppressIosByLa =
-      !mandatory
-      && !keepInteractiveIosPush
-      && laAttachAlert
-      && !payload.preserveIosTokenPushOnMobileForeground;
-    const runLiveActivity = () => dispatchLiveActivityForPushEvent(
+    liveActivityPromise = dispatchLiveActivityForPushEvent(
       db,
       env,
       {
@@ -1367,8 +1336,8 @@ export async function dispatchPush(
         body: effectivePayload.body,
         data: effectivePayload.data,
         tokenNotificationTypeLists,
-        attachAlert: laAttachAlert,
-        ...(keepInteractiveIosPush ? { suppressPushToStart: true } : {}),
+        attachAlert: false,
+        suppressPushToStart: true,
         ...(effectivePayload.liveActivityBridgeOrigin ? { liveActivityBridgeOrigin: true } : {}),
         ...(effectivePayload.liveActivityWaitToken ? { liveActivityWaitToken: effectivePayload.liveActivityWaitToken } : {}),
       },
@@ -1377,24 +1346,13 @@ export async function dispatchPush(
       logger.warn({ err, userId: effectivePayload.userId }, 'Live Activity push dispatch failed');
       return { dispatched: 0, alertDelivered: false };
     });
-    if (canSuppressIosByLa) {
-      const laResult = await runLiveActivity();
-      suppressIosTokenPush = laResult?.alertDelivered === true;
-    } else {
-      liveActivityPromise = runLiveActivity();
-    }
   }
-
-  const tokensToDispatch = suppressIosTokenPush
-    ? matchingTokens.filter((t) => t.platform !== PUSH_PLATFORM_IOS)
-    : matchingTokens;
 
   try {
     // Atomically increment shared user badge_count ONLY for matching mobile push tokens (APNs/FCM/JPush)
-    // that will actually be dispatched. SSE-only clients and suppressed iOS banners (when Live Activity
-    // already delivered aps.alert) must not inflate badge_count or trigger spurious DB writes.
+    // that will actually be dispatched. SSE-only clients must not inflate badge_count or trigger spurious DB writes.
     let badgeCount: number | undefined;
-    if (wantsTokenMobile && tokensToDispatch.length > 0) {
+    if (wantsTokenMobile && matchingTokens.length > 0) {
       badgeCount = 1;
       try {
         const badgeRows = await db.query<{ badge_count: number }>(
@@ -1424,10 +1382,10 @@ export async function dispatchPush(
       });
     }
 
-    if (!wantsTokenMobile || tokensToDispatch.length === 0) return;
+    if (!wantsTokenMobile || matchingTokens.length === 0) return;
 
     await mapWithConcurrency(
-      tokensToDispatch,
+      matchingTokens,
       PUSH_TOKEN_DISPATCH_CONCURRENCY,
       async ({ token, platform }) => {
         try {

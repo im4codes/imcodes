@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   PUSH_DATA_TYPE_ASK_QUESTION,
+  PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   PUSH_PLATFORM_IOS,
@@ -81,7 +83,7 @@ function makeDb(tokens: string[], hasLiveActivityTokens = false) {
           return [{
             user_status: USER_STATUS.ACTIVE,
             push_enabled_server_ids: ['srv-1'],
-            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
             has_live_activity_tokens: hasLiveActivityTokens,
             token: null,
             platform: null,
@@ -91,11 +93,11 @@ function makeDb(tokens: string[], hasLiveActivityTokens = false) {
         return tokens.map((token) => ({
           user_status: USER_STATUS.ACTIVE,
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: hasLiveActivityTokens,
           token,
           platform: PUSH_PLATFORM_IOS,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }));
       }
       if (sql.includes('FROM live_activity_tokens la')) {
@@ -103,8 +105,8 @@ function makeDb(tokens: string[], hasLiveActivityTokens = false) {
         return [{
           user_status: USER_STATUS.ACTIVE,
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
-          push_token_notification_type_lists: [DEFAULT_PUSH_NOTIFICATION_TYPES],
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_token_notification_type_lists: [LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES],
           token: VALID_LA_TOKEN_64,
           token_kind: LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
           bundle_id: 'com.im.codes',
@@ -361,11 +363,13 @@ describe('push relay retry hardening & non-blocking fan-out', () => {
     expect(dispatchResolved).toBe(true);
   });
 
-  it('still awaits Live Activity first and suppresses duplicate iOS banner for ordinary alerts when alertDelivered=true', async () => {
+  it('dispatches opted-in ordinary iOS push in parallel with silent Live Activity (attachAlert=false, suppressPushToStart=true) and never suppresses it', async () => {
     const { db, getBadgeIncrements } = makeDb(['tok-ordinary'], true);
     const laStarted = createDeferred();
     const laGate = createDeferred<{ dispatched: number; alertDelivered: boolean }>();
-    dispatchLiveActivityMock.mockImplementation(() => {
+    let capturedLaInput: Record<string, unknown> | undefined;
+    dispatchLiveActivityMock.mockImplementation((_db: unknown, _env: unknown, input: Record<string, unknown>) => {
+      capturedLaInput = input;
       laStarted.resolve();
       return laGate.promise;
     });
@@ -381,12 +385,66 @@ describe('push relay retry hardening & non-blocking fan-out', () => {
 
     await laStarted.promise;
     await flushMicrotasks();
-    expect(calls).toHaveLength(0);
+    // Regular iOS push is sent immediately without blocking behind LA and LA is always silent/no-start.
+    expect(capturedLaInput).toMatchObject({ attachAlert: false, suppressPushToStart: true });
+    expect(calls).toHaveLength(1);
+    expect(getBadgeIncrements()).toBe(1);
 
+    // Even if a mock LA claims alertDelivered=true, regular iOS push is never suppressed.
     laGate.resolve({ dispatched: 1, alertDelivered: true });
     await dispatchPromise;
+    expect(calls).toHaveLength(1);
+    expect(getBadgeIncrements()).toBe(1);
+  });
+
+  it('defaults to quiet push types when users.push_notification_types is null and token has legacy migration-104 defaults', async () => {
+    const tokens = ['tok-quiet-1'];
+    const db: Database = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM users usr')) {
+          return tokens.map((token) => ({
+            user_status: USER_STATUS.ACTIVE,
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: null,
+            has_live_activity_tokens: false,
+            token,
+            platform: PUSH_PLATFORM_IOS,
+            notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES],
+          }));
+        }
+        if (sql.includes('UPDATE users SET badge_count')) return [{ badge_count: 1 }];
+        return [];
+      }),
+      queryOne: vi.fn(async () => null),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: Database) => Promise<T>) => fn(db)),
+    };
+    const { calls } = makeRelayRecorder(async () => new Response('', { status: 200 }));
+
+    expect(DEFAULT_PUSH_NOTIFICATION_TYPES).toEqual([PUSH_NOTIFICATION_TYPE_WAITING_INPUT, PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP]);
+
+    // task_complete is silenced under legacy migration-104 default when userTypes is null
+    await dispatchPush({
+      userId: 'u-quiet',
+      serverId: 'srv-1',
+      title: 'Done',
+      body: 'Quiet',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      data: { serverId: 'srv-1', session: 'deck_proj_brain' },
+    }, db, makeRelayEnv());
     expect(calls).toHaveLength(0);
-    expect(getBadgeIncrements()).toBe(0);
+
+    // waiting_input (ask.question) still dispatches normally
+    await dispatchPush({
+      userId: 'u-quiet',
+      serverId: 'srv-1',
+      title: 'Question',
+      body: 'Approve?',
+      type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      data: { serverId: 'srv-1', session: 'deck_proj_brain', type: PUSH_DATA_TYPE_ASK_QUESTION, toolUseId: 't1' },
+    }, db, makeRelayEnv());
+    expect(calls).toHaveLength(1);
   });
 
   it('saturates bounded concurrency=6 with all first 6 tokens held open, blocks token 7 until a slot frees, and deletes only 410 tokens', async () => {
@@ -465,7 +523,7 @@ describe('unified Live Activity relay deadline & cancellation (fake timers, real
     vi.unstubAllGlobals();
   });
 
-  it('waits for late second LA relay attempt at 17.5s inside default 22s relay budget and suppresses duplicate ordinary iOS push', async () => {
+  it('waits for late second LA relay attempt at 17.5s inside default 22s relay budget while sending opted-in ordinary iOS push in parallel', async () => {
     const { db, getBadgeIncrements } = makeDb(['tok-ios-ord'], true);
     const laCalls: Array<{ at: number; signal?: AbortSignal | null }> = [];
     const regularCalls: Array<{ at: number }> = [];
@@ -507,25 +565,25 @@ describe('unified Live Activity relay deadline & cancellation (fake timers, real
 
     await vi.advanceTimersByTimeAsync(10_000); // attempt 1 times out at 10s
     expect(laCalls).toHaveLength(1);
-    expect(regularCalls).toHaveLength(0);
+    expect(regularCalls).toHaveLength(1);
     expect(settled).toBe(false);
 
     await vi.advanceTimersByTimeAsync(500); // attempt 2 starts at 10.5s
     expect(laCalls).toHaveLength(2);
     expect(laCalls[1]!.at).toBe(10_500);
-    expect(regularCalls).toHaveLength(0);
+    expect(regularCalls).toHaveLength(1);
 
     await vi.advanceTimersByTimeAsync(4_500); // t=15s: MUST NOT prematurely time out!
     expect(settled).toBe(false);
-    expect(regularCalls).toHaveLength(0);
+    expect(regularCalls).toHaveLength(1);
     expect(laCalls[1]!.signal?.aborted).toBe(false);
 
     await vi.advanceTimersByTimeAsync(2_500); // t=17.5s: attempt 2 succeeds
     await dispatchPromise;
     expect(settled).toBe(true);
     expect(laCalls).toHaveLength(2);
-    expect(regularCalls).toHaveLength(0);
-    expect(getBadgeIncrements()).toBe(0);
+    expect(regularCalls).toHaveLength(1);
+    expect(getBadgeIncrements()).toBe(1);
   });
 
   it('aborts in-flight second LA relay attempt immediately when outer deadline expires (zero late success, zero 3rd attempt)', async () => {

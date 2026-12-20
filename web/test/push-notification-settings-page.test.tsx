@@ -142,13 +142,13 @@ describe('SettingsPage push notification settings', () => {
     const taskPairAuditCb = screen.getByLabelText('Audit & Intermediate Steps (Audit & Rework)') as HTMLInputElement;
     const remoteDesktopCb = screen.getByLabelText('Remote Desktop Auto-Unlock Alert') as HTMLInputElement;
 
-    // Default states: 6 checked, 2 (subsession + audit) unchecked
-    expect(taskCompleteCb.checked).toBe(true);
+    // Default states: only waiting_input + remote_desktop checked; all others unchecked by default
+    expect(taskCompleteCb.checked).toBe(false);
     expect(waitingInputCb.checked).toBe(true);
-    expect(sessionErrorCb.checked).toBe(true);
+    expect(sessionErrorCb.checked).toBe(false);
     expect(subsessionCb.checked).toBe(false);
-    expect(taskPairDoneCb.checked).toBe(true);
-    expect(taskPairPausedCb.checked).toBe(true);
+    expect(taskPairDoneCb.checked).toBe(false);
+    expect(taskPairPausedCb.checked).toBe(false);
     expect(taskPairAuditCb.checked).toBe(false); // default OFF per requirements
     expect(remoteDesktopCb.checked).toBe(true);
   });
@@ -185,18 +185,18 @@ describe('SettingsPage push notification settings', () => {
       });
     });
 
-    // Turn OFF task_pair_done
+    // Turn ON task_pair_done (default OFF)
     const taskPairDoneCb = screen.getByLabelText('Task Done (DONE)') as HTMLInputElement;
-    expect(taskPairDoneCb.checked).toBe(true);
-    fireEvent.click(taskPairDoneCb);
     expect(taskPairDoneCb.checked).toBe(false);
+    fireEvent.click(taskPairDoneCb);
+    expect(taskPairDoneCb.checked).toBe(true);
 
     await waitFor(() => {
       const calls = apiFetchMock.mock.calls;
       const lastCall = calls[calls.length - 1];
       expect(lastCall[0]).toBe('/api/push/preferences');
       const body = JSON.parse(lastCall[1].body as string);
-      expect(body.types).not.toContain(PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE);
+      expect(body.types).toContain(PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE);
       expect(body.types).toContain(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
     });
 

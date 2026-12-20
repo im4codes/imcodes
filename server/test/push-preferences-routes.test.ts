@@ -4,6 +4,7 @@ import { Hono } from 'hono';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   DEFAULT_PUSH_ENABLED_SERVER_IDS,
+  LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
   PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
   PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -148,6 +149,62 @@ describe('push preferences and registration routes', () => {
       expect(mockDb.queryOne).toHaveBeenCalledWith(
         expect.stringContaining('ORDER BY created_at DESC NULLS LAST, token ASC LIMIT 1'),
         ['user-123'],
+      );
+    });
+
+    it('overrides legacy migration-104 6-type token default when users.push_notification_types is null, while preserving explicit user prefs and customized pre-112 token lists', async () => {
+      // 1. Legacy migration-104 6-type default with users.push_notification_types = null -> quiet default (waiting_input + remote_desktop)
+      mockDb.queryOne
+        .mockResolvedValueOnce({ notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES] })
+        .mockResolvedValueOnce({ push_enabled_server_ids: ['srv-1'], push_notification_types: null });
+      const legacyRes = await app.request('/api/push/preferences', {
+        headers: { Authorization: 'Bearer valid-user-token' },
+      });
+      expect(legacyRes.status).toBe(200);
+      expect((await legacyRes.json()).types).toEqual(DEFAULT_PUSH_NOTIFICATION_TYPES);
+      expect(DEFAULT_PUSH_NOTIFICATION_TYPES).toEqual([
+        PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+      ]);
+
+      // 2. Explicit users.push_notification_types set to all 6 legacy items -> preserved as-is!
+      mockDb.queryOne
+        .mockResolvedValueOnce({ notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES] })
+        .mockResolvedValueOnce({
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES],
+        });
+      const explicitRes = await app.request('/api/push/preferences', {
+        headers: { Authorization: 'Bearer valid-user-token' },
+      });
+      expect(explicitRes.status).toBe(200);
+      expect((await explicitRes.json()).types).toEqual(LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES);
+
+      // 3. Customized pre-112 token list (differs from legacy 6-type default) with users.push_notification_types = null -> preserved!
+      const customizedPre112 = [PUSH_NOTIFICATION_TYPE_WAITING_INPUT, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT];
+      mockDb.queryOne
+        .mockResolvedValueOnce({ notification_types: customizedPre112 })
+        .mockResolvedValueOnce({ push_enabled_server_ids: ['srv-1'], push_notification_types: null });
+      const customRes = await app.request('/api/push/preferences', {
+        headers: { Authorization: 'Bearer valid-user-token' },
+      });
+      expect(customRes.status).toBe(200);
+      expect((await customRes.json()).types).toEqual(customizedPre112);
+
+      // 4. POST /api/push/register without explicit notificationTypes seeds quiet default instead of propagating legacy 6-type default
+      mockDb.queryOne
+        .mockResolvedValueOnce({ push_notification_types: null })
+        .mockResolvedValueOnce({ notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES] });
+      mockDb.execute.mockResolvedValueOnce({ rowCount: 1 });
+      const regRes = await app.request('/api/push/register', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer valid-user-token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'ios-new-token-quiet', platform: PUSH_PLATFORM_IOS }),
+      });
+      expect(regRes.status).toBe(200);
+      expect(mockDb.execute).toHaveBeenLastCalledWith(
+        expect.stringContaining('INSERT INTO push_tokens'),
+        expect.arrayContaining(['user-123', 'ios-new-token-quiet', PUSH_PLATFORM_IOS, DEFAULT_PUSH_NOTIFICATION_TYPES]),
       );
     });
   });
@@ -648,7 +705,8 @@ describe('push preferences and registration routes', () => {
           {
             token: 'dev-token-null',
             platform: PUSH_PLATFORM_ANDROID_JPUSH,
-            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
             push_enabled_server_ids: null,
           },
         ])
@@ -674,7 +732,8 @@ describe('push preferences and registration routes', () => {
           {
             token: 'dev-token-null',
             platform: PUSH_PLATFORM_ANDROID_JPUSH,
-            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
             push_enabled_server_ids: null,
           },
         ])
@@ -727,8 +786,9 @@ describe('push preferences and registration routes', () => {
           {
             token: 'dev-token-1',
             platform: PUSH_PLATFORM_ANDROID_JPUSH,
-            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
             push_enabled_server_ids: ['deleted-srv-99', 'srv-a'],
+            push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           },
         ])
         .mockResolvedValueOnce([{ badge_count: 1 }]);
@@ -751,8 +811,9 @@ describe('push preferences and registration routes', () => {
         {
           token: 'dev-token-1',
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           push_enabled_server_ids: ['deleted-srv-99', 'srv-a'],
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         },
       ]);
 
@@ -1276,13 +1337,14 @@ describe('push preferences and registration routes', () => {
         user_id: 'user-123',
       });
 
-      // Mock token query and badge update
+      // Mock token query and badge update (explicitly opted into task pair lifecycle types)
       mockDb.query.mockResolvedValue([
         {
           token: 'dev-token',
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           push_enabled_server_ids: ['test-server-id'],
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         },
       ]);
 
@@ -1413,8 +1475,9 @@ describe('push preferences and registration routes', () => {
         {
           token: 'dev-token',
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
+          notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
           push_enabled_server_ids: ['test-server-id-rework'],
+          push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
         },
       ]);
 
@@ -1522,8 +1585,9 @@ describe('push preferences and registration routes', () => {
         {
           token: 'dev-token',
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
+          notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
           push_enabled_server_ids: ['test-server-id-pair-routing'],
+          push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
         },
       ]);
 
@@ -1894,9 +1958,9 @@ describe('push preferences and registration routes', () => {
           {
             token: 'ios-tok-1',
             platform: PUSH_PLATFORM_IOS,
-            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
             push_enabled_server_ids: ['srv-pc-1'],
-            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           },
         ]);
         await dispatchPush({
@@ -1978,14 +2042,14 @@ describe('push preferences and registration routes', () => {
         expect(sseFrames).toHaveLength(0);
         expect(fetchSpy).not.toHaveBeenCalled();
 
-        // 2. Main session deck_proj_brain and task_pair_* / remote_desktop still fire under default prefs even with deck_sub_* session
+        // 2. Main session deck_proj_brain and task_pair_* / remote_desktop still fire when opted into lifecycle types even with deck_sub_* session
         mockDb.query.mockResolvedValueOnce([{
           user_status: 'active',
           token: 'jpush-main-on',
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }]);
         mockDb.query.mockResolvedValueOnce([{ badge_count: 1 }]);
         await dispatchPush({
@@ -2001,9 +2065,9 @@ describe('push preferences and registration routes', () => {
           user_status: 'active',
           token: 'jpush-pair-on',
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }]);
         mockDb.query.mockResolvedValueOnce([{ badge_count: 2 }]);
         await dispatchPush({
@@ -2044,7 +2108,7 @@ describe('push preferences and registration routes', () => {
         sseFrames.length = 0;
         fetchSpy.mockClear();
 
-        const enabledTypes = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION];
+        const enabledTypes = [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION];
         mockDb.query.mockResolvedValueOnce([{
           user_status: 'active',
           token: 'jpush-sub-on',
@@ -2249,9 +2313,9 @@ describe('push preferences and registration routes', () => {
       const validPushRow = {
         token: 'jpush-reg-end2end-1',
         platform: PUSH_PLATFORM_ANDROID_JPUSH,
-        notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         push_enabled_server_ids: ['srv-relay-1'],
-        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
       };
 
       try {
@@ -2345,9 +2409,9 @@ describe('push preferences and registration routes', () => {
       const validPushRow = {
         token: 'jpush-redirect-test-1',
         platform: PUSH_PLATFORM_ANDROID_JPUSH,
-        notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         push_enabled_server_ids: ['srv-redir-1'],
-        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
       };
 
       try {

@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
   PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
@@ -158,6 +159,7 @@ describe('desktop-notifications', () => {
 
   it('suppresses non-Electron same-session foreground browser popups, but always notifies on pc-app (Electron) and navigates on click', () => {
     setLocalPushEnabledServers(['srv-1', 'srv-2']);
+    setLocalPushNotificationPreferences(LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     vi.spyOn(document, 'hasFocus').mockReturnValue(true);
 
@@ -224,11 +226,38 @@ describe('desktop-notifications', () => {
     expect(notif!.close).toHaveBeenCalledTimes(1);
   });
 
-  it('suppresses deck_sub_* notifications by default, exempts task_pair_done, and allows sub-sessions when opted in', () => {
+  it('suppresses deck_sub_* notifications by default, exempts task_pair_done when opted in, and allows sub-sessions when opted in', () => {
     setLocalPushEnabledServers(['srv-1']);
-    setLocalPushNotificationPreferences(DEFAULT_PUSH_NOTIFICATION_TYPES);
     setLocalDesktopNotificationsEnabled(true);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+
+    // Default quiet prefs keep only waiting_input and remote_desktop enabled
+    setLocalPushNotificationPreferences(DEFAULT_PUSH_NOTIFICATION_TYPES);
+    expect(
+      shouldShowDesktopNotification({
+        eventId: 'evt-default-task-off',
+        title: 'Main',
+        body: 'Off by default',
+        notificationType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        ts: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowDesktopNotification({
+        eventId: 'evt-default-wait-on',
+        title: 'Main',
+        body: 'Question',
+        notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        ts: 0,
+      }),
+    ).toBe(true);
+
+    // With task_complete/session_error/task_pair_done opted in, deck_sub_* still remains suppressed unless subsession is enabled
+    setLocalPushNotificationPreferences(LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES);
 
     for (const notificationType of [
       PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -277,7 +306,7 @@ describe('desktop-notifications', () => {
     ).toBe(true);
 
     // Opting into subsession enables regular deck_sub_* notifications
-    setLocalPushNotificationPreferences([...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION]);
+    setLocalPushNotificationPreferences([...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION]);
     expect(
       shouldShowDesktopNotification({
         eventId: 'evt-sub-on',

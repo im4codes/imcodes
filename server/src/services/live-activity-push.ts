@@ -5,7 +5,6 @@ import {
   MAX_LIVE_ACTIVITY_LABEL_LENGTH,
   MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH,
   normalizeLiveActivityCount,
-  sliceUtf16Safe,
   type LiveActivityActiveMainSessionLike,
   type LiveActivityActiveSubSessionLike,
   type LiveActivityActiveTaskLike,
@@ -18,7 +17,6 @@ import {
   isSubSessionName,
   isSubSessionPushEvent,
   isValidLiveActivityToken,
-  LIVE_ACTIVITY_ATTRIBUTES_TYPE,
   LIVE_ACTIVITY_END_DISMISSAL_SECONDS,
   LIVE_ACTIVITY_STALE_SECONDS,
   LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
@@ -33,16 +31,12 @@ import {
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   resolveEffectivePushEnabledServerIds,
   shouldBypassServerPushMute,
-  type LiveActivityApnsAlert,
   type LiveActivityApnsPayload,
   type LiveActivityTokenKind,
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
 import { isWorkingSessionState } from '../../../shared/session-activity-types.js';
-import {
-  isAutoCreatedSubSessionName,
-  TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION,
-} from '../../../shared/task-pair.js';
+import { isAutoCreatedSubSessionName } from '../../../shared/task-pair.js';
 import type { Database } from '../db/client.js';
 import {
   listGlobalTaskSnapshotForUser,
@@ -100,8 +94,9 @@ export interface LiveActivityPushEventInput {
   body?: string;
   data?: Record<string, string>;
   tokenNotificationTypeLists?: ReadonlyArray<readonly string[] | null | undefined>;
+  /** @deprecated Ignored: server-side Live Activity refreshes are always silent (no `aps.alert`). */
   attachAlert?: boolean;
-  /** Suppresses `event: "start"` (including post-410 fallback) when interactive iOS APNs already alerts this event. */
+  /** @deprecated Ignored: server-side `push_to_start` (`event: "start"`) is disabled to prevent dropdown banners. */
   suppressPushToStart?: boolean;
   liveActivityBridgeOrigin?: boolean;
   liveActivityWaitToken?: string;
@@ -113,7 +108,6 @@ const DEFAULT_LIVE_ACTIVITY_ROTATION_INTERVAL_MS = 15_000;
 const MAX_LIVE_ACTIVITY_ROTATION_TICKS = 24;
 const DIGEST_TTL_MS = 5 * 60 * 1000;
 const PENDING_WAIT_TTL_MS = 24 * 60 * 60 * 1000;
-const START_FLIGHT_TTL_MS = LIVE_ACTIVITY_STALE_SECONDS * 1000;
 const MAX_DIGEST_ENTRIES = 10_000;
 
 interface UnresolvedWaitEntry {
@@ -441,74 +435,8 @@ function isUnregisteredPushError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { unregistered?: unknown }).unregistered === true);
 }
 
-type LiveActivityStartAlertState = Pick<
-  LiveActivityContentState,
-  'activeLabel' | 'urgentPrompt' | 'runningCount' | 'waitingCount'
-> & { serverName?: string };
-
-function extractAttentionAlert(
-  event?: LiveActivityPushEventInput,
-  userNotificationTypes?: readonly string[] | null,
-  tokenNotificationTypeLists: ReadonlyArray<readonly string[] | null | undefined> = [],
-): LiveActivityApnsAlert | undefined {
-  if (!event?.attachAlert || !event.title?.trim()) return undefined;
-  if (!isPushTypeAllowedForUserAndTokens(userNotificationTypes, tokenNotificationTypeLists, event)) {
-    return undefined;
-  }
-  return {
-    title: event.title.trim(),
-    body: (event.body ?? '').trim(),
-    sound: 'default',
-  };
-}
-
-function buildStartAlert(
-  startState: LiveActivityStartAlertState,
-  locale: string | undefined,
-  attentionAlert: LiveActivityApnsAlert | undefined,
-): LiveActivityApnsAlert {
-  if (attentionAlert) return attentionAlert;
-  const isZh = typeof locale === 'string' && locale.toLowerCase().startsWith('zh');
-  const activeLabel = cleanLabel(startState.activeLabel);
-  const serverName = cleanLiveActivityServerName(startState.serverName);
-  const title = activeLabel
-    ? (serverName && !activeLabel.toLowerCase().includes(serverName.toLowerCase())
-        ? sliceUtf16Safe(`${activeLabel} · ${serverName}`, 120)
-        : activeLabel)
-    : 'IM.codes';
-  let body = cleanUrgentPrompt(startState.urgentPrompt);
-  if (!body) {
-    if (startState.waitingCount > 0) {
-      body = isZh ? `${startState.waitingCount} 项等待处理` : `${startState.waitingCount} waiting`;
-    } else if (startState.runningCount > 0) {
-      body = isZh ? `${startState.runningCount} 项运行中` : `${startState.runningCount} running`;
-    } else {
-      body = isZh ? '会话活动中' : 'Session active';
-    }
-  }
-  return { title, body };
-}
-
 function isUrgentPromptEventType(type?: PushNotificationType): boolean {
   return type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT;
-}
-
-function isInternalOnlyLiveActivityAlertTask(task: LiveActivityActiveTaskLike): boolean {
-  const status = (typeof task.status === 'string' ? task.status : '').trim().toLowerCase();
-  if (
-    status === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION
-    || status === 'blocked'
-    || status === 'needs_input'
-    || status === 'needs_decision'
-    || status === 'rework'
-  ) {
-    return true;
-  }
-  const flags = Array.isArray(task.flags) ? task.flags : [];
-  return flags.some((flag) => {
-    const normalized = typeof flag === 'string' ? flag.trim().toLowerCase() : '';
-    return normalized === 'blocked' || normalized === 'needs_input' || normalized === 'needs_decision';
-  });
 }
 
 function isSessionAllowedByAccess(
@@ -542,20 +470,15 @@ async function buildContentStateForUser(
   tokenNotificationTypeLists: ReadonlyArray<readonly string[] | null | undefined>,
   locale: string | undefined,
   pushEvent: LiveActivityPushEventInput | undefined,
-  attentionAlert: LiveActivityApnsAlert | undefined,
   nowMs: number,
 ): Promise<{
   contentState: LiveActivityContentState;
-  startAlertState: LiveActivityStartAlertState;
-  startEligible: boolean;
-  oldestActiveStartedAt: number;
   skippedByServerMute: boolean;
   accessLookupFailed: boolean;
   onlineEnabledServerCount: number;
   localBridgeCount: number;
   hasUnobservedOnlineServer: boolean;
   includeSubSessionsInLiveActivity: boolean;
-  pushEventStaleBridgeWait: boolean;
 }> {
   let accessLookupFailed = false;
   const accesses = await resolveGlobalTaskAccessDetailsForUser(db, userId, nowMs).catch(() => {
@@ -585,19 +508,12 @@ async function buildContentStateForUser(
           activeItems: [],
           updatedAt: nowMs,
         },
-        startAlertState: {
-          runningCount: 0,
-          waitingCount: 0,
-        },
-        startEligible: false,
-        oldestActiveStartedAt: nowMs,
         skippedByServerMute: true,
         accessLookupFailed: false,
         onlineEnabledServerCount: 0,
         localBridgeCount: 0,
         hasUnobservedOnlineServer: false,
         includeSubSessionsInLiveActivity: false,
-        pushEventStaleBridgeWait: false,
       };
     }
   }
@@ -976,105 +892,6 @@ async function buildContentStateForUser(
     ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(projection.urgentPrompt))
     : cleanUrgentPrompt(projection.urgentPrompt);
 
-  const oldestActiveStartedAt = projection.oldestActiveStartedAt ?? nowMs;
-
-  const isSuppressedAutoSub = (serverId: string | null | undefined, sessionName: string): boolean =>
-    isAutoCreatedSubSessionName(sessionName)
-    || (serverId ? suppressedAutoSubKeys.has(`${serverId}\u0000${sessionName}`) : false);
-
-  const subAlertSessionRef = (sessionName: string): string =>
-    isSubSessionName(sessionName) ? sessionName : `deck_sub_${sessionName}`;
-
-  const isSubRunningStartAllowed = (serverId: string | null | undefined, sessionName: string): boolean =>
-    includeSubSessionsInLiveActivity
-    && !isSuppressedAutoSub(serverId, sessionName)
-    && isPushTypeAllowedForUserAndTokens(userNotificationTypes, tokenNotificationTypeLists, {
-      session: subAlertSessionRef(sessionName),
-    });
-
-  const isSubWaitingAlertAllowed = (serverId: string | null | undefined, sessionName: string): boolean =>
-    includeSubSessionsInLiveActivity
-    && !isSuppressedAutoSub(serverId, sessionName)
-    && isPushTypeAllowedForUserAndTokens(userNotificationTypes, tokenNotificationTypeLists, {
-      type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
-      session: subAlertSessionRef(sessionName),
-    });
-
-  const alertSubSessions = subSessions.map((sub) => (
-    sub.state === 'permission' && (sub.suppressedAuto || !isSubWaitingAlertAllowed(sub.serverId, sub.sessionName))
-      ? { ...sub, state: 'idle' }
-      : sub
-  ));
-  const alertRunningSubs = runningSubs.filter(
-    (sub) => !sub.suppressedAuto && isSubRunningStartAllowed(sub.serverId, sub.sessionName),
-  );
-  const alertPendingQuestions = pendingQuestions.filter(
-    (q) =>
-      !q.suppressedAuto
-      && (!isKnownOrPrefixedSub(q.serverId, q.sessionName)
-        || isSubWaitingAlertAllowed(q.serverId, q.sessionName)),
-  );
-
-  const alertActiveTasks = activeTasks.filter((task) => !isInternalOnlyLiveActivityAlertTask(task));
-
-  const alertProjection = buildLiveActivityProjection(
-    {
-      visibleMainSessions,
-      subSessions: alertSubSessions,
-      runningMain,
-      runningSubs: alertRunningSubs,
-      pendingQuestions: alertPendingQuestions,
-      activeTasks: alertActiveTasks,
-      globalBrains: snapshot?.brains,
-      serverNamesById,
-    },
-    {
-      includeKey: true,
-      includeSubSessions: includeSubSessionsInLiveActivity,
-      ...(locale ? { locale } : {}),
-    },
-  );
-
-  const alertWaitingCount =
-    pushEventAllowedInContentState && attentionAlert && pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
-      ? Math.max(1, alertProjection.waitingCount)
-      : alertProjection.waitingCount;
-  const startAttentionLabel = cleanLabel(alertProjection.attentionItem?.label);
-  const startRunningMainLabel = !startAttentionLabel
-    ? cleanLabel(runningMain[0]?.label ?? runningMain[0]?.project ?? runningMain[0]?.name)
-    : undefined;
-  const startFirstActiveItem = !startAttentionLabel && !startRunningMainLabel
-    ? findFirstNonQueuedLiveActivityItem(alertProjection.activeItems)
-    : undefined;
-  const startFirstActiveLabel = cleanLabel(startFirstActiveItem?.label);
-  const startPushEventLabel =
-    !startAttentionLabel && !startRunningMainLabel && !startFirstActiveLabel && pushEventAllowedInContentState && attentionAlert
-      ? cleanLabel(pushEvent?.title)
-      : undefined;
-  const startActiveLabel =
-    startAttentionLabel
-    ?? startRunningMainLabel
-    ?? startFirstActiveLabel
-    ?? startPushEventLabel;
-  const startServerName = startAttentionLabel
-    ? alertProjection.attentionItem?.serverName
-    : startRunningMainLabel
-      ? cleanLiveActivityServerName(runningMain[0]?.serverId ? serverNamesById.get(runningMain[0].serverId) : undefined)
-      : startFirstActiveLabel
-        ? startFirstActiveItem?.serverName
-        : startPushEventLabel
-          ? cleanLiveActivityServerName(pushEvent?.data?.serverName ?? (pushEvent?.serverId ? serverNamesById.get(pushEvent.serverId) : undefined))
-          : undefined;
-  const startUrgentPrompt =
-    pushEventAllowedInContentState && attentionAlert && isUrgentPromptEventType(pushEvent?.type)
-      ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(alertProjection.urgentPrompt))
-      : cleanUrgentPrompt(alertProjection.urgentPrompt);
-  const startEligible =
-    alertProjection.runningCount > 0
-    || alertWaitingCount > 0
-    || alertProjection.nonTerminalTaskCount > 0
-    || (pushEventAllowedInContentState && Boolean(attentionAlert) && pushEvent?.type !== PUSH_NOTIFICATION_TYPE_TASK_COMPLETE);
-
   return {
     contentState: {
       runningCount,
@@ -1087,22 +904,12 @@ async function buildContentStateForUser(
       activeItems: projection.activeItems,
       updatedAt: nowMs,
     },
-    startAlertState: {
-      runningCount: alertProjection.runningCount,
-      waitingCount: alertWaitingCount,
-      ...(startActiveLabel ? { activeLabel: startActiveLabel } : {}),
-      ...(startServerName ? { serverName: startServerName } : {}),
-      ...(startUrgentPrompt ? { urgentPrompt: startUrgentPrompt } : {}),
-    },
-    startEligible,
-    oldestActiveStartedAt,
     skippedByServerMute: false,
     accessLookupFailed,
     onlineEnabledServerCount,
     localBridgeCount: localBridgeServerIds.size,
     hasUnobservedOnlineServer,
     includeSubSessionsInLiveActivity,
-    pushEventStaleBridgeWait,
   };
 }
 
@@ -1189,8 +996,6 @@ async function dispatchLiveActivityForUserSerialized(
   const isPureHandoff = input.reason === 'handoff' && !input.pushEvent;
   const isInternalStateSync = input.reason === 'internal' && !input.pushEvent;
   const isAutonomousSeedOrRotation = isRotationDispatch || isPureHandoff;
-  const suppressPushToStart = Boolean(input.pushEvent?.suppressPushToStart);
-  const allowPushToStart = !isAutonomousSeedOrRotation && !isInternalStateSync && !suppressPushToStart;
   const isHandoffSeed = Boolean(input.handoffSeed) || isPureHandoff;
 
   const isCurrentGlobalGeneration = (): boolean => myGlobalEpoch === liveActivityGlobalEpoch;
@@ -1283,20 +1088,14 @@ async function dispatchLiveActivityForUserSerialized(
           ? tokenRows[0]!.push_token_notification_type_lists
           : []);
 
-  let attentionAlert = extractAttentionAlert(input.pushEvent, userNotificationTypes, tokenNotificationTypeLists);
-
   const {
     contentState,
-    startAlertState,
-    startEligible,
-    oldestActiveStartedAt,
     skippedByServerMute,
     accessLookupFailed,
     onlineEnabledServerCount,
     localBridgeCount,
     hasUnobservedOnlineServer,
     includeSubSessionsInLiveActivity,
-    pushEventStaleBridgeWait,
   } = await buildContentStateForUser(
     db,
     userId,
@@ -1305,12 +1104,8 @@ async function dispatchLiveActivityForUserSerialized(
     tokenNotificationTypeLists,
     locale,
     input.pushEvent,
-    attentionAlert,
     nowMs,
   );
-  if (pushEventStaleBridgeWait) {
-    attentionAlert = undefined;
-  }
 
   if (isAutonomousSeedOrRotation) {
     const cancelReason = checkRotationCancellation();
@@ -1381,6 +1176,24 @@ async function dispatchLiveActivityForUserSerialized(
     return { dispatched: 0, alertDelivered: false, skipped: 'handoff_no_update_token' };
   }
 
+  // Server-side Live Activity refreshes are strictly silent `update`/`end` pushes on existing
+  // `update` tokens. Never initiate `event: "start"` (`push_to_start`) because Apple requires
+  // `aps.alert` on `event: "start"` and that pops dropdown banners for background state changes.
+  if (updateTokens.length === 0) {
+    if (isCurrentRotationChain()) clearRotationStateForUser(userId);
+    return {
+      dispatched: 0,
+      alertDelivered: false,
+      skipped: isInternalStateSync
+        ? 'internal_no_update_token'
+        : isRotationDispatch
+          ? 'rotation_no_update_token'
+          : pushToStartTokens.length > 0
+            ? 'push_to_start_disabled'
+            : 'idle_no_update_token',
+    };
+  }
+
   const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
   const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
   const relayUrl = !hasApns ? (configuredRelayUrl || 'https://app.im.codes') : null;
@@ -1448,9 +1261,9 @@ async function dispatchLiveActivityForUserSerialized(
     pendingRotationTimers.set(userId, timer);
   };
 
-  const computeFeaturedIndexForEvent = (eventKind: 'start' | 'update' | 'end'): { index: number; advanced: boolean } | undefined => {
+  const computeFeaturedIndexForEvent = (eventKind: 'update' | 'end'): { index: number; advanced: boolean } | undefined => {
     if (!isMultiItemActive || eventKind === 'end') return undefined;
-    if (eventKind === 'start' || isHandoffSeed) {
+    if (isHandoffSeed) {
       return { index: 0, advanced: true };
     }
     const prev = rotationCursorByUser.get(userId);
@@ -1465,7 +1278,7 @@ async function dispatchLiveActivityForUserSerialized(
   };
 
   const sendTargets = async (
-    eventKind: 'start' | 'update' | 'end',
+    eventKind: 'update' | 'end',
     targets: LiveActivityTokenRow[],
     bypassUnchangedCheck = false,
   ): Promise<{ dispatched: number; unregisteredCount: number; alertDelivered: boolean; skipped?: string; staleGeneration?: boolean }> => {
@@ -1476,8 +1289,6 @@ async function dispatchLiveActivityForUserSerialized(
       return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: 'reset_cancelled' };
     }
 
-    const startAlert = eventKind === 'start' ? buildStartAlert(startAlertState, locale, attentionAlert) : undefined;
-    const effectiveAlert = eventKind === 'start' ? startAlert : attentionAlert;
     const nextCursor = computeFeaturedIndexForEvent(eventKind);
     const targetContentState: LiveActivityContentState = nextCursor !== undefined
       ? { ...contentState, featuredIndex: nextCursor.index }
@@ -1485,23 +1296,12 @@ async function dispatchLiveActivityForUserSerialized(
     const { updatedAt: _omitUpdatedAt, ...digestState } = targetContentState;
     const targetKey = targets.map((t) => `${t.token_kind}:${t.bundle_id}:${t.token}`).sort().join(',');
 
-    if (eventKind === 'start') {
-      const flight = pendingStartFlightByUser.get(userId);
-      if (
-        flight
-        && nowMs - flight.startedAt < START_FLIGHT_TTL_MS
-        && flight.tokenKey === targetKey
-      ) {
-        return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: 'start_pending_update_token' };
-      }
-    }
-
     const digest = JSON.stringify({
       eventKind,
       digestState,
       tokens: targetKey,
     });
-    if (!bypassUnchangedCheck && !effectiveAlert && wasRecentlyDispatched(userId, digest, nowMs)) {
+    if (!bypassUnchangedCheck && wasRecentlyDispatched(userId, digest, nowMs)) {
       return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: 'unchanged' };
     }
 
@@ -1512,13 +1312,6 @@ async function dispatchLiveActivityForUserSerialized(
         'content-state': targetContentState,
         'stale-date': nowSec + LIVE_ACTIVITY_STALE_SECONDS,
         ...(eventKind === 'end' ? { 'dismissal-date': nowSec + LIVE_ACTIVITY_END_DISMISSAL_SECONDS } : {}),
-        ...(eventKind === 'start'
-          ? {
-              'attributes-type': LIVE_ACTIVITY_ATTRIBUTES_TYPE,
-              attributes: { startedAt: oldestActiveStartedAt },
-            }
-          : {}),
-        ...(effectiveAlert ? { alert: effectiveAlert } : {}),
       },
     };
 
@@ -1572,17 +1365,14 @@ async function dispatchLiveActivityForUserSerialized(
       return {
         dispatched,
         unregisteredCount,
-        alertDelivered: dispatched > 0 && Boolean(effectiveAlert),
+        alertDelivered: false,
         staleGeneration: true,
       };
     }
 
     if (dispatched > 0) {
       recordDigest(userId, digest, nowMs);
-      if (eventKind === 'start') {
-        pendingStartFlightByUser.set(userId, { startedAt: nowMs, tokenKey: targetKey });
-        trimBoundedMap(pendingStartFlightByUser);
-      } else if (eventKind === 'end' && isCurrentRotationChain()) {
+      if (eventKind === 'end' && isCurrentRotationChain()) {
         pendingStartFlightByUser.delete(userId);
         clearRotationStateForUser(userId);
       } else if (eventKind === 'end') {
@@ -1599,77 +1389,43 @@ async function dispatchLiveActivityForUserSerialized(
         trimBoundedMap(rotationCursorByUser);
       }
     }
-    return { dispatched, unregisteredCount, alertDelivered: dispatched > 0 && Boolean(effectiveAlert) };
+    return { dispatched, unregisteredCount, alertDelivered: false };
   };
 
-  if (updateTokens.length > 0) {
-    const updateEventKind: 'update' | 'end' = isActive ? 'update' : 'end';
-    const bypassDigestForHandoff = isHandoffSeed && isMultiItemActive && updateEventKind === 'update';
-    const res = await sendTargets(updateEventKind, updateTokens, bypassDigestForHandoff);
-    if (res.staleGeneration || !isCurrentGlobalGeneration() || (isAutonomousSeedOrRotation && !isCurrentRotationChain())) {
-      return {
-        dispatched: res.dispatched,
-        alertDelivered: res.alertDelivered,
-        ...(res.skipped ? { skipped: res.skipped } : {}),
-      };
-    }
-    if (res.skipped) {
-      if (res.skipped === 'unchanged' && isHandoffSeed && isMultiItemActive && updateEventKind === 'update') {
-        scheduleNextRotationIfEligible(updateTokens.length);
-      } else if (!isMultiItemActive && isCurrentRotationChain()) {
-        clearRotationStateForUser(userId);
-      }
-      return { dispatched: 0, alertDelivered: false, skipped: res.skipped };
-    }
-    if (res.dispatched > 0) {
-      if (updateEventKind === 'update' && isMultiItemActive) {
-        scheduleNextRotationIfEligible(updateTokens.length - res.unregisteredCount);
-      } else if (!isMultiItemActive && isCurrentRotationChain()) {
-        clearRotationStateForUser(userId);
-      }
-      return { dispatched: res.dispatched, alertDelivered: res.alertDelivered };
-    }
-    // Pure handoff/rotation ticks and internal task-pair syncs must never fall back to sending a `push_to_start` alert when all update tokens 410.
-    if (
-      allowPushToStart
-      && res.unregisteredCount === updateTokens.length
-      && startEligible
-      && pushToStartTokens.length > 0
-    ) {
-      pendingStartFlightByUser.delete(userId);
-      if (isCurrentRotationChain()) cancelRotationTimerForUser(userId);
-      const startRes = await sendTargets('start', pushToStartTokens, true);
-      if (startRes.skipped) return { dispatched: 0, alertDelivered: false, skipped: startRes.skipped };
-      return { dispatched: startRes.dispatched, alertDelivered: startRes.alertDelivered };
-    }
-    if (isCurrentRotationChain()) clearRotationStateForUser(userId);
-    return { dispatched: 0, alertDelivered: false };
-  }
-
-  // No update tokens remain: autonomous handoff/rotation ticks and internal task-pair syncs must stop without starting a new Activity.
-  if (!allowPushToStart) {
-    if (isCurrentRotationChain()) clearRotationStateForUser(userId);
+  const updateEventKind: 'update' | 'end' = isActive ? 'update' : 'end';
+  const bypassDigestForHandoff = isHandoffSeed && isMultiItemActive && updateEventKind === 'update';
+  const res = await sendTargets(updateEventKind, updateTokens, bypassDigestForHandoff);
+  if (res.staleGeneration || !isCurrentGlobalGeneration() || (isAutonomousSeedOrRotation && !isCurrentRotationChain())) {
     return {
-      dispatched: 0,
+      dispatched: res.dispatched,
       alertDelivered: false,
-      skipped: suppressPushToStart
-        ? 'interactive_apns_no_update_token'
-        : isInternalStateSync
-          ? 'internal_no_update_token'
-          : isPureHandoff
-            ? 'handoff_no_update_token'
-            : 'rotation_no_update_token',
+      ...(res.skipped ? { skipped: res.skipped } : {}),
     };
   }
-
-  if (!startEligible || pushToStartTokens.length === 0) {
-    if (isCurrentRotationChain()) clearRotationStateForUser(userId);
-    return { dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' };
+  if (res.skipped) {
+    if (res.skipped === 'unchanged' && isHandoffSeed && isMultiItemActive && updateEventKind === 'update') {
+      scheduleNextRotationIfEligible(updateTokens.length);
+    } else if (!isMultiItemActive && isCurrentRotationChain()) {
+      clearRotationStateForUser(userId);
+    }
+    return { dispatched: 0, alertDelivered: false, skipped: res.skipped };
   }
-
-  const startRes = await sendTargets('start', pushToStartTokens);
-  if (startRes.skipped) return { dispatched: 0, alertDelivered: false, skipped: startRes.skipped };
-  return { dispatched: startRes.dispatched, alertDelivered: startRes.alertDelivered };
+  if (res.dispatched > 0) {
+    if (updateEventKind === 'update' && isMultiItemActive) {
+      scheduleNextRotationIfEligible(updateTokens.length - res.unregisteredCount);
+    } else if (!isMultiItemActive && isCurrentRotationChain()) {
+      clearRotationStateForUser(userId);
+    }
+    return { dispatched: res.dispatched, alertDelivered: false };
+  }
+  if (isCurrentRotationChain()) clearRotationStateForUser(userId);
+  return {
+    dispatched: 0,
+    alertDelivered: false,
+    ...(res.unregisteredCount === updateTokens.length && pushToStartTokens.length > 0
+      ? { skipped: 'push_to_start_disabled' }
+      : {}),
+  };
 }
 
 export async function dispatchLiveActivityForPushEvent(

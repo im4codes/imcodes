@@ -16,6 +16,7 @@ import { createUser, createServer } from '../src/db/queries.js';
 import { sha256Hex, randomHex } from '../src/security/crypto.js';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SUBSESSION,
@@ -180,8 +181,12 @@ describe('per-server push notification allowlist (PostgreSQL)', () => {
   it('auto-enables 1 server when NULL, auto-disables on 1->2 own/shared transition, and respects explicit [] mute', async () => {
     authUserId = singleUserId;
     await db.execute(
+      'UPDATE users SET push_notification_types = $1 WHERE id = $2',
+      [LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, singleUserId],
+    );
+    await db.execute(
       'INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at) VALUES ($1, $2, $3, $4, $5)',
-      [singleUserId, 'single-user-jpush', PUSH_PLATFORM_ANDROID_JPUSH, DEFAULT_PUSH_NOTIFICATION_TYPES, Date.now()],
+      [singleUserId, 'single-user-jpush', PUSH_PLATFORM_ANDROID_JPUSH, LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, Date.now()],
     );
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -427,7 +432,7 @@ describe('per-server push notification allowlist (PostgreSQL)', () => {
 
       // 2. Legacy null user whose newest token has subsession opt-in -> re-register AND new token keep subsession opt-in
       await db.execute('DELETE FROM push_tokens WHERE user_id = $1', [userId]);
-      const optInTypes = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION];
+      const optInTypes = [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION];
       await db.execute(
         'INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at) VALUES ($1, $2, $3, $4, $5)',
         [userId, 'legacy-sub-tok', PUSH_PLATFORM_ANDROID_JPUSH, optInTypes, now + 100],

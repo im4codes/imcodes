@@ -315,24 +315,39 @@ export function isPushTypeAllowedForPayload(
 }
 
 /**
+ * Resolve the effective notification types for a user across registration,
+ * preference reads, push dispatch, and Live Activity filtering:
+ * - Explicit `userTypes` (`Array.isArray(userTypes)`) always governs globally across all devices
+ *   (including if the user explicitly re-enabled all 6 legacy types).
+ * - Legacy `userTypes == null` rows fall back to `newestTokenTypes`, EXCEPT when that token
+ *   still carries the exact unmodified 6-type migration-104 default — in that case apply the
+ *   quiet `DEFAULT_PUSH_NOTIFICATION_TYPES` default instead.
+ * - Customized pre-112 `newestTokenTypes` arrays are preserved as-is.
+ */
+export function resolveEffectiveUserPushTypes(
+  userTypes: readonly string[] | null | undefined,
+  newestTokenTypes: readonly string[] | null | undefined,
+): readonly string[] {
+  if (Array.isArray(userTypes)) return userTypes;
+  if (Array.isArray(newestTokenTypes)) {
+    return isLegacyDefaultPushNotificationTypes(newestTokenTypes)
+      ? DEFAULT_PUSH_NOTIFICATION_TYPES
+      : newestTokenTypes;
+  }
+  return DEFAULT_PUSH_NOTIFICATION_TYPES;
+}
+
+/**
  * Evaluate user-global notification preferences identically across
- * dispatchPush and Live Activity push filtering:
- * - Explicit `userTypes` (`Array.isArray(userTypes)`) always governs globally across all devices.
- * - Only legacy `userTypes == null` rows fall back to the newest token list
- *   (`tokenTypeLists[0]`, when an array), or `DEFAULT_PUSH_NOTIFICATION_TYPES`.
+ * dispatchPush and Live Activity push filtering.
  */
 export function isPushTypeAllowedForUserAndTokens(
   userTypes: readonly string[] | null | undefined,
   tokenTypeLists: ReadonlyArray<readonly string[] | null | undefined>,
   payload: PushTypeFilterPayload,
 ): boolean {
-  if (Array.isArray(userTypes)) {
-    return isPushTypeAllowedForPayload(userTypes, payload);
-  }
-  const effectiveTokenTypes = tokenTypeLists.length > 0 && Array.isArray(tokenTypeLists[0])
-    ? tokenTypeLists[0]
-    : DEFAULT_PUSH_NOTIFICATION_TYPES;
-  return isPushTypeAllowedForPayload(effectiveTokenTypes, payload);
+  const effectiveTypes = resolveEffectiveUserPushTypes(userTypes, tokenTypeLists[0]);
+  return isPushTypeAllowedForPayload(effectiveTypes, payload);
 }
 
 /** APNs interactive notification category IDs and action identifiers for ask.question. */
@@ -361,14 +376,24 @@ export function shouldBypassServerPushMute(
 }
 
 /**
- * Default enabled notification types:
- * - Basic: task_complete, waiting_input, session_error (main sessions only by default)
- * - Task Lifecycle: task_pair_done (DONE), task_pair_paused (PAUSED)
- * - Security: remote_desktop (Highest Security Alert)
+ * Default enabled notification types (quiet by default):
+ * - Interactive questions: waiting_input (`ask.question`)
+ * - Security alerts: remote_desktop (device_bind is also mandatory)
  *
- * NOTE: task_pair_audit and subsession notifications are DISABLED by default.
+ * NOTE: task_complete, session_error, task_pair_done, task_pair_paused,
+ * task_pair_audit, subsession, and live_activity_subsession are DISABLED
+ * by default and can be opted back in from push notification settings.
  */
 export const DEFAULT_PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = [
+  PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+  PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+] as const;
+
+/**
+ * Legacy 6-type default written by migration 104 into `push_tokens.notification_types`
+ * before `users.push_notification_types` (migration 112) existed.
+ */
+export const LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = [
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
@@ -376,6 +401,28 @@ export const DEFAULT_PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = 
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
 ] as const;
+
+const LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPE_SET = new Set<string>(LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES);
+
+/**
+ * Returns true when `types` matches the exact unmodified migration-104 default 6-type set
+ * (unique elements, order-independent).
+ */
+export function isLegacyDefaultPushNotificationTypes(
+  types: readonly string[] | null | undefined,
+): boolean {
+  if (!Array.isArray(types) || types.length !== LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPE_SET.size) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const item of types) {
+    if (!LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPE_SET.has(item) || seen.has(item)) {
+      return false;
+    }
+    seen.add(item);
+  }
+  return true;
+}
 
 export const DEFAULT_PUSH_ENABLED_SERVER_IDS: readonly string[] | null = null;
 export const MAX_PUSH_ENABLED_SERVER_IDS = 500;

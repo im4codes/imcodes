@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { EventEmitter } from 'node:events';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
@@ -141,11 +142,11 @@ describe('GET /api/push/stream and pushStreamHub', () => {
     expect(firstChunk.done).toBe(false);
     expect(decoder.decode(firstChunk.value)).toBe(': connected\n\n');
 
-    // Empty push_tokens row for active user on allowed server + enabled notification type -> delivers via SSE stream without incrementing token badge_count
+    // Empty push_tokens row for active user on allowed server + explicitly enabled task_complete -> delivers via SSE stream without incrementing token badge_count
     mockDb.query.mockResolvedValueOnce([{
       user_status: 'active',
       push_enabled_server_ids: ['srv-1'],
-      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES],
+      push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES],
       token: null,
       platform: null,
       notification_types: null,
@@ -235,7 +236,7 @@ describe('GET /api/push/stream and pushStreamHub', () => {
     mockDb.query.mockResolvedValueOnce([{
       user_status: 'active',
       push_enabled_server_ids: ['srv-1'],
-      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES],
+      push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES],
       token: null,
       platform: null,
       notification_types: null,
@@ -282,7 +283,7 @@ describe('GET /api/push/stream and pushStreamHub', () => {
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-a'],
-          push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES],
+          push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES],
           token: null,
           platform: null,
           notification_types: null,
@@ -300,7 +301,7 @@ describe('GET /api/push/stream and pushStreamHub', () => {
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-a'],
-          push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES],
+          push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES],
           token: null,
           platform: null,
           notification_types: null,

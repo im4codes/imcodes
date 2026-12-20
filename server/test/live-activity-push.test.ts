@@ -9,6 +9,7 @@ import {
   APNS_MAX_PAYLOAD_BYTES,
   APNS_PUSH_TYPE_LIVE_ACTIVITY,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
   LIVE_ACTIVITY_ATTRIBUTES_TYPE,
   LIVE_ACTIVITY_END_DISMISSAL_SECONDS,
@@ -564,12 +565,11 @@ describe('Live Activity remote push & registration', () => {
     } as any;
     const calls = makeFakeHttp2Client([
       { status: 200 },
-      { status: 200 },
       { status: 410, body: '{"reason":"Unregistered"}' },
       { status: 410, body: '{"reason":"Unregistered"}' },
     ]);
 
-    // Case A: push_to_start token without pushEvent sends valid ActivityKit start wire payload (alert + attributes-type + attributes + priority 10)
+    // Case A: push_to_start token without update token is disabled (never sends event: 'start' alert banner)
     listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
       tasks: [
         {
@@ -606,23 +606,8 @@ describe('Live Activity remote push & registration', () => {
       userId: 'user-pro',
       nowMs: 1_700_000_050_000,
     });
-    expect(startRes).toEqual({ dispatched: 1, alertDelivered: true });
-    expect(calls[0]!.headers['apns-priority']).toBe('10');
-    const startAps = calls[0]!.body.aps as Record<string, unknown>;
-    expect(startAps.event).toBe('start');
-    expect(startAps['attributes-type']).toBe(LIVE_ACTIVITY_ATTRIBUTES_TYPE);
-    expect(startAps.attributes).toEqual({ startedAt: 1_700_000_000_000 });
-    expect(startAps.alert).toMatchObject({
-      title: expect.any(String),
-      body: expect.any(String),
-    });
-    expect((startAps.alert as { title: string; body: string }).title.length).toBeGreaterThan(0);
-    expect((startAps.alert as { title: string; body: string }).body.length).toBeGreaterThan(0);
-    expect(startAps['content-state']).toMatchObject({
-      runningCount: 1,
-      waitingCount: 0,
-      locale: 'zh-CN',
-    });
+    expect(startRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(calls).toHaveLength(0);
 
     // Case B: muted server is ignored unless remote_desktop alert bypasses mute
     mockDb.query.mockResolvedValueOnce([
@@ -641,7 +626,7 @@ describe('Live Activity remote push & registration', () => {
     });
     expect(mutedRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'muted_server' });
 
-    // Case C: update token wins over push_to_start, idle completion sends event: 'end' + dismissal-date + alert, and 410 deletes stale token
+    // Case C: update token wins over push_to_start, idle completion sends silent event: 'end' + dismissal-date (NO aps.alert), and 410 deletes stale token
     listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
       tasks: [],
       brains: [{ serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_app_brain', projectName: 'App', label: 'Main', state: 'idle', agentType: 'claude-code-sdk' }],
@@ -680,16 +665,13 @@ describe('Live Activity remote push & registration', () => {
         attachAlert: true,
       },
     });
-    expect(endRes).toEqual({ dispatched: 1, alertDelivered: true });
-    expect((calls[1]!.body.aps as Record<string, unknown>).event).toBe('end');
-    expect((calls[1]!.body.aps as Record<string, unknown>)['dismissal-date']).toBe(
+    expect(endRes).toEqual({ dispatched: 1, alertDelivered: false });
+    expect((calls[0]!.body.aps as Record<string, unknown>).event).toBe('end');
+    expect((calls[0]!.body.aps as Record<string, unknown>)['dismissal-date']).toBe(
       1_700_000_060 + LIVE_ACTIVITY_END_DISMISSAL_SECONDS,
     );
-    expect((calls[1]!.body.aps as Record<string, unknown>).alert).toEqual({
-      title: 'Mac Studio · App',
-      body: 'All tests passed',
-      sound: 'default',
-    });
+    expect((calls[0]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+    expect(calls[0]!.headers['apns-priority']).toBe('5');
 
     // 410 Unregistered deletes stale token row
     listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
@@ -1027,11 +1009,11 @@ describe('Live Activity remote push & registration', () => {
       { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: ptsToken, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
     ]);
 
-    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_000_000 })).toEqual({ dispatched: 1, alertDelivered: true });
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_000_000 })).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
     runningTasksCount = 2; // changed snapshot before update token arrives
-    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_001_000 })).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'start_pending_update_token' });
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_001_000 })).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
 
-    // 2. Update token registered -> sends update -> all tasks finish -> sends end and deletes ended update token -> new task starts -> sends fresh start!
+    // 2. Update token registered -> sends silent update -> all tasks finish -> sends silent end and deletes ended update token -> new task skips push_to_start
     mockDb.query.mockResolvedValue([
       { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: updateToken1, token_kind: 'update', bundle_id: 'com.im.codes', locale: 'en' },
       { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: ptsToken, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
@@ -1046,20 +1028,18 @@ describe('Live Activity remote push & registration', () => {
       ['user-cycle', updateToken1, 'update'],
     );
 
-    // Server DB now only retains ptsToken; Activity 2 starts cleanly
+    // Server DB now only retains ptsToken; push_to_start remains disabled
     runningTasksCount = 1;
     mockDb.query.mockResolvedValue([
       { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: ptsToken, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
     ]);
-    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_004_000 })).toEqual({ dispatched: 1, alertDelivered: true });
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_004_000 })).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
     expect(sentPayloads.map((p) => `${p.token}:${p.event}`)).toEqual([
-      `${ptsToken}:start`,
       `${updateToken1}:update`,
       `${updateToken1}:end`,
-      `${ptsToken}:start`,
     ]);
 
-    // 3. 410 on stale update token recovers in same dispatch to push_to_start
+    // 3. 410 on stale update token deletes it WITHOUT falling back to push_to_start
     mockDb.query.mockResolvedValueOnce([
       { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: staleUpdateToken, token_kind: 'update', bundle_id: 'com.im.codes', locale: 'en' },
       { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: ptsToken, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
@@ -1069,8 +1049,11 @@ describe('Live Activity remote push & registration', () => {
       transport,
       nowMs: 1_700_000_005_000,
     });
-    expect(recovery).toEqual({ dispatched: 1, alertDelivered: true });
-    expect(sentPayloads[sentPayloads.length - 1]).toMatchObject({ token: ptsToken, event: 'start' });
+    expect(recovery).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(sentPayloads.map((p) => `${p.token}:${p.event}`)).toEqual([
+      `${updateToken1}:update`,
+      `${updateToken1}:end`,
+    ]);
 
     // 4. Waiting persistence across silent updates & >4 untruncated counts
     listGlobalTaskSnapshotForUserMock.mockResolvedValue(
@@ -1510,20 +1493,20 @@ describe('Live Activity remote push & registration', () => {
       ts: Date.now(),
     }));
 
-    // 1. Initial start via push_to_start token
-    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, currentEnv as any, { userId: 'user-123', nowMs: 1_700_000_000_000 })).toEqual({ dispatched: 1, alertDelivered: true });
-    expect(http2Calls).toHaveLength(1);
+    // 1. push_to_start-only token is disabled (never fires event: 'start')
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, currentEnv as any, { userId: 'user-123', nowMs: 1_700_000_000_000 })).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(http2Calls).toHaveLength(0);
 
-    // 2. Snapshot changes before update token arrives -> skipped while awaiting update token
+    // 2. Snapshot changes before update token arrives -> still skipped
     runningCount = 2;
     expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, currentEnv as any, { userId: 'user-123', nowMs: 1_700_000_001_000 })).toEqual({
       dispatched: 0,
       alertDelivered: false,
-      skipped: 'start_pending_update_token',
+      skipped: 'push_to_start_disabled',
     });
-    expect(http2Calls).toHaveLength(1);
+    expect(http2Calls).toHaveLength(0);
 
-    // 3. New update token registers via HTTP route -> automatic debounced catch-up delivers runningCount=2 without any new daemon event
+    // 3. New update token registers via HTTP route -> automatic debounced catch-up delivers silent runningCount=2 without any new daemon event
     dbTokens = [
       { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: VALID_TOKEN_64, token_kind: 'update', bundle_id: 'com.im.codes', locale: 'en' },
       { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: VALID_TOKEN_160, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
@@ -1535,10 +1518,11 @@ describe('Live Activity remote push & registration', () => {
     });
     expect(regRes.status).toBe(200);
 
-    await vi.waitFor(() => expect(http2Calls).toHaveLength(2));
-    expect(http2Calls[1]!.headers[':path']).toBe(`/3/device/${VALID_TOKEN_64}`);
-    expect((http2Calls[1]!.body.aps as Record<string, any>).event).toBe('update');
-    expect((http2Calls[1]!.body.aps as Record<string, any>)['content-state'].runningCount).toBe(2);
+    await vi.waitFor(() => expect(http2Calls).toHaveLength(1));
+    expect(http2Calls[0]!.headers[':path']).toBe(`/3/device/${VALID_TOKEN_64}`);
+    expect((http2Calls[0]!.body.aps as Record<string, any>).event).toBe('update');
+    expect((http2Calls[0]!.body.aps as Record<string, any>).alert).toBeUndefined();
+    expect((http2Calls[0]!.body.aps as Record<string, any>)['content-state'].runningCount).toBe(2);
   });
 
   it('bounds per-user transport queue timeouts and hung APNs HTTP/2 sockets without deleting tokens or blocking subsequent updates', async () => {
@@ -1702,10 +1686,10 @@ describe('Live Activity remote push & registration', () => {
         data: { serverId: 'srv-1', session: 'deck_sub_worker1' },
       },
     });
-    expect(ptsSkipped).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' });
+    expect(ptsSkipped).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
     expect(calls).toHaveLength(1);
 
-    // 2. task_pair_done with deck_sub_* attaches alert even without subsession opt-in
+    // 2. task_pair_done with deck_sub_* stays SILENT on Live Activity (never attaches aps.alert)
     mockDb.query.mockResolvedValueOnce([{
       user_status: 'active',
       push_enabled_server_ids: ['srv-1'],
@@ -1715,7 +1699,7 @@ describe('Live Activity remote push & registration', () => {
       bundle_id: 'com.im.codes',
       locale: 'en',
     }]);
-    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+    const pairSilentRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
       userId: 'user-la-sub',
       pushEvent: {
         userId: 'user-la-sub',
@@ -1727,23 +1711,20 @@ describe('Live Activity remote push & registration', () => {
         data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'task_pair.event' },
       },
     });
-    expect(calls).toHaveLength(2);
-    expect((calls[1]!.body.aps as Record<string, unknown>).alert).toMatchObject({
-      title: 'Pair Done',
-      body: 'Accepted',
-    });
+    expect(pairSilentRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'unchanged' });
+    expect(calls).toHaveLength(1);
 
-    // 3. Opting into subsession restores alert on regular deck_sub_* Live Activity updates
+    // 3. Even when opting into subsession, Live Activity updates remain strictly silent (no aps.alert)
     mockDb.query.mockResolvedValueOnce([{
       user_status: 'active',
       push_enabled_server_ids: ['srv-1'],
-      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
+      push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
       token: VALID_TOKEN_64,
       token_kind: 'update',
       bundle_id: 'com.im.codes',
       locale: 'en',
     }]);
-    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+    const subOptInRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
       userId: 'user-la-sub',
       pushEvent: {
         userId: 'user-la-sub',
@@ -1755,12 +1736,8 @@ describe('Live Activity remote push & registration', () => {
         data: { serverId: 'srv-1', session: 'deck_sub_worker1' },
       },
     });
-    expect(calls).toHaveLength(3);
-    expect((calls[2]!.body.aps as Record<string, unknown>).alert).toMatchObject({
-      title: 'Sub Done',
-      body: 'Banner allowed',
-    });
-    expect(calls[2]!.headers['apns-priority']).toBe('10');
+    expect(subOptInRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'unchanged' });
+    expect(calls).toHaveLength(1);
   });
 
   it('suppresses state-only/debounce push-to-start for muted deck_sub_* across default/null prefs, handles mixed snapshots beyond truncated activeItems, keeps update tokens silent, and skips auto-created pair/clone waits', async () => {
@@ -1860,18 +1837,11 @@ describe('Live Activity remote push & registration', () => {
       locale: 'en',
     }]);
     const mixedStartRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-mixed-start' });
-    expect(mixedStartRes).toEqual({ dispatched: 1, alertDelivered: true });
-    expect(calls).toHaveLength(2);
-    const mixedAps = calls[1]!.body.aps as Record<string, unknown>;
-    expect(mixedAps.event).toBe('start');
-    expect(mixedAps['content-state']).toMatchObject({ runningCount: 1, waitingCount: 0, totalCount: 1 });
-    expect(mixedAps.alert).toEqual({
-      title: 'Main Brain · Mac Studio',
-      body: '1 running',
-    });
+    expect(mixedStartRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(calls).toHaveLength(1);
 
     // 4. Auto-created non-clone pair sub running + ask.question (no permission state):
-    //    - push_to_start MUST stay suppressed EVEN when user opts into 'subsession'
+    //    - push_to_start MUST stay disabled EVEN when user opts into 'subsession'
     //    - existing update token stays silent and hides deck_sub_* unless live_activity_subsession is ALSO enabled
     resetLiveActivityPushForTesting();
     registerLiveActivityBridgeProvider({
@@ -1886,7 +1856,7 @@ describe('Live Activity remote push & registration', () => {
     mockDb.query.mockResolvedValueOnce([{
       user_status: 'active',
       push_enabled_server_ids: ['srv-1'],
-      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
+      push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
       push_token_notification_type_lists: [],
       token: VALID_TOKEN_160,
       token_kind: 'push_to_start',
@@ -1894,13 +1864,13 @@ describe('Live Activity remote push & registration', () => {
       locale: 'en',
     }]);
     const autoSkipped = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-auto-pair' });
-    expect(autoSkipped).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' });
-    expect(calls).toHaveLength(2);
+    expect(autoSkipped).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(calls).toHaveLength(1);
 
     mockDb.query.mockResolvedValueOnce([{
       user_status: 'active',
       push_enabled_server_ids: ['srv-1'],
-      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
+      push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
       push_token_notification_type_lists: [],
       token: VALID_TOKEN_64,
       token_kind: 'update',
@@ -1909,11 +1879,11 @@ describe('Live Activity remote push & registration', () => {
     }]);
     const autoSilentUpdate = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-auto-pair' });
     expect(autoSilentUpdate).toEqual({ dispatched: 1, alertDelivered: false });
-    expect(calls).toHaveLength(3);
-    const autoUpdateAps = calls[2]!.body.aps as Record<string, unknown>;
+    expect(calls).toHaveLength(2);
+    const autoUpdateAps = calls[1]!.body.aps as Record<string, unknown>;
     expect(autoUpdateAps.event).toBe('end');
     expect(autoUpdateAps.alert).toBeUndefined();
-    expect(calls[2]!.headers['apns-priority']).toBe('5');
+    expect(calls[1]!.headers['apns-priority']).toBe('5');
     expect(autoUpdateAps['content-state']).toMatchObject({
       runningCount: 0,
       waitingCount: 0,
@@ -1949,7 +1919,7 @@ describe('Live Activity remote push & registration', () => {
       locale: 'en',
     }]);
     const staleTokenVetoed = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-stale-token-vetoed' });
-    expect(staleTokenVetoed).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' });
+    expect(staleTokenVetoed).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
 
     for (let attempt = 0; attempt < 2; attempt++) {
       mockDb.query.mockResolvedValueOnce([{
@@ -1963,9 +1933,9 @@ describe('Live Activity remote push & registration', () => {
         locale: 'en',
       }]);
       const hiddenOnlySkip = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-token-sub-only' });
-      expect(hiddenOnlySkip).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' });
+      expect(hiddenOnlySkip).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
     }
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(2);
 
     mockDb.query.mockResolvedValueOnce([{
       user_status: 'active',
@@ -1982,12 +1952,8 @@ describe('Live Activity remote push & registration', () => {
       locale: 'en',
     }]);
     const optedInStart = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-token-optin' });
-    expect(optedInStart).toEqual({ dispatched: 1, alertDelivered: true });
-    expect(calls).toHaveLength(4);
-    expect((calls[3]!.body.aps as Record<string, unknown>).alert).toEqual({
-      title: 'Worker 1 · Mac Studio',
-      body: 'Approve opted-in sub?',
-    });
+    expect(optedInStart).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(calls).toHaveLength(2);
   });
 
   it('enforces user-global preferences across POST /api/push/preferences (with token) -> dispatchPush -> Live Activity alert and suppresses stale token subsession leaks', async () => {
@@ -2013,7 +1979,7 @@ describe('Live Activity remote push & registration', () => {
       // Step 1: POST /api/push/preferences with token STILL updates all user tokens + users.push_notification_types globally
       mockDb.queryOne.mockResolvedValueOnce({ has_la_tokens: false });
       mockDb.execute.mockResolvedValue({ changes: 1 });
-      const userGlobalSubOptIn = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION];
+      const userGlobalSubOptIn = [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION];
       const prefRes = await testApp.request('/api/push/preferences', {
         method: 'POST',
         headers: {
@@ -2043,6 +2009,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 1 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -2051,8 +2018,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 1 }]);
+        }]);
       await dispatchPush({
         userId: 'user-global-optin',
         serverId: 'srv-1',
@@ -2063,10 +2029,9 @@ describe('Live Activity remote push & registration', () => {
       }, env);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       expect(calls).toHaveLength(1);
-      expect((calls[0]!.body.aps as Record<string, unknown>).alert).toMatchObject({
-        title: 'Sub Ready',
-        body: 'Opted in globally',
-      });
+      // Even when user explicitly opts into task_complete + subsession, Live Activity remains strictly silent
+      expect((calls[0]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(calls[0]!.headers['apns-priority']).toBe('5');
 
       // Step 3: Global unchecked subsession (DEFAULT_PUSH_NOTIFICATION_TYPES) blocks stale token with 'subsession': zero mobile push + silent Live Activity update (no aps.alert)
       mockDb.query
@@ -2314,8 +2279,8 @@ describe('Live Activity remote push & registration', () => {
         // (sub=OFF, LA_sub=ON): push_to_start suppressed (muted alerts), update IS silent update with waiting=1
         { name: '01-pts', types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION], tokenKind: 'push_to_start', expectDispatched: 0 },
         { name: '01-upd', types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION], tokenKind: 'update', expectDispatched: 1, expectEvent: 'update', expectAlert: false, expectWaiting: 1 },
-        // (sub=ON, LA_sub=ON): push_to_start starts WITH alert
-        { name: '11-pts', types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION], tokenKind: 'push_to_start', expectDispatched: 1, expectEvent: 'start', expectAlert: true, expectWaiting: 1 },
+        // (sub=ON, LA_sub=ON): push_to_start is STILL disabled (never pops start alert)
+        { name: '11-pts', types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION], tokenKind: 'push_to_start', expectDispatched: 0 },
       ];
 
       for (const tc of matrixCases) {
@@ -2360,7 +2325,7 @@ describe('Live Activity remote push & registration', () => {
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
+          push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
           has_live_activity_tokens: false,
           token: 'tok-regular-push',
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
@@ -3025,16 +2990,17 @@ describe('Live Activity remote push & registration', () => {
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: true,
           token: iosToken1,
           platform: PUSH_PLATFORM_IOS,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 1 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           token: VALID_TOKEN_64,
           token_kind: 'update',
           bundle_id: 'com.im.codes',
@@ -3049,60 +3015,59 @@ describe('Live Activity remote push & registration', () => {
         data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
       }, env);
 
-      expect(http2Calls).toHaveLength(1);
-      expect(http2Calls[0]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[0]!.body.aps as Record<string, unknown>).alert).toEqual({
-        title: 'Mac Studio · Brain',
-        body: 'Confirm deploy?',
-        sound: 'default',
-      });
+      expect(http2Calls).toHaveLength(2);
+      const case1La = http2Calls.find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const case1Alert = http2Calls.find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((case1La.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(case1La.headers['apns-priority']).toBe('5');
+      expect(case1Alert.headers[':path']).toBe(`/3/device/${iosToken1}`);
       expect(desktopSpy).toHaveBeenCalledTimes(1);
       expect(fetchSpy).not.toHaveBeenCalled();
       const badgeCallsAfterCase1 = mockDb.query.mock.calls.filter(([sql]) => typeof sql === 'string' && sql.includes('badge_count'));
-      expect(badgeCallsAfterCase1).toHaveLength(0);
+      expect(badgeCallsAfterCase1).toHaveLength(1);
 
-      // Case 2: Multi-device user (iOS APNs + Android FCM + Android JPush) ->
-      //         iOS regular APNs is suppressed, Android FCM & JPush STILL fire, Desktop STILL fires, badge_count increments once!
+      // Case 2: Multi-device user (iOS APNs + Android FCM + Android JPush) with opted-in task_complete ->
+      //         Live Activity updates silently, regular iOS APNs STILL fires, Android FCM & JPush fire, Desktop fires, badge increments once!
       mockDb.query
         .mockResolvedValueOnce([
           {
             user_status: 'active',
             push_enabled_server_ids: ['srv-1'],
-            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
             has_live_activity_tokens: true,
             token: iosToken2,
             platform: PUSH_PLATFORM_IOS,
-            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           },
           {
             user_status: 'active',
             push_enabled_server_ids: ['srv-1'],
-            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
             has_live_activity_tokens: true,
             token: 'android-fcm-token-2',
             platform: PUSH_PLATFORM_ANDROID_FCM,
-            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           },
           {
             user_status: 'active',
             push_enabled_server_ids: ['srv-1'],
-            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
             has_live_activity_tokens: true,
             token: 'android-jpush-token-2',
             platform: PUSH_PLATFORM_ANDROID_JPUSH,
-            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           },
         ])
+        .mockResolvedValueOnce([{ badge_count: 1 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           token: VALID_TOKEN_64,
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 1 }]);
+        }]);
       await dispatchPush({
         userId: 'user-multi-device',
         serverId: 'srv-1',
@@ -3112,17 +3077,18 @@ describe('Live Activity remote push & registration', () => {
         data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
       }, env);
 
-      expect(http2Calls).toHaveLength(2); // ONLY LA APNs call, NO regular iOS APNs call
-      expect(http2Calls[1]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect(http2Calls).toHaveLength(4); // LA silent update + regular iOS APNs
+      const case2Calls = http2Calls.slice(2, 4);
+      expect((case2Calls.find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(case2Calls.find((c) => c.headers['apns-push-type'] === 'alert')!.headers[':path']).toBe(`/3/device/${iosToken2}`);
       const fetchUrls = fetchSpy.mock.calls.map(([input]) => (typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url));
       expect(fetchUrls.some((u) => u.includes('fcm.googleapis.com/v1/projects/imcodes-test/messages:send'))).toBe(true);
       expect(fetchUrls.some((u) => u.includes('jpush'))).toBe(true);
       expect(desktopSpy).toHaveBeenCalledTimes(2);
       const badgeCallsAfterCase2 = mockDb.query.mock.calls.filter(([sql]) => typeof sql === 'string' && sql.includes('badge_count'));
-      expect(badgeCallsAfterCase2).toHaveLength(1);
+      expect(badgeCallsAfterCase2).toHaveLength(2);
 
-      // Case 3: Live Activity skips with idle_no_update_token (push_to_start only on task.complete) ->
-      //         alertDelivered=false -> regular iOS sendApns fires as fallback + badge_count increments!
+      // Case 3: push_to_start only -> skipped with push_to_start_disabled, regular iOS sendApns fires normally + badge_count increments!
       listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
         tasks: [],
         brains: [{ serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_proj_brain', projectName: 'App', label: 'Brain', state: 'idle', agentType: 'claude-code-sdk' }],
@@ -3134,22 +3100,22 @@ describe('Live Activity remote push & registration', () => {
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: true,
           token: iosToken3,
           platform: PUSH_PLATFORM_IOS,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 1 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           token: VALID_TOKEN_160,
           token_kind: 'push_to_start',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 1 }]);
+        }]);
       await dispatchPush({
         userId: 'user-fallback-idle',
         serverId: 'srv-1',
@@ -3159,28 +3125,28 @@ describe('Live Activity remote push & registration', () => {
         data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
       }, env);
 
-      expect(http2Calls).toHaveLength(3);
-      expect(http2Calls[2]!.headers[':path']).toBe(`/3/device/${iosToken3}`);
-      expect(http2Calls[2]!.headers['apns-push-type']).toBe('alert');
-      expect(http2Calls[2]!.body).toMatchObject({ aps: { badge: 1 } });
+      expect(http2Calls).toHaveLength(5);
+      expect(http2Calls[4]!.headers[':path']).toBe(`/3/device/${iosToken3}`);
+      expect(http2Calls[4]!.headers['apns-push-type']).toBe('alert');
+      expect(http2Calls[4]!.body).toMatchObject({ aps: { badge: 1 } });
 
       // Case 4: Live Activity APNs transport fails (HTTP 500 -> dispatched: 0, alertDelivered: false) ->
-      //         regular iOS sendApns still fires as fallback!
+      //         regular iOS sendApns still fires!
       mockDb.query
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: true,
           token: iosToken4,
           platform: PUSH_PLATFORM_IOS,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
         .mockResolvedValueOnce([{ badge_count: 2 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           token: VALID_TOKEN_64,
           token_kind: 'update',
           bundle_id: 'com.im.codes',
@@ -3195,29 +3161,29 @@ describe('Live Activity remote push & registration', () => {
         data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'ask.question' },
       }, env);
 
-      expect(http2Calls).toHaveLength(5);
-      const case4Calls = http2Calls.slice(3, 5);
+      expect(http2Calls).toHaveLength(7);
+      const case4Calls = http2Calls.slice(5, 7);
       const case4La = case4Calls.find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
       const case4Alert = case4Calls.find((c) => c.headers['apns-push-type'] === 'alert')!;
       expect((case4La.body.aps as Record<string, unknown>).alert).toBeUndefined();
       expect(case4Alert.headers[':path']).toBe(`/3/device/${iosToken4}`);
 
-      // Case 5: LA push with attachAlert=false (silent update) -> alertDelivered: false -> regular iOS sendApns fires as fallback
+      // Case 5: Opted-in task_complete with blank title -> LA stays silent, regular iOS sendApns still delivers
       mockDb.query
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: true,
           token: iosToken5,
           platform: PUSH_PLATFORM_IOS,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
         .mockResolvedValueOnce([{ badge_count: 3 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           token: VALID_TOKEN_64,
           token_kind: 'update',
           bundle_id: 'com.im.codes',
@@ -3226,21 +3192,20 @@ describe('Live Activity remote push & registration', () => {
       await dispatchPush({
         userId: 'user-fallback-silent',
         serverId: 'srv-1',
-        title: '   ', // blank title -> attachAlert=false -> silent LA update
+        title: '   ',
         body: 'Blank title fallback',
         type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
         data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
       }, env);
 
-      expect(http2Calls).toHaveLength(7);
-      const case5Calls = http2Calls.slice(5, 7);
+      expect(http2Calls).toHaveLength(9);
+      const case5Calls = http2Calls.slice(7, 9);
       const case5La = case5Calls.find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
       const case5Alert = case5Calls.find((c) => c.headers['apns-push-type'] === 'alert')!;
       expect((case5La.body.aps as Record<string, unknown>).alert).toBeUndefined();
       expect(case5Alert.headers[':path']).toBe(`/3/device/${iosToken5}`);
 
-      // Case 5c (P0 counterexample): Active snapshot + push_to_start only + attachAlert=false (blank title, meaningful body) ->
-      //         ActivityKit start STILL sends its synthetic aps.alert, AND dispatchPush preserves regular iOS APNs fallback + badge_count!
+      // Case 5c: Active snapshot + push_to_start only -> NO event:'start', regular iOS APNs delivers normally + badge_count!
       listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
         tasks: [],
         brains: [{ serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_proj_other', projectName: 'App', label: 'OtherBrain', state: 'running', agentType: 'claude-code-sdk' }],
@@ -3252,17 +3217,17 @@ describe('Live Activity remote push & registration', () => {
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: true,
           token: iosToken6,
           platform: PUSH_PLATFORM_IOS,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
         .mockResolvedValueOnce([{ badge_count: 4 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           token: VALID_TOKEN_160,
           token_kind: 'push_to_start',
           bundle_id: 'com.im.codes',
@@ -3271,29 +3236,23 @@ describe('Live Activity remote push & registration', () => {
       await dispatchPush({
         userId: 'user-fallback-synthetic-start',
         serverId: 'srv-1',
-        title: '   ', // blank title -> attachAlert=false -> synthetic start alert only
+        title: '   ',
         body: 'Task complete while another session running',
         type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
         data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
       }, env);
 
-      expect(http2Calls).toHaveLength(9);
-      const case5cCalls = http2Calls.slice(7, 9);
-      const case5cLa = case5cCalls.find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
-      const case5cAlert = case5cCalls.find((c) => c.headers['apns-push-type'] === 'alert')!;
-      const syntheticStartAps = case5cLa.body.aps as { event?: string; alert?: { title?: string; body?: string } };
-      expect(syntheticStartAps.event).toBe('start');
-      expect(syntheticStartAps.alert).toBeDefined();
-      expect(syntheticStartAps.alert?.body).not.toBe('Task complete while another session running');
-      expect(case5cAlert.headers[':path']).toBe(`/3/device/${iosToken6}`);
-      expect(case5cAlert.body).toMatchObject({
+      expect(http2Calls).toHaveLength(10);
+      expect(http2Calls[9]!.headers[':path']).toBe(`/3/device/${iosToken6}`);
+      expect(http2Calls[9]!.headers['apns-push-type']).toBe('alert');
+      expect(http2Calls[9]!.body).toMatchObject({
         aps: {
           alert: { body: 'Task complete while another session running' },
           badge: 4,
         },
       });
 
-      // Case 5d: Active snapshot + push_to_start only + attachAlert=true -> LA start delivers event alert, suppresses regular iOS APNs & badge_count
+      // Case 5d: Active snapshot + push_to_start only + opted-in task_complete -> LA stays skipped (no start alert), regular iOS APNs delivers
       const badgeCountBefore5d = mockDb.query.mock.calls.filter(([sql]) => typeof sql === 'string' && sql.includes('badge_count')).length;
       listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
         tasks: [],
@@ -3306,16 +3265,17 @@ describe('Live Activity remote push & registration', () => {
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: true,
           token: iosToken7,
           platform: PUSH_PLATFORM_IOS,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 5 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           token: VALID_TOKEN_160,
           token_kind: 'push_to_start',
           bundle_id: 'com.im.codes',
@@ -3330,17 +3290,12 @@ describe('Live Activity remote push & registration', () => {
         data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
       }, env);
 
-      expect(http2Calls).toHaveLength(10);
-      expect(http2Calls[9]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[9]!.body.aps as { event?: string; alert?: unknown }).event).toBe('start');
-      expect((http2Calls[9]!.body.aps as { alert?: unknown }).alert).toEqual({
-        title: 'Mac Studio · Brain',
-        body: 'Start with attention alert',
-        sound: 'default',
-      });
-      expect(mockDb.query.mock.calls.filter(([sql]) => typeof sql === 'string' && sql.includes('badge_count')).length).toBe(badgeCountBefore5d);
+      expect(http2Calls).toHaveLength(11);
+      expect(http2Calls[10]!.headers['apns-push-type']).toBe('alert');
+      expect(http2Calls[10]!.headers[':path']).toBe(`/3/device/${iosToken7}`);
+      expect(mockDb.query.mock.calls.filter(([sql]) => typeof sql === 'string' && sql.includes('badge_count')).length).toBe(badgeCountBefore5d + 1);
 
-      // Case 5e: Idle snapshot + update token + attachAlert=true -> LA end delivers event alert, suppresses regular iOS APNs & badge_count
+      // Case 5e: Idle snapshot + update token + opted-in task_complete -> silent LA end + regular iOS APNs delivers
       listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
         tasks: [],
         brains: [{ serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_proj_brain', projectName: 'App', label: 'Brain', state: 'idle', agentType: 'claude-code-sdk' }],
@@ -3352,16 +3307,17 @@ describe('Live Activity remote push & registration', () => {
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: true,
           token: iosToken8,
           platform: PUSH_PLATFORM_IOS,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 6 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           token: VALID_TOKEN_64,
           token_kind: 'update',
           bundle_id: 'com.im.codes',
@@ -3376,17 +3332,15 @@ describe('Live Activity remote push & registration', () => {
         data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
       }, env);
 
-      expect(http2Calls).toHaveLength(11);
-      expect(http2Calls[10]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[10]!.body.aps as { event?: string; alert?: unknown }).event).toBe('end');
-      expect((http2Calls[10]!.body.aps as { alert?: unknown }).alert).toEqual({
-        title: 'Mac Studio · App',
-        body: 'All done',
-        sound: 'default',
-      });
-      expect(mockDb.query.mock.calls.filter(([sql]) => typeof sql === 'string' && sql.includes('badge_count')).length).toBe(badgeCountBefore5d);
+      expect(http2Calls).toHaveLength(13);
+      const case5eCalls = http2Calls.slice(11, 13);
+      const case5eLa = case5eCalls.find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const case5eAlert = case5eCalls.find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((case5eLa.body.aps as { event?: string; alert?: unknown }).event).toBe('end');
+      expect((case5eLa.body.aps as { alert?: unknown }).alert).toBeUndefined();
+      expect(case5eAlert.headers[':path']).toBe(`/3/device/${iosToken8}`);
 
-      // Case 6: Direct dispatchLiveActivityForPushEvent returns alertDelivered=false on silent update, true on alerted update & synthetic start
+      // Case 6: Direct dispatchLiveActivityForPushEvent always returns alertDelivered=false and disables push_to_start
       mockDb.query.mockResolvedValueOnce([{
         user_status: 'active',
         push_enabled_server_ids: ['srv-1'],
@@ -3440,7 +3394,7 @@ describe('Live Activity remote push & registration', () => {
         },
         { sendApnsLiveActivity: async () => {}, relayLiveActivityPush: async () => {} },
       );
-      expect(syntheticStartEventRes).toEqual({ dispatched: 1, alertDelivered: true });
+      expect(syntheticStartEventRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
 
       mockDb.query.mockResolvedValueOnce([{
         user_status: 'active',
@@ -3455,7 +3409,7 @@ describe('Live Activity remote push & registration', () => {
         mockDb as unknown as Database,
         env,
         {
-          userId: 'user-direct-la-event',
+          userId: 'user-direct-la-event-2',
           serverId: 'srv-1',
           type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
           title: 'Done',
@@ -3464,7 +3418,7 @@ describe('Live Activity remote push & registration', () => {
         },
         { sendApnsLiveActivity: async () => {}, relayLiveActivityPush: async () => {} },
       );
-      expect(alertedEventRes).toEqual({ dispatched: 1, alertDelivered: true });
+      expect(alertedEventRes).toEqual({ dispatched: 1, alertDelivered: false });
 
       // Unused constant reference check not needed; verify FCM token stays non-iOS in filter
       expect(PUSH_PLATFORM_ANDROID_FCM).not.toBe(PUSH_PLATFORM_IOS);
@@ -4968,7 +4922,7 @@ describe('Live Activity remote push & registration', () => {
       reason: 'rotation',
       transport: staleTransport,
     });
-    expect(goneRes).toEqual({ dispatched: 0, alertDelivered: false });
+    expect(goneRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
     expect(mockDb.execute).toHaveBeenCalledWith(
       'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2',
       [userId, updateToken],
@@ -5200,7 +5154,7 @@ describe('Live Activity remote push & registration', () => {
         }),
       },
     });
-    expect(goneHandoff).toEqual({ dispatched: 0, alertDelivered: false });
+    expect(goneHandoff).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
     expect(sentEvents).toEqual(['update']);
 
     // (c) Single-item session during pure handoff -> skips without sending update/end.
@@ -5306,8 +5260,8 @@ describe('Live Activity remote push & registration', () => {
       },
       spyTransport,
     );
-    expect(eventRes).toEqual({ dispatched: 1, alertDelivered: true });
-    expect(sentEvents).toEqual(['start']);
+    expect(eventRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(sentEvents).toEqual([]);
   });
 
   it('prevents stale generation transport completion after reset from clobbering new generation digest or rotation timer', async () => {
@@ -5465,7 +5419,8 @@ describe('Live Activity remote push & registration', () => {
     scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, userId, { reason: 'handoff', transport });
     scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, userId, { transport });
 
-    await vi.waitFor(() => expect(sentEvents).toEqual(['start']), { timeout: 1000 });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sentEvents).toEqual([]);
   });
 
   it('forwards and sanitizes completedCount in APNs Live Activity contentState without fabricating 0 when unavailable', async () => {
@@ -5629,7 +5584,7 @@ describe('Live Activity remote push & registration', () => {
     ]);
 
     const sentStartPayloads: Array<Record<string, any>> = [];
-    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+    const srvNameRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
       userId: 'user-srv-name',
       reason: 'start',
       transport: {
@@ -5638,15 +5593,10 @@ describe('Live Activity remote push & registration', () => {
         }),
       },
     });
-    expect(sentStartPayloads).toHaveLength(1);
-    const startAps = sentStartPayloads[0]!.aps;
-    expect(startAps.alert.title).toBe('Mac Brain · Mac Studio');
-    expect(startAps['content-state'].activeItems).toEqual([
-      expect.objectContaining({ label: 'Mac Brain', serverId: 'srv-mac', serverName: 'Mac Studio' }),
-      expect.objectContaining({ label: 'Build Release', serverId: 'srv-linux', serverName: 'Linux Build Box' }),
-    ]);
+    expect(srvNameRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(sentStartPayloads).toHaveLength(0);
 
-    // When activeLabel already includes serverName (case-insensitive), synthetic start alert does not duplicate it
+    // Silent update token still includes serverName on activeItems with no aps.alert
     resetLiveActivityPushForTesting();
     resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValueOnce({
       accesses: [{ server: { id: 'srv-mac', name: 'Mac Studio', status: 'online' }, scope: 'all' }],
@@ -5672,22 +5622,25 @@ describe('Live Activity remote push & registration', () => {
       {
         user_status: 'active',
         push_enabled_server_ids: ['srv-mac'],
-        token: VALID_TOKEN_160,
-        token_kind: 'push_to_start',
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
         bundle_id: 'com.im.codes',
         locale: 'en',
       },
     ]);
     await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
       userId: 'user-srv-dup',
-      reason: 'start',
       transport: {
         sendApnsLiveActivity: vi.fn(async (_t: string, _b: string, payload: Record<string, unknown>) => {
           sentStartPayloads.push(payload);
         }),
       },
     });
-    expect(sentStartPayloads[1]!.aps.alert.title).toBe('Mac Studio Deploy');
+    expect(sentStartPayloads).toHaveLength(1);
+    expect(sentStartPayloads[0]!.aps.alert).toBeUndefined();
+    expect(sentStartPayloads[0]!.aps['content-state'].activeItems).toEqual([
+      expect.objectContaining({ label: 'Mac Studio Deploy', serverId: 'srv-mac', serverName: 'Mac Studio' }),
+    ]);
 
     // 2. APNs Live Activity budget truncates serverName (tail-first, >= 6 chars with ellipsis) after detail/urgentPrompt
     //    and NEVER deletes item.serverName; if even minimum-floor truncation still overflows, tail items pop while
@@ -5909,20 +5862,22 @@ describe('Live Activity remote push & registration', () => {
       expect(typeof bgAskAlert.body.replyAuth).toBe('string');
 
       // 3. Non-ask.question (task_complete) with preserveIosTokenPushOnMobileForeground: false -> still suppresses duplicate regular iOS APNs
+      // 3. Opted-in task_complete with preserveIosTokenPushOnMobileForeground: false -> LA stays silent, regular iOS APNs still delivers
       mockDb.query
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: true,
           token: 'b'.repeat(64),
           platform: PUSH_PLATFORM_IOS,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 2 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           token: VALID_TOKEN_64,
           token_kind: 'update',
           bundle_id: 'com.im.codes',
@@ -5943,30 +5898,29 @@ describe('Live Activity remote push & registration', () => {
         },
       }, env);
 
-      expect(http2Calls).toHaveLength(5);
-      expect(http2Calls[4]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[4]!.body.aps as Record<string, unknown>).alert).toEqual({
-        title: 'Mac Studio · Brain',
-        body: 'Task complete',
-        sound: 'default',
-      });
+      expect(http2Calls).toHaveLength(6);
+      const bgTaskLa = http2Calls.slice(4, 6).find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const bgTaskAlert = http2Calls.slice(4, 6).find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((bgTaskLa.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(bgTaskLa.headers['apns-priority']).toBe('5');
+      expect(bgTaskAlert.headers['apns-push-type']).toBe('alert');
 
-      // 4. Non-ask.question (task_complete) with preserveIosTokenPushOnMobileForeground: true -> keeps regular iOS APNs alongside LA alert
+      // 4. Opted-in task_complete with preserveIosTokenPushOnMobileForeground: true -> regular iOS APNs alongside silent LA update
       mockDb.query
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: true,
           token: 'c'.repeat(64),
           platform: PUSH_PLATFORM_IOS,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
         .mockResolvedValueOnce([{ badge_count: 3 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
           token: VALID_TOKEN_64,
           token_kind: 'update',
           bundle_id: 'com.im.codes',
@@ -5987,14 +5941,11 @@ describe('Live Activity remote push & registration', () => {
         },
       }, env);
 
-      expect(http2Calls).toHaveLength(7);
-      const fgTaskLa = http2Calls.slice(5, 7).find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
-      const fgTaskAlert = http2Calls.slice(5, 7).find((c) => c.headers['apns-push-type'] === 'alert')!;
-      expect((fgTaskLa.body.aps as Record<string, unknown>).alert).toEqual({
-        title: 'Mac Studio · Brain',
-        body: 'Task complete',
-        sound: 'default',
-      });
+      expect(http2Calls).toHaveLength(8);
+      const fgTaskLa = http2Calls.slice(6, 8).find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
+      const fgTaskAlert = http2Calls.slice(6, 8).find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect((fgTaskLa.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(fgTaskLa.headers['apns-priority']).toBe('5');
       expect(fgTaskAlert.headers['apns-push-type']).toBe('alert');
     } finally {
       desktopSpy.mockRestore();
@@ -6306,13 +6257,10 @@ describe('Live Activity remote push & registration', () => {
 
       expect(http2Calls).toHaveLength(7);
       expect(http2Calls[6]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[6]!.body.aps as Record<string, unknown>).alert).toEqual({
-        title: 'Mac Studio · Brain',
-        body: 'Confirm?',
-        sound: 'default',
-      });
+      expect((http2Calls[6]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(http2Calls[6]!.headers['apns-priority']).toBe('5');
 
-      // 5. Android-only token + iOS LA token -> hasIosTokenPush=false so iOS LA STILL receives aps.alert
+      // 5. Android-only token + iOS LA token -> Live Activity stays silent (no aps.alert)
       mockDb.query
         .mockResolvedValueOnce([{
           user_status: 'active',
@@ -6323,6 +6271,7 @@ describe('Live Activity remote push & registration', () => {
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
+        .mockResolvedValueOnce([{ badge_count: 9 }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -6331,8 +6280,7 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 9 }]);
+        }]);
 
       await dispatchPush({
         userId: 'user-android-plus-la',
@@ -6350,11 +6298,7 @@ describe('Live Activity remote push & registration', () => {
 
       expect(http2Calls).toHaveLength(8);
       expect(http2Calls[7]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[7]!.body.aps as Record<string, unknown>).alert).toEqual({
-        title: 'Mac Studio · Brain',
-        body: 'Confirm android+la?',
-        sound: 'default',
-      });
+      expect((http2Calls[7]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
 
       // 6. JPush-only credentials (no APNs credentials): relays silent LA update AND interactive iOS ask.question via same relay while delivering Android JPush locally
       relayedBodies.length = 0;
@@ -6617,13 +6561,11 @@ describe('Live Activity remote push & registration', () => {
       transport,
     );
 
-    expect(sentPayloads).toHaveLength(2);
+    expect(sentPayloads).toHaveLength(1);
     const reworkUpdateState = sentPayloads[0]!.aps['content-state'] as Record<string, unknown>;
-    const reworkStartState = sentPayloads[1]!.aps['content-state'] as Record<string, unknown>;
     expect(sentPayloads[0]!.aps.event).toBe('update');
-    expect(sentPayloads[1]!.aps.event).toBe('start');
+    expect(sentPayloads[0]!.aps.alert).toBeUndefined();
     expect(reworkUpdateState.urgentPrompt).toBeUndefined();
-    expect(reworkStartState.urgentPrompt).toBeUndefined();
     expect(reworkUpdateState.activeItems).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -6635,7 +6577,7 @@ describe('Live Activity remote push & registration', () => {
       ]),
     );
 
-    // 3. Real ask.question alongside rework MUST still populate urgentPrompt on both update & start.
+    // 3. Real ask.question alongside rework MUST still populate urgentPrompt on silent update (and skip push_to_start).
     const askWithReworkSnapshot = {
       ...reworkSnapshot,
       brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'permission', agentType: 'codex-sdk' }],
@@ -6674,11 +6616,10 @@ describe('Live Activity remote push & registration', () => {
       transport,
     );
 
-    expect(sentPayloads).toHaveLength(4);
-    const askUpdateState = sentPayloads[2]!.aps['content-state'] as Record<string, unknown>;
-    const askStartState = sentPayloads[3]!.aps['content-state'] as Record<string, unknown>;
+    expect(sentPayloads).toHaveLength(2);
+    const askUpdateState = sentPayloads[1]!.aps['content-state'] as Record<string, unknown>;
+    expect(sentPayloads[1]!.aps.alert).toBeUndefined();
     expect(askUpdateState.urgentPrompt).toBe('Confirm database migration?');
-    expect(askStartState.urgentPrompt).toBe('Confirm database migration?');
   });
 
   it('never leaks task_pair_paused, session_error, or remote_desktop push bodies into urgentPrompt while preserving APNs alerts and existing real questions', async () => {
@@ -6821,11 +6762,11 @@ describe('Live Activity remote push & registration', () => {
       transport,
     );
 
-    expect(sentPayloads).toHaveLength(4);
+    expect(sentPayloads).toHaveLength(3);
     for (const payload of sentPayloads) {
       const contentState = payload.aps['content-state'] as Record<string, unknown>;
       expect(contentState.urgentPrompt).toBeUndefined();
-      expect(payload.aps.alert).toBeTruthy();
+      expect(payload.aps.alert).toBeUndefined();
     }
 
     // 3. Real permission question alongside a TASK_PAIR_PAUSED push preserves the real question prompt instead of paused body
@@ -6880,8 +6821,8 @@ describe('Live Activity remote push & registration', () => {
       transport,
     );
 
-    expect(sentPayloads).toHaveLength(5);
-    const mixedState = sentPayloads[4]!.aps['content-state'] as Record<string, unknown>;
+    expect(sentPayloads).toHaveLength(4);
+    const mixedState = sentPayloads[3]!.aps['content-state'] as Record<string, unknown>;
     expect(mixedState.urgentPrompt).toBe('正在处理「Approve production push?」');
   });
 
@@ -7505,8 +7446,7 @@ describe('Live Activity remote push & registration', () => {
       const alertsSent = relayedPayloads
         .map((p) => (p.aps as Record<string, any>)?.alert?.body)
         .filter(Boolean);
-      expect(alertsSent).not.toContain('Stale old prompt?');
-      expect(alertsSent).toContain('Fresh new prompt?');
+      expect(alertsSent).toEqual([]);
 
       // Case 3: Sub-session closes AND daemon disconnects while ask.question is paused on listGlobalTaskSnapshotForUser.
       // Production bridgeProvider skips unauthenticated bridges (localBridgeServerIds.has(qServerId) === false);
@@ -7641,9 +7581,9 @@ describe('Live Activity remote push & registration', () => {
       },
       transport,
     );
-    expect(askRes).toEqual({ dispatched: 1, alertDelivered: true });
+    expect(askRes).toEqual({ dispatched: 1, alertDelivered: false });
     const askAps = sentPayloads[1]!.aps as Record<string, any>;
-    expect(askAps.alert).toEqual({ title: 'Mac · Brain', body: 'Approve production deploy?', sound: 'default' });
+    expect(askAps.alert).toBeUndefined();
     expect(askAps['content-state'].waitingCount).toBe(1);
     expect(askAps['content-state'].urgentPrompt).toBe('Approve production deploy?');
   });
@@ -7707,7 +7647,7 @@ describe('Live Activity remote push & registration', () => {
       userId: 'user-pts-internal-1',
       transport,
     });
-    expect(ptsOnlyRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' });
+    expect(ptsOnlyRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
     expect(sentPayloads).toHaveLength(0);
 
     // 2. All update tokens 410 + push_to_start fallback present -> MUST NOT fall back to push_to_start when only internal/rework tasks exist
@@ -7721,7 +7661,7 @@ describe('Live Activity remote push & registration', () => {
       userId: 'user-pts-internal-410',
       transport,
     });
-    expect(fallback410Res).toEqual({ dispatched: 0, alertDelivered: false });
+    expect(fallback410Res).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
     expect(sentPayloads).toHaveLength(0);
     forceUpdate410 = false;
 
@@ -7744,7 +7684,7 @@ describe('Live Activity remote push & registration', () => {
     expect(internalSyncPtsRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'internal_no_update_token' });
     expect(sentPayloads).toHaveLength(0);
 
-    // 4. Real running main session + real ask.question alongside internal tasks STILL delivers push_to_start with main label & real question
+    // 4. Even real running main session + real ask.question MUST NOT fire push_to_start (regular APNs handles ask.question alert)
     localMockDb.query.mockResolvedValueOnce([
       { user_status: 'active', push_enabled_server_ids: ['srv-1'], push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES, token: VALID_TOKEN_160, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
     ]);
@@ -7766,12 +7706,8 @@ describe('Live Activity remote push & registration', () => {
       },
       transport,
     );
-    expect(realAskPtsRes).toEqual({ dispatched: 1, alertDelivered: true });
-    expect(sentPayloads).toHaveLength(1);
-    expect(sentPayloads[0]!.aps.event).toBe('start');
-    expect(sentPayloads[0]!.aps.alert).toEqual({ title: 'Mac · Main Brain', body: 'Confirm rollout?', sound: 'default' });
-    expect((sentPayloads[0]!.aps['content-state'] as Record<string, any>).waitingCount).toBe(1);
-    expect((sentPayloads[0]!.aps['content-state'] as Record<string, any>).urgentPrompt).toBe('Confirm rollout?');
+    expect(realAskPtsRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(sentPayloads).toHaveLength(0);
   });
 
   it('P0-2 & P0-3: suppresses live auto-created and reused active task-pair sub-session ask.question/permission even with live_activity_subsession=true while keeping Brain prompts and post-close manual sub prompts', async () => {
@@ -8333,8 +8269,9 @@ describe('Live Activity remote push & registration', () => {
         attachAlert: true,
       },
     });
-    expect(completeRes).toEqual({ dispatched: 1, alertDelivered: true });
+    expect(completeRes).toEqual({ dispatched: 1, alertDelivered: false });
     const updateAps = calls[0]!.body.aps as Record<string, any>;
+    expect(updateAps.alert).toBeUndefined();
     expect(updateAps['content-state'].runningCount).toBe(0);
     expect(updateAps['content-state'].waitingCount).toBe(0);
     expect(updateAps['content-state'].activeItems).toEqual([
@@ -8398,17 +8335,117 @@ describe('Live Activity remote push & registration', () => {
         attachAlert: true,
       },
     });
-    expect(startRes).toEqual({ dispatched: 1, alertDelivered: true });
-    const startAps = calls[2]!.body.aps as Record<string, any>;
-    expect(startAps.event).toBe('start');
-    expect(startAps['content-state'].activeItems).toEqual([
-      expect.objectContaining({
-        label: 'Paused Nightly Job',
-        stage: LIVE_ACTIVITY_STAGE_QUEUED,
+    expect(startRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('never attaches aps.alert or fires push_to_start during active in_audit tasks across state/preferences/handoff/push events', async () => {
+    resetLiveActivityPushForTesting();
+    const sentPayloads: Array<{ token: string; aps: Record<string, any> }> = [];
+    const transport: LiveActivityTransport = {
+      sendApnsLiveActivity: vi.fn(async (token, _bundleId, payload) => {
+        sentPayloads.push({ token, aps: payload.aps as Record<string, any> });
       }),
+      relayLiveActivityPush: vi.fn(async (_url, token, _bundleId, payload) => {
+        sentPayloads.push({ token, aps: payload.aps as Record<string, any> });
+      }),
+    };
+    const env = {
+      DB: mockDb,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+      APNS_BUNDLE_ID: 'com.im.codes',
+    } as any;
+    const inAuditSnapshot = {
+      tasks: [
+        {
+          serverId: 'srv-mini',
+          taskId: 'tsk_audit_banner',
+          title: '审计中任务',
+          status: 'in_audit',
+          round: 1,
+          startedAt: 1_700_000_000_000,
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_010_000,
+          isTerminal: false,
+        },
+      ],
+      brains: [
+        { serverId: 'srv-mini', serverName: 'mini', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'cd', label: 'Brain', state: 'running', agentType: 'claude-code-sdk' },
+      ],
+      servers: [{ id: 'srv-mini', name: 'mini', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: 1_700_000_020_000,
+    };
+
+    // 1. With both update & push_to_start tokens, every event type sends silent update with NO aps.alert and NO event:'start'
+    const scenarios: Array<{ label: string; reason?: 'state' | 'preferences' | 'handoff'; pushEvent?: any }> = [
+      { label: 'state', reason: 'state' },
+      { label: 'task_complete', pushEvent: { userId: 'u-audit', serverId: 'srv-mini', type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE, title: 'Done', body: 'ok', attachAlert: true } },
+      { label: 'task_pair_done', pushEvent: { userId: 'u-audit', serverId: 'srv-mini', type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE, title: 'Pair Done', body: 'ok', attachAlert: true } },
+      { label: 'task_pair_audit', pushEvent: { userId: 'u-audit', serverId: 'srv-mini', type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT, title: 'In Audit', body: 'auditing', attachAlert: true } },
+    ];
+    for (let i = 0; i < scenarios.length; i += 1) {
+      const s = scenarios[i]!;
+      listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(inAuditSnapshot);
+      mockDb.query.mockResolvedValueOnce([
+        {
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-mini'],
+          push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'zh-CN',
+        },
+        {
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-mini'],
+          push_notification_types: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
+          token: VALID_TOKEN_160,
+          token_kind: 'push_to_start',
+          bundle_id: 'com.im.codes',
+          locale: 'zh-CN',
+        },
+      ]);
+      const res = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+        userId: `u-audit-${s.label}`,
+        nowMs: 1_700_000_030_000 + i * 10_000,
+        transport,
+        ...(s.reason ? { reason: s.reason } : {}),
+        ...(s.pushEvent ? { pushEvent: { ...s.pushEvent, userId: `u-audit-${s.label}` } } : {}),
+      });
+      expect(res).toEqual({ dispatched: 1, alertDelivered: false });
+    }
+    expect(sentPayloads.length).toBe(scenarios.length);
+    for (const p of sentPayloads) {
+      expect(p.token).toBe(VALID_TOKEN_64);
+      expect(p.aps.event).toBe('update');
+      expect(p.aps.alert).toBeUndefined();
+    }
+
+    // 2. With only push_to_start token during in_audit, nothing is dispatched (zero event:'start' dropdown banner)
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(inAuditSnapshot);
+    mockDb.query.mockResolvedValueOnce([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-mini'],
+        push_notification_types: null,
+        push_token_notification_type_lists: [LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES],
+        token: VALID_TOKEN_160,
+        token_kind: 'push_to_start',
+        bundle_id: 'com.im.codes',
+        locale: 'zh-CN',
+      },
     ]);
-    expect(startAps['content-state'].activeLabel).toBe('Finished Main Task');
-    expect(JSON.stringify(startAps.alert)).not.toContain('Paused Nightly Job');
-    expect(JSON.stringify(startAps.alert)).not.toContain('Paused Box');
+    const ptsOnlyAudit = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'u-audit-pts-only',
+      reason: 'state',
+      nowMs: 1_700_000_090_000,
+      transport,
+    });
+    expect(ptsOnlyAudit).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
+    expect(sentPayloads.length).toBe(scenarios.length);
   });
 });
