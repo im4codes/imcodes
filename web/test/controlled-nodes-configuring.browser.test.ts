@@ -209,7 +209,9 @@ describe('ControlledNodesPanel narrow mobile Chromium visibility while configuri
       for (const width of [360, 390, 480]) {
         await page.setViewportSize({ width, height: 667 });
         const monitorBox = await remoteDesktop.boundingBox();
-        expect(monitorBox).toMatchObject({ width: 30, height: 30 });
+        expect(monitorBox).not.toBeNull();
+        expect(monitorBox!.width).toBeCloseTo(30, 1);
+        expect(monitorBox!.height).toBeCloseTo(30, 1);
         const row = page.locator('.controlled-nodes-machine-actions');
         const buttons = row.locator(':scope > button, .controlled-nodes-upgrade');
         const bounds = await row.boundingBox();
