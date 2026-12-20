@@ -406,10 +406,16 @@ export class MaterializationCoordinator {
     }
   }
 
-  async materializeTarget(target: ContextTargetRef, trigger: ContextJobTrigger, now = Date.now()): Promise<MaterializationResult> {
-    if (!isMemoryDaemonEnabled()) return { replicationQueued: false, disabled: true };
+  async materializeTarget(
+    target: ContextTargetRef,
+    trigger: ContextJobTrigger,
+    now = Date.now(),
+    options?: { isCancelled?: () => boolean },
+  ): Promise<MaterializationResult> {
+    const isCancelled = options?.isCancelled;
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) return { replicationQueued: false, disabled: true };
     await this.releasePausedClaimedJobs(now);
-    if (!isMemoryDaemonEnabled()) return { replicationQueued: false, disabled: true };
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) return { replicationQueued: false, disabled: true };
     const memoryConfig = this.configForTarget(target);
     const jobType = target.kind === 'project' ? 'materialize_project' : 'materialize_session';
     // Run the whole job lifecycle (create → running → … → completed) on the
@@ -575,7 +581,7 @@ export class MaterializationCoordinator {
       };
     }
 
-    if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) return this.pauseClaimedMaterializationJob(job.id);
 
     // Persist a row in context_compression_runs so operators can query
     // model/token costs later. Best-effort — recording failures must never
@@ -807,7 +813,7 @@ export class MaterializationCoordinator {
     const replicationState = await client.run<ContextReplicationState | undefined>(
       'getReplicationState', [target.namespace],
     );
-    if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) return this.pauseClaimedMaterializationJob(job.id);
 
     // Atomic commit bundle: archive events + write summary (+ durable) + set
     // replication + delete staged + complete job + clear dirty in ONE SQLite
@@ -894,9 +900,20 @@ export class MaterializationCoordinator {
     }
     if (!isMemoryDaemonEnabled()) return [];
     const queued: ContextJobRecord[] = [];
-    for (const target of await client.run<ContextDirtyTarget[]>('listDirtyTargets', [undefined])) {
+    const pendingForceFlush = new Set(await client.run<string[]>('listPendingForceFlushTargets', []));
+    const dirtyTargets = await client.run<ContextDirtyTarget[]>('listDirtyTargets', [undefined]);
+    const liveDirtyKeys = new Set(dirtyTargets.map((entry) => serializeContextTarget(entry.target)));
+    for (const staleKey of pendingForceFlush) {
+      if (!liveDirtyKeys.has(staleKey)) {
+        await client.run('removePendingForceFlushTarget', [staleKey]).catch(() => {});
+      }
+    }
+    for (const target of dirtyTargets) {
       if (!isMemoryDaemonEnabled()) return queued;
-      const trigger = await this.selectTrigger(target, now);
+      const targetKey = serializeContextTarget(target.target);
+      const trigger = pendingForceFlush.has(targetKey)
+        ? 'manual'
+        : await this.selectTrigger(target, now);
       if (!trigger || !isMemoryDaemonEnabled()) continue;
       const jobType = target.target.kind === 'project' ? 'materialize_project' : 'materialize_session';
       queued.push(await client.run<ContextJobRecord>('enqueueContextJob', [target.target, jobType, trigger, now]));
@@ -1007,12 +1024,13 @@ export class MaterializationCoordinator {
     stagedTokenUpperBound: number,
     latestSummaryUpdatedAt: number | undefined,
   ): ContextJobTrigger | undefined {
-    // Rate limit: a fresh recent summary suppresses re-fire within minIntervalMs.
-    if (latestSummaryUpdatedAt !== undefined && now - latestSummaryUpdatedAt < thresholds.minIntervalMs) return undefined;
     const tokenSum = stagedTokenUpperBound;
-    // Force-fire bypasses the event-count floor: this is a memory-safety valve
-    // for runaway single/few-event batches with very large tool outputs.
+    // Force-fire bypasses BOTH minIntervalMs and minEventCount: this is a
+    // memory-safety valve for runaway single/few-event batches with very large
+    // tool outputs.
     if (tokenSum >= thresholds.maxBatchTokens) return 'threshold';
+    // Rate limit: a fresh recent summary suppresses routine re-fire within minIntervalMs.
+    if (latestSummaryUpdatedAt !== undefined && now - latestSummaryUpdatedAt < thresholds.minIntervalMs) return undefined;
     if (thresholds.eventCount !== undefined && dirtyTarget.eventCount >= thresholds.eventCount) return 'threshold';
     // Retry/recovery batches may be small (for example one assistant turn that
     // failed while the compressor was down). Once they are old enough, do not
@@ -1041,15 +1059,25 @@ export class MaterializationCoordinator {
     );
   }
 
-  async canMaterializeTarget(target: ContextTargetRef, now = Date.now()): Promise<boolean> {
-    return !(await this.isRateLimited(target, now));
+  async canMaterializeTarget(
+    target: ContextTargetRef,
+    now = Date.now(),
+    options?: { allowSafetyValve?: boolean },
+  ): Promise<boolean> {
+    if (!(await this.isRateLimited(target, now))) return true;
+    if (!options?.allowSafetyValve) return false;
+    const thresholds = this.thresholdsForTarget(target);
+    const stagedTokenUpperBound = await getContextStoreClient().run<number>('estimateStagedTokenUpperBound', [target]);
+    return stagedTokenUpperBound >= thresholds.maxBatchTokens;
   }
 
   /**
    * Gate per-turn `session.state = 'idle'` materialization behind an event or
    * token floor plus cooldown since the last `recent_summary`, preventing tiny
-   * 1–3 event summaries every turn. Explicit close/archive/shutdown flushes
-   * bypass this helper so short sessions never lose final context.
+   * 1–3 event summaries every turn. Uses char upper bound as a cheap pre-screen,
+   * then confirms via `countStagedTokens` so padded short text never triggers.
+   * Explicit close/archive/shutdown flushes bypass this helper so short sessions
+   * never lose final context.
    */
   async canMaterializeIdleTarget(target: ContextTargetRef, now = Date.now()): Promise<boolean> {
     if (!isMemoryDaemonEnabled()) return false;
@@ -1066,7 +1094,9 @@ export class MaterializationCoordinator {
     if (!dirty) return false;
     if (dirty.eventCount >= thresholds.minEventCount) return true;
     const stagedTokenUpperBound = await client.run<number>('estimateStagedTokenUpperBound', [target]);
-    return stagedTokenUpperBound >= thresholds.idleMinTokens;
+    if (stagedTokenUpperBound < thresholds.idleMinTokens) return false;
+    const actualTokens = await client.run<number>('countStagedTokens', [target]);
+    return actualTokens >= thresholds.idleMinTokens;
   }
 
   private async isRateLimited(target: ContextTargetRef, now: number): Promise<boolean> {

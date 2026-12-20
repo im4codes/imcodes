@@ -5,8 +5,11 @@ import logger from '../util/logger.js';
  * Archive stale local memories and log the result.
  * Called on daemon startup and can be invoked manually.
  */
-export async function pruneLocalMemory(now?: number): Promise<{ archived: number }> {
-  const result = await getContextStoreClient().run<{ archived: number }>('pruneLocalMemory', [now]);
+export async function pruneLocalMemory(
+  now?: number,
+  options?: { protectNewestRecentSummaries?: number },
+): Promise<{ archived: number }> {
+  const result = await getContextStoreClient().run<{ archived: number }>('pruneLocalMemory', [now, options]);
   if (result.archived > 0) {
     logger.info({ archived: result.archived }, 'memory-pruning: archived stale local memories');
   }

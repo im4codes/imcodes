@@ -106,6 +106,15 @@ export async function closeSingleSession(record: SessionRecord, hooks: CloseSing
   }
 
   if (failures.length === 0) {
+    // Best-effort flush AFTER runtime/watchers stop emitting events and BEFORE
+    // persistSuccess removes the session record so short 1–4 event main and
+    // sub-sessions always hand off their final summary.
+    try {
+      const { flushActiveSessionContextForClose } = await import('../context/live-context-ingestion.js');
+      await flushActiveSessionContextForClose(record.name);
+    } catch {
+      // Never block session close if context flush fails or is unavailable.
+    }
     await recordStageFailure(failures, record, 'persist', () => hooks.persistSuccess(record));
     if (failures.length === 0) {
       await recordStageFailure(failures, record, 'events', () => hooks.emitSuccess(record));

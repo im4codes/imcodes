@@ -5,7 +5,6 @@ import type {
   ProcessedContextReplicationBody,
   ReplicableProcessedContextClass,
 } from '../../shared/context-types.js';
-import { parseNamespaceKey } from '../../shared/memory-namespace.js';
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { getContextModelConfig } from './context-model-config.js';
 import logger from '../util/logger.js';
@@ -54,6 +53,43 @@ export interface ProcessedContextReplicationResult {
 
 type ReplicableProcessedProjection = Omit<ProcessedContextProjection, 'class'> & { class: ReplicableProcessedContextClass };
 
+function resolveConfirmedAckIds(
+  ack: ReplicationAck,
+  uploadedIds: readonly string[],
+  retiredSet: ReadonlySet<string>,
+): { acceptedIds: string[]; incomplete: boolean; invalid: boolean } {
+  if (!ack || typeof ack !== 'object' || ack.ok !== true) {
+    return { acceptedIds: [], incomplete: true, invalid: true };
+  }
+  const uploadedSet = new Set(uploadedIds);
+  if (Array.isArray(ack.acceptedIds)) {
+    const dedup = new Set<string>();
+    for (const id of ack.acceptedIds) {
+      if (typeof id === 'string' && id.trim().length > 0 && uploadedSet.has(id) && !retiredSet.has(id)) {
+        dedup.add(id);
+      }
+    }
+    const acceptedIds = Array.from(dedup);
+    const expectedCount = uploadedIds.filter((id) => !retiredSet.has(id)).length;
+    return {
+      acceptedIds,
+      incomplete: acceptedIds.length < expectedCount,
+      invalid: false,
+    };
+  }
+  // Legacy servers without `acceptedIds`: infer whole-batch confirmation ONLY
+  // when `ok === true` and `projectionCount` matches the exact non-retired count.
+  const expectedIds = uploadedIds.filter((id) => !retiredSet.has(id));
+  if (
+    typeof ack.projectionCount === 'number'
+    && Number.isInteger(ack.projectionCount)
+    && ack.projectionCount === expectedIds.length
+  ) {
+    return { acceptedIds: expectedIds, incomplete: false, invalid: false };
+  }
+  return { acceptedIds: [], incomplete: true, invalid: false };
+}
+
 export async function replicatePendingProcessedContext(
   credentials: ProcessedContextReplicationCredentials,
   namespaces?: ContextNamespace[],
@@ -63,8 +99,8 @@ export async function replicatePendingProcessedContext(
   const config = getContextModelConfig();
   const personalSyncEnabled = config.enablePersonalMemorySync === true;
   const client = getContextStoreClient();
-  const updateReplState = (namespace: ContextNamespace, replState: Omit<ContextReplicationState, 'namespace'>) =>
-    client.run<ContextReplicationState>('setReplicationState', [namespace, replState]);
+  const recordReplError = (namespace: ContextNamespace, error: string) =>
+    client.run<ContextReplicationState>('setReplicationError', [namespace, error]);
   const states = await resolveStates(namespaces);
   if (states.length > 0) {
     logger.info({ personalSyncEnabled, stateCount: states.length }, 'Replication poller: found pending states');
@@ -88,11 +124,7 @@ export async function replicatePendingProcessedContext(
     }
     if (projections.length === 0) {
       if (state.lastError !== 'pending_projection_missing_locally') {
-        await updateReplState(state.namespace, {
-          pendingProjectionIds: state.pendingProjectionIds,
-          lastReplicatedAt: state.lastReplicatedAt,
-          lastError: 'pending_projection_missing_locally',
-        });
+        await recordReplError(state.namespace, 'pending_projection_missing_locally');
       }
       failures.push({ namespace: state.namespace, error: 'pending_projection_missing_locally' });
       continue;
@@ -134,31 +166,39 @@ export async function replicatePendingProcessedContext(
         await client.run<number>('retireProcessedProjectionsByIds', [retiredIds]);
       }
       const retiredSet = new Set(retiredIds);
-      const batchAcceptedIds = Array.isArray(ack.acceptedIds)
-        ? ack.acceptedIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-        : (ack.projectionCount ?? outboundProjections.length) > 0
-          ? outboundProjections.filter((projection) => !retiredSet.has(projection.id)).map((projection) => projection.id)
-          : [];
+      const uploadedIds = outboundProjections.map((projection) => projection.id);
+      const resolvedAck = resolveConfirmedAckIds(ack, uploadedIds, retiredSet);
+      if (resolvedAck.invalid) {
+        const invalidError = 'invalid_replication_ack';
+        await recordReplError(state.namespace, invalidError);
+        failures.push({ namespace: state.namespace, error: invalidError });
+        continue;
+      }
+      const batchAcceptedIds = resolvedAck.acceptedIds;
       acceptedIds.push(...batchAcceptedIds);
-      replicatedNamespaces += 1;
-      replicatedProjections += batchAcceptedIds.length;
+      if (batchAcceptedIds.length > 0 || retiredIds.length > 0) {
+        replicatedNamespaces += 1;
+        replicatedProjections += batchAcceptedIds.length;
+      }
       const ackedSnapshots = batchAcceptedIds
-        .filter((id) => !retiredSet.has(id))
         .map((id) => uploadedSnapshots.get(id))
         .filter((snap): snap is { id: string; updatedAt: number; contentHash: string } => !!snap);
-      await client.run<ContextReplicationState>('acknowledgeReplicatedProjections', [
-        state.namespace,
-        ackedSnapshots,
-        Date.now(),
-      ]);
+      if (ackedSnapshots.length > 0) {
+        await client.run<ContextReplicationState>('acknowledgeReplicatedProjections', [
+          state.namespace,
+          ackedSnapshots,
+          Date.now(),
+        ]);
+      }
+      if (resolvedAck.incomplete) {
+        const incompleteError = 'incomplete_replication_ack';
+        await recordReplError(state.namespace, incompleteError);
+        failures.push({ namespace: state.namespace, error: incompleteError });
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (state.lastError !== message) {
-        await updateReplState(state.namespace, {
-          pendingProjectionIds: state.pendingProjectionIds,
-          lastReplicatedAt: state.lastReplicatedAt,
-          lastError: message,
-        });
+        await recordReplError(state.namespace, message);
       }
       failures.push({ namespace: state.namespace, error: message });
     }
@@ -180,16 +220,7 @@ export async function replicatePendingProcessedContext(
  */
 export async function requeueAllForReplication(): Promise<number> {
   const client = getContextStoreClient();
-  const allProjections = await client.run<Map<string, string[]>>('listAllProcessedProjectionsByNamespace', []);
-  let requeued = 0;
-  for (const [namespaceKey, ids] of allProjections) {
-    if (ids.length === 0) continue;
-    const namespace = parseNamespaceKey(namespaceKey);
-    const existing = await client.run<ContextReplicationState | undefined>('getReplicationState', [namespace]);
-    const next = { pendingProjectionIds: ids, lastReplicatedAt: existing?.lastReplicatedAt, lastError: undefined };
-    await client.run<ContextReplicationState>('setReplicationState', [namespace, next]);
-    requeued += ids.length;
-  }
+  const requeued = await client.run<number>('requeueAllProjectionsForReplication', []);
   logger.info({ requeued }, 'Re-queued all projections for replication');
   return requeued;
 }
@@ -291,7 +322,16 @@ async function postProcessedContext(
     const text = await response.text().catch(() => '');
     throw new Error(`processed_remote_replication_failed:${response.status}:${text}`);
   }
-  const ack = await response.json().catch(() => ({})) as ReplicationAck;
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    throw new Error('invalid_replication_ack_json');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('invalid_replication_ack_json');
+  }
+  const ack = parsed as ReplicationAck;
   if (typeof ack.projectionCount === 'number' && ack.projectionCount !== sentCount) {
     logger.warn({ sentCount, ackCount: ack.projectionCount, scope: body.namespace.scope, projectId: body.namespace.projectId },
       'Replication ACK count mismatch — server accepted fewer projections than sent');
@@ -322,12 +362,8 @@ export async function replicateProcessedProjectionDirect(
     ? ack.retiredIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
     : [];
   const retiredSet = new Set(retiredIds);
-  const acceptedIds = Array.isArray(ack.acceptedIds)
-    ? ack.acceptedIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-    : (ack.projectionCount ?? 1) > 0 && !retiredSet.has(sanitized.id)
-      ? [sanitized.id]
-      : [];
-  return { acceptedIds, retiredIds };
+  const resolved = resolveConfirmedAckIds(ack, [sanitized.id], retiredSet);
+  return { acceptedIds: resolved.acceptedIds, retiredIds };
 }
 
 /**
@@ -359,7 +395,16 @@ export async function replicateSupersedeProjectionDirect(
     const text = await response.text().catch(() => '');
     throw new Error(`atomic_supersede_failed:${response.status}:${text}`);
   }
-  const ack = await response.json().catch(() => ({})) as ReplicationAck;
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    throw new Error('invalid_replication_ack_json');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('invalid_replication_ack_json');
+  }
+  const ack = parsed as ReplicationAck;
   const acceptedIds = Array.isArray(ack.acceptedIds) ? ack.acceptedIds : [];
   const retiredIds = Array.isArray(ack.retiredIds) ? ack.retiredIds : [];
   if (!acceptedIds.includes(sanitized.id) || !retiredIds.includes(input.supersedeTargetId)) {

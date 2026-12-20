@@ -251,35 +251,107 @@ export class LiveContextIngestion {
   /**
    * Flush a single closing/archiving session target immediately, bypassing the
    * per-turn idle event/token floor and cooldown so short sessions preserve
-   * their final summary.
+   * their final summary. Drains queued sessionWork and retry buffers first, and
+   * persists the target key into `pending_force_flush_targets_json` so any
+   * timeout/in-flight claim recovers automatically.
    */
-  async flushSessionTargetForClose(sessionName: string, now = Date.now()): Promise<boolean> {
+  async flushSessionTargetForClose(sessionName: string, now = Date.now(), budgetMs = 3_000): Promise<boolean> {
     if (!isMemoryDaemonEnabled()) return false;
+    const deadline = Date.now() + Math.max(0, budgetMs);
     const session = this.sessionLookup(sessionName);
     if (!session) return false;
+    const pendingWork = this.sessionWork.get(sessionName);
+    if (pendingWork) {
+      const workRemaining = Math.max(0, deadline - Date.now());
+      let workTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        pendingWork.catch(() => {}),
+        new Promise<void>((resolve) => {
+          workTimer = setTimeout(resolve, workRemaining);
+          workTimer.unref?.();
+        }),
+      ]).finally(() => { if (workTimer) clearTimeout(workTimer); });
+    }
+    if (this.retryBuffer.has(sessionName)) {
+      await this.flushRetryBuffer(sessionName, { forceDue: true }).catch(() => {});
+    }
     const bootstrap = await this.getBootstrap(session, { scheduleMarkdownIngest: false });
     const target = toSessionTarget(session.name, bootstrap);
     if (!await this.hasDirtyTarget(target)) return false;
-    const result = await this.coordinator.materializeTarget(target, 'manual', now);
-    return Boolean(result.summaryProjection);
+    const client = getContextStoreClient();
+    const targetKey = serializeContextTarget(target);
+    await client.run('addPendingForceFlushTargets', [[targetKey]]).catch(() => {});
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const remainingMs = Math.max(0, deadline - Date.now());
+    const run = this.coordinator
+      .materializeTarget(target, 'manual', now, { isCancelled: () => cancelled })
+      .then((res) => ({ kind: 'done' as const, res }))
+      .catch(() => ({ kind: 'err' as const }));
+    const outcome = remainingMs > 0
+      ? await Promise.race([
+          run,
+          new Promise<{ kind: 'timeout' }>((resolve) => {
+            timer = setTimeout(() => {
+              cancelled = true;
+              resolve({ kind: 'timeout' });
+            }, remainingMs);
+            timer.unref?.();
+          }),
+        ]).finally(() => { if (timer) clearTimeout(timer); })
+      : { kind: 'timeout' as const };
+    if (outcome.kind === 'done') {
+      if (!await this.hasDirtyTarget(target)) {
+        await client.run('removePendingForceFlushTarget', [targetKey]).catch(() => {});
+      }
+      return Boolean(outcome.res.summaryProjection);
+    }
+    return false;
   }
 
   /**
-   * Bounded shutdown flush: materializes dirty targets bypassing per-turn idle
-   * gating so short sessions do not lose final context on daemon restart.
+   * Bounded shutdown flush: FIRST durably persists all dirty target keys so
+   * even if the first target is slow and consumes the budget, subsequent short
+   * sessions are recovered on the next restart bypassing ordinary idle floors.
+   * Each in-flight target is bounded by remaining budget and cancelled on timeout.
    */
   async flushDirtyTargetsForShutdown(now = Date.now(), budgetMs = 3_000): Promise<number> {
     if (!isMemoryDaemonEnabled()) return 0;
     const deadline = Date.now() + Math.max(0, budgetMs);
     const dirtyTargets = await this.coordinator.listDirtyTargets();
+    if (dirtyTargets.length === 0) return 0;
+    const client = getContextStoreClient();
+    await client.run(
+      'addPendingForceFlushTargets',
+      [dirtyTargets.map((entry) => serializeContextTarget(entry.target))],
+    ).catch(() => {});
     let flushed = 0;
     for (const entry of dirtyTargets) {
-      if (!isMemoryDaemonEnabled() || Date.now() >= deadline) break;
-      try {
-        const result = await this.coordinator.materializeTarget(entry.target, 'manual', now);
-        if (result.summaryProjection) flushed += 1;
-      } catch {
-        // Best-effort during shutdown; staged events stay intact on failure.
+      const remainingMs = deadline - Date.now();
+      if (!isMemoryDaemonEnabled() || remainingMs <= 0) break;
+      const targetKey = serializeContextTarget(entry.target);
+      let cancelled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const run = this.coordinator
+        .materializeTarget(entry.target, 'manual', now, { isCancelled: () => cancelled })
+        .then((res) => ({ kind: 'done' as const, res }))
+        .catch(() => ({ kind: 'err' as const }));
+      const outcome = await Promise.race([
+        run,
+        new Promise<{ kind: 'timeout' }>((resolve) => {
+          timer = setTimeout(() => {
+            cancelled = true;
+            resolve({ kind: 'timeout' });
+          }, remainingMs);
+          timer.unref?.();
+        }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
+      if (outcome.kind === 'timeout') break;
+      if (outcome.kind === 'done') {
+        if (!await this.hasDirtyTarget(entry.target)) {
+          await client.run('removePendingForceFlushTarget', [targetKey]).catch(() => {});
+        }
+        if (outcome.res.summaryProjection) flushed += 1;
       }
     }
     return flushed;
@@ -431,7 +503,7 @@ export class LiveContextIngestion {
     if (result.trigger === 'threshold'
       && isLiveContextMaterializationAdmissionOpen()
       && isMemoryDaemonEnabled()
-      && await this.coordinator.canMaterializeTarget(action.prepared.target, action.prepared.event.ts)
+      && await this.coordinator.canMaterializeTarget(action.prepared.target, action.prepared.event.ts, { allowSafetyValve: true })
       && isMemoryDaemonEnabled()) {
       await this.coordinator.materializeTarget(action.prepared.target, 'threshold', action.prepared.event.ts);
     }

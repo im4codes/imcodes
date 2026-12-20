@@ -115,7 +115,10 @@ import { setRepoExecFile } from '../repo/repo-exec.js';
 import { useProcessTreeExecFile } from '../util/kill-process-tree.js';
 import { resolveTransportContextBootstrap } from '../agent/runtime-context-bootstrap.js';
 import { pruneLocalMemory, pruneStaleLocalRecentSummaries } from '../context/memory-pruning.js';
-import { RECENT_SUMMARY_LOCAL_PRUNE_INTERVAL_MS } from '../../shared/memory-summary-policy.js';
+import {
+  RECENT_SUMMARY_LOCAL_PROTECT_NEWEST,
+  RECENT_SUMMARY_LOCAL_PRUNE_INTERVAL_MS,
+} from '../../shared/memory-summary-policy.js';
 import { backfillProjectionEmbeddings } from '../context/projection-embedding-maintenance.js';
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { setArchiveBackfillSchedulingEnabled } from '../store/archive-backfill-scheduling.js';
@@ -1098,7 +1101,7 @@ export async function startup(): Promise<DaemonContext> {
     await yieldToDaemonEventLoop();
     // `pruneLocalMemory` already routes through the worker (in-process fallback
     // when cold), so call it directly — no second client hop needed.
-    await pruneLocalMemory();
+    await pruneLocalMemory(undefined, { protectNewestRecentSummaries: RECENT_SUMMARY_LOCAL_PROTECT_NEWEST });
   };
 
   const runStartupEmbeddingBackfill = async (): Promise<void> => {

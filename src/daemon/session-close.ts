@@ -32,7 +32,6 @@ import {
   type SessionCloseResult,
 } from '../../shared/session-close.js';
 import { getActiveServerLink, notifySubSessionClosed, type ActiveServerLink, type SubSessionClosedNotice } from './active-server-link.js';
-import { flushActiveSessionContextForClose } from '../context/live-context-ingestion.js';
 
 const SUB_SESSION_PREFIX = 'deck_sub_';
 
@@ -70,9 +69,6 @@ export function closeSubSession(sessionName: string, options: CloseSubSessionOpt
   if (running) return running;
   const operation = (async (): Promise<CloseSubSessionOutcome> => {
     if (!getSession(sessionName)) return { ok: true, alreadyClosed: true, serverNotified: true };
-    // Best-effort flush of dirty context before stop removes the session record
-    // so short 1–4 turn sessions keep their final recent_summary.
-    await flushActiveSessionContextForClose(sessionName).catch(() => {});
     // stopSubSession reports the close by sending to the link it is given. Give it a recorder, so the notice is delivered (or kept for
     // replay) by the one place that knows whether the socket is up.
     let captured: SubSessionClosedNotice | undefined;

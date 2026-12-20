@@ -1327,6 +1327,16 @@ function upsertContextObservationForDb(database: DatabaseSyncInstance, input: Co
     | { id: string; source_event_ids_json: string; created_at: number; projection_id: string | null; state: string }
     | undefined;
   const mergedSourceIds = mergeSourceIds(parseJson<string[]>(prior?.source_event_ids_json, []), sourceEventIds);
+  // If an earlier observation with the same deterministic ID had its
+  // (fingerprint, text_hash) edited in place (e.g. manual summary edit), do
+  // not crash with UNIQUE constraint failed: context_observations.id.
+  let targetId = prior?.id ?? id;
+  if (!prior && !input.id) {
+    const idOccupied = database.prepare('SELECT 1 FROM context_observations WHERE id = ? LIMIT 1').get(targetId);
+    if (idOccupied) {
+      targetId = randomUUID();
+    }
+  }
   const state = (input.state === 'candidate' && (prior?.state === 'active' || prior?.state === 'promoted'))
     ? (prior.state as ObservationState)
     : (input.state ?? (prior?.state as ObservationState | undefined) ?? 'active');
@@ -1349,7 +1359,7 @@ function upsertContextObservationForDb(database: DatabaseSyncInstance, input: Co
       confidence = excluded.confidence,
       updated_at = excluded.updated_at
   `).run(
-    prior?.id ?? id,
+    targetId,
     input.namespaceId,
     input.scope,
     input.class,
@@ -1833,6 +1843,7 @@ function purgeMemoryNoiseProjectionsBatchForDb(
   if (badIds.length === 0) return { deleted: 0, done, nextCursor };
   const placeholders = badIds.map(() => '?').join(', ');
   database.prepare(`DELETE FROM context_processed_local WHERE id IN (${placeholders})`).run(...badIds);
+  rotateSummaryBucketsForProjectionIdsForDb(database, badIds);
   removeProjectionIdsFromReplicationState(database, badIds);
   return { deleted: badIds.length, done, nextCursor };
 }
@@ -4428,6 +4439,35 @@ function runImmediateWithBusyRetry<T>(
  *  crash mid-bundle leaves NO half-committed state (no duplicate projection,
  *  no lost/orphaned staged events). `compressWithSdk` runs BEFORE this, outside
  *  any transaction. */
+function rotateSummaryBucketsForProjectionIdsForDb(
+  database: DatabaseSyncInstance,
+  projectionIds: readonly string[],
+  now = Date.now(),
+): number {
+  const uniqueIds = Array.from(new Set(projectionIds.map((id) => id.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  const bucketRows = database
+    .prepare(`
+      SELECT source_server_id, target_key, bucket_index
+      FROM context_summary_buckets
+      WHERE projection_id IN (${placeholders})
+    `)
+    .all(...uniqueIds) as Array<{ source_server_id: string; target_key: string; bucket_index: number }>;
+  if (bucketRows.length === 0) return 0;
+  const rotateStmt = database.prepare(`
+    UPDATE context_summary_buckets
+    SET generation = generation + 1,
+        projection_id = ?,
+        updated_at = ?
+    WHERE source_server_id = ? AND target_key = ? AND bucket_index = ?
+  `);
+  for (const bucket of bucketRows) {
+    rotateStmt.run(randomUUID(), now, bucket.source_server_id, bucket.target_key, Number(bucket.bucket_index));
+  }
+  return bucketRows.length;
+}
+
 function resolveBucketProjectionInputForDb(
   database: DatabaseSyncInstance,
   summaryInput: WriteProcessedProjectionInput,
@@ -4448,15 +4488,28 @@ function resolveBucketProjectionInputForDb(
     projection_id: string;
     updated_at: number;
   } | undefined;
-  const projectionId = existing?.projection_id || randomUUID();
-  const generation = existing ? Number(existing.generation) : 0;
+  let projectionId = existing?.projection_id || randomUUID();
+  let generation = existing ? Number(existing.generation) : 0;
   const priorRow = database.prepare(
-    'SELECT updated_at FROM context_processed_local WHERE id = ?',
-  ).get(projectionId) as { updated_at: number } | undefined;
+    'SELECT status, content_json, updated_at FROM context_processed_local WHERE id = ?',
+  ).get(projectionId) as { status: string | null; content_json: string; updated_at: number } | undefined;
+  // Never reuse a retired/archived bucket row or overwrite a user-edited
+  // summary; rotate to a fresh UUID and increment generation instead.
+  let rotated = false;
+  if (priorRow) {
+    const priorContent = parseJson<Record<string, unknown>>(priorRow.content_json, {});
+    const isInactive = (priorRow.status ?? 'active') !== 'active';
+    const isManuallyEdited = priorContent.manuallyEdited === true;
+    if (isInactive || isManuallyEdited) {
+      projectionId = randomUUID();
+      generation += 1;
+      rotated = true;
+    }
+  }
   const baseUpdatedAt = summaryInput.updatedAt ?? Date.now();
   const priorUpdatedAt = Math.max(
     existing ? Number(existing.updated_at) : -Infinity,
-    priorRow ? Number(priorRow.updated_at) : -Infinity,
+    !rotated && priorRow ? Number(priorRow.updated_at) : -Infinity,
   );
   const monotonicUpdatedAt = Number.isFinite(priorUpdatedAt)
     ? Math.max(baseUpdatedAt, priorUpdatedAt + 1)
@@ -4507,6 +4560,52 @@ export function getSummaryBucket(
   };
 }
 
+function reconcileDirtyTargetAfterDeleteForDb(database: DatabaseSyncInstance, target: ContextTargetRef): void {
+  const targetKey = serializeContextTarget(target);
+  const stats = database.prepare(`
+    SELECT COUNT(*) AS cnt, MIN(created_at) AS oldest, MAX(created_at) AS newest
+    FROM context_staged_events
+    WHERE target_key = ?
+  `).get(targetKey) as { cnt?: number; oldest?: number | null; newest?: number | null } | undefined;
+  const count = Number(stats?.cnt ?? 0);
+  if (count <= 0) {
+    database.prepare('DELETE FROM context_dirty_targets WHERE target_key = ?').run(targetKey);
+    return;
+  }
+  const namespaceKey = serializeContextNamespace(target.namespace);
+  const namespaceColumns = namespaceFilterColumnValues(target.namespace);
+  const oldest = Number(stats?.oldest ?? 0);
+  const newest = Number(stats?.newest ?? oldest);
+  database.prepare(`
+    INSERT INTO context_dirty_targets (
+      target_key, namespace_key, scope, enterprise_id, workspace_id, user_id, project_id,
+      target_kind, session_name, event_count, oldest_event_at, newest_event_at, last_trigger, pending_job_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+    ON CONFLICT(target_key) DO UPDATE SET
+      namespace_key = excluded.namespace_key,
+      scope = excluded.scope,
+      enterprise_id = excluded.enterprise_id,
+      workspace_id = excluded.workspace_id,
+      user_id = excluded.user_id,
+      project_id = excluded.project_id,
+      target_kind = excluded.target_kind,
+      session_name = excluded.session_name,
+      event_count = excluded.event_count,
+      oldest_event_at = excluded.oldest_event_at,
+      newest_event_at = excluded.newest_event_at,
+      pending_job_id = NULL
+  `).run(
+    targetKey,
+    namespaceKey,
+    ...namespaceColumns,
+    target.kind,
+    target.sessionName ?? null,
+    count,
+    oldest,
+    newest,
+  );
+}
+
 export function commitMaterialization(input: MaterializationCommitInput): MaterializationCommitResult {
   assertMemoryDaemonEnabled();
   const database = ensureDb();
@@ -4527,19 +4626,37 @@ export function commitMaterialization(input: MaterializationCommitInput): Materi
       `).run(b.sourceServerId, b.targetKey, b.bucketIndex, b.generation, b.projectionId, b.updatedAt);
     }
     const durable = input.durableProjection ? writeProcessedProjectionForDb(database, input.durableProjection) : undefined;
+    // Read LIVE replication state inside the transaction so concurrent ACK,
+    // requeue, or sibling commits are never overwritten by a stale pre-SDK
+    // snapshot.
+    const nsKey = serializeContextNamespace(input.replication.namespace);
+    const liveRepl = database.prepare(
+      'SELECT pending_projection_ids_json, last_replicated_at, last_error FROM context_replication_state WHERE namespace_key = ?',
+    ).get(nsKey) as {
+      pending_projection_ids_json: string;
+      last_replicated_at: number | null;
+      last_error: string | null;
+    } | undefined;
+    const livePending = liveRepl
+      ? parseJson<string[]>(liveRepl.pending_projection_ids_json, [])
+      : input.replication.priorPendingProjectionIds;
     const pendingProjectionIds = Array.from(new Set([
-      ...input.replication.priorPendingProjectionIds,
+      ...livePending,
       summary.id,
       ...(durable ? [durable.id] : []),
     ]));
     setReplicationStateForDb(database, input.replication.namespace, {
       pendingProjectionIds,
-      lastReplicatedAt: input.replication.lastReplicatedAt,
-      lastError: input.replication.lastError,
+      lastReplicatedAt: liveRepl && typeof liveRepl.last_replicated_at === 'number'
+        ? liveRepl.last_replicated_at
+        : input.replication.lastReplicatedAt,
+      lastError: liveRepl
+        ? (typeof liveRepl.last_error === 'string' ? liveRepl.last_error : undefined)
+        : input.replication.lastError,
     });
     deleteStagedEventsByIdsForDb(database, input.deleteStagedEventIds);
     updateContextJobForDb(database, input.completeJobId, 'completed', { now: input.completedAt });
-    clearDirtyTargetForDb(database, input.clearDirty);
+    reconcileDirtyTargetAfterDeleteForDb(database, input.clearDirty);
     return { summaryProjection: summary, durableProjection: durable };
   });
 }
@@ -4564,7 +4681,7 @@ export function abandonMaterializationBatch(input: MaterializationAbandonInput):
       now: input.completedAt,
       ...(input.completionError ? { error: input.completionError } : {}),
     });
-    clearDirtyTargetForDb(database, input.clearDirty);
+    reconcileDirtyTargetAfterDeleteForDb(database, input.clearDirty);
     return { abandoned: true };
   });
 }
@@ -5154,25 +5271,7 @@ export function retireProcessedProjectionsByIds(projectionIds: readonly string[]
     // Rotate any active rolling-window bucket pointing at a retired projection
     // ID so the next turn mints a fresh UUID instead of looping against a
     // server tombstone.
-    const bucketRows = database
-      .prepare(`
-        SELECT source_server_id, target_key, bucket_index
-        FROM context_summary_buckets
-        WHERE projection_id IN (${placeholders})
-      `)
-      .all(...uniqueIds) as Array<{ source_server_id: string; target_key: string; bucket_index: number }>;
-    if (bucketRows.length > 0) {
-      const rotateStmt = database.prepare(`
-        UPDATE context_summary_buckets
-        SET generation = generation + 1,
-            projection_id = ?,
-            updated_at = ?
-        WHERE source_server_id = ? AND target_key = ? AND bucket_index = ?
-      `);
-      for (const bucket of bucketRows) {
-        rotateStmt.run(randomUUID(), now, bucket.source_server_id, bucket.target_key, Number(bucket.bucket_index));
-      }
-    }
+    rotateSummaryBucketsForProjectionIdsForDb(database, uniqueIds, now);
     const deleted = database.prepare(`DELETE FROM context_processed_local WHERE id IN (${placeholders})`).run(...uniqueIds) as { changes?: number };
     removeProjectionIdsFromReplicationState(database, uniqueIds);
     return deleted.changes ?? 0;
@@ -6573,6 +6672,125 @@ export function setReplicationState(namespace: ContextNamespace, state: Omit<Con
   return setReplicationStateForDb(database, namespace, state);
 }
 
+/**
+ * Update only `last_error` for a namespace without overwriting live
+ * `pending_projection_ids_json` or `last_replicated_at`.
+ */
+export function setReplicationError(
+  namespace: ContextNamespace,
+  lastError: string | undefined,
+): ContextReplicationState {
+  const database = ensureDb();
+  const namespaceKey = serializeContextNamespace(namespace);
+  return runImmediateWithBusyRetry(database, 'setReplicationError', () => {
+    const existing = database.prepare(
+      'SELECT pending_projection_ids_json, last_replicated_at, last_error FROM context_replication_state WHERE namespace_key = ?',
+    ).get(namespaceKey) as {
+      pending_projection_ids_json: string;
+      last_replicated_at: number | null;
+      last_error: string | null;
+    } | undefined;
+    const pendingProjectionIds = existing ? parseJson<string[]>(existing.pending_projection_ids_json, []) : [];
+    const lastReplicatedAt = existing && typeof existing.last_replicated_at === 'number'
+      ? existing.last_replicated_at
+      : undefined;
+    const nextError = typeof lastError === 'string' && lastError.length > 0 ? lastError : undefined;
+    if (existing && (existing.last_error ?? undefined) === nextError) {
+      return { namespace, pendingProjectionIds, lastReplicatedAt, lastError: nextError };
+    }
+    database.prepare(`
+      INSERT INTO context_replication_state (namespace_key, pending_projection_ids_json, last_replicated_at, last_error)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(namespace_key) DO UPDATE SET
+        last_error = excluded.last_error
+    `).run(namespaceKey, JSON.stringify(pendingProjectionIds), lastReplicatedAt ?? null, nextError ?? null);
+    return { namespace, pendingProjectionIds, lastReplicatedAt, lastError: nextError };
+  });
+}
+
+/**
+ * Atomically merge all active non-noise replicable projections into each
+ * namespace's live `pending_projection_ids_json` without dropping any
+ * concurrently added pending IDs.
+ */
+export function requeueAllProjectionsForReplication(): number {
+  const database = ensureDb();
+  return runImmediateWithBusyRetry(database, 'requeueAllProjectionsForReplication', () => {
+    const rows = database.prepare(`
+      SELECT namespace_key, id
+      FROM context_processed_local
+      WHERE COALESCE(status, 'active') = 'active'
+        AND COALESCE(is_noise, 0) = 0
+        AND class IN ('recent_summary', 'durable_memory_candidate')
+    `).all() as Array<{ namespace_key: string; id: string }>;
+    const byNamespace = new Map<string, string[]>();
+    for (const row of rows) {
+      const list = byNamespace.get(row.namespace_key) ?? [];
+      list.push(row.id);
+      byNamespace.set(row.namespace_key, list);
+    }
+    let requeued = 0;
+    for (const [namespaceKey, ids] of byNamespace) {
+      if (ids.length === 0) continue;
+      const existing = database.prepare(
+        'SELECT pending_projection_ids_json, last_replicated_at FROM context_replication_state WHERE namespace_key = ?',
+      ).get(namespaceKey) as {
+        pending_projection_ids_json: string;
+        last_replicated_at: number | null;
+      } | undefined;
+      const livePending = existing ? parseJson<string[]>(existing.pending_projection_ids_json, []) : [];
+      const merged = Array.from(new Set([...livePending, ...ids]));
+      const lastReplicatedAt = existing && typeof existing.last_replicated_at === 'number'
+        ? existing.last_replicated_at
+        : null;
+      database.prepare(`
+        INSERT INTO context_replication_state (namespace_key, pending_projection_ids_json, last_replicated_at, last_error)
+        VALUES (?, ?, ?, NULL)
+        ON CONFLICT(namespace_key) DO UPDATE SET
+          pending_projection_ids_json = excluded.pending_projection_ids_json,
+          last_error = NULL
+      `).run(namespaceKey, JSON.stringify(merged), lastReplicatedAt);
+      requeued += ids.length;
+    }
+    return requeued;
+  });
+}
+
+const PENDING_FORCE_FLUSH_TARGETS_META_KEY = 'pending_force_flush_targets_json';
+
+export function addPendingForceFlushTargets(targetKeys: readonly string[]): string[] {
+  const uniqueIncoming = Array.from(new Set(targetKeys.map((k) => k.trim()).filter(Boolean)));
+  if (uniqueIncoming.length === 0) return listPendingForceFlushTargets();
+  const database = ensureDb();
+  return runImmediateWithBusyRetry(database, 'addPendingForceFlushTargets', () => {
+    const raw = internalGetContextMeta(database, PENDING_FORCE_FLUSH_TARGETS_META_KEY);
+    const current = parseJson<string[]>(raw, []).filter((k): k is string => typeof k === 'string' && k.length > 0);
+    const merged = Array.from(new Set([...current, ...uniqueIncoming]));
+    internalSetContextMeta(database, PENDING_FORCE_FLUSH_TARGETS_META_KEY, JSON.stringify(merged));
+    return merged;
+  });
+}
+
+export function removePendingForceFlushTarget(targetKey: string): string[] {
+  const trimmed = targetKey.trim();
+  const database = ensureDb();
+  return runImmediateWithBusyRetry(database, 'removePendingForceFlushTarget', () => {
+    const raw = internalGetContextMeta(database, PENDING_FORCE_FLUSH_TARGETS_META_KEY);
+    const current = parseJson<string[]>(raw, []).filter((k): k is string => typeof k === 'string' && k.length > 0);
+    const next = current.filter((k) => k !== trimmed);
+    if (next.length !== current.length) {
+      internalSetContextMeta(database, PENDING_FORCE_FLUSH_TARGETS_META_KEY, JSON.stringify(next));
+    }
+    return next;
+  });
+}
+
+export function listPendingForceFlushTargets(): string[] {
+  const database = ensureDb();
+  const raw = internalGetContextMeta(database, PENDING_FORCE_FLUSH_TARGETS_META_KEY);
+  return parseJson<string[]>(raw, []).filter((k): k is string => typeof k === 'string' && k.length > 0);
+}
+
 export interface ReplicatedProjectionAckSnapshot {
   id: string;
   updatedAt: number;
@@ -6584,6 +6802,8 @@ export interface ReplicatedProjectionAckSnapshot {
  * ONLY when each ID's current local `(updated_at, content_hash)` still matches
  * the uploaded snapshot. If a newer revision landed locally while the upload
  * was in flight, the ID stays in `pendingProjectionIds` for the next sync.
+ * Legacy rows with NULL or empty `content_hash` compute their live hash from
+ * `summary` and `content_json` inside the transaction.
  */
 export function acknowledgeReplicatedProjections(
   namespace: ContextNamespace,
@@ -6611,18 +6831,27 @@ export function acknowledgeReplicatedProjections(
     if (ackedById.size > 0) {
       const uniqueIds = Array.from(ackedById.keys());
       const chunkSize = 500;
-      const liveById = new Map<string, { updated_at: number; content_hash: string | null; is_noise: number; status: string | null }>();
+      const liveById = new Map<string, {
+        updated_at: number;
+        content_hash: string | null;
+        summary: string;
+        content_json: string;
+        is_noise: number;
+        status: string | null;
+      }>();
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => '?').join(',');
         const rows = database.prepare(`
-          SELECT id, updated_at, content_hash, is_noise, status
+          SELECT id, updated_at, content_hash, summary, content_json, is_noise, status
           FROM context_processed_local
           WHERE id IN (${placeholders})
         `).all(...chunk) as Array<{
           id: string;
           updated_at: number;
           content_hash: string | null;
+          summary: string;
+          content_json: string;
           is_noise: number;
           status: string | null;
         }>;
@@ -6636,9 +6865,12 @@ export function acknowledgeReplicatedProjections(
           clearIds.add(id);
           continue;
         }
+        const liveHash = typeof live.content_hash === 'string' && live.content_hash.length > 0
+          ? live.content_hash
+          : projectionContentHash(String(live.summary ?? ''), parseJson<Record<string, unknown>>(live.content_json, {}));
         if (
           Number(live.updated_at) === Number(snapshot.updatedAt)
-          && String(live.content_hash ?? '') === String(snapshot.contentHash)
+          && liveHash === String(snapshot.contentHash)
         ) {
           clearIds.add(id);
         }
@@ -6713,28 +6945,92 @@ const RECENT_SUMMARY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const DURABLE_CANDIDATE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 const STALE_CANDIDATE_OBSERVATION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
+function archiveStaleRecentSummariesForDb(
+  database: DatabaseSyncInstance,
+  options: { now: number; maxAgeMs: number; protectNewest: number },
+): number {
+  const cutoff = options.now - options.maxAgeMs;
+  if (options.protectNewest <= 0) {
+    const summaryResult = database.prepare(`
+      UPDATE context_processed_local
+      SET status = 'archived'
+      WHERE class = 'recent_summary'
+        AND status = 'active'
+        AND hit_count = 0
+        AND COALESCE(last_used_at, updated_at) < ?
+    `).run(cutoff);
+    return (summaryResult as { changes: number }).changes ?? 0;
+  }
+  const activeRows = database.prepare(`
+    SELECT id, namespace_key, COALESCE(json_extract(content_json, '$.sessionName'), '') AS session_name,
+           hit_count, COALESCE(last_used_at, updated_at) AS effective_at
+    FROM context_processed_local
+    WHERE class = 'recent_summary'
+      AND status = 'active'
+    ORDER BY namespace_key ASC, session_name ASC, updated_at DESC, id DESC
+  `).all() as Array<{
+    id: string;
+    namespace_key: string;
+    session_name: string;
+    hit_count: number;
+    effective_at: number;
+  }>;
+
+  const seenByGroup = new Map<string, number>();
+  const idsToArchive: string[] = [];
+  for (const row of activeRows) {
+    const groupKey = `${row.namespace_key}\0${row.session_name}`;
+    const rank = (seenByGroup.get(groupKey) ?? 0) + 1;
+    seenByGroup.set(groupKey, rank);
+    if (rank <= options.protectNewest) continue;
+    if (Number(row.hit_count) === 0 && Number(row.effective_at) < cutoff) {
+      idsToArchive.push(row.id);
+    }
+  }
+
+  let archived = 0;
+  if (idsToArchive.length > 0) {
+    const chunkSize = 500;
+    for (let i = 0; i < idsToArchive.length; i += chunkSize) {
+      const chunk = idsToArchive.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const res = database.prepare(`
+        UPDATE context_processed_local
+        SET status = 'archived'
+        WHERE id IN (${placeholders})
+          AND class = 'recent_summary'
+          AND status = 'active'
+      `).run(...chunk) as { changes?: number };
+      archived += res.changes ?? 0;
+    }
+  }
+  return archived;
+}
+
 /**
  * Archive stale local memories:
  * - recent_summary older than 30 days with hit_count=0 → status='archived'
+ *   (optionally protecting newest `protectNewestRecentSummaries` per
+ *   `(namespace_key, sessionName)` — daemon startup passes 10)
  * - durable_memory_candidate older than 90 days with hit_count=0 → status='archived'
  * - orphan context_observations with state='candidate' older than 30 days → state='archived'
  * - Age measured from last_used_at (falls back to updated_at if never used)
  */
-export function pruneLocalMemory(now = Date.now()): { archived: number } {
+export function pruneLocalMemory(
+  now = Date.now(),
+  options?: { protectNewestRecentSummaries?: number },
+): { archived: number } {
   clearPanelReadCache();
   const database = ensureDb();
-  const summaryCutoff = now - RECENT_SUMMARY_MAX_AGE_MS;
   const durableCutoff = now - DURABLE_CANDIDATE_MAX_AGE_MS;
   const observationCutoff = now - STALE_CANDIDATE_OBSERVATION_MAX_AGE_MS;
+  const protectNewest = Math.max(0, Math.floor(options?.protectNewestRecentSummaries ?? 0));
 
-  const summaryResult = database.prepare(`
-    UPDATE context_processed_local
-    SET status = 'archived'
-    WHERE class = 'recent_summary'
-      AND status = 'active'
-      AND hit_count = 0
-      AND COALESCE(last_used_at, updated_at) < ?
-  `).run(summaryCutoff);
+  const summaryArchived = archiveStaleRecentSummariesForDb(database, {
+    now,
+    maxAgeMs: RECENT_SUMMARY_MAX_AGE_MS,
+    protectNewest,
+  });
 
   const durableResult = database.prepare(`
     UPDATE context_processed_local
@@ -6753,7 +7049,7 @@ export function pruneLocalMemory(now = Date.now()): { archived: number } {
       AND updated_at < ?
   `).run(observationCutoff);
 
-  const archived = ((summaryResult as { changes: number }).changes ?? 0)
+  const archived = summaryArchived
     + ((durableResult as { changes: number }).changes ?? 0)
     + ((observationResult as { changes: number }).changes ?? 0);
   return { archived };
@@ -6785,51 +7081,11 @@ export function pruneStaleLocalRecentSummaries(
   const cutoff = now - maxAgeMs;
 
   return runImmediateWithBusyRetry(database, 'pruneStaleLocalRecentSummaries', () => {
-    const activeRows = database.prepare(`
-      SELECT id, namespace_key, COALESCE(json_extract(content_json, '$.sessionName'), '') AS session_name,
-             hit_count, COALESCE(last_used_at, updated_at) AS effective_at, updated_at
-      FROM context_processed_local
-      WHERE class = 'recent_summary'
-        AND status = 'active'
-      ORDER BY namespace_key ASC, session_name ASC, updated_at DESC, id DESC
-    `).all() as Array<{
-      id: string;
-      namespace_key: string;
-      session_name: string;
-      hit_count: number;
-      effective_at: number;
-      updated_at: number;
-    }>;
-
-    const seenByGroup = new Map<string, number>();
-    const idsToArchive: string[] = [];
-    for (const row of activeRows) {
-      const groupKey = `${row.namespace_key}\0${row.session_name}`;
-      const rank = (seenByGroup.get(groupKey) ?? 0) + 1;
-      seenByGroup.set(groupKey, rank);
-      if (rank <= protectNewest) continue;
-      if (Number(row.hit_count) === 0 && Number(row.effective_at) < cutoff) {
-        idsToArchive.push(row.id);
-      }
-    }
-
-    let archived = 0;
-    if (idsToArchive.length > 0) {
-      const chunkSize = 500;
-      for (let i = 0; i < idsToArchive.length; i += chunkSize) {
-        const chunk = idsToArchive.slice(i, i + chunkSize);
-        const placeholders = chunk.map(() => '?').join(',');
-        const res = database.prepare(`
-          UPDATE context_processed_local
-          SET status = 'archived'
-          WHERE id IN (${placeholders})
-            AND class = 'recent_summary'
-            AND status = 'active'
-        `).run(...chunk) as { changes?: number };
-        archived += res.changes ?? 0;
-      }
-    }
-
+    const archived = archiveStaleRecentSummariesForDb(database, {
+      now,
+      maxAgeMs,
+      protectNewest,
+    });
     const bucketRes = database.prepare(`
       DELETE FROM context_summary_buckets
       WHERE updated_at < ?
@@ -6877,7 +7133,10 @@ export function archiveMemory(id: string): boolean {
       WHERE id = ? AND status = 'active'
     `).run(id);
     const changed = ((result as { changes: number }).changes ?? 0) > 0;
-    if (changed) removeProjectionIdsFromReplicationState(database, [id]);
+    if (changed) {
+      rotateSummaryBucketsForProjectionIdsForDb(database, [id]);
+      removeProjectionIdsFromReplicationState(database, [id]);
+    }
     return changed;
   });
 }
@@ -6896,6 +7155,7 @@ export function deleteMemory(id: string): boolean {
     const deleted = ((result as { changes: number }).changes ?? 0) > 0;
     if (deleted) {
       database.prepare('DELETE FROM context_observations WHERE projection_id = ?').run(id);
+      rotateSummaryBucketsForProjectionIdsForDb(database, [id]);
       removeProjectionIdsFromReplicationState(database, [id]);
     }
     database.exec('COMMIT');
