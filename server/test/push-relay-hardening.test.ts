@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   PUSH_DATA_TYPE_ASK_QUESTION,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
@@ -10,15 +11,19 @@ import {
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 
-const { dispatchLiveActivityMock } = vi.hoisted(() => ({
+const { dispatchLiveActivityMock, useRealDispatchLiveActivity } = vi.hoisted(() => ({
   dispatchLiveActivityMock: vi.fn(),
+  useRealDispatchLiveActivity: { value: false },
 }));
 
 vi.mock('../src/services/live-activity-push.js', async () => {
   const actual = await vi.importActual<typeof import('../src/services/live-activity-push.js')>('../src/services/live-activity-push.js');
   return {
     ...actual,
-    dispatchLiveActivityForPushEvent: (...args: unknown[]) => dispatchLiveActivityMock(...args),
+    dispatchLiveActivityForPushEvent: (...args: unknown[]) =>
+      useRealDispatchLiveActivity.value
+        ? (actual.dispatchLiveActivityForPushEvent as (...a: unknown[]) => unknown)(...args)
+        : dispatchLiveActivityMock(...args),
   };
 });
 
@@ -27,7 +32,13 @@ import {
   relayLiveActivityPush,
   setPushRelayConfigForTesting,
 } from '../src/routes/push.js';
+import {
+  resetLiveActivityPushForTesting,
+  setLiveActivityTransportTimeoutMsForTesting,
+} from '../src/services/live-activity-push.js';
 import { USER_STATUS } from '../../shared/user-status.js';
+
+const VALID_LA_TOKEN_64 = 'a1b2c3d4'.repeat(8);
 
 interface RelayCallRecord {
   url: string;
@@ -35,6 +46,28 @@ interface RelayCallRecord {
   redirect?: RequestRedirect;
   body: Record<string, unknown>;
   signal?: AbortSignal | null;
+}
+
+interface Deferred<T = void> {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T = void>(): Deferred<T> {
+  let resolve!: Deferred<T>['resolve'];
+  let reject!: Deferred<T>['reject'];
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks(turns = 12): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
 }
 
 function makeDb(tokens: string[], hasLiveActivityTokens = false) {
@@ -64,6 +97,19 @@ function makeDb(tokens: string[], hasLiveActivityTokens = false) {
           platform: PUSH_PLATFORM_IOS,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }));
+      }
+      if (sql.includes('FROM live_activity_tokens la')) {
+        if (!hasLiveActivityTokens) return [];
+        return [{
+          user_status: USER_STATUS.ACTIVE,
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_token_notification_type_lists: [DEFAULT_PUSH_NOTIFICATION_TYPES],
+          token: VALID_LA_TOKEN_64,
+          token_kind: LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }];
       }
       if (sql.includes('UPDATE users SET badge_count')) {
         badge += 1;
@@ -118,31 +164,38 @@ function makeRelayRecorder(handler: (call: RelayCallRecord, attempt: number) => 
 
 describe('push relay retry hardening & non-blocking fan-out', () => {
   beforeEach(() => {
+    useRealDispatchLiveActivity.value = false;
     setPushRelayConfigForTesting({ attemptTimeoutMs: 1_000, backoffMs: [0, 0] });
     dispatchLiveActivityMock.mockReset();
     dispatchLiveActivityMock.mockResolvedValue({ dispatched: 0, alertDelivered: false });
   });
 
   afterEach(() => {
+    useRealDispatchLiveActivity.value = false;
     setPushRelayConfigForTesting(null);
+    resetLiveActivityPushForTesting();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
-  it('retries relayPush on transient timeout/connect/fetch/429/502/503/504 errors and succeeds with preserved auth/redirect/fresh AbortSignal', async () => {
-    const transientCases: Array<() => Promise<Response>> = [
-      async () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }); },
-      async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); },
-      async () => { throw new TypeError('fetch failed', { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }); },
-      async () => new Response('rate limit', { status: 429 }),
-      async () => new Response('bad gateway', { status: 502 }),
-      async () => new Response('unavailable', { status: 503 }),
-      async () => new Response('gateway timeout', { status: 504 }),
+  it('retries relayPush across each independent transient error branch and HTTP 429/502/503/504 with preserved auth/redirect/fresh AbortSignal', async () => {
+    const transientCases: Array<{ label: string; fail: () => Promise<Response> }> = [
+      { label: 'TimeoutError', fail: async () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }); } },
+      { label: 'AbortError', fail: async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); } },
+      { label: 'bare TypeError fetch failed', fail: async () => { throw new TypeError('fetch failed'); } },
+      { label: 'plain Error direct ECONNRESET', fail: async () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); } },
+      { label: 'plain Error direct UND_ERR_SOCKET', fail: async () => { throw Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }); } },
+      { label: 'plain Error cause UND_ERR_CONNECT_TIMEOUT', fail: async () => { throw Object.assign(new Error('connect failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }); } },
+      { label: 'HTTP 429', fail: async () => new Response('rate limit', { status: 429 }) },
+      { label: 'HTTP 502', fail: async () => new Response('bad gateway', { status: 502 }) },
+      { label: 'HTTP 503', fail: async () => new Response('unavailable', { status: 503 }) },
+      { label: 'HTTP 504', fail: async () => new Response('gateway timeout', { status: 504 }) },
     ];
 
-    for (const failOnce of transientCases) {
+    for (const tc of transientCases) {
       const { db, deletedTokens } = makeDb(['tok-ios-1']);
       const { calls } = makeRelayRecorder(async (_call, attempt) => {
-        if (attempt === 1) return failOnce();
+        if (attempt === 1) return tc.fail();
         return new Response('', { status: 200 });
       });
 
@@ -159,18 +212,33 @@ describe('push relay retry hardening & non-blocking fan-out', () => {
         },
       }, db, makeRelayEnv());
 
-      expect(calls).toHaveLength(2);
-      expect(calls[0]!.url).toBe('https://relay.example.test/api/push/relay');
-      expect(calls[0]!.headers.Authorization).toBe('Bearer relay-secret-123');
-      expect(calls[1]!.headers.Authorization).toBe('Bearer relay-secret-123');
-      expect(calls[0]!.redirect).toBe('error');
-      expect(calls[1]!.redirect).toBe('error');
-      expect(calls[0]!.body).toEqual(calls[1]!.body);
-      expect(calls[0]!.signal).toBeTruthy();
-      expect(calls[1]!.signal).toBeTruthy();
-      expect(calls[0]!.signal).not.toBe(calls[1]!.signal);
-      expect(deletedTokens).toEqual([]);
+      expect(calls, tc.label).toHaveLength(2);
+      expect(calls[0]!.url, tc.label).toBe('https://relay.example.test/api/push/relay');
+      expect(calls[0]!.headers.Authorization, tc.label).toBe('Bearer relay-secret-123');
+      expect(calls[1]!.headers.Authorization, tc.label).toBe('Bearer relay-secret-123');
+      expect(calls[0]!.redirect, tc.label).toBe('error');
+      expect(calls[1]!.redirect, tc.label).toBe('error');
+      expect(calls[0]!.body, tc.label).toEqual(calls[1]!.body);
+      expect(calls[0]!.signal, tc.label).toBeTruthy();
+      expect(calls[1]!.signal, tc.label).toBeTruthy();
+      expect(calls[0]!.signal, tc.label).not.toBe(calls[1]!.signal);
+      expect(deletedTokens, tc.label).toEqual([]);
     }
+  });
+
+  it('does not retry unknown non-network Errors', async () => {
+    const { db } = makeDb(['tok-non-net']);
+    const { calls } = makeRelayRecorder(async () => {
+      throw new Error('unexpected serialization bug');
+    });
+    await dispatchPush({
+      userId: 'u-1',
+      title: 'T',
+      body: 'B',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      data: { serverId: 'srv-1' },
+    }, db, makeRelayEnv());
+    expect(calls).toHaveLength(1);
   });
 
   it('caps relayPush at 3 attempts on persistent transient errors and succeeds on attempt 3', async () => {
@@ -215,11 +283,7 @@ describe('push relay retry hardening & non-blocking fan-out', () => {
       }, db, makeRelayEnv());
 
       expect(calls).toHaveLength(1);
-      if (status === 410) {
-        expect(deletedTokens).toEqual([`tok-${status}`]);
-      } else {
-        expect(deletedTokens).toEqual([]);
-      }
+      expect(deletedTokens).toEqual(status === 410 ? [`tok-${status}`] : []);
     }
   });
 
@@ -242,22 +306,27 @@ describe('push relay retry hardening & non-blocking fan-out', () => {
     expect(badReqCalls).toHaveLength(1);
   });
 
-  it('dispatches ask.question iOS token push immediately while Live Activity hangs, and still awaits LA before resolving', async () => {
+  it('dispatches ask.question iOS token push immediately while LA hangs, and waits for LA to settle before resolving dispatchPush', async () => {
     const { db, getBadgeIncrements } = makeDb(['tok-ask'], true);
-    let releaseLa!: () => void;
+    const laStarted = createDeferred();
+    const laGate = createDeferred<{ dispatched: number; alertDelivered: boolean }>();
     let laSettled = false;
-    dispatchLiveActivityMock.mockImplementation(() => new Promise<{ dispatched: number; alertDelivered: boolean }>((resolve) => {
-      releaseLa = () => {
+    dispatchLiveActivityMock.mockImplementation(() => {
+      laStarted.resolve();
+      return laGate.promise.then((res) => {
         laSettled = true;
-        resolve({ dispatched: 1, alertDelivered: true });
-      };
-    }));
+        return res;
+      });
+    });
 
-    let tokenSent!: () => void;
-    const tokenSentPromise = new Promise<void>((resolve) => { tokenSent = resolve; });
+    const tokenStarted = createDeferred();
+    const tokenGate = createDeferred<Response>();
+    let tokenSettled = false;
     const { calls } = makeRelayRecorder(async () => {
-      tokenSent();
-      return new Response('', { status: 200 });
+      tokenStarted.resolve();
+      const res = await tokenGate.promise;
+      tokenSettled = true;
+      return res;
     });
 
     let dispatchResolved = false;
@@ -274,14 +343,19 @@ describe('push relay retry hardening & non-blocking fan-out', () => {
       },
     }, db, makeRelayEnv()).then(() => { dispatchResolved = true; });
 
-    // Token push MUST fire even though Live Activity is still hanging!
-    await tokenSentPromise;
+    await Promise.all([laStarted.promise, tokenStarted.promise]);
     expect(calls).toHaveLength(1);
     expect(getBadgeIncrements()).toBe(1);
+
+    // Finish regular token push FIRST and drain microtasks: if `finally` were
+    // omitted, `dispatchPush` would have already resolved here while LA hangs.
+    tokenGate.resolve(new Response('', { status: 200 }));
+    await flushMicrotasks();
+    expect(tokenSettled).toBe(true);
     expect(laSettled).toBe(false);
     expect(dispatchResolved).toBe(false);
 
-    releaseLa();
+    laGate.resolve({ dispatched: 1, alertDelivered: true });
     await dispatchPromise;
     expect(laSettled).toBe(true);
     expect(dispatchResolved).toBe(true);
@@ -289,10 +363,12 @@ describe('push relay retry hardening & non-blocking fan-out', () => {
 
   it('still awaits Live Activity first and suppresses duplicate iOS banner for ordinary alerts when alertDelivered=true', async () => {
     const { db, getBadgeIncrements } = makeDb(['tok-ordinary'], true);
-    let releaseLa!: () => void;
-    dispatchLiveActivityMock.mockImplementation(() => new Promise<{ dispatched: number; alertDelivered: boolean }>((resolve) => {
-      releaseLa = () => resolve({ dispatched: 1, alertDelivered: true });
-    }));
+    const laStarted = createDeferred();
+    const laGate = createDeferred<{ dispatched: number; alertDelivered: boolean }>();
+    dispatchLiveActivityMock.mockImplementation(() => {
+      laStarted.resolve();
+      return laGate.promise;
+    });
     const { calls } = makeRelayRecorder(async () => new Response('', { status: 200 }));
 
     const dispatchPromise = dispatchPush({
@@ -303,40 +379,37 @@ describe('push relay retry hardening & non-blocking fan-out', () => {
       data: { serverId: 'srv-1', session: 'deck_proj_brain' },
     }, db, makeRelayEnv());
 
-    await vi.waitFor(() => expect(dispatchLiveActivityMock).toHaveBeenCalledTimes(1));
+    await laStarted.promise;
+    await flushMicrotasks();
     expect(calls).toHaveLength(0);
-    releaseLa();
+
+    laGate.resolve({ dispatched: 1, alertDelivered: true });
     await dispatchPromise;
     expect(calls).toHaveLength(0);
     expect(getBadgeIncrements()).toBe(0);
   });
 
-  it('fans out multiple tokens concurrently with cap=6 so a slow first token never delays the second, and deletes only 410 tokens', async () => {
+  it('saturates bounded concurrency=6 with all first 6 tokens held open, blocks token 7 until a slot frees, and deletes only 410 tokens', async () => {
     const tokens = Array.from({ length: 10 }, (_, i) => `tok-${i}`);
     const { db, deletedTokens, getBadgeIncrements } = makeDb(tokens);
-    let releaseFirst!: () => void;
-    let firstStarted!: () => void;
-    const firstStartedPromise = new Promise<void>((resolve) => { firstStarted = resolve; });
-    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
-
+    const gates = new Map<string, Deferred<Response>>();
+    const started = new Map<string, Deferred<void>>();
+    for (const tok of tokens) {
+      gates.set(tok, createDeferred<Response>());
+      started.set(tok, createDeferred<void>());
+    }
+    const startedOrder: string[] = [];
     let inFlight = 0;
     let maxInFlight = 0;
-    let tok1Done = false;
+
     makeRelayRecorder(async (call) => {
+      const tok = String(call.body.token);
+      startedOrder.push(tok);
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
+      started.get(tok)!.resolve();
       try {
-        const tok = String(call.body.token);
-        if (tok === 'tok-0') {
-          firstStarted();
-          await firstGate;
-          return new Response('', { status: 200 });
-        }
-        if (tok === 'tok-1') {
-          tok1Done = true;
-          return new Response('gone', { status: 410 });
-        }
-        return new Response('', { status: 200 });
+        return await gates.get(tok)!.promise;
       } finally {
         inFlight -= 1;
       }
@@ -345,19 +418,270 @@ describe('push relay retry hardening & non-blocking fan-out', () => {
     const dispatchPromise = dispatchPush({
       userId: 'u-1',
       title: 'Broadcast',
-      body: 'Check concurrency',
+      body: 'Check concurrency cap',
       type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
       data: { serverId: 'srv-1' },
     }, db, makeRelayEnv());
 
-    await firstStartedPromise;
-    await vi.waitFor(() => expect(tok1Done).toBe(true));
-    expect(maxInFlight).toBeGreaterThan(1);
-    expect(maxInFlight).toBeLessThanOrEqual(6);
+    await Promise.all(tokens.slice(0, 6).map((tok) => started.get(tok)!.promise));
+    await flushMicrotasks();
+    expect(inFlight).toBe(6);
+    expect(maxInFlight).toBe(6);
+    expect(startedOrder).toHaveLength(6);
 
-    releaseFirst();
+    // Free a single slot (`tok-0`); `tok-6` must start immediately while `tok-1..5` remain held.
+    gates.get('tok-0')!.resolve(new Response('', { status: 200 }));
+    await started.get('tok-6')!.promise;
+    expect(maxInFlight).toBe(6);
+    expect(startedOrder).toContain('tok-6');
+    expect(startedOrder).toHaveLength(7);
+
+    // Resolve `tok-1` as 410 and release the remaining tokens.
+    gates.get('tok-1')!.resolve(new Response('gone', { status: 410 }));
+    for (const tok of tokens.slice(2)) {
+      gates.get(tok)!.resolve(new Response('', { status: 200 }));
+    }
     await dispatchPromise;
+    expect(startedOrder).toHaveLength(10);
+    expect(maxInFlight).toBe(6);
     expect(getBadgeIncrements()).toBe(1);
     expect(deletedTokens).toEqual(['tok-1']);
+  });
+});
+
+describe('unified Live Activity relay deadline & cancellation (fake timers, real LA service)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    useRealDispatchLiveActivity.value = true;
+    resetLiveActivityPushForTesting();
+    setPushRelayConfigForTesting(null);
+  });
+
+  afterEach(() => {
+    useRealDispatchLiveActivity.value = false;
+    setPushRelayConfigForTesting(null);
+    resetLiveActivityPushForTesting();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('waits for late second LA relay attempt at 17.5s inside default 22s relay budget and suppresses duplicate ordinary iOS push', async () => {
+    const { db, getBadgeIncrements } = makeDb(['tok-ios-ord'], true);
+    const laCalls: Array<{ at: number; signal?: AbortSignal | null }> = [];
+    const regularCalls: Array<{ at: number }> = [];
+    const startAt = Date.now();
+
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (body.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY) {
+        const attempt = laCalls.length + 1;
+        laCalls.push({ at: Date.now() - startAt, signal: init?.signal });
+        if (attempt === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }));
+            }, { once: true });
+          });
+        }
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(new Response('', { status: 200 })), 7_000);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(init?.signal?.reason ?? new Error('aborted'));
+          }, { once: true });
+        });
+      }
+      regularCalls.push({ at: Date.now() - startAt });
+      return new Response('', { status: 200 });
+    }));
+
+    let settled = false;
+    const dispatchPromise = dispatchPush({
+      userId: 'u-la-late-ok',
+      serverId: 'srv-1',
+      title: 'Task done',
+      body: 'Finished',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
+    }, db, makeRelayEnv()).then(() => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(10_000); // attempt 1 times out at 10s
+    expect(laCalls).toHaveLength(1);
+    expect(regularCalls).toHaveLength(0);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(500); // attempt 2 starts at 10.5s
+    expect(laCalls).toHaveLength(2);
+    expect(laCalls[1]!.at).toBe(10_500);
+    expect(regularCalls).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(4_500); // t=15s: MUST NOT prematurely time out!
+    expect(settled).toBe(false);
+    expect(regularCalls).toHaveLength(0);
+    expect(laCalls[1]!.signal?.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(2_500); // t=17.5s: attempt 2 succeeds
+    await dispatchPromise;
+    expect(settled).toBe(true);
+    expect(laCalls).toHaveLength(2);
+    expect(regularCalls).toHaveLength(0);
+    expect(getBadgeIncrements()).toBe(0);
+  });
+
+  it('aborts in-flight second LA relay attempt immediately when outer deadline expires (zero late success, zero 3rd attempt)', async () => {
+    setLiveActivityTransportTimeoutMsForTesting(15_000);
+    const { db, getBadgeIncrements } = makeDb(['tok-ios-fb'], true);
+    const laSignals: AbortSignal[] = [];
+    let regularCount = 0;
+    let lateAttempt2Resolved = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (body.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY) {
+        const signal = init!.signal!;
+        laSignals.push(signal);
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            lateAttempt2Resolved = true;
+            resolve(new Response('', { status: 200 }));
+          }, 12_000);
+          signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'TimeoutError' }));
+          }, { once: true });
+        });
+      }
+      regularCount += 1;
+      return new Response('', { status: 200 });
+    }));
+
+    const dispatchPromise = dispatchPush({
+      userId: 'u-la-abort',
+      serverId: 'srv-1',
+      title: 'Task done',
+      body: 'Fallback after abort',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
+    }, db, makeRelayEnv());
+
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(laSignals).toHaveLength(2);
+    expect(laSignals[0]!.aborted).toBe(true);
+    expect(laSignals[1]!.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(4_500); // t=15s: outer deadline aborts attempt 2
+    await dispatchPromise;
+    expect(laSignals).toHaveLength(2);
+    expect(laSignals[1]!.aborted).toBe(true);
+    expect(lateAttempt2Resolved).toBe(false);
+    expect(regularCount).toBe(1);
+    expect(getBadgeIncrements()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(20_000); // no lingering timer/retry afterwards
+    expect(laSignals).toHaveLength(2);
+    expect(lateAttempt2Resolved).toBe(false);
+  });
+
+  it('cancels LA retry backoff immediately on outer deadline so attempt 2 never starts', async () => {
+    setLiveActivityTransportTimeoutMsForTesting(10_200);
+    const { db } = makeDb(['tok-ios-backoff'], true);
+    let laAttempts = 0;
+    let regularCount = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (body.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY) {
+        laAttempts += 1;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(init?.signal?.reason ?? Object.assign(new Error('timeout'), { name: 'TimeoutError' }));
+          }, { once: true });
+        });
+      }
+      regularCount += 1;
+      return new Response('', { status: 200 });
+    }));
+
+    const dispatchPromise = dispatchPush({
+      userId: 'u-la-backoff-abort',
+      serverId: 'srv-1',
+      title: 'Task done',
+      body: 'Fallback',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
+    }, db, makeRelayEnv());
+
+    await vi.advanceTimersByTimeAsync(10_200);
+    await dispatchPromise;
+    expect(laAttempts).toBe(1);
+    expect(regularCount).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(laAttempts).toBe(1);
+  });
+
+  it('delivers parallel ask.question immediately while real LA relay retries to 17.5s, and awaits LA completion before resolving', async () => {
+    const { db, getBadgeIncrements } = makeDb(['tok-ask-real-la'], true);
+    let laAttempts = 0;
+    let regularDone = false;
+    let laDone = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (body.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY) {
+        laAttempts += 1;
+        const attempt = laAttempts;
+        if (attempt === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }));
+            }, { once: true });
+          });
+        }
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            laDone = true;
+            resolve(new Response('', { status: 200 }));
+          }, 7_000);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(init?.signal?.reason ?? new Error('aborted'));
+          }, { once: true });
+        });
+      }
+      regularDone = true;
+      return new Response('', { status: 200 });
+    }));
+
+    let dispatchResolved = false;
+    const dispatchPromise = dispatchPush({
+      userId: 'u-ask-real-la',
+      serverId: 'srv-1',
+      title: 'Confirm deploy',
+      body: 'Proceed?',
+      type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      data: {
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        type: PUSH_DATA_TYPE_ASK_QUESTION,
+        toolUseId: 'tool-ask-real',
+      },
+    }, db, makeRelayEnv()).then(() => { dispatchResolved = true; });
+
+    await flushMicrotasks();
+    expect(regularDone).toBe(true);
+    expect(laDone).toBe(false);
+    expect(dispatchResolved).toBe(false);
+    expect(getBadgeIncrements()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(laDone).toBe(false);
+    expect(dispatchResolved).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(2_500);
+    await dispatchPromise;
+    expect(laAttempts).toBe(2);
+    expect(laDone).toBe(true);
+    expect(dispatchResolved).toBe(true);
   });
 });

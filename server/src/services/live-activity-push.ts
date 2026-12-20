@@ -51,6 +51,7 @@ import {
 } from '../db/global-task-summaries.js';
 import type { Env } from '../env.js';
 import logger from '../util/logger.js';
+import { computeLiveActivityRelayDeadlineMs } from '../util/push-relay-config.js';
 
 export interface LiveActivityTokenRow {
   user_status?: string | null;
@@ -87,6 +88,7 @@ export interface LiveActivityTransport {
     bundleId: string,
     liveActivityPayload: LiveActivityApnsPayload,
     relaySecret?: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<void>;
 }
 
@@ -167,6 +169,7 @@ interface RotationCursorEntry {
 
 let liveActivityDebounceMs = DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS;
 let liveActivityTransportTimeoutMs = DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS;
+let liveActivityTransportTimeoutMsOverridden = false;
 let liveActivityRotationIntervalMs = DEFAULT_LIVE_ACTIVITY_ROTATION_INTERVAL_MS;
 let liveActivityGlobalEpoch = 0;
 let bridgeProvider: LiveActivityBridgeProvider | null = null;
@@ -194,6 +197,7 @@ export function setLiveActivityDebounceMsForTesting(ms: number): void {
 
 export function setLiveActivityTransportTimeoutMsForTesting(ms: number): void {
   liveActivityTransportTimeoutMs = Math.max(5, ms);
+  liveActivityTransportTimeoutMsOverridden = true;
 }
 
 export function setLiveActivityRotationIntervalMsForTesting(ms: number): void {
@@ -242,6 +246,7 @@ export function resetLiveActivityPushForTesting(): void {
   liveActivityGlobalEpoch += 1;
   liveActivityDebounceMs = DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS;
   liveActivityTransportTimeoutMs = DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS;
+  liveActivityTransportTimeoutMsOverridden = false;
   liveActivityRotationIntervalMs = DEFAULT_LIVE_ACTIVITY_ROTATION_INTERVAL_MS;
   for (const timer of pendingDebounceTimers.values()) {
     clearTimeout(timer);
@@ -364,14 +369,28 @@ export function clearPendingLiveActivityWaitsForServer(serverId: string): void {
   }
 }
 
-function runWithTransportDeadline(promise: Promise<void>): Promise<void> {
+function resolveRelayTransportDeadlineMs(): number {
+  if (liveActivityTransportTimeoutMsOverridden) return liveActivityTransportTimeoutMs;
+  return computeLiveActivityRelayDeadlineMs(DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS);
+}
+
+function runWithTransportDeadline(
+  promiseOrTask: Promise<void> | ((signal: AbortSignal) => Promise<void>),
+  timeoutMs = liveActivityTransportTimeoutMs,
+): Promise<void> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      reject(new Error(`Live Activity transport timed out after ${liveActivityTransportTimeoutMs}ms`));
-    }, liveActivityTransportTimeoutMs);
+      const timeoutErr = new Error(`Live Activity transport timed out after ${timeoutMs}ms`);
+      controller.abort(timeoutErr);
+      reject(timeoutErr);
+    }, timeoutMs);
   });
-  return Promise.race([promise, timeoutPromise]).finally(() => {
+  const taskPromise = typeof promiseOrTask === 'function'
+    ? promiseOrTask(controller.signal)
+    : promiseOrTask;
+  return Promise.race([taskPromise, timeoutPromise]).finally(() => {
     if (timer !== null) clearTimeout(timer);
   });
 }
@@ -1512,7 +1531,18 @@ async function dispatchLiveActivityForUserSerialized(
         if (hasApns) {
           await runWithTransportDeadline(transport.sendApnsLiveActivity(target.token, target.bundle_id, livePayload, env));
         } else if (relayUrl) {
-          await runWithTransportDeadline(transport.relayLiveActivityPush(relayUrl, target.token, target.bundle_id, livePayload, relayClientSecret));
+          const relayDeadlineMs = resolveRelayTransportDeadlineMs();
+          await runWithTransportDeadline(
+            (signal) => transport.relayLiveActivityPush(
+              relayUrl,
+              target.token,
+              target.bundle_id,
+              livePayload,
+              relayClientSecret,
+              { signal, timeoutMs: relayDeadlineMs },
+            ),
+            relayDeadlineMs,
+          );
         }
         dispatched += 1;
         if (eventKind === 'end' && target.token_kind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE) {

@@ -25,6 +25,13 @@ import { SignJWT, importPKCS8 } from 'jose';
 import logger from '../util/logger.js';
 import { mapWithConcurrency } from '../util/concurrency.js';
 import {
+  PUSH_RELAY_ATTEMPT_TIMEOUT_MS,
+  PUSH_RELAY_DEFAULT_BACKOFF_MS,
+  PUSH_RELAY_LIVE_ACTIVITY_MAX_ATTEMPTS,
+  PUSH_RELAY_MAX_ATTEMPTS,
+  PUSH_TOKEN_DISPATCH_CONCURRENCY,
+} from '../util/push-relay-config.js';
+import {
   APNS_CATEGORY_ASK_QUESTION,
   APNS_CATEGORY_ASK_QUESTION_REPLY,
   APNS_MAX_PAYLOAD_BYTES,
@@ -1454,11 +1461,6 @@ export async function dispatchPush(
   }
 }
 
-const PUSH_RELAY_ATTEMPT_TIMEOUT_MS = 10_000;
-const PUSH_RELAY_MAX_ATTEMPTS = 3;
-const PUSH_RELAY_LIVE_ACTIVITY_MAX_ATTEMPTS = 2;
-const PUSH_RELAY_DEFAULT_BACKOFF_MS = [500, 1_500] as const;
-const PUSH_TOKEN_DISPATCH_CONCURRENCY = 6;
 const PUSH_RELAY_RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 const PUSH_RELAY_RETRYABLE_ERROR_CODES = new Set([
   'UND_ERR_CONNECT_TIMEOUT',
@@ -1497,13 +1499,34 @@ function isRetryablePushRelayError(err: unknown): boolean {
   return err instanceof TypeError;
 }
 
-async function waitPushRelayBackoff(retryIndex: number): Promise<void> {
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw signal.reason instanceof Error
+    ? signal.reason
+    : new Error('Push relay aborted');
+}
+
+async function waitPushRelayBackoff(retryIndex: number, outerSignal?: AbortSignal): Promise<void> {
+  throwIfAborted(outerSignal);
   const schedule = pushRelayBackoffMsOverride ?? PUSH_RELAY_DEFAULT_BACKOFF_MS;
   const delayMs = schedule[Math.min(retryIndex, schedule.length - 1)] ?? 0;
   if (delayMs <= 0) return;
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, delayMs);
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(outerSignal?.reason instanceof Error ? outerSignal.reason : new Error('Push relay aborted'));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      outerSignal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
     timer.unref?.();
+    outerSignal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -1511,21 +1534,42 @@ async function postToPushRelay(
   relayBaseUrl: string,
   body: Record<string, unknown>,
   relaySecret?: string,
-  options?: { maxAttempts?: number },
+  options?: { maxAttempts?: number; signal?: AbortSignal; timeoutMs?: number },
 ): Promise<void> {
   const maxAttempts = Math.max(1, options?.maxAttempts ?? PUSH_RELAY_MAX_ATTEMPTS);
-  const timeoutMs = pushRelayAttemptTimeoutMsOverride ?? PUSH_RELAY_ATTEMPT_TIMEOUT_MS;
+  const attemptTimeoutMs = pushRelayAttemptTimeoutMsOverride ?? PUSH_RELAY_ATTEMPT_TIMEOUT_MS;
+  const outerSignal = options?.signal;
+  const overallDeadline = options?.timeoutMs !== undefined && options.timeoutMs > 0
+    ? Date.now() + options.timeoutMs
+    : undefined;
   const normalizedBase = relayBaseUrl.replace(/\/+$/, '');
   const serializedBody = JSON.stringify(body);
   const url = `${normalizedBase}/api/push/relay`;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    throwIfAborted(outerSignal);
+    const remainingBudgetMs = overallDeadline !== undefined ? overallDeadline - Date.now() : attemptTimeoutMs;
+    if (remainingBudgetMs <= 0) {
+      throw new Error(`Push relay deadline exceeded after ${options?.timeoutMs}ms`);
+    }
+    const perAttemptTimeoutMs = Math.max(1, Math.min(attemptTimeoutMs, remainingBudgetMs));
+    const attemptController = new AbortController();
+    const attemptTimer = setTimeout(() => {
+      attemptController.abort(Object.assign(
+        new Error(`The operation was aborted due to timeout (${perAttemptTimeoutMs}ms)`),
+        { name: 'TimeoutError' },
+      ));
+    }, perAttemptTimeoutMs);
+    attemptTimer.unref?.();
+    const combinedSignal = outerSignal
+      ? AbortSignal.any([attemptController.signal, outerSignal])
+      : attemptController.signal;
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     const init: RequestInit = {
       method: 'POST',
       headers,
       body: serializedBody,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: combinedSignal,
     };
     if (relaySecret) {
       headers.Authorization = `Bearer ${relaySecret}`;
@@ -1533,21 +1577,26 @@ async function postToPushRelay(
     }
     try {
       const res = await fetch(url, init);
+      clearTimeout(attemptTimer);
+      throwIfAborted(outerSignal);
       if (!res.ok) {
         const text = await res.text().catch(() => '');
+        throwIfAborted(outerSignal);
         const unregistered = res.status === 410;
         const err = new PushError(`Relay ${res.status}: ${text}`, unregistered);
         if (PUSH_RELAY_RETRYABLE_STATUSES.has(res.status) && attempt < maxAttempts) {
-          await waitPushRelayBackoff(attempt - 1);
+          await waitPushRelayBackoff(attempt - 1, outerSignal);
           continue;
         }
         throw err;
       }
       return;
     } catch (err) {
+      clearTimeout(attemptTimer);
+      if (outerSignal?.aborted) throwIfAborted(outerSignal);
       if (err instanceof PushError) throw err;
       if (isRetryablePushRelayError(err) && attempt < maxAttempts) {
-        await waitPushRelayBackoff(attempt - 1);
+        await waitPushRelayBackoff(attempt - 1, outerSignal);
         continue;
       }
       throw err;
@@ -1587,6 +1636,7 @@ export async function relayLiveActivityPush(
   bundleId: string,
   liveActivityPayload: LiveActivityApnsPayload,
   relaySecret?: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<void> {
   await postToPushRelay(
     relayBaseUrl,
@@ -1597,7 +1647,11 @@ export async function relayLiveActivityPush(
       liveActivityPayload,
     },
     relaySecret,
-    { maxAttempts: PUSH_RELAY_LIVE_ACTIVITY_MAX_ATTEMPTS },
+    {
+      maxAttempts: PUSH_RELAY_LIVE_ACTIVITY_MAX_ATTEMPTS,
+      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    },
   );
 }
 
