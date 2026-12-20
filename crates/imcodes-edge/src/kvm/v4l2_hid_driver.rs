@@ -52,6 +52,118 @@ const MSD_MAX_REMOTE_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
 const HID_WRITE_POLL_TIMEOUT_MS: i32 = 150;
 const ATX_PULSE_SHORT_MS: u64 = 300;
 const ATX_PULSE_LONG_MS: u64 = 5_000;
+const ATX_GPIO_RECLAIM_MAX_WAIT_MS: u64 = 800;
+const ATX_GPIO_RECLAIM_POLL_MS: u64 = 50;
+#[cfg(target_os = "linux")]
+const ATX_SYSTEMCTL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const COMPETING_KVM_GPIO_HOLDERS: &[&str] =
+    &["one-kvm", "kvmd", "kvmd-main", "pikvm-kvmd", "blikvm"];
+
+pub(crate) fn is_competing_kvm_gpio_holder(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    COMPETING_KVM_GPIO_HOLDERS.contains(&base.as_str())
+}
+
+#[cfg(target_os = "linux")]
+fn competing_kvm_systemd_unit(name: &str) -> Option<&'static str> {
+    let base = Path::new(name.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name.trim())
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "one-kvm" => Some("one-kvm.service"),
+        "kvmd" | "kvmd-main" | "pikvm-kvmd" => Some("kvmd.service"),
+        "blikvm" => Some("blikvm.service"),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum GpioOpenError {
+    Busy(KvmError),
+    Other(KvmError),
+}
+
+impl GpioOpenError {
+    fn into_kvm_error(self) -> KvmError {
+        match self {
+            Self::Busy(e) | Self::Other(e) => e,
+        }
+    }
+}
+
+pub(crate) async fn open_gpiochip_line_with_reclaim<T, FOpen, FReclaim, FSleep, Fut>(
+    device: &Path,
+    line: u32,
+    mut open_once: FOpen,
+    mut reclaim: FReclaim,
+    mut sleep_fn: FSleep,
+) -> Result<T, KvmError>
+where
+    FOpen: FnMut() -> Result<T, GpioOpenError>,
+    FReclaim: FnMut(&Path, u32) -> Vec<String>,
+    FSleep: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let first_err = match open_once() {
+        Ok(guard) => return Ok(guard),
+        Err(GpioOpenError::Other(err)) => return Err(err),
+        Err(GpioOpenError::Busy(err)) => err,
+    };
+
+    let reclaimed = reclaim(device, line);
+    if reclaimed.is_empty() {
+        return Err(KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            format!(
+                "GPIO {} line {line} is busy (held by a non-reclaimable process): {}",
+                device.display(),
+                first_err.message
+            ),
+        ));
+    }
+
+    let max_attempts = (ATX_GPIO_RECLAIM_MAX_WAIT_MS / ATX_GPIO_RECLAIM_POLL_MS).max(1);
+    let mut last_err = first_err;
+    for _ in 0..max_attempts {
+        sleep_fn(Duration::from_millis(ATX_GPIO_RECLAIM_POLL_MS)).await;
+        match open_once() {
+            Ok(guard) => {
+                eprintln!(
+                    "imcodes-edge: kvm atx reclaimed GPIO {} line {line} from competing process(es): {}",
+                    device.display(),
+                    reclaimed.join(", ")
+                );
+                return Ok(guard);
+            }
+            Err(GpioOpenError::Busy(err)) => {
+                last_err = err;
+            }
+            Err(GpioOpenError::Other(err)) => return Err(err),
+        }
+    }
+
+    Err(KvmError::new(
+        KVM_ERROR_ATX_UNAVAILABLE,
+        format!(
+            "GPIO {} line {line} remained busy after reclaiming {}: {}",
+            device.display(),
+            reclaimed.join(", "),
+            last_err.message
+        ),
+    ))
+}
 
 // Standard USB HID Boot Keyboard report descriptor (8-byte report: modifiers, reserved, 6 keycodes)
 pub const BOOT_KEYBOARD_REPORT_DESC: &[u8] = &[
@@ -1773,22 +1885,27 @@ impl Drop for GpioLineGuard {
 }
 
 #[cfg(target_os = "linux")]
-fn open_gpiochip_line(
+fn open_gpiochip_line_raw(
     device: &Path,
     line: u32,
     active_level: AtxGpioActiveLevel,
     output: bool,
-) -> Result<GpioLineGuard, KvmError> {
+) -> Result<GpioLineGuard, GpioOpenError> {
     use std::os::unix::io::IntoRawFd;
     let chip_file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(device)
         .map_err(|e| {
-            KvmError::new(
+            let kvm_err = KvmError::new(
                 KVM_ERROR_ATX_UNAVAILABLE,
                 format!("Failed to open GPIO chip {}: {e}", device.display()),
-            )
+            );
+            if e.raw_os_error() == Some(libc::EBUSY) {
+                GpioOpenError::Busy(kvm_err)
+            } else {
+                GpioOpenError::Other(kvm_err)
+            }
         })?;
     let chip_fd = chip_file.into_raw_fd();
     let mut req = LinuxGpioHandleRequest {
@@ -1818,24 +1935,185 @@ fn open_gpiochip_line(
         libc::close(chip_fd);
     }
     if let Some(e) = ioctl_err {
-        return Err(KvmError::new(
+        let kvm_err = KvmError::new(
             KVM_ERROR_ATX_UNAVAILABLE,
             format!(
                 "GPIO_GET_LINEHANDLE_IOCTL failed for {} line {line}: {e}",
                 device.display()
             ),
-        ));
+        );
+        return Err(if e.raw_os_error() == Some(libc::EBUSY) {
+            GpioOpenError::Busy(kvm_err)
+        } else {
+            GpioOpenError::Other(kvm_err)
+        });
     }
     if req.fd < 0 {
-        return Err(KvmError::new(
+        return Err(GpioOpenError::Other(KvmError::new(
             KVM_ERROR_ATX_UNAVAILABLE,
             format!(
                 "GPIO_GET_LINEHANDLE_IOCTL returned invalid fd for {} line {line}",
                 device.display()
             ),
-        ));
+        )));
     }
     Ok(GpioLineGuard { fd: req.fd })
+}
+
+#[cfg(target_os = "linux")]
+fn open_gpiochip_line(
+    device: &Path,
+    line: u32,
+    active_level: AtxGpioActiveLevel,
+    output: bool,
+) -> Result<GpioLineGuard, KvmError> {
+    open_gpiochip_line_raw(device, line, active_level, output).map_err(GpioOpenError::into_kvm_error)
+}
+
+#[cfg(target_os = "linux")]
+fn find_competing_kvm_gpio_holders_in_proc(
+    proc_root: &Path,
+    device: &Path,
+    self_pid: u32,
+) -> Vec<(u32, String)> {
+    use std::os::linux::fs::MetadataExt as _;
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let canonical_target = fs::canonicalize(device).ok();
+    let target_rdev = fs::metadata(device)
+        .ok()
+        .filter(|m| m.file_type().is_char_device())
+        .map(|m| m.st_rdev());
+
+    let Ok(proc_entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut holders = Vec::new();
+    for entry in proc_entries.flatten() {
+        let Some(pid_str) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let pid_dir = entry.path();
+        let Ok(fd_entries) = fs::read_dir(pid_dir.join("fd")) else {
+            continue;
+        };
+        let holds_device = fd_entries.flatten().any(|fd_entry| {
+            let fd_path = fd_entry.path();
+            if let Ok(link_target) = fs::read_link(&fd_path) {
+                if link_target == device {
+                    return true;
+                }
+                if let Some(ref canon) = canonical_target {
+                    if &link_target == canon {
+                        return true;
+                    }
+                }
+            }
+            if let Some(rdev) = target_rdev {
+                if let Ok(meta) = fs::metadata(&fd_path) {
+                    if meta.file_type().is_char_device() && meta.st_rdev() == rdev {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        if !holds_device {
+            continue;
+        }
+
+        let comm = fs::read_to_string(pid_dir.join("comm")).unwrap_or_default();
+        if is_competing_kvm_gpio_holder(&comm) {
+            holders.push((pid, comm.trim().to_string()));
+            continue;
+        }
+        let cmdline_bytes = fs::read(pid_dir.join("cmdline")).unwrap_or_default();
+        let argv0 = cmdline_bytes
+            .split(|&b| b == 0)
+            .next()
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .unwrap_or_default();
+        if is_competing_kvm_gpio_holder(&argv0) {
+            let label = Path::new(argv0.trim())
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(argv0.trim())
+                .to_string();
+            holders.push((pid, label));
+        }
+    }
+    holders
+}
+
+#[cfg(target_os = "linux")]
+fn run_systemctl_stop_bounded(unit: &str) {
+    let mut child = match std::process::Command::new("systemctl")
+        .args(["stop", unit])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let deadline = std::time::Instant::now() + ATX_SYSTEMCTL_STOP_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reclaim_competing_kvm_gpio_holders(device: &Path, _line: u32) -> Vec<String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Vec::new();
+    }
+    let self_pid = std::process::id();
+    let holders = find_competing_kvm_gpio_holders_in_proc(Path::new("/proc"), device, self_pid);
+    if holders.is_empty() {
+        return Vec::new();
+    }
+    let mut stopped_units: Vec<&'static str> = Vec::new();
+    let mut reclaimed = Vec::with_capacity(holders.len());
+    for (pid, name) in holders {
+        if let Some(unit) = competing_kvm_systemd_unit(&name) {
+            if !stopped_units.contains(&unit) {
+                stopped_units.push(unit);
+                run_systemctl_stop_bounded(unit);
+            }
+        }
+        let pid_t = pid as libc::pid_t;
+        if pid > 1 && pid != self_pid && unsafe { libc::kill(pid_t, 0) } == 0 {
+            let _ = unsafe { libc::kill(pid_t, libc::SIGTERM) };
+        }
+        reclaimed.push(format!("{name}(pid={pid})"));
+    }
+    reclaimed
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn find_competing_kvm_gpio_holders_in_proc_for_test(
+    proc_root: &Path,
+    device: &Path,
+    self_pid: u32,
+) -> Vec<(u32, String)> {
+    find_competing_kvm_gpio_holders_in_proc(proc_root, device, self_pid)
 }
 
 fn read_gpio_bool(spec_opt: Option<&str>) -> Option<bool> {
@@ -1917,7 +2195,14 @@ async fn pulse_atx_gpio_pin(spec_raw: &str, duration: Duration) -> Result<(), Kv
         } => {
             #[cfg(target_os = "linux")]
             {
-                let guard = open_gpiochip_line(&device, line, active_level, true)?;
+                let guard = open_gpiochip_line_with_reclaim(
+                    &device,
+                    line,
+                    || open_gpiochip_line_raw(&device, line, active_level, true),
+                    reclaim_competing_kvm_gpio_holders,
+                    tokio::time::sleep,
+                )
+                .await?;
                 let label = format!("GPIO {} line {line}", device.display());
                 pulse_gpio_guard(guard, duration, &label, tokio::time::sleep).await
             }
@@ -1948,7 +2233,15 @@ where
     FPulse: FnMut(String, Duration) -> Fut,
     Fut: std::future::Future<Output = Result<(), KvmError>>,
 {
-    if !has_atx_gpio_config_with(cfg, &mut sysfs_exists, &mut probe_chip) {
+    let power_wired = cfg
+        .atx_power_gpio
+        .as_deref()
+        .is_some_and(|p| atx_gpio_spec_available_with(p, &mut sysfs_exists, &mut probe_chip));
+    let reset_wired = cfg
+        .atx_reset_gpio
+        .as_deref()
+        .is_some_and(|p| atx_gpio_spec_available_with(p, &mut sysfs_exists, &mut probe_chip));
+    if !power_wired && !reset_wired {
         return Err(KvmError::new(
             KVM_ERROR_ATX_UNAVAILABLE,
             "ATX GPIO pins are not configured",
@@ -1960,7 +2253,7 @@ where
             let p = cfg
                 .atx_power_gpio
                 .as_deref()
-                .filter(|s| atx_gpio_spec_available_with(s, &mut sysfs_exists, &mut probe_chip))
+                .filter(|_| power_wired)
                 .ok_or_else(|| {
                     KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX power GPIO not configured")
                 })?;
@@ -1970,7 +2263,7 @@ where
             let p = cfg
                 .atx_power_gpio
                 .as_deref()
-                .filter(|s| atx_gpio_spec_available_with(s, &mut sysfs_exists, &mut probe_chip))
+                .filter(|_| power_wired)
                 .ok_or_else(|| {
                     KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX power GPIO not configured")
                 })?;
@@ -1980,7 +2273,7 @@ where
             let p = cfg
                 .atx_reset_gpio
                 .as_deref()
-                .filter(|s| atx_gpio_spec_available_with(s, &mut sysfs_exists, &mut probe_chip))
+                .filter(|_| reset_wired)
                 .ok_or_else(|| {
                     KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX reset GPIO not configured")
                 })?;
@@ -1997,6 +2290,10 @@ where
     let hdd_led = read_bool(cfg.atx_hdd_led.as_deref());
     Ok(json!({
         "enabled": true,
+        "wired": {
+            "power": power_wired,
+            "reset": reset_wired,
+        },
         "leds": {
             "power": power_led,
             "hdd": hdd_led,

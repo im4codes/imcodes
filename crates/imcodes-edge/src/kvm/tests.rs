@@ -17236,3 +17236,229 @@ fn turbojpeg_chunked_uv_pack_matches_scalar_reference_and_overwrites_poisoned_po
     }
 }
 
+#[test]
+fn atx_gpio_reclaim_whitelist_rejects_system_and_self_processes() {
+    use super::v4l2_hid_driver::is_competing_kvm_gpio_holder;
+
+    for allowed in [
+        "one-kvm",
+        "/usr/bin/one-kvm",
+        "/opt/one-kvm/bin/one-kvm",
+        "kvmd",
+        "kvmd-main",
+        "/usr/sbin/pikvm-kvmd",
+        "blikvm",
+        "ONE-KVM",
+    ] {
+        assert!(
+            is_competing_kvm_gpio_holder(allowed),
+            "expected {allowed:?} to be recognized as competing KVM GPIO holder"
+        );
+    }
+
+    for rejected in [
+        "",
+        "   ",
+        "systemd",
+        "init",
+        "sshd",
+        "imcodes-edge",
+        "imcodes-node",
+        "/usr/local/bin/imcodes-edge",
+        "python3",
+        "sh",
+        "bash",
+        "one-kvm-helper",
+        "kvmd-web",
+    ] {
+        assert!(
+            !is_competing_kvm_gpio_holder(rejected),
+            "expected {rejected:?} to be rejected from ATX GPIO reclaim whitelist"
+        );
+    }
+}
+
+#[tokio::test]
+async fn atx_gpio_open_reclaims_competing_holder_on_ebusy_and_refuses_non_competing() {
+    use super::v4l2_hid_driver::{open_gpiochip_line_with_reclaim, GpioOpenError};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dev = Path::new("/dev/gpiochip1");
+
+    // 1. EBUSY held by whitelisted competing KVM process -> reclaims once and retries until open succeeds.
+    let attempts = AtomicUsize::new(0);
+    let reclaim_calls = AtomicUsize::new(0);
+    let sleeps = AtomicUsize::new(0);
+    let res = open_gpiochip_line_with_reclaim(
+        dev,
+        7,
+        || {
+            let n = attempts.fetch_add(1, Ordering::AcqRel);
+            if n < 2 {
+                Err(GpioOpenError::Busy(KvmError::new(
+                    KVM_ERROR_ATX_UNAVAILABLE,
+                    "GPIO_GET_LINEHANDLE_IOCTL failed for /dev/gpiochip1 line 7: Device or resource busy (os error 16)",
+                )))
+            } else {
+                Ok("acquired-line-7")
+            }
+        },
+        |_d, _l| {
+            reclaim_calls.fetch_add(1, Ordering::AcqRel);
+            vec!["one-kvm(pid=4242)".to_string()]
+        },
+        |_dur| {
+            sleeps.fetch_add(1, Ordering::AcqRel);
+            async {}
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res, "acquired-line-7");
+    assert_eq!(reclaim_calls.load(Ordering::Acquire), 1);
+    assert_eq!(attempts.load(Ordering::Acquire), 3);
+    assert_eq!(sleeps.load(Ordering::Acquire), 2);
+
+    // 2. EBUSY held by non-competing process -> NEVER retries/signals and returns clear busy error.
+    let non_comp_attempts = AtomicUsize::new(0);
+    let non_comp_sleeps = AtomicUsize::new(0);
+    let err = open_gpiochip_line_with_reclaim(
+        dev,
+        7,
+        || {
+            non_comp_attempts.fetch_add(1, Ordering::AcqRel);
+            Err::<(), _>(GpioOpenError::Busy(KvmError::new(
+                KVM_ERROR_ATX_UNAVAILABLE,
+                "Device or resource busy (os error 16)",
+            )))
+        },
+        |_d, _l| Vec::new(),
+        |_dur| {
+            non_comp_sleeps.fetch_add(1, Ordering::AcqRel);
+            async {}
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, KVM_ERROR_ATX_UNAVAILABLE);
+    assert!(err.message.contains("/dev/gpiochip1"), "msg={}", err.message);
+    assert!(err.message.contains("line 7"), "msg={}", err.message);
+    assert!(err.message.to_ascii_lowercase().contains("busy"), "msg={}", err.message);
+    assert_eq!(non_comp_attempts.load(Ordering::Acquire), 1);
+    assert_eq!(non_comp_sleeps.load(Ordering::Acquire), 0);
+
+    // 3. Non-EBUSY error (e.g. ENOENT / EACCES) -> does NOT invoke reclaim.
+    let other_reclaim = AtomicUsize::new(0);
+    let other_err = open_gpiochip_line_with_reclaim(
+        dev,
+        7,
+        || {
+            Err::<(), _>(GpioOpenError::Other(KvmError::new(
+                KVM_ERROR_ATX_UNAVAILABLE,
+                "Permission denied (os error 13)",
+            )))
+        },
+        |_d, _l| {
+            other_reclaim.fetch_add(1, Ordering::AcqRel);
+            vec!["one-kvm(pid=999)".to_string()]
+        },
+        |_dur| async {},
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(other_err.code, KVM_ERROR_ATX_UNAVAILABLE);
+    assert!(other_err.message.contains("Permission denied"));
+    assert_eq!(other_reclaim.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn atx_status_reports_wired_power_and_reset_flags() {
+    use super::driver::KvmConfig;
+    use super::v4l2_hid_driver::execute_direct_atx_action_with;
+
+    // Power-only wiring (matches onecloud live setup).
+    let mut power_only = KvmConfig::default();
+    power_only.atx_power_gpio = Some("gpiochip:/dev/gpiochip1:7:low".to_string());
+    let fake_chip = |p: &std::path::Path, line: u32| {
+        p == std::path::Path::new("/dev/gpiochip1") && (line == 7 || line == 8)
+    };
+    let status_power = execute_direct_atx_action_with(
+        &power_only,
+        KVM_ATX_ACTION_STATUS,
+        |_| false,
+        fake_chip,
+        |_| Some(true),
+        |_, _| async { panic!("status must not pulse") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(status_power["enabled"], true);
+    assert_eq!(status_power["wired"]["power"], true);
+    assert_eq!(status_power["wired"]["reset"], false);
+    assert_eq!(status_power["leds"]["power"], true);
+
+    // Both power and reset wired.
+    let mut both = power_only;
+    both.atx_reset_gpio = Some("gpiochip:/dev/gpiochip1:8:low".to_string());
+    let status_both = execute_direct_atx_action_with(
+        &both,
+        KVM_ATX_ACTION_STATUS,
+        |_| false,
+        fake_chip,
+        |_| None,
+        |_, _| async { panic!("status must not pulse") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(status_both["enabled"], true);
+    assert_eq!(status_both["wired"]["power"], true);
+    assert_eq!(status_both["leds"]["power"], Value::Null);
+    assert_eq!(status_both["wired"]["reset"], true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn atx_proc_scan_identifies_only_whitelisted_holders_of_target_gpiochip() {
+    use super::v4l2_hid_driver::find_competing_kvm_gpio_holders_in_proc_for_test;
+    use std::os::unix::fs::symlink;
+
+    let tmp = std::env::temp_dir().join(format!("imcodes_atx_proc_{}", uuid::Uuid::new_v4()));
+    let proc_root = tmp.join("proc");
+    let target_dev = tmp.join("dev/gpiochip1");
+    std::fs::create_dir_all(target_dev.parent().unwrap()).unwrap();
+    std::fs::write(&target_dev, b"").unwrap();
+
+    let mk_pid = |pid: u32, comm: &str, argv0: &str, fd_target: &std::path::Path| {
+        let dir = proc_root.join(pid.to_string());
+        std::fs::create_dir_all(dir.join("fd")).unwrap();
+        std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+        std::fs::write(dir.join("cmdline"), format!("{argv0}\0--flag\0")).unwrap();
+        symlink(fd_target, dir.join("fd/3")).unwrap();
+    };
+
+    // PID 100: whitelisted comm holding target gpiochip -> MATCH
+    mk_pid(100, "one-kvm", "/usr/bin/one-kvm", &target_dev);
+    // PID 101: python3 comm but whitelisted argv0 -> MATCH
+    mk_pid(101, "python3", "/usr/bin/kvmd-main", &target_dev);
+    // PID 102: non-competing sshd holding target gpiochip -> REJECT
+    mk_pid(102, "sshd", "/usr/sbin/sshd", &target_dev);
+    // PID 103: self PID holding target gpiochip -> REJECT
+    mk_pid(103, "one-kvm", "/usr/bin/one-kvm", &target_dev);
+    // PID 104: whitelisted comm holding a DIFFERENT device -> REJECT
+    let other_dev = tmp.join("dev/gpiochip0");
+    std::fs::write(&other_dev, b"").unwrap();
+    mk_pid(104, "one-kvm", "/usr/bin/one-kvm", &other_dev);
+
+    let mut found = find_competing_kvm_gpio_holders_in_proc_for_test(&proc_root, &target_dev, 103);
+    found.sort_by_key(|(pid, _)| *pid);
+    assert_eq!(
+        found,
+        vec![
+            (100, "one-kvm".to_string()),
+            (101, "kvmd-main".to_string()),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+

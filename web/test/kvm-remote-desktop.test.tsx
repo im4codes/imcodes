@@ -50,6 +50,11 @@ import {
   REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
 } from '@shared/remote-desktop-access.js';
 import { KvmRemoteDesktopView, parseKvmMsdState } from '../src/components/KvmRemoteDesktopView.js';
+import {
+  KvmAtxPopover,
+  formatKvmErrorMessage,
+  parseKvmAtxState,
+} from '../src/components/KvmDeviceControls.js';
 import { RemoteDesktopPanel } from '../src/components/RemoteDesktopPanel.js';
 import type { ControlledMachineRecord } from '../src/controlled-node-remote-desktop.js';
 import type { RemoteDesktopConnectionManager } from '../src/remote-desktop-connection-manager.js';
@@ -3466,5 +3471,100 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
       (globalThis as { VideoDecoder?: unknown }).VideoDecoder = origVideoDecoder;
       (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = origChunk;
     }
+  });
+
+  it('parses ATX wired flags, disables unwired popover buttons, and preserves concrete ATX_UNAVAILABLE details', () => {
+    // 1. parseKvmAtxState parses wired flags and defaults omitted fields to true (older edge/kvmd compat).
+    expect(parseKvmAtxState({ enabled: true, wired: { power: true, reset: false }, leds: { power: true, hdd: false } })).toEqual({
+      enabled: true,
+      powerLed: true,
+      hddLed: false,
+      powerWired: true,
+      resetWired: false,
+    });
+    expect(parseKvmAtxState({ result: { enabled: true, leds: { power: null, hdd: null } } })).toEqual({
+      enabled: true,
+      powerLed: null,
+      hddLed: null,
+      powerWired: true,
+      resetWired: true,
+    });
+    expect(parseKvmAtxState(null)).toEqual({
+      enabled: true,
+      powerLed: null,
+      hddLed: null,
+      powerWired: true,
+      resetWired: true,
+    });
+
+    // 2. formatKvmErrorMessage preserves specific backend detail for ATX_UNAVAILABLE and falls back when blank or bare code.
+    const t = (key: string) => key;
+    expect(formatKvmErrorMessage(KVM_ERROR.ATX_UNAVAILABLE, 'ATX reset GPIO not configured', 'kvm.atx_failed', t))
+      .toBe('ATX reset GPIO not configured');
+    expect(formatKvmErrorMessage(KVM_ERROR.ATX_UNAVAILABLE, 'GPIO /dev/gpiochip1 line 7 is busy', 'kvm.atx_failed', t))
+      .toBe('GPIO /dev/gpiochip1 line 7 is busy');
+    expect(formatKvmErrorMessage(KVM_ERROR.ATX_UNAVAILABLE, '   ', 'kvm.atx_failed', t))
+      .toBe('kvm.atx_unavailable_hint');
+    expect(formatKvmErrorMessage(KVM_ERROR.ATX_UNAVAILABLE, undefined, 'kvm.atx_failed', t))
+      .toBe('kvm.atx_unavailable_hint');
+    expect(formatKvmErrorMessage(KVM_ERROR.ATX_UNAVAILABLE, KVM_ERROR.ATX_UNAVAILABLE, 'kvm.atx_failed', t))
+      .toBe('kvm.atx_unavailable_hint');
+
+    // 3. KvmAtxPopover disables Reset when resetWired=false while keeping Power & Force Off enabled.
+    const triggerRef = { current: null };
+    const { getByText } = render(
+      h(KvmAtxPopover, {
+        open: true,
+        atxAllowedByDevice: true,
+        surfaceOperable: true,
+        atxTriggerRef: triggerRef,
+        atxState: {
+          enabled: true,
+          powerLed: true,
+          hddLed: null,
+          powerWired: true,
+          resetWired: false,
+        },
+        atxBusy: false,
+        atxError: null,
+        atxConfirmAction: null,
+        setAtxConfirmAction: vi.fn(),
+        onClose: vi.fn(),
+        onRefresh: vi.fn(),
+        onRunAction: vi.fn(),
+      }),
+    );
+    expect((getByText('kvm.atx_action_power') as HTMLButtonElement).disabled).toBe(false);
+    expect((getByText('kvm.atx_action_power_long') as HTMLButtonElement).disabled).toBe(false);
+    expect((getByText('kvm.atx_action_reset') as HTMLButtonElement).disabled).toBe(true);
+    cleanup();
+
+    // 4. KvmAtxPopover disables Power & Force Off when powerWired=false while keeping Reset enabled.
+    const view2 = render(
+      h(KvmAtxPopover, {
+        open: true,
+        atxAllowedByDevice: true,
+        surfaceOperable: true,
+        atxTriggerRef: triggerRef,
+        atxState: {
+          enabled: true,
+          powerLed: null,
+          hddLed: null,
+          powerWired: false,
+          resetWired: true,
+        },
+        atxBusy: false,
+        atxError: null,
+        atxConfirmAction: null,
+        setAtxConfirmAction: vi.fn(),
+        onClose: vi.fn(),
+        onRefresh: vi.fn(),
+        onRunAction: vi.fn(),
+      }),
+    );
+    expect((view2.getByText('kvm.atx_action_power') as HTMLButtonElement).disabled).toBe(true);
+    expect((view2.getByText('kvm.atx_action_power_long') as HTMLButtonElement).disabled).toBe(true);
+    expect((view2.getByText('kvm.atx_action_reset') as HTMLButtonElement).disabled).toBe(false);
+    cleanup();
   });
 });

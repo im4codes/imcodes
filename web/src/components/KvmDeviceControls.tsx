@@ -39,6 +39,8 @@ export interface ParsedAtxState {
   enabled: boolean;
   powerLed: boolean | null;
   hddLed: boolean | null;
+  powerWired: boolean;
+  resetWired: boolean;
 }
 
 export function parseKvmMsdState(raw: unknown): ParsedMsdState {
@@ -120,15 +122,18 @@ export function parseKvmMsdState(raw: unknown): ParsedMsdState {
 
 export function parseKvmAtxState(raw: unknown): ParsedAtxState {
   if (!raw || typeof raw !== 'object') {
-    return { enabled: true, powerLed: null, hddLed: null };
+    return { enabled: true, powerLed: null, hddLed: null, powerWired: true, resetWired: true };
   }
   const obj = raw as Record<string, unknown>;
   const root = (obj.result && typeof obj.result === 'object' ? obj.result : obj) as Record<string, unknown>;
   const leds = (root.leds && typeof root.leds === 'object' ? root.leds : null) as Record<string, unknown> | null;
+  const wired = (root.wired && typeof root.wired === 'object' ? root.wired : null) as Record<string, unknown> | null;
   return {
     enabled: root.enabled !== false,
     powerLed: typeof leds?.power === 'boolean' ? leds.power : null,
     hddLed: typeof leds?.hdd === 'boolean' ? leds.hdd : null,
+    powerWired: wired?.power !== false,
+    resetWired: wired?.reset !== false,
   };
 }
 
@@ -151,8 +156,10 @@ export function formatKvmErrorMessage(
       return t('kvm.err_capture_device_not_found');
     case KVM_ERROR.NO_SIGNAL:
       return t('kvm.err_no_signal');
-    case KVM_ERROR.ATX_UNAVAILABLE:
-      return t('kvm.atx_unavailable_hint');
+    case KVM_ERROR.ATX_UNAVAILABLE: {
+      const detail = fallbackMessage?.trim();
+      return detail && detail !== errorCode ? detail : t('kvm.atx_unavailable_hint');
+    }
     case KVM_ERROR.HID_UNAVAILABLE:
       return t('kvm.err_hid_unavailable');
     default:
@@ -522,6 +529,9 @@ export function KvmAtxPopover({
 }: KvmAtxPopoverProps) {
   const { t } = useTranslation();
   if (!open || !surfaceOperable) return null;
+  const powerDisabled = atxBusy || atxState?.powerWired === false;
+  const resetDisabled = atxBusy || atxState?.resetWired === false;
+  const confirmDisabled = atxConfirmAction === KVM_ATX_ACTION.RESET ? resetDisabled : powerDisabled;
   return createPortal((
     <div
       class={`kvm-atx-popover ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`}
@@ -553,7 +563,7 @@ export function KvmAtxPopover({
             <div class="kvm-atx-confirm">
               <p>{t('kvm.atx_confirm_prompt', { action: t(`kvm.atx_action_${atxConfirmAction}`) })}</p>
               <div class="kvm-atx-confirm-actions">
-                <button type="button" disabled={atxBusy} onClick={() => { onRunAction(atxConfirmAction); }}>
+                <button type="button" disabled={confirmDisabled} onClick={() => { onRunAction(atxConfirmAction); }}>
                   {t('common.confirm')}
                 </button>
                 <button type="button" disabled={atxBusy} onClick={() => setAtxConfirmAction(null)}>
@@ -563,13 +573,13 @@ export function KvmAtxPopover({
             </div>
           ) : (
             <div class="kvm-atx-actions">
-              <button type="button" disabled={atxBusy} onClick={() => { onRunAction(KVM_ATX_ACTION.POWER); }}>
+              <button type="button" disabled={powerDisabled} onClick={() => { onRunAction(KVM_ATX_ACTION.POWER); }}>
                 {t('kvm.atx_action_power')}
               </button>
-              <button type="button" class="is-danger" disabled={atxBusy} onClick={() => setAtxConfirmAction(KVM_ATX_ACTION.POWER_LONG)}>
+              <button type="button" class="is-danger" disabled={powerDisabled} onClick={() => setAtxConfirmAction(KVM_ATX_ACTION.POWER_LONG)}>
                 {t('kvm.atx_action_power_long')}
               </button>
-              <button type="button" class="is-danger" disabled={atxBusy} onClick={() => setAtxConfirmAction(KVM_ATX_ACTION.RESET)}>
+              <button type="button" class="is-danger" disabled={resetDisabled} onClick={() => setAtxConfirmAction(KVM_ATX_ACTION.RESET)}>
                 {t('kvm.atx_action_reset')}
               </button>
               <button type="button" disabled={atxBusy} onClick={onRefresh}>
