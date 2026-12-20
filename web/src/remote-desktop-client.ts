@@ -886,6 +886,11 @@ export class RemoteDesktopClient {
   private workerInputEnabled = false;
   private presentedLayoutRevision = 0;
   private presentedDisplayId: string | null = null;
+  private lastPresentedFrame: {
+    width: number;
+    height: number;
+    streamGeneration: number;
+  } | null = null;
   private pendingPresentedFrame: {
     layoutRevision: number;
     displayId: string;
@@ -1435,6 +1440,11 @@ export class RemoteDesktopClient {
     if (!Number.isFinite(frameWidth) || frameWidth <= 0 || !Number.isFinite(frameHeight) || frameHeight <= 0) {
       return false;
     }
+    this.lastPresentedFrame = {
+      width: frameWidth,
+      height: frameHeight,
+      streamGeneration: this.streamGeneration,
+    };
     if (this.connectTimings.firstFrameMs !== undefined) return false;
     this.recordConnectStage('firstFrameMs', true);
     this.recordBrowserDiagnostic({
@@ -1452,6 +1462,18 @@ export class RemoteDesktopClient {
    * display/layout revision.
    */
   acknowledgePresentedFrame(frameWidth: number, frameHeight: number): boolean {
+    if (
+      !this.stopped
+      && Number.isFinite(frameWidth) && frameWidth > 0
+      && Number.isFinite(frameHeight) && frameHeight > 0
+      && (this.snapshot.layoutRevision === 0 || (!this.channelsReady && this.presentedLayoutRevision === 0))
+    ) {
+      this.lastPresentedFrame = {
+        width: frameWidth,
+        height: frameHeight,
+        streamGeneration: this.streamGeneration,
+      };
+    }
     const pending = this.pendingPresentedFrame;
     if (!pending || !this.channelsReady || this.stopped
       || !isRemoteDesktopPresentedFrameCompatible(
@@ -1475,6 +1497,14 @@ export class RemoteDesktopClient {
       this.noteFirstFramePresented(frameWidth, frameHeight);
     }
     return sent;
+  }
+
+  private tryAcknowledgeCachedFrame(allowCached: boolean): void {
+    if (!allowCached || !this.pendingPresentedFrame || !this.channelsReady || this.stopped) return;
+    if (this.presentedLayoutRevision !== 0) return;
+    const cached = this.lastPresentedFrame;
+    if (!cached || cached.streamGeneration !== this.streamGeneration) return;
+    this.acknowledgePresentedFrame(cached.width, cached.height);
   }
 
   pointerMove(x: number, y: number): void {
@@ -2254,6 +2284,7 @@ export class RemoteDesktopClient {
 
   private async preparePeer(authority: Extract<RemoteDesktopServerMessage, { type: typeof REMOTE_DESKTOP_MSG.AUTHORIZED }>): Promise<void> {
     this.streamGeneration += 1;
+    this.lastPresentedFrame = null;
     this.sessionId = authority.sessionId;
     this.capability = authority.capability;
     this.daemonGeneration = authority.daemonGeneration;
@@ -2535,14 +2566,46 @@ export class RemoteDesktopClient {
     if (parsed.value.type === REMOTE_DESKTOP_DATA_MSG.DISPLAY_TOPOLOGY) {
       const topology = parsed.value;
       if (topology.layoutRevision < this.snapshot.layoutRevision) return;
+      const previousSelected = this.snapshot.displays.find((display) => (
+        display.id === this.snapshot.selectedDisplayId && display.available
+      ));
+      const selected = topology.displays.find((display) => (
+        display.id === topology.selectedDisplayId && display.available
+      ));
+      const sameRevisionAndDisplay = topology.layoutRevision === this.snapshot.layoutRevision
+        && topology.selectedDisplayId === this.snapshot.selectedDisplayId
+        && Boolean(
+          previousSelected
+          && selected
+          && previousSelected.width === selected.width
+          && previousSelected.height === selected.height,
+        );
+      if (
+        sameRevisionAndDisplay
+        && this.presentedLayoutRevision === topology.layoutRevision
+        && this.presentedDisplayId === topology.selectedDisplayId
+      ) {
+        this.clearLayoutTransitionTimer();
+        this.recordConnectStage('topologyMs');
+        this.publish({
+          displays: topology.displays,
+          selectedDisplayId: topology.selectedDisplayId,
+          layoutRevision: topology.layoutRevision,
+          connectTimings: { ...this.connectTimings },
+        });
+        this.flushAudioEnabled();
+        return;
+      }
+      const isInitialOrSameRevision = this.snapshot.layoutRevision === 0
+        || topology.layoutRevision === this.snapshot.layoutRevision;
+      if (!isInitialOrSameRevision) {
+        this.lastPresentedFrame = null;
+      }
       if (topology.layoutRevision !== this.snapshot.layoutRevision) this.releaseAll();
       this.clearLayoutTransitionTimer();
       this.workerInputEnabled = false;
       this.presentedLayoutRevision = 0;
       this.presentedDisplayId = null;
-      const selected = topology.displays.find((display) => (
-        display.id === topology.selectedDisplayId && display.available
-      ));
       this.pendingPresentedFrame = selected ? {
         layoutRevision: topology.layoutRevision,
         displayId: selected.id,
@@ -2557,6 +2620,7 @@ export class RemoteDesktopClient {
         inputEnabled: false,
         connectTimings: { ...this.connectTimings },
       });
+      this.tryAcknowledgeCachedFrame(isInitialOrSameRevision);
       this.flushAudioEnabled();
     } else if (parsed.value.type === REMOTE_DESKTOP_DATA_MSG.QUALITY) {
       const { type: _type, protocolVersion: _protocol, sessionId: _session, sequence: _sequence, ...quality } = parsed.value;
@@ -2798,6 +2862,7 @@ export class RemoteDesktopClient {
           : this.snapshot.inputBlocked,
       ),
     });
+    this.tryAcknowledgeCachedFrame(this.presentedLayoutRevision === 0);
   }
 
   private async collectStats(peer: RTCPeerConnection): Promise<void> {
@@ -3689,6 +3754,7 @@ export class RemoteDesktopClient {
     this.pendingPresentedFrame = null;
     this.presentedLayoutRevision = 0;
     this.presentedDisplayId = null;
+    this.lastPresentedFrame = null;
     this.signaling.close();
     this.capability = null;
     this.publish({
@@ -3756,6 +3822,7 @@ export class RemoteDesktopClient {
     this.pendingPresentedFrame = null;
     this.presentedLayoutRevision = 0;
     this.presentedDisplayId = null;
+    this.lastPresentedFrame = null;
     // The picture legitimately stops while the new layout is built, so the
     // stall rule — which exists for media that died — must not be the thing
     // that judges it. This is a first frame again, bounded by the transition

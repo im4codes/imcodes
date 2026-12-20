@@ -1894,6 +1894,7 @@ function WebRtcRemoteDesktopPanel({
     const onPresentedFrame: VideoFrameRequestCallback = (now, metadata) => {
       if (disposed) return;
       if (video.videoWidth > 0 && video.videoHeight > 0) {
+        layoutSwitchAwaitingFreshFrameRef.current = false;
         cachePresentedFrame(video, now, metadata);
         if (!mediaPresentedRef.current) {
           mediaPresentedRef.current = true;
@@ -1914,6 +1915,48 @@ function WebRtcRemoteDesktopPanel({
       if (callbackId !== null) video.cancelVideoFrameCallback?.(callbackId);
     };
   }, [cachePresentedFrame, videoSurfaceKey]);
+
+  const prevLayoutRevisionRef = useRef(0);
+  const prevStreamGenForFrameAckRef = useRef<number | null>(null);
+  const layoutSwitchAwaitingFreshFrameRef = useRef(false);
+  useEffect(() => {
+    const streamGen = snapshot.streamGeneration ?? null;
+    if (streamGen !== prevStreamGenForFrameAckRef.current) {
+      prevStreamGenForFrameAckRef.current = streamGen;
+      prevLayoutRevisionRef.current = 0;
+      layoutSwitchAwaitingFreshFrameRef.current = false;
+    }
+    if (snapshot.state === REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY) {
+      layoutSwitchAwaitingFreshFrameRef.current = true;
+    }
+    if (prevLayoutRevisionRef.current > 0 && snapshot.layoutRevision > prevLayoutRevisionRef.current) {
+      layoutSwitchAwaitingFreshFrameRef.current = true;
+    }
+    if (snapshot.layoutRevision > 0) {
+      prevLayoutRevisionRef.current = snapshot.layoutRevision;
+    }
+    if (layoutSwitchAwaitingFreshFrameRef.current || snapshot.inputEnabled || snapshot.layoutRevision <= 0) {
+      return;
+    }
+    const video = videoRef.current;
+    if (!video || !video.srcObject || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      return;
+    }
+    clientRef.current?.noteFirstFramePresented?.(
+      video.videoWidth,
+      video.videoHeight,
+      mediaStreamGenerationRef.current ?? undefined,
+    );
+    clientRef.current?.acknowledgePresentedFrame(video.videoWidth, video.videoHeight);
+  }, [
+    snapshot.layoutRevision,
+    snapshot.selectedDisplayId,
+    snapshot.inputBlocked,
+    snapshot.state,
+    snapshot.inputEnabled,
+    snapshot.streamGeneration,
+    videoSurfaceKey,
+  ]);
 
   // One idempotent browser-side input reset for every lifecycle boundary.
   // Releasing the worker is not enough: virtual combo keys and the synthetic
@@ -5136,10 +5179,15 @@ function WebRtcRemoteDesktopPanel({
                 && target.srcObject
                 && target.videoWidth > 0
                 && target.videoHeight > 0) {
+                layoutSwitchAwaitingFreshFrameRef.current = false;
                 clientRef.current?.noteFirstFramePresented?.(
                   target.videoWidth,
                   target.videoHeight,
                   mediaStreamGenerationRef.current ?? undefined,
+                );
+                clientRef.current?.acknowledgePresentedFrame(
+                  target.videoWidth,
+                  target.videoHeight,
                 );
               }
             }}

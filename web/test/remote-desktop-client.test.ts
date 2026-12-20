@@ -5929,7 +5929,16 @@ describe('remote desktop transport traffic', () => {
         controllerCount: 1,
       });
 
-      expect(client.acknowledgePresentedFrame(1920, 1080)).toBe(true);
+      // Static-frame deadlock fix: DISPLAY_TOPOLOGY auto-emitted FRAME_PRESENTED using the
+      // already-presented first frame from this streamGeneration, so inputEnabled is already true
+      // and a redundant acknowledgePresentedFrame call returns false without overwriting firstFrameMs.
+      const framePresentedMsgs = peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)!.sent
+        .map((raw) => JSON.parse(raw))
+        .filter((msg) => msg.kind === REMOTE_DESKTOP_CONTROL_KIND.FRAME_PRESENTED);
+      expect(framePresentedMsgs).toHaveLength(1);
+      expect(framePresentedMsgs[0]).toMatchObject({ displayId: 'display_frame_01', frameWidth: 1920, frameHeight: 1080 });
+      expect(lastSnapshot?.inputEnabled).toBe(true);
+      expect(client.acknowledgePresentedFrame(1920, 1080)).toBe(false);
       expect(client.noteFirstFramePresented(1920, 1080, 1)).toBe(false);
       expect(lastSnapshot?.connectTimings?.firstFrameMs).toBe(180);
 
@@ -6421,5 +6430,189 @@ describe('remote desktop transport traffic', () => {
       clearRemoteDesktopBrowserDiagnostics('slow-cold-start');
       clearRemoteDesktopBrowserDiagnostics('slow-cold-stall');
     }
+  });
+
+  const setupAuthorizedControlSession = async (hostId: string, sessionId: string) => {
+    let socket!: FakeSocket;
+    let peer!: FakePeer;
+    let lastSnapshot: RemoteDesktopSnapshot | null = null;
+    const now = 20_000;
+    const client = new RemoteDesktopClient(hostId, {
+      onSnapshot: (snap) => { lastSnapshot = snap; },
+    }, {
+      now: () => now,
+      fetchTicket: async () => `ticket-${hostId}`,
+      createSocket: () => {
+        socket = new FakeSocket();
+        queueMicrotask(() => socket.open());
+        return socket as unknown as WebSocket;
+      },
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
+        return peer as unknown as RTCPeerConnection;
+      },
+    });
+    await client.start();
+    const startMsg = JSON.parse(socket.sent[0]!) as { requestId: string };
+    const auth = {
+      requestId: startMsg.requestId,
+      sessionId,
+      capability: 'c'.repeat(43),
+    };
+    socket.receive({
+      type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+      ...auth,
+      expiresAt: now + 60_000,
+      leaseExpiresAt: now + 15_000,
+      daemonGeneration: 1,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      iceServers: [],
+    });
+    await vi.waitFor(() => expect(peer).toBeDefined());
+    await vi.waitFor(() => expect(socket.sent.map((raw) => JSON.parse(raw).type)).toContain(REMOTE_DESKTOP_MSG.OFFER));
+    socket.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+    await vi.waitFor(() => expect(peer.remoteDescription?.sdp).toBe('v=0\r\n'));
+    return { socket, peer, client, auth, snapshot: () => lastSnapshot };
+  };
+
+  it('auto-acknowledges static initial frame when the 3rd DataChannel opens after DISPLAY_TOPOLOGY', async () => {
+    const { socket, peer, client, auth, snapshot } = await setupAuthorizedControlSession('static-dc3', 'session_static_0001');
+    const control = peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)!;
+    const keyboard = peer.channels.get(REMOTE_DESKTOP_CHANNEL.KEYBOARD)!;
+    const pointer = peer.channels.get(REMOTE_DESKTOP_CHANNEL.POINTER)!;
+
+    // Only control + keyboard open initially; pointer is still connecting.
+    peer.connect();
+    control.open();
+    keyboard.open();
+    const topology = {
+      type: REMOTE_DESKTOP_DATA_MSG.DISPLAY_TOPOLOGY,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      sessionId: auth.sessionId,
+      sequence: 1,
+      layoutRevision: 1,
+      displays: [{
+        id: 'display_static_01',
+        label: 'DISPLAY1',
+        primary: true,
+        available: true,
+        width: 1920,
+        height: 1080,
+        dpiScale: 1,
+        rotation: 0,
+      }],
+      selectedDisplayId: 'display_static_01',
+    };
+    control.receive(topology);
+    // Static first frame renders before the 3rd channel opens -> cannot send FRAME_PRESENTED yet.
+    expect(client.noteFirstFramePresented(1920, 1080, 1)).toBe(true);
+    expect(client.acknowledgePresentedFrame(1920, 1080)).toBe(false);
+    expect(control.sent.map((raw) => JSON.parse(raw)).filter((m) => m.kind === REMOTE_DESKTOP_CONTROL_KIND.FRAME_PRESENTED)).toHaveLength(0);
+
+    // 3rd channel opens with no new video frame -> cached initial frame auto-emits FRAME_PRESENTED.
+    pointer.open();
+    const framePresented = control.sent
+      .map((raw) => JSON.parse(raw))
+      .filter((m) => m.kind === REMOTE_DESKTOP_CONTROL_KIND.FRAME_PRESENTED);
+    expect(framePresented).toHaveLength(1);
+    expect(framePresented[0]).toMatchObject({ displayId: 'display_static_01', frameWidth: 1920, frameHeight: 1080 });
+
+    socket.receive({
+      type: REMOTE_DESKTOP_MSG.STATUS,
+      ...auth,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      route: 'direct',
+      selectedDisplayId: 'display_static_01',
+      layoutRevision: 1,
+      inputEnabled: true,
+      viewerCount: 1,
+      controllerCount: 1,
+    });
+    expect(snapshot()?.inputEnabled).toBe(true);
+    client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+  });
+
+  it('preserves presentedLayoutRevision and inputEnabled on duplicate DISPLAY_TOPOLOGY and still requires fresh frame on revision bump', async () => {
+    const { socket, peer, client, auth, snapshot } = await setupAuthorizedControlSession('dup-topo', 'session_dup_topo_0001');
+    const control = peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)!;
+    peer.connect();
+    control.open();
+    peer.channels.get(REMOTE_DESKTOP_CHANNEL.KEYBOARD)!.open();
+    peer.channels.get(REMOTE_DESKTOP_CHANNEL.POINTER)!.open();
+
+    const topologyRev1 = {
+      type: REMOTE_DESKTOP_DATA_MSG.DISPLAY_TOPOLOGY,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      sessionId: auth.sessionId,
+      sequence: 1,
+      layoutRevision: 1,
+      displays: [{
+        id: 'display_dup_01',
+        label: 'DISPLAY1',
+        primary: true,
+        available: true,
+        width: 1920,
+        height: 1080,
+        dpiScale: 1,
+        rotation: 0,
+      }],
+      selectedDisplayId: 'display_dup_01',
+    };
+    control.receive(topologyRev1);
+    expect(client.acknowledgePresentedFrame(1920, 1080)).toBe(true);
+    socket.receive({
+      type: REMOTE_DESKTOP_MSG.STATUS,
+      ...auth,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      route: 'direct',
+      selectedDisplayId: 'display_dup_01',
+      layoutRevision: 1,
+      inputEnabled: true,
+      viewerCount: 1,
+      controllerCount: 1,
+    });
+    expect(snapshot()?.inputEnabled).toBe(true);
+
+    // Duplicate DISPLAY_TOPOLOGY with identical revision, selected display, and dimensions keeps inputEnabled true.
+    control.receive({ ...topologyRev1, sequence: 2 });
+    expect(snapshot()?.inputEnabled).toBe(true);
+    expect(
+      control.sent
+        .map((raw) => JSON.parse(raw))
+        .filter((m) => m.kind === REMOTE_DESKTOP_CONTROL_KIND.FRAME_PRESENTED),
+    ).toHaveLength(1);
+
+    // Layout revision bump (e.g. display switch at identical 1920x1080) MUST NOT auto-ack using old cached frame!
+    control.receive({
+      ...topologyRev1,
+      sequence: 3,
+      layoutRevision: 2,
+      selectedDisplayId: 'display_dup_02',
+      displays: [{
+        ...topologyRev1.displays[0]!,
+        id: 'display_dup_02',
+        label: 'DISPLAY2',
+      }],
+    });
+    expect(snapshot()?.inputEnabled).toBe(false);
+    expect(
+      control.sent
+        .map((raw) => JSON.parse(raw))
+        .filter((m) => m.kind === REMOTE_DESKTOP_CONTROL_KIND.FRAME_PRESENTED),
+    ).toHaveLength(1);
+
+    // Only a fresh frame callback acknowledges layoutRevision 2.
+    expect(client.acknowledgePresentedFrame(1920, 1080)).toBe(true);
+    expect(
+      control.sent
+        .map((raw) => JSON.parse(raw))
+        .filter((m) => m.kind === REMOTE_DESKTOP_CONTROL_KIND.FRAME_PRESENTED),
+    ).toHaveLength(2);
+    client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
   });
 });

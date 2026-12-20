@@ -1655,19 +1655,7 @@ void PeerSession::OnDataChannel(
   channel->RegisterObserver(observer.get());
   channels_[label] = channel;
   channel_observers_[label] = std::move(observer);
-  const auto state = channel->state();
-  Json::Value extra(Json::objectValue);
-  extra["channel"] = label;
-  extra["state"] = DataChannelStateName(state);
-  EmitDiag("data_channel_state", label + ":" + DataChannelStateName(state),
-           extra);
-  if (state == webrtc::DataChannelInterface::kClosing ||
-      state == webrtc::DataChannelInterface::kClosed) {
-    last_failure_source_ = "webrtc.data_channel";
-    last_failure_detail_ = label + ":" + DataChannelStateName(state);
-  }
-  transport_core_.OnDataChannelState(
-      CallbackStamp(), CommonChannelKind(label), CommonDataChannelState(state));
+  HandleChannelState(label);
 }
 
 void PeerSession::OnIceConnectionChange(

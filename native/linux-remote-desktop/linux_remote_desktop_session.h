@@ -438,6 +438,7 @@ class LinuxRemoteDesktopSession final
   std::optional<std::uint64_t> clipboard_sync_input_epoch_;
   std::chrono::steady_clock::time_point next_clipboard_poll_{};
   bool core_started_ = false;
+  bool control_channel_announced_ = false;
   bool closed_ = false;
 };
 

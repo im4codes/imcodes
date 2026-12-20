@@ -82,7 +82,8 @@ class PeerSessionTestAccessor {
       bool channels_ready = true,
       std::vector<Json::Value>* emitted_signals = nullptr,
       common::TransportSessionLimits limits = WindowsDefaultTransportLimits(),
-      const char* session_id = "session-1") {
+      const char* session_id = "session-1",
+      bool skip_initial_channels = false) {
     Authority authority;
     authority.request_id = "req-1";
     authority.session_id = session_id;
@@ -143,6 +144,9 @@ class PeerSessionTestAccessor {
     for (const auto channel : {common::DataChannelKind::kControl,
                                common::DataChannelKind::kKeyboard,
                                common::DataChannelKind::kPointer}) {
+      if (skip_initial_channels) {
+        continue;
+      }
       if (!channels_ready && channel == common::DataChannelKind::kPointer) {
         continue;
       }
@@ -150,12 +154,22 @@ class PeerSessionTestAccessor {
           session->CallbackStamp(), channel, common::DataChannelState::kOpen));
     }
     session->layout_acknowledged_ = layout_acknowledged;
-    if (layout_acknowledged && channels_ready &&
+    if (!skip_initial_channels && layout_acknowledged && channels_ready &&
         std::string(mode) == kControlMode) {
       EXPECT_TRUE(session->InputReady());
     }
-    EXPECT_EQ(session->ChannelsReady(), channels_ready);
+    EXPECT_EQ(session->ChannelsReady(),
+              skip_initial_channels ? false : channels_ready);
     return session;
+  }
+
+  static bool VideoActivatedForTest(const PeerSession& session) {
+    return session.video_activated_;
+  }
+
+  static void HandleChannelStateForTest(PeerSession& session,
+                                        const std::string& label) {
+    session.HandleChannelState(label);
   }
 
   static bool InputReady(const PeerSession& session) {
@@ -2067,6 +2081,301 @@ TEST(PeerSessionTest,
             "closed");
 
   EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
+TEST(PeerSessionTest,
+     OnDataChannelAlreadyOpenTriggersTopologyQualityVideoAndStatus) {
+  webrtc::InitializeSSL();
+  auto network_thread = webrtc::Thread::CreateWithSocketServer();
+  auto worker_thread = webrtc::Thread::Create();
+  auto signaling_thread = webrtc::Thread::Create();
+  ASSERT_TRUE(network_thread->Start());
+  ASSERT_TRUE(worker_thread->Start());
+  ASSERT_TRUE(signaling_thread->Start());
+
+  auto buffer = std::make_shared<AudioLoopbackBuffer>();
+  auto adm = webrtc::make_ref_counted<LoopbackAudioDeviceModule>(buffer);
+  webrtc::PeerConnectionFactoryDependencies deps;
+  deps.network_thread = network_thread.get();
+  deps.worker_thread = worker_thread.get();
+  deps.signaling_thread = signaling_thread.get();
+  deps.env = webrtc::CreateTestEnvironment();
+  deps.adm = adm;
+  deps.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
+  deps.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
+  deps.video_encoder_factory = std::make_unique<MfH264EncoderFactory>("test");
+  deps.video_decoder_factory = webrtc::CreateBuiltinVideoDecoderFactory();
+  webrtc::EnableMedia(deps);
+  auto factory = webrtc::CreateModularPeerConnectionFactory(std::move(deps));
+  ASSERT_NE(factory, nullptr);
+
+  struct LoopbackObserver : public webrtc::PeerConnectionObserver {
+    webrtc::PeerConnectionInterface* remote = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<webrtc::scoped_refptr<webrtc::DataChannelInterface>> channels;
+    void OnSignalingChange(
+        webrtc::PeerConnectionInterface::SignalingState) override {}
+    void OnDataChannel(
+        webrtc::scoped_refptr<webrtc::DataChannelInterface> dc) override {
+      std::lock_guard<std::mutex> lock(mu);
+      channels.push_back(std::move(dc));
+      cv.notify_all();
+    }
+    void OnIceGatheringChange(
+        webrtc::PeerConnectionInterface::IceGatheringState) override {}
+    void OnIceCandidate(const webrtc::IceCandidate* candidate) override {
+      if (!remote || !candidate) return;
+      std::string sdp;
+      if (!candidate->ToString(&sdp)) return;
+      webrtc::SdpParseError err;
+      auto copy = std::unique_ptr<webrtc::IceCandidate>(
+          webrtc::CreateIceCandidate(candidate->sdp_mid(),
+                                     candidate->sdp_mline_index(), sdp, &err));
+      if (copy) remote->AddIceCandidate(copy.get());
+    }
+  };
+
+  struct CreateDescCb : public webrtc::CreateSessionDescriptionObserver {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::unique_ptr<webrtc::SessionDescriptionInterface> desc;
+    void OnSuccess(webrtc::SessionDescriptionInterface* d) override {
+      std::lock_guard<std::mutex> lock(mu);
+      desc.reset(d);
+      done = true;
+      cv.notify_all();
+    }
+    void OnFailure(webrtc::RTCError) override {
+      std::lock_guard<std::mutex> lock(mu);
+      done = true;
+      cv.notify_all();
+    }
+  };
+  struct SetLocalCb : public webrtc::SetLocalDescriptionObserverInterface {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    void OnSetLocalDescriptionComplete(webrtc::RTCError err) override {
+      std::lock_guard<std::mutex> lock(mu);
+      ok = err.ok();
+      done = true;
+      cv.notify_all();
+    }
+  };
+  struct SetRemoteCb : public webrtc::SetRemoteDescriptionObserverInterface {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    void OnSetRemoteDescriptionComplete(webrtc::RTCError err) override {
+      std::lock_guard<std::mutex> lock(mu);
+      ok = err.ok();
+      done = true;
+      cv.notify_all();
+    }
+  };
+
+  {
+    LoopbackObserver viewer_obs;
+    LoopbackObserver worker_obs;
+    webrtc::PeerConnectionInterface::RTCConfiguration cfg;
+    cfg.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
+    cfg.bundle_policy =
+        webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
+    auto viewer = factory->CreatePeerConnectionOrError(
+        cfg, webrtc::PeerConnectionDependencies(&viewer_obs));
+    auto worker = factory->CreatePeerConnectionOrError(
+        cfg, webrtc::PeerConnectionDependencies(&worker_obs));
+    ASSERT_TRUE(viewer.ok());
+    ASSERT_TRUE(worker.ok());
+    viewer_obs.remote = worker.value().get();
+    worker_obs.remote = viewer.value().get();
+
+    webrtc::RtpTransceiverInit recvonly_init;
+    recvonly_init.direction = webrtc::RtpTransceiverDirection::kRecvOnly;
+    ASSERT_TRUE(viewer.value()
+                    ->AddTransceiver(webrtc::MediaType::VIDEO, recvonly_init)
+                    .ok());
+
+    DisplayInfo display;
+    display.id = "display-1";
+    display.label = "Primary";
+    display.primary = true;
+    display.width = 1920;
+    display.height = 1080;
+    display.dpi_scale = 1.0;
+    display.rotation_degrees = 0;
+    auto video_source = DxgiDesktopSource::Create(display);
+    ASSERT_NE(video_source, nullptr);
+    webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> track_source(
+        video_source.get());
+    auto video_track =
+        factory->CreateVideoTrack(track_source, "imcodes-remote-desktop");
+    ASSERT_NE(video_track, nullptr);
+    ASSERT_TRUE(
+        worker.value()->AddTrack(video_track, {"imcodes-remote-desktop"}).ok());
+
+    webrtc::DataChannelInit ordered_init;
+    ordered_init.ordered = true;
+    webrtc::DataChannelInit pointer_init;
+    pointer_init.ordered = false;
+    pointer_init.maxRetransmits = 0;
+    ASSERT_TRUE(
+        viewer.value()
+            ->CreateDataChannelOrError(kControlChannel, &ordered_init)
+            .ok());
+    ASSERT_TRUE(
+        viewer.value()
+            ->CreateDataChannelOrError(kKeyboardChannel, &ordered_init)
+            .ok());
+    ASSERT_TRUE(
+        viewer.value()
+            ->CreateDataChannelOrError(kPointerChannel, &pointer_init)
+            .ok());
+
+    auto offer_cb = webrtc::make_ref_counted<CreateDescCb>();
+    viewer.value()->CreateOffer(
+        offer_cb.get(),
+        webrtc::PeerConnectionInterface::RTCOfferAnswerOptions());
+    {
+      std::unique_lock<std::mutex> lock(offer_cb->mu);
+      ASSERT_TRUE(offer_cb->cv.wait_for(lock, std::chrono::seconds(5),
+                                        [&] { return offer_cb->done; }));
+    }
+    ASSERT_NE(offer_cb->desc, nullptr);
+    std::string offer_sdp;
+    offer_cb->desc->ToString(&offer_sdp);
+
+    auto v_local_cb = webrtc::make_ref_counted<SetLocalCb>();
+    viewer.value()->SetLocalDescription(std::move(offer_cb->desc), v_local_cb);
+    {
+      std::unique_lock<std::mutex> lock(v_local_cb->mu);
+      ASSERT_TRUE(v_local_cb->cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&] { return v_local_cb->done; }));
+      ASSERT_TRUE(v_local_cb->ok);
+    }
+
+    webrtc::SdpParseError parse_err;
+    auto worker_offer = webrtc::CreateSessionDescription(
+        webrtc::SdpType::kOffer, offer_sdp, &parse_err);
+    ASSERT_NE(worker_offer, nullptr);
+    auto w_remote_cb = webrtc::make_ref_counted<SetRemoteCb>();
+    worker.value()->SetRemoteDescription(std::move(worker_offer), w_remote_cb);
+    {
+      std::unique_lock<std::mutex> lock(w_remote_cb->mu);
+      ASSERT_TRUE(w_remote_cb->cv.wait_for(lock, std::chrono::seconds(5),
+                                           [&] { return w_remote_cb->done; }));
+      ASSERT_TRUE(w_remote_cb->ok);
+    }
+
+    auto answer_cb = webrtc::make_ref_counted<CreateDescCb>();
+    worker.value()->CreateAnswer(
+        answer_cb.get(),
+        webrtc::PeerConnectionInterface::RTCOfferAnswerOptions());
+    {
+      std::unique_lock<std::mutex> lock(answer_cb->mu);
+      ASSERT_TRUE(answer_cb->cv.wait_for(lock, std::chrono::seconds(5),
+                                         [&] { return answer_cb->done; }));
+    }
+    ASSERT_NE(answer_cb->desc, nullptr);
+    std::string answer_sdp;
+    answer_cb->desc->ToString(&answer_sdp);
+
+    auto w_local_cb = webrtc::make_ref_counted<SetLocalCb>();
+    worker.value()->SetLocalDescription(std::move(answer_cb->desc), w_local_cb);
+    {
+      std::unique_lock<std::mutex> lock(w_local_cb->mu);
+      ASSERT_TRUE(w_local_cb->cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&] { return w_local_cb->done; }));
+      ASSERT_TRUE(w_local_cb->ok);
+    }
+
+    auto viewer_answer = webrtc::CreateSessionDescription(
+        webrtc::SdpType::kAnswer, answer_sdp, &parse_err);
+    ASSERT_NE(viewer_answer, nullptr);
+    auto v_remote_cb = webrtc::make_ref_counted<SetRemoteCb>();
+    viewer.value()->SetRemoteDescription(std::move(viewer_answer), v_remote_cb);
+    {
+      std::unique_lock<std::mutex> lock(v_remote_cb->mu);
+      ASSERT_TRUE(v_remote_cb->cv.wait_for(lock, std::chrono::seconds(5),
+                                           [&] { return v_remote_cb->done; }));
+      ASSERT_TRUE(v_remote_cb->ok);
+    }
+
+    // Wait until all 3 channels arrive on worker and are ALREADY kOpen.
+    std::vector<webrtc::scoped_refptr<webrtc::DataChannelInterface>> open_dcs;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+      {
+        std::lock_guard<std::mutex> lock(worker_obs.mu);
+        if (worker_obs.channels.size() == 3) {
+          bool all_open = true;
+          for (const auto& dc : worker_obs.channels) {
+            if (dc->state() != webrtc::DataChannelInterface::kOpen) {
+              all_open = false;
+              break;
+            }
+          }
+          if (all_open) {
+            open_dcs = worker_obs.channels;
+            break;
+          }
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(open_dcs.size(), 3u);
+
+    InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                       []() { return true; });
+    int64_t clock_ms = 10'000;
+    std::vector<Json::Value> sent_frames;
+    std::vector<Json::Value> emitted_signals;
+    auto session = PeerSessionTestAccessor::CreateReadySession(
+        120'000, 60'000, &input, []() -> DWORD { return 1; },
+        [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+        [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+        &sent_frames, kControlMode, 1, {}, false, {}, false, &emitted_signals,
+        WindowsDefaultTransportLimits(), "session-1",
+        /*skip_initial_channels=*/true);
+    PeerSessionTestAccessor::AttachPeerForTest(*session, worker.value());
+
+    for (auto& dc : open_dcs) {
+      session->OnDataChannel(dc);
+    }
+
+    EXPECT_TRUE(PeerSessionTestAccessor::ChannelsReady(*session));
+    EXPECT_TRUE(PeerSessionTestAccessor::VideoActivatedForTest(*session));
+    const auto count_type = [](const std::vector<Json::Value>& frames,
+                               const char* type) {
+      return std::count_if(frames.begin(), frames.end(),
+                           [type](const Json::Value& v) {
+                             return v["type"].asString() == type;
+                           });
+    };
+    EXPECT_EQ(count_type(sent_frames, kTopologyType), 1);
+    EXPECT_EQ(count_type(sent_frames, kQualityType), 1);
+    EXPECT_GE(count_type(emitted_signals, kStatusType), 1);
+
+    // Re-observing kOpen on control must not resend duplicate initial topology.
+    PeerSessionTestAccessor::HandleChannelStateForTest(*session,
+                                                       kControlChannel);
+    EXPECT_EQ(count_type(sent_frames, kTopologyType), 1);
+
+    viewer_obs.remote = nullptr;
+    worker_obs.remote = nullptr;
+    PeerSessionTestAccessor::DetachPeerForTest(*session);
+    viewer.value()->Close();
+  }
+  factory = nullptr;
+  signaling_thread->Stop();
+  worker_thread->Stop();
+  network_thread->Stop();
+  webrtc::CleanupSSL();
 }
 
 }  // namespace

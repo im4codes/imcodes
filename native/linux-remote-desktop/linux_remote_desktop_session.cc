@@ -530,6 +530,9 @@ void LinuxRemoteDesktopSession::CloseDataChannel(
   it->second->Close();
   channels_.erase(it);
   channel_observers_.erase(label);
+  if (channel == common::DataChannelKind::kControl) {
+    control_channel_announced_ = false;
+  }
 }
 
 void LinuxRemoteDesktopSession::SetAudioEnabled(bool enabled) noexcept {
@@ -561,6 +564,7 @@ void LinuxRemoteDesktopSession::CloseTransport() noexcept {
   if (video_track_) {
     video_track_ = nullptr;
   }
+  control_channel_announced_ = false;
   video_lease_.reset();
   for (auto& [label, channel] : channels_) {
     channel->UnregisterObserver();
@@ -660,6 +664,9 @@ void LinuxRemoteDesktopSession::OnDataChannel(
   channel_observers_[label] = std::move(observer);
   transport_core_.OnDataChannelState(CallbackStamp(), kind,
                                      DataChannelState::kOpen);
+  if (channel->state() == webrtc::DataChannelInterface::kOpen) {
+    OnChannelReady(kind);
+  }
 }
 
 void LinuxRemoteDesktopSession::LinuxDataChannelObserver::OnStateChange() {
@@ -675,6 +682,10 @@ void LinuxRemoteDesktopSession::OnChannelReady(DataChannelKind kind) {
     return;
   }
   if (kind == DataChannelKind::kControl) {
+    if (control_channel_announced_) {
+      return;
+    }
+    control_channel_announced_ = true;
     SendTopology();
     RequestImmediateVideoKeyframe();
   }
