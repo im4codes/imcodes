@@ -148,26 +148,38 @@ describe('memoryPruningCron', () => {
     expect(queries.some((s) => s.includes('ORDER BY p.updated_at ASC, p.id ASC'))).toBe(true);
   });
 
-  it('skips concurrent pod run when advisory lock is not acquired and releases lock on completion', async () => {
+  it('skips concurrent pod run when advisory lock is not acquired, releases lock on completion, and destroys connection if unlock fails', async () => {
     const calls: string[] = [];
+    const seenOptions: Array<{ destroyOnError?: boolean } | undefined> = [];
     let acquired = false;
+    let failUnlock = false;
     const conn = {
       queryOne: async (sql: string) => {
         if (sql.includes('pg_try_advisory_lock')) {
           calls.push('try_lock');
           return { acquired };
         }
+        if (sql.includes('pg_advisory_unlock')) {
+          calls.push('unlock');
+          if (failUnlock) throw new Error('unlock_canceled');
+          return { pg_advisory_unlock: true };
+        }
         return null;
       },
       query: async () => [],
-      execute: async (sql: string) => {
-        if (sql.includes('pg_advisory_unlock')) calls.push('unlock');
-        else calls.push('exec');
+      execute: async () => {
+        calls.push('exec');
         return { changes: 0 };
       },
     } as unknown as Database;
     const db = {
-      withConnection: async <T>(fn: (c: Database) => Promise<T>) => fn(conn),
+      withConnection: async <T>(
+        fn: (c: Database) => Promise<T>,
+        options?: { destroyOnError?: boolean },
+      ) => {
+        seenOptions.push(options);
+        return fn(conn);
+      },
     } as unknown as Database;
 
     const { memoryPruningCron } = await import('../src/cron/memory-pruning.js');
@@ -179,6 +191,20 @@ describe('memoryPruningCron', () => {
     await memoryPruningCron(makeEnv(db));
     expect(calls[0]).toBe('try_lock');
     expect(calls).toContain('exec');
+    expect(calls[calls.length - 1]).toBe('unlock');
+    expect(seenOptions[1]).toEqual({ destroyOnError: true });
+
+    // Unlock failure must throw so withConnection(destroyOnError: true) discards the session,
+    // while still clearing local pruningInFlight so the next tick runs cleanly.
+    calls.length = 0;
+    failUnlock = true;
+    await expect(memoryPruningCron(makeEnv(db))).rejects.toThrow('unlock_canceled');
+    expect(seenOptions[2]).toEqual({ destroyOnError: true });
+
+    failUnlock = false;
+    calls.length = 0;
+    await memoryPruningCron(makeEnv(db));
+    expect(calls[0]).toBe('try_lock');
     expect(calls[calls.length - 1]).toBe('unlock');
   });
 });

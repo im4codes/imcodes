@@ -2,10 +2,8 @@ import type { Database } from '../db/client.js';
 import { isMemoryNoiseSummary } from '../../../shared/memory-noise-patterns.js';
 import {
   completeMemoryMaintenancePending,
-  enqueueMemoryMaintenancePending,
   isWatermarkAfter,
   markMemoryMaintenancePendingRetry,
-  PENDING_RETRY_BASE_MS,
   readDueMemoryMaintenancePending,
   readMemoryMaintenanceWatermark,
   writeMemoryMaintenanceWatermark,
@@ -102,7 +100,7 @@ async function deleteNoiseBatch(db: Database, candidateIds: string[]): Promise<N
 
 interface PendingNoiseRow {
   projection_id: string;
-  enqueued_at: number | string;
+  generation: number | string;
   attempts: number;
   summary: string | null;
   status: string | null;
@@ -110,15 +108,17 @@ interface PendingNoiseRow {
 
 async function drainPendingNoiseCleanup(db: Database, batchSize: number): Promise<number> {
   const now = Date.now();
+  // FOR UPDATE OF q SKIP LOCKED skips any pending row held by an uncommitted writer tx immediately.
   const pendingRows = await readDueMemoryMaintenancePending<PendingNoiseRow>(
     db,
-    `SELECT q.projection_id, q.enqueued_at, q.attempts, p.summary, p.status
+    `SELECT q.projection_id, q.generation, q.attempts, p.summary, p.status
      FROM memory_maintenance_pending q
      LEFT JOIN shared_context_projections p ON p.id = q.projection_id
      WHERE q.task_kind = $1
        AND q.next_retry_at <= $2::bigint
-     ORDER BY q.next_retry_at ASC, q.enqueued_at ASC, q.projection_id ASC
-     LIMIT $3`,
+     ORDER BY q.next_retry_at ASC, q.generation ASC, q.projection_id ASC
+     LIMIT $3
+     FOR UPDATE OF q SKIP LOCKED`,
     [NOISE_CLEANUP_WATERMARK_NAME, now, batchSize],
   );
   if (pendingRows.length === 0) return 0;
@@ -129,7 +129,7 @@ async function drainPendingNoiseCleanup(db: Database, batchSize: number): Promis
     if (isActiveNoiseProjection(row)) {
       badIds.push(row.projection_id);
     } else {
-      await completeMemoryMaintenancePending(db, NOISE_CLEANUP_WATERMARK_NAME, row.projection_id, Number(row.enqueued_at));
+      await completeMemoryMaintenancePending(db, NOISE_CLEANUP_WATERMARK_NAME, row.projection_id, row.generation);
     }
   }
 
@@ -140,11 +140,11 @@ async function drainPendingNoiseCleanup(db: Database, batchSize: number): Promis
 
   for (const id of badIds) {
     const row = byId.get(id)!;
-    const enqueuedAt = Number(row.enqueued_at);
     if (skippedSet.has(id)) {
-      await markMemoryMaintenancePendingRetry(db, NOISE_CLEANUP_WATERMARK_NAME, id, enqueuedAt, row.attempts, 'row_locked');
+      // Non-blocking retry mark (exact generation + SKIP LOCKED); if a writer holds the row it stays queued.
+      await markMemoryMaintenancePendingRetry(db, NOISE_CLEANUP_WATERMARK_NAME, id, row.generation, row.attempts, 'row_locked');
     } else {
-      await completeMemoryMaintenancePending(db, NOISE_CLEANUP_WATERMARK_NAME, id, enqueuedAt);
+      await completeMemoryMaintenancePending(db, NOISE_CLEANUP_WATERMARK_NAME, id, row.generation);
     }
   }
   return outcome.deleted;
@@ -179,26 +179,31 @@ export async function purgeRemoteMemoryNoiseProjections(
     if (rows.length === 0) break;
 
     const badIds = rows.filter((row) => isActiveNoiseProjection(row)).map((row) => row.id);
+    let skippedSet = new Set<string>();
     if (badIds.length > 0) {
       const outcome = await deleteNoiseBatch(db, badIds);
       totalDeleted += outcome.deleted;
-      // Preserve lock-skipped candidates in the durable retry queue before advancing cursor.
-      for (const skippedId of outcome.skippedIds) {
-        await enqueueMemoryMaintenancePending(db, NOISE_CLEANUP_WATERMARK_NAME, skippedId, PENDING_RETRY_BASE_MS, 'row_locked');
+      skippedSet = new Set(outcome.skippedIds);
+    }
+
+    // Advance the historical cursor strictly up to the last contiguous non-skipped row.
+    // Never write into memory_maintenance_pending while a writer holds the parent lock (avoids lock waits/deadlocks);
+    // lock-skipped rows are revisited on the next tick once unlocked (and trigger-updated rows are enqueued atomically).
+    let safeCursor: MemoryMaintenanceWatermark | null = null;
+    for (const row of rows) {
+      if (skippedSet.has(row.id)) break;
+      const rowUpdatedAt = Number(row.updated_at ?? 0);
+      if (Number.isFinite(rowUpdatedAt)) {
+        safeCursor = { updatedAt: rowUpdatedAt, id: row.id };
       }
     }
 
-    const lastRow = rows[rows.length - 1]!;
-    const lastUpdatedAt = Number(lastRow.updated_at ?? 0);
-    if (Number.isFinite(lastUpdatedAt)) {
-      const nextCursor: MemoryMaintenanceWatermark = { updatedAt: lastUpdatedAt, id: lastRow.id };
-      if (isWatermarkAfter(nextCursor, cursor)) {
-        cursor = nextCursor;
-        await writeMemoryMaintenanceWatermark(db, NOISE_CLEANUP_WATERMARK_NAME, cursor);
-      }
+    if (safeCursor && isWatermarkAfter(safeCursor, cursor)) {
+      cursor = safeCursor;
+      await writeMemoryMaintenanceWatermark(db, NOISE_CLEANUP_WATERMARK_NAME, cursor);
     }
 
-    if (rows.length < batchSize) break;
+    if (skippedSet.size > 0 || rows.length < batchSize) break;
   }
 
   return totalDeleted;

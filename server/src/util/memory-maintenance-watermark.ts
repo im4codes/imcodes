@@ -105,13 +105,11 @@ export async function enqueueMemoryMaintenancePending(
   const now = Date.now();
   const nextRetryAt = now + Math.max(0, Math.trunc(delayMs));
   try {
+    // DO NOTHING on conflict so an existing trigger-owned generation/retry row is never stomped or blocked.
     await db.execute(
-      `INSERT INTO memory_maintenance_pending (task_kind, projection_id, enqueued_at, attempts, next_retry_at, last_error)
-       VALUES ($1, $2, $3::bigint, 0, $4::bigint, $5)
-       ON CONFLICT (task_kind, projection_id) DO UPDATE SET
-         enqueued_at = GREATEST(memory_maintenance_pending.enqueued_at, EXCLUDED.enqueued_at),
-         next_retry_at = LEAST(memory_maintenance_pending.next_retry_at, EXCLUDED.next_retry_at),
-         last_error = COALESCE(EXCLUDED.last_error, memory_maintenance_pending.last_error)`,
+      `INSERT INTO memory_maintenance_pending (task_kind, projection_id, generation, enqueued_at, attempts, next_retry_at, last_error)
+       VALUES ($1, $2, nextval('memory_maintenance_generation_seq'), $3::bigint, 0, $4::bigint, $5)
+       ON CONFLICT (task_kind, projection_id) DO NOTHING`,
       [taskKind, projectionId, now, nextRetryAt, lastError],
     );
   } catch (err) {
@@ -124,7 +122,7 @@ export async function markMemoryMaintenancePendingRetry(
   db: Database,
   taskKind: MemoryMaintenanceTaskKind,
   projectionId: string,
-  observedEnqueuedAt: number,
+  observedGeneration: number | string,
   currentAttempts: number,
   lastError: string | null = null,
 ): Promise<void> {
@@ -132,15 +130,25 @@ export async function markMemoryMaintenancePendingRetry(
   const nextAttempts = Math.max(0, Math.trunc(currentAttempts)) + 1;
   const nextRetryAt = Date.now() + computePendingRetryDelayMs(nextAttempts - 1);
   try {
+    // Lock non-blockingly and match EXACT generation so concurrent trigger updates are never overwritten or awaited.
     await db.execute(
-      `UPDATE memory_maintenance_pending
+      `WITH target AS (
+         SELECT task_kind, projection_id, generation
+         FROM memory_maintenance_pending
+         WHERE task_kind = $1
+           AND projection_id = $2
+           AND generation = $3::bigint
+         FOR UPDATE SKIP LOCKED
+       )
+       UPDATE memory_maintenance_pending q
        SET attempts = $4,
            next_retry_at = $5::bigint,
            last_error = $6
-       WHERE task_kind = $1
-         AND projection_id = $2
-         AND enqueued_at <= $3::bigint`,
-      [taskKind, projectionId, Math.trunc(observedEnqueuedAt), nextAttempts, nextRetryAt, lastError],
+       FROM target t
+       WHERE q.task_kind = t.task_kind
+         AND q.projection_id = t.projection_id
+         AND q.generation = t.generation`,
+      [taskKind, projectionId, String(observedGeneration), nextAttempts, nextRetryAt, lastError],
     );
   } catch (err) {
     if (isMissingMaintenanceTableError(err)) return;
@@ -152,16 +160,26 @@ export async function completeMemoryMaintenancePending(
   db: Database,
   taskKind: MemoryMaintenanceTaskKind,
   projectionId: string,
-  observedEnqueuedAt: number,
+  observedGeneration: number | string,
 ): Promise<void> {
   if (typeof db.execute !== 'function') return;
   try {
+    // Lock non-blockingly and match EXACT generation so an older ACK never deletes a newer same-ms update.
     await db.execute(
-      `DELETE FROM memory_maintenance_pending
-       WHERE task_kind = $1
-         AND projection_id = $2
-         AND enqueued_at <= $3::bigint`,
-      [taskKind, projectionId, Math.trunc(observedEnqueuedAt)],
+      `WITH target AS (
+         SELECT task_kind, projection_id, generation
+         FROM memory_maintenance_pending
+         WHERE task_kind = $1
+           AND projection_id = $2
+           AND generation = $3::bigint
+         FOR UPDATE SKIP LOCKED
+       )
+       DELETE FROM memory_maintenance_pending q
+       USING target t
+       WHERE q.task_kind = t.task_kind
+         AND q.projection_id = t.projection_id
+         AND q.generation = t.generation`,
+      [taskKind, projectionId, String(observedGeneration)],
     );
   } catch (err) {
     if (isMissingMaintenanceTableError(err)) return;
@@ -169,7 +187,7 @@ export async function completeMemoryMaintenancePending(
   }
 }
 
-export async function readDueMemoryMaintenancePending<T = { projection_id: string; enqueued_at: number | string; attempts: number }>(
+export async function readDueMemoryMaintenancePending<T = { projection_id: string; generation: number | string; attempts: number }>(
   db: Database,
   sql: string,
   params: unknown[],

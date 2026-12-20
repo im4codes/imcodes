@@ -143,14 +143,15 @@ describe('purgeRemoteMemoryNoiseProjections', () => {
     ]);
   });
 
-  it('enqueues SKIP LOCKED rows and cleans late/out-of-order rows via memory_maintenance_pending', async () => {
+  it('holds cursor before SKIP LOCKED rows without blocking on pending writes, retries after unlock, and cleans late/out-of-order rows via pending', async () => {
     const projections = new Map<string, { id: string; summary: string; updated_at: number; status: string }>([
       ['a', { id: 'a', summary: '**Assistant:** [API Error: Connection error. (cause: fetch failed)]', updated_at: 100, status: 'active' }],
     ]);
-    const pending = new Map<string, { projection_id: string; enqueued_at: number; attempts: number; next_retry_at: number }>();
+    const pending = new Map<string, { projection_id: string; generation: number; attempts: number; next_retry_at: number }>();
     let watermark: { watermark_updated_at: number; watermark_id: string } | null = null;
     let lockedId: string | null = 'a';
     const deletedIds: string[] = [];
+    let pendingWriteCalls = 0;
 
     const makeTx = () => ({
       query: async (sql: string, params: unknown[] = []) => {
@@ -183,7 +184,7 @@ describe('purgeRemoteMemoryNoiseProjections', () => {
         if (sql.includes('FROM memory_maintenance_pending')) {
           const now = params[1] as number;
           return [...pending.values()]
-            .filter((q) => q.next_retry_at <= now)
+            .filter((q) => q.next_retry_at <= now && q.projection_id !== lockedId)
             .map((q) => {
               const p = projections.get(q.projection_id);
               return { ...q, summary: p?.summary ?? null, status: p?.status ?? null };
@@ -204,42 +205,42 @@ describe('purgeRemoteMemoryNoiseProjections', () => {
           return { changes: 1 };
         }
         if (sql.includes('INSERT INTO memory_maintenance_pending')) {
-          const id = params[1] as string;
-          pending.set(id, {
-            projection_id: id,
-            enqueued_at: params[2] as number,
-            attempts: 0,
-            next_retry_at: 0, // make immediately due for test determinism
-          });
+          pendingWriteCalls++;
           return { changes: 1 };
         }
         if (sql.includes('DELETE FROM memory_maintenance_pending')) {
-          pending.delete(params[1] as string);
-          return { changes: 1 };
+          const id = params[1] as string;
+          const gen = Number(params[2]);
+          if (pending.get(id)?.generation === gen) {
+            pending.delete(id);
+            return { changes: 1 };
+          }
+          return { changes: 0 };
         }
         return { changes: 0 };
       },
       transaction: async <T>(fn: (innerTx: Database) => Promise<T>) => fn(makeTx()),
     } as unknown as Database;
 
-    // 1. Run while 'a' is locked -> cursor advances to (100, 'a'), 'a' is enqueued in pending (NOT lost!)
+    // 1. Run while 'a' is locked -> does NOT write pending (zero lock wait!) and does NOT advance cursor past 'a'
     await expect(purgeRemoteMemoryNoiseProjections(db)).resolves.toBe(0);
-    expect(watermark).toEqual({ watermark_updated_at: 100, watermark_id: 'a' });
-    expect(pending.has('a')).toBe(true);
+    expect(watermark).toBeNull();
+    expect(pendingWriteCalls).toBe(0);
 
-    // 2. Late/out-of-order row 'b' with updated_at=99 (< watermark 100) enters pending via trigger
+    // 2. Late/out-of-order row 'b' with updated_at=99 enters pending via trigger
     projections.set('b', {
       id: 'b',
       summary: '**Assistant:** [API Error: Connection error. (cause: fetch failed)]',
       updated_at: 99,
       status: 'active',
     });
-    pending.set('b', { projection_id: 'b', enqueued_at: Date.now(), attempts: 0, next_retry_at: 0 });
+    pending.set('b', { projection_id: 'b', generation: 2, attempts: 0, next_retry_at: 0 });
 
-    // 3. Unlock 'a' and re-run -> both 'a' and late row 'b' are deleted from pending!
+    // 3. Unlock 'a' and re-run -> 'b' is deleted from pending and 'a' is deleted from cursor scan!
     lockedId = null;
     await expect(purgeRemoteMemoryNoiseProjections(db)).resolves.toBe(2);
     expect(deletedIds.sort()).toEqual(['a', 'b']);
+    expect(watermark).toEqual({ watermark_updated_at: 100, watermark_id: 'a' });
     expect(pending.size).toBe(0);
   });
 });

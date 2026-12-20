@@ -52,6 +52,7 @@ import {
   backfillEmbeddings,
 } from '../src/util/embedding.js';
 import {
+  completeMemoryMaintenancePending,
   isWatermarkAfter,
   readMemoryMaintenanceWatermark,
   writeMemoryMaintenanceWatermark,
@@ -80,12 +81,15 @@ describe('Memory Optimization Phase 1', () => {
     expect(m158).toContain('DROP INDEX CONCURRENTLY IF EXISTS idx_shared_context_projections_summary_trgm;');
 
     const m159 = readFileSync(join(MIGRATIONS_DIR, '159_memory_orphan_trigger_and_autovacuum.sql'), 'utf8');
+    expect(m159).toContain('CREATE SEQUENCE IF NOT EXISTS memory_maintenance_generation_seq;');
     expect(m159).toContain('CREATE OR REPLACE FUNCTION trg_delete_projection_embedding()');
     expect(m159).toContain('DROP TRIGGER IF EXISTS trg_shared_context_projections_delete_embedding');
     expect(m159).toContain('AFTER DELETE ON shared_context_projections');
     expect(m159).toContain('autovacuum_analyze_scale_factor = 0.02');
     expect(m159).toContain('autovacuum_vacuum_scale_factor = 0.05');
     expect(m159).toContain('CREATE TABLE IF NOT EXISTS memory_maintenance_watermarks');
+    expect(m159).toContain('CREATE TABLE IF NOT EXISTS memory_maintenance_pending');
+    expect(m159).toContain("nextval('memory_maintenance_generation_seq')");
 
     const m042 = readFileSync(join(MIGRATIONS_DIR, '042_pgvector_embeddings.sql'), 'utf8');
     expect(m042).toContain('DROP TABLE IF EXISTS shared_context_embeddings;');
@@ -116,14 +120,15 @@ describe('Memory Optimization Phase 1', () => {
     expect(ops[2]!.sql).toContain('DELETE FROM shared_context_projections');
   });
 
-  it('backfillEmbeddings uses p.status = active, retries failed rows via pending without blocking later rows, and continues across batches past 500 embedded rows', async () => {
+  it('backfillEmbeddings uses p.status = active, generation-versioned pending retries (ignoring future embedding clock), and continues past 500 embedded rows', async () => {
     const projections: Array<{ id: string; summary: string; updated_at: number; status: string }> = [
       { id: 'p1', summary: 'One', updated_at: 100, status: 'active' },
       { id: 'p2', summary: 'Two', updated_at: 200, status: 'active' },
       { id: 'p3', summary: 'Three', updated_at: 300, status: 'active' },
     ];
     const embeddings = new Map<string, number>([['p1', 1000]]);
-    const pending = new Map<string, { projection_id: string; enqueued_at: number; attempts: number; next_retry_at: number }>();
+    const pending = new Map<string, { projection_id: string; generation: number; attempts: number; next_retry_at: number }>();
+    let nextGen = 1;
     let watermark: { watermark_updated_at: number; watermark_id: string } | null = null;
     const candidateSqls: string[] = [];
     let existingProbeCount = 0;
@@ -147,8 +152,6 @@ describe('Memory Optimization Phase 1', () => {
                 ...q,
                 summary: p?.summary ?? null,
                 status: p?.status ?? null,
-                existing_source_id: p && embeddings.has(p.id) ? p.id : null,
-                existing_created_at: p && embeddings.has(p.id) ? embeddings.get(p.id)! : null,
               };
             });
         }
@@ -174,17 +177,24 @@ describe('Memory Optimization Phase 1', () => {
         }
         if (sql.includes('INSERT INTO memory_maintenance_pending')) {
           const id = params[1] as string;
-          pending.set(id, {
-            projection_id: id,
-            enqueued_at: params[2] as number,
-            attempts: 0,
-            next_retry_at: 0,
-          });
+          if (!pending.has(id)) {
+            pending.set(id, {
+              projection_id: id,
+              generation: nextGen++,
+              attempts: 0,
+              next_retry_at: 0,
+            });
+          }
           return { changes: 1 };
         }
         if (sql.includes('DELETE FROM memory_maintenance_pending')) {
-          pending.delete(params[1] as string);
-          return { changes: 1 };
+          const id = params[1] as string;
+          const gen = Number(params[2]);
+          if (pending.get(id)?.generation === gen) {
+            pending.delete(id);
+            return { changes: 1 };
+          }
+          return { changes: 0 };
         }
         if (sql.includes('INSERT INTO shared_context_embeddings')) {
           embeddings.set(params[1] as string, Date.now());
@@ -230,13 +240,21 @@ describe('Memory Optimization Phase 1', () => {
     await expect(backfillEmbeddings(db)).resolves.toBe(1);
     expect(embeddings.has('bulk-0501')).toBe(true);
 
-    // Late/out-of-order row (updated_at=50 < watermark) enqueued by trigger IS embedded via pending!
-    projections.push({ id: 'late-0', summary: 'Late summary', updated_at: 50, status: 'active' });
-    pending.set('late-0', { projection_id: 'late-0', enqueued_at: Date.now() + 1000, attempts: 0, next_retry_at: 0 });
+    // Late/out-of-order row (updated_at=50 < watermark) with a FUTURE-timestamped old embedding MUST still re-embed!
+    projections.push({ id: 'late-0', summary: 'Late summary v2', updated_at: 50, status: 'active' });
+    embeddings.set('late-0', Date.now() + 60_000);
+    pending.set('late-0', { projection_id: 'late-0', generation: nextGen++, attempts: 0, next_retry_at: 0 });
     embedMock.mockResolvedValueOnce(new Float32Array(384).fill(0.6));
     await expect(backfillEmbeddings(db)).resolves.toBe(1);
-    expect(embeddings.has('late-0')).toBe(true);
     expect(pending.has('late-0')).toBe(false);
+
+    // Old generation ACK MUST NOT delete a newer same-ms generation!
+    const oldGen = nextGen++;
+    const newGen = nextGen++;
+    pending.set('same-ms', { projection_id: 'same-ms', generation: newGen, attempts: 0, next_retry_at: 0 });
+    await completeMemoryMaintenancePending(db, 'embedding_backfill', 'same-ms', oldGen);
+    expect(pending.has('same-ms')).toBe(true);
+    expect(pending.get('same-ms')?.generation).toBe(newGen);
 
     // Unavailable embedding worker does not advance watermark past unembedded row
     const wmBeforeUnavailable = watermark;

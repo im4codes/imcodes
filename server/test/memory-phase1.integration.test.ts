@@ -14,6 +14,7 @@ import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { splitSqlStatements } from '../src/db/sql-lexer.js';
 import { purgeRemoteMemoryNoiseProjections } from '../src/util/memory-noise-cleanup.js';
+import { completeMemoryMaintenancePending } from '../src/util/memory-maintenance-watermark.js';
 import { EMBEDDING_DIM, embeddingToSql } from '../../shared/embedding-config.js';
 
 const MIGRATIONS_DIR = join(import.meta.dirname, '..', 'src', 'db', 'migrations');
@@ -245,16 +246,20 @@ describe('Memory Optimization Phase 1 (real PostgreSQL)', () => {
         [`emb:${raceId}`, raceId, vecSql(0.4), now],
       );
 
-      // Hold exclusive row lock while updating noise -> clean summary; purgeRemoteMemoryNoiseProjections skips & enqueues
+      // Hold exclusive row lock on BOTH projection AND pending row (via trigger) with strict lock_timeout;
+      // purgeRemoteMemoryNoiseProjections MUST return immediately without blocking or timing out!
       const connB = createDatabase(process.env.TEST_DATABASE_URL!);
+      await db.exec("SET lock_timeout = '2500ms'; SET statement_timeout = '8000ms';");
       try {
         await connB.transaction(async (txB) => {
           await txB.execute(
             `UPDATE shared_context_projections SET summary = 'Useful recovered summary', updated_at = $2 WHERE id = $1`,
             [raceId, now + 1000],
           );
+          const startedAt = Date.now();
           const deletedWhileLocked = await purgeRemoteMemoryNoiseProjections(db, { batchSize: 10, maxBatches: 1 });
           expect(deletedWhileLocked).toBe(0);
+          expect(Date.now() - startedAt).toBeLessThan(1500);
         });
       } finally {
         await connB.close();
@@ -272,6 +277,38 @@ describe('Memory Optimization Phase 1 (real PostgreSQL)', () => {
         [`emb:${raceId}`],
       );
       expect(embStillAlive?.id).toBe(`emb:${raceId}`);
+
+      // B2. Generation sequence strictly distinguishes back-to-back same-ms updates (old ACK never deletes new task!)
+      const genId = 'p1-gen-seq';
+      await db.execute(
+        `INSERT INTO shared_context_projections (
+           id, server_id, scope, user_id, project_id, projection_class,
+           source_event_ids_json, summary, content_json, status, created_at, updated_at, replicated_at
+         ) VALUES ($1, $2, 'personal', $3, 'proj-1', 'recent_summary', '[]'::jsonb, 'Gen A', '{}'::jsonb, 'active', $4, $4, $4)`,
+        [genId, srvId, userId, now],
+      );
+      const genA = await db.queryOne<{ generation: string }>(
+        "SELECT generation::text AS generation FROM memory_maintenance_pending WHERE task_kind = 'embedding_backfill' AND projection_id = $1",
+        [genId],
+      );
+      await db.execute("UPDATE shared_context_projections SET summary = 'Gen B' WHERE id = $1", [genId]);
+      const genB = await db.queryOne<{ generation: string }>(
+        "SELECT generation::text AS generation FROM memory_maintenance_pending WHERE task_kind = 'embedding_backfill' AND projection_id = $1",
+        [genId],
+      );
+      expect(BigInt(genB!.generation) > BigInt(genA!.generation)).toBe(true);
+      await completeMemoryMaintenancePending(db, 'embedding_backfill', genId, genA!.generation);
+      const afterStaleAck = await db.queryOne<{ generation: string }>(
+        "SELECT generation::text AS generation FROM memory_maintenance_pending WHERE task_kind = 'embedding_backfill' AND projection_id = $1",
+        [genId],
+      );
+      expect(afterStaleAck?.generation).toBe(genB!.generation);
+      await completeMemoryMaintenancePending(db, 'embedding_backfill', genId, genB!.generation);
+      const afterCurrentAck = await db.queryOne<{ generation: string }>(
+        "SELECT generation::text AS generation FROM memory_maintenance_pending WHERE task_kind = 'embedding_backfill' AND projection_id = $1",
+        [genId],
+      );
+      expect(afterCurrentAck).toBeNull();
 
       // C. Real 2-connection ctid-bound orphan sweep proof: concurrent ON CONFLICT DO UPDATE changes ctid -> new tuple preserved!
       const orphanRaceId = 'p1-orphan-race';

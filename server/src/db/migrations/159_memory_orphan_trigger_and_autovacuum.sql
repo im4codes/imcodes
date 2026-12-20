@@ -2,8 +2,11 @@
 -- 159_memory_orphan_trigger_and_autovacuum.sql
 -- Guarantee projection deletes (including FK cascades from servers/teams) never
 -- leave orphan embeddings, tune autovacuum thresholds on shared_context_embeddings,
--- and add monotonic watermarks plus a transactional pending queue so late/out-of-order
--- writes, same-ms smaller IDs, lock skips, and transient embedding failures are never lost.
+-- and add monotonic watermarks plus a generation-versioned pending queue so
+-- late/out-of-order writes, same-ms updates, lock skips, and transient embedding
+-- failures are never lost or shadowed by clock skew.
+
+CREATE SEQUENCE IF NOT EXISTS memory_maintenance_generation_seq;
 
 CREATE TABLE IF NOT EXISTS memory_maintenance_watermarks (
   name                 TEXT PRIMARY KEY,
@@ -15,12 +18,17 @@ CREATE TABLE IF NOT EXISTS memory_maintenance_watermarks (
 CREATE TABLE IF NOT EXISTS memory_maintenance_pending (
   task_kind      TEXT NOT NULL,
   projection_id  TEXT NOT NULL,
+  generation     BIGINT NOT NULL DEFAULT nextval('memory_maintenance_generation_seq'),
   enqueued_at    BIGINT NOT NULL DEFAULT 0,
   attempts       INTEGER NOT NULL DEFAULT 0,
   next_retry_at  BIGINT NOT NULL DEFAULT 0,
   last_error     TEXT,
   PRIMARY KEY (task_kind, projection_id)
 );
+
+-- Upgrade safety if an earlier partial/prior revision created the table without generation.
+ALTER TABLE memory_maintenance_pending
+  ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT nextval('memory_maintenance_generation_seq');
 
 -- Drop ONLY an INVALID interrupted concurrent build of the pending queue index so retries recover cleanly.
 DO $$
@@ -41,7 +49,7 @@ BEGIN
 END $$;
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memory_maintenance_pending_due
-  ON memory_maintenance_pending (task_kind, next_retry_at ASC, enqueued_at ASC, projection_id ASC);
+  ON memory_maintenance_pending (task_kind, next_retry_at ASC, generation ASC, projection_id ASC);
 
 CREATE OR REPLACE FUNCTION trg_delete_projection_embedding()
 RETURNS TRIGGER AS $$
@@ -69,11 +77,12 @@ DECLARE
   v_now BIGINT := (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint;
 BEGIN
   IF NEW.status = 'active' AND NEW.summary IS NOT NULL AND NEW.summary != '' THEN
-    INSERT INTO memory_maintenance_pending (task_kind, projection_id, enqueued_at, attempts, next_retry_at)
+    INSERT INTO memory_maintenance_pending (task_kind, projection_id, generation, enqueued_at, attempts, next_retry_at)
     VALUES
-      ('noise_cleanup', NEW.id, v_now, 0, 0),
-      ('embedding_backfill', NEW.id, v_now, 0, 0)
+      ('noise_cleanup', NEW.id, nextval('memory_maintenance_generation_seq'), v_now, 0, 0),
+      ('embedding_backfill', NEW.id, nextval('memory_maintenance_generation_seq'), v_now, 0, 0)
     ON CONFLICT (task_kind, projection_id) DO UPDATE SET
+      generation = EXCLUDED.generation,
       enqueued_at = GREATEST(memory_maintenance_pending.enqueued_at, EXCLUDED.enqueued_at),
       attempts = 0,
       next_retry_at = 0,

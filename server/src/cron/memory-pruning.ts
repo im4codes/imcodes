@@ -146,9 +146,14 @@ export async function memoryPruningCron(env: Env): Promise<void> {
         try {
           await runMemoryPruningBody({ ...env, DB: conn });
         } finally {
-          await conn.execute('SELECT pg_advisory_unlock($1::bigint)', [MEMORY_PRUNING_ADVISORY_LOCK_KEY]).catch(() => {});
+          try {
+            await conn.queryOne('SELECT pg_advisory_unlock($1::bigint)', [MEMORY_PRUNING_ADVISORY_LOCK_KEY]);
+          } catch (unlockErr) {
+            logger.error({ err: unlockErr }, 'memory-pruning: failed to release advisory lock; destroying connection');
+            throw unlockErr;
+          }
         }
-      });
+      }, { destroyOnError: true });
       return;
     }
     await runMemoryPruningBody(env);
