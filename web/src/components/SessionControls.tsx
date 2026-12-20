@@ -4460,6 +4460,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }) => void>(() => {});
   const [menuOpen, setMenuOpen] = useState(false);
   const [atPickerOpen, setAtPickerOpen] = useState(false);
+  const atPickerOpenRef = useRef(atPickerOpen);
+  atPickerOpenRef.current = atPickerOpen;
   const [atQuery, setAtQuery] = useState('');
   const [atPickerStage, setAtPickerStage] = useState<'choose' | 'files' | 'agents' | 'mode' | 'team' | 'aliases' | 'machines' | 'servers' | 'skills'>('choose');
   const atPickerStageRef = useRef(atPickerStage);
@@ -4564,6 +4566,47 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       inlineTriggerRangeRef.current = null;
     }
   }, []);
+  const resolveAtServerStageQuery = useCallback((textBeforeCaret: string, caretOffset: number): { index: number; query: string } | null => {
+    if (!atPickerOpenRef.current || atPickerStageRef.current !== 'servers') return null;
+    const activeAt = activeButtonTriggerRef.current?.kind === 'at' ? activeButtonTriggerRef.current : null;
+    const trackedAt = inlineTriggerRangeRef.current?.owner === 'at' ? inlineTriggerRangeRef.current : null;
+    const symbolStart = activeAt?.symbolStart ?? trackedAt?.symbolStart ?? -1;
+    if (symbolStart < 0 || symbolStart >= caretOffset) return null;
+    if (!/[@\uFF20]/u.test(textBeforeCaret[symbolStart] ?? '')) return null;
+    const serverQuery = textBeforeCaret.slice(symbolStart + 1, caretOffset);
+    if (/[\r\n@\uFF20]/u.test(serverQuery)) return null;
+    return { index: symbolStart, query: serverQuery };
+  }, []);
+  const syncAtServerPickerAfterManualEdit = useCallback((editingText: string, caretOffset: number) => {
+    if (!atPickerOpenRef.current || atPickerStageRef.current !== 'servers') return;
+    const textBeforeCaret = editingText.slice(0, caretOffset);
+    const resolved = resolveAtServerStageQuery(textBeforeCaret, caretOffset);
+    if (!resolved) {
+      activeButtonTriggerRef.current = null;
+      clearInlineTriggerRange('at');
+      setAtPickerOpen(false);
+      handleAtPickerStageChange('choose');
+      setAtQuery('');
+      return;
+    }
+    setInlineTriggerRange({
+      owner: 'at',
+      kind: 'at',
+      start: resolved.index,
+      symbolStart: resolved.index,
+      end: caretOffset,
+      textSnapshot: editingText,
+    });
+    if (activeButtonTriggerRef.current?.kind === 'at') {
+      const btn = activeButtonTriggerRef.current;
+      activeButtonTriggerRef.current = {
+        ...btn,
+        textSnapshot: editingText,
+        insertedText: editingText.slice(btn.start, caretOffset),
+      };
+    }
+    setAtQuery(resolved.query);
+  }, [clearInlineTriggerRange, handleAtPickerStageChange, resolveAtServerStageQuery, setInlineTriggerRange]);
   const consumeInlineTriggerRange = useCallback((
     owner: InlinePickerOwner,
     allowedKinds?: readonly InlineTriggerRangeKind[],
@@ -14476,6 +14519,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         sel?.addRange(range);
       } catch { /* jsdom lacks Selection API */ }
       syncInlineMachinePicker(next, allowMachineTriggerPaste);
+      syncAtServerPickerAfterManualEdit(next, next.length);
     }
     queueMicrotask(() => {
       quickPhraseInputSuppressRef.current = false;
@@ -19032,18 +19076,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 // When already inside the `servers` stage, allow spaces and
                 // pasted `::(<id>)-(<name>)` queries from the tracked `@` start
                 // through the caret without relaxing normal `@`/email rules.
-                const serverStageTrackedAt = ((): { index: number; query: string } | null => {
-                  if (!atPickerOpen || atPickerStageRef.current !== 'servers') return null;
-                  const tracked = inlineTriggerRangeRef.current?.owner === 'at'
-                    ? inlineTriggerRangeRef.current
-                    : null;
-                  const symbolStart = tracked?.symbolStart ?? -1;
-                  if (symbolStart < 0 || symbolStart >= caretOffset) return null;
-                  if (!/[@\uFF20]/u.test(text[symbolStart] ?? '')) return null;
-                  const serverQuery = text.slice(symbolStart + 1, caretOffset);
-                  if (/[\r\n@\uFF20]/u.test(serverQuery)) return null;
-                  return { index: symbolStart, query: serverQuery };
-                })();
+                const serverStageTrackedAt = resolveAtServerStageQuery(text, caretOffset);
                 const singleAt = serverStageTrackedAt ? null : text.match(/[@\uFF20]([^\s@\uFF20]*)$/);
                 if (serverStageTrackedAt || singleAt) {
                   const query = serverStageTrackedAt ? serverStageTrackedAt.query : singleAt![1];

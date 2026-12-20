@@ -303,6 +303,39 @@ describe('SessionControls — server marker insertion & resolvedServers send ext
       expect(editor.textContent).toBe('::(srv_mini)-(mini) ');
     });
   });
+
+  it('syncs server query and replace range when real paste falls back to manual insertion (execCommand returns false)', async () => {
+    const { container, editor } = renderControls();
+
+    // Open @ picker and enter Servers category.
+    editor.textContent = '@';
+    fireEvent.input(editor);
+    await waitFor(() => expect(container.textContent).toContain('server_ref.category_desc'));
+    fireEvent.click(findChooserRow(container, 'server_ref.category_desc'));
+    await waitFor(() => expect(container.querySelector('[data-testid="at-picker-server-srv_k1"]')).not.toBeNull());
+
+    // Simulate manual paste fallback where document.execCommand('insertText') returns false.
+    editor.focus();
+    execCommandMock.mockReturnValueOnce(false);
+    fireEvent.paste(editor, {
+      clipboardData: {
+        files: [],
+        getData: (type: string) => (type === 'text/plain' ? '::(srv_mini)-(mini (prod))' : ''),
+      },
+    });
+
+    await waitFor(() => {
+      const options = container.querySelectorAll('[data-testid^="at-picker-server-srv_"]');
+      expect(options).toHaveLength(1);
+      expect(options[0]!.getAttribute('data-testid')).toBe('at-picker-server-srv_mini');
+    });
+
+    // Clicking the matched server must replace the full pasted span cleanly.
+    fireEvent.click(container.querySelector('[data-testid="at-picker-server-srv_mini"]') as HTMLElement);
+    await waitFor(() => {
+      expect(editor.textContent).toBe('::(srv_mini)-(mini) ');
+    });
+  });
 });
 
 describe('ChatMarkdown — .chat-server-ref-chip rendering', () => {
