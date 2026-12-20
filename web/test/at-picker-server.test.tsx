@@ -316,6 +316,7 @@ describe('SessionControls — server marker insertion & resolvedServers send ext
 
     // Simulate manual paste fallback where document.execCommand('insertText') returns false.
     editor.focus();
+    window.getSelection()!.collapse(editor.firstChild!, 1);
     execCommandMock.mockReturnValueOnce(false);
     fireEvent.paste(editor, {
       clipboardData: {
@@ -334,6 +335,78 @@ describe('SessionControls — server marker insertion & resolvedServers send ext
     fireEvent.click(container.querySelector('[data-testid="at-picker-server-srv_mini"]') as HTMLElement);
     await waitFor(() => {
       expect(editor.textContent).toBe('::(srv_mini)-(mini) ');
+    });
+  });
+
+  it('preserves trailing text on mid-sentence manual paste for both full markers and short queries', async () => {
+    // Case A: paste full spaced marker at `@` in the middle of a sentence.
+    const first = renderControls();
+    first.editor.textContent = 'Please @ 检查日志';
+    first.editor.focus();
+    const selA = window.getSelection()!;
+    selA.collapse(first.editor.firstChild!, 8);
+    fireEvent.input(first.editor);
+    await waitFor(() => expect(first.container.textContent).toContain('server_ref.category_desc'));
+    fireEvent.click(findChooserRow(first.container, 'server_ref.category_desc'));
+    await waitFor(() => expect(first.container.querySelector('[data-testid="at-picker-server-srv_k1"]')).not.toBeNull());
+
+    first.editor.focus();
+    selA.collapse(first.editor.firstChild!, 8);
+    execCommandMock.mockReturnValueOnce(false);
+    fireEvent.paste(first.editor, {
+      clipboardData: {
+        files: [],
+        getData: (type: string) => (type === 'text/plain' ? '::(srv_mini)-(mini (prod))' : ''),
+      },
+    });
+
+    await waitFor(() => {
+      const options = first.container.querySelectorAll('[data-testid^="at-picker-server-srv_"]');
+      expect(options).toHaveLength(1);
+      expect(options[0]!.getAttribute('data-testid')).toBe('at-picker-server-srv_mini');
+    });
+    expect(first.editor.textContent).toBe('Please @::(srv_mini)-(mini (prod)) 检查日志');
+    fireEvent.click(first.container.querySelector('[data-testid="at-picker-server-srv_mini"]') as HTMLElement);
+    await waitFor(() => {
+      expect(first.editor.textContent).toContain('Please ::(srv_mini)-(mini)');
+      expect(first.editor.textContent).toContain('检查日志');
+    });
+    cleanup();
+
+    // Case B: paste short fragment "OS" after "Please @ mac" before trailing text.
+    const second = renderControls();
+    second.editor.textContent = 'Please @ mac 检查日志';
+    second.editor.focus();
+    const selB = window.getSelection()!;
+    selB.collapse(second.editor.firstChild!, 8);
+    fireEvent.input(second.editor);
+    await waitFor(() => expect(second.container.textContent).toContain('server_ref.category_desc'));
+    fireEvent.click(findChooserRow(second.container, 'server_ref.category_desc'));
+    await waitFor(() => expect(second.container.querySelector('[data-testid="at-picker-server-srv_k1"]')).not.toBeNull());
+
+    second.editor.textContent = 'Please @ mac 检查日志';
+    second.editor.focus();
+    selB.collapse(second.editor.firstChild!, 12);
+    fireEvent.input(second.editor);
+    await waitFor(() => expect(second.container.querySelector('[data-testid="at-picker-server-srv_mini"]')).not.toBeNull());
+
+    execCommandMock.mockReturnValueOnce(false);
+    fireEvent.paste(second.editor, {
+      clipboardData: {
+        files: [],
+        getData: (type: string) => (type === 'text/plain' ? 'OS' : ''),
+      },
+    });
+    await waitFor(() => {
+      const options = second.container.querySelectorAll('[data-testid^="at-picker-server-srv_"]');
+      expect(options).toHaveLength(1);
+      expect(options[0]!.getAttribute('data-testid')).toBe('at-picker-server-srv_mini');
+    });
+    expect(second.editor.textContent).toBe('Please @ macOS 检查日志');
+    fireEvent.click(second.container.querySelector('[data-testid="at-picker-server-srv_mini"]') as HTMLElement);
+    await waitFor(() => {
+      expect(second.editor.textContent).toContain('Please ::(srv_mini)-(mini)');
+      expect(second.editor.textContent).toContain('检查日志');
     });
   });
 });

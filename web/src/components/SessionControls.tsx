@@ -14503,7 +14503,47 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     if (!inserted && divRef.current) {
       const current = readComposerElementText(divRef.current, { preserveEditingLines: true });
-      const next = current + effectivePasteText;
+      const isServerStageOpen = atPickerOpenRef.current && atPickerStageRef.current === 'servers';
+      let next: string;
+      let nextCaret: number;
+      let syncServerStage = false;
+      if (isServerStageOpen) {
+        const liveSel = getComposerSelectionOffsets(divRef.current);
+        const trackedAt = inlineTriggerRangeRef.current?.owner === 'at' ? inlineTriggerRangeRef.current : null;
+        const activeAt = activeButtonTriggerRef.current?.kind === 'at' ? activeButtonTriggerRef.current : null;
+        let sel: { start: number; end: number } | null = null;
+        if (liveSel) {
+          sel = {
+            start: Math.max(0, Math.min(liveSel.start, current.length)),
+            end: Math.max(0, Math.min(liveSel.end, current.length)),
+          };
+          if (sel.end < sel.start) sel = { start: sel.end, end: sel.start };
+        } else if (trackedAt && trackedAt.textSnapshot === current) {
+          const pos = Math.max(0, Math.min(trackedAt.end, current.length));
+          sel = { start: pos, end: pos };
+        } else if (activeAt && activeAt.textSnapshot === current) {
+          const pos = Math.max(0, Math.min(activeAt.start + activeAt.insertedText.length, current.length));
+          sel = { start: pos, end: pos };
+        }
+        if (sel) {
+          next = `${current.slice(0, sel.start)}${effectivePasteText}${current.slice(sel.end)}`;
+          nextCaret = sel.start + effectivePasteText.length;
+          syncServerStage = true;
+        } else {
+          // Snapshot is stale and no live selection is available: keep pasted
+          // text intact and close the server picker rather than guessing a suffix.
+          next = current + effectivePasteText;
+          nextCaret = next.length;
+          activeButtonTriggerRef.current = null;
+          clearInlineTriggerRange('at');
+          setAtPickerOpen(false);
+          handleAtPickerStageChange('choose');
+          setAtQuery('');
+        }
+      } else {
+        next = current + effectivePasteText;
+        nextCaret = next.length;
+      }
       writeComposerManualText(divRef.current, next);
       publishComposerText(next);
       syncHistoryEditOrDraft(
@@ -14511,15 +14551,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
       );
       try {
-        const sel = window.getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(divRef.current);
-        range.collapse(false);
-        sel?.removeAllRanges();
-        sel?.addRange(range);
+        setComposerCaretOffset(divRef.current, nextCaret);
       } catch { /* jsdom lacks Selection API */ }
       syncInlineMachinePicker(next, allowMachineTriggerPaste);
-      syncAtServerPickerAfterManualEdit(next, next.length);
+      if (syncServerStage) {
+        syncAtServerPickerAfterManualEdit(next, nextCaret);
+      }
     }
     queueMicrotask(() => {
       quickPhraseInputSuppressRef.current = false;
