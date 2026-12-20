@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -604,6 +605,10 @@ void HandleListApps(id reqId) {
   });
 }
 
+std::chrono::steady_clock::time_point ComputeRequestDeadline(
+    NSDictionary* req,
+    int64_t defaultTimeoutMs);
+
 void HandleAxTree(
     NSDictionary* req,
     std::vector<CachedSnapshot>& snapshots,
@@ -619,11 +624,7 @@ void HandleAxTree(
   }
   NSString* reqApp = [req[@"app"] isKindOfClass:[NSString class]] ? req[@"app"] : nil;
   NSString* resolvedApp = reqApp;
-  int64_t timeoutMs = [req[@"timeoutMs"] respondsToSelector:@selector(longLongValue)]
-                          ? [req[@"timeoutMs"] longLongValue]
-                          : 5000;
-  if (timeoutMs <= 0) timeoutMs = 5000;
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  auto deadline = ComputeRequestDeadline(req, 5000);
 
   pid_t pid = ResolveTargetAppPid(reqApp, &resolvedApp, deadline);
   if (pid <= 0) {
@@ -710,6 +711,7 @@ void HandleAxTree(
     NSArray* winMetaAttrs = @[
       (__bridge id)kAXModalAttribute,
       (__bridge id)kAXSubroleAttribute,
+      (__bridge id)kAXRoleAttribute,
     ];
     CFArrayRef rawMeta = nullptr;
     AXError err = AXUIElementCopyMultipleAttributeValues(
@@ -741,6 +743,13 @@ void HandleAxTree(
       if ([sr isEqualToString:@"AXDialog"] ||
           [sr isEqualToString:@"AXSheet"] ||
           [sr isEqualToString:@"AXSystemDialog"]) {
+        return YES;
+      }
+    }
+    id roleVal = metaAt(2);
+    if ([roleVal isKindOfClass:[NSString class]]) {
+      NSString* role = (NSString*)roleVal;
+      if ([role isEqualToString:@"AXDialog"] || [role isEqualToString:@"AXSheet"]) {
         return YES;
       }
     }
@@ -1369,12 +1378,36 @@ constexpr size_t kMaxUtf16ChunkUnits = 20;
 constexpr int64_t kDefaultInputTimeoutMs = 5000;
 constexpr int64_t kMaxHoldKeyDurationMs = 10000;
 
-std::chrono::steady_clock::time_point ComputeInputDeadline(NSDictionary* req) {
-  int64_t timeoutMs = [req[@"timeoutMs"] respondsToSelector:@selector(longLongValue)]
+bool IsRealNumber(id val);
+
+bool MonotonicNowMs(int64_t* outMs) {
+  struct timespec ts {};
+  if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return false;
+  *outMs = static_cast<int64_t>(ts.tv_sec) * 1000LL +
+           static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+  return true;
+}
+
+std::chrono::steady_clock::time_point ComputeRequestDeadline(
+    NSDictionary* req,
+    int64_t defaultTimeoutMs) {
+  auto nowSteady = std::chrono::steady_clock::now();
+  id rawAbs = req[@"deadlineMonotonicMs"];
+  int64_t nowMs = 0;
+  if (IsRealNumber(rawAbs) && MonotonicNowMs(&nowMs)) {
+    int64_t remMs = [(NSNumber*)rawAbs longLongValue] - nowMs;
+    if (remMs <= 0) return nowSteady;
+    return nowSteady + std::chrono::milliseconds(remMs);
+  }
+  int64_t timeoutMs = IsRealNumber(req[@"timeoutMs"])
                           ? [req[@"timeoutMs"] longLongValue]
-                          : kDefaultInputTimeoutMs;
-  if (timeoutMs <= 0) timeoutMs = kDefaultInputTimeoutMs;
-  return std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+                          : defaultTimeoutMs;
+  if (timeoutMs <= 0) timeoutMs = defaultTimeoutMs;
+  return nowSteady + std::chrono::milliseconds(timeoutMs);
+}
+
+std::chrono::steady_clock::time_point ComputeInputDeadline(NSDictionary* req) {
+  return ComputeRequestDeadline(req, kDefaultInputTimeoutMs);
 }
 
 bool IsRealNumber(id val) {
@@ -1427,6 +1460,41 @@ bool ParseMouseButtonSpec(
 
 bool IsStdinReadableOrClosed();
 
+NSString* CheckInputCommitGate(
+    std::chrono::steady_clock::time_point deadline,
+    bool dispatchedAny,
+    bool* outCancelled,
+    bool* outTimedOut) {
+  if (IsStdinReadableOrClosed()) {
+    if (outCancelled) *outCancelled = true;
+    return dispatchedAny ? @"direct_input_partial_delivery" : @"authority_revoked";
+  }
+  if (std::chrono::steady_clock::now() >= deadline) {
+    if (outTimedOut) *outTimedOut = true;
+    return dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded";
+  }
+  return nil;
+}
+
+bool CheckAndWriteCommitGateFailure(
+    id reqId,
+    std::chrono::steady_clock::time_point deadline,
+    bool dispatchedAny) {
+  bool cancelled = false;
+  bool timedOut = false;
+  NSString* code = CheckInputCommitGate(deadline, dispatchedAny, &cancelled, &timedOut);
+  if (!code) return true;
+  NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+    @"id" : reqId,
+    @"ok" : @(false),
+    @"code" : code,
+  }];
+  if (cancelled) resp[@"cancelled"] = @(true);
+  if (timedOut) resp[@"timedOut"] = @(true);
+  WriteJsonLine(resp);
+  return false;
+}
+
 bool CheckInputPreflightAndDeadline(
     id reqId,
     std::chrono::steady_clock::time_point deadline) {
@@ -1438,25 +1506,7 @@ bool CheckInputPreflightAndDeadline(
     });
     return false;
   }
-  if (IsStdinReadableOrClosed()) {
-    WriteJsonLine(@{
-      @"id" : reqId,
-      @"ok" : @(false),
-      @"code" : @"authority_revoked",
-      @"cancelled" : @(true),
-    });
-    return false;
-  }
-  if (std::chrono::steady_clock::now() >= deadline) {
-    WriteJsonLine(@{
-      @"id" : reqId,
-      @"ok" : @(false),
-      @"code" : @"deadline_exceeded",
-      @"timedOut" : @(true),
-    });
-    return false;
-  }
-  return true;
+  return CheckAndWriteCommitGateFailure(reqId, deadline, false);
 }
 
 bool CurrentCursorLocation(CGPoint* outPt) {
@@ -1903,6 +1953,10 @@ void HandleClick(NSDictionary* req) {
   }
 
   CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  if (!CheckAndWriteCommitGateFailure(reqId, deadline, false)) {
+    if (src) CFRelease(src);
+    return;
+  }
   bool dispatchedAny = false;
   CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
   if (moveEv) {
@@ -1911,24 +1965,8 @@ void HandleClick(NSDictionary* req) {
     CFRelease(moveEv);
   }
   for (int state = 1; state <= clicks; ++state) {
-    if (IsStdinReadableOrClosed()) {
+    if (!CheckAndWriteCommitGateFailure(reqId, deadline, dispatchedAny)) {
       if (src) CFRelease(src);
-      WriteJsonLine(@{
-        @"id" : reqId,
-        @"ok" : @(false),
-        @"code" : dispatchedAny ? @"direct_input_partial_delivery" : @"authority_revoked",
-        @"cancelled" : @(true),
-      });
-      return;
-    }
-    if (std::chrono::steady_clock::now() >= deadline) {
-      if (src) CFRelease(src);
-      WriteJsonLine(@{
-        @"id" : reqId,
-        @"ok" : @(false),
-        @"code" : dispatchedAny ? @"direct_input_partial_delivery" : @"deadline_exceeded",
-        @"timedOut" : @(true),
-      });
       return;
     }
     CGEventRef down = CGEventCreateMouseEvent(src, downType, pt, btn);
@@ -2219,6 +2257,51 @@ bool ParsePressOrHoldKeyPlan(
 }
 
 #ifdef AIDESK_CU_SERVER_UNIT_TEST
+extern "C" int AideskCuTestDeadlineAndCommitGate(
+    int64_t deadlineOffsetMs,
+    bool simulateCancel,
+    bool dispatchedAny,
+    char* outCodeBuf,
+    size_t outCodeLen) {
+  @autoreleasepool {
+    if (outCodeBuf && outCodeLen > 0) outCodeBuf[0] = '\0';
+    int64_t nowMs = 0;
+    if (!MonotonicNowMs(&nowMs)) return -1;
+    NSDictionary* req = @{@"deadlineMonotonicMs" : @(nowMs + deadlineOffsetMs), @"timeoutMs" : @(5000)};
+    auto dl = ComputeRequestDeadline(req, 5000);
+    if (deadlineOffsetMs <= 0 && std::chrono::steady_clock::now() < dl) return -2;
+    int fds[2] = {-1, -1};
+    CuStdinReader* savedReader = gActiveStdinReader;
+    CuStdinReader* tempReader = nullptr;
+    if (simulateCancel) {
+      if (::pipe(fds) != 0) return -3;
+      const char* cancelMsg = "{\"op\":\"cancel\"}\n";
+      ssize_t wr = ::write(fds[1], cancelMsg, std::strlen(cancelMsg));
+      if (wr < 0) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return -4;
+      }
+      tempReader = new CuStdinReader(fds[0]);
+      gActiveStdinReader = tempReader;
+    }
+    bool cancelled = false;
+    bool timedOut = false;
+    NSString* code = CheckInputCommitGate(dl, dispatchedAny, &cancelled, &timedOut);
+    gActiveStdinReader = savedReader;
+    if (tempReader) {
+      delete tempReader;
+      ::close(fds[0]);
+      ::close(fds[1]);
+    }
+    if (code && outCodeBuf && outCodeLen > 0 && code.UTF8String) {
+      std::strncpy(outCodeBuf, code.UTF8String, outCodeLen - 1);
+      outCodeBuf[outCodeLen - 1] = '\0';
+    }
+    return code ? 0 : 1;
+  }
+}
+
 extern "C" int AideskCuTestBufferedCancel(
     const char* payload,
     size_t payloadLen,
@@ -2329,7 +2412,7 @@ void HandlePressOrHoldKey(NSDictionary* req, bool isHold) {
   CGEventSetFlags(mainDown, activeFlags);
   CGEventSetFlags(mainUp, activeFlags);
 
-  if (IsStdinReadableOrClosed()) {
+  if (!CheckAndWriteCommitGateFailure(reqId, deadline, false)) {
     CFRelease(mainDown);
     CFRelease(mainUp);
     for (auto& pair : modEvents) {
@@ -2337,12 +2420,6 @@ void HandlePressOrHoldKey(NSDictionary* req, bool isHold) {
       CFRelease(pair.up);
     }
     if (src) CFRelease(src);
-    WriteJsonLine(@{
-      @"id" : reqId,
-      @"ok" : @(false),
-      @"code" : @"authority_revoked",
-      @"cancelled" : @(true),
-    });
     return;
   }
   // All keyDown and keyUp events are now pre-allocated; post downs and guarantee reverse ups.
@@ -2419,6 +2496,10 @@ void HandleMove(NSDictionary* req) {
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_mouse_create_failed"});
     return;
   }
+  if (!CheckAndWriteCommitGateFailure(reqId, deadline, false)) {
+    CFRelease(ev);
+    return;
+  }
   CGEventSetFlags(ev, 0);
   CGEventPost(kCGHIDEventTap, ev);
   CFRelease(ev);
@@ -2463,6 +2544,10 @@ void HandleMouseButtonEdge(NSDictionary* req, bool isDown) {
   if (src) CFRelease(src);
   if (!ev) {
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_mouse_create_failed"});
+    return;
+  }
+  if (!CheckAndWriteCommitGateFailure(reqId, deadline, false)) {
+    CFRelease(ev);
     return;
   }
   CGEventSetFlags(ev, 0);
@@ -2535,18 +2620,30 @@ void HandleScroll(NSDictionary* req) {
   int32_t wheel2 = static_cast<int32_t>(std::clamp(std::llround(dx), -10000LL, 10000LL));
 
   CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+  CGEventRef ev = CGEventCreateScrollWheelEvent2(src, unit, 2, wheel1, wheel2, 0);
+  if (!ev) {
+    if (src) CFRelease(src);
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_scroll_create_failed"});
+    return;
+  }
+  if (!CheckAndWriteCommitGateFailure(reqId, deadline, false)) {
+    CFRelease(ev);
+    if (src) CFRelease(src);
+    return;
+  }
+  bool dispatchedAny = false;
   if (hasPt) {
     CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
     if (moveEv) {
       CGEventSetFlags(moveEv, 0);
       CGEventPost(kCGHIDEventTap, moveEv);
       CFRelease(moveEv);
+      dispatchedAny = true;
     }
   }
-  CGEventRef ev = CGEventCreateScrollWheelEvent2(src, unit, 2, wheel1, wheel2, 0);
   if (src) CFRelease(src);
-  if (!ev) {
-    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_scroll_create_failed"});
+  if (dispatchedAny && !CheckAndWriteCommitGateFailure(reqId, deadline, true)) {
+    CFRelease(ev);
     return;
   }
   CGEventSetFlags(ev, 0);
@@ -2594,16 +2691,10 @@ void HandleDrag(NSDictionary* req) {
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"cgevent_mouse_create_failed"});
     return;
   }
-  if (IsStdinReadableOrClosed()) {
+  if (!CheckAndWriteCommitGateFailure(reqId, deadline, false)) {
     CFRelease(downEv);
     CFRelease(upEv);
     if (src) CFRelease(src);
-    WriteJsonLine(@{
-      @"id" : reqId,
-      @"ok" : @(false),
-      @"code" : @"authority_revoked",
-      @"cancelled" : @(true),
-    });
     return;
   }
   CGEventRef moveEv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, startPt, kCGMouseButtonLeft);
@@ -2742,6 +2833,13 @@ int CuServerMain(int argc, char* argv[]) {
 }  // namespace imcodes::aidesk::cu_server
 
 #ifdef AIDESK_CU_SERVER_UNIT_TEST
+extern "C" int AideskCuTestDeadlineAndCommitGate(
+    int64_t deadlineOffsetMs,
+    bool simulateCancel,
+    bool dispatchedAny,
+    char* outCodeBuf,
+    size_t outCodeLen);
+
 extern "C" int AideskCuTestBufferedCancel(
     const char* payload,
     size_t payloadLen,

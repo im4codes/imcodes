@@ -14460,6 +14460,7 @@ struct AxWindowPriorityMeta {
     from_sheets: bool,
     is_modal: bool,
     subrole: Option<String>,
+    role: Option<String>,
     base_tier: AxWindowPriorityTier,
 }
 
@@ -14469,7 +14470,8 @@ fn classify_ax_window_priority(meta: &AxWindowPriorityMeta) -> AxWindowPriorityT
         meta.subrole.as_deref(),
         Some("AXDialog" | "AXSheet" | "AXSystemDialog")
     );
-    if meta.from_sheets || meta.is_modal || subrole_is_modal {
+    let role_is_modal = meta.role.as_deref().is_some_and(is_modal_ax_window_role);
+    if meta.from_sheets || meta.is_modal || subrole_is_modal || role_is_modal {
         AxWindowPriorityTier::ModalOrSheet
     } else {
         meta.base_tier
@@ -15129,8 +15131,8 @@ fn macos_native_ax_tree_blocking(
 
     let mut metas: Vec<AxWindowPriorityMeta> = Vec::with_capacity(candidates.len());
     for (win, from_sheets, base_tier) in &candidates {
-        let (is_modal, subrole) = if *from_sheets {
-            (true, None)
+        let (is_modal, subrole, role) = if *from_sheets {
+            (true, None, None)
         } else {
             ax_check_budget(deadline, cancel_flag)?;
             unsafe {
@@ -15144,13 +15146,18 @@ fn macos_native_ax_tree_blocking(
                 let sr = sr_ptr
                     .as_ref()
                     .and_then(|p| cf_extract_string(p.as_ptr(), 64));
-                (modal, sr)
+                let role_ptr = ax_copy_attr_owned(win.as_ptr(), "AXRole");
+                let role = role_ptr
+                    .as_ref()
+                    .and_then(|p| cf_extract_string(p.as_ptr(), 64));
+                (modal, sr, role)
             }
         };
         metas.push(AxWindowPriorityMeta {
             from_sheets: *from_sheets,
             is_modal,
             subrole,
+            role,
             base_tier: *base_tier,
         });
     }
@@ -15754,6 +15761,23 @@ impl Drop for AideskCuServerClient {
 }
 
 #[cfg(target_os = "macos")]
+fn monotonic_now_ms() -> Option<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return None;
+    }
+    Some(
+        (ts.tv_sec as u64)
+            .saturating_mul(1000)
+            .saturating_add((ts.tv_nsec as u64) / 1_000_000),
+    )
+}
+
+#[cfg(target_os = "macos")]
 impl AideskCuServerClient {
     async fn active_instance_id(slot: &Arc<Mutex<AideskCuClientState>>) -> Option<u64> {
         let mut guard = slot.lock().await;
@@ -15867,7 +15891,14 @@ impl AideskCuServerClient {
         let mut body = payload;
         body.insert("id".to_string(), json!(req_id));
         if body.contains_key("timeoutMs") || is_side_effecting_input {
-            body.insert("timeoutMs".to_string(), json!(remaining_ms.max(1) as u64));
+            let rem_ms = remaining_ms.max(1) as u64;
+            body.insert("timeoutMs".to_string(), json!(rem_ms));
+            if let Some(now_ms) = monotonic_now_ms() {
+                body.insert(
+                    "deadlineMonotonicMs".to_string(),
+                    json!(now_ms.saturating_add(rem_ms)),
+                );
+            }
         }
         let mut line = serde_json::to_string(&Value::Object(body))
             .map_err(|_| "aidesk_cu_serialize_failed".to_string())?;
@@ -40473,30 +40504,35 @@ done
                 from_sheets: false,
                 is_modal: false,
                 subrole: None,
+                role: Some("AXWindow".to_string()),
                 base_tier: AxWindowPriorityTier::Other,
             },
             AxWindowPriorityMeta {
                 from_sheets: false,
                 is_modal: false,
                 subrole: None,
+                role: Some("AXWindow".to_string()),
                 base_tier: AxWindowPriorityTier::Focused,
             },
             AxWindowPriorityMeta {
                 from_sheets: false,
                 is_modal: true,
                 subrole: Some("AXDialog".to_string()),
+                role: Some("AXWindow".to_string()),
                 base_tier: AxWindowPriorityTier::Other,
             },
             AxWindowPriorityMeta {
                 from_sheets: true,
                 is_modal: false,
                 subrole: Some("AXSheet".to_string()),
+                role: Some("AXSheet".to_string()),
                 base_tier: AxWindowPriorityTier::Other,
             },
             AxWindowPriorityMeta {
                 from_sheets: false,
                 is_modal: false,
                 subrole: None,
+                role: Some("AXWindow".to_string()),
                 base_tier: AxWindowPriorityTier::Main,
             },
         ];
@@ -40718,31 +40754,45 @@ done
             id: "doc_child_3", role: "AXButton", frame: Some((190.0, 30.0, 80.0, 24.0)), expanded: false,
             children: vec![],
         });
-        let raw_candidates = vec![
-            (
-                "focused_win",
-                AxWindowPriorityMeta {
-                    from_sheets: false,
-                    is_modal: false,
-                    subrole: None,
-                    base_tier: AxWindowPriorityTier::Focused,
+        // Regression: same dialog appearing in BOTH AXWindows (tier=Other, from_sheets=false)
+        // AND AXChildren (skipped as duplicate) with ONLY AXRole="AXDialog" (no AXModal/AXSubrole)
+        // must STILL be prioritized ahead of a normal AXFocusedWindow via unified metadata classification.
+        let mut deduped: Vec<(&'static str, bool, AxWindowPriorityTier, &'static str)> = Vec::new();
+        let mut push_dedup = |id: &'static str, from_sheets: bool, tier: AxWindowPriorityTier, role: &'static str| {
+            if let Some(existing) = deduped.iter_mut().find(|(eid, _, _, _)| *eid == id) {
+                if from_sheets {
+                    existing.1 = true;
+                }
+                if tier < existing.2 {
+                    existing.2 = tier;
+                }
+            } else {
+                deduped.push((id, from_sheets, tier, role));
+            }
+        };
+        push_dedup("focused_win", false, AxWindowPriorityTier::Focused, "AXWindow");
+        // Discovered first from AXWindows with from_sheets=false (no AXModal/AXSubrole).
+        push_dedup("dialog", false, AxWindowPriorityTier::Other, "AXDialog");
+        // Discovered again in AXChildren -> deduplicated, from_sheets stays false.
+        push_dedup("dialog", true, AxWindowPriorityTier::Other, "AXDialog");
+        // Also verify strict case where duplicate is skipped before reading role (from_sheets stays false).
+        let raw_metas: Vec<AxWindowPriorityMeta> = deduped
+            .iter()
+            .map(|(id, _from_sheets, tier, role)| AxWindowPriorityMeta {
+                from_sheets: false,
+                is_modal: false,
+                subrole: None,
+                role: Some((*role).to_string()),
+                base_tier: if *id == "focused_win" {
+                    AxWindowPriorityTier::Focused
+                } else {
+                    *tier
                 },
-            ),
-            (
-                "dialog",
-                AxWindowPriorityMeta {
-                    from_sheets: is_modal_ax_window_role("AXDialog"),
-                    is_modal: false,
-                    subrole: None,
-                    base_tier: AxWindowPriorityTier::Other,
-                },
-            ),
-        ];
-        let raw_metas: Vec<AxWindowPriorityMeta> =
-            raw_candidates.iter().map(|(_, m)| m.clone()).collect();
+            })
+            .collect();
         let ordered_roots: Vec<&'static str> = prioritize_ax_window_indices(&raw_metas)
             .into_iter()
-            .map(|i| raw_candidates[i].0)
+            .map(|i| deduped[i].0)
             .collect();
         assert_eq!(ordered_roots, vec!["dialog", "focused_win"]);
 
