@@ -46,7 +46,9 @@ describe('machine MCP tools join the contract surface (10.12)', () => {
   it('treats list_machines as discovery only and publishes canonical nodeId output with bounded direct inputs', () => {
     const list = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.LIST_MACHINES];
     expect(list.description).toContain('do not call it as a preflight');
-    expect(list.description).toContain('advisory availability');
+    expect(list.description).toContain('availability');
+    expect(list.description).toContain('controlMode');
+    expect(list.description).toContain('kvmFeatures');
 
     for (const name of [
       MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,

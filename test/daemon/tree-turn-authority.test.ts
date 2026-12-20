@@ -1063,7 +1063,7 @@ describe('daemon unified main-tree turn authority', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
-    expect(urls[0]).toBe('https://im.example.test/api/machines?serverId=srv-src-sticky');
+    expect(urls[0]).toBe('https://im.example.test/api/machines?serverId=srv-src-sticky&includeCapabilities=1');
     expect(urls[1]).toBe('https://im.example.test/api/verification-machines?projectKey=proj-1&serverId=srv-src-sticky');
     expect(urls[2]).toContain('https://im.example.test/api/aliases?');
     expect(urls[2]).toContain('serverId=srv-src-sticky');
