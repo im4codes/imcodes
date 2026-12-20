@@ -453,10 +453,13 @@
   border-radius: 50%;
   background: #38bdf8;
   box-shadow: 0 0 10px rgb(56 189 248 / 70%);
+  contain: layout style;
+  isolation: isolate;
 }
 
 .remote-desktop-wall-state.is-connecting .remote-desktop-wall-status-dot,
 .remote-desktop-wall-state.is-reconnecting .remote-desktop-wall-status-dot {
+  will-change: transform, opacity;
   animation: remote-desktop-wall-status-pulse 1.2s ease-in-out infinite;
 }
 
@@ -784,7 +787,5 @@ html[data-native-platform="ios"] .remote-desktop-wall-context-menu,
   backdrop-filter: none;
 }
 
-html[data-native-platform="ios"] .remote-desktop-wall-state.is-connecting .remote-desktop-wall-status-dot,
-html[data-native-platform="ios"] .remote-desktop-wall-state.is-reconnecting .remote-desktop-wall-status-dot {
-  animation: none !important;
-}
+/* Native iOS: connecting/reconnecting wall status dot stays animated via GPU-composited
+   opacity/transform with layout+style containment (see .remote-desktop-wall-status-dot). */

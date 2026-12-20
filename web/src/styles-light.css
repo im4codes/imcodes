@@ -5630,6 +5630,9 @@ html[data-theme="light"] .discussions-progress-node.is-active-static {
   border-color: rgba(37, 99, 235, 0.42) !important;
   color: #1d4ed8 !important;
   box-shadow: none !important;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-active-static {
   animation: none !important;
   opacity: 1 !important;
 }
@@ -5641,14 +5644,17 @@ html[data-theme="light"] .discussions-progress-node.is-active-static .discussion
 html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-mode,
 html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-phase {
   color: #1d4ed8 !important;
-  animation: none !important;
-  opacity: 1 !important;
   filter: none !important;
 }
 
-html[data-theme="light"] .discussions-progress-node.is-active .discussions-progress-node-dot {
+html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-label,
+html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-mode,
+html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-phase {
   animation: none !important;
   opacity: 1 !important;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-active .discussions-progress-node-dot {
   filter: none !important;
 }
 

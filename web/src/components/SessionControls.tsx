@@ -11748,7 +11748,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       cleanup();
     };
     document.addEventListener('pointerdown', onNewInteraction, true);
-    document.addEventListener('touchstart', onNewInteraction, true);
+    document.addEventListener('touchstart', onNewInteraction, { capture: true, passive: true });
     document.addEventListener('keydown', onNewInteraction, true);
     document.addEventListener('mousedown', onCompatMouseDown, true);
     document.addEventListener('click', onCompatClick, true);

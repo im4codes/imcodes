@@ -357,13 +357,33 @@ export function KvmRemoteDesktopView({
   }, [toastText]);
 
   useEffect(() => {
-    if (snapshot.connectionState !== 'connected' || snapshot.connectedAt === null) return;
-    setDurationNowMs(Date.now());
-    const timer = setInterval(() => {
+    if (snapshot.connectionState !== 'connected' || snapshot.connectedAt === null || !isSurfaceVisible) return;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const arm = () => {
+      stopTimer();
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       setDurationNowMs(Date.now());
-    }, 1_000);
-    return () => clearInterval(timer);
-  }, [snapshot.connectionState, snapshot.connectedAt]);
+      timer = setInterval(() => {
+        setDurationNowMs(Date.now());
+      }, 1_000);
+    };
+    arm();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', arm);
+    }
+    return () => {
+      stopTimer();
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', arm);
+      }
+    };
+  }, [snapshot.connectionState, snapshot.connectedAt, isSurfaceVisible]);
 
   const mapClientToNormalized = useCallback((clientX: number, clientY: number) => {
     const canvas = canvasRef.current;

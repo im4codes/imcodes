@@ -91,7 +91,7 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
       if (!containerRef.current.contains(e.target as Node)) close();
     };
     document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('touchstart', onPointerDown);
+    document.addEventListener('touchstart', onPointerDown, { passive: true });
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('touchstart', onPointerDown);

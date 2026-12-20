@@ -1745,10 +1745,11 @@ describe('styles.css regression contracts', () => {
       expect(track).toMatch(/pointer-events:\s*none/);
     });
 
-    it('drives the marquee by background-position at a fast, steady rate', () => {
+    it('drives the marquee with GPU-composited transform/opacity at a fast rate with paint containment', () => {
       const track = runningTrack() ?? '';
-      const name = track.match(/animation:\s*([\w-]+)\s+([\d.]+)s\s+linear/);
-      expect(name, 'marquee must be linear with an explicit duration').toBeTruthy();
+      expect(track).toMatch(/contain:\s*layout\s+style\s+paint/);
+      const name = track.match(/animation:\s*([\w-]+)\s+([\d.]+)s\s+(?:linear|ease-in-out)/);
+      expect(name, 'marquee must specify an explicit duration and smooth timing').toBeTruthy();
       const seconds = Number(name?.[2]);
       expect(seconds).toBeGreaterThanOrEqual(0.6);
       expect(seconds).toBeLessThanOrEqual(1.4);
@@ -1756,7 +1757,8 @@ describe('styles.css regression contracts', () => {
         new RegExp(`@keyframes\\s+${name?.[1]}\\s*\\{[^@]*?\\}\\s*\\}`),
       )?.[0];
       expect(frames, 'the marquee keyframes must exist').toBeTruthy();
-      expect(frames).toMatch(/background-position/);
+      expect(frames).toMatch(/opacity|transform/);
+      expect(frames).not.toMatch(/background-position/);
       // The old slow whole-card pulse must be gone from the running class.
       const runningRule = cssWithoutComments.match(/\.subcard-running-pulse\s*\{[^}]*\}/)?.[0] ?? '';
       expect(runningRule).not.toMatch(/subcard-sci-fi/);
@@ -2499,12 +2501,15 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.ask-question-compact-badge\.is-unanswered\s*\{/);
     expect(cssWithoutComments).toMatch(/\.ask-question-compact-answer\s*\{/);
 
-    const interactiveRule = extractDirectStyleRule(topLevelCss, /\.ask-question-timeline-card-interactive\s*/) ?? '';
+    const interactiveRule = extractDirectStyleRule(topLevelCss, /\.ask-question-timeline-card-interactive::after\s*/) ?? '';
     expect(interactiveRule).toMatch(/animation:\s*ask-question-border-pulse/);
-    expect(cssWithoutComments).toMatch(/@keyframes\s+ask-question-border-pulse\s*\{/);
+    expect(interactiveRule).toMatch(/contain:\s*layout\s+style/);
+    const interactiveKeyframe = cssWithoutComments.match(/@keyframes\s+ask-question-border-pulse\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(interactiveKeyframe).toContain('opacity');
+    expect(interactiveKeyframe).not.toMatch(/border-color|box-shadow/);
 
     const reducedMotion = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/).join('\n');
-    expect(reducedMotion).toMatch(/\.ask-question-timeline-card-interactive\s*\{[^}]*animation:\s*none/s);
+    expect(reducedMotion).toMatch(/\.ask-question-timeline-card-interactive::after\s*\{[^}]*animation:\s*none/s);
   });
 
   it('keeps ask-question option selection, hover, focus, accessible input, and vertical content layout intact without cascade override', () => {
@@ -3807,17 +3812,17 @@ describe('styles.css regression contracts', () => {
       expect(iosPauseRule).not.toContain(`html[data-native-platform="ios"] ${sel}`);
     }
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.quick-sdk-install-progress-bar\.is-indeterminate[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controlled-nodes-kicker-signal[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.controlled-nodes-kicker-signal[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.download-transfer-progress\.indeterminate\s*>\s*span[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+(?:\.layout\s+)?\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.chat-supervision-heartbeat-glyph[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+(?:\.layout\s+)?\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+(?:\.layout\s+)?\.tab\.busy::after[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).not.toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+body\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+body\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.view-toggle\.mobile-cloud-docs-marquee-btn::before[\s\S]*?animation:\s*none/);
   });
 
@@ -4065,13 +4070,15 @@ describe('styles.css regression contracts', () => {
       '.session-live-status-inline.tool .session-live-status-emoji.tool',
       '.session-live-status-inline.waiting .session-live-status-emoji.wait',
       '.session-live-status-inline.idle .session-live-status-emoji.sleep',
-      // Active progress bars, running strips, and audit/supervision marquee
+      // Active progress bars, running strips, status indicators, and audit/supervision marquee
+      // (all refactored to pure GPU transform/opacity keyframes with containment isolation)
       '.controls-queued-item-status-sending',
       '.shortcut-btn-auto-active::before',
       '.shortcut-btn-auto-active::after',
       '.shortcut-btn-auto-active .shortcut-btn-auto-dot',
       '.supervision-task-console-task.activity-running',
       '.supervision-task-console-task.activity-audit-running',
+      '.supervision-task-console-task.activity-needs_input',
       '.supervision-heartbeat-badge.is-sending',
       '.chat-execution-status-chip.waiting .chat-execution-status-glyph',
       '.chat-supervision-heartbeat-glyph',
@@ -4082,6 +4089,21 @@ describe('styles.css regression contracts', () => {
       '.chat-tool-peek-pending-bar::after',
       '.badge-connecting',
       '.connecting-dot',
+      '.controlled-nodes-kicker-signal',
+      '.server-icon-return-hint',
+      '.server-return-hint:not(.mobile-server-menu-server)',
+      '.mobile-server-menu-server.server-return-hint::before',
+      '.mobile-server-btn.mobile-server-btn-return-hint',
+      '.remote-desktop-connection-dots li.is-current .remote-desktop-connection-dot',
+      '.remote-desktop-wall-state.is-connecting .remote-desktop-wall-status-dot',
+      '.remote-desktop-wall-state.is-reconnecting .remote-desktop-wall-status-dot',
+      '.discussions-progress-segment.is-active',
+      '.discussions-progress-node.is-active',
+      '.discussions-progress-node.is-active .discussions-progress-node-label',
+      '.discussions-progress-node.is-active .discussions-progress-node-dot',
+      '.ask-question-timeline-card-interactive::after',
+      '.global-task-mode-entry-btn::after',
+      'html.native-ios-mac .global-task-mode-entry-btn::after',
       '.task-pair-status-dot.is-running',
       '.shortcut-btn-stop-pending',
       '.layout .shortcut-btn-stop-pending',
@@ -4091,6 +4113,7 @@ describe('styles.css regression contracts', () => {
       '.composer-upload-transport-recovering .composer-upload-transport-signal',
       '.quick-sdk-install-progress-bar.is-indeterminate',
       '.download-transfer-progress.indeterminate > span',
+      '.pc-app-update-progress-fill.is-indeterminate',
       '.subcard-running-pulse::after',
       '.tab.busy::after',
       '.controls-wrapper-running::before',
@@ -4101,7 +4124,8 @@ describe('styles.css regression contracts', () => {
       'html.pro-unlocked .layout .tab.busy::after',
     ]);
 
-    const iosCssCombined = `${css}\n${remoteWallCss}`;
+    const briefHudCss = readFileSync(resolve(__dirname, '../src/components/global-task-mode-brief.css'), 'utf8');
+    const iosCssCombined = `${css}\n${remoteWallCss}\n${briefHudCss}`;
     const collectInfiniteSelectors = (source: string): string[] => {
       const clean = source.replace(/\/\*[\s\S]*?\*\//g, '');
       const found: string[] = [];
@@ -4150,6 +4174,55 @@ describe('styles.css regression contracts', () => {
       }
     }
     expect(missingOverrides).toEqual([]);
+
+    // Every @keyframes referenced by any infinite animation (or animation-name) MUST be
+    // pure GPU-composited (transform/opacity only) — never box-shadow, border-color, filter,
+    // background-position, or layout properties that trigger full-DOM touch-rect scans.
+    const compositedProps = new Set(['transform', 'opacity', '-webkit-transform', 'translate', 'scale', 'rotate']);
+    const infiniteKeyframeNames = new Set<string>();
+    for (const match of iosClean.matchAll(/\binfinite\b/g)) {
+      const start = Math.max(iosClean.lastIndexOf('{', match.index), iosClean.lastIndexOf(';', match.index)) + 1;
+      const end = iosClean.indexOf(';', match.index);
+      const decl = iosClean.slice(start, end === -1 ? iosClean.length : end).trim();
+      const nameMatch = decl.match(/animation(?:-name)?\s*:\s*([a-zA-Z0-9_-]+)/);
+      if (nameMatch?.[1] && nameMatch[1] !== 'none') infiniteKeyframeNames.add(nameMatch[1]);
+    }
+    for (const match of iosClean.matchAll(/animation-name\s*:\s*([a-zA-Z0-9_-]+)/g)) {
+      if (match[1] && match[1] !== 'none') infiniteKeyframeNames.add(match[1]);
+    }
+    const nonCompositedKeyframes: string[] = [];
+    for (const match of iosClean.matchAll(/@keyframes\s+([a-zA-Z0-9_-]+)\s*\{/g)) {
+      const name = match[1]!;
+      if (!infiniteKeyframeNames.has(name)) continue;
+      const open = match.index + match[0].length - 1;
+      const close = findBalancedClosingBrace(iosClean, open);
+      if (close === undefined) continue;
+      const body = iosClean.slice(open + 1, close);
+      const badProps = new Set<string>();
+      for (const propMatch of body.matchAll(/(?:^|[;{\s])([a-zA-Z-]+)\s*:/g)) {
+        const prop = propMatch[1]!.toLowerCase();
+        if (!prop.startsWith('@') && prop !== 'from' && prop !== 'to' && !compositedProps.has(prop)) {
+          badProps.add(prop);
+        }
+      }
+      if (badProps.size > 0) nonCompositedKeyframes.push(`${name}: [${[...badProps].join(', ')}]`);
+    }
+    expect(nonCompositedKeyframes).toEqual([]);
+
+    // Containment isolation for chat items and active status indicators / progress strips
+    expect(iosClean).toMatch(/\.chat-virtual-item\s*\{[^}]*contain:\s*layout\s+style/);
+    expect(iosClean).toMatch(/\.tab\.busy::after\s*\{[^}]*contain:\s*layout\s+style\s+paint/);
+    expect(iosClean).toMatch(/\.subcard-running-pulse::after\s*\{[^}]*contain:\s*layout\s+style\s+paint/);
+    expect(iosClean).toMatch(/\.pc-app-update-progress\s*\{[^}]*contain:\s*layout\s+style\s+paint/);
+    expect(iosClean).toMatch(/\.task-pair-status-dot\.is-running\s*\{[^}]*contain:\s*layout\s+style/);
+    expect(iosClean).toMatch(/\.ask-question-timeline-card-interactive::after\s*\{[^}]*contain:\s*layout\s+style/);
+    expect(iosClean).toMatch(/\.global-task-mode-entry-btn::after[\s\S]*?\{[^}]*contain:\s*layout\s+style/);
+
+    // Global window touchstart listener in mobile-navigation-gestures stays passive to avoid
+    // forcing WebKit global non-passive touch-rect scanning on idle frames.
+    const navGesturesSrc = readFileSync(resolve(__dirname, '../src/mobile-navigation-gestures.ts'), 'utf8');
+    expect(navGesturesSrc).toMatch(/touchStartOpts:\s*AddEventListenerOptions\s*=\s*\{\s*passive:\s*true,\s*capture:\s*true\s*\}/);
+    expect(navGesturesSrc).toContain("win.addEventListener('touchstart', handleTouchStart, touchStartOpts);");
 
     const browserType = (require('playwright') as typeof import('playwright')).chromium;
     if (!existsSync(browserType.executablePath())) {
@@ -4212,7 +4285,8 @@ describe('styles.css regression contracts', () => {
         };
         return {
           voiceReadyAfter: anim('.controls-composer-voice-ready', '::after'),
-          taskModeAttention: anim('.global-task-mode-entry-btn.is-attention'),
+          taskModeNormal: anim('.global-task-mode-entry-btn', '::after'),
+          taskModeAttention: anim('.global-task-mode-entry-btn.is-attention', '::after'),
           discussionsPulse: anim('.discussions-pulse'),
           discussionsNode: anim('.discussions-progress-node.is-active'),
           cloudDocsAura: anim('.cloud-docs-fab-aura'),
@@ -4244,11 +4318,12 @@ describe('styles.css regression contracts', () => {
       expect(browserAnim.controlsRunningBefore).not.toBe('none');
       expect(browserAnim.tabBusyAfter).not.toBe('none');
       expect(browserAnim.subcardRunningAfter).not.toBe('none');
+      expect(browserAnim.taskModeNormal).not.toBe('none');
       expect(browserAnim.taskModeAttention).not.toBe('none');
       expect(browserAnim.remoteWallDot).not.toBe('none');
 
-      // Native iOS dark & light (including pro-unlocked): ambient idle animations stopped,
-      // while scrolling status bars, active progress indicators, audit marquee, spinner, and 5 status icons stay active
+      // Native iOS dark & light (including pro-unlocked): purely decorative ambient idle animations
+      // stay stopped, while all meaningful status indicators stay smoothly animated on GPU layers
       for (const attrs of [
         'data-native-platform="ios"',
         'data-native-platform="ios" class="pro-unlocked"',
@@ -4259,12 +4334,9 @@ describe('styles.css regression contracts', () => {
         const iosAnim = await sampleAnimations();
         const ambientKeys = [
           'voiceReadyAfter',
-          'taskModeAttention',
           'discussionsPulse',
-          'discussionsNode',
           'cloudDocsAura',
           'cloudDocsDesktopBefore',
-          'remoteWallDot',
         ] as const;
         for (const key of ambientKeys) {
           expect(iosAnim[key], `[${attrs}] ambient animation "${key}" should be disabled`).toBe('none');
@@ -4279,6 +4351,10 @@ describe('styles.css regression contracts', () => {
           'subcardRunningAfter',
           'toolActivityBefore',
           'toolActivityCore',
+          'taskModeNormal',
+          'taskModeAttention',
+          'discussionsNode',
+          'remoteWallDot',
         ] as const;
         for (const key of activeKeys) {
           expect(iosAnim[key], `[${attrs}] active indicator "${key}" should remain animated`).not.toBe('none');

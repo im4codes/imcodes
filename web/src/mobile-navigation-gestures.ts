@@ -1177,9 +1177,6 @@ export function attachMobileNavigationGestures(options: AttachMobileNavigationGe
 
   const handleTouchStart = (e: TouchEvent) => {
     tracker.onTouchStart(e);
-    if (tracker.isActive()) {
-      preventTouchDefault(e);
-    }
   };
   const handleTouchMove = (e: TouchEvent) => {
     tracker.onTouchMove(e);
@@ -1213,8 +1210,11 @@ export function attachMobileNavigationGestures(options: AttachMobileNavigationGe
     }
   };
 
+  const touchStartOpts: AddEventListenerOptions = { passive: true, capture: true };
   const listenerOpts: AddEventListenerOptions = { passive: false, capture: true };
-  win.addEventListener('touchstart', handleTouchStart, listenerOpts);
+  // onTouchStart never activates the tracker, so keeping touchstart passive avoids
+  // forcing WebKit into global non-passive touch-rect scanning during idle rendering.
+  win.addEventListener('touchstart', handleTouchStart, touchStartOpts);
   win.addEventListener('touchmove', handleTouchMove, listenerOpts);
   win.addEventListener('touchend', handleTouchEnd, listenerOpts);
   win.addEventListener('touchcancel', handleTouchCancel, listenerOpts);
@@ -1225,7 +1225,7 @@ export function attachMobileNavigationGestures(options: AttachMobileNavigationGe
 
   return () => {
     tracker.reset();
-    win.removeEventListener('touchstart', handleTouchStart, listenerOpts);
+    win.removeEventListener('touchstart', handleTouchStart, touchStartOpts);
     win.removeEventListener('touchmove', handleTouchMove, listenerOpts);
     win.removeEventListener('touchend', handleTouchEnd, listenerOpts);
     win.removeEventListener('touchcancel', handleTouchCancel, listenerOpts);

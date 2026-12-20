@@ -515,6 +515,7 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   border-radius: 999px;
   border: 2px solid rgba(56, 189, 248, 0.24);
   border-top-color: #22d3ee;
+  contain: layout style paint;
   animation: gtHudSpin 0.8s linear infinite;
 }
 

@@ -2744,4 +2744,111 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       vi.useRealTimers();
     }
   });
+
+  it('pauses KvmRemoteDesktopView 1s duration timer when document.visibilityState is hidden and resumes when visible', async () => {
+    vi.useFakeTimers();
+    const originalDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let visibilityState: DocumentVisibilityState = 'visible';
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibilityState,
+    });
+    try {
+      const startTime = 3_000_000;
+      vi.setSystemTime(startTime);
+      const liveSnap: KvmSnapshot = {
+        connectionState: 'connected',
+        streamState: KVM_STREAM_STATE.STREAMING,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_H264, KVM_CAPABILITY.HID],
+        hasLiveCapabilities: true,
+        backend: KVM_BACKEND.V4L2_HID,
+        requestedCodec: KVM_VIDEO_CODEC.H264,
+        activeCodec: KVM_VIDEO_CODEC.H264,
+        encoder: KVM_ENCODER_BACKEND.FFMPEG_V4L2M2M,
+        performanceTier: KVM_PERFORMANCE_TIER.STANDARD,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        measuredFps: 30,
+        bitrateBps: 1_000_000,
+        bytesSent: 0,
+        bytesReceived: 0,
+        totalBytes: 0,
+        droppedFrames: 0,
+        rttMs: null,
+        connectedAt: startTime,
+        firstFramePresented: true,
+        codecFallbackReason: null,
+        error: null,
+        message: null,
+        reconnectAttempt: 0,
+        reconnectCount: 0,
+      };
+      const mockClient = {
+        current: () => liveSnap,
+        connectionGeneration: () => 1,
+        start: vi.fn(),
+        dispose: vi.fn(),
+        attachCanvas: vi.fn(),
+        reconnect: vi.fn(),
+        setRequestedCodec: vi.fn(),
+        sendMouseMoveAbs: vi.fn(),
+        sendMouseButton: vi.fn(),
+        sendMouseWheel: vi.fn(),
+        sendKey: vi.fn(),
+        sendKeyCombo: vi.fn(),
+        sendTypeText: vi.fn().mockReturnValue(true),
+        sendReleaseAll: vi.fn(),
+        sendMsdAction: vi.fn(),
+        sendAtxAction: vi.fn(),
+      } as unknown as KvmRemoteDesktopClient;
+
+      const setSpy = vi.spyOn(globalThis, 'setInterval');
+      const clearSpy = vi.spyOn(globalThis, 'clearInterval');
+      const nowSpy = vi.spyOn(Date, 'now');
+      const { container, unmount } = render(
+        h(KvmRemoteDesktopView, {
+          machine: makeKvmMachine({ serverId: 'srv_vis_gate', displayName: 'Vis KVM' }),
+          standalone: true,
+          clientFactory: (deps) => {
+            deps.onSnapshot?.(liveSnap);
+            return mockClient;
+          },
+        }),
+      );
+
+      expect(container.querySelector('footer.remote-desktop-footer')).toBeTruthy();
+      expect(setSpy).toHaveBeenCalledTimes(1);
+      const callsBeforeTick = nowSpy.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(nowSpy.mock.calls.length).toBeGreaterThanOrEqual(callsBeforeTick + 2);
+
+      // Hide document: timer must be cleared and stop ticking
+      visibilityState = 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+      const clearsAfterHide = clearSpy.mock.calls.length;
+      expect(clearsAfterHide).toBeGreaterThanOrEqual(1);
+      const callsWhileHidden = nowSpy.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(nowSpy.mock.calls.length).toBe(callsWhileHidden);
+      expect(setSpy).toHaveBeenCalledTimes(1);
+
+      // Show document again: immediately syncs Date.now() and restarts the 1s timer
+      visibilityState = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(setSpy).toHaveBeenCalledTimes(2);
+      expect(nowSpy.mock.calls.length).toBeGreaterThan(callsWhileHidden);
+      const callsAfterResume = nowSpy.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(nowSpy.mock.calls.length).toBeGreaterThanOrEqual(callsAfterResume + 2);
+
+      unmount();
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+      nowSpy.mockRestore();
+    } finally {
+      if (originalDescriptor) Object.defineProperty(document, 'visibilityState', originalDescriptor);
+      vi.useRealTimers();
+    }
+  });
 });
