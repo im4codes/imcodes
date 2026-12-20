@@ -17590,44 +17590,59 @@ public static class ImcodesWinFastInput {
   static readonly List<uint> _activeHeldMouseUpFlags = new List<uint>();
   static volatile bool _readerStarted = false;
   static volatile bool _stdinEof = false;
-  static volatile bool _cancelRequested = false;
+  static readonly HashSet<long> _cancelledIds = new HashSet<long>();
+  static long _currentCommandId = -1;
+  static volatile bool _currentCommandCancelled = false;
   public static void WriteLineLocked(string line) {
     lock (_stdoutLock) {
       Console.Out.WriteLine(line);
       Console.Out.Flush();
     }
   }
-  public static void ResetCancelFlag() {
-    _cancelRequested = false;
+  public static bool BeginCommand(long cmdId) {
+    lock (_cmdLock) {
+      if (_cancelledIds.Remove(cmdId)) {
+        _currentCommandId = -1;
+        _currentCommandCancelled = true;
+        return false;
+      }
+      _currentCommandId = cmdId;
+      _currentCommandCancelled = false;
+      return true;
+    }
+  }
+  public static void EndCommand(long cmdId) {
+    lock (_cmdLock) {
+      if (_currentCommandId == cmdId) {
+        _currentCommandId = -1;
+        _currentCommandCancelled = false;
+      }
+    }
   }
   public static bool ReleaseAllActive() {
     bool allOk = true;
-    List<uint> mouseUps;
-    List<KeySpec> keys;
     lock (_heldLock) {
-      mouseUps = new List<uint>(_activeHeldMouseUpFlags);
-      keys = new List<KeySpec>(_activeHeldKeys);
-      _activeHeldMouseUpFlags.Clear();
-      _activeHeldKeys.Clear();
-    }
-    for (int i = mouseUps.Count - 1; i >= 0; i--) {
-      if (!SendSingleMouseButton(mouseUps[i])) allOk = false;
-    }
-    for (int i = keys.Count - 1; i >= 0; i--) {
-      if (!SendSingleKeyEvent(keys[i], true)) allOk = false;
+      for (int i = _activeHeldMouseUpFlags.Count - 1; i >= 0; i--) {
+        if (SendSingleMouseButton(_activeHeldMouseUpFlags[i])) {
+          _activeHeldMouseUpFlags.RemoveAt(i);
+        } else {
+          allOk = false;
+        }
+      }
+      for (int i = _activeHeldKeys.Count - 1; i >= 0; i--) {
+        if (SendSingleKeyEvent(_activeHeldKeys[i], true)) {
+          _activeHeldKeys.RemoveAt(i);
+        } else {
+          allOk = false;
+        }
+      }
     }
     return allOk;
   }
-  static long ParseFastActionId(string line, string actionName) {
-    if (string.IsNullOrEmpty(line) || line.Length > 256) return -1;
-    if (line.IndexOf('{', 1) >= 0) return -1;
-    if (line.IndexOf("\"action\":\"" + actionName + "\"", StringComparison.Ordinal) < 0 &&
-        line.IndexOf("\"action\": \"" + actionName + "\"", StringComparison.Ordinal) < 0) {
-      return -1;
-    }
-    int idIdx = line.IndexOf("\"id\"", StringComparison.Ordinal);
-    if (idIdx < 0) return -1;
-    int colon = line.IndexOf(':', idIdx + 4);
+  static long ParseNamedLongField(string line, string fieldName) {
+    int idx = line.IndexOf("\"" + fieldName + "\"", StringComparison.Ordinal);
+    if (idx < 0) return -1;
+    int colon = line.IndexOf(':', idx + fieldName.Length + 2);
     if (colon < 0) return -1;
     int p = colon + 1;
     while (p < line.Length && (line[p] == ' ' || line[p] == '\t')) p++;
@@ -17639,6 +17654,15 @@ public static class ImcodesWinFastInput {
     }
     return val;
   }
+  static long ParseFastActionId(string line, string actionName) {
+    if (string.IsNullOrEmpty(line) || line.Length > 256) return -1;
+    if (line.IndexOf('{', 1) >= 0) return -1;
+    if (line.IndexOf("\"action\":\"" + actionName + "\"", StringComparison.Ordinal) < 0 &&
+        line.IndexOf("\"action\": \"" + actionName + "\"", StringComparison.Ordinal) < 0) {
+      return -1;
+    }
+    return ParseNamedLongField(line, "id");
+  }
   static long ParseFastQueryForegroundId(string line) {
     return ParseFastActionId(line, "queryForeground");
   }
@@ -17648,7 +17672,18 @@ public static class ImcodesWinFastInput {
       while ((line = Console.In.ReadLine()) != null) {
         long cancelId = ParseFastActionId(line, "cancelRelease");
         if (cancelId >= 0) {
-          _cancelRequested = true;
+          long targetId = ParseNamedLongField(line, "targetId");
+          lock (_cmdLock) {
+            if (targetId >= 0) {
+              if (_cancelledIds.Count >= 64) _cancelledIds.Clear();
+              _cancelledIds.Add(targetId);
+              if (_currentCommandId == targetId) {
+                _currentCommandCancelled = true;
+              }
+            } else {
+              _currentCommandCancelled = true;
+            }
+          }
           bool relOk = ReleaseAllActive();
           WriteLineLocked("{\"id\":" + cancelId + ",\"ok\":" + (relOk ? "true" : "false") + ",\"released\":true,\"partial\":true}");
           continue;
@@ -17673,7 +17708,7 @@ public static class ImcodesWinFastInput {
       }
     } finally {
       _stdinEof = true;
-      _cancelRequested = true;
+      lock (_cmdLock) { _currentCommandCancelled = true; }
       ReleaseAllActive();
       _cmdSignal.Set();
     }
@@ -17699,7 +17734,7 @@ public static class ImcodesWinFastInput {
     return new FastResult { ok = false, code = code ?? "", partial = partial, timedOut = timedOut };
   }
   static FastResult CheckBudget(Stopwatch sw, int timeoutMs, bool dispatchedAny) {
-    if (_cancelRequested) {
+    if (_currentCommandCancelled) {
       return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : "windows_not_dispatched:authority_revoked", dispatchedAny, false);
     }
     if (timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs) {
@@ -17825,13 +17860,21 @@ public static class ImcodesWinFastInput {
       for (int i = 0; i < specs.Count; i++) {
         FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
         if (bi != null) return bi;
-        if (!SendSingleKeyEvent(specs[i], false)) {
+        bool sentOk = false;
+        lock (_heldLock) {
+          bi = CheckBudget(sw, timeoutMs, dispatchedAny);
+          if (bi != null) return bi;
+          if (SendSingleKeyEvent(specs[i], false)) {
+            _activeHeldKeys.Add(specs[i]);
+            sentOk = true;
+          }
+        }
+        if (!sentOk) {
           int err = Marshal.GetLastWin32Error();
           return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:key_sendinput_" + err), dispatchedAny, false);
         }
         dispatchedAny = true;
         pressed.Add(specs[i]);
-        lock (_heldLock) { _activeHeldKeys.Add(specs[i]); }
       }
       if (holdMs > 0) {
         int clamped = Math.Min(Math.Max(holdMs, 10), 10000);
@@ -17845,16 +17888,15 @@ public static class ImcodesWinFastInput {
       }
     } finally {
       for (int i = pressed.Count - 1; i >= 0; i--) {
-        bool needRelease = false;
         lock (_heldLock) {
           int idx = _activeHeldKeys.LastIndexOf(pressed[i]);
           if (idx >= 0) {
-            _activeHeldKeys.RemoveAt(idx);
-            needRelease = true;
+            if (SendSingleKeyEvent(pressed[i], true)) {
+              _activeHeldKeys.RemoveAt(idx);
+            } else {
+              releaseFailed = true;
+            }
           }
-        }
-        if (needRelease && !SendSingleKeyEvent(pressed[i], true)) {
-          releaseFailed = true;
         }
       }
     }
@@ -17898,34 +17940,41 @@ public static class ImcodesWinFastInput {
       for (int i = start; i != end; i += step) {
         FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
         if (bi != null) return bi;
-        if (!SendSingleKeyEvent(specs[i], !keyDown)) {
+        bool sentOk = false;
+        lock (_heldLock) {
+          bi = CheckBudget(sw, timeoutMs, dispatchedAny);
+          if (bi != null) return bi;
+          if (SendSingleKeyEvent(specs[i], !keyDown)) {
+            sentOk = true;
+            if (keyDown) {
+              _activeHeldKeys.Add(specs[i]);
+            } else {
+              int idx = _activeHeldKeys.LastIndexOf(specs[i]);
+              if (idx >= 0) _activeHeldKeys.RemoveAt(idx);
+            }
+          }
+        }
+        if (!sentOk) {
           int err = Marshal.GetLastWin32Error();
           return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:key_sendinput_" + err), dispatchedAny, false);
         }
         dispatchedAny = true;
         if (keyDown) {
           pressed.Add(specs[i]);
-          lock (_heldLock) { _activeHeldKeys.Add(specs[i]); }
-        } else {
-          lock (_heldLock) {
-            int idx = _activeHeldKeys.LastIndexOf(specs[i]);
-            if (idx >= 0) _activeHeldKeys.RemoveAt(idx);
-          }
         }
       }
       pressed.Clear();
     } finally {
       for (int i = pressed.Count - 1; i >= 0; i--) {
-        bool needRelease = false;
         lock (_heldLock) {
           int idx = _activeHeldKeys.LastIndexOf(pressed[i]);
           if (idx >= 0) {
-            _activeHeldKeys.RemoveAt(idx);
-            needRelease = true;
+            if (SendSingleKeyEvent(pressed[i], true)) {
+              _activeHeldKeys.RemoveAt(idx);
+            } else {
+              releaseFailed = true;
+            }
           }
-        }
-        if (needRelease && !SendSingleKeyEvent(pressed[i], true)) {
-          releaseFailed = true;
         }
       }
     }
@@ -17992,22 +18041,26 @@ public static class ImcodesWinFastInput {
         return MakeErr("windows_not_dispatched:window_occluded", false, false);
       }
     }
-    FastResult bSend = CheckBudget(sw, timeoutMs, dispatchedAny);
-    if (bSend != null) return bSend;
     uint downFlag;
     uint upFlag;
     MouseFlagsForButton(button, out downFlag, out upFlag);
-    if (!SendSingleMouseButton(isDown ? downFlag : upFlag)) {
+    bool sentOk = false;
+    lock (_heldLock) {
+      FastResult bSend = CheckBudget(sw, timeoutMs, dispatchedAny);
+      if (bSend != null) return bSend;
+      if (SendSingleMouseButton(isDown ? downFlag : upFlag)) {
+        sentOk = true;
+        if (isDown) {
+          _activeHeldMouseUpFlags.Add(upFlag);
+        } else {
+          int idx = _activeHeldMouseUpFlags.LastIndexOf(upFlag);
+          if (idx >= 0) _activeHeldMouseUpFlags.RemoveAt(idx);
+        }
+      }
+    }
+    if (!sentOk) {
       int err = Marshal.GetLastWin32Error();
       return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:mouse_sendinput_" + err), dispatchedAny, false);
-    }
-    lock (_heldLock) {
-      if (isDown) {
-        _activeHeldMouseUpFlags.Add(upFlag);
-      } else {
-        int idx = _activeHeldMouseUpFlags.LastIndexOf(upFlag);
-        if (idx >= 0) _activeHeldMouseUpFlags.RemoveAt(idx);
-      }
     }
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
@@ -18093,13 +18146,15 @@ public static class ImcodesWinFastInput {
     bool buttonDown = false;
     bool releaseFailed = false;
     try {
-      FastResult bDown = CheckBudget(sw, timeoutMs, dispatchedAny);
-      if (bDown != null) return bDown;
-      if (!SendSingleMouseButton(downFlag)) {
-        return MakeErr("direct_input_partial_delivery", true, false);
+      lock (_heldLock) {
+        FastResult bDown = CheckBudget(sw, timeoutMs, dispatchedAny);
+        if (bDown != null) return bDown;
+        if (!SendSingleMouseButton(downFlag)) {
+          return MakeErr("direct_input_partial_delivery", true, false);
+        }
+        buttonDown = true;
+        _activeHeldMouseUpFlags.Add(upFlag);
       }
-      buttonDown = true;
-      lock (_heldLock) { _activeHeldMouseUpFlags.Add(upFlag); }
       if (durationMs > 0) {
         int availMs = timeoutMs > 0 ? Math.Max(0, timeoutMs - (int)sw.ElapsedMilliseconds - 20) : durationMs;
         int effDur = Math.Min(durationMs, availMs);
@@ -18120,16 +18175,15 @@ public static class ImcodesWinFastInput {
       Thread.Sleep(5);
     } finally {
       if (buttonDown) {
-        bool needRelease = false;
         lock (_heldLock) {
           int idx = _activeHeldMouseUpFlags.LastIndexOf(upFlag);
           if (idx >= 0) {
-            _activeHeldMouseUpFlags.RemoveAt(idx);
-            needRelease = true;
+            if (SendSingleMouseButton(upFlag)) {
+              _activeHeldMouseUpFlags.RemoveAt(idx);
+            } else {
+              releaseFailed = true;
+            }
           }
-        }
-        if (needRelease && !SendSingleMouseButton(upFlag)) {
-          releaseFailed = true;
         }
       }
     }
@@ -18290,6 +18344,7 @@ public static class ImcodesWinUia {
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hWnd);
   [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr hWnd);
   [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(WinPoint pt);
   [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
@@ -18302,30 +18357,46 @@ public static class ImcodesWinUia {
       return false;
     }
   }
-  static bool IsModalDialogElement(AutomationElement el, string role) {
+  public static bool ClassifyModalPopup(bool hasWindowPattern, bool isModalProp, bool ownerEnabled, string className, string role) {
+    if (hasWindowPattern) {
+      return isModalProp;
+    }
+    if (!ownerEnabled && (className == "#32770" || role == "dialog")) {
+      return true;
+    }
+    return false;
+  }
+  static bool IsModalDialogElement(AutomationElement el, string role, bool ownerEnabled) {
     if (!HasPositiveVisibleBounds(el)) return false;
+    bool hasWp = false;
+    bool isModal = false;
     try {
       object wpObj = null;
       if (el.TryGetCurrentPattern(WindowPattern.Pattern, out wpObj)) {
         WindowPattern wp = wpObj as WindowPattern;
-        if (wp != null && wp.Current.IsModal) return true;
+        if (wp != null) {
+          hasWp = true;
+          isModal = wp.Current.IsModal;
+        }
       }
     } catch {}
-    try {
-      string cls = el.Current.ClassName;
-      if (cls == "#32770") return true;
-    } catch {}
-    return role == "dialog";
+    string cls = "";
+    try { cls = el.Current.ClassName ?? ""; } catch {}
+    return ClassifyModalPopup(hasWp, isModal, ownerEnabled, cls, role);
+  }
+  static bool IsModalDialogElement(AutomationElement el, string role) {
+    return IsModalDialogElement(el, role, true);
   }
   static IntPtr ResolveActivePopupHwnd(IntPtr hwnd) {
     if (hwnd == IntPtr.Zero) return IntPtr.Zero;
     IntPtr popup = GetLastActivePopup(hwnd);
     if (popup != IntPtr.Zero && popup != hwnd && IsWindowVisible(popup) && !IsIconic(popup)) {
+      bool ownerEnabled = IsWindowEnabled(hwnd);
       try {
         AutomationElement popupEl = AutomationElement.FromHandle(popup);
         if (popupEl != null) {
           string popupRole = ShortRole(popupEl.Current.ControlType);
-          if (IsModalDialogElement(popupEl, popupRole)) {
+          if (IsModalDialogElement(popupEl, popupRole, ownerEnabled)) {
             return popup;
           }
         }
@@ -18604,10 +18675,14 @@ public static class ImcodesWinUia {
 while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
   $payload = $null
+  $id = -1
   try {
-    [ImcodesWinFastInput]::ResetCancelFlag()
     $payload = $line | ConvertFrom-Json
     $id = [int]$payload.id
+    if (-not [ImcodesWinFastInput]::BeginCommand([long]$id)) {
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:authority_revoked'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+      continue
+    }
     $reqTimeoutMs = if ($null -ne $payload.timeoutMs) { [int]$payload.timeoutMs } else { 0 }
     if ([string]$payload.action -eq 'queryForeground') {
       $fg = [ImcodesWinFastInput]::QueryForeground()
@@ -18746,6 +18821,8 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
     $code = if ($isPartial) { 'direct_input_partial_delivery' } elseif ($isTimedOut) { 'windows_not_dispatched:deadline_exceeded' } elseif (-not [string]::IsNullOrWhiteSpace($msg)) { $msg } else { 'windows_fast_input_exception' }
     $outId = if ($null -ne $payload -and $null -ne $payload.id) { [int]$payload.id } else { -1 }
     [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $outId; ok = $false; code = $code; partial = $isPartial; timedOut = $isTimedOut } | ConvertTo-Json -Compress))
+  } finally {
+    if ($id -ge 0) { [ImcodesWinFastInput]::EndCommand([long]$id) }
   }
 }
 "##
@@ -19402,35 +19479,17 @@ impl WindowsFastInputClient {
         }
     }
 
-    async fn send_cancel_release_and_await(client: &mut Self, orig_id: u64) {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    async fn send_cancel_release_and_await(client: &mut Self, orig_id: u64) -> bool {
         let cancel_id = client.next_id;
         client.next_id = client.next_id.saturating_add(1);
-        let msg = format!("{{\"action\":\"cancelRelease\",\"id\":{cancel_id}}}\n");
-        let grace_deadline = tokio::time::Instant::now() + Duration::from_millis(350);
-        let write_ok = tokio::time::timeout_at(grace_deadline, async {
-            client.stdin.write_all(msg.as_bytes()).await?;
-            client.stdin.flush().await
-        })
-        .await;
-        if !matches!(write_ok, Ok(Ok(()))) {
-            return;
-        }
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            match tokio::time::timeout_at(grace_deadline, client.stdout.read_line(&mut buf)).await {
-                Ok(Ok(n)) if n > 0 => {
-                    if let Ok(val) = serde_json::from_str::<Value>(buf.trim()) {
-                        let got_id = val.get("id").and_then(|v| v.as_u64());
-                        if got_id == Some(cancel_id) || got_id == Some(orig_id) {
-                            break;
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
+        await_windows_cancel_release_ack(
+            &mut client.stdin,
+            &mut client.stdout,
+            cancel_id,
+            orig_id,
+            Duration::from_millis(350),
+        )
+        .await
     }
 
     async fn request_with_slot(
@@ -19450,6 +19509,51 @@ impl WindowsFastInputClient {
         self.process.terminate();
         self._ctl_drain.abort();
         self._stderr_drain.abort();
+    }
+}
+
+#[cfg(any(windows, test))]
+async fn await_windows_cancel_release_ack<W, R>(
+    writer: &mut W,
+    reader: &mut R,
+    cancel_id: u64,
+    target_id: u64,
+    grace: Duration,
+) -> bool
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let msg = format!(
+        "{{\"action\":\"cancelRelease\",\"id\":{cancel_id},\"targetId\":{target_id}}}\n"
+    );
+    let grace_deadline = tokio::time::Instant::now() + grace;
+    let write_ok = tokio::time::timeout_at(grace_deadline, async {
+        writer.write_all(msg.as_bytes()).await?;
+        writer.flush().await
+    })
+    .await;
+    if !matches!(write_ok, Ok(Ok(()))) {
+        return false;
+    }
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        match tokio::time::timeout_at(grace_deadline, reader.read_line(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                if let Ok(val) = serde_json::from_str::<Value>(buf.trim()) {
+                    // Only accept the matching cancelRelease ack with released==true;
+                    // ignore any late/racing response for target_id!
+                    if val.get("id").and_then(|v| v.as_u64()) == Some(cancel_id)
+                        && val.get("released").and_then(|v| v.as_bool()) == Some(true)
+                    {
+                        return val.get("ok").and_then(|v| v.as_bool()) == Some(true);
+                    }
+                }
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -20144,22 +20248,103 @@ fn build_linux_smooth_mousemove_steps(
 }
 
 #[cfg(any(target_os = "linux", test))]
-#[cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
-fn parse_xdotool_mouselocation_shell(text: &str) -> Option<(f64, f64)> {
+fn parse_xdotool_mouselocation_with_window_shell(text: &str) -> Option<(f64, f64, Option<i64>)> {
     let mut x: Option<f64> = None;
     let mut y: Option<f64> = None;
+    let mut wid: Option<i64> = None;
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(v) = trimmed.strip_prefix("X=") {
             x = v.trim().parse::<f64>().ok();
         } else if let Some(v) = trimmed.strip_prefix("Y=") {
             y = v.trim().parse::<f64>().ok();
+        } else if let Some(v) = trimmed.strip_prefix("WINDOW=") {
+            wid = v.trim().parse::<i64>().ok().filter(|&n| n > 0);
         }
     }
     match (x, y) {
-        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y, wid)),
         _ => None,
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xwininfo_tree_window_ids(text: &str) -> HashSet<i64> {
+    let mut out = HashSet::new();
+    let mut in_children = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Root window id:") || trimmed.starts_with("Parent window id:") {
+            continue;
+        }
+        if trimmed.starts_with("xwininfo: Window id:") {
+            if let Some(rest) = trimmed.strip_prefix("xwininfo: Window id:") {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+                        if let Ok(id) = i64::from_str_radix(hex, 16) {
+                            if id > 0 {
+                                out.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if trimmed.ends_with("child:") || trimmed.ends_with("children:") {
+            in_children = true;
+            continue;
+        }
+        if in_children {
+            if let Some(tok) = trimmed.split_whitespace().next() {
+                if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+                    if !hex.is_empty() && hex.len() <= 16 {
+                        if let Ok(id) = i64::from_str_radix(hex, 16) {
+                            if id > 0 {
+                                out.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn check_linux_no_coord_hit_window_fallback(
+    target_wid: i64,
+    hit_wid: Option<i64>,
+    target_bounds: Option<&WindowBoundsEntry>,
+    cur_x: f64,
+    cur_y: f64,
+    target_tree_ids: Option<&HashSet<i64>>,
+) -> Result<(), &'static str> {
+    let Some(tb) = target_bounds
+        .filter(|b| b.width.is_finite() && b.height.is_finite() && b.width > 0.0 && b.height > 0.0)
+    else {
+        return Err("linux_occlusion_unverified");
+    };
+    if cur_x < tb.x || cur_y < tb.y || cur_x > tb.x + tb.width || cur_y > tb.y + tb.height {
+        return Err("coords_out_of_window");
+    }
+    let Some(hit) = hit_wid.filter(|&w| w > 0) else {
+        return Err("linux_occlusion_unverified");
+    };
+    if hit == target_wid {
+        return Ok(());
+    }
+    if target_tree_ids.is_some_and(|set| set.contains(&hit)) {
+        return Ok(());
+    }
+    Err("window_occluded")
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
+fn parse_xdotool_mouselocation_shell(text: &str) -> Option<(f64, f64)> {
+    parse_xdotool_mouselocation_with_window_shell(text).map(|(x, y, _)| (x, y))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -20640,6 +20825,20 @@ async fn query_linux_installed_locales(
         cmd.env(k, v);
     }
     apply_unix_pgid_and_drop(&mut cmd, drop_user);
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return Err(DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        });
+    }
+    if remaining_until(deadline).is_zero() {
+        return Err(DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        });
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => return Err(DirectInputOutcome::Fallback("linux_locale_spawn_failed".to_string())),
@@ -20714,6 +20913,12 @@ async fn run_linux_desktop_cmd_output_bounded(
         }
     }
     apply_unix_pgid_and_drop(&mut cmd, drop_user);
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return Err(("authority_revoked", false, true));
+    }
+    if remaining_until(deadline).is_zero() {
+        return Err(("deadline_exceeded", true, false));
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => return Err(("linux_desktop_tool_spawn_failed", false, false)),
@@ -21040,6 +21245,7 @@ async fn verify_linux_x11_active_fallback_if_needed(
     bounds_map: &HashMap<i64, WindowBoundsEntry>,
     abs_x: f64,
     abs_y: f64,
+    hit_wid: Option<i64>,
     check_bounds: bool,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
@@ -21053,19 +21259,36 @@ async fn verify_linux_x11_active_fallback_if_needed(
         return res.map_err(|e| DirectInputOutcome::Fallback(e.to_string()));
     }
     if check_bounds {
-        let Some(tb) = bounds_map
-            .get(&target_num)
-            .filter(|b| b.width.is_finite() && b.height.is_finite() && b.width > 0.0 && b.height > 0.0)
-        else {
-            return Err(DirectInputOutcome::Fallback(
-                "linux_occlusion_unverified".to_string(),
-            ));
-        };
-        if abs_x < tb.x || abs_y < tb.y || abs_x > tb.x + tb.width || abs_y > tb.y + tb.height {
-            return Err(DirectInputOutcome::Fallback(
-                "coords_out_of_window".to_string(),
-            ));
+        let tb = bounds_map.get(&target_num);
+        let mut tree_ids: Option<HashSet<i64>> = None;
+        if let Some(hit) = hit_wid.filter(|&w| w > 0 && w != target_num) {
+            let path_var = ctx.env.get("PATH").map(|s| s.as_str());
+            if let Some(xwininfo) = find_in_path_env(path_var, "xwininfo") {
+                let args = vec!["-tree".to_string(), "-id".to_string(), win_id.to_string()];
+                match run_linux_desktop_cmd_output_bounded(ctx, &xwininfo, &args, None, 64 * 1024, deadline, cancel_rx).await {
+                    Ok((true, tree_out, false)) => {
+                        tree_ids = Some(parse_xwininfo_tree_window_ids(&tree_out));
+                    }
+                    Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                        return Err(DirectInputOutcome::Fatal {
+                            error: code.to_string(),
+                            timed_out,
+                            cancelled,
+                        });
+                    }
+                    _ => {}
+                }
+            }
         }
+        return check_linux_no_coord_hit_window_fallback(
+            target_num,
+            hit_wid,
+            tb,
+            abs_x,
+            abs_y,
+            tree_ids.as_ref(),
+        )
+        .map_err(|e| DirectInputOutcome::Fallback(e.to_string()));
     }
     let active_argv = vec!["getactivewindow".to_string()];
     match run_linux_desktop_cmd_output(ctx, xdotool, &active_argv, None, deadline, cancel_rx).await {
@@ -21115,7 +21338,7 @@ async fn resolve_and_verify_linux_x11_cursor_on_app(
             "linux_occlusion_unverified".to_string(),
         ));
     }
-    let Some((cur_x, cur_y)) = parse_xdotool_mouselocation_shell(&loc_out) else {
+    let Some((cur_x, cur_y, hit_wid)) = parse_xdotool_mouselocation_with_window_shell(&loc_out) else {
         return Err(DirectInputOutcome::Fallback(
             "linux_occlusion_unverified".to_string(),
         ));
@@ -21133,6 +21356,7 @@ async fn resolve_and_verify_linux_x11_cursor_on_app(
         &bounds_map,
         cur_x,
         cur_y,
+        hit_wid,
         true,
         deadline,
         cancel_rx,
@@ -21194,6 +21418,7 @@ async fn resolve_and_verify_linux_x11_point(
             &bounds_map,
             abs_x,
             abs_y,
+            None,
             false,
             deadline,
             cancel_rx,
@@ -21314,6 +21539,55 @@ async fn run_direct_linux_click(
     );
     let click_res = run_linux_desktop_cmd_output(&ctx, &xdotool, &click_argv, None, deadline, cancel_rx).await;
     classify_linux_mutating_cmd_result(click_res, dispatched_any)
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn execute_linux_press_key_with<R>(
+    xdotool: &Path,
+    keysyms: &[String],
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    runner: &mut R,
+) -> DirectInputOutcome
+where
+    R: LinuxKeyboardCommandRunner + Send,
+{
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if remaining_until(deadline).is_zero() {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let argv = linux_xdotool_key_combo_args(keysyms);
+    let res = runner.run_cmd(xdotool.to_path_buf(), argv, cancel_rx).await;
+    if matches!(res, Ok((true, _))) {
+        return DirectInputOutcome::Completed;
+    }
+    if matches!(
+        res,
+        Err(("linux_desktop_tool_spawn_failed", false, false))
+            | Err(("authority_revoked", false, true))
+            | Err(("deadline_exceeded", true, false))
+    ) && keysyms.len() <= 1
+    {
+        return classify_linux_mutating_cmd_result(res, false);
+    }
+    if !matches!(res, Err(("linux_desktop_tool_spawn_failed", false, false))) {
+        let up_argv = linux_xdotool_keyup_args(keysyms);
+        let (_uncancel_tx, mut uncancel_rx) = watch::channel(0u64);
+        let _ = runner
+            .run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx)
+            .await;
+    }
+    classify_linux_mutating_cmd_result(res, false)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -21588,9 +21862,12 @@ async fn run_direct_linux_extra_input(
                     }
                 }
             }
-            let argv = linux_xdotool_key_combo_args(&keysyms);
-            let res = run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await;
-            classify_linux_mutating_cmd_result(res, false)
+            let mut runner = LiveLinuxKeyboardRunner {
+                ctx: &ctx,
+                utf8_override: None,
+                deadline,
+            };
+            execute_linux_press_key_with(&xdotool, &keysyms, deadline, cancel_rx, &mut runner).await
         }
         FastExtraInputOp::HoldKey { app, keys, mode } => {
             let keysyms = match linux_resolve_keysym_combo(&keys) {
@@ -43593,17 +43870,23 @@ done
             "holdKey",
             "mouseDown",
             "mouseUp",
+            "BeginCommand",
+            "EndCommand",
+            "_cancelledIds",
+            "_currentCommandCancelled",
+            "targetId",
             "cancelRelease",
             "ReleaseAllActive",
             "_activeHeldKeys",
             "_activeHeldMouseUpFlags",
-            "_cancelRequested",
             "_stdoutLock",
             "WriteLineLocked",
             "releaseFailed",
             "GetCursorPos(out cur)",
             "VerifyHitTarget(targetHwnd, cur.X, cur.Y)",
             "HasPositiveVisibleBounds",
+            "ClassifyModalPopup",
+            "IsWindowEnabled",
             "ResolveActivePopupHwnd",
             "IsModalDialogElement",
             "ShouldSkipHiddenMenuChildren",
@@ -43633,9 +43916,48 @@ done
         let modal_start = script.find("static bool IsModalDialogElement").unwrap();
         let modal_end = script[modal_start..].find("\n  static ").unwrap() + modal_start;
         assert!(
-            script[modal_start..modal_end].contains("if (!HasPositiveVisibleBounds(el)) return false;"),
-            "IsModalDialogElement must reject hidden or zero-size dialogs"
+            script[modal_start..modal_end].contains("ClassifyModalPopup"),
+            "IsModalDialogElement must delegate to ClassifyModalPopup so WindowPattern.IsModal=false wins"
         );
+        // P0 #1 (round 3): cancelRelease must NOT exit early on target_id response arriving before cancel_id ack.
+        {
+            let (mut client_w, mut server_r) = tokio::io::duplex(512);
+            let (mut server_w, client_r) = tokio::io::duplex(512);
+            let mut client_buf_r = tokio::io::BufReader::new(client_r);
+            let responder = tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                let mut srv_buf = tokio::io::BufReader::new(&mut server_r);
+                let mut line = String::new();
+                srv_buf.read_line(&mut line).await.unwrap();
+                assert!(line.contains("\"targetId\":7"), "{line}");
+                assert!(line.contains("\"id\":8"), "{line}");
+                // Original command's success response arrives FIRST — must be ignored!
+                server_w.write_all(b"{\"id\":7,\"ok\":true}\n").await.unwrap();
+                server_w.flush().await.unwrap();
+                // Real cancelRelease ack arrives SECOND!
+                server_w.write_all(b"{\"id\":8,\"ok\":true,\"released\":true,\"partial\":true}\n").await.unwrap();
+                server_w.flush().await.unwrap();
+            });
+            let ok_ack = await_windows_cancel_release_ack(
+                &mut client_w,
+                &mut client_buf_r,
+                8,
+                7,
+                Duration::from_secs(2),
+            )
+            .await;
+            responder.await.unwrap();
+            assert!(ok_ack, "must wait for matching cancel_id released==true ack");
+
+            // Failure ack (ok: false) must return false
+            let (mut w2, _) = tokio::io::duplex(256);
+            let mut r2 = tokio::io::BufReader::new(
+                &b"{\"id\":9,\"ok\":false,\"released\":true,\"partial\":true}\n"[..],
+            );
+            assert!(
+                !await_windows_cancel_release_ack(&mut w2, &mut r2, 9, 7, Duration::from_secs(1)).await
+            );
+        }
         // P0 #1: every Windows cursor-moving mutator must mark dispatchedAny = true after SetCursorPos succeeds
         // and must NEVER return windows_not_dispatched after SetCursorPos moves the cursor.
         for (fn_name, move_marker) in [
@@ -43937,6 +44259,87 @@ SCREEN=0
         assert_eq!(check_linux_no_coord_target_cursor(&[10, 20], 10, &ab_map, 700.0, 700.0), Err("coords_out_of_window"));
         assert_eq!(check_linux_no_coord_target_cursor(&[10, 20], 10, &ab_map, 300.0, 300.0), Err("window_occluded"));
         assert_eq!(check_linux_no_coord_target_cursor(&[10, 20], 10, &ab_map, 50.0, 50.0), Ok(()));
+
+        // P0 #3 (round 3): stacking-missing fallback uses cursor hit WINDOW + xwininfo tree check (fails closed on overlay).
+        assert_eq!(
+            parse_xdotool_mouselocation_with_window_shell("X=50\nY=60\nSCREEN=0\nWINDOW=999\n"),
+            Some((50.0, 60.0, Some(999)))
+        );
+        let tree_ids = parse_xwininfo_tree_window_ids(
+            "xwininfo: Window id: 0xa \"A\"\n  Root window id: 0x100 (the root window)\n  Parent window id: 0x200 \"wm\"\n     1 child:\n     0xb \"child\": () 10x10+0+0\n",
+        );
+        assert!(tree_ids.contains(&0xa) && tree_ids.contains(&0xb));
+        assert!(!tree_ids.contains(&0x100) && !tree_ids.contains(&0x200));
+        assert_eq!(
+            check_linux_no_coord_hit_window_fallback(10, Some(0x100), ab_map.get(&10), 50.0, 50.0, Some(&tree_ids)),
+            Err("window_occluded")
+        );
+        assert_eq!(
+            check_linux_no_coord_hit_window_fallback(10, Some(999), ab_map.get(&10), 50.0, 50.0, Some(&tree_ids)),
+            Err("window_occluded")
+        );
+        assert_eq!(
+            check_linux_no_coord_hit_window_fallback(10, None, ab_map.get(&10), 50.0, 50.0, None),
+            Err("linux_occlusion_unverified")
+        );
+        assert_eq!(
+            check_linux_no_coord_hit_window_fallback(10, Some(0xb), ab_map.get(&10), 50.0, 50.0, Some(&tree_ids)),
+            Ok(())
+        );
+        assert_eq!(
+            check_linux_no_coord_hit_window_fallback(10, Some(10), ab_map.get(&10), 50.0, 50.0, None),
+            Ok(())
+        );
+
+        // P0 #2 (round 3): pre-cancelled press_key spawns 0 cmds; mid-combo failure runs reverse keyup cleanup!
+        {
+            let (pre_tx, mut pre_rx) = watch::channel(0u64);
+            pre_tx.send(1).unwrap();
+            let mut pre_runner = MockLinuxRunner { calls: Vec::new(), fail_on_call: None };
+            let pre_res = execute_linux_press_key_with(
+                Path::new("/usr/bin/xdotool"),
+                &["Control_L".into(), "c".into()],
+                Instant::now() + Duration::from_secs(5),
+                &mut pre_rx,
+                &mut pre_runner,
+            )
+            .await;
+            assert_eq!(
+                pre_res,
+                DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                }
+            );
+            assert!(pre_runner.calls.is_empty(), "pre-cancelled press_key must spawn 0 commands");
+
+            let (_ok_tx, mut ok_rx) = watch::channel(0u64);
+            let mut combo_runner = MockLinuxRunner { calls: Vec::new(), fail_on_call: Some(0) };
+            let combo_res = execute_linux_press_key_with(
+                Path::new("/usr/bin/xdotool"),
+                &["Control_L".into(), "c".into()],
+                Instant::now() + Duration::from_secs(5),
+                &mut ok_rx,
+                &mut combo_runner,
+            )
+            .await;
+            assert_eq!(
+                combo_res,
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                }
+            );
+            assert_eq!(
+                combo_runner.calls,
+                vec![
+                    vec!["key", "--clearmodifiers", "Control_L+c"],
+                    vec!["keyup", "c", "keyup", "Control_L"],
+                ]
+            );
+        }
 
         // P0 #5 counterexample: chunking & missing window ID detection + real >128KiB pipe non-deadlock!
         let wids_100: Vec<i64> = (1..=100).collect();
