@@ -4090,6 +4090,7 @@ describe('styles.css regression contracts', () => {
       '.session-live-status-inline.idle .session-live-status-emoji.sleep',
       // Active progress bars, running strips, status indicators, and audit/supervision marquee
       // (all refactored to pure GPU transform/opacity keyframes with containment isolation)
+      '.controls-queued-pill::after',
       '.controls-queued-item-status-sending',
       '.shortcut-btn-auto-active::before',
       '.shortcut-btn-auto-active::after',
@@ -4256,6 +4257,7 @@ describe('styles.css regression contracts', () => {
           <div class="controls-wrapper controls-wrapper-running">
             <div class="controls-composer-voice-ready"></div>
             <div class="controls-composer-voice-holding"><textarea class="controls-input"></textarea></div>
+            <button type="button" class="controls-queued-pill">2 queued</button>
             <button class="btn-voice btn-voice-inline-active"></button>
             <button class="btn-voice-active"></button>
             <button class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-supervised shortcut-btn-auto-active"><span class="shortcut-btn-auto-dot"></span><span class="shortcut-btn-auto-label">Auto</span></button>
@@ -4283,6 +4285,7 @@ describe('styles.css regression contracts', () => {
           <div class="ask-question-timeline-card-interactive"></div>
           <div class="chat-tool-activity is-running"><span class="chat-tool-activity-core"></span></div>
           <div class="remote-desktop-wall-state is-connecting"><span class="remote-desktop-wall-status-dot"></span></div>
+          <ol class="remote-desktop-connection-dots"><li class="is-current"><span class="remote-desktop-connection-dot"></span></li></ol>
           <div class="pc-app-update-progress"><div class="pc-app-update-progress-fill is-indeterminate"></div></div>
           <div class="spinner"></div>
           <div class="session-usage-footer">
@@ -4349,6 +4352,8 @@ describe('styles.css regression contracts', () => {
           pinchArmedDot: anim('.pinch-task-mode-indicator.is-armed .pinch-task-mode-indicator-dot'),
           askQuestionCardAfter: anim('.ask-question-timeline-card-interactive', '::after'),
           pcAppUpdateIndeterminate: anim('.pc-app-update-progress-fill.is-indeterminate'),
+          queuedPillAfter: anim('.controls-queued-pill', '::after'),
+          remoteConnectionDot: anim('.remote-desktop-connection-dots li.is-current .remote-desktop-connection-dot'),
           remoteWallDot: anim('.remote-desktop-wall-status-dot'),
           spinner: anim('.spinner'),
           autoOrbitBefore: anim('.shortcut-btn-auto-active', '::before'),
@@ -4378,6 +4383,8 @@ describe('styles.css regression contracts', () => {
       expect(browserAnim.subcardRunningAfter).not.toBe('none');
       expect(browserAnim.taskModeNormal).not.toBe('none');
       expect(browserAnim.taskModeAttention).not.toBe('none');
+      expect(browserAnim.queuedPillAfter).not.toBe('none');
+      expect(browserAnim.remoteConnectionDot).not.toBe('none');
       expect(browserAnim.remoteWallDot).not.toBe('none');
       expect(browserAnim.voiceStatusDotActive).not.toBe('none');
       expect(browserAnim.voiceModelLoadingDot).not.toBe('none');
@@ -4437,6 +4444,8 @@ describe('styles.css regression contracts', () => {
           'pinchArmedDot',
           'askQuestionCardAfter',
           'pcAppUpdateIndeterminate',
+          'queuedPillAfter',
+          'remoteConnectionDot',
           'remoteWallDot',
         ] as const;
         for (const key of activeKeys) {
@@ -4464,6 +4473,8 @@ describe('styles.css regression contracts', () => {
         'discussionsNode',
         'discussionsNodeDot',
         'discussionsNodeLabel',
+        'queuedPillAfter',
+        'remoteConnectionDot',
         'remoteWallDot',
         'voiceActiveServiceDot',
         'voiceModelLoadingDot',

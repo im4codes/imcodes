@@ -2004,6 +2004,8 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   border: 1px solid rgba(251, 191, 36, 0.55);
   opacity: 0.45;
   pointer-events: none;
+  contain: layout style;
+  will-change: opacity;
   animation: controls-queued-pill-border 2.8s linear infinite;
 }
 
@@ -23105,6 +23107,8 @@ button.quick-agent-delegation-preset.active {
   background: #64d9ff;
   border-color: #a4edff;
   box-shadow: 0 0 0 4px rgb(74 205 255 / 11%), 0 0 18px rgb(65 196 255 / 30%);
+  contain: layout style;
+  isolation: isolate;
   animation: remote-desktop-connection-pulse 1.6s ease-in-out infinite;
 }
 
@@ -32697,7 +32701,6 @@ html[data-native-platform="ios"] .shared-context-shell-tech *,
    and typing run without continuous compositor churn, while keeping active
    running/recording/loading/busy/speaking/progress status indicators smooth. */
 html[data-native-platform="ios"] .controls-queued-hint::after,
-html[data-native-platform="ios"] .controls-queued-pill::after,
 html[data-native-platform="ios"] .controls-target-bubble::after,
 html[data-native-platform="ios"] .controls-target-pulse,
 html[data-native-platform="ios"] .controls-composer-voice-ready::after,
@@ -32734,6 +32737,8 @@ html[data-native-platform="ios"] .controlled-nodes-empty-radar i {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .controls-queued-pill::after,
+  .remote-desktop-connection-dots li.is-current .remote-desktop-connection-dot,
   .voice-active-service-dot,
   .voice-model-loading-dot,
   .voice-overlay-mic-active,
