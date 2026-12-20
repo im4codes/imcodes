@@ -249,7 +249,7 @@ describe('context-store large-DB hotspot optimizations', () => {
     expect(truncateResult.mode).toBe('TRUNCATE');
   });
 
-  it('replicatePendingProcessedContext skips redundant setReplicationState calls on repeated identical failure', async () => {
+  it('replicatePendingProcessedContext skips redundant setReplicationError calls on repeated identical failure', async () => {
     const { getContextStoreClient } = await import('../../src/store/context-store-worker-client.js');
     const p = store.writeProcessedProjection({
       namespace: SHARED_NS,
@@ -270,13 +270,15 @@ describe('context-store large-DB hotspot optimizations', () => {
     const r1 = await replicatePendingProcessedContext({ workerUrl: 'http://localhost:3000', serverId: 's1', token: 'tok' });
     expect(r1.failures[0]?.error).toBe('processed_remote_replication_failed:503:');
     expect(store.getReplicationState(SHARED_NS)?.lastError).toBe('processed_remote_replication_failed:503:');
-    expect(runSpy.mock.calls.filter(([op]) => op === 'setReplicationState')).toHaveLength(1);
+    expect(runSpy.mock.calls.filter(([op]) => op === 'setReplicationError')).toHaveLength(1);
+    expect(runSpy.mock.calls.filter(([op]) => op === 'setReplicationState')).toHaveLength(0);
 
-    // Second failure with same error skips redundant setReplicationState RPC
+    // Second failure with same error skips redundant setReplicationError RPC
     runSpy.mockClear();
     const r2 = await replicatePendingProcessedContext({ workerUrl: 'http://localhost:3000', serverId: 's1', token: 'tok' });
     expect(r2.failures[0]?.error).toBe('processed_remote_replication_failed:503:');
     expect(store.getReplicationState(SHARED_NS)?.lastError).toBe('processed_remote_replication_failed:503:');
+    expect(runSpy.mock.calls.filter(([op]) => op === 'setReplicationError')).toHaveLength(0);
     expect(runSpy.mock.calls.filter(([op]) => op === 'setReplicationState')).toHaveLength(0);
     runSpy.mockRestore();
   });

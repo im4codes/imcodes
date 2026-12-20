@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ContextNamespace, ContextTargetRef } from '../../shared/context-types.js';
+import { RECENT_SUMMARY_BUCKET_WINDOW_MS } from '../../shared/memory-summary-policy.js';
 import { searchLocalMemory, searchLocalMemoryAuthorized, formatSearchResults } from '../../src/context/memory-search.js';
 import { MaterializationCoordinator } from '../../src/context/materialization-coordinator.js';
 import { localOnlyCompressor } from '../../src/context/summary-compressor.js';
@@ -378,11 +379,12 @@ describe('memory-search', () => {
     const coordinator = new MaterializationCoordinator({ compressor: localOnlyCompressor,
       thresholds: { eventCount: 99, idleMs: 50, scheduleMs: 200 },
     });
-    // Create 3 materializations
+    // Create 3 materializations in distinct rolling-window buckets
     for (let i = 0; i < 3; i++) {
-      await coordinator.ingestEvent({ target, eventType: 'user.turn', content: `task ${i}`, createdAt: i * 100 });
-      await coordinator.ingestEvent({ target, eventType: 'assistant.text', content: `done ${i}`, createdAt: i * 100 + 1 });
-      await coordinator.materializeTarget(target, 'manual', i * 100 + 50);
+      const base = i * RECENT_SUMMARY_BUCKET_WINDOW_MS;
+      await coordinator.ingestEvent({ target, eventType: 'user.turn', content: `task ${i}`, createdAt: base });
+      await coordinator.ingestEvent({ target, eventType: 'assistant.text', content: `done ${i}`, createdAt: base + 1 });
+      await coordinator.materializeTarget(target, 'manual', base + 50);
     }
 
     const page1 = searchLocalMemory({ limit: 2, offset: 0 });
