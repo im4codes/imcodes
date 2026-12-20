@@ -9242,9 +9242,25 @@ html[data-theme="light"] .session-agent-card.active .session-agent-card-icon {
 
 html[data-theme="light"] .session-agent-group-title,
 html[data-theme="light"] .session-settings-pool-option-copy span,
+html[data-theme="light"] .session-settings-pool-option-provider,
+html[data-theme="light"] .session-settings-pool-quick-feedback,
 html[data-theme="light"] .session-agent-refresh-btn,
 html[data-theme="light"] .single-agent-dialog-checkbox {
   color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .session-settings-pool-model-select {
+  color: var(--light-text);
+  background: #ffffff;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .session-settings-pool-quick-feedback.is-success {
+  color: #15803d;
+}
+
+html[data-theme="light"] .session-settings-pool-quick-feedback.is-error {
+  color: #b91c1c;
 }
 
 html[data-theme="light"] .session-identity-tab-list button.active {

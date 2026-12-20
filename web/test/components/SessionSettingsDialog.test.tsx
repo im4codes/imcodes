@@ -2659,4 +2659,176 @@ describe('SessionSettingsDialog supervision', () => {
     expect((screen.getByTestId('batch-switch-preview-btn') as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByTestId('batch-switch-apply-btn') as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it('supports inline same-provider quick model switching on checked live and configured-only cards without toggling checkboxes', async () => {
+    const primaryCfgOnlyCap = 'supervision-exec-v1:transport:claude-code-sdk:anthropic:custom-claude-9';
+    const economyLiveCap = 'supervision-exec-v1:transport:claude-code-sdk:anthropic:claude-sonnet-4-5';
+    const uncheckedLiveCap = 'supervision-exec-v1:transport:codex-sdk:openai:gpt-5.4';
+
+    fetchSupervisorDefaultsMock.mockResolvedValue({
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [{
+            capabilityId: primaryCfgOnlyCap,
+            runtimeType: 'transport',
+            agentType: 'claude-code-sdk',
+            providerFamily: 'anthropic',
+            model: 'custom-claude-9',
+            role: 'executor',
+          }],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+        economyTaskPool: {
+          configs: [{
+            capabilityId: economyLiveCap,
+            runtimeType: 'transport',
+            agentType: 'claude-code-sdk',
+            providerFamily: 'anthropic',
+            model: 'claude-sonnet-4-5',
+            role: 'executor',
+          }],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+      },
+    });
+    fetchExecutionPoolCatalogMock.mockResolvedValue([
+      {
+        sessionName: 'deck_sub_eco_1', parentSession: 'deck_proj_brain', type: 'claude-code-sdk', runtimeType: 'transport',
+        label: 'Eco CC', activeModel: 'claude-sonnet-4-5', providerId: 'anthropic', ccPresetId: null,
+        capabilityId: economyLiveCap, ownerCatalog: true,
+      },
+      {
+        sessionName: 'deck_sub_cx_1', parentSession: 'deck_proj_brain', type: 'codex-sdk', runtimeType: 'transport',
+        label: 'Live CX', activeModel: 'gpt-5.4', providerId: 'openai', ccPresetId: null,
+        capabilityId: uncheckedLiveCap, ownerCatalog: true,
+      },
+    ]);
+    switchExecutionPoolModelsMock
+      .mockResolvedValueOnce({
+        ok: true,
+        dryRun: false,
+        configUpdated: true,
+        changed: true,
+        updatedEntries: [{ pool: 'primary', ruleIndex: 0 }],
+        unchangedEntries: [],
+        matchedEntries: [{ pool: 'primary', ruleIndex: 0 }],
+        sessionResults: [
+          {
+            sessionName: 'deck_sub_1',
+            pool: 'primary',
+            fromProvider: 'claude-code-sdk',
+            toProvider: 'claude-code-sdk',
+            fromModel: 'custom-claude-9',
+            toModel: 'opus',
+            status: 'switched',
+          },
+          {
+            sessionName: 'deck_sub_2',
+            pool: 'primary',
+            fromProvider: 'claude-code-sdk',
+            toProvider: 'claude-code-sdk',
+            fromModel: 'custom-claude-9',
+            toModel: 'opus',
+            status: 'skipped',
+            reason: 'session_busy',
+          },
+        ],
+      })
+      .mockRejectedValueOnce(new Error('quick_switch_failed'));
+
+    render(
+      <SessionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    // Checked configuredOnly card in primary renders inline dropdown, keeps custom current model, and excludes haiku.
+    const primarySelect = await screen.findByTestId(
+      `supervision-execution-pool-model-primary-${primaryCfgOnlyCap}`,
+    ) as HTMLSelectElement;
+    const primaryOptionValues = [...primarySelect.options].map((opt) => opt.value);
+    expect(primaryOptionValues).toContain('custom-claude-9');
+    const targetPrimaryModel = primaryOptionValues.find((id) => id.includes('opus'));
+    expect(targetPrimaryModel).toBeTruthy();
+    expect(primaryOptionValues.some((id) => id.includes('haiku'))).toBe(false);
+
+    // Checked live card in economy renders inline dropdown and INCLUDES excluded development models like haiku.
+    const economySelect = screen.getByTestId(
+      `supervision-execution-pool-model-economy-${economyLiveCap}`,
+    ) as HTMLSelectElement;
+    const targetEconomyModel = [...economySelect.options].map((opt) => opt.value).find((id) => id.includes('haiku'));
+    expect(targetEconomyModel).toBeTruthy();
+
+    // Unchecked live card does NOT render an inline model dropdown.
+    expect(screen.queryByTestId(`supervision-execution-pool-model-primary-${uncheckedLiveCap}`)).toBeNull();
+    expect(screen.queryByTestId(`supervision-execution-pool-model-economy-${uncheckedLiveCap}`)).toBeNull();
+
+    // Batch switch panel remains intact below.
+    expect(screen.getByTestId('execution-pool-batch-switch-toggle')).toBeTruthy();
+
+    // Clicking & switching inline dropdown must not toggle checkbox and calls switchExecutionPoolModels.
+    const primaryCheckbox = screen.getByLabelText('primary:configured:claude-code-sdk:custom-claude-9') as HTMLInputElement;
+    const loadsBefore = fetchSupervisorDefaultsMock.mock.calls.length;
+    expect(primarySelect.disabled).toBe(false);
+    fireEvent.click(primarySelect);
+    act(() => {
+      primarySelect.value = targetPrimaryModel!;
+      primarySelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1);
+    });
+    expect(primaryCheckbox.checked).toBe(true);
+    expect(switchExecutionPoolModelsMock.mock.calls[0]?.[2]).toEqual({
+      switches: [{
+        pool: 'primary',
+        provider: 'claude-code-sdk',
+        fromModel: 'custom-claude-9',
+        toModel: targetPrimaryModel,
+      }],
+      switchSessions: true,
+      skipBusySessions: true,
+      dryRun: false,
+      scope: 'device',
+    });
+    const feedback = await screen.findByTestId('execution-pool-quick-switch-feedback-primary');
+    expect(feedback.textContent).toContain('quickSwitchSuccessWithCounts');
+    await waitFor(() => {
+      expect(fetchSupervisorDefaultsMock.mock.calls.length).toBeGreaterThan(loadsBefore);
+    });
+
+    // API failure shows inline error feedback without crashing or unchecking the card.
+    let freshEconomySelect = economySelect;
+    await waitFor(() => {
+      freshEconomySelect = screen.getByTestId(
+        `supervision-execution-pool-model-economy-${economyLiveCap}`,
+      ) as HTMLSelectElement;
+      expect(freshEconomySelect.disabled).toBe(false);
+    });
+    act(() => {
+      freshEconomySelect.value = targetEconomyModel!;
+      freshEconomySelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const ecoFeedback = await screen.findByTestId('execution-pool-quick-switch-feedback-economy');
+    expect(ecoFeedback.textContent).toContain('quick_switch_failed');
+    expect((screen.getByLabelText('economy:deck_sub_eco_1') as HTMLInputElement).checked).toBe(true);
+
+    // Unsaved draft disables inline dropdowns and sets hint title.
+    fireEvent.click(screen.getByLabelText('primary:configured:claude-code-sdk:custom-claude-9'));
+    expect((screen.getByTestId(`supervision-execution-pool-model-economy-${economyLiveCap}`) as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByTestId(`supervision-execution-pool-model-economy-${economyLiveCap}`) as HTMLSelectElement).title)
+      .toContain('quickSwitchUnsavedHint');
+  });
 });

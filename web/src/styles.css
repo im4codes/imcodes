@@ -13866,8 +13866,57 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
+.session-settings-pool-option-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+}
 .session-settings-pool-option-copy strong { color: #f1f5f9; font-size: 11px; }
 .session-settings-pool-option-copy span { color: #94a3b8; }
+.session-settings-pool-option-model-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.session-settings-pool-option-provider {
+  color: #94a3b8;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.session-settings-pool-model-select {
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  padding: 2px 6px;
+  color: #f1f5f9;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+.session-settings-pool-model-select:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.session-settings-pool-quick-feedback {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #94a3b8;
+  overflow-wrap: anywhere;
+}
+.session-settings-pool-quick-feedback.is-success { color: #86efac; }
+.session-settings-pool-quick-feedback.is-error { color: #fca5a5; }
+@media (max-width: 640px) {
+  .session-settings-pool-model-select {
+    flex: 1 1 140px;
+  }
+}
 .session-settings-pool-empty {
   padding: 9px 10px;
   color: #94a3b8;
