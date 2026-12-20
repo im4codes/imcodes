@@ -1098,14 +1098,12 @@ pub(crate) fn build_macos_one_shot_command(
     }
 }
 
-#[cfg(unix)]
 pub(crate) struct ZeroizingSecretBytes {
     bytes: Vec<u8>,
     #[cfg(test)]
     zeroize_observer: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>>,
 }
 
-#[cfg(unix)]
 #[allow(dead_code)]
 impl ZeroizingSecretBytes {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
@@ -1129,7 +1127,6 @@ impl ZeroizingSecretBytes {
     }
 }
 
-#[cfg(unix)]
 impl Drop for ZeroizingSecretBytes {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.bytes);

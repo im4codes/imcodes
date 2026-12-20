@@ -1374,6 +1374,82 @@ pub async fn validate_msd_download_url(
     Ok(parsed)
 }
 
+#[cfg(unix)]
+fn query_storage_space(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut target = path;
+    while !target.exists() {
+        target = target.parent()?;
+    }
+    let c_path = CString::new(target.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    let avail = (stat.f_bavail as u64).saturating_mul(frsize);
+    Some((avail, total))
+}
+
+fn is_lun_file_cleared(lun_file: &Path) -> bool {
+    read_trimmed_file(lun_file).is_none_or(|s| s.is_empty())
+}
+
+fn eject_direct_msd_lun(lun_dir: &Path) -> Result<(), KvmError> {
+    let lun_file = lun_dir.join("file");
+    let forced = lun_dir.join("forced_eject");
+
+    // On Linux configfs (f_mass_storage), a 0-byte write (b"") is a silent no-op that never
+    // invokes fsg_store_file. Writing a single newline (b"\n") triggers kernel ejection while
+    // leaving trimmed file contents empty on regular test files as well.
+    let first_err = fs::write(&lun_file, b"\n").err();
+    if first_err.is_none() && is_lun_file_cleared(&lun_file) {
+        return Ok(());
+    }
+
+    let mut last_err = first_err;
+    let has_forced = forced.exists();
+    for attempt in 0..3 {
+        if has_forced {
+            let _ = fs::write(&forced, b"1\n");
+        }
+        last_err = fs::write(&lun_file, b"\n").err();
+        if last_err.is_none() && is_lun_file_cleared(&lun_file) {
+            return Ok(());
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    if let Some(cur) = read_trimmed_file(&lun_file).filter(|s| !s.is_empty()) {
+        return Err(KvmError::new(
+            KVM_ERROR_MSD_BUSY,
+            match last_err {
+                Some(e) => format!("Failed to eject MSD LUN (still mounted: {cur}): {e}"),
+                None => format!("Failed to eject MSD LUN: backing file still mounted ({cur})"),
+            },
+        ));
+    }
+    if let Some(e) = last_err {
+        let code = if e.raw_os_error() == Some(16 /* EBUSY */) {
+            KVM_ERROR_MSD_BUSY
+        } else {
+            KVM_ERROR_KVM_UNAVAILABLE
+        };
+        return Err(KvmError::new(code, format!("Failed to unmount MSD LUN: {e}")));
+    }
+    Ok(())
+}
+
 pub fn read_direct_msd_state(lun_dir: Option<&Path>, images_dir: &Path) -> Value {
     let available = lun_dir.is_some_and(|d| d.join("file").exists());
     let file_str = lun_dir
@@ -1416,6 +1492,17 @@ pub fn read_direct_msd_state(lun_dir: Option<&Path>, images_dir: &Path) -> Value
         }
     }
 
+    let mut storage = serde_json::Map::new();
+    storage.insert(
+        "path".to_string(),
+        Value::String(images_dir.display().to_string()),
+    );
+    #[cfg(unix)]
+    if let Some((free, size)) = query_storage_space(images_dir) {
+        storage.insert("free".to_string(), json!(free));
+        storage.insert("size".to_string(), json!(size));
+    }
+
     json!({
         "enabled": available,
         "available": available,
@@ -1430,9 +1517,7 @@ pub fn read_direct_msd_state(lun_dir: Option<&Path>, images_dir: &Path) -> Value
             "mode": mode,
         },
         "images": images,
-        "storage": {
-            "path": images_dir.display().to_string(),
-        }
+        "storage": Value::Object(storage),
     })
 }
 
@@ -1473,13 +1558,7 @@ pub fn handle_direct_msd_fs_action(
             // Must clear current image before swapping LUN mode/backing file cleanly.
             let currently_mounted = read_trimmed_file(&lun_dir.join("file")).unwrap_or_default();
             if !currently_mounted.is_empty() {
-                if fs::write(lun_dir.join("file"), b"").is_err() {
-                    let forced = lun_dir.join("forced_eject");
-                    if forced.exists() {
-                        let _ = fs::write(&forced, b"1");
-                    }
-                    let _ = fs::write(lun_dir.join("file"), b"");
-                }
+                eject_direct_msd_lun(lun_dir)?;
             }
             let cdrom = req.mode.as_deref() != Some(KVM_MSD_MODE_FLASH);
             let _ = fs::write(lun_dir.join("cdrom"), if cdrom { b"1" } else { b"0" });
@@ -1498,20 +1577,7 @@ pub fn handle_direct_msd_fs_action(
             Ok(read_direct_msd_state(Some(lun_dir), images_dir))
         }
         KVM_MSD_ACTION_UNMOUNT => {
-            if let Err(e) = fs::write(lun_dir.join("file"), b"") {
-                let forced = lun_dir.join("forced_eject");
-                if forced.exists() {
-                    let _ = fs::write(&forced, b"1");
-                }
-                fs::write(lun_dir.join("file"), b"").map_err(|e2| {
-                    let code = if e.raw_os_error() == Some(16) || e2.raw_os_error() == Some(16) {
-                        KVM_ERROR_MSD_BUSY
-                    } else {
-                        KVM_ERROR_KVM_UNAVAILABLE
-                    };
-                    KvmError::new(code, format!("Failed to unmount MSD LUN: {e2}"))
-                })?;
-            }
+            eject_direct_msd_lun(lun_dir)?;
             Ok(read_direct_msd_state(Some(lun_dir), images_dir))
         }
         KVM_MSD_ACTION_REMOVE => {

@@ -834,7 +834,7 @@ pub fn detect_binding_user() -> Option<String> {
 
 /// Pure enrollment binding-user resolver supporting explicit `IMCODES_BIND_USER` overrides
 /// and root binding for headless Linux AIKVM appliances without sudo/active non-root sessions.
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn resolve_binding_user_for_enrollment_with(
     is_root: bool,
     explicit_bind_user: Option<&str>,

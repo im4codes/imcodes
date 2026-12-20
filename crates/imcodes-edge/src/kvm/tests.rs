@@ -12275,6 +12275,11 @@ async fn v4l2_hid_msd_atx_ssrf_and_auto_fallback_contracts() {
     assert_eq!(status_val["available"], json!(true));
     assert_eq!(status_val["connected"], json!(false));
     assert_eq!(status_val["images"][0]["name"], json!("ubuntu.iso"));
+    #[cfg(unix)]
+    {
+        assert!(status_val["storage"]["free"].as_u64().unwrap_or(0) > 0);
+        assert!(status_val["storage"]["size"].as_u64().unwrap_or(0) > 0);
+    }
 
     let mounted = handle_direct_msd_fs_action(
         &lun_dir,
@@ -12317,6 +12322,56 @@ async fn v4l2_hid_msd_atx_ssrf_and_auto_fallback_contracts() {
     )
     .unwrap();
     assert_eq!(unmounted["connected"], json!(false));
+    // Must write b"\n" (1 byte), never 0-byte b"" (which is a silent no-op on Linux configfs).
+    assert_eq!(std::fs::read(lun_dir.join("file")).unwrap(), b"\n");
+
+    // Stuck/unwritable backing file triggers forced_eject ("1\n") and returns KVM_ERROR_MSD_BUSY
+    // instead of silently claiming success while still mounted.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let forced_path = lun_dir.join("forced_eject");
+        std::fs::write(&forced_path, b"0").unwrap();
+        let file_path = lun_dir.join("file");
+        std::fs::write(&file_path, "/var/lib/imcodes/msd/ubuntu.iso").unwrap();
+        let mut perms = std::fs::metadata(&file_path).unwrap().permissions();
+        perms.set_mode(0o444);
+        std::fs::set_permissions(&file_path, perms.clone()).unwrap();
+
+        let err_unmount = handle_direct_msd_fs_action(
+            &lun_dir,
+            &images_dir,
+            &KvmMsdRequest {
+                action: KVM_MSD_ACTION_UNMOUNT.to_string(),
+                image: None,
+                url: None,
+                mode: None,
+            },
+        );
+        let err_mount = handle_direct_msd_fs_action(
+            &lun_dir,
+            &images_dir,
+            &KvmMsdRequest {
+                action: KVM_MSD_ACTION_MOUNT.to_string(),
+                image: Some("ubuntu.iso".to_string()),
+                url: None,
+                mode: Some(KVM_MSD_MODE_CDROM.to_string()),
+            },
+        );
+
+        let forced_after = std::fs::read_to_string(&forced_path).unwrap();
+        perms.set_mode(0o644);
+        let _ = std::fs::set_permissions(&file_path, perms);
+        std::fs::write(&file_path, b"\n").unwrap();
+
+        // When running as root (perm 0o444 is still writable by root), skip assertion.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if !is_root {
+            assert_eq!(forced_after, "1\n");
+            assert_eq!(err_unmount.unwrap_err().code, KVM_ERROR_MSD_BUSY);
+            assert_eq!(err_mount.unwrap_err().code, KVM_ERROR_MSD_BUSY);
+        }
+    }
     let _ = handle_direct_msd_fs_action(
         &lun_dir,
         &images_dir,
@@ -17034,11 +17089,11 @@ fn overload_monitor_steps_30_to_20_to_15_smoothly_and_native_gop_scales_to_60() 
     assert_eq!(OverloadMonitor::step_up_fps(25, 30), Some(30));
     assert_eq!(OverloadMonitor::step_up_fps(30, 30), None);
 
-    assert_eq!(native_v4l2m2m_gop(15), 30);
-    assert_eq!(native_v4l2m2m_gop(30), 60);
-    assert_eq!(native_v4l2m2m_gop(60), 120);
-    assert_eq!(native_v4l2m2m_gop(240), 120);
-    assert_eq!(native_v4l2m2m_gop(1), 2);
+    assert_eq!(native_v4l2m2m_gop(15), 150);
+    assert_eq!(native_v4l2m2m_gop(30), 300);
+    assert_eq!(native_v4l2m2m_gop(60), 300);
+    assert_eq!(native_v4l2m2m_gop(240), 300);
+    assert_eq!(native_v4l2m2m_gop(1), 30);
 }
 
 #[test]
@@ -17162,7 +17217,7 @@ fn turbojpeg_chunked_uv_pack_matches_scalar_reference_and_overwrites_poisoned_po
             pool.recycle(poison);
 
             let mut scratch = Vec::new();
-            let mut tj = turbojpeg::Decompressor::new().ok();
+            let mut tj = super::v4l2_m2m::new_turbojpeg_decompressor_for_test();
             let (pooled, _, _, dec) = super::v4l2_m2m::decode_jpeg_to_nv12_for_test(
                 &mut tj,
                 &jpeg,
@@ -17178,6 +17233,92 @@ fn turbojpeg_chunked_uv_pack_matches_scalar_reference_and_overwrites_poisoned_po
             assert_eq!(pooled.height, unpooled.height);
             assert_eq!(pooled.data, unpooled.data);
         }
+    }
+
+    // Odd dimensions (1919x1079 -> 1918x1078), 4:4:4, Gray, DCT downscaling (1920x1080 -> 1280x720),
+    // and corrupt JPEG fallback must never panic or overflow.
+    assert_eq!(
+        super::v4l2_m2m::select_dct_scaling_factor_for_test(1920, 1080, 1920, 1080),
+        (1, 1)
+    );
+    assert_eq!(
+        super::v4l2_m2m::select_dct_scaling_factor_for_test(1920, 1080, 1280, 720),
+        (3, 4)
+    );
+    {
+        let mut comp = Compressor::new().unwrap();
+        comp.set_quality(85).unwrap();
+        let mut scratch = Vec::new();
+        let mut tj = super::v4l2_m2m::new_turbojpeg_decompressor_for_test();
+
+        for (w, h, max_w, max_h, subsamp, fmt, bpp) in [
+            (1919usize, 1079usize, 1920u32, 1080u32, Subsamp::Sub2x1, PixelFormat::RGB, 3usize),
+            (64, 48, 1920, 1080, Subsamp::None, PixelFormat::RGB, 3),
+            (64, 48, 1920, 1080, Subsamp::Gray, PixelFormat::GRAY, 1),
+            (1920, 1080, 1280, 720, Subsamp::Sub2x1, PixelFormat::RGB, 3),
+        ] {
+            let mut pixels = vec![0u8; w * h * bpp];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * bpp;
+                    pixels[off] = ((x * 3 + y * 5) % 256) as u8;
+                    if bpp == 3 {
+                        pixels[off + 1] = ((x * 7 + y * 2) % 256) as u8;
+                        pixels[off + 2] = ((x * 11 + y * 13) % 256) as u8;
+                    }
+                }
+            }
+            comp.set_subsamp(subsamp).unwrap();
+            let jpeg = comp
+                .compress_to_vec(Image {
+                    pixels: pixels.as_slice(),
+                    width: w,
+                    pitch: w * bpp,
+                    height: h,
+                    format: fmt,
+                })
+                .unwrap();
+            let (frame, _, _, dec) = super::v4l2_m2m::decode_jpeg_to_nv12_for_test(
+                &mut tj,
+                &jpeg,
+                max_w,
+                max_h,
+                &mut scratch,
+                None,
+            )
+            .unwrap();
+            assert_eq!(dec, "turbojpeg");
+            let expected_w = if w > max_w as usize || h > max_h as usize {
+                max_w
+            } else {
+                (w & !1) as u32
+            };
+            let expected_h = if w > max_w as usize || h > max_h as usize {
+                max_h
+            } else {
+                (h & !1) as u32
+            };
+            assert_eq!((frame.width, frame.height), (expected_w, expected_h));
+            assert_eq!(
+                frame.data.len(),
+                (expected_w as usize) * (expected_h as usize) * 3 / 2
+            );
+            if subsamp == Subsamp::Gray {
+                let y_len = (expected_w as usize) * (expected_h as usize);
+                assert!(frame.data[y_len..].iter().all(|&b| b == 0x80));
+            }
+        }
+
+        // Corrupt JPEG must return Err cleanly (falling back to zune-jpeg without panic).
+        assert!(super::v4l2_m2m::decode_jpeg_to_nv12_for_test(
+            &mut tj,
+            b"not-a-jpeg",
+            1920,
+            1080,
+            &mut scratch,
+            None,
+        )
+        .is_err());
     }
 
     // Direct bit-exact comparison of chunked Sub2x1 / Sub2x2 packing against scalar reference
@@ -17206,11 +17347,8 @@ fn turbojpeg_chunked_uv_pack_matches_scalar_reference_and_overwrites_poisoned_po
                     let (u, v) = if subsamp == Subsamp::Sub2x2 {
                         (u_plane[cy * uv_stride + cx], v_plane[cy * uv_stride + cx])
                     } else {
-                        let u0 = u16::from(u_plane[(cy * 2) * uv_stride + cx]);
-                        let u1 = u16::from(u_plane[(cy * 2 + 1) * uv_stride + cx]);
-                        let v0 = u16::from(v_plane[(cy * 2) * uv_stride + cx]);
-                        let v1 = u16::from(v_plane[(cy * 2 + 1) * uv_stride + cx]);
-                        (((u0 + u1 + 1) >> 1) as u8, ((v0 + v1 + 1) >> 1) as u8)
+                        // Sub2x1 uses fast single-row (even-row) sampling.
+                        (u_plane[(cy * 2) * uv_stride + cx], v_plane[(cy * 2) * uv_stride + cx])
                     };
                     expected[uv_off + cy * dst_w + cx * 2] = u;
                     expected[uv_off + cy * dst_w + cx * 2 + 1] = v;

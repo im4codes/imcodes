@@ -24,7 +24,7 @@ use crate::remote_desktop::{
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -910,6 +910,12 @@ async fn handle_offer(
                 "sdp": answer_sdp,
             }),
         );
+        kvm.video_controller().request_force_idr().await;
+        if existing_pc.connection_state() == RTCPeerConnectionState::Connected {
+            sess.peer_connected.store(true, Ordering::Release);
+            refresh_peer_route_state(kvm, sess, existing_pc).await;
+            emit_worker_msg(event_tx, &sess.status_payload(kvm, None));
+        }
         return Ok(());
     }
 
@@ -1002,9 +1008,24 @@ async fn handle_offer(
         Box::pin(async move {
             match pc_state {
                 RTCPeerConnectionState::Connected => {
+                    eprintln!(
+                        "imcodes-edge: kvm webrtc peer state=connected session={}",
+                        sess.session_id
+                    );
                     mark_peer_connected(&kvm, &sess, &ev_tx, &pc_weak, &ready_tx).await;
                 }
+                RTCPeerConnectionState::Disconnected => {
+                    sess.peer_connected.store(false, Ordering::Release);
+                    eprintln!(
+                        "imcodes-edge: kvm webrtc peer state=disconnected session={}",
+                        sess.session_id
+                    );
+                }
                 RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                    eprintln!(
+                        "imcodes-edge: kvm webrtc peer state={pc_state} session={}",
+                        sess.session_id
+                    );
                     sess.peer_connected.store(false, Ordering::Release);
                     let removed = {
                         let mut guard = sessions.lock().await;
@@ -1275,6 +1296,7 @@ async fn run_video_rtp_pump(
     let mut window_frames: u64 = 0;
     let mut window_bytes: u64 = 0;
     let mut window_started: Option<Instant> = None;
+    let mut pending_samples: VecDeque<KvmH264Sample> = VecDeque::new();
     let mut quality_ticker = tokio::time::interval(Duration::from_secs(1));
     quality_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1285,36 +1307,43 @@ async fn run_video_rtp_pump(
         let sample = if let Ok(s) = replay_rx.try_recv() {
             s
         } else {
-            tokio::select! {
-                _ = stop_rx.changed() => break,
-                _ = quality_ticker.tick(), if seen_idr => {
-                    if let Some(started) = window_started {
-                        let elapsed = started.elapsed();
-                        let (measured_fps, measured_kbps) =
-                            compute_measured_window_metrics(window_frames, window_bytes, elapsed);
-                        window_frames = 0;
-                        window_bytes = 0;
-                        window_started = Some(Instant::now());
-                        let (qw, qh) = last_dims.unwrap_or((1920, 1080));
-                        let quality_msg = build_quality_msg(
-                            &sess.session_id,
-                            sess.next_data_seq(),
-                            qw,
-                            qh,
-                            measured_fps,
-                            measured_kbps,
-                            last_is_hw,
-                            last_dropped_frames,
-                        );
-                        sess.send_control_msg(&quality_msg).await;
+            absorb_sample_backlog(&mut sample_rx, &mut pending_samples);
+            if let Some(s) = pending_samples.pop_front() {
+                s
+            } else {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = quality_ticker.tick(), if seen_idr => {
+                        if let Some(started) = window_started {
+                            let elapsed = started.elapsed();
+                            let (measured_fps, measured_kbps) =
+                                compute_measured_window_metrics(window_frames, window_bytes, elapsed);
+                            window_frames = 0;
+                            window_bytes = 0;
+                            window_started = Some(Instant::now());
+                            let (qw, qh) = last_dims.unwrap_or((1920, 1080));
+                            let quality_msg = build_quality_msg(
+                                &sess.session_id,
+                                sess.next_data_seq(),
+                                qw,
+                                qh,
+                                measured_fps,
+                                measured_kbps,
+                                last_is_hw,
+                                last_dropped_frames,
+                            );
+                            sess.send_control_msg(&quality_msg).await;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                maybe_sample = sample_rx.recv() => {
-                    let Some(s) = maybe_sample else {
-                        break;
-                    };
-                    s
+                    maybe_sample = sample_rx.recv() => {
+                        let Some(s) = maybe_sample else {
+                            break;
+                        };
+                        pending_samples.push_back(s);
+                        absorb_sample_backlog(&mut sample_rx, &mut pending_samples);
+                        pending_samples.pop_front().expect("pending_samples non-empty")
+                    }
                 }
             }
         };
@@ -1605,6 +1634,9 @@ async fn handle_data_channel_message(
                     );
                     sess.send_control_msg(&topo).await;
                     kvm.video_controller().request_force_idr().await;
+                    if sess.peer_connected.load(Ordering::Acquire) {
+                        emit_worker_msg(event_tx, &sess.status_payload(kvm, None));
+                    }
                 }
                 "frame_presented" => {
                     sess.first_frame_presented.store(true, Ordering::Release);
@@ -2012,6 +2044,40 @@ fn build_encoder_info_msg(
     })
 }
 
+/// Drains immediately-available samples from `sample_rx` into `pending`. When a newer IDR
+/// keyframe appears in the backlog, drops all obsolete frames prior to that keyframe while
+/// preserving every P-frame after it (and never drops active-GOP P-frames without a newer IDR).
+fn absorb_sample_backlog(
+    sample_rx: &mut mpsc::UnboundedReceiver<KvmH264Sample>,
+    pending: &mut VecDeque<KvmH264Sample>,
+) -> usize {
+    let mut dropped = 0usize;
+    while let Ok(next) = sample_rx.try_recv() {
+        if next.keyframe {
+            dropped += pending.len();
+            pending.clear();
+        }
+        pending.push_back(next);
+    }
+    dropped
+}
+
+async fn refresh_peer_route_state(
+    kvm: &Arc<KvmPlugin>,
+    sess: &Arc<ActiveKvmSession>,
+    pc: &RTCPeerConnection,
+) {
+    let (_, _, is_relayed) = inspect_peer_stats(pc).await;
+    *sess.route_kind.lock().unwrap() = if is_relayed {
+        "relay".to_string()
+    } else {
+        "direct".to_string()
+    };
+    if is_relayed {
+        apply_video_constraints(kvm, sess).await;
+    }
+}
+
 async fn mark_peer_connected(
     kvm: &Arc<KvmPlugin>,
     sess: &Arc<ActiveKvmSession>,
@@ -2023,15 +2089,7 @@ async fn mark_peer_connected(
         return;
     }
     if let Some(pc_strong) = pc_weak.upgrade() {
-        let (_, _, is_relayed) = inspect_peer_stats(&pc_strong).await;
-        *sess.route_kind.lock().unwrap() = if is_relayed {
-            "relay".to_string()
-        } else {
-            "direct".to_string()
-        };
-        if is_relayed {
-            apply_video_constraints(kvm, sess).await;
-        }
+        refresh_peer_route_state(kvm, sess, &pc_strong).await;
     }
     let _ = ready_tx.send(true);
     kvm.video_controller().request_force_idr().await;
@@ -3475,5 +3533,110 @@ mod tests {
         assert_eq!(sess_ctrl.status_payload(&kvm, None)["unlockAvailable"], json!(false));
 
         let _ = std::fs::remove_dir_all(&unlock_dir);
+    }
+
+    fn make_test_h264_sample(tag: u8, keyframe: bool) -> KvmH264Sample {
+        KvmH264Sample {
+            data: vec![tag],
+            keyframe,
+            width: Some(1920),
+            height: Some(1080),
+            fps: 30,
+            bitrate_kbps: 2000,
+            backend: crate::kvm::encoder::KvmEncoderBackend::NativeV4l2m2m,
+            decode_threads: 2,
+            dropped_frames: 0,
+            timestamp_ms: u64::from(tag),
+            likely_black: Some(false),
+        }
+    }
+
+    fn is_status_worker_event(ev: WorkerEvent) -> bool {
+        matches!(
+            ev,
+            WorkerEvent::Line(line)
+                if serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
+                    .as_deref()
+                    == Some(REMOTE_DESKTOP_MSG_STATUS)
+        )
+    }
+
+    #[test]
+    fn absorb_sample_backlog_skips_pre_keyframe_only_when_newer_idr_exists() {
+        // 1. Without a newer keyframe, every P-frame in the active GOP is preserved in order.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut pending = VecDeque::new();
+        pending.push_back(make_test_h264_sample(1, false));
+        tx.send(make_test_h264_sample(2, false)).unwrap();
+        tx.send(make_test_h264_sample(3, false)).unwrap();
+        assert_eq!(absorb_sample_backlog(&mut rx, &mut pending), 0);
+        let tags: Vec<u8> = pending.iter().map(|s| s.data[0]).collect();
+        assert_eq!(tags, vec![1, 2, 3]);
+
+        // 2. When a newer IDR arrives, obsolete pre-IDR frames are dropped while trailing P-frames survive.
+        tx.send(make_test_h264_sample(10, true)).unwrap();
+        tx.send(make_test_h264_sample(11, false)).unwrap();
+        tx.send(make_test_h264_sample(20, true)).unwrap();
+        tx.send(make_test_h264_sample(21, false)).unwrap();
+        assert_eq!(absorb_sample_backlog(&mut rx, &mut pending), 5);
+        let tags_after: Vec<u8> = pending.iter().map(|s| s.data[0]).collect();
+        assert_eq!(tags_after, vec![20, 21]);
+    }
+
+    #[tokio::test]
+    async fn reconnect_hello_and_disconnected_reset_reemit_status_and_force_idr() {
+        let kvm = Arc::new(KvmPlugin::from_driver(Arc::new(WakeMockDriver {
+            allow_mouse_rel: true,
+            events: Arc::new(StdMutex::new(Vec::new())),
+        })));
+        let sess = Arc::new(ActiveKvmSession::new(
+            "sess-reconn".to_string(),
+            "req-reconn".to_string(),
+            REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+            "view".to_string(),
+            0,
+            Vec::new(),
+            None,
+        ));
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (ready_tx, _ready_rx) = watch::channel(false);
+        let weak_pc: std::sync::Weak<RTCPeerConnection> = std::sync::Weak::new();
+
+        let hello_msg = DataChannelMessage {
+            is_string: true,
+            data: Bytes::from(
+                json!({
+                    "type": "remote_desktop.data.control",
+                    "sessionId": "sess-reconn",
+                    "kind": "hello",
+                })
+                .to_string(),
+            ),
+        };
+
+        // While disconnected, hello must not prematurely emit STATUS.
+        handle_data_channel_message(&kvm, &sess, &event_tx, RD_CHANNEL_CONTROL, &hello_msg).await;
+        assert!(event_rx.try_recv().is_err());
+
+        // First Connected emits STATUS.
+        mark_peer_connected(&kvm, &sess, &event_tx, &weak_pc, &ready_tx).await;
+        let first = event_rx.try_recv().expect("expected initial STATUS");
+        assert!(is_status_worker_event(first));
+        // Duplicate Connected without intervening Disconnected is a no-op.
+        mark_peer_connected(&kvm, &sess, &event_tx, &weak_pc, &ready_tx).await;
+        assert!(event_rx.try_recv().is_err());
+
+        // While connected, hello reconciles browser state with STATUS.
+        handle_data_channel_message(&kvm, &sess, &event_tx, RD_CHANNEL_CONTROL, &hello_msg).await;
+        let hello_status = event_rx.try_recv().expect("expected STATUS on hello");
+        assert!(is_status_worker_event(hello_status));
+
+        // Simulated Disconnected clears peer_connected so next Connected re-emits STATUS.
+        sess.peer_connected.store(false, Ordering::Release);
+        mark_peer_connected(&kvm, &sess, &event_tx, &weak_pc, &ready_tx).await;
+        let reconn = event_rx.try_recv().expect("expected STATUS after reconnect");
+        assert!(is_status_worker_event(reconn));
     }
 }

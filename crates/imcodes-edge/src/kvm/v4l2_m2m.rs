@@ -106,7 +106,7 @@ pub(crate) fn classify_decode_error(
 }
 
 pub(crate) fn native_v4l2m2m_gop(fps: u64) -> u32 {
-    (fps.min(60).max(1) * 2).clamp(2, 120) as u32
+    (fps.max(1) * 10).clamp(30, 300) as u32
 }
 
 /// Samples a 16x16 interior grid of an NV12 Y plane (256 bytes, zero decode overhead) to detect
@@ -265,7 +265,7 @@ pub fn decode_jpeg_to_nv12(
 ) -> Result<Nv12Frame, String> {
     let mut scratch = Vec::new();
     #[cfg(target_os = "linux")]
-    let mut tj = turbojpeg::Decompressor::new().ok();
+    let mut tj = linux_turbojpeg::FastDecompressor::new();
     #[cfg(target_os = "linux")]
     let res = decode_jpeg_to_nv12_with_worker(&mut tj, jpeg, max_width, max_height, &mut scratch, None);
     #[cfg(not(target_os = "linux"))]
@@ -275,7 +275,7 @@ pub fn decode_jpeg_to_nv12(
 
 #[cfg(target_os = "linux")]
 fn decode_jpeg_to_nv12_with_worker(
-    tj: &mut Option<turbojpeg::Decompressor>,
+    tj: &mut Option<linux_turbojpeg::FastDecompressor>,
     jpeg: &[u8],
     max_width: u32,
     max_height: u32,
@@ -318,8 +318,28 @@ fn decode_jpeg_to_nv12_with_worker(
 }
 
 #[cfg(all(test, target_os = "linux"))]
+pub(super) use linux_turbojpeg::FastDecompressor as TurboJpegTestDecompressor;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn new_turbojpeg_decompressor_for_test() -> Option<TurboJpegTestDecompressor> {
+    linux_turbojpeg::FastDecompressor::new()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn select_dct_scaling_factor_for_test(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> (usize, usize) {
+    let factors = turbojpeg::Decompressor::supported_scaling_factors();
+    let f = linux_turbojpeg::select_dct_scaling_factor(src_w, src_h, dst_w, dst_h, &factors);
+    (f.num(), f.denom())
+}
+
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn decode_jpeg_to_nv12_for_test(
-    tj: &mut Option<turbojpeg::Decompressor>,
+    tj: &mut Option<linux_turbojpeg::FastDecompressor>,
     jpeg: &[u8],
     max_width: u32,
     max_height: u32,
@@ -351,8 +371,9 @@ pub(super) fn pack_planar_yuv_to_nv12_for_test(
 #[cfg(target_os = "linux")]
 mod linux_turbojpeg {
     use super::{checkout_nv12_buf, constrain_nv12_dimensions, Nv12BufferPool, Nv12Frame};
+    use std::ffi::c_int;
     use std::time::{Duration, Instant};
-    use turbojpeg::{Colorspace, Decompressor, Subsamp, YuvImage};
+    use turbojpeg::{raw, Decompressor, ScalingFactor, Subsamp};
 
     pub(super) enum TurboJpegOutcome {
         Ok(Nv12Frame, Duration, Duration),
@@ -360,8 +381,97 @@ mod linux_turbojpeg {
         Err(String),
     }
 
+    pub(in crate::kvm) struct FastDecompressor {
+        handle: raw::tjhandle,
+        scaling_factors: Vec<ScalingFactor>,
+    }
+
+    // Safety: each FastDecompressor owns an independent tjhandle and is never shared across threads.
+    unsafe impl Send for FastDecompressor {}
+
+    impl FastDecompressor {
+        pub(super) fn new() -> Option<Self> {
+            let handle = unsafe { raw::tj3Init(raw::TJINIT_TJINIT_DECOMPRESS as c_int) };
+            if handle.is_null() {
+                return None;
+            }
+            unsafe {
+                let _ = raw::tj3Set(handle, raw::TJPARAM_TJPARAM_FASTDCT as c_int, 1);
+                let _ = raw::tj3Set(handle, raw::TJPARAM_TJPARAM_FASTUPSAMPLE as c_int, 1);
+            }
+            let scaling_factors = Decompressor::supported_scaling_factors()
+                .into_iter()
+                .filter(|f| f.num() > 0 && f.denom() > 0 && f.num() <= f.denom())
+                .collect();
+            Some(Self {
+                handle,
+                scaling_factors,
+            })
+        }
+    }
+
+    impl Drop for FastDecompressor {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe { raw::tj3Destroy(self.handle) };
+            }
+        }
+    }
+
+    /// Selects the smallest supported DCT downscaling factor whose scaled dimensions still
+    /// cover `(dst_w, dst_h)` so downscaling happens inside IDCT when possible.
+    pub(super) fn select_dct_scaling_factor(
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+        factors: &[ScalingFactor],
+    ) -> ScalingFactor {
+        if dst_w >= src_w && dst_h >= src_h {
+            return ScalingFactor::ONE;
+        }
+        let mut best = ScalingFactor::ONE;
+        let mut best_area = src_w.saturating_mul(src_h);
+        for &f in factors {
+            if f.num() == 0 || f.denom() == 0 || f.num() > f.denom() {
+                continue;
+            }
+            let sw = f.scale(src_w);
+            let sh = f.scale(src_h);
+            if sw >= dst_w && sh >= dst_h {
+                let area = sw.saturating_mul(sh);
+                if area < best_area {
+                    best_area = area;
+                    best = f;
+                }
+            }
+        }
+        best
+    }
+
+    #[inline]
+    fn align4(n: usize) -> usize {
+        (n + 3) & !3
+    }
+
+    fn map_tj_header_subsamp(cs: c_int, subsamp_raw: c_int) -> Option<Subsamp> {
+        const CS_YCBCR: c_int = raw::TJCS_TJCS_YCbCr as c_int;
+        const CS_GRAY: c_int = raw::TJCS_TJCS_GRAY as c_int;
+        const SAMP_420: c_int = raw::TJSAMP_TJSAMP_420 as c_int;
+        const SAMP_422: c_int = raw::TJSAMP_TJSAMP_422 as c_int;
+        const SAMP_444: c_int = raw::TJSAMP_TJSAMP_444 as c_int;
+        const SAMP_GRAY: c_int = raw::TJSAMP_TJSAMP_GRAY as c_int;
+        match (cs, subsamp_raw) {
+            (CS_YCBCR, SAMP_420) => Some(Subsamp::Sub2x2),
+            (CS_YCBCR, SAMP_422) => Some(Subsamp::Sub2x1),
+            (CS_YCBCR, SAMP_444) => Some(Subsamp::None),
+            (CS_GRAY, SAMP_GRAY) => Some(Subsamp::Gray),
+            _ => None,
+        }
+    }
+
     pub(super) fn decode_jpeg_to_nv12_turbojpeg(
-        decompressor: &mut Decompressor,
+        decompressor: &mut FastDecompressor,
         jpeg: &[u8],
         max_width: u32,
         max_height: u32,
@@ -369,100 +479,237 @@ mod linux_turbojpeg {
         pool: Option<&Nv12BufferPool>,
     ) -> TurboJpegOutcome {
         let decode_started = Instant::now();
-        let header = match decompressor.read_header(jpeg) {
-            Ok(h) => h,
-            Err(_) => return TurboJpegOutcome::FallbackToZune,
+        let handle = decompressor.handle;
+        let Ok(jpeg_len) = raw::size_t::try_from(jpeg.len()) else {
+            return TurboJpegOutcome::FallbackToZune;
         };
-        let (src_w_u32, src_h_u32) = match (
-            u32::try_from(header.width).ok(),
-            u32::try_from(header.height).ok(),
-        ) {
-            (Some(w), Some(h)) => (w, h),
-            _ => return TurboJpegOutcome::Err("JPEG dimensions exceed u32".to_string()),
+        let rc = unsafe { raw::tj3DecompressHeader(handle, jpeg.as_ptr(), jpeg_len) };
+        if rc != 0 {
+            return TurboJpegOutcome::FallbackToZune;
+        }
+        let src_w_i = unsafe { raw::tj3Get(handle, raw::TJPARAM_TJPARAM_JPEGWIDTH as c_int) };
+        let src_h_i = unsafe { raw::tj3Get(handle, raw::TJPARAM_TJPARAM_JPEGHEIGHT as c_int) };
+        let cs = unsafe { raw::tj3Get(handle, raw::TJPARAM_TJPARAM_COLORSPACE as c_int) };
+        let subsamp_raw = unsafe { raw::tj3Get(handle, raw::TJPARAM_TJPARAM_SUBSAMP as c_int) };
+        let is_lossless =
+            unsafe { raw::tj3Get(handle, raw::TJPARAM_TJPARAM_LOSSLESS as c_int) } != 0;
+
+        let (src_w_u32, src_h_u32) = match (u32::try_from(src_w_i).ok(), u32::try_from(src_h_i).ok())
+        {
+            (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+            _ => return TurboJpegOutcome::Err("JPEG dimensions invalid or exceed u32".to_string()),
         };
         let (dst_w, dst_h) =
             match constrain_nv12_dimensions(src_w_u32, src_h_u32, max_width, max_height) {
                 Ok(dims) => dims,
                 Err(e) => return TurboJpegOutcome::Err(e),
             };
-
-        let subsamp = match (header.colorspace, header.subsamp) {
-            (Colorspace::YCbCr, Subsamp::Sub2x2 | Subsamp::Sub2x1 | Subsamp::None) => header.subsamp,
-            (Colorspace::Gray, Subsamp::Gray) => Subsamp::Gray,
-            _ => return TurboJpegOutcome::FallbackToZune,
+        let Some(subsamp) = map_tj_header_subsamp(cs, subsamp_raw) else {
+            return TurboJpegOutcome::FallbackToZune;
         };
 
-        const ALIGN: usize = 4;
-        let src_w = header.width;
-        let src_h = header.height;
-        let yuv_len = match turbojpeg::yuv_pixels_len(src_w, ALIGN, src_h, subsamp) {
-            Ok(n) => n,
-            Err(_) => return TurboJpegOutcome::FallbackToZune,
+        let src_w = src_w_u32 as usize;
+        let src_h = src_h_u32 as usize;
+        let dst_w_us = dst_w as usize;
+        let dst_h_us = dst_h as usize;
+
+        let mut factor = if is_lossless {
+            ScalingFactor::ONE
+        } else {
+            select_dct_scaling_factor(
+                src_w,
+                src_h,
+                dst_w_us,
+                dst_h_us,
+                &decompressor.scaling_factors,
+            )
         };
-        if scratch.len() < yuv_len {
-            scratch.resize(yuv_len, 0);
+        let raw_factor = raw::tjscalingfactor {
+            num: factor.num() as c_int,
+            denom: factor.denom() as c_int,
+        };
+        if unsafe { raw::tj3SetScalingFactor(handle, raw_factor) } != 0 {
+            factor = ScalingFactor::ONE;
+            let _ = unsafe {
+                raw::tj3SetScalingFactor(handle, raw::tjscalingfactor { num: 1, denom: 1 })
+            };
         }
 
-        let dims_meta = YuvImage {
-            pixels: (),
-            width: src_w,
-            align: ALIGN,
-            height: src_h,
-            subsamp,
+        let dec_w = factor.scale(src_w);
+        let dec_h = factor.scale(src_h);
+        let (Ok(dec_w_i), Ok(dec_h_i)) = (c_int::try_from(dec_w), c_int::try_from(dec_h)) else {
+            return TurboJpegOutcome::FallbackToZune;
         };
-        let (y_stride, y_height) = dims_meta.y_size();
-        let (uv_stride, uv_height) = dims_meta.uv_size();
+        let Some(y_out_len) = dst_w_us.checked_mul(dst_h_us) else {
+            return TurboJpegOutcome::FallbackToZune;
+        };
+        let Some(uv_out_len) = dst_w_us.checked_mul(dst_h_us / 2) else {
+            return TurboJpegOutcome::FallbackToZune;
+        };
+        let Some(total_out_len) = y_out_len.checked_add(uv_out_len) else {
+            return TurboJpegOutcome::FallbackToZune;
+        };
 
-        let yuv_out = YuvImage {
-            pixels: &mut scratch[..yuv_len],
-            width: src_w,
-            align: ALIGN,
-            height: src_h,
-            subsamp,
+        let (uv_pw, uv_ph) = if subsamp == Subsamp::Gray {
+            (0usize, 0usize)
+        } else {
+            let pw = unsafe { raw::tj3YUVPlaneWidth(1, dec_w_i, subsamp_raw) };
+            let ph = unsafe { raw::tj3YUVPlaneHeight(1, dec_h_i, subsamp_raw) };
+            if pw <= 0 || ph <= 0 {
+                return TurboJpegOutcome::FallbackToZune;
+            }
+            (pw as usize, ph as usize)
         };
-        if decompressor.decompress_to_yuv(jpeg, yuv_out).is_err() {
+        let uv_stride = if subsamp == Subsamp::Gray {
+            0
+        } else {
+            align4(uv_pw)
+        };
+        // Allocate full `uv_stride * uv_ph` rows (not `tj3YUVPlaneSize`, which omits trailing
+        // padding on the last row) so `chunks_exact(uv_stride * 2)` always processes the last row.
+        let uv_len = if subsamp == Subsamp::Gray {
+            0usize
+        } else {
+            let min_len = usize::try_from(unsafe {
+                raw::tj3YUVPlaneSize(1, dec_w_i, uv_stride as c_int, dec_h_i, subsamp_raw)
+            })
+            .unwrap_or(0);
+            let Some(full_len) = uv_stride.checked_mul(uv_ph) else {
+                return TurboJpegOutcome::FallbackToZune;
+            };
+            if min_len == 0 || full_len < min_len {
+                return TurboJpegOutcome::FallbackToZune;
+            }
+            full_len
+        };
+
+        let zero_copy_y = dec_w == dst_w_us && dec_h == dst_h_us;
+        if zero_copy_y {
+            let y_stride = dst_w_us;
+            let expected_y_len = usize::try_from(unsafe {
+                raw::tj3YUVPlaneSize(0, dec_w_i, y_stride as c_int, dec_h_i, subsamp_raw)
+            })
+            .unwrap_or(0);
+            if expected_y_len == 0 || expected_y_len > y_out_len {
+                return TurboJpegOutcome::FallbackToZune;
+            }
+            let Some(scratch_uv_total) = uv_len.checked_mul(2) else {
+                return TurboJpegOutcome::FallbackToZune;
+            };
+            if scratch.len() < scratch_uv_total {
+                scratch.resize(scratch_uv_total, 0);
+            }
+            let mut out = checkout_nv12_buf(pool, total_out_len);
+            let (dst_y, dst_uv) = out.split_at_mut(y_out_len);
+            let (u_buf, v_buf) = scratch[..scratch_uv_total].split_at_mut(uv_len);
+            let mut dst_planes: [*mut u8; 3] = if subsamp == Subsamp::Gray {
+                [dst_y.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()]
+            } else {
+                [dst_y.as_mut_ptr(), u_buf.as_mut_ptr(), v_buf.as_mut_ptr()]
+            };
+            let mut strides: [c_int; 3] = [y_stride as c_int, uv_stride as c_int, uv_stride as c_int];
+            let dec_rc = unsafe {
+                raw::tj3DecompressToYUVPlanes8(
+                    handle,
+                    jpeg.as_ptr(),
+                    jpeg_len,
+                    dst_planes.as_mut_ptr(),
+                    strides.as_mut_ptr(),
+                )
+            };
+            if dec_rc != 0 {
+                if let Some(p) = pool {
+                    p.recycle(out);
+                }
+                return TurboJpegOutcome::FallbackToZune;
+            }
+            let decode_dur = decode_started.elapsed();
+
+            let pack_started = Instant::now();
+            if let Err(_) = pack_uv_planes_to_nv12(
+                u_buf,
+                v_buf,
+                uv_stride,
+                dst_uv,
+                dst_w_us,
+                dst_h_us,
+                subsamp,
+            ) {
+                if let Some(p) = pool {
+                    p.recycle(out);
+                }
+                return TurboJpegOutcome::FallbackToZune;
+            }
+            let pack_dur = pack_started.elapsed();
+            return TurboJpegOutcome::Ok(
+                Nv12Frame {
+                    width: dst_w,
+                    height: dst_h,
+                    data: out,
+                },
+                decode_dur,
+                pack_dur,
+            );
+        }
+
+        // General path: odd dimensions or residual scaling beyond discrete DCT factors.
+        let y_stride = align4(dec_w);
+        let y_ph = unsafe { raw::tj3YUVPlaneHeight(0, dec_h_i, subsamp_raw) };
+        if y_ph <= 0 {
+            return TurboJpegOutcome::FallbackToZune;
+        }
+        let min_y_len = usize::try_from(unsafe {
+            raw::tj3YUVPlaneSize(0, dec_w_i, y_stride as c_int, dec_h_i, subsamp_raw)
+        })
+        .unwrap_or(0);
+        let Some(y_len) = y_stride.checked_mul(y_ph as usize) else {
+            return TurboJpegOutcome::FallbackToZune;
+        };
+        if min_y_len == 0 || y_len < min_y_len {
+            return TurboJpegOutcome::FallbackToZune;
+        }
+        let Some(total_scratch) = y_len
+            .checked_add(uv_len)
+            .and_then(|s| s.checked_add(uv_len))
+        else {
+            return TurboJpegOutcome::FallbackToZune;
+        };
+        if scratch.len() < total_scratch {
+            scratch.resize(total_scratch, 0);
+        }
+        let (y_buf, uv_rest) = scratch[..total_scratch].split_at_mut(y_len);
+        let (u_buf, v_buf) = uv_rest.split_at_mut(uv_len);
+        let mut dst_planes: [*mut u8; 3] = if subsamp == Subsamp::Gray {
+            [y_buf.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()]
+        } else {
+            [y_buf.as_mut_ptr(), u_buf.as_mut_ptr(), v_buf.as_mut_ptr()]
+        };
+        let mut strides: [c_int; 3] = [y_stride as c_int, uv_stride as c_int, uv_stride as c_int];
+        let dec_rc = unsafe {
+            raw::tj3DecompressToYUVPlanes8(
+                handle,
+                jpeg.as_ptr(),
+                jpeg_len,
+                dst_planes.as_mut_ptr(),
+                strides.as_mut_ptr(),
+            )
+        };
+        if dec_rc != 0 {
             return TurboJpegOutcome::FallbackToZune;
         }
         let decode_dur = decode_started.elapsed();
 
         let pack_started = Instant::now();
-        let Some(y_len) = y_stride.checked_mul(y_height) else {
-            return TurboJpegOutcome::FallbackToZune;
-        };
-        if y_len > yuv_len {
-            return TurboJpegOutcome::FallbackToZune;
-        }
-        let (y_plane, u_plane, v_plane, eff_uv_stride) = if subsamp == Subsamp::Gray {
-            (&scratch[..y_len], &[][..], &[][..], 0)
-        } else {
-            let Some(uv_len) = uv_stride.checked_mul(uv_height) else {
-                return TurboJpegOutcome::FallbackToZune;
-            };
-            let Some(v_end) = y_len.checked_add(uv_len).and_then(|u_end| u_end.checked_add(uv_len))
-            else {
-                return TurboJpegOutcome::FallbackToZune;
-            };
-            if v_end > yuv_len {
-                return TurboJpegOutcome::FallbackToZune;
-            }
-            (
-                &scratch[..y_len],
-                &scratch[y_len..y_len + uv_len],
-                &scratch[y_len + uv_len..v_end],
-                uv_stride,
-            )
-        };
-
         let data = match pack_planar_yuv_to_nv12(
-            y_plane,
+            y_buf,
             y_stride,
-            u_plane,
-            v_plane,
-            eff_uv_stride,
-            src_w,
-            src_h,
-            dst_w as usize,
-            dst_h as usize,
+            u_buf,
+            v_buf,
+            uv_stride,
+            dec_w,
+            dec_h,
+            dst_w_us,
+            dst_h_us,
             subsamp,
             pool,
         ) {
@@ -480,6 +727,140 @@ mod linux_turbojpeg {
             decode_dur,
             pack_dur,
         )
+    }
+
+    fn pack_uv_planes_to_nv12(
+        u_plane: &[u8],
+        v_plane: &[u8],
+        uv_stride: usize,
+        dst_uv: &mut [u8],
+        dst_w: usize,
+        dst_h: usize,
+        subsamp: Subsamp,
+    ) -> Result<(), String> {
+        let half_w = dst_w / 2;
+        let half_h = dst_h / 2;
+        match subsamp {
+            Subsamp::Gray => {
+                dst_uv.fill(0x80);
+            }
+            Subsamp::Sub2x2 => {
+                // 4:2:0 planar -> interleaved NV12 UV (8-pair chunks for tight vectorization).
+                for ((u_row, v_row), duv_row) in u_plane
+                    .chunks_exact(uv_stride)
+                    .take(half_h)
+                    .zip(v_plane.chunks_exact(uv_stride).take(half_h))
+                    .zip(dst_uv.chunks_exact_mut(dst_w))
+                {
+                    let mut u_chunks = u_row[..half_w].chunks_exact(8);
+                    let mut v_chunks = v_row[..half_w].chunks_exact(8);
+                    let mut d_chunks = duv_row[..dst_w].chunks_exact_mut(16);
+                    for ((uc, vc), dc) in (&mut u_chunks).zip(&mut v_chunks).zip(&mut d_chunks) {
+                        dc[0] = uc[0];
+                        dc[1] = vc[0];
+                        dc[2] = uc[1];
+                        dc[3] = vc[1];
+                        dc[4] = uc[2];
+                        dc[5] = vc[2];
+                        dc[6] = uc[3];
+                        dc[7] = vc[3];
+                        dc[8] = uc[4];
+                        dc[9] = vc[4];
+                        dc[10] = uc[5];
+                        dc[11] = vc[5];
+                        dc[12] = uc[6];
+                        dc[13] = vc[6];
+                        dc[14] = uc[7];
+                        dc[15] = vc[7];
+                    }
+                    for (uv, (&u, &v)) in d_chunks
+                        .into_remainder()
+                        .chunks_exact_mut(2)
+                        .zip(u_chunks.remainder().iter().zip(v_chunks.remainder()))
+                    {
+                        uv[0] = u;
+                        uv[1] = v;
+                    }
+                }
+            }
+            Subsamp::Sub2x1 => {
+                // 4:2:2 planar (MS2109 native) -> fast single-row (even-row) sampling into NV12 UV
+                // in 8-pair chunks, halving chroma DDR3 reads vs 2-row averaging.
+                for ((u_pair, v_pair), duv_row) in u_plane
+                    .chunks_exact(uv_stride * 2)
+                    .take(half_h)
+                    .zip(v_plane.chunks_exact(uv_stride * 2).take(half_h))
+                    .zip(dst_uv.chunks_exact_mut(dst_w))
+                {
+                    let u0 = &u_pair[..half_w];
+                    let v0 = &v_pair[..half_w];
+                    let mut u0_chunks = u0.chunks_exact(8);
+                    let mut v0_chunks = v0.chunks_exact(8);
+                    let mut d_chunks = duv_row[..dst_w].chunks_exact_mut(16);
+                    for ((uc, vc), dc) in (&mut u0_chunks).zip(&mut v0_chunks).zip(&mut d_chunks) {
+                        dc[0] = uc[0];
+                        dc[1] = vc[0];
+                        dc[2] = uc[1];
+                        dc[3] = vc[1];
+                        dc[4] = uc[2];
+                        dc[5] = vc[2];
+                        dc[6] = uc[3];
+                        dc[7] = vc[3];
+                        dc[8] = uc[4];
+                        dc[9] = vc[4];
+                        dc[10] = uc[5];
+                        dc[11] = vc[5];
+                        dc[12] = uc[6];
+                        dc[13] = vc[6];
+                        dc[14] = uc[7];
+                        dc[15] = vc[7];
+                    }
+                    for (uv, (&u, &v)) in d_chunks
+                        .into_remainder()
+                        .chunks_exact_mut(2)
+                        .zip(u0_chunks.remainder().iter().zip(v0_chunks.remainder()))
+                    {
+                        uv[0] = u;
+                        uv[1] = v;
+                    }
+                }
+            }
+            Subsamp::None => {
+                // 4:4:4 planar -> 2x2 box average into NV12 UV.
+                for ((u_pair, v_pair), duv_row) in u_plane
+                    .chunks_exact(uv_stride * 2)
+                    .take(half_h)
+                    .zip(v_plane.chunks_exact(uv_stride * 2).take(half_h))
+                    .zip(dst_uv.chunks_exact_mut(dst_w))
+                {
+                    let (u0, u1) = u_pair.split_at(uv_stride);
+                    let (v0, v1) = v_pair.split_at(uv_stride);
+                    for (((uv, (u0p, u1p)), v0p), v1p) in duv_row
+                        .chunks_exact_mut(2)
+                        .zip(u0[..dst_w].chunks_exact(2).zip(u1[..dst_w].chunks_exact(2)))
+                        .zip(v0[..dst_w].chunks_exact(2))
+                        .zip(v1[..dst_w].chunks_exact(2))
+                    {
+                        let u_avg = (u16::from(u0p[0])
+                            + u16::from(u0p[1])
+                            + u16::from(u1p[0])
+                            + u16::from(u1p[1])
+                            + 2)
+                            >> 2;
+                        let v_avg = (u16::from(v0p[0])
+                            + u16::from(v0p[1])
+                            + u16::from(v1p[0])
+                            + u16::from(v1p[1])
+                            + 2)
+                            >> 2;
+                        uv[0] = u_avg as u8;
+                        uv[1] = v_avg as u8;
+                    }
+                }
+            }
+            _ => return Err(format!("unsupported TurboJPEG subsampling: {subsamp:?}")),
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -529,128 +910,7 @@ mod linux_turbojpeg {
                     dy_row.copy_from_slice(&sy[..dst_w]);
                 }
             }
-
-            let half_w = dst_w / 2;
-            let half_h = dst_h / 2;
-            match subsamp {
-                Subsamp::Gray => {
-                    dst_uv.fill(0x80);
-                }
-                Subsamp::Sub2x2 => {
-                    // 4:2:0 planar -> interleaved NV12 UV (8-pair chunks for tight vectorization).
-                    for ((u_row, v_row), duv_row) in u_plane
-                        .chunks_exact(uv_stride)
-                        .take(half_h)
-                        .zip(v_plane.chunks_exact(uv_stride).take(half_h))
-                        .zip(dst_uv.chunks_exact_mut(dst_w))
-                    {
-                        let mut u_chunks = u_row[..half_w].chunks_exact(8);
-                        let mut v_chunks = v_row[..half_w].chunks_exact(8);
-                        let mut d_chunks = duv_row[..dst_w].chunks_exact_mut(16);
-                        for ((uc, vc), dc) in (&mut u_chunks).zip(&mut v_chunks).zip(&mut d_chunks) {
-                            dc[0] = uc[0];
-                            dc[1] = vc[0];
-                            dc[2] = uc[1];
-                            dc[3] = vc[1];
-                            dc[4] = uc[2];
-                            dc[5] = vc[2];
-                            dc[6] = uc[3];
-                            dc[7] = vc[3];
-                            dc[8] = uc[4];
-                            dc[9] = vc[4];
-                            dc[10] = uc[5];
-                            dc[11] = vc[5];
-                            dc[12] = uc[6];
-                            dc[13] = vc[6];
-                            dc[14] = uc[7];
-                            dc[15] = vc[7];
-                        }
-                        for (uv, (&u, &v)) in d_chunks
-                            .into_remainder()
-                            .chunks_exact_mut(2)
-                            .zip(u_chunks.remainder().iter().zip(v_chunks.remainder()))
-                        {
-                            uv[0] = u;
-                            uv[1] = v;
-                        }
-                    }
-                }
-                Subsamp::Sub2x1 => {
-                    // 4:2:2 planar (MS2109 native) -> average vertical pairs into NV12 UV
-                    // using 8-pair chunks to eliminate per-pixel bounds checks.
-                    for ((u_pair, v_pair), duv_row) in u_plane
-                        .chunks_exact(uv_stride * 2)
-                        .take(half_h)
-                        .zip(v_plane.chunks_exact(uv_stride * 2).take(half_h))
-                        .zip(dst_uv.chunks_exact_mut(dst_w))
-                    {
-                        let (u0, u1) = u_pair.split_at(uv_stride);
-                        let (v0, v1) = v_pair.split_at(uv_stride);
-                        let mut u0_chunks = u0[..half_w].chunks_exact(8);
-                        let mut u1_chunks = u1[..half_w].chunks_exact(8);
-                        let mut v0_chunks = v0[..half_w].chunks_exact(8);
-                        let mut v1_chunks = v1[..half_w].chunks_exact(8);
-                        let mut d_chunks = duv_row[..dst_w].chunks_exact_mut(16);
-                        for ((((u0c, u1c), v0c), v1c), dc) in (&mut u0_chunks)
-                            .zip(&mut u1_chunks)
-                            .zip(&mut v0_chunks)
-                            .zip(&mut v1_chunks)
-                            .zip(&mut d_chunks)
-                        {
-                            for i in 0..8 {
-                                dc[i * 2] =
-                                    ((u16::from(u0c[i]) + u16::from(u1c[i]) + 1) >> 1) as u8;
-                                dc[i * 2 + 1] =
-                                    ((u16::from(v0c[i]) + u16::from(v1c[i]) + 1) >> 1) as u8;
-                            }
-                        }
-                        for (((uv, (&ua, &ub)), &va), &vb) in d_chunks
-                            .into_remainder()
-                            .chunks_exact_mut(2)
-                            .zip(u0_chunks.remainder().iter().zip(u1_chunks.remainder()))
-                            .zip(v0_chunks.remainder())
-                            .zip(v1_chunks.remainder())
-                        {
-                            uv[0] = ((u16::from(ua) + u16::from(ub) + 1) >> 1) as u8;
-                            uv[1] = ((u16::from(va) + u16::from(vb) + 1) >> 1) as u8;
-                        }
-                    }
-                }
-                Subsamp::None => {
-                    // 4:4:4 planar -> 2x2 box average into NV12 UV.
-                    for ((u_pair, v_pair), duv_row) in u_plane
-                        .chunks_exact(uv_stride * 2)
-                        .take(half_h)
-                        .zip(v_plane.chunks_exact(uv_stride * 2).take(half_h))
-                        .zip(dst_uv.chunks_exact_mut(dst_w))
-                    {
-                        let (u0, u1) = u_pair.split_at(uv_stride);
-                        let (v0, v1) = v_pair.split_at(uv_stride);
-                        for (((uv, (u0p, u1p)), v0p), v1p) in duv_row
-                            .chunks_exact_mut(2)
-                            .zip(u0[..dst_w].chunks_exact(2).zip(u1[..dst_w].chunks_exact(2)))
-                            .zip(v0[..dst_w].chunks_exact(2))
-                            .zip(v1[..dst_w].chunks_exact(2))
-                        {
-                            let u_avg = (u16::from(u0p[0])
-                                + u16::from(u0p[1])
-                                + u16::from(u1p[0])
-                                + u16::from(u1p[1])
-                                + 2)
-                                >> 2;
-                            let v_avg = (u16::from(v0p[0])
-                                + u16::from(v0p[1])
-                                + u16::from(v1p[0])
-                                + u16::from(v1p[1])
-                                + 2)
-                                >> 2;
-                            uv[0] = u_avg as u8;
-                            uv[1] = v_avg as u8;
-                        }
-                    }
-                }
-                _ => return Err(format!("unsupported TurboJPEG subsampling: {subsamp:?}")),
-            }
+            pack_uv_planes_to_nv12(u_plane, v_plane, uv_stride, dst_uv, dst_w, dst_h, subsamp)?;
             return Ok(out);
         }
 
@@ -697,15 +957,12 @@ mod linux_turbojpeg {
                     .collect();
                 for cy in 0..half_h {
                     let sy0 = (((cy * 2) * src_h) / dst_h).min(src_h - 1);
-                    let sy1 = (((cy * 2 + 1) * src_h) / dst_h).min(src_h - 1);
                     let u0 = &u_plane[sy0 * uv_stride..];
-                    let u1 = &u_plane[sy1 * uv_stride..];
                     let v0 = &v_plane[sy0 * uv_stride..];
-                    let v1 = &v_plane[sy1 * uv_stride..];
                     let duv = &mut dst_uv[cy * dst_w..(cy + 1) * dst_w];
                     for (cx, &sx) in cx_map.iter().enumerate() {
-                        duv[cx * 2] = ((u16::from(u0[sx]) + u16::from(u1[sx]) + 1) >> 1) as u8;
-                        duv[cx * 2 + 1] = ((u16::from(v0[sx]) + u16::from(v1[sx]) + 1) >> 1) as u8;
+                        duv[cx * 2] = u0[sx];
+                        duv[cx * 2 + 1] = v0[sx];
                     }
                 }
             }
@@ -1116,7 +1373,7 @@ mod linux_v4l2 {
 
     const VIDEO_MAX_PLANES: usize = 8;
     const NBUFS: usize = 2;
-    const DEFAULT_DECODE_WORKERS: usize = 4;
+    const DEFAULT_DECODE_WORKERS: usize = 2;
     const POLL_SLICE_MS: i32 = 20;
     const PERF_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -2031,7 +2288,7 @@ mod linux_v4l2 {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let force_idr_pending = Arc::new(AtomicBool::new(false));
             let dropped_decode_frames = Arc::new(AtomicUsize::new(0));
-            let (out_tx, out_rx) = mpsc::channel(32);
+            let (out_tx, out_rx) = mpsc::channel(4);
 
             // Verify & configure device controls synchronously in spawn so failures fail fast,
             // deferring MMAP/STREAMON until Frame 0 supplies exact encoded dimensions.
@@ -2055,7 +2312,7 @@ mod linux_v4l2 {
                     .name(format!("kvm-jpeg-dec-{idx}"))
                     .spawn(move || {
                         let mut scratch = Vec::new();
-                        let mut tj_decompressor = turbojpeg::Decompressor::new().ok();
+                        let mut tj_decompressor = linux_turbojpeg::FastDecompressor::new();
                         while !stop.load(Ordering::Acquire) {
                             let job = {
                                 let Ok(guard) = rx_ref.lock() else {
@@ -2207,7 +2464,7 @@ mod linux_v4l2 {
         }
 
         pub fn max_recommended_in_flight(&self) -> usize {
-            self.decode_workers.max(1)
+            self.decode_workers.clamp(1, 2)
         }
 
         #[allow(dead_code)]
