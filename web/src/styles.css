@@ -22455,7 +22455,9 @@ button.quick-agent-delegation-preset.active {
 
 .kvm-telemetry-pill {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  max-width: 100%;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
@@ -22507,6 +22509,12 @@ button.quick-agent-delegation-preset.active {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   gap: 6px 10px;
+}
+
+.remote-desktop-diagnostics > .kvm-diag-grid,
+.remote-desktop-diagnostics > .kvm-diag-hints {
+  flex: 1 0 100%;
+  width: 100%;
 }
 
 .kvm-diag-row {

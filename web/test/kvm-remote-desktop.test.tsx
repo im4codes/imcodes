@@ -26,8 +26,11 @@ import {
 } from '@shared/kvm.js';
 import {
   KvmRemoteDesktopClient,
+  formatKvmBitrate,
   isWebCodecsH264Supported,
+  loadKvmCodecPreference,
   parseH264AvcCodecString,
+  saveKvmCodecPreference,
   splitUtf8Chunks,
   type KvmClientDeps,
   type KvmSnapshot,
@@ -284,7 +287,7 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
     sock!.triggerOpen();
 
     const initialStart = sock!.sent.map((raw) => JSON.parse(raw)).find((m) => m.type === KVM_MSG.START);
-    expect(initialStart?.codec).toBe(KVM_VIDEO_CODEC.AUTO);
+    expect(initialStart?.codec).toBe(KVM_VIDEO_CODEC.H264);
 
     // Inter-frame arriving before IDR must be ignored while awaiting keyframe
     sock!.triggerJson({
@@ -414,11 +417,19 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       height: 720,
       fps: 15,
       measuredFps: 15,
+      bitrateBps: 420_000,
+      bytesSent: 512,
+      bytesReceived: 2_097_152,
+      totalBytes: 2_097_664,
+      droppedFrames: 2,
+      rttMs: null,
+      connectedAt: Date.now() - 5_000,
       firstFramePresented: true,
       codecFallbackReason: null,
       error: null,
       message: null,
       reconnectAttempt: 0,
+      reconnectCount: 1,
     };
 
     const sendMsdAction = vi.fn().mockResolvedValue({
@@ -946,11 +957,19 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       height: 500,
       fps: 15,
       measuredFps: 15,
+      bitrateBps: 0,
+      bytesSent: 0,
+      bytesReceived: 0,
+      totalBytes: 0,
+      droppedFrames: 0,
+      rttMs: null,
+      connectedAt: Date.now(),
       firstFramePresented: true,
       codecFallbackReason: null,
       error: null,
       message: null,
       reconnectAttempt: 0,
+      reconnectCount: 0,
     };
 
     const sentRaw: Array<Record<string, unknown>> = [];
@@ -1411,11 +1430,19 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       height: 600,
       fps: 15,
       measuredFps: 15,
+      bitrateBps: 0,
+      bytesSent: 0,
+      bytesReceived: 0,
+      totalBytes: 0,
+      droppedFrames: 0,
+      rttMs: null,
+      connectedAt: Date.now(),
       firstFramePresented: true,
       codecFallbackReason: null,
       error: null,
       message: null,
       reconnectAttempt: 0,
+      reconnectCount: 0,
     };
 
     const mockClient = {
@@ -1784,5 +1811,414 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
     // Toggle closes panel
     fireEvent.click(getByTestId('kvm-diag-toggle'));
     expect(queryByTestId('kvm-diag-panel')).toBeNull();
+  });
+
+  it('formats bitrate safely and persists/clears per-server codec preferences', () => {
+    expect(formatKvmBitrate(0)).toBe('0 bps');
+    expect(formatKvmBitrate(-100)).toBe('0 bps');
+    expect(formatKvmBitrate(Number.NaN)).toBe('0 bps');
+    expect(formatKvmBitrate(Number.POSITIVE_INFINITY)).toBe('0 bps');
+    expect(formatKvmBitrate(512.4)).toBe('512 bps');
+    expect(formatKvmBitrate(4_500)).toBe('4.5 kbps');
+    expect(formatKvmBitrate(420_000)).toBe('420 kbps');
+    expect(formatKvmBitrate(2_345_000)).toBe('2.35 Mbps');
+    expect(formatKvmBitrate(15_600_000)).toBe('15.6 Mbps');
+
+    localStorage.clear();
+    expect(loadKvmCodecPreference('srv_pref')).toBeNull();
+    saveKvmCodecPreference('srv_pref', KVM_VIDEO_CODEC.MJPEG);
+    expect(loadKvmCodecPreference('srv_pref')).toBe(KVM_VIDEO_CODEC.MJPEG);
+    saveKvmCodecPreference('srv_pref', KVM_VIDEO_CODEC.H264);
+    expect(loadKvmCodecPreference('srv_pref')).toBe(KVM_VIDEO_CODEC.H264);
+    saveKvmCodecPreference('srv_pref', KVM_VIDEO_CODEC.AUTO);
+    expect(loadKvmCodecPreference('srv_pref')).toBeNull();
+  });
+
+  it('defaults to H.264, falls back safely when H.264 is unavailable, and auto-upgrades when late H.264 capability arrives unless manually locked to MJPEG', async () => {
+    const origVD = (globalThis as { VideoDecoder?: unknown }).VideoDecoder;
+    const origEVC = (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk;
+    class StubVideoDecoder {
+      state = 'configured';
+      constructor(_init: unknown) {}
+      configure() {}
+      decode() {}
+      flush() { return Promise.resolve(); }
+      reset() {}
+      close() { this.state = 'closed'; }
+    }
+    class StubEncodedVideoChunk {
+      constructor(_init: unknown) {}
+    }
+    (globalThis as { VideoDecoder?: unknown }).VideoDecoder = StubVideoDecoder;
+    (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = StubEncodedVideoChunk;
+
+    try {
+      let sock!: FakeWebSocket;
+      const client = new KvmRemoteDesktopClient({
+        serverId: 'srv_h264_default',
+        initialCapabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG],
+        fetchTicket: async () => 't-h264',
+        createSocket: (url) => {
+          sock = new FakeWebSocket(url);
+          return sock as unknown as WebSocket;
+        },
+      });
+      client.start();
+      await waitFor(() => expect(sock).toBeTruthy());
+      sock.triggerOpen();
+
+      // Default START requests H.264 even without explicit initialCodec
+      const startMsgs = () => sock.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === KVM_MSG.START);
+      expect(startMsgs()).toHaveLength(1);
+      expect(startMsgs()[0].codec).toBe(KVM_VIDEO_CODEC.H264);
+
+      // Node reports MJPEG-only caps -> fallback to MJPEG once (no loop)
+      sock.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STREAMING,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+      });
+      expect(client.current().requestedCodec).toBe(KVM_VIDEO_CODEC.MJPEG);
+      expect(startMsgs()).toHaveLength(2);
+      expect(startMsgs()[1].codec).toBe(KVM_VIDEO_CODEC.MJPEG);
+
+      // Repeating MJPEG-only STATE must not spam START
+      sock.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STREAMING,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+      });
+      expect(startMsgs()).toHaveLength(2);
+
+      // Late capability update advertises kvm.video.h264.v1 -> auto-upgrade back to H.264
+      sock.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STREAMING,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264, KVM_CAPABILITY.HID],
+      });
+      expect(client.current().requestedCodec).toBe(KVM_VIDEO_CODEC.H264);
+      expect(startMsgs()).toHaveLength(3);
+      expect(startMsgs()[2].codec).toBe(KVM_VIDEO_CODEC.H264);
+
+      // User manually locks MJPEG -> late H.264 re-appearance must NOT override user choice
+      client.setRequestedCodec(KVM_VIDEO_CODEC.MJPEG);
+      expect(startMsgs()).toHaveLength(4);
+      sock.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STREAMING,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG],
+      });
+      sock.triggerJson({
+        type: KVM_MSG.STATE,
+        state: KVM_STREAM_STATE.STREAMING,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264],
+      });
+      expect(client.current().requestedCodec).toBe(KVM_VIDEO_CODEC.MJPEG);
+      expect(startMsgs()).toHaveLength(4);
+
+      client.dispose();
+    } finally {
+      (globalThis as { VideoDecoder?: unknown }).VideoDecoder = origVD;
+      (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = origEVC;
+    }
+  });
+
+  it('tracks exact decoded bytes, bounded rolling bitrate, dropped frames, reconnectCount, and resets cleanly across MJPEG/H.264 without double-decoding base64', async () => {
+    const origAtob = globalThis.atob;
+    const atobSpy = vi.spyOn(globalThis, 'atob').mockImplementation((input: string) => origAtob(input));
+    const origBitmap = (globalThis as { createImageBitmap?: unknown }).createImageBitmap;
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = vi.fn().mockResolvedValue({
+      width: 640,
+      height: 480,
+      close: vi.fn(),
+    });
+    const origVD = (globalThis as { VideoDecoder?: unknown }).VideoDecoder;
+    const origEVC = (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk;
+    class StubVideoDecoder {
+      state = 'configured';
+      constructor(_init: unknown) {}
+      configure() {}
+      decode() {}
+      flush() { return Promise.resolve(); }
+      reset() {}
+      close() { this.state = 'closed'; }
+    }
+    class StubEncodedVideoChunk {
+      constructor(_init: unknown) {}
+    }
+    (globalThis as { VideoDecoder?: unknown }).VideoDecoder = StubVideoDecoder;
+    (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = StubEncodedVideoChunk;
+
+    let nowMs = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      let sock!: FakeWebSocket;
+      const client = new KvmRemoteDesktopClient({
+        serverId: 'srv_traffic',
+        initialCodec: KVM_VIDEO_CODEC.MJPEG,
+        initialCapabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264, KVM_CAPABILITY.HID],
+        fetchTicket: async () => 't-traffic',
+        createSocket: (url) => {
+          sock = new FakeWebSocket(url);
+          return sock as unknown as WebSocket;
+        },
+      });
+      const canvas = document.createElement('canvas');
+      (canvas as unknown as { getContext: () => unknown }).getContext = () => ({ drawImage: vi.fn() });
+      client.attachCanvas(canvas);
+      client.start();
+      await waitFor(() => expect(sock).toBeTruthy());
+      sock.triggerOpen();
+
+      expect(client.current().connectedAt).toBe(nowMs);
+      expect(client.current().rttMs).toBeNull();
+      expect(client.current().bytesSent).toBeGreaterThan(0);
+
+      // 300-byte JPEG frame payload -> atob called exactly ONCE
+      const jpegBytes = new Uint8Array(300).fill(0x55);
+      const jpegB64 = btoa(String.fromCharCode(...jpegBytes));
+      atobSpy.mockClear();
+      sock.triggerJson({
+        type: KVM_MSG.FRAME,
+        mimeType: KVM_FRAME_MIME_TYPE.JPEG,
+        codec: KVM_VIDEO_CODEC.MJPEG,
+        seq: 1,
+        width: 640,
+        height: 480,
+        timestampMs: 100,
+        data: jpegB64,
+      });
+      await waitFor(() => expect(client.current().bytesReceived).toBe(300));
+      expect(atobSpy).toHaveBeenCalledTimes(1);
+      expect(client.current().totalBytes).toBe(client.current().bytesSent + 300);
+      expect(client.current().bitrateBps).toBeGreaterThan(0);
+
+      // Switch to H.264 before verifying bounded rolling window (<= 256 samples) with 280 leading H.264 P-frames
+      client.setRequestedCodec(KVM_VIDEO_CODEC.H264);
+      expect(client.current().bitrateBps).toBe(0);
+      expect(client.current().bytesReceived).toBe(300);
+
+      nowMs += 600;
+      const pFrameB64 = btoa(String.fromCharCode(...new Uint8Array(10).fill(0x01)));
+      atobSpy.mockClear();
+      for (let i = 0; i < 279; i += 1) {
+        nowMs += 1;
+        sock.triggerJson({
+          type: KVM_MSG.FRAME,
+          mimeType: KVM_FRAME_MIME_TYPE.H264,
+          codec: KVM_VIDEO_CODEC.H264,
+          seq: 2 + i,
+          keyframe: false,
+          timestampMs: 200 + i,
+          data: pFrameB64,
+        });
+      }
+      // Advance past the 500ms telemetry emit throttle (still within 2s window) and send the 280th frame
+      nowMs += 600;
+      sock.triggerJson({
+        type: KVM_MSG.FRAME,
+        mimeType: KVM_FRAME_MIME_TYPE.H264,
+        codec: KVM_VIDEO_CODEC.H264,
+        seq: 281,
+        keyframe: false,
+        timestampMs: 479,
+        data: pFrameB64,
+      });
+      expect(atobSpy).toHaveBeenCalledTimes(280);
+      expect(client.current().bytesReceived).toBe(300 + 280 * 10);
+      expect(client.current().droppedFrames).toBe(280);
+      const internalSamples = (client as unknown as { bitrateSamples: unknown[] }).bitrateSamples;
+      expect(internalSamples.length).toBeLessThanOrEqual(256);
+
+      // Idle past 2s window decays bitrate to 0 bps
+      nowMs += 3_000;
+      const decayed = (client as unknown as { computeCurrentBitrateBps: (n: number) => number }).computeCurrentBitrateBps(nowMs);
+      expect(decayed).toBe(0);
+
+      // Codec switch resets bitrateBps without wiping cumulative bytes
+      client.setRequestedCodec(KVM_VIDEO_CODEC.MJPEG);
+      expect(client.current().bitrateBps).toBe(0);
+      expect(client.current().bytesReceived).toBe(300 + 280 * 10);
+
+      // Explicit reconnect resets traffic counters and increments reconnectCount
+      client.reconnect();
+      expect(client.current().reconnectCount).toBe(1);
+      expect(client.current().bytesReceived).toBe(0);
+      expect(client.current().bytesSent).toBe(0);
+      expect(client.current().totalBytes).toBe(0);
+      expect(client.current().droppedFrames).toBe(0);
+      expect(client.current().bitrateBps).toBe(0);
+      expect(client.current().connectedAt).toBeNull();
+
+      client.dispose();
+    } finally {
+      nowSpy.mockRestore();
+      atobSpy.mockRestore();
+      (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origBitmap;
+      (globalThis as { VideoDecoder?: unknown }).VideoDecoder = origVD;
+      (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk = origEVC;
+    }
+  });
+
+  it('renders aligned 14-item remote-desktop-footer, duration timer with cleanup, Nerd diagnostics, MJPEG warning toast, and H.264 unavailable fallback in KvmRemoteDesktopView', async () => {
+    vi.useFakeTimers();
+    try {
+      const startTime = 2_000_000;
+      vi.setSystemTime(startTime);
+      localStorage.clear();
+
+      let snapListener: ((s: KvmSnapshot) => void) | undefined;
+      const liveSnap: KvmSnapshot = {
+        connectionState: 'connected',
+        streamState: KVM_STREAM_STATE.STREAMING,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.VIDEO_H264, KVM_CAPABILITY.HID],
+        hasLiveCapabilities: true,
+        backend: KVM_BACKEND.V4L2_HID,
+        requestedCodec: KVM_VIDEO_CODEC.H264,
+        activeCodec: KVM_VIDEO_CODEC.H264,
+        encoder: KVM_ENCODER_BACKEND.FFMPEG_V4L2M2M,
+        performanceTier: KVM_PERFORMANCE_TIER.STANDARD,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        measuredFps: 29,
+        bitrateBps: 1_500_000,
+        bytesSent: 2_048,
+        bytesReceived: 1_048_576,
+        totalBytes: 1_050_624,
+        droppedFrames: 3,
+        rttMs: null,
+        connectedAt: startTime,
+        firstFramePresented: true,
+        codecFallbackReason: null,
+        error: null,
+        message: null,
+        reconnectAttempt: 0,
+        reconnectCount: 2,
+      };
+
+      const setRequestedCodec = vi.fn();
+      const mockClient = {
+        current: () => liveSnap,
+        connectionGeneration: () => 1,
+        start: vi.fn(),
+        dispose: vi.fn(),
+        attachCanvas: vi.fn(),
+        reconnect: vi.fn(),
+        setRequestedCodec,
+        sendMouseMoveAbs: vi.fn(),
+        sendMouseButton: vi.fn(),
+        sendMouseWheel: vi.fn(),
+        sendKey: vi.fn(),
+        sendKeyCombo: vi.fn(),
+        sendTypeText: vi.fn().mockReturnValue(true),
+        sendReleaseAll: vi.fn(),
+        sendMsdAction: vi.fn(),
+        sendAtxAction: vi.fn(),
+      } as unknown as KvmRemoteDesktopClient;
+
+      const { container, getByText, getByTestId, unmount } = render(
+        h(KvmRemoteDesktopView, {
+          machine: makeKvmMachine({ serverId: 'srv_footer_align', displayName: 'OneKVM Box' }),
+          standalone: true,
+          clientFactory: (deps) => {
+            snapListener = deps.onSnapshot;
+            deps.onSnapshot?.(liveSnap);
+            return mockClient;
+          },
+        }),
+      );
+
+      // Top telemetry pill includes bitrate and total traffic (from shared formatRemoteDesktopBytes)
+      const telemetryText = getByTestId('kvm-telemetry').textContent ?? '';
+      expect(telemetryText).toContain('1.50 Mbps');
+      expect(telemetryText).toContain('1.0 MiB');
+
+      // Diag panel includes bitrate and traffic
+      fireEvent.click(getByTestId('kvm-diag-toggle'));
+      const diagPanelText = getByTestId('kvm-diag-panel').textContent ?? '';
+      expect(diagPanelText).toContain('kvm.diag_bitrate');
+      expect(diagPanelText).toContain('1.50 Mbps');
+      expect(diagPanelText).toContain('kvm.diag_traffic');
+      expect(diagPanelText).toContain('1.0 MiB');
+
+      // Aligned footer contains all required items
+      const footer = container.querySelector('footer.remote-desktop-footer');
+      expect(footer).toBeTruthy();
+      const footerText = footer!.textContent ?? '';
+      expect(footerText).toContain('OneKVM Box');
+      expect(footerText).toContain('kvm.state_connected');
+      expect(footerText).toContain('remote_desktop.viewers');
+      expect(footerText).toContain('remote_desktop.controllers');
+      expect(footer!.querySelector('[data-viewer-count="1"]')).toBeTruthy();
+      expect(footer!.querySelector('[data-controller-count="1"]')).toBeTruthy();
+      expect(footerText).toContain('remote_desktop.route');
+      expect(footerText).toContain('1920×1080 · 29 FPS');
+      expect(footerText).toContain('1.50 Mbps · —');
+      expect(footer!.querySelector('[data-encoder-codec="h264"]')).toBeTruthy();
+      expect(footerText).toContain('remote_desktop.quality');
+      expect(footerText).toContain('remote_desktop.dropped_frames');
+      expect(footerText).toContain('remote_desktop.duration');
+      const trafficEl = footer!.querySelector('[data-remote-desktop-traffic]');
+      expect(trafficEl?.getAttribute('data-bytes-sent')).toBe('2048');
+      expect(trafficEl?.getAttribute('data-bytes-received')).toBe('1048576');
+      expect(trafficEl?.getAttribute('title')).toBe('kvm.traffic_definition');
+
+      // Nerd diagnostics drawer shows reconnects, capability, backend, tier, encoding, bitrate, traffic
+      const nerdBtn = footer!.querySelector('.remote-desktop-nerd-toggle') as HTMLButtonElement;
+      expect(nerdBtn.getAttribute('aria-expanded')).toBe('false');
+      fireEvent.click(nerdBtn);
+      expect(nerdBtn.getAttribute('aria-expanded')).toBe('true');
+      const nerdPanel = footer!.querySelector('.remote-desktop-diagnostics');
+      expect(nerdPanel?.textContent).toContain('remote_desktop.reconnects');
+      expect(nerdPanel?.textContent).toContain('remote_desktop.capability');
+      expect(nerdPanel?.textContent).toContain('kvm.diag_backend');
+      expect(nerdPanel?.textContent).toContain('kvm.diag_tier');
+      expect(nerdPanel?.textContent).toContain('kvm.diag_encoding');
+      expect(nerdPanel?.textContent).toContain('1.50 Mbps');
+      expect(nerdPanel?.textContent).toContain('1.0 MiB');
+      expect(nerdPanel?.textContent).toContain('kvm.diag_sub_video');
+      expect(nerdPanel?.textContent).toContain('kvm.diag_sub_hid');
+      expect(nerdPanel?.textContent).toContain('kvm.diag_sub_msd');
+      expect(nerdPanel?.textContent).toContain('kvm.diag_sub_atx');
+
+      // Duration timer ticks every second and clears on unmount
+      const clearSpy = vi.spyOn(globalThis, 'clearInterval');
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(footer!.textContent).toContain('remote_desktop.duration');
+
+      // Manual MJPEG switch shows non-blocking high-traffic warning toast and tooltip
+      const mjpegBtn = getByText('kvm.codec_mjpeg') as HTMLButtonElement;
+      expect(mjpegBtn.getAttribute('title')).toBe('kvm.mjpeg_high_traffic_warning');
+      fireEvent.click(mjpegBtn);
+      expect(setRequestedCodec).toHaveBeenCalledWith(KVM_VIDEO_CODEC.MJPEG);
+      expect(loadKvmCodecPreference('srv_footer_align')).toBe(KVM_VIDEO_CODEC.MJPEG);
+      expect(container.querySelector('.remote-desktop-clipboard-toast')?.textContent).toContain('kvm.mjpeg_high_traffic_warning');
+
+      // Default H.264 falling back to MJPEG when node lacks H.264 shows h264_unavailable_node
+      fireEvent.click(getByText('kvm.codec_auto'));
+      await vi.advanceTimersByTimeAsync(2_300);
+      snapListener?.({
+        ...liveSnap,
+        capabilities: [KVM_CAPABILITY.AIKVM, KVM_CAPABILITY.VIDEO_MJPEG, KVM_CAPABILITY.HID],
+        requestedCodec: KVM_VIDEO_CODEC.MJPEG,
+        activeCodec: KVM_VIDEO_CODEC.MJPEG,
+        codecFallbackReason: null,
+      });
+      await waitFor(() => {
+        expect(container.querySelector('.remote-desktop-clipboard-toast')?.textContent).toContain('kvm.h264_unavailable_node');
+      });
+
+      unmount();
+      expect(clearSpy).toHaveBeenCalled();
+      clearSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

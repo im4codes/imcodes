@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
+  KVM_CAPABILITY,
   KVM_DIAG_HINT,
   KVM_DIAG_STATUS,
   KVM_ERROR,
@@ -17,10 +18,14 @@ import {
   type KvmSubsystemDiagnostic,
 } from '@shared/kvm.js';
 import { mapRemoteDesktopVideoPoint } from '@shared/remote-desktop.js';
+import { addTrafficBytes, formatRemoteDesktopBytes } from '@shared/remote-desktop-traffic.js';
 import type { RemoteDesktopPanelProps } from './RemoteDesktopPanel.js';
 import {
   KvmRemoteDesktopClient,
+  formatKvmBitrate,
   isWebCodecsH264Supported,
+  loadKvmCodecPreference,
+  saveKvmCodecPreference,
   type KvmClientDeps,
   type KvmSnapshot,
 } from '../kvm-remote-desktop-client.js';
@@ -117,21 +122,32 @@ export function KvmRemoteDesktopView({
   const { t } = useTranslation();
   const isSurfaceVisible = visible ?? active;
   const caps = useMemo(() => resolveAikvmCapabilities(machine.capabilities), [machine.capabilities]);
+  const [userSelectedCodec, setUserSelectedCodec] = useState<KvmSnapshot['requestedCodec']>(
+    () => loadKvmCodecPreference(machine.serverId) ?? KVM_VIDEO_CODEC.H264,
+  );
   const [snapshot, setSnapshot] = useState<KvmSnapshot>(() => ({
     connectionState: 'connecting',
     streamState: KVM_STREAM_STATE.IDLE,
     capabilities: (machine.capabilities ?? []).filter((c): c is typeof c & string => typeof c === 'string') as never[],
     hasLiveCapabilities: false,
-    requestedCodec: KVM_VIDEO_CODEC.AUTO,
+    requestedCodec: loadKvmCodecPreference(machine.serverId) ?? KVM_VIDEO_CODEC.H264,
     width: 0,
     height: 0,
     fps: 0,
     measuredFps: 0,
+    bitrateBps: 0,
+    bytesSent: 0,
+    bytesReceived: 0,
+    totalBytes: 0,
+    droppedFrames: 0,
+    rttMs: null,
+    connectedAt: null,
     firstFramePresented: false,
     codecFallbackReason: null,
     error: null,
     message: null,
     reconnectAttempt: 0,
+    reconnectCount: 0,
   }));
 
   const [storedZoom] = useState(() => loadRemoteDesktopZoomPreference(machine.serverId));
@@ -160,6 +176,8 @@ export function KvmRemoteDesktopView({
 
   const [quickInputOpen, setQuickInputOpen] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
+  const [nerdStatsOpen, setNerdStatsOpen] = useState(false);
+  const [durationNowMs, setDurationNowMs] = useState(() => Date.now());
 
   const [toastText, setToastText] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -273,6 +291,7 @@ export function KvmRemoteDesktopView({
       serverId: machine.serverId,
       ...(accountScope?.accountUserId !== undefined ? { accountUserId: accountScope.accountUserId } : {}),
       initialCapabilities: (machine.capabilities ?? []).filter((c): c is typeof c & string => typeof c === 'string') as never[],
+      initialCodec: loadKvmCodecPreference(machine.serverId) ?? KVM_VIDEO_CODEC.H264,
       onSnapshot: (next) => setSnapshot(next),
       onAuthorityLost: () => onAuthorityLost?.(),
       onMsdEvent: (msg) => {
@@ -336,6 +355,15 @@ export function KvmRemoteDesktopView({
     const timer = setTimeout(() => setToastText(null), 2_200);
     return () => clearTimeout(timer);
   }, [toastText]);
+
+  useEffect(() => {
+    if (snapshot.connectionState !== 'connected' || snapshot.connectedAt === null) return;
+    setDurationNowMs(Date.now());
+    const timer = setInterval(() => {
+      setDurationNowMs(Date.now());
+    }, 1_000);
+    return () => clearInterval(timer);
+  }, [snapshot.connectionState, snapshot.connectedAt]);
 
   const mapClientToNormalized = useCallback((clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -690,6 +718,37 @@ export function KvmRemoteDesktopView({
     ? t(`kvm.codec_${snapshot.activeCodec}`, { defaultValue: snapshot.activeCodec.toUpperCase() })
     : t(`kvm.codec_${snapshot.requestedCodec}`, { defaultValue: snapshot.requestedCodec.toUpperCase() });
   const fpsDisplay = snapshot.measuredFps > 0 ? snapshot.measuredFps : snapshot.fps;
+  const totalTrafficBytes = addTrafficBytes(snapshot.bytesSent, snapshot.bytesReceived);
+  const hasTrafficMeasurement = snapshot.bytesSent > 0 || snapshot.bytesReceived > 0;
+  const bitrateDisplay = snapshot.bitrateBps > 0 ? formatKvmBitrate(snapshot.bitrateBps) : null;
+  const trafficDisplay = totalTrafficBytes > 0 ? formatRemoteDesktopBytes(totalTrafficBytes) : null;
+  const isConnected = snapshot.connectionState === 'connected';
+  const h264UnavailableFallback = snapshot.hasLiveCapabilities
+    && !h264AllowedByDevice
+    && userSelectedCodec !== KVM_VIDEO_CODEC.MJPEG
+    && snapshot.activeCodec === KVM_VIDEO_CODEC.MJPEG;
+  const footerViewerCount = typeof snapshot.viewerCount === 'number'
+    ? snapshot.viewerCount
+    : (isConnected ? 1 : 0);
+  const footerControllerCount = isConnected && inputEnabled ? 1 : 0;
+  const footerRoute = isConnected ? 'WS' : '—';
+  const footerStateLabel = (() => {
+    if (isConnected) {
+      return (snapshot.streamState === KVM_STREAM_STATE.STREAMING || snapshot.firstFramePresented)
+        ? t('kvm.state_connected')
+        : t('remote_desktop.state.connecting');
+    }
+    if (snapshot.connectionState === 'reconnecting') return t('remote_desktop.state.reconnecting');
+    if (snapshot.connectionState === 'error') return t('remote_desktop.state.failed');
+    if (snapshot.connectionState === 'closed') return t('remote_desktop.state.stopped');
+    return t('remote_desktop.state.connecting');
+  })();
+  const durationSeconds = snapshot.connectedAt !== null
+    ? Math.max(0, Math.floor(((isConnected ? durationNowMs : snapshot.connectedAt) - snapshot.connectedAt) / 1_000))
+    : 0;
+  const advertisedCapsVersion = snapshot.capabilities.length > 0
+    ? snapshot.capabilities.join(', ')
+    : KVM_CAPABILITY.AIKVM;
   const tierLabel = snapshot.performanceTier === KVM_PERFORMANCE_TIER.CONSTRAINED
     ? t('kvm.tier_constrained')
     : (snapshot.performanceTier === KVM_PERFORMANCE_TIER.STANDARD
@@ -756,6 +815,34 @@ export function KvmRemoteDesktopView({
     || diagRows.some((r) => r.entry.status === KVM_DIAG_STATUS.ERROR || r.entry.status === KVM_DIAG_STATUS.WARNING),
   );
   const diagStatusClass = (status: KvmDiagStatus) => `is-${status}`;
+  const renderDiagDetails = () => (
+    <>
+      <div class="kvm-diag-grid">
+        {diagRows.map(({ key, entry }) => (
+          <div key={key} class="kvm-diag-row">
+            <span class="kvm-diag-name">{t(`kvm.diag_sub_${key}`)}</span>
+            <span class={`kvm-diag-status ${diagStatusClass(entry.status)}`}>
+              {t(`kvm.diag_status_${entry.status}`, { defaultValue: entry.status })}
+            </span>
+            {entry.mode && <span class="kvm-diag-mode">{entry.mode}</span>}
+            {entry.code && (
+              <span class="kvm-diag-code">
+                {formatKvmErrorMessage(entry.code, entry.detail ?? entry.code, 'kvm.diag_unknown', t)}
+              </span>
+            )}
+            {!entry.code && entry.detail && <span class="kvm-diag-detail">{entry.detail}</span>}
+          </div>
+        ))}
+      </div>
+      {diagHints.length > 0 && (
+        <ul class="kvm-diag-hints">
+          {diagHints.map((hint) => (
+            <li key={hint}>{t(`kvm.diag_hint_${hint}`, { defaultValue: hint })}</li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
 
   const panelClass = `remote-desktop-panel kvm-remote-desktop-panel${standalone ? ' is-standalone' : ''}${embedded ? ' is-embedded' : ''}${active ? '' : ' is-inactive'}`;
 
@@ -789,13 +876,23 @@ export function KvmRemoteDesktopView({
                 type="button"
                 disabled={!autoCodecSelectable}
                 aria-pressed={snapshot.requestedCodec === KVM_VIDEO_CODEC.AUTO}
-                onClick={() => clientRef.current?.setRequestedCodec(KVM_VIDEO_CODEC.AUTO)}
+                onClick={() => {
+                  setUserSelectedCodec(KVM_VIDEO_CODEC.AUTO);
+                  saveKvmCodecPreference(machine.serverId, KVM_VIDEO_CODEC.AUTO);
+                  clientRef.current?.setRequestedCodec(KVM_VIDEO_CODEC.AUTO);
+                }}
               >{t('kvm.codec_auto')}</button>
               <button
                 type="button"
                 disabled={!mjpegAllowedByDevice}
+                title={t('kvm.mjpeg_high_traffic_warning')}
                 aria-pressed={snapshot.requestedCodec === KVM_VIDEO_CODEC.MJPEG}
-                onClick={() => clientRef.current?.setRequestedCodec(KVM_VIDEO_CODEC.MJPEG)}
+                onClick={() => {
+                  setUserSelectedCodec(KVM_VIDEO_CODEC.MJPEG);
+                  saveKvmCodecPreference(machine.serverId, KVM_VIDEO_CODEC.MJPEG);
+                  clientRef.current?.setRequestedCodec(KVM_VIDEO_CODEC.MJPEG);
+                  setToastText(t('kvm.mjpeg_high_traffic_warning'));
+                }}
               >{t('kvm.codec_mjpeg')}</button>
               <button
                 type="button"
@@ -804,7 +901,11 @@ export function KvmRemoteDesktopView({
                   ? t('kvm.h264_unavailable_node')
                   : (!webCodecsSupported ? t('kvm.h264_fallback_webcodecs') : t('kvm.codec_h264'))}
                 aria-pressed={snapshot.requestedCodec === KVM_VIDEO_CODEC.H264}
-                onClick={() => clientRef.current?.setRequestedCodec(KVM_VIDEO_CODEC.H264)}
+                onClick={() => {
+                  setUserSelectedCodec(KVM_VIDEO_CODEC.H264);
+                  saveKvmCodecPreference(machine.serverId, KVM_VIDEO_CODEC.H264);
+                  clientRef.current?.setRequestedCodec(KVM_VIDEO_CODEC.H264);
+                }}
               >{t('kvm.codec_h264')}</button>
             </div>
 
@@ -925,6 +1026,8 @@ export function KvmRemoteDesktopView({
               {snapshot.performanceTier === KVM_PERFORMANCE_TIER.CONSTRAINED ? ` · ${t('kvm.tier_constrained')}` : ''}
               {snapshot.width > 0 && snapshot.height > 0 ? ` · ${snapshot.width}×${snapshot.height}` : ''}
               {fpsDisplay > 0 ? ` · ${fpsDisplay} fps` : ''}
+              {bitrateDisplay ? ` · ${bitrateDisplay}` : ''}
+              {trafficDisplay ? ` · ${trafficDisplay}` : ''}
             </span>
 
             <button
@@ -958,38 +1061,19 @@ export function KvmRemoteDesktopView({
               <span><strong>{t('kvm.diag_backend')}:</strong> {backendLabel}</span>
               <span><strong>{t('kvm.diag_tier')}:</strong> {tierLabel}</span>
               <span><strong>{t('kvm.diag_encoding')}:</strong> {encodePathLabel}</span>
+              <span><strong>{t('kvm.diag_bitrate')}:</strong> {formatKvmBitrate(snapshot.bitrateBps)}</span>
+              <span><strong>{t('kvm.diag_traffic')}:</strong> {formatRemoteDesktopBytes(totalTrafficBytes)}</span>
             </div>
-            <div class="kvm-diag-grid">
-              {diagRows.map(({ key, entry }) => (
-                <div key={key} class="kvm-diag-row">
-                  <span class="kvm-diag-name">{t(`kvm.diag_sub_${key}`)}</span>
-                  <span class={`kvm-diag-status ${diagStatusClass(entry.status)}`}>
-                    {t(`kvm.diag_status_${entry.status}`, { defaultValue: entry.status })}
-                  </span>
-                  {entry.mode && <span class="kvm-diag-mode">{entry.mode}</span>}
-                  {entry.code && (
-                    <span class="kvm-diag-code">
-                      {formatKvmErrorMessage(entry.code, entry.detail ?? entry.code, 'kvm.diag_unknown', t)}
-                    </span>
-                  )}
-                  {!entry.code && entry.detail && <span class="kvm-diag-detail">{entry.detail}</span>}
-                </div>
-              ))}
-            </div>
-            {diagHints.length > 0 && (
-              <ul class="kvm-diag-hints">
-                {diagHints.map((hint) => (
-                  <li key={hint}>{t(`kvm.diag_hint_${hint}`, { defaultValue: hint })}</li>
-                ))}
-              </ul>
-            )}
+            {renderDiagDetails()}
           </div>
         )}
-        {(toastText || snapshot.codecFallbackReason) && (
+        {(toastText || snapshot.codecFallbackReason || h264UnavailableFallback) && (
           <div class="remote-desktop-clipboard-toast" role="status">
             {toastText ?? (snapshot.codecFallbackReason === 'webcodecs_unsupported'
               ? t('kvm.h264_fallback_webcodecs')
-              : t('kvm.h264_fallback_decoder'))}
+              : (snapshot.codecFallbackReason === 'decoder_failed'
+                  ? t('kvm.h264_fallback_decoder')
+                  : t('kvm.h264_unavailable_node')))}
           </div>
         )}
       </div>
@@ -1195,6 +1279,70 @@ export function KvmRemoteDesktopView({
         onClose={() => setMsdDrawerOpen(false)}
         onRunAction={(params) => { void runMsdAction(params); }}
       />
+
+      <footer class="remote-desktop-footer" hidden={mobileTextOpen}>
+        <div class="remote-desktop-connection-summary">
+          <div class="remote-desktop-stats" aria-label={t('remote_desktop.diagnostics')}>
+            <span class="remote-desktop-diagnostic-machine">{machine.displayName}</span>
+            <span>{footerStateLabel}</span>
+            <span aria-live="polite" data-viewer-count={footerViewerCount}>{t('remote_desktop.viewers', { count: footerViewerCount })}</span>
+            <span aria-live="polite" data-controller-count={footerControllerCount}>{t('remote_desktop.controllers', { count: footerControllerCount })}</span>
+            <span>{t('remote_desktop.route', { route: footerRoute })}</span>
+            {snapshot.width > 0 && snapshot.height > 0 && (
+              <span>{snapshot.width}×{snapshot.height} · {fpsDisplay.toFixed(0)} FPS</span>
+            )}
+            <span title={t('kvm.diag_bitrate')}>
+              {formatKvmBitrate(snapshot.bitrateBps)} · {snapshot.rttMs !== null ? `${snapshot.rttMs.toFixed(0)} ms` : '—'}
+            </span>
+            <span data-encoder-codec={snapshot.activeCodec ?? snapshot.requestedCodec}>
+              {encodePathLabel} · {backendLabel}
+            </span>
+            {snapshot.performanceTier && (
+              <span>{t('remote_desktop.quality', { preset: tierLabel })}</span>
+            )}
+            <span>{t('remote_desktop.dropped_frames', { count: snapshot.droppedFrames })}</span>
+            <span>{t('remote_desktop.duration', { seconds: durationSeconds })}</span>
+            <span
+              data-remote-desktop-traffic
+              data-bytes-sent={snapshot.bytesSent}
+              data-bytes-received={snapshot.bytesReceived}
+              title={t('kvm.traffic_definition')}
+            >
+              {hasTrafficMeasurement ? t('remote_desktop.traffic_usage', {
+                sent: formatRemoteDesktopBytes(snapshot.bytesSent),
+                received: formatRemoteDesktopBytes(snapshot.bytesReceived),
+                total: formatRemoteDesktopBytes(totalTrafficBytes),
+              }) : t('remote_desktop.traffic_pending')}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="remote-desktop-nerd-toggle"
+            aria-label={t(nerdStatsOpen
+              ? 'remote_desktop.nerd_stats_hide'
+              : 'remote_desktop.nerd_stats_show')}
+            aria-expanded={nerdStatsOpen}
+            aria-controls={`remote-desktop-diagnostics-${machine.serverId}`}
+            onClick={() => setNerdStatsOpen((open) => !open)}
+          >{t('remote_desktop.nerd_stats')}</button>
+        </div>
+        {nerdStatsOpen && (
+          <div
+            id={`remote-desktop-diagnostics-${machine.serverId}`}
+            class="remote-desktop-diagnostics"
+            aria-label={t('remote_desktop.diagnostics')}
+          >
+            <span>{t('remote_desktop.reconnects', { count: snapshot.reconnectCount })}</span>
+            <span>{t('remote_desktop.capability', { version: advertisedCapsVersion })}</span>
+            <span>{t('kvm.diag_backend')}: {backendLabel}</span>
+            <span>{t('kvm.diag_tier')}: {tierLabel}</span>
+            <span>{t('kvm.diag_encoding')}: {encodePathLabel}</span>
+            <span>{t('kvm.diag_bitrate')}: {formatKvmBitrate(snapshot.bitrateBps)}</span>
+            <span>{t('kvm.diag_traffic')}: {formatRemoteDesktopBytes(totalTrafficBytes)}</span>
+            {renderDiagDetails()}
+          </div>
+        )}
+      </footer>
     </section>
   );
 
