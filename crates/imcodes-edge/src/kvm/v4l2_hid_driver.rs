@@ -1437,40 +1437,400 @@ pub fn handle_direct_msd_fs_action(
     }
 }
 
-fn read_gpio_bool(path_opt: Option<&str>) -> Option<bool> {
-    let raw = read_trimmed_file(Path::new(path_opt?))?;
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "high" => Some(true),
-        "0" | "false" | "off" | "low" => Some(false),
-        _ => None,
+pub(crate) const GPIOCHIP_PREFIX: &str = "gpiochip:";
+pub(crate) const GPIOHANDLE_REQUEST_INPUT: u32 = 1 << 0;
+pub(crate) const GPIOHANDLE_REQUEST_OUTPUT: u32 = 1 << 1;
+pub(crate) const GPIOHANDLE_REQUEST_ACTIVE_LOW: u32 = 1 << 2;
+
+/// Linux `<linux/gpio.h>` v1 character-device ioctl numbers (`_IOWR('B'->0xB4, nr, size)`).
+pub(crate) const GPIO_GET_LINEHANDLE_IOCTL: u32 = 0xC16C_B403;
+pub(crate) const GPIOHANDLE_GET_LINE_VALUES_IOCTL: u32 = 0xC040_B408;
+pub(crate) const GPIOHANDLE_SET_LINE_VALUES_IOCTL: u32 = 0xC040_B409;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct LinuxGpioHandleRequest {
+    pub lineoffsets: [u32; 64],
+    pub flags: u32,
+    pub default_values: [u8; 64],
+    pub consumer_label: [u8; 32],
+    pub lines: u32,
+    pub fd: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct LinuxGpioHandleData {
+    pub values: [u8; 64],
+}
+
+const _: () = assert!(std::mem::size_of::<LinuxGpioHandleRequest>() == 364);
+const _: () = assert!(std::mem::size_of::<LinuxGpioHandleData>() == 64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtxGpioActiveLevel {
+    High,
+    Low,
+}
+
+impl AtxGpioActiveLevel {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "high" => Some(Self::High),
+            "low" => Some(Self::Low),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Low => "low",
+        }
     }
 }
 
-pub fn has_atx_gpio_config(cfg: &KvmConfig) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AtxGpioSpec {
+    Sysfs(PathBuf),
+    Chardev {
+        device: PathBuf,
+        line: u32,
+        active_level: AtxGpioActiveLevel,
+    },
+}
+
+/// Strictly validates `/dev/gpiochip<digits>` device paths (no traversal, suffixes, or whitespace).
+pub(crate) fn is_valid_gpiochip_device_path(raw: &str) -> bool {
+    const DEV_PREFIX: &str = "/dev/gpiochip";
+    let Some(suffix) = raw.strip_prefix(DEV_PREFIX) else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn gpiohandle_request_flags(output: bool, active_level: AtxGpioActiveLevel) -> u32 {
+    let mut flags = if output {
+        GPIOHANDLE_REQUEST_OUTPUT
+    } else {
+        GPIOHANDLE_REQUEST_INPUT
+    };
+    if active_level == AtxGpioActiveLevel::Low {
+        flags |= GPIOHANDLE_REQUEST_ACTIVE_LOW;
+    }
+    flags
+}
+
+/// Parses an ATX GPIO spec:
+/// - `gpiochip:/dev/gpiochip<N>:<pin>[:<low|high>]` (defaults to `high` when level omitted)
+/// - legacy sysfs GPIO value file path (e.g. `/sys/class/gpio/gpio7/value`)
+pub(crate) fn parse_atx_gpio_spec(raw: &str) -> Result<AtxGpioSpec, KvmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            "ATX GPIO spec must not be empty",
+        ));
+    }
+    let Some(rest) = trimmed.strip_prefix(GPIOCHIP_PREFIX) else {
+        return Ok(AtxGpioSpec::Sysfs(PathBuf::from(trimmed)));
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            "Invalid gpiochip spec format (expected gpiochip:/dev/gpiochip<N>:<pin>[:<low|high>])",
+        ));
+    }
+    let device = parts[0];
+    if !is_valid_gpiochip_device_path(device) {
+        return Err(KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            format!("Invalid gpiochip device path: {device}"),
+        ));
+    }
+    let pin_str = parts[1];
+    if pin_str.is_empty() || !pin_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            format!("Invalid gpiochip line number: {pin_str}"),
+        ));
+    }
+    let line: u32 = pin_str.parse().map_err(|_| {
+        KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            format!("GPIO line number out of range: {pin_str}"),
+        )
+    })?;
+    let active_level = if let Some(lvl_raw) = parts.get(2) {
+        AtxGpioActiveLevel::parse(lvl_raw).ok_or_else(|| {
+            KvmError::new(
+                KVM_ERROR_ATX_UNAVAILABLE,
+                format!("Invalid GPIO active_level '{lvl_raw}' (expected low or high)"),
+            )
+        })?
+    } else {
+        AtxGpioActiveLevel::High
+    };
+    Ok(AtxGpioSpec::Chardev {
+        device: PathBuf::from(device),
+        line,
+        active_level,
+    })
+}
+
+fn atx_gpio_spec_exists_with<F>(raw: &str, mut path_exists: F) -> bool
+where
+    F: FnMut(&Path) -> bool,
+{
+    match parse_atx_gpio_spec(raw) {
+        Ok(AtxGpioSpec::Sysfs(p)) => path_exists(&p),
+        Ok(AtxGpioSpec::Chardev { device, .. }) => path_exists(&device),
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct GpioLineGuard {
+    fd: i32,
+    asserted: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl GpioLineGuard {
+    fn set_value(&mut self, active: bool) -> Result<(), std::io::Error> {
+        let mut data = LinuxGpioHandleData { values: [0u8; 64] };
+        data.values[0] = if active { 1 } else { 0 };
+        let rc = unsafe {
+            libc::ioctl(
+                self.fd,
+                GPIOHANDLE_SET_LINE_VALUES_IOCTL as _,
+                &mut data as *mut LinuxGpioHandleData,
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        self.asserted = active;
+        Ok(())
+    }
+
+    fn get_value(&self) -> Result<bool, std::io::Error> {
+        let mut data = LinuxGpioHandleData { values: [0u8; 64] };
+        let rc = unsafe {
+            libc::ioctl(
+                self.fd,
+                GPIOHANDLE_GET_LINE_VALUES_IOCTL as _,
+                &mut data as *mut LinuxGpioHandleData,
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(data.values[0] != 0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GpioLineGuard {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            if self.asserted {
+                let mut data = LinuxGpioHandleData { values: [0u8; 64] };
+                data.values[0] = 0;
+                let _ = unsafe {
+                    libc::ioctl(
+                        self.fd,
+                        GPIOHANDLE_SET_LINE_VALUES_IOCTL as _,
+                        &mut data as *mut LinuxGpioHandleData,
+                    )
+                };
+            }
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_gpiochip_line(
+    device: &Path,
+    line: u32,
+    active_level: AtxGpioActiveLevel,
+    output: bool,
+) -> Result<GpioLineGuard, KvmError> {
+    use std::os::unix::io::IntoRawFd;
+    let chip_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(device)
+        .map_err(|e| {
+            KvmError::new(
+                KVM_ERROR_ATX_UNAVAILABLE,
+                format!("Failed to open GPIO chip {}: {e}", device.display()),
+            )
+        })?;
+    let chip_fd = chip_file.into_raw_fd();
+    let mut req = LinuxGpioHandleRequest {
+        lineoffsets: [0u32; 64],
+        flags: gpiohandle_request_flags(output, active_level),
+        default_values: [0u8; 64],
+        consumer_label: [0u8; 32],
+        lines: 1,
+        fd: -1,
+    };
+    req.lineoffsets[0] = line;
+    let label = b"imcodes-atx";
+    req.consumer_label[..label.len()].copy_from_slice(label);
+    let rc = unsafe {
+        libc::ioctl(
+            chip_fd,
+            GPIO_GET_LINEHANDLE_IOCTL as _,
+            &mut req as *mut LinuxGpioHandleRequest,
+        )
+    };
+    let ioctl_err = if rc < 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        libc::close(chip_fd);
+    }
+    if let Some(e) = ioctl_err {
+        return Err(KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            format!(
+                "GPIO_GET_LINEHANDLE_IOCTL failed for {} line {line}: {e}",
+                device.display()
+            ),
+        ));
+    }
+    if req.fd < 0 {
+        return Err(KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            format!(
+                "GPIO_GET_LINEHANDLE_IOCTL returned invalid fd for {} line {line}",
+                device.display()
+            ),
+        ));
+    }
+    Ok(GpioLineGuard {
+        fd: req.fd,
+        asserted: false,
+    })
+}
+
+fn read_gpio_bool(spec_opt: Option<&str>) -> Option<bool> {
+    let spec = parse_atx_gpio_spec(spec_opt?).ok()?;
+    match spec {
+        AtxGpioSpec::Sysfs(p) => {
+            let raw = read_trimmed_file(&p)?;
+            match raw.to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "high" => Some(true),
+                "0" | "false" | "off" | "low" => Some(false),
+                _ => None,
+            }
+        }
+        AtxGpioSpec::Chardev {
+            device,
+            line,
+            active_level,
+        } => {
+            #[cfg(target_os = "linux")]
+            {
+                let guard = open_gpiochip_line(&device, line, active_level, false).ok()?;
+                guard.get_value().ok()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (device, line, active_level);
+                None
+            }
+        }
+    }
+}
+
+pub(crate) fn has_atx_gpio_config_with<F>(cfg: &KvmConfig, mut path_exists: F) -> bool
+where
+    F: FnMut(&Path) -> bool,
+{
     cfg.atx_power_gpio
         .as_deref()
-        .is_some_and(|p| Path::new(p).exists())
+        .is_some_and(|p| atx_gpio_spec_exists_with(p, &mut path_exists))
         || cfg
             .atx_reset_gpio
             .as_deref()
-            .is_some_and(|p| Path::new(p).exists())
+            .is_some_and(|p| atx_gpio_spec_exists_with(p, &mut path_exists))
 }
 
-async fn pulse_atx_gpio_pin(pin_path: &str, duration: Duration) -> Result<(), KvmError> {
-    let p = PathBuf::from(pin_path);
-    fs::write(&p, b"1").map_err(|e| {
-        KvmError::new(
-            KVM_ERROR_ATX_UNAVAILABLE,
-            format!("Failed to assert ATX GPIO {}: {e}", p.display()),
-        )
-    })?;
-    tokio::time::sleep(duration).await;
-    let _ = fs::write(&p, b"0");
-    Ok(())
+pub fn has_atx_gpio_config(cfg: &KvmConfig) -> bool {
+    has_atx_gpio_config_with(cfg, |p| p.exists())
 }
 
-pub async fn execute_direct_atx_action(cfg: &KvmConfig, action: &str) -> Result<Value, KvmError> {
-    if !has_atx_gpio_config(cfg) {
+async fn pulse_atx_gpio_pin(spec_raw: &str, duration: Duration) -> Result<(), KvmError> {
+    let spec = parse_atx_gpio_spec(spec_raw)?;
+    match spec {
+        AtxGpioSpec::Sysfs(p) => {
+            fs::write(&p, b"1").map_err(|e| {
+                KvmError::new(
+                    KVM_ERROR_ATX_UNAVAILABLE,
+                    format!("Failed to assert ATX GPIO {}: {e}", p.display()),
+                )
+            })?;
+            tokio::time::sleep(duration).await;
+            let _ = fs::write(&p, b"0");
+            Ok(())
+        }
+        AtxGpioSpec::Chardev {
+            device,
+            line,
+            active_level,
+        } => {
+            #[cfg(target_os = "linux")]
+            {
+                let mut guard = open_gpiochip_line(&device, line, active_level, true)?;
+                guard.set_value(true).map_err(|e| {
+                    KvmError::new(
+                        KVM_ERROR_ATX_UNAVAILABLE,
+                        format!(
+                            "Failed to assert GPIO {} line {line}: {e}",
+                            device.display()
+                        ),
+                    )
+                })?;
+                tokio::time::sleep(duration).await;
+                let _ = guard.set_value(false);
+                // Drop releases the line (and guarantees inactive level even if cancelled during sleep).
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (device, line, active_level, duration);
+                Err(KvmError::new(
+                    KVM_ERROR_ATX_UNAVAILABLE,
+                    "Linux gpiochip ATX control is only supported on Linux",
+                ))
+            }
+        }
+    }
+}
+
+pub(crate) async fn execute_direct_atx_action_with<FExists, FRead, FPulse, Fut>(
+    cfg: &KvmConfig,
+    action: &str,
+    mut path_exists: FExists,
+    mut read_bool: FRead,
+    mut pulse_pin: FPulse,
+) -> Result<Value, KvmError>
+where
+    FExists: FnMut(&Path) -> bool,
+    FRead: FnMut(Option<&str>) -> Option<bool>,
+    FPulse: FnMut(String, Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<(), KvmError>>,
+{
+    if !has_atx_gpio_config_with(cfg, &mut path_exists) {
         return Err(KvmError::new(
             KVM_ERROR_ATX_UNAVAILABLE,
             "ATX GPIO pins are not configured",
@@ -1479,22 +1839,34 @@ pub async fn execute_direct_atx_action(cfg: &KvmConfig, action: &str) -> Result<
     match action {
         KVM_ATX_ACTION_STATUS => {}
         KVM_ATX_ACTION_POWER => {
-            let p = cfg.atx_power_gpio.as_deref().ok_or_else(|| {
-                KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX power GPIO not configured")
-            })?;
-            pulse_atx_gpio_pin(p, Duration::from_millis(ATX_PULSE_SHORT_MS)).await?;
+            let p = cfg
+                .atx_power_gpio
+                .as_deref()
+                .filter(|s| atx_gpio_spec_exists_with(s, &mut path_exists))
+                .ok_or_else(|| {
+                    KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX power GPIO not configured")
+                })?;
+            pulse_pin(p.to_string(), Duration::from_millis(ATX_PULSE_SHORT_MS)).await?;
         }
         KVM_ATX_ACTION_POWER_LONG => {
-            let p = cfg.atx_power_gpio.as_deref().ok_or_else(|| {
-                KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX power GPIO not configured")
-            })?;
-            pulse_atx_gpio_pin(p, Duration::from_millis(ATX_PULSE_LONG_MS)).await?;
+            let p = cfg
+                .atx_power_gpio
+                .as_deref()
+                .filter(|s| atx_gpio_spec_exists_with(s, &mut path_exists))
+                .ok_or_else(|| {
+                    KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX power GPIO not configured")
+                })?;
+            pulse_pin(p.to_string(), Duration::from_millis(ATX_PULSE_LONG_MS)).await?;
         }
         KVM_ATX_ACTION_RESET => {
-            let p = cfg.atx_reset_gpio.as_deref().ok_or_else(|| {
-                KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX reset GPIO not configured")
-            })?;
-            pulse_atx_gpio_pin(p, Duration::from_millis(ATX_PULSE_SHORT_MS)).await?;
+            let p = cfg
+                .atx_reset_gpio
+                .as_deref()
+                .filter(|s| atx_gpio_spec_exists_with(s, &mut path_exists))
+                .ok_or_else(|| {
+                    KvmError::new(KVM_ERROR_ATX_UNAVAILABLE, "ATX reset GPIO not configured")
+                })?;
+            pulse_pin(p.to_string(), Duration::from_millis(ATX_PULSE_SHORT_MS)).await?;
         }
         other => {
             return Err(KvmError::new(
@@ -1503,8 +1875,8 @@ pub async fn execute_direct_atx_action(cfg: &KvmConfig, action: &str) -> Result<
             ));
         }
     }
-    let power_led = read_gpio_bool(cfg.atx_power_led.as_deref());
-    let hdd_led = read_gpio_bool(cfg.atx_hdd_led.as_deref());
+    let power_led = read_bool(cfg.atx_power_led.as_deref());
+    let hdd_led = read_bool(cfg.atx_hdd_led.as_deref());
     Ok(json!({
         "enabled": true,
         "leds": {
@@ -1512,6 +1884,17 @@ pub async fn execute_direct_atx_action(cfg: &KvmConfig, action: &str) -> Result<
             "hdd": hdd_led,
         }
     }))
+}
+
+pub async fn execute_direct_atx_action(cfg: &KvmConfig, action: &str) -> Result<Value, KvmError> {
+    execute_direct_atx_action_with(
+        cfg,
+        action,
+        |p| p.exists(),
+        read_gpio_bool,
+        |spec, dur| async move { pulse_atx_gpio_pin(&spec, dur).await },
+    )
+    .await
 }
 
 // ============================================================================

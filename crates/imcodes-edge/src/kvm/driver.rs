@@ -1,7 +1,9 @@
 use super::jetkvm_driver::JetKvmDriver;
 use super::kvmd_driver::KvmdCompatDriver;
 use super::nanokvm_driver::NanoKvmDriver;
-use super::v4l2_hid_driver::{AutoKvmDriver, V4l2HidDriver};
+use super::v4l2_hid_driver::{
+    is_valid_gpiochip_device_path, AtxGpioActiveLevel, AutoKvmDriver, V4l2HidDriver,
+};
 use super::{
     truncate_utf16_units, KvmError, KVM_BACKEND_AUTO, KVM_BACKEND_BLIKVM, KVM_BACKEND_CUSTOM,
     KVM_BACKEND_JETKVM, KVM_BACKEND_KVMD, KVM_BACKEND_NANOKVM, KVM_BACKEND_ONEKVM,
@@ -27,6 +29,189 @@ use url::Url;
 
 pub const AIKVM_CONFIG_FILENAME: &str = "aikvm.json";
 pub const LEGACY_ONEKVM_CONFIG_FILENAME: &str = "onekvm.json";
+pub const DEFAULT_ONEKVM_DB_PATH: &str = "/etc/one-kvm/one-kvm.db";
+const ONEKVM_ATX_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+const ONEKVM_ATX_MAX_JSON_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OneKvmAtxGpioConfig {
+    pub power: Option<String>,
+    pub reset: Option<String>,
+    pub power_led: Option<String>,
+    pub hdd_led: Option<String>,
+}
+
+fn parse_onekvm_pin_spec(entry: Option<&Value>) -> Option<String> {
+    let obj = entry?.as_object()?;
+    if obj.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let device = obj.get("device").and_then(|v| v.as_str())?.trim();
+    if !is_valid_gpiochip_device_path(device) {
+        return None;
+    }
+    let pin = obj.get("pin").and_then(|v| v.as_u64())?;
+    let pin_u32 = u32::try_from(pin).ok()?;
+    let active_level = match obj.get("active_level").and_then(|v| v.as_str()) {
+        Some(raw) => AtxGpioActiveLevel::parse(raw)?,
+        None => AtxGpioActiveLevel::High,
+    };
+    Some(format!("gpiochip:{device}:{pin_u32}:{}", active_level.as_str()))
+}
+
+/// Parses strictly the `atx` JSON object (or `{ "atx": { ... } }` wrapper) from One-KVM config.
+/// Ignores all unrelated/secret fields.
+pub(crate) fn parse_onekvm_atx_config_json(raw_json: &str) -> Option<OneKvmAtxGpioConfig> {
+    if raw_json.len() > ONEKVM_ATX_MAX_JSON_BYTES {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(raw_json).ok()?;
+    let atx_obj = parsed
+        .get("atx")
+        .and_then(|v| v.as_object())
+        .or_else(|| parsed.as_object())?;
+    if atx_obj.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let driver = atx_obj
+        .get("driver")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())?;
+    if driver != "gpio" {
+        return None;
+    }
+    let cfg = OneKvmAtxGpioConfig {
+        power: parse_onekvm_pin_spec(atx_obj.get("power")),
+        reset: parse_onekvm_pin_spec(atx_obj.get("reset")),
+        power_led: parse_onekvm_pin_spec(atx_obj.get("led")),
+        hdd_led: parse_onekvm_pin_spec(atx_obj.get("hdd")),
+    };
+    if cfg.power.is_none() && cfg.reset.is_none() {
+        return None;
+    }
+    Some(cfg)
+}
+
+fn default_onekvm_db_candidates() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = read_first_env(&["ONE_KVM_DATA_DIR"]) {
+        paths.push(std::path::PathBuf::from(dir).join("one-kvm.db"));
+    }
+    paths.push(std::path::PathBuf::from(DEFAULT_ONEKVM_DB_PATH));
+    paths
+}
+
+fn run_command_bounded_stdout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::io::Read;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > max_bytes {
+                        return None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => return None,
+            }
+        }
+        String::from_utf8(buf).ok()
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    reader_handle.join().ok().flatten()
+}
+
+/// Read-only lookup of strictly the `atx` config object from a One-KVM SQLite database.
+/// Never reads or prints auth, user, token, or unrelated config fields.
+pub(crate) fn read_onekvm_atx_config_from_db(db_path: &Path) -> Option<OneKvmAtxGpioConfig> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let db_arg = db_path.to_str()?;
+    // Python stdlib sqlite3 with strict `mode=ro` URI, DB path passed exclusively via argv.
+    const PY_QUERY_ATX: &str = r#"
+import json, sqlite3, sys, urllib.parse
+uri = "file:" + urllib.parse.quote(sys.argv[1], safe="/") + "?mode=ro"
+conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+try:
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(config)").fetchall()]
+    colset = set(cols)
+    atx = None
+    if "key" in colset and "value" in colset:
+        row = conn.execute("SELECT value FROM config WHERE key = 'atx' LIMIT 1").fetchone()
+        if row and row[0]:
+            atx = json.loads(row[0])
+    elif "name" in colset and "value" in colset:
+        row = conn.execute("SELECT value FROM config WHERE name = 'atx' LIMIT 1").fetchone()
+        if row and row[0]:
+            atx = json.loads(row[0])
+    elif "atx" in colset:
+        row = conn.execute("SELECT atx FROM config LIMIT 1").fetchone()
+        if row and row[0]:
+            atx = json.loads(row[0])
+    else:
+        for candidate in ("data", "config", "value"):
+            if candidate in colset:
+                row = conn.execute(f"SELECT {candidate} FROM config LIMIT 1").fetchone()
+                if row and row[0]:
+                    parsed = json.loads(row[0])
+                    if isinstance(parsed, dict) and isinstance(parsed.get("atx"), dict):
+                        atx = parsed["atx"]
+                        break
+    if isinstance(atx, dict):
+        sys.stdout.write(json.dumps(atx))
+finally:
+    conn.close()
+"#;
+    let mut py_cmd = std::process::Command::new("python3");
+    py_cmd.args(["-c", PY_QUERY_ATX, db_arg]);
+    if let Some(raw) = run_command_bounded_stdout(py_cmd, ONEKVM_ATX_QUERY_TIMEOUT, ONEKVM_ATX_MAX_JSON_BYTES) {
+        if let Some(cfg) = parse_onekvm_atx_config_json(&raw) {
+            return Some(cfg);
+        }
+    }
+    let mut sql_cmd = std::process::Command::new("sqlite3");
+    sql_cmd.args([
+        "-readonly",
+        db_arg,
+        "SELECT value FROM config WHERE key = 'atx' LIMIT 1;",
+    ]);
+    let raw = run_command_bounded_stdout(sql_cmd, ONEKVM_ATX_QUERY_TIMEOUT, ONEKVM_ATX_MAX_JSON_BYTES)?;
+    parse_onekvm_atx_config_json(raw.trim())
+}
 
 #[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -182,6 +367,18 @@ impl KvmConfig {
     /// `<state_dir>/onekvm.json`), then overlays `IMCODES_KVM_*` env vars (falling
     /// back to `IMCODES_ONEKVM_*`).
     pub fn load(state_dir: Option<&Path>) -> Self {
+        let candidates = if cfg!(target_os = "linux") {
+            default_onekvm_db_candidates()
+        } else {
+            Vec::new()
+        };
+        Self::load_with_onekvm_db_paths(state_dir, &candidates)
+    }
+
+    pub(crate) fn load_with_onekvm_db_paths(
+        state_dir: Option<&Path>,
+        onekvm_db_paths: &[std::path::PathBuf],
+    ) -> Self {
         let mut cfg = Self::default();
         if let Some(dir) = state_dir {
             let raw_opt = std::fs::read_to_string(dir.join(AIKVM_CONFIG_FILENAME))
@@ -384,6 +581,22 @@ impl KvmConfig {
         }
         if let Some(p) = read_first_env(&["IMCODES_KVM_ATX_HDD_LED"]) {
             cfg.atx_hdd_led = Some(p);
+        }
+        // Only auto-discover One-KVM ATX GPIO when ALL explicit atx_* fields are unset.
+        if cfg.atx_power_gpio.is_none()
+            && cfg.atx_reset_gpio.is_none()
+            && cfg.atx_power_led.is_none()
+            && cfg.atx_hdd_led.is_none()
+        {
+            for db_path in onekvm_db_paths {
+                if let Some(discovered) = read_onekvm_atx_config_from_db(db_path) {
+                    cfg.atx_power_gpio = discovered.power;
+                    cfg.atx_reset_gpio = discovered.reset;
+                    cfg.atx_power_led = discovered.power_led;
+                    cfg.atx_hdd_led = discovered.hdd_led;
+                    break;
+                }
+            }
         }
         cfg
     }
