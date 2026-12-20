@@ -31,6 +31,7 @@ import {
   APNS_PUSH_TYPE_LIVE_ACTIVITY,
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+  PUSH_DATA_TYPE_ASK_QUESTION,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
@@ -1277,7 +1278,7 @@ export async function dispatchPush(
   if (!wantsTokenMobile && !wantsStreamMobile && !wantsLiveActivity) return;
 
   let effectivePayload = payload;
-  if (payload.data?.type === 'ask.question') {
+  if (payload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION) {
     const nextData: Record<string, string> = { ...payload.data, userId: payload.userId };
     const serverOrigin = nextData.serverOrigin || normalizeOriginUrl(env.SERVER_URL) || '';
     if (serverOrigin) {
@@ -1304,6 +1305,8 @@ export async function dispatchPush(
     effectivePayload = { ...payload, data: nextData };
   }
 
+  const isAskQuestion = effectivePayload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION;
+  const hasIosTokenPush = wantsTokenMobile && matchingTokens.some((t) => t.platform === PUSH_PLATFORM_IOS);
   let suppressIosTokenPush = false;
   if (wantsLiveActivity) {
     const tokenNotificationTypeLists = [effectiveGlobalTypes];
@@ -1312,7 +1315,13 @@ export async function dispatchPush(
       tokenNotificationTypeLists,
       effectivePayload,
     );
-    const laAttachAlert = alertAllowed && Boolean(effectivePayload.title?.trim());
+    // ActivityKit Live Activity pushes (`apns-push-type: liveactivity`) cannot carry
+    // `aps.category = IMCODES_ASK_QUESTION*` or invoke Notification Content Extension /
+    // Watch interactive actions. When regular iOS APNs token(s) will be dispatched for an
+    // `ask.question`, keep Live Activity updated silently (`attachAlert: false`) and never
+    // suppress the interactive iOS APNs push (whether locked/background or foreground).
+    const keepInteractiveIosPush = isAskQuestion && hasIosTokenPush;
+    const laAttachAlert = alertAllowed && Boolean(effectivePayload.title?.trim()) && !keepInteractiveIosPush;
     const laResult = await dispatchLiveActivityForPushEvent(
       db,
       env,
@@ -1336,9 +1345,10 @@ export async function dispatchPush(
     // Synthetic ActivityKit `start` alerts sent when attachAlert=false do not deliver the
     // original event alert, so regular iOS APNs fallback must only be suppressed when an
     // attention alert was actually requested and delivered (unless foreground mobile needs
-    // the full APNs payload + categoryIdentifier for the Dynamic Island HUD).
+    // the full APNs payload + categoryIdentifier, or `ask.question` needs interactive APNs).
     suppressIosTokenPush =
       !mandatory
+      && !keepInteractiveIosPush
       && laAttachAlert
       && laResult?.alertDelivered === true
       && !payload.preserveIosTokenPushOnMobileForeground;
@@ -1559,7 +1569,7 @@ function fitStringFieldToApnsBudget(
 export function buildApnsPayload(payload: PushPayload): Record<string, unknown> {
   const isAskQuestion =
     payload.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
-    || payload.data?.type === 'ask.question';
+    || payload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION;
   const isTimeSensitive = isAskQuestion || isMandatorySecurityPush(payload);
   const rawData: Record<string, string> = { ...(payload.data ?? {}) };
   const hasToolUseId = typeof rawData.toolUseId === 'string' && rawData.toolUseId.trim().length > 0;

@@ -5,12 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import {
   APNS_CATEGORY_ASK_QUESTION,
+  APNS_CATEGORY_ASK_QUESTION_REPLY,
   APNS_MAX_PAYLOAD_BYTES,
   APNS_PUSH_TYPE_LIVE_ACTIVITY,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
   LIVE_ACTIVITY_ATTRIBUTES_TYPE,
   LIVE_ACTIVITY_END_DISMISSAL_SECONDS,
+  PUSH_DATA_TYPE_ASK_QUESTION,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
@@ -3031,8 +3033,8 @@ describe('Live Activity remote push & registration', () => {
         serverId: 'srv-1',
         title: 'Mac Studio · Brain',
         body: 'Confirm deploy?',
-        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
-        data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'ask.question' },
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
       }, env);
 
       expect(http2Calls).toHaveLength(1);
@@ -3094,8 +3096,8 @@ describe('Live Activity remote push & registration', () => {
         serverId: 'srv-1',
         title: 'Mac Studio · Brain',
         body: 'Need approval',
-        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
-        data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'ask.question' },
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
       }, env);
 
       expect(http2Calls).toHaveLength(2); // ONLY LA APNs call, NO regular iOS APNs call
@@ -3183,6 +3185,7 @@ describe('Live Activity remote push & registration', () => {
 
       expect(http2Calls).toHaveLength(5);
       expect(http2Calls[3]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[3]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
       expect(http2Calls[4]!.headers[':path']).toBe(`/3/device/${iosToken4}`);
       expect(http2Calls[4]!.headers['apns-push-type']).toBe('alert');
 
@@ -3308,8 +3311,8 @@ describe('Live Activity remote push & registration', () => {
         serverId: 'srv-1',
         title: 'Mac Studio · Brain',
         body: 'Start with attention alert',
-        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
-        data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'ask.question' },
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
       }, env);
 
       expect(http2Calls).toHaveLength(10);
@@ -5764,7 +5767,7 @@ describe('Live Activity remote push & registration', () => {
     expect('extraBlob' in fallbackPush).toBe(false);
   });
 
-  it('respects preserveIosTokenPushOnMobileForeground in dispatchPush when Live Activity delivers an alert', async () => {
+  it('keeps interactive ask.question APNs intact regardless of preserveIosTokenPushOnMobileForeground while keeping non-ask.question suppression', async () => {
     const env = {
       DB: mockDb as unknown as Database,
       APNS_TEAM_ID: 'TEAM123456',
@@ -5775,16 +5778,20 @@ describe('Live Activity remote push & registration', () => {
     } as any;
 
     const http2Calls = makeFakeHttp2Client([
-      { status: 200 }, // 1a. LA update w/ alert (preserve=true)
-      { status: 200 }, // 1b. Regular iOS APNs kept (preserve=true)
-      { status: 200 }, // 2.  LA update w/ alert (preserve=false -> regular iOS suppressed)
+      { status: 200 }, // 1a. LA silent update (ask.question, preserve=true)
+      { status: 200 }, // 1b. Regular iOS interactive APNs (ask.question, preserve=true)
+      { status: 200 }, // 2a. LA silent update (ask.question, preserve=false)
+      { status: 200 }, // 2b. Regular iOS interactive APNs (ask.question, preserve=false)
+      { status: 200 }, // 3.  LA update w/ alert (task_complete, preserve=false -> regular iOS suppressed)
+      { status: 200 }, // 4a. LA update w/ alert (task_complete, preserve=true)
+      { status: 200 }, // 4b. Regular iOS APNs preserved (task_complete, preserve=true)
     ]);
 
     const { globalTaskHub } = await import('../src/services/global-task-hub.js');
     const desktopSpy = vi.spyOn(globalTaskHub, 'notifyPushNotification').mockResolvedValue(undefined);
 
     try {
-      // 1. preserveIosTokenPushOnMobileForeground: true -> keeps regular iOS sendApns alongside LA alert
+      // 1. ask.question with preserveIosTokenPushOnMobileForeground: true -> silent LA update + interactive iOS APNs
       mockDb.query
         .mockResolvedValueOnce([{
           user_status: 'active',
@@ -5817,7 +5824,7 @@ describe('Live Activity remote push & registration', () => {
         data: {
           serverId: 'srv-1',
           session: 'deck_proj_brain',
-          type: 'ask.question',
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
           interactive: '1',
           toolUseId: 'toolu_fg_1',
           recommendedAnswer: 'Yes',
@@ -5827,11 +5834,16 @@ describe('Live Activity remote push & registration', () => {
 
       expect(http2Calls).toHaveLength(2);
       expect(http2Calls[0]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[0]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
       expect(http2Calls[1]!.headers['apns-push-type']).toBe('alert');
       expect((http2Calls[1]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
+      expect((http2Calls[1]!.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+      expect((http2Calls[1]!.body.aps as Record<string, unknown>)['mutable-content']).toBe(1);
+      expect(http2Calls[1]!.body.recommendedAnswer).toBe('Yes');
+      expect(typeof http2Calls[1]!.body.replyAuth).toBe('string');
       expect(desktopSpy).not.toHaveBeenCalled();
 
-      // 2. preserveIosTokenPushOnMobileForeground: false -> suppresses regular iOS sendApns when LA alert delivers
+      // 2. ask.question with preserveIosTokenPushOnMobileForeground: false (locked/background) -> silent LA update + interactive iOS APNs STILL sent
       mockDb.query
         .mockResolvedValueOnce([{
           user_status: 'active',
@@ -5850,26 +5862,425 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }]);
+        }])
+        .mockResolvedValueOnce([{ badge_count: 2 }]);
 
       await dispatchPush({
-        userId: 'user-bg-suppress',
+        userId: 'user-bg-ask-preserved',
         serverId: 'srv-1',
         title: 'Mac Studio · Brain',
-        body: 'Approve deploy?',
+        body: 'Approve deploy?\n推荐: Yes',
         type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
         preserveIosTokenPushOnMobileForeground: false,
         data: {
           serverId: 'srv-1',
           session: 'deck_proj_brain',
-          type: 'ask.question',
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          interactive: '1',
+          toolUseId: 'toolu_bg_1',
+          recommendedAnswer: 'Yes',
+          recommendedLabel: 'Yes',
         },
       }, env);
 
-      expect(http2Calls).toHaveLength(3);
+      expect(http2Calls).toHaveLength(4);
       expect(http2Calls[2]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[2]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(http2Calls[3]!.headers['apns-push-type']).toBe('alert');
+      expect((http2Calls[3]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
+      expect((http2Calls[3]!.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+      expect((http2Calls[3]!.body.aps as Record<string, unknown>)['mutable-content']).toBe(1);
+      expect(http2Calls[3]!.body.recommendedAnswer).toBe('Yes');
+      expect(typeof http2Calls[3]!.body.replyAuth).toBe('string');
+
+      // 3. Non-ask.question (task_complete) with preserveIosTokenPushOnMobileForeground: false -> still suppresses duplicate regular iOS APNs
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: 'b'.repeat(64),
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }]);
+
+      await dispatchPush({
+        userId: 'user-bg-task-suppress',
+        serverId: 'srv-1',
+        title: 'Mac Studio · Brain',
+        body: 'Task complete',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        preserveIosTokenPushOnMobileForeground: false,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: 'session.idle',
+        },
+      }, env);
+
+      expect(http2Calls).toHaveLength(5);
+      expect(http2Calls[4]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[4]!.body.aps as Record<string, unknown>).alert).toEqual({
+        title: 'Mac Studio · Brain',
+        body: 'Task complete',
+        sound: 'default',
+      });
+
+      // 4. Non-ask.question (task_complete) with preserveIosTokenPushOnMobileForeground: true -> keeps regular iOS APNs alongside LA alert
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: 'c'.repeat(64),
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }])
+        .mockResolvedValueOnce([{ badge_count: 3 }]);
+
+      await dispatchPush({
+        userId: 'user-fg-task-preserve',
+        serverId: 'srv-1',
+        title: 'Mac Studio · Brain',
+        body: 'Task complete',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        preserveIosTokenPushOnMobileForeground: true,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: 'session.idle',
+        },
+      }, env);
+
+      expect(http2Calls).toHaveLength(7);
+      expect(http2Calls[5]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[5]!.body.aps as Record<string, unknown>).alert).toEqual({
+        title: 'Mac Studio · Brain',
+        body: 'Task complete',
+        sound: 'default',
+      });
+      expect(http2Calls[6]!.headers['apns-push-type']).toBe('alert');
     } finally {
       desktopSpy.mockRestore();
+    }
+  });
+
+  it('delivers lock-screen interactive ask.question via relayPush->/api/push/relay, reply-only category, push_to_start, and LA-only alert fallback', async () => {
+    const apnsKey = generateTestApnsKey();
+    const centralEnv = {
+      DB: mockDb as unknown as Database,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: apnsKey,
+      APNS_BUNDLE_ID: 'com.im.codes',
+      JWT_SIGNING_KEY: 'test-jwt-secret-key',
+      SERVER_URL: 'https://app.im.codes',
+    } as any;
+    const selfHostedEnv = {
+      DB: mockDb as unknown as Database,
+      JWT_SIGNING_KEY: 'self-hosted-jwt-secret-key',
+      SERVER_URL: 'https://self.example.com',
+      PUSH_RELAY_URL: 'https://relay.example.com',
+    } as any;
+
+    const relayedBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://relay.example.com/api/push/relay') {
+        relayedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ access_token: 'fcm-tok', expires_in: 3600 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const http2Calls = makeFakeHttp2Client([
+      { status: 200 }, // 1. Central /api/push/relay -> sendApns for relayed ask.question
+      { status: 200 }, // 2a. Reply-only ask.question: silent LA update
+      { status: 200 }, // 2b. Reply-only ask.question: regular iOS APNs (IMCODES_ASK_QUESTION_REPLY)
+      { status: 200 }, // 3a. push_to_start + iOS token: LA start w/ synthetic alert
+      { status: 200 }, // 3b. push_to_start + iOS token: regular iOS APNs (IMCODES_ASK_QUESTION)
+      { status: 200 }, // 4. LA-only user (0 regular iOS tokens): LA update w/ alert
+      { status: 200 }, // 5. Android-only token + LA token: LA update w/ alert
+    ]);
+
+    const { globalTaskHub } = await import('../src/services/global-task-hub.js');
+    const desktopSpy = vi.spyOn(globalTaskHub, 'notifyPushNotification').mockResolvedValue(undefined);
+    const { pushRoutes } = await import('../src/routes/push.js');
+    const relayApp = new Hono<{ Bindings: any }>();
+    relayApp.route('/api/push', pushRoutes);
+
+    try {
+      // 1. Self-hosted relayPush -> POST /api/push/relay -> central sendApns for locked ask.question
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: 'd'.repeat(64),
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'zh-CN',
+        }])
+        .mockResolvedValueOnce([{ badge_count: 5 }]);
+
+      await dispatchPush({
+        userId: 'user-relay-lock',
+        serverId: 'srv-1',
+        title: 'Home · Brain',
+        body: '确认重启?\n推荐: 重启',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          interactive: '1',
+          toolUseId: 'toolu_relay_1',
+          recommendedAnswer: 'restart',
+          recommendedLabel: '重启',
+        },
+      }, selfHostedEnv);
+
+      expect(relayedBodies).toHaveLength(2);
+      const laRelay = relayedBodies.find((b) => b.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY)!;
+      const apnsRelay = relayedBodies.find((b) => b.platform === PUSH_PLATFORM_IOS)!;
+      expect(((laRelay.liveActivityPayload as Record<string, unknown>).aps as Record<string, unknown>).alert).toBeUndefined();
+      expect((apnsRelay.data as Record<string, string>).recommendedAnswer).toBe('restart');
+      expect((apnsRelay.data as Record<string, string>).serverOrigin).toBe('https://self.example.com');
+      expect(typeof (apnsRelay.data as Record<string, string>).replyAuth).toBe('string');
+
+      const relayRes = await relayApp.request('/api/push/relay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(apnsRelay),
+      }, centralEnv);
+      expect(relayRes.status).toBe(200);
+      expect(http2Calls).toHaveLength(1);
+      expect(http2Calls[0]!.headers['apns-push-type']).toBe('alert');
+      expect((http2Calls[0]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
+      expect((http2Calls[0]!.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+      expect((http2Calls[0]!.body.aps as Record<string, unknown>)['mutable-content']).toBe(1);
+      expect(http2Calls[0]!.body.recommendedAnswer).toBe('restart');
+      expect(http2Calls[0]!.body.replyAuth).toBe((apnsRelay.data as Record<string, string>).replyAuth);
+
+      // 2. Reply-only ask.question (no recommendedAnswer) when locked with LA update token
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: 'e'.repeat(64),
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }])
+        .mockResolvedValueOnce([{ badge_count: 6 }]);
+
+      await dispatchPush({
+        userId: 'user-reply-only-lock',
+        serverId: 'srv-1',
+        title: 'Mac Studio · Brain',
+        body: 'Which branch?',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          interactive: '1',
+          toolUseId: 'toolu_reply_1',
+        },
+      }, centralEnv);
+
+      expect(http2Calls).toHaveLength(3);
+      expect(http2Calls[1]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[1]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(http2Calls[2]!.headers['apns-push-type']).toBe('alert');
+      expect((http2Calls[2]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION_REPLY);
+      expect((http2Calls[2]!.body.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+      expect(typeof http2Calls[2]!.body.replyAuth).toBe('string');
+
+      // 3. push_to_start-only LA token + regular iOS token on locked ask.question -> LA start sends synthetic alert AND interactive iOS APNs STILL fires
+      listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+        tasks: [],
+        brains: [{ serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_proj_brain', projectName: 'App', label: 'Brain', state: 'running', agentType: 'claude-code-sdk' }],
+        servers: [{ id: 'srv-1', name: 'Mac Studio', online: true }],
+        stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+        ts: Date.now(),
+      });
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: 'f'.repeat(64),
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_160,
+          token_kind: 'push_to_start',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }])
+        .mockResolvedValueOnce([{ badge_count: 7 }]);
+
+      await dispatchPush({
+        userId: 'user-pts-ask-lock',
+        serverId: 'srv-1',
+        title: 'Mac Studio · Brain',
+        body: 'Deploy now?\n推荐: Yes',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          interactive: '1',
+          toolUseId: 'toolu_pts_1',
+          recommendedAnswer: 'Yes',
+          recommendedLabel: 'Yes',
+        },
+      }, centralEnv);
+
+      expect(http2Calls).toHaveLength(5);
+      expect(http2Calls[3]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[3]!.body.aps as { event?: string; alert?: { body?: string } }).event).toBe('start');
+      expect((http2Calls[3]!.body.aps as { alert?: { body?: string } }).alert?.body).not.toBe('Deploy now?\n推荐: Yes');
+      expect(http2Calls[4]!.headers['apns-push-type']).toBe('alert');
+      expect((http2Calls[4]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
+
+      // 4. Live-Activity-only user (0 regular iOS tokens) still gets aps.alert on ask.question
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: null,
+          platform: null,
+          notification_types: null,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }]);
+
+      await dispatchPush({
+        userId: 'user-la-only-ask',
+        serverId: 'srv-1',
+        title: 'Mac Studio · Brain',
+        body: 'Confirm?',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          toolUseId: 'toolu_la_only_1',
+        },
+      }, centralEnv);
+
+      expect(http2Calls).toHaveLength(6);
+      expect(http2Calls[5]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[5]!.body.aps as Record<string, unknown>).alert).toEqual({
+        title: 'Mac Studio · Brain',
+        body: 'Confirm?',
+        sound: 'default',
+      });
+
+      // 5. Android-only token + iOS LA token -> hasIosTokenPush=false so iOS LA STILL receives aps.alert
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: 'android-only-jpush-token',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }])
+        .mockResolvedValueOnce([{ badge_count: 8 }]);
+
+      await dispatchPush({
+        userId: 'user-android-plus-la',
+        serverId: 'srv-1',
+        title: 'Mac Studio · Brain',
+        body: 'Confirm android+la?',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: PUSH_DATA_TYPE_ASK_QUESTION,
+          toolUseId: 'toolu_and_la_1',
+        },
+      }, centralEnv);
+
+      expect(http2Calls).toHaveLength(7);
+      expect(http2Calls[6]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[6]!.body.aps as Record<string, unknown>).alert).toEqual({
+        title: 'Mac Studio · Brain',
+        body: 'Confirm android+la?',
+        sound: 'default',
+      });
+    } finally {
+      desktopSpy.mockRestore();
+      fetchSpy.mockRestore();
     }
   });
 
