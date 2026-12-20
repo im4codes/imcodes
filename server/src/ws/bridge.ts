@@ -527,6 +527,7 @@ import {
 } from '../../../shared/local-tcp-tunnel.js';
 import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
+import { mapWithConcurrency } from '../util/concurrency.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
 import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
 import {
@@ -534,6 +535,8 @@ import {
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
   SUBSESSION_SYNC_BATCH_MSG,
 } from '../../../shared/scale-limits.js';
+
+export const SUBSESSION_SYNC_RESOLVE_CONCURRENCY = 4;
 import {
   DEFAULT_SESSION_RESTART_TIMEOUT_MS,
   type AppliedSessionRestartState,
@@ -3924,6 +3927,7 @@ export class WsBridge {
   /** Daemon connection generation the last upgrade command was written to. */
   private daemonUpgradeSentGeneration: number | null = null;
   private lastLoggedAutoUpgradeWait: string | null = null;
+  private lastLoggedPendingPublicationKey: string | null = null;
   private autoUpgradePersistence: Promise<void> = Promise.resolve();
   private controlledNodeWorkerRefreshStatus: ControlledNodeWorkerRefreshStatusMessage | null = null;
   private controlledNodeWorkerRefreshPersistence: Promise<void> = Promise.resolve();
@@ -5517,11 +5521,12 @@ export class WsBridge {
       this.capabilityAuthorizationSigner ? [this.capabilityAuthorizationSigner.key] : [],
     )));
     this.lastCapabilityRevisionSent = record.revision;
-    this.capabilitySyncInitialized = true;
-    this.lastCapabilityHeartbeatRefreshAt = Date.now();
     await this.replayPendingCapabilityBlobUploads(db, socket, expectedGeneration, ownerUserId);
     await this.replayPendingCapabilityAuthorizations(db, socket, expectedGeneration, ownerUserId);
     await this.replayLocalCapabilityManageRequests(db, socket, expectedGeneration, ownerUserId);
+    if (this.daemonWs !== socket || this.daemonGeneration !== expectedGeneration) return;
+    this.capabilitySyncInitialized = true;
+    this.lastCapabilityHeartbeatRefreshAt = Date.now();
   }
 
   private async refreshCapabilitySyncOnHeartbeat(
@@ -8130,6 +8135,8 @@ export class WsBridge {
     }, AUTH_TIMEOUT_MS);
 
     ws.on('message', async (data, isBinary) => {
+      let msgType: string | undefined;
+      try {
       // A replaced socket can still emit already-buffered frames while ws is in
       // CLOSING. Never let those frames borrow the replacement connection's
       // authenticated/shared bridge state.
@@ -8160,6 +8167,7 @@ export class WsBridge {
       } catch {
         return;
       }
+      msgType = typeof msg.type === 'string' ? msg.type : undefined;
 
       // Audit fix (78-server reconnect-storm) — wait for any in-flight
       // auth handshake before evaluating `this.authenticated`. Without
@@ -9600,9 +9608,17 @@ export class WsBridge {
       // body frames). Only capability frames may cross this async DB boundary;
       // unknown capability frames are default-denied rather than broadcast.
       if (typeof msg.type === 'string' && msg.type.startsWith('capability.')) {
+        const capabilityMsgType = msg.type;
         const handled = this.capabilityInbound
           .catch(() => undefined)
-          .then(() => this.handleCapabilityDaemonMessage(msg, db, ws, connectionGeneration));
+          .then(() => this.handleCapabilityDaemonMessage(msg, db, ws, connectionGeneration))
+          .catch((err) => {
+            logger.warn(
+              { err, serverId: this.serverId, msgType: capabilityMsgType },
+              'Capability daemon message handling failed',
+            );
+            return false;
+          });
         this.capabilityInbound = handled;
         await handled;
         return;
@@ -9884,6 +9900,9 @@ export class WsBridge {
             );
           }
         }
+      }
+      } catch (err) {
+        logger.error({ err, serverId: this.serverId, msgType }, 'Unhandled error in daemon WebSocket message handler');
       }
     });
 
@@ -14687,11 +14706,13 @@ export class WsBridge {
             return;
           }
 
-          const resolvedPairs = (await Promise.all(
-            acceptedItems.map(async ({ item, sessionName }) => {
+          const resolvedPairs = (await mapWithConcurrency(
+            acceptedItems,
+            SUBSESSION_SYNC_RESOLVE_CONCURRENCY,
+            async ({ item, sessionName }) => {
               const resolved = await this.resolveSubSessionSyncItem(db, item);
               return resolved ? { item, sessionName, resolved } : null;
-            }),
+            },
           )).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
           for (let i = 0; i < resolvedPairs.length; i += SUBSESSION_SYNC_BATCH_MAX_ITEMS) {
             const chunk = resolvedPairs.slice(i, i + SUBSESSION_SYNC_BATCH_MAX_ITEMS);
@@ -18613,8 +18634,25 @@ export class WsBridge {
       && result.deliveryStatus === DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE
       && this.needsLegacyWindowsUpgradeRescue()
     ) {
+      this.lastLoggedPendingPublicationKey = null;
       this.ensureLegacyWindowsUpgradeRescue();
       return { ...result, deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PREPARING_RESCUE };
+    }
+    if (result?.deliveryStatus === DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_PUBLICATION) {
+      const nextAttemptKey = result.nextAttemptAt === null || result.nextAttemptAt === undefined
+        ? 'none'
+        : String(result.nextAttemptAt);
+      const pendingKey = `${result.targetVersion ?? 'none'}:${nextAttemptKey}`;
+      if (this.lastLoggedPendingPublicationKey !== pendingKey) {
+        this.lastLoggedPendingPublicationKey = pendingKey;
+        logger.info({
+          serverId: this.serverId,
+          targetVersion: result.targetVersion,
+          nextAttemptAt: result.nextAttemptAt,
+        }, 'Pending daemon.upgrade is waiting for npm publication');
+      }
+    } else {
+      this.lastLoggedPendingPublicationKey = null;
     }
     if (result?.deliveryStatus === DAEMON_UPGRADE_DELIVERY_STATUS.SENT) {
       if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
@@ -18637,12 +18675,6 @@ export class WsBridge {
       const target = result.targetVersion ?? this.autoUpgradeTargetVersion;
       this.setAutoUpgradeState(CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED, target, reason);
       if (target) this.logAutoUpgradeWait(target, reason);
-    } else if (result?.deliveryStatus === DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_PUBLICATION) {
-      logger.info({
-        serverId: this.serverId,
-        targetVersion: result.targetVersion,
-        nextAttemptAt: result.nextAttemptAt,
-      }, 'Pending daemon.upgrade is waiting for npm publication');
     }
     return result;
   }

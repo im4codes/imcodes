@@ -2436,11 +2436,20 @@ export async function applyOrVerifyStartupMigrations(
   return checkEnterpriseSchemaAtStartup(db, enterprisePlugin);
 }
 
+export function registerUnhandledRejectionGuard(
+  target: Pick<NodeJS.Process, 'on'> = process,
+): void {
+  target.on('unhandledRejection', (reason) => {
+    logger.error({ err: reason }, 'Unhandled promise rejection');
+  });
+}
+
 // Only start the server when run directly (not when imported by tests)
 const isMain = import.meta.url === new URL(process.argv[1], 'file://').href ||
   import.meta.url === `file://${process.argv[1]}`;
 
 if (isMain) {
+  registerUnhandledRejectionGuard();
   main().catch((err) => {
     console.error('[startup] Fatal error:', err);
     process.exit(1);

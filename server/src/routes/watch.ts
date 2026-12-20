@@ -23,6 +23,7 @@ import { TIMELINE_HISTORY_LIMITS, clampTimelineHistoryLimit } from '../../../sha
 import { isRecoverableTimelineRequestErrorReason } from '../../../shared/timeline-history-errors.js';
 import { WATCH_RECENT_TEXT_CONCURRENCY } from '../../../shared/scale-limits.js';
 import { getPodIdentity } from '../util/pod-identity.js';
+import { mapWithConcurrency } from '../util/concurrency.js';
 import logger from '../util/logger.js';
 // Shared so the daemon (command-handler.ts) and server emit the SAME log
 // identifier for a session (see shared/session-hash.ts). Re-exported so existing
@@ -433,27 +434,6 @@ watchRoutes.get('/watch/servers', requireAuth(), async (c) => {
     })),
   });
 });
-
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
-  const workerCount = Math.min(Math.max(1, limit), items.length);
-  let nextIndex = 0;
-  const worker = async () => {
-    while (true) {
-      const current = nextIndex;
-      nextIndex += 1;
-      if (current >= items.length) return;
-      results[current] = await fn(items[current]!);
-    }
-  };
-  await Promise.all(Array.from({ length: workerCount }, worker));
-  return results;
-}
 
 watchRoutes.get('/watch/sessions', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;

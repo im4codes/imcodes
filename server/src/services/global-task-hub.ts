@@ -775,7 +775,7 @@ export class GlobalTaskHub {
         if (this.listenerClient === client) {
           this.listenerClient = null;
           this.pgListening = false;
-          try { void client.end(); } catch { /* ignore */ }
+          try { void Promise.resolve(client.end()).catch(() => {}); } catch { /* ignore */ }
           this.schedulePgReconnect(gen);
         }
       };
@@ -970,7 +970,7 @@ export class GlobalTaskHub {
           if (sub.docSubSeq.get(docId) !== seq) return;
           await deleteCloudDocLiveSocket(sub.db, this.podId, sub.connId, docId).catch(() => {});
           if (departing) this.scheduleDisconnectedEditorRelease(sub, docId, departing);
-        });
+        }).catch((err) => logger.warn({ err, docId }, 'Failed cleaning up cloud document subscription'));
         return;
       }
       if (msg.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_ACK) {
@@ -2000,13 +2000,19 @@ export class GlobalTaskHub {
     if (activeSubs.length === 0) return verified;
 
     const startEpochBySub = new Map<ClientSubscription, number>();
-    const aclPromiseByUser = new Map<string, Promise<ResolvedLiveUserAcl>>();
+    type SettledAclResult =
+      | { ok: true; value: ResolvedLiveUserAcl }
+      | { ok: false; err: unknown };
+    const aclPromiseByUser = new Map<string, Promise<SettledAclResult>>();
     for (const sub of activeSubs) {
       startEpochBySub.set(sub, sub.invalidationEpoch);
       if (!aclPromiseByUser.has(sub.userId)) {
         aclPromiseByUser.set(
           sub.userId,
-          this.resolveFreshUserAclForBatch(sub.db, sub.userId, authoritativeInvalidation),
+          this.resolveFreshUserAclForBatch(sub.db, sub.userId, authoritativeInvalidation).then(
+            (value): SettledAclResult => ({ ok: true, value }),
+            (err): SettledAclResult => ({ ok: false, err }),
+          ),
         );
       }
     }
@@ -2017,13 +2023,23 @@ export class GlobalTaskHub {
         continue;
       }
 
-      let resolved = await aclPromiseByUser.get(sub.userId)!;
+      const aclOutcome = await aclPromiseByUser.get(sub.userId)!;
+      if (!aclOutcome.ok) {
+        logger.warn({ err: aclOutcome.err, userId: sub.userId }, 'Failed to resolve live user ACL during global task sync');
+        continue;
+      }
+      let resolved = aclOutcome.value;
       if (!this.clients.has(sub.ws) || sub.ws.readyState !== WebSocket.OPEN) {
         continue;
       }
       if (this.getUserEpochKey(sub.userId) !== resolved.epochKey || sub.invalidationEpoch !== startEpoch) {
         if (authoritativeInvalidation) continue;
-        resolved = await this.resolveFreshUserAclForBatch(sub.db, sub.userId, false);
+        try {
+          resolved = await this.resolveFreshUserAclForBatch(sub.db, sub.userId, false);
+        } catch (err) {
+          logger.warn({ err, userId: sub.userId }, 'Failed to re-resolve live user ACL during global task sync');
+          continue;
+        }
         if (
           !this.clients.has(sub.ws)
           || sub.ws.readyState !== WebSocket.OPEN
@@ -2047,7 +2063,12 @@ export class GlobalTaskHub {
 
       let commit = this.commitSubAccessMap(sub, resolved.accessMap, resolved.aclSeq, resolved.earliestExpiresAt);
       if (!commit.accepted) {
-        resolved = await this.resolveFreshUserAclForBatch(sub.db, sub.userId, authoritativeInvalidation);
+        try {
+          resolved = await this.resolveFreshUserAclForBatch(sub.db, sub.userId, authoritativeInvalidation);
+        } catch (err) {
+          logger.warn({ err, userId: sub.userId }, 'Failed to refresh stale live user ACL during global task sync');
+          continue;
+        }
         if (
           !this.clients.has(sub.ws)
           || sub.ws.readyState !== WebSocket.OPEN
