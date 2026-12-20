@@ -17532,6 +17532,7 @@ public static class ImcodesWinFastInput {
     public string code;
     public bool partial;
     public bool timedOut;
+    public bool releasePending;
   }
   public class ForegroundResult {
     public bool ok;
@@ -17859,33 +17860,36 @@ public static class ImcodesWinFastInput {
     }
     bool dispatchedAny = false;
     bool releaseFailed = false;
+    FastResult earlyErr = null;
     var pressed = new List<KeySpec>(specs.Count);
     try {
       for (int i = 0; i < specs.Count; i++) {
         FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
-        if (bi != null) return bi;
+        if (bi != null) { earlyErr = bi; break; }
         bool sentOk = false;
         lock (_heldLock) {
           bi = CheckBudget(sw, timeoutMs, dispatchedAny);
-          if (bi != null) return bi;
-          if (SendSingleKeyEvent(specs[i], false)) {
+          if (bi != null) { earlyErr = bi; }
+          else if (SendSingleKeyEvent(specs[i], false)) {
             _activeHeldKeys.Add(specs[i]);
             sentOk = true;
           }
         }
+        if (earlyErr != null) break;
         if (!sentOk) {
           int err = Marshal.GetLastWin32Error();
-          return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:key_sendinput_" + err), dispatchedAny, false);
+          earlyErr = MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:key_sendinput_" + err), dispatchedAny, false);
+          break;
         }
         dispatchedAny = true;
         pressed.Add(specs[i]);
       }
-      if (holdMs > 0) {
+      if (earlyErr == null && holdMs > 0) {
         int clamped = Math.Min(Math.Max(holdMs, 10), 10000);
         long endMs = sw.ElapsedMilliseconds + clamped;
         while (sw.ElapsedMilliseconds < endMs) {
           FastResult bh = CheckBudget(sw, timeoutMs, dispatchedAny);
-          if (bh != null) return bh;
+          if (bh != null) { earlyErr = bh; break; }
           int rem = (int)Math.Min(25, Math.Max(1, endMs - sw.ElapsedMilliseconds));
           Thread.Sleep(rem);
         }
@@ -17905,8 +17909,9 @@ public static class ImcodesWinFastInput {
       }
     }
     if (releaseFailed) {
-      return MakeErr("direct_input_partial_delivery", true, false);
+      return new FastResult { ok = false, code = "direct_input_partial_delivery", partial = true, timedOut = (earlyErr != null && earlyErr.timedOut), releasePending = true };
     }
+    if (earlyErr != null) return earlyErr;
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
   public static FastResult SetKeyState(IntPtr targetHwnd, string[] keys, bool keyDown, int timeoutMs) {
@@ -17936,6 +17941,7 @@ public static class ImcodesWinFastInput {
     }
     bool dispatchedAny = false;
     bool releaseFailed = false;
+    FastResult earlyErr = null;
     var pressed = new List<KeySpec>(specs.Count);
     try {
       int start = keyDown ? 0 : specs.Count - 1;
@@ -17943,12 +17949,12 @@ public static class ImcodesWinFastInput {
       int step = keyDown ? 1 : -1;
       for (int i = start; i != end; i += step) {
         FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
-        if (bi != null) return bi;
+        if (bi != null) { earlyErr = bi; break; }
         bool sentOk = false;
         lock (_heldLock) {
           bi = CheckBudget(sw, timeoutMs, dispatchedAny);
-          if (bi != null) return bi;
-          if (SendSingleKeyEvent(specs[i], !keyDown)) {
+          if (bi != null) { earlyErr = bi; }
+          else if (SendSingleKeyEvent(specs[i], !keyDown)) {
             sentOk = true;
             if (keyDown) {
               _activeHeldKeys.Add(specs[i]);
@@ -17958,16 +17964,18 @@ public static class ImcodesWinFastInput {
             }
           }
         }
+        if (earlyErr != null) break;
         if (!sentOk) {
           int err = Marshal.GetLastWin32Error();
-          return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:key_sendinput_" + err), dispatchedAny, false);
+          earlyErr = MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:key_sendinput_" + err), dispatchedAny, false);
+          break;
         }
         dispatchedAny = true;
         if (keyDown) {
           pressed.Add(specs[i]);
         }
       }
-      pressed.Clear();
+      if (earlyErr == null) pressed.Clear();
     } finally {
       for (int i = pressed.Count - 1; i >= 0; i--) {
         lock (_heldLock) {
@@ -17983,8 +17991,9 @@ public static class ImcodesWinFastInput {
       }
     }
     if (releaseFailed) {
-      return MakeErr("direct_input_partial_delivery", true, false);
+      return new FastResult { ok = false, code = "direct_input_partial_delivery", partial = true, timedOut = (earlyErr != null && earlyErr.timedOut), releasePending = true };
     }
+    if (earlyErr != null) return earlyErr;
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
   public static FastResult MoveCoordinate(IntPtr targetHwnd, double coordX, double coordY, bool isScreenCoords, bool smooth, int timeoutMs) {
@@ -18174,17 +18183,19 @@ public static class ImcodesWinFastInput {
     MouseFlagsForButton(button, out downFlag, out upFlag);
     bool buttonDown = false;
     bool releaseFailed = false;
+    FastResult earlyErr = null;
     try {
       lock (_heldLock) {
         FastResult bDown = CheckBudget(sw, timeoutMs, dispatchedAny);
-        if (bDown != null) return bDown;
-        if (!SendSingleMouseButton(downFlag)) {
-          return MakeErr("direct_input_partial_delivery", true, false);
+        if (bDown != null) { earlyErr = bDown; }
+        else if (!SendSingleMouseButton(downFlag)) {
+          earlyErr = MakeErr("direct_input_partial_delivery", true, false);
+        } else {
+          buttonDown = true;
+          _activeHeldMouseUpFlags.Add(upFlag);
         }
-        buttonDown = true;
-        _activeHeldMouseUpFlags.Add(upFlag);
       }
-      if (durationMs > 0) {
+      if (earlyErr == null && durationMs > 0) {
         int availMs = timeoutMs > 0 ? Math.Max(0, timeoutMs - (int)sw.ElapsedMilliseconds - 20) : durationMs;
         int effDur = Math.Min(durationMs, availMs);
         int steps = Math.Max(2, Math.Min(24, effDur / 16));
@@ -18194,18 +18205,21 @@ public static class ImcodesWinFastInput {
           int gy = sy + (int)Math.Round((ey - sy) * ((double)s / steps));
           lock (_heldLock) {
             FastResult bs = CheckBudget(sw, timeoutMs, true);
-            if (bs != null) return bs;
-            SetCursorPos(gx, gy);
+            if (bs != null) { earlyErr = bs; }
+            else { SetCursorPos(gx, gy); }
           }
+          if (earlyErr != null) break;
           if (stepDelay > 0) Thread.Sleep(stepDelay);
         }
       }
-      lock (_heldLock) {
-        FastResult bend = CheckBudget(sw, timeoutMs, true);
-        if (bend != null) return bend;
-        SetCursorPos(ex, ey);
+      if (earlyErr == null) {
+        lock (_heldLock) {
+          FastResult bend = CheckBudget(sw, timeoutMs, true);
+          if (bend != null) { earlyErr = bend; }
+          else { SetCursorPos(ex, ey); }
+        }
       }
-      Thread.Sleep(5);
+      if (earlyErr == null) Thread.Sleep(5);
     } finally {
       if (buttonDown) {
         lock (_heldLock) {
@@ -18221,8 +18235,9 @@ public static class ImcodesWinFastInput {
       }
     }
     if (releaseFailed) {
-      return MakeErr("direct_input_partial_delivery", true, false);
+      return new FastResult { ok = false, code = "direct_input_partial_delivery", partial = true, timedOut = (earlyErr != null && earlyErr.timedOut), releasePending = true };
     }
+    if (earlyErr != null) return earlyErr;
     return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
   public static FastResult TypeText(string text, int timeoutMs) {
@@ -18775,14 +18790,14 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
       $hwndPtr = [IntPtr][long]$payload.hwnd
       $smooth = [bool]($payload.smooth -eq $true)
       $res = [ImcodesWinFastInput]::ClickWindowCoordinate($hwndPtr, [double]$payload.x, [double]$payload.y, $true, [string]$payload.button, [int]$payload.clickCount, $smooth, $reqTimeoutMs)
-      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut; releasePending = [bool]$res.releasePending } | ConvertTo-Json -Compress))
       continue
     }
     if ([string]$payload.action -eq 'typeText') {
       $bytes = [Convert]::FromBase64String([string]$payload.textB64)
       $decoded = [System.Text.Encoding]::UTF8.GetString($bytes)
       $res = [ImcodesWinFastInput]::TypeText($decoded, $reqTimeoutMs)
-      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut; releasePending = [bool]$res.releasePending } | ConvertTo-Json -Compress))
       continue
     }
     $resolveTargetHwnd = {
@@ -18814,7 +18829,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
         $holdMs = if ($null -ne $payload.holdMs) { [int]$payload.holdMs } else { 0 }
         $res = [ImcodesWinFastInput]::PressKeys($targetHwnd, $keyArr, $holdMs, $reqTimeoutMs)
       }
-      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut; releasePending = [bool]$res.releasePending } | ConvertTo-Json -Compress))
       continue
     }
     if ($act -eq 'move' -or $act -eq 'mouseDown' -or $act -eq 'mouseUp' -or $act -eq 'scroll' -or $act -eq 'drag') {
@@ -18843,7 +18858,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
         $durMs = if ($null -ne $payload.durationMs) { [int]$payload.durationMs } else { 0 }
         $res = [ImcodesWinFastInput]::DragCoordinate($targetHwnd, [double]$payload.fromX, [double]$payload.fromY, [double]$payload.toX, [double]$payload.toY, $isScreen, [string]$payload.button, $durMs, $reqTimeoutMs)
       }
-      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut; releasePending = [bool]$res.releasePending } | ConvertTo-Json -Compress))
       continue
     }
     $app = [string]$payload.app
@@ -18854,7 +18869,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
     }
     $smooth = [bool]($payload.smooth -eq $true)
     $res = [ImcodesWinFastInput]::ClickCoordinate($hwndTarget, [double]$payload.x, [double]$payload.y, [string]$payload.button, [int]$payload.clickCount, $smooth, $reqTimeoutMs)
-    [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+    [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut; releasePending = [bool]$res.releasePending } | ConvertTo-Json -Compress))
   } catch {
     $ex = $_.Exception
     while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
@@ -19370,31 +19385,17 @@ impl WindowsFastInputClient {
                 let c = guard.as_mut().unwrap();
                 Self::send_cancel_release_and_await(&mut c.client, pending_tid).await
             };
-            match rel {
-                CancelReleaseOutcome::Released => {
-                    if let Some(c) = guard.take() {
-                        c.client.terminate();
-                    }
-                }
-                CancelReleaseOutcome::ReleaseFailedAlive => {
-                    // Keep the only live holder of _activeHeldKeys/_activeHeldMouseUpFlags
-                    // alive in the slot so a subsequent attempt can retry release.
-                    return Err(DirectInputOutcome::Fatal {
-                        error: "direct_input_partial_delivery:release_incomplete".to_string(),
-                        timed_out: false,
-                        cancelled: false,
-                    });
-                }
-                CancelReleaseOutcome::TransportFailed => {
-                    if let Some(c) = guard.take() {
-                        c.client.terminate();
-                    }
-                    return Err(DirectInputOutcome::Fatal {
-                        error: "direct_input_partial_delivery:release_incomplete".to_string(),
-                        timed_out: false,
-                        cancelled: false,
-                    });
-                }
+            let (outcome, keep_alive) = map_cancel_release_outcome(rel, false, false);
+            if keep_alive {
+                // Keep the only live holder of _activeHeldKeys/_activeHeldMouseUpFlags
+                // alive in the slot so a subsequent attempt can retry release.
+                return Err(outcome);
+            }
+            if let Some(c) = guard.take() {
+                c.client.terminate();
+            }
+            if rel != CancelReleaseOutcome::Released {
+                return Err(outcome);
             }
         }
         if guard.is_none() {
@@ -19495,38 +19496,15 @@ impl WindowsFastInputClient {
                             let c = guard.as_mut().unwrap();
                             Self::send_cancel_release_and_await(&mut c.client, id).await
                         };
-                        match rel {
-                            CancelReleaseOutcome::Released => {
-                                if let Some(c) = guard.take() {
-                                    c.client.terminate();
-                                }
-                                return Err(DirectInputOutcome::Fatal {
-                                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                                    timed_out: false,
-                                    cancelled: true,
-                                });
+                        let (outcome, keep_alive) = map_cancel_release_outcome(rel, false, true);
+                        if keep_alive {
+                            if let Some(c) = guard.as_mut() {
+                                c.client.pending_release_target_id = Some(id);
                             }
-                            CancelReleaseOutcome::ReleaseFailedAlive => {
-                                if let Some(c) = guard.as_mut() {
-                                    c.client.pending_release_target_id = Some(id);
-                                }
-                                return Err(DirectInputOutcome::Fatal {
-                                    error: "direct_input_partial_delivery:release_incomplete".to_string(),
-                                    timed_out: false,
-                                    cancelled: true,
-                                });
-                            }
-                            CancelReleaseOutcome::TransportFailed => {
-                                if let Some(c) = guard.take() {
-                                    c.client.terminate();
-                                }
-                                return Err(DirectInputOutcome::Fatal {
-                                    error: "direct_input_partial_delivery:release_incomplete".to_string(),
-                                    timed_out: false,
-                                    cancelled: true,
-                                });
-                            }
+                        } else if let Some(c) = guard.take() {
+                            c.client.terminate();
                         }
+                        return Err(outcome);
                     }
                     if let Some(c) = guard.take() {
                         c.client.terminate();
@@ -19562,6 +19540,30 @@ impl WindowsFastInputClient {
                     let trimmed = resp_line.trim();
                     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                         if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                            if mutating_input {
+                                let rec = {
+                                    let c = guard.as_mut().unwrap();
+                                    recover_windows_release_pending_response(
+                                        &mut c.client.stdin,
+                                        &mut c.client.stdout,
+                                        &mut c.client.next_id,
+                                        &mut c.client.pending_release_target_id,
+                                        id,
+                                        &val,
+                                        Duration::from_millis(350),
+                                        3,
+                                    )
+                                    .await
+                                };
+                                if let Err((outcome, keep_alive)) = rec {
+                                    if !keep_alive {
+                                        if let Some(c) = guard.take() {
+                                            c.client.terminate();
+                                        }
+                                    }
+                                    return Err(outcome);
+                                }
+                            }
                             return Ok((instance_id, id, trimmed.to_string()));
                         }
                     }
@@ -19572,38 +19574,15 @@ impl WindowsFastInputClient {
                             let c = guard.as_mut().unwrap();
                             Self::send_cancel_release_and_await(&mut c.client, id).await
                         };
-                        match rel {
-                            CancelReleaseOutcome::Released => {
-                                if let Some(c) = guard.take() {
-                                    c.client.terminate();
-                                }
-                                return Err(DirectInputOutcome::Fatal {
-                                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-                                    timed_out: true,
-                                    cancelled: false,
-                                });
+                        let (outcome, keep_alive) = map_cancel_release_outcome(rel, true, false);
+                        if keep_alive {
+                            if let Some(c) = guard.as_mut() {
+                                c.client.pending_release_target_id = Some(id);
                             }
-                            CancelReleaseOutcome::ReleaseFailedAlive => {
-                                if let Some(c) = guard.as_mut() {
-                                    c.client.pending_release_target_id = Some(id);
-                                }
-                                return Err(DirectInputOutcome::Fatal {
-                                    error: "direct_input_partial_delivery:release_incomplete".to_string(),
-                                    timed_out: true,
-                                    cancelled: false,
-                                });
-                            }
-                            CancelReleaseOutcome::TransportFailed => {
-                                if let Some(c) = guard.take() {
-                                    c.client.terminate();
-                                }
-                                return Err(DirectInputOutcome::Fatal {
-                                    error: "direct_input_partial_delivery:release_incomplete".to_string(),
-                                    timed_out: true,
-                                    cancelled: false,
-                                });
-                            }
+                        } else if let Some(c) = guard.take() {
+                            c.client.terminate();
                         }
+                        return Err(outcome);
                     }
                     if let Some(c) = guard.take() {
                         c.client.terminate();
@@ -19655,7 +19634,47 @@ impl WindowsFastInputClient {
 enum CancelReleaseOutcome {
     Released,
     ReleaseFailedAlive,
-    TransportFailed,
+    AckTimedOut,
+    Disconnected,
+}
+
+#[cfg(any(windows, test))]
+fn response_has_release_pending(val: &Value) -> bool {
+    val.get("releasePending").and_then(|v| v.as_bool()) == Some(true)
+}
+
+#[cfg(any(windows, test))]
+fn map_cancel_release_outcome(
+    rel: CancelReleaseOutcome,
+    timed_out: bool,
+    cancelled: bool,
+) -> (DirectInputOutcome, bool) {
+    match rel {
+        CancelReleaseOutcome::Released => (
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out,
+                cancelled,
+            },
+            false,
+        ),
+        CancelReleaseOutcome::ReleaseFailedAlive | CancelReleaseOutcome::AckTimedOut => (
+            DirectInputOutcome::Fatal {
+                error: "direct_input_partial_delivery:release_incomplete".to_string(),
+                timed_out,
+                cancelled,
+            },
+            true,
+        ),
+        CancelReleaseOutcome::Disconnected => (
+            DirectInputOutcome::Fatal {
+                error: "direct_input_partial_delivery:release_incomplete".to_string(),
+                timed_out,
+                cancelled,
+            },
+            false,
+        ),
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -19675,13 +19694,15 @@ where
         "{{\"action\":\"cancelRelease\",\"id\":{cancel_id},\"targetId\":{target_id}}}\n"
     );
     let grace_deadline = tokio::time::Instant::now() + grace;
-    let write_ok = tokio::time::timeout_at(grace_deadline, async {
+    match tokio::time::timeout_at(grace_deadline, async {
         writer.write_all(msg.as_bytes()).await?;
         writer.flush().await
     })
-    .await;
-    if !matches!(write_ok, Ok(Ok(()))) {
-        return CancelReleaseOutcome::TransportFailed;
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return CancelReleaseOutcome::Disconnected,
+        Err(_) => return CancelReleaseOutcome::AckTimedOut,
     }
     let mut buf = String::new();
     loop {
@@ -19702,7 +19723,8 @@ where
                     }
                 }
             }
-            _ => return CancelReleaseOutcome::TransportFailed,
+            Ok(Ok(_)) | Ok(Err(_)) => return CancelReleaseOutcome::Disconnected,
+            Err(_) => return CancelReleaseOutcome::AckTimedOut,
         }
     }
 }
@@ -19722,7 +19744,7 @@ where
 {
     let deadline = tokio::time::Instant::now() + total_grace;
     let attempts = max_attempts.max(1);
-    let mut last = CancelReleaseOutcome::TransportFailed;
+    let mut last = CancelReleaseOutcome::AckTimedOut;
     for attempt in 0..attempts {
         let now = tokio::time::Instant::now();
         let Some(rem) = deadline.checked_duration_since(now) else {
@@ -19735,8 +19757,9 @@ where
         *next_id = next_id.saturating_add(1);
         last = await_windows_cancel_release_ack(writer, reader, cancel_id, target_id, rem).await;
         match last {
-            CancelReleaseOutcome::Released => return CancelReleaseOutcome::Released,
-            CancelReleaseOutcome::TransportFailed => return CancelReleaseOutcome::TransportFailed,
+            CancelReleaseOutcome::Released
+            | CancelReleaseOutcome::Disconnected
+            | CancelReleaseOutcome::AckTimedOut => return last,
             CancelReleaseOutcome::ReleaseFailedAlive => {
                 if attempt + 1 < attempts {
                     let sleep_rem = deadline
@@ -19750,6 +19773,46 @@ where
         }
     }
     last
+}
+
+#[cfg(any(windows, test))]
+async fn recover_windows_release_pending_response<W, R>(
+    writer: &mut W,
+    reader: &mut R,
+    next_id: &mut u64,
+    pending_release_target_id: &mut Option<u64>,
+    resp_id: u64,
+    resp_val: &Value,
+    total_grace: Duration,
+    max_attempts: usize,
+) -> Result<(), (DirectInputOutcome, bool)>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    if !response_has_release_pending(resp_val) {
+        return Ok(());
+    }
+    let resp_timed_out = resp_val
+        .get("timedOut")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let rel = cancel_release_with_bounded_retry(
+        writer,
+        reader,
+        next_id,
+        resp_id,
+        total_grace,
+        max_attempts,
+    )
+    .await;
+    let (outcome, keep_alive) = map_cancel_release_outcome(rel, resp_timed_out, false);
+    if keep_alive {
+        *pending_release_target_id = Some(resp_id);
+    } else {
+        *pending_release_target_id = None;
+    }
+    Err((outcome, keep_alive))
 }
 
 #[cfg(all(windows, not(test)))]
@@ -44178,13 +44241,127 @@ done
                 CancelReleaseOutcome::ReleaseFailedAlive
             );
 
-            // EOF must return TransportFailed
+            // EOF must return Disconnected (not keep alive)
             let (mut w3, _r3_srv) = tokio::io::duplex(256);
             let mut r3 = tokio::io::BufReader::new(&b""[..]);
             assert_eq!(
                 await_windows_cancel_release_ack(&mut w3, &mut r3, 9, 7, Duration::from_secs(1)).await,
-                CancelReleaseOutcome::TransportFailed
+                CancelReleaseOutcome::Disconnected
             );
+
+            // Round 5: normal command response with releasePending=true must trigger recovery and retain pending_release_target_id
+            // when release fails (never letting next input dispatch with stuck modifier/button).
+            {
+                let (mut pw, mut pr_srv) = tokio::io::duplex(1024);
+                let (mut pw_srv, pr) = tokio::io::duplex(1024);
+                let mut pr_buf = tokio::io::BufReader::new(pr);
+                let srv = tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                    let mut srv_buf = tokio::io::BufReader::new(&mut pr_srv);
+                    for expected_id in [30u64, 31, 32] {
+                        let mut l = String::new();
+                        srv_buf.read_line(&mut l).await.unwrap();
+                        assert!(l.contains(&format!("\"id\":{expected_id}")), "{l}");
+                        assert!(l.contains("\"targetId\":7"), "{l}");
+                        pw_srv
+                            .write_all(format!("{{\"id\":{expected_id},\"ok\":false,\"released\":true,\"partial\":true}}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        pw_srv.flush().await.unwrap();
+                    }
+                });
+                let mut next_id_p = 30u64;
+                let mut pending_tid: Option<u64> = None;
+                let resp_val = json!({"id":7,"ok":false,"code":"direct_input_partial_delivery","partial":true,"timedOut":false,"releasePending":true});
+                let rec = recover_windows_release_pending_response(
+                    &mut pw,
+                    &mut pr_buf,
+                    &mut next_id_p,
+                    &mut pending_tid,
+                    7,
+                    &resp_val,
+                    Duration::from_millis(500),
+                    3,
+                )
+                .await;
+                srv.await.unwrap();
+                assert_eq!(
+                    rec,
+                    Err((
+                        DirectInputOutcome::Fatal {
+                            error: "direct_input_partial_delivery:release_incomplete".to_string(),
+                            timed_out: false,
+                            cancelled: false,
+                        },
+                        true, // keep_alive!
+                    ))
+                );
+                assert_eq!(pending_tid, Some(7));
+            }
+
+            // Round 5: first cancelRelease ACK returns ok:false, retry gets NO response (grace timeout)
+            // -> must return AckTimedOut with keep_alive==true and retain pending_release_target_id==Some(7) (NOT Disconnected!).
+            {
+                let (mut tw, mut tr_srv) = tokio::io::duplex(1024);
+                let (mut tw_srv, tr) = tokio::io::duplex(1024);
+                let mut tr_buf = tokio::io::BufReader::new(tr);
+                let srv = tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                    let mut srv_buf = tokio::io::BufReader::new(&mut tr_srv);
+                    let mut l1 = String::new();
+                    srv_buf.read_line(&mut l1).await.unwrap();
+                    assert!(l1.contains("\"id\":40"), "{l1}");
+                    tw_srv.write_all(b"{\"id\":40,\"ok\":false,\"released\":true,\"partial\":true}\n").await.unwrap();
+                    tw_srv.flush().await.unwrap();
+                    let mut l2 = String::new();
+                    srv_buf.read_line(&mut l2).await.unwrap();
+                    assert!(l2.contains("\"id\":41"), "{l2}");
+                    // Hold open without responding past grace timeout!
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                });
+                let mut next_id_t = 40u64;
+                let mut pending_tid_t: Option<u64> = None;
+                let resp_val = json!({"id":7,"ok":false,"code":"direct_input_partial_delivery","partial":true,"timedOut":false,"releasePending":true});
+                let rec = recover_windows_release_pending_response(
+                    &mut tw,
+                    &mut tr_buf,
+                    &mut next_id_t,
+                    &mut pending_tid_t,
+                    7,
+                    &resp_val,
+                    Duration::from_millis(120),
+                    3,
+                )
+                .await;
+                assert_eq!(
+                    rec,
+                    Err((
+                        DirectInputOutcome::Fatal {
+                            error: "direct_input_partial_delivery:release_incomplete".to_string(),
+                            timed_out: false,
+                            cancelled: false,
+                        },
+                        true, // AckTimedOut MUST keep helper alive!
+                    ))
+                );
+                assert_eq!(pending_tid_t, Some(7));
+                srv.await.unwrap();
+            }
+
+            // Round 5: script carries releasePending in FastResult, PressKeys, SetKeyState, DragCoordinate, and PS JSON responses.
+            assert!(script.contains("public bool releasePending;"));
+            assert!(script.contains("releasePending = [bool]$res.releasePending"));
+            for fn_sig in [
+                "public static FastResult PressKeys(",
+                "public static FastResult SetKeyState(",
+                "public static FastResult DragCoordinate(",
+            ] {
+                let fs = script.find(fn_sig).unwrap();
+                let fe = script[fs + 1..].find("\n  public static ").map(|o| fs + 1 + o).unwrap_or(script.len());
+                let fbody = &script[fs..fe];
+                assert!(fbody.contains("FastResult earlyErr = null;"), "{fn_sig} must capture earlyErr before finally");
+                assert!(fbody.contains("releasePending = true"), "{fn_sig} must set releasePending = true when releaseFailed");
+            }
 
             // Bounded retry: first ack ok:false -> retries with id+1 -> second ack ok:true => Released!
             let (mut rw, mut rr_srv) = tokio::io::duplex(1024);
