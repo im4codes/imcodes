@@ -19,7 +19,7 @@ IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工�
 | **Task Pairs 与跨厂商执行池（Pair）** | 旗舰 Brain 拆解需求为依赖 Brief 与编号清单，从跨厂商执行池调度隔离的 `Executor × Auditor` 配对（原生 Split View），消除单模型盲点，跨供应商分散使用量、遇限额按执行池配置切换，通过结构化 `PASS` / `REWORK` 收敛。 |
 | **受控节点与 AI Computer Use（OCU）** | 无需公网 IP、VPN 或端口映射，把内网 Linux、Windows、macOS 机器接入为 AI 可操作节点；支持有作用域的 `exec_remote`、直连/中继文件传输及 `computer_use_call` 类型化 GUI/CDP 浏览器自动化（`^^(nodeId)`）。 |
 | **内置 4K 远程桌面（远桌）** | 直接内置于 IM.codes，在许可范围内使用无需额外购买第三方远程桌面服务。浏览器或手机随时连接 Windows、macOS、Linux 桌面，支持 4 分屏多机桌面墙，人类始终拥有最终控制权。 |
-| **AIKVM（约 $15 玩客云 IP-KVM）** | 基于二手约 $15 玩客云 + MS2109 采集卡与 `imcodes-edge` 的 BIOS 级 AI 与人工 IP-KVM：支持 `V4L2 M2M` H.264 硬编及 MJPEG 回退、Virtual Media (MSD)、ATX GPIO、免驱 CDC-ACM `imcodes-aikvm-bridge` 及多后端兼容。独立仓：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
+| **AIKVM（约 $15 AIKVMbox IP-KVM）** | 基于约 $15 **AIKVMbox**（参考硬件：二手玩客云 + MS2109 采集卡）与 `imcodes-edge` 的 BIOS 级 AI 与人工 IP-KVM：支持 `V4L2 M2M` H.264 硬编及 MJPEG 回退、Virtual Media (MSD)、ATX GPIO、免驱 CDC-ACM `imcodes-aikvm-bridge` 及多后端兼容。独立仓：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
 | **云文档与协同编辑（ONLYOFFICE）** | 内置云文档 + ONLYOFFICE + DocBuilder。统一存放规范、Runbook 与 AI Skills，用 `&` 选择器直接注入对话，协同创建、转换、编辑与分享 DOCX/XLSX/PPTX/Markdown。 |
 | **电脑/桌面实时协作** | 按人或分组在团队开发机、受控节点、实时会话/子会话与云文档上实时协作（`viewer` 或 `participant`），支持一键撤销；私有分组可将个人与家庭设备彻底隔离。 |
 | **三屏协同与 iPhone Duo** | 桌面、平板、**iPhone Duo / 折叠屏双屏**、手机与 Apple Watch 无缝衔接，标签与面板跨端同步。 |
@@ -94,9 +94,9 @@ IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工�
 - **四分屏多机桌面墙。** 同屏监看与接管多达四台主机画面，关键时刻人类始终握有最高控制权。
 - **权限隔离，随时撤销。** 每台节点使用独立凭证，不混入普通会话列表，权限可一键关闭或撤销。
 
-## AIKVM — BIOS 级 IP-KVM（约 $15 玩客云硬件）
+## AIKVM — BIOS 级 IP-KVM（约 $15 AIKVMbox）
 
-将约 $15（¥100 以内）的二手玩客云（Amlogic S805）与 MS2109 HDMI 采集卡变为由 `imcodes-edge` 管理的 BIOS 级 AI 与人工 IP-KVM 节点（**Powered by IM.codes**）。独立展示仓库：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
+将约 $15（¥100 以内）的 **AIKVMbox**（参考硬件：二手 Amlogic S805 + MS2109 HDMI 采集卡）变为由 `imcodes-edge` 管理的 BIOS 级 AI 与人工 IP-KVM 节点（**Powered by IM.codes**）。独立展示仓库：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
 
 - **原生 V4L2 采集与 H.264 硬编：** `V4L2 M2M` H.264 硬编（1920×1080）及 MJPEG 自动回退与退避恢复，经 WebRTC P2P/TURN 或加密 WS 中继传输（`crates/imcodes-edge/src/kvm/`）。
 - **USB OTG HID、虚拟介质 (MSD) 与 ATX：** 支持 USB OTG HID / CH9329 键鼠、镜像上传或远端 URL 拉取挂载，以及 `/dev/gpiochipN` ATX 电源控制（自动识别 One-KVM SQLite）。
@@ -104,7 +104,7 @@ IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工�
 - **多后端兼容与局域网配置：** 兼容 One-KVM v2、PiKVM（`kvmd`）、NanoKVM 与 JetKVM 适配器，附 `scripts/aikvm-lan-provision.mjs`。
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="玩客云 1920x1080 H.264 V4L2 M2M 控制画面" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M 控制画面" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-virtual-media.png"><img src="../landing/aikvm-virtual-media.png" width="49%" alt="Virtual Media MSD 镜像挂载界面" /></a>
 </p>
 

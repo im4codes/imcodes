@@ -1233,15 +1233,15 @@ footer {
 </section>
 
 <section id="aikvm">
-  <h2><span data-i18n="h_aikvm">AIKVM · ~$15 OneCloud IP-KVM</span></h2>
+  <h2><span data-i18n="h_aikvm">AIKVM · ~$15 AIKVMbox IP-KVM</span></h2>
   <div class="panel">
     <div class="hero-badges" style="margin-bottom:10px;">
-      <span class="status-pill pill-active" data-i18n="aikvm_badge_hw">~$15 OneCloud Hardware</span>
+      <span class="status-pill pill-active" data-i18n="aikvm_badge_hw">~$15 AIKVMbox</span>
       <span class="status-pill pill-pass" data-i18n="aikvm_badge_bios">BIOS-level AI &amp; Human Control</span>
       <span class="status-pill" data-i18n="aikvm_badge_powered">Powered by IM.codes</span>
     </div>
     <p style="color:var(--fg);" data-i18n="aikvm_intro">
-      Turn a secondhand ~$15 Amlogic S805 OneCloud box and MS2109 HDMI capture dongle into a BIOS-level AI &amp; human IP-KVM node managed by <code>imcodes-edge</code>. Control bare-metal hosts even before OS boot, stream hardware-encoded <code>V4L2 M2M</code> H.264 with automatic MJPEG fallback, mount remote ISO images via Virtual Media (MSD), toggle ATX power via <code>/dev/gpiochipN</code>, and read Windows accessibility trees through the driverless CDC-ACM <code>imcodes-aikvm-bridge</code>.
+      Turn a ~$15 AIKVMbox (DIY reference hardware: secondhand Amlogic S805 + MS2109 HDMI capture dongle) into a BIOS-level AI &amp; human IP-KVM node managed by <code>imcodes-edge</code>. Control bare-metal hosts even before OS boot, stream hardware-encoded <code>V4L2 M2M</code> H.264 with automatic MJPEG fallback, mount remote ISO images via Virtual Media (MSD), toggle ATX power via <code>/dev/gpiochipN</code>, and read Windows accessibility trees through the driverless CDC-ACM <code>imcodes-aikvm-bridge</code>.
     </p>
     <ul class="reqs" style="margin-top:12px;">
       <li data-i18n="aikvm_f1"><strong>Hardware Video &amp; Auto Fallback:</strong> Native V4L2 capture with <code>V4L2 M2M</code> H.264 encoding (1920×1080) and automatic MJPEG fallback with backoff recovery, delivered over WebRTC P2P/TURN or encrypted WS relay.</li>
@@ -1252,8 +1252,8 @@ footer {
 
     <div class="aikvm-grid">
       <a class="aikvm-media-card" href="aikvm-control-h264.png" target="_blank" rel="noopener">
-        <img src="aikvm-control-h264.png" alt="AIKVM OneCloud H.264 V4L2 M2M live control view with AIDesk" loading="lazy" />
-        <div class="aikvm-media-cap" data-i18n="aikvm_cap_h264">OneCloud real hardware · 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID control view (showing aiDesk.to inside the target desktop; online ID redacted).</div>
+        <img src="aikvm-control-h264.png" alt="AIKVMbox H.264 V4L2 M2M live control view with AIDesk" loading="lazy" />
+        <div class="aikvm-media-cap" data-i18n="aikvm_cap_h264">AIKVMbox real hardware · 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID control view (showing aiDesk.to inside the target desktop; online ID redacted).</div>
       </a>
       <a class="aikvm-media-card" href="aikvm-virtual-media.png" target="_blank" rel="noopener">
         <img src="aikvm-virtual-media.png" alt="AIKVM Virtual Media MSD ISO mount interface" loading="lazy" />
@@ -1262,7 +1262,7 @@ footer {
     </div>
 
     <a class="aikvm-topology" href="aikvm-topology.svg" target="_blank" rel="noopener">
-      <img src="aikvm-topology.svg" alt="AIKVM topology diagram: Target Host, MS2109 HDMI capture, USB OTG HID/MSD/CDC-ACM, optional GPIO ATX, OneCloud imcodes-edge, NAT/Relay, IM.codes" loading="lazy" />
+      <img src="aikvm-topology.svg" alt="AIKVMbox topology diagram: Target Host, MS2109 HDMI capture, USB OTG HID/MSD/CDC-ACM, optional GPIO ATX, AIKVMbox imcodes-edge, NAT/Relay, IM.codes" loading="lazy" />
     </a>
 
     <div class="aikvm-subgrid">
@@ -1800,16 +1800,16 @@ const I18N = {
     h_about: '关于',
     about_text: '个人项目。几乎完全由 <a href="https://github.com/anthropics/claude-code">Claude Code</a> 构建，<a href="https://github.com/openai/codex">Codex</a> 和 Antigravity CLI 也有重要贡献。',
     nav_aikvm: "AIKVM",
-    h_aikvm: "AIKVM · 约 $15 玩客云硬件 IP-KVM",
-    aikvm_badge_hw: "约 $15 玩客云硬件",
+    h_aikvm: "AIKVM · 约 $15 AIKVMbox IP-KVM",
+    aikvm_badge_hw: "约 $15 AIKVMbox",
     aikvm_badge_bios: "BIOS 级 AI 与人工控机",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "将约 $15（¥100 以内）的二手玩客云（Amlogic S805）与 MS2109 HDMI 采集卡变为由 <code>imcodes-edge</code> 驱动的 BIOS 级 AI 与人工 IP-KVM 节点。支持系统启动前操作裸机、<code>V4L2 M2M</code> H.264 硬编及 MJPEG 自动回退、Virtual Media (MSD) 远程 ISO 挂载、<code>/dev/gpiochipN</code> ATX 电源控制，以及免驱 Windows CDC-ACM 用户态桥 <code>imcodes-aikvm-bridge</code>。",
+    aikvm_intro: "将约 $15（¥100 以内）的 AIKVMbox（参考硬件：二手 Amlogic S805 + MS2109 HDMI 采集卡）变为由 <code>imcodes-edge</code> 驱动的 BIOS 级 AI 与人工 IP-KVM 节点。支持系统启动前操作裸机、<code>V4L2 M2M</code> H.264 硬编及 MJPEG 自动回退、Virtual Media (MSD) 远程 ISO 挂载、<code>/dev/gpiochipN</code> ATX 电源控制，以及免驱 Windows CDC-ACM 用户态桥 <code>imcodes-aikvm-bridge</code>。",
     aikvm_f1: "<strong>硬件视频与自动回退：</strong> 原生 V4L2 采集 + <code>V4L2 M2M</code> H.264 硬编（1920×1080）及 MJPEG 自动回退与退避恢复，经 WebRTC P2P/TURN 或加密 WS 中继传输。",
     aikvm_f2: "<strong>HID、虚拟介质 (MSD) 与 ATX：</strong> 支持 USB OTG HID / CH9329 键鼠、镜像上传或远端 URL 拉取挂载，以及 <code>/dev/gpiochipN</code> ATX 电源控制（自动识别 One-KVM SQLite）。",
     aikvm_f3: "<strong>免驱用户态桥：</strong> <code>imcodes-aikvm-bridge</code> 通过 Windows CDC-ACM 串口为 AI 提供 <code>ui_tree</code> 读取与绕过输入法的 <code>type_text</code>。",
     aikvm_f4: "<strong>多后端兼容：</strong> 兼容 One-KVM v2、PiKVM（<code>kvmd</code>）、NanoKVM 与 JetKVM 适配器，附 <code>scripts/aikvm-lan-provision.mjs</code> 局域网快速配置脚本。",
-    aikvm_cap_h264: "玩客云实机 · 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID 控制画面（目标桌面内展示 aiDesk.to，在线 ID 已脱敏打码）。",
+    aikvm_cap_h264: "AIKVMbox 实机 · 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID 控制画面（目标桌面内展示 aiDesk.to，在线 ID 已脱敏打码）。",
     aikvm_cap_msd: "Virtual Media (MSD) · 上传或拉取远端 ISO 镜像，用于 BIOS 级安装与系统恢复。",
     aikvm_bom_title: "参考硬件清单（约 $15 / ¥100 以内，二手参考价）",
     aikvm_col_part: "组件",
@@ -1978,16 +1978,16 @@ const I18N = {
     h_about: '關於',
     about_text: '個人專案。幾乎完全由 <a href="https://github.com/anthropics/claude-code">Claude Code</a> 建構，<a href="https://github.com/openai/codex">Codex</a> 和 Antigravity CLI 也有重要貢獻。',
     nav_aikvm: "AIKVM",
-    h_aikvm: "AIKVM · 約 $15 玩客雲硬體 IP-KVM",
-    aikvm_badge_hw: "約 $15 玩客雲硬體",
+    h_aikvm: "AIKVM · 約 $15 AIKVMbox IP-KVM",
+    aikvm_badge_hw: "約 $15 AIKVMbox",
     aikvm_badge_bios: "BIOS 級 AI 與人工控機",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "將約 $15 的二手玩客雲（Amlogic S805）與 MS2109 HDMI 擷取卡打造成由 <code>imcodes-edge</code> 驅動的 BIOS 級 AI 與人工 IP-KVM 節點。支援作業系統啟動前操作裸機、<code>V4L2 M2M</code> H.264 硬編及 MJPEG 自動回退、Virtual Media (MSD) 遠端 ISO 掛載、<code>/dev/gpiochipN</code> ATX 電源控制，以及免驅 Windows CDC-ACM 使用者態橋接 <code>imcodes-aikvm-bridge</code>。",
+    aikvm_intro: "將約 $15 的 AIKVMbox（參考硬體：二手 Amlogic S805 + MS2109 HDMI 擷取卡）打造成由 <code>imcodes-edge</code> 驅動的 BIOS 級 AI 與人工 IP-KVM 節點。支援作業系統啟動前操作裸機、<code>V4L2 M2M</code> H.264 硬編及 MJPEG 自動回退、Virtual Media (MSD) 遠端 ISO 掛載、<code>/dev/gpiochipN</code> ATX 電源控制，以及免驅 Windows CDC-ACM 使用者態橋接 <code>imcodes-aikvm-bridge</code>。",
     aikvm_f1: "<strong>硬體視訊與自動回退：</strong> 原生 V4L2 擷取 + <code>V4L2 M2M</code> H.264 硬編（1920×1080）及 MJPEG 自動回退與退避恢復，經 WebRTC P2P/TURN 或加密 WS 中繼傳輸。",
     aikvm_f2: "<strong>HID、虛擬媒體 (MSD) 與 ATX：</strong> 支援 USB OTG HID / CH9329 鍵鼠、映像上傳或遠端 URL 拉取掛載，以及 <code>/dev/gpiochipN</code> ATX 電源控制（自動識別 One-KVM SQLite）。",
     aikvm_f3: "<strong>免驅使用者態橋接：</strong> <code>imcodes-aikvm-bridge</code> 透過 Windows CDC-ACM 序列埠為 AI 提供 <code>ui_tree</code> 讀取與繞過輸入法的 <code>type_text</code>。",
     aikvm_f4: "<strong>多後端相容：</strong> 相容 One-KVM v2、PiKVM（<code>kvmd</code>）、NanoKVM 與 JetKVM 介面卡，附 <code>scripts/aikvm-lan-provision.mjs</code> 區域網路快速設定腳本。",
-    aikvm_cap_h264: "玩客雲實機 · 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID 控制畫面（目標桌面內展示 aiDesk.to，線上 ID 已去識別化）。",
+    aikvm_cap_h264: "AIKVMbox 實機 · 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID 控制畫面（目標桌面內展示 aiDesk.to，線上 ID 已去識別化）。",
     aikvm_cap_msd: "Virtual Media (MSD) · 上傳或拉取遠端 ISO 映像，用於 BIOS 級安裝與系統還原。",
     aikvm_bom_title: "參考硬體清單（約 $15，二手參考價）",
     aikvm_col_part: "元件",
@@ -2156,16 +2156,16 @@ const I18N = {
     h_about: '概要',
     about_text: '個人プロジェクト。ほぼ全てを <a href="https://github.com/anthropics/claude-code">Claude Code</a> が構築、<a href="https://github.com/openai/codex">Codex</a> と Antigravity CLI も重要な貢献。',
     nav_aikvm: "AIKVM",
-    h_aikvm: "AIKVM · 約 $15 OneCloud IP-KVM",
-    aikvm_badge_hw: "約 $15 OneCloud ハードウェア",
+    h_aikvm: "AIKVM · 約 $15 AIKVMbox IP-KVM",
+    aikvm_badge_hw: "約 $15 AIKVMbox",
     aikvm_badge_bios: "BIOS レベル AI & 手動制御",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "中古約 $15 の OneCloud（Amlogic S805）と MS2109 HDMI キャプチャを <code>imcodes-edge</code> 管理の BIOS レベル AI・人間対応 IP-KVM ノードに変えます。OS 起動前のベアメタル操作、<code>V4L2 M2M</code> H.264 ハードウェアエンコードと MJPEG 自動フォールバック、Virtual Media (MSD) による ISO マウント、<code>/dev/gpiochipN</code> ATX 電源制御、ドライバ不要の Windows CDC-ACM ブリッジ <code>imcodes-aikvm-bridge</code> を備えます。",
+    aikvm_intro: "約 $15 の AIKVMbox（参考ハードウェア：中古 Amlogic S805 + MS2109 HDMI キャプチャ）を <code>imcodes-edge</code> 管理の BIOS レベル AI・人間対応 IP-KVM ノードに変えます。OS 起動前のベアメタル操作、<code>V4L2 M2M</code> H.264 ハードウェアエンコードと MJPEG 自動フォールバック、Virtual Media (MSD) による ISO マウント、<code>/dev/gpiochipN</code> ATX 電源制御、ドライバ不要の Windows CDC-ACM ブリッジ <code>imcodes-aikvm-bridge</code> を備えます。",
     aikvm_f1: "<strong>ハードウェア映像と自動フォールバック：</strong> ネイティブ V4L2 キャプチャ＋<code>V4L2 M2M</code> H.264（1920×1080）エンコードとバックオフ付き MJPEG 自動切替を WebRTC P2P/TURN または暗号化 WS リレーで配信。",
     aikvm_f2: "<strong>HID・仮想メディア (MSD)・ATX：</strong> USB OTG HID / CH9329 キーボード＆マウス、ISO アップロード／URL 取得マウント、One-KVM SQLite 自動検出対応の <code>/dev/gpiochipN</code> ATX 制御。",
     aikvm_f3: "<strong>ドライバレスユーザー空間ブリッジ：</strong> <code>imcodes-aikvm-bridge</code> が Windows CDC-ACM シリアル経由で <code>ui_tree</code> と IME をバイパスする <code>type_text</code> を AI に提供。",
     aikvm_f4: "<strong>マルチバックエンド互換：</strong> One-KVM v2、PiKVM（<code>kvmd</code>）、NanoKVM、JetKVM アダプタに対応し、<code>scripts/aikvm-lan-provision.mjs</code> で LAN セットアップを高速化。",
-    aikvm_cap_h264: "OneCloud 実機 · 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID 制御画面（対象デスクトップ内の aiDesk.to を表示、オンライン ID はマスク済み）。",
+    aikvm_cap_h264: "AIKVMbox 実機 · 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID 制御画面（対象デスクトップ内の aiDesk.to を表示、オンライン ID はマスク済み）。",
     aikvm_cap_msd: "Virtual Media (MSD) · BIOS レベルのインストールや復旧用にリモート ISO をアップロード／取得。",
     aikvm_bom_title: "参考ハードウェア構成（合計約 $15、中古相場）",
     aikvm_col_part: "構成部品",
@@ -2334,16 +2334,16 @@ const I18N = {
     h_about: '소개',
     about_text: '개인 프로젝트. 거의 전적으로 <a href="https://github.com/anthropics/claude-code">Claude Code</a>가 구축, <a href="https://github.com/openai/codex">Codex</a>와 Antigravity CLI도 중요한 기여.',
     nav_aikvm: "AIKVM",
-    h_aikvm: "AIKVM · 약 $15 OneCloud IP-KVM",
-    aikvm_badge_hw: "약 $15 OneCloud 하드웨어",
+    h_aikvm: "AIKVM · 약 $15 AIKVMbox IP-KVM",
+    aikvm_badge_hw: "약 $15 AIKVMbox",
     aikvm_badge_bios: "BIOS 수준 AI 및 수동 제어",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "약 $15의 중고 OneCloud(Amlogic S805)와 MS2109 HDMI 캡처 카드를 <code>imcodes-edge</code>가 관리하는 BIOS 수준 AI·사람 IP-KVM 노드로 전환하세요. OS 부팅 전 베어메탈 제어, <code>V4L2 M2M</code> H.264 하드웨어 인코딩과 MJPEG 자동 폴백, Virtual Media (MSD) 원격 ISO 마운트, <code>/dev/gpiochipN</code> ATX 전원 제어, 드라이버리스 Windows CDC-ACM 브리지 <code>imcodes-aikvm-bridge</code>를 지원합니다.",
+    aikvm_intro: "약 $15 AIKVMbox(레퍼런스 하드웨어: 중고 Amlogic S805 + MS2109 HDMI 캡처 카드)를 <code>imcodes-edge</code>가 관리하는 BIOS 수준 AI·사람 IP-KVM 노드로 전환하세요. OS 부팅 전 베어메탈 제어, <code>V4L2 M2M</code> H.264 하드웨어 인코딩과 MJPEG 자동 폴백, Virtual Media (MSD) 원격 ISO 마운트, <code>/dev/gpiochipN</code> ATX 전원 제어, 드라이버리스 Windows CDC-ACM 브리지 <code>imcodes-aikvm-bridge</code>를 지원합니다.",
     aikvm_f1: "<strong>하드웨어 비디오 및 자동 폴백:</strong> 네이티브 V4L2 캡처 + <code>V4L2 M2M</code> H.264(1920×1080) 인코딩과 백오프 복구 기반 MJPEG 자동 폴백을 WebRTC P2P/TURN 또는 암호화 WS 릴레이로 전송.",
     aikvm_f2: "<strong>HID, 가상 미디어(MSD) 및 ATX:</strong> USB OTG HID / CH9329 키보드·마우스, 이미지 업로드/원격 URL 마운트, One-KVM SQLite 자동 감지 지원 <code>/dev/gpiochipN</code> ATX 전원 제어.",
     aikvm_f3: "<strong>드라이버리스 사용자 공간 브리지:</strong> <code>imcodes-aikvm-bridge</code>가 Windows CDC-ACM 시리얼로 AI 에이전트에 <code>ui_tree</code> 및 IME 우회 <code>type_text</code> 제공.",
     aikvm_f4: "<strong>멀티 백엔드 호환:</strong> One-KVM v2, PiKVM(<code>kvmd</code>), NanoKVM, JetKVM 어댑터를 지원하며 <code>scripts/aikvm-lan-provision.mjs</code>로 빠른 LAN 구성을 지원.",
-    aikvm_cap_h264: "OneCloud 실기 · 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID 제어 화면(대상 데스크톱 내 aiDesk.to 표시, 온라인 ID 가림 처리됨).",
+    aikvm_cap_h264: "AIKVMbox 실기 · 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID 제어 화면(대상 데스크톱 내 aiDesk.to 표시, 온라인 ID 가림 처리됨).",
     aikvm_cap_msd: "Virtual Media (MSD) · BIOS 수준 설치 및 복구를 위한 원격 ISO 이미지 업로드/풀.",
     aikvm_bom_title: "참고 하드웨어 구성(총 약 $15, 중고 기준)",
     aikvm_col_part: "구성품",
@@ -2512,16 +2512,16 @@ const I18N = {
     h_about: 'acerca de',
     about_text: 'Proyecto personal. Construido casi en su totalidad por <a href="https://github.com/anthropics/claude-code">Claude Code</a>, con contribuciones de <a href="https://github.com/openai/codex">Codex</a> y Antigravity CLI.',
     nav_aikvm: "AIKVM",
-    h_aikvm: "AIKVM · IP-KVM con hardware OneCloud ~$15",
-    aikvm_badge_hw: "Hardware OneCloud ~$15",
+    h_aikvm: "AIKVM · IP-KVM AIKVMbox (~$15)",
+    aikvm_badge_hw: "AIKVMbox ~$15",
     aikvm_badge_bios: "Control BIOS para IA y humanos",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "Convierte un OneCloud usado de ~$15 (Amlogic S805) y una capturadora HDMI MS2109 en un nodo IP-KVM a nivel BIOS gestionado por <code>imcodes-edge</code>. Controla equipos bare-metal antes del arranque del SO, transmite H.264 por hardware <code>V4L2 M2M</code> con respaldo automático a MJPEG, monta ISOs remotas mediante Virtual Media (MSD), gestiona energía ATX vía <code>/dev/gpiochipN</code> y lee árboles de accesibilidad en Windows con el puente CDC-ACM sin drivers <code>imcodes-aikvm-bridge</code>.",
+    aikvm_intro: "Convierte un AIKVMbox de ~$15 (hardware de referencia: Amlogic S805 usado + capturadora HDMI MS2109) en un nodo IP-KVM a nivel BIOS gestionado por <code>imcodes-edge</code>. Controla equipos bare-metal antes del arranque del SO, transmite H.264 por hardware <code>V4L2 M2M</code> con respaldo automático a MJPEG, monta ISOs remotas mediante Virtual Media (MSD), gestiona energía ATX vía <code>/dev/gpiochipN</code> y lee árboles de accesibilidad en Windows con el puente CDC-ACM sin drivers <code>imcodes-aikvm-bridge</code>.",
     aikvm_f1: "<strong>Video por hardware y respaldo automático:</strong> Captura nativa V4L2 con codificación H.264 <code>V4L2 M2M</code> (1920×1080) y fallback automático a MJPEG vía WebRTC P2P/TURN o relay WS cifrado.",
     aikvm_f2: "<strong>HID, Virtual Media (MSD) y ATX:</strong> Teclado/ratón USB OTG HID / CH9329, carga o montaje de ISOs desde URL remota y control ATX por <code>/dev/gpiochipN</code> con autodetección SQLite de One-KVM.",
     aikvm_f3: "<strong>Puente de usuario sin drivers:</strong> <code>imcodes-aikvm-bridge</code> usa serial CDC-ACM en Windows para exponer <code>ui_tree</code> y <code>type_text</code> sin pasar por IME.",
     aikvm_f4: "<strong>Compatible con múltiples backends:</strong> Soporta adaptadores One-KVM v2, PiKVM (<code>kvmd</code>), NanoKVM y JetKVM, además de <code>scripts/aikvm-lan-provision.mjs</code> para aprovisionamiento LAN.",
-    aikvm_cap_h264: "Hardware real OneCloud · vista de control 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID (con aiDesk.to en el escritorio destino; ID en línea censurado).",
+    aikvm_cap_h264: "Hardware real AIKVMbox · vista de control 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID (con aiDesk.to en el escritorio destino; ID en línea censurado).",
     aikvm_cap_msd: "Virtual Media (MSD) · Sube o descarga imágenes ISO remotas para instalación y recuperación a nivel BIOS.",
     aikvm_bom_title: "Lista de hardware de referencia (~$15 total, precios de segunda mano)",
     aikvm_col_part: "Componente",
@@ -2690,16 +2690,16 @@ const I18N = {
     h_about: 'о проекте',
     about_text: 'Личный проект. Почти полностью создан <a href="https://github.com/anthropics/claude-code">Claude Code</a>, со значительным вкладом <a href="https://github.com/openai/codex">Codex</a> и Antigravity CLI.',
     nav_aikvm: "AIKVM",
-    h_aikvm: "AIKVM · IP-KVM на железе OneCloud (~$15)",
-    aikvm_badge_hw: "Железо OneCloud ~$15",
+    h_aikvm: "AIKVM · IP-KVM AIKVMbox (~$15)",
+    aikvm_badge_hw: "AIKVMbox ~$15",
     aikvm_badge_bios: "BIOS-уровень для ИИ и человека",
     aikvm_badge_powered: "Powered by IM.codes",
-    aikvm_intro: "Превратите б/у OneCloud (Amlogic S805) за ~$15 и карту захвата HDMI MS2109 в IP-KVM узел уровня BIOS под управлением <code>imcodes-edge</code>. Управляйте bare-metal хостами до загрузки ОС, передавайте аппаратно кодируемый поток <code>V4L2 M2M</code> H.264 с автооткатом на MJPEG, монтируйте удалённые ISO через Virtual Media (MSD), управляйте питанием ATX через <code>/dev/gpiochipN</code> и читайте дерево UI Windows через бездрайверный мост CDC-ACM <code>imcodes-aikvm-bridge</code>.",
+    aikvm_intro: "Превратите AIKVMbox за ~$15 (эталонное железо: б/у Amlogic S805 + карта захвата HDMI MS2109) в IP-KVM узел уровня BIOS под управлением <code>imcodes-edge</code>. Управляйте bare-metal хостами до загрузки ОС, передавайте аппаратно кодируемый поток <code>V4L2 M2M</code> H.264 с автооткатом на MJPEG, монтируйте удалённые ISO через Virtual Media (MSD), управляйте питанием ATX через <code>/dev/gpiochipN</code> и читайте дерево UI Windows через бездрайверный мост CDC-ACM <code>imcodes-aikvm-bridge</code>.",
     aikvm_f1: "<strong>Аппаратное видео и автооткат:</strong> Нативный захват V4L2 + кодирование <code>V4L2 M2M</code> H.264 (1920×1080) и автоматический откат на MJPEG с восстановлением через WebRTC P2P/TURN или шифрованный WS-релей.",
     aikvm_f2: "<strong>HID, Virtual Media (MSD) и ATX:</strong> Клавиатура/мышь USB OTG HID / CH9329, загрузка или подтягивание ISO по URL, управление питанием ATX через <code>/dev/gpiochipN</code> с автоопределением SQLite One-KVM.",
     aikvm_f3: "<strong>Бездрайверный мост:</strong> <code>imcodes-aikvm-bridge</code> работает поверх Windows CDC-ACM serial и даёт ИИ-агентам <code>ui_tree</code> и ввод <code>type_text</code> в обход IME.",
     aikvm_f4: "<strong>Совместимость с бэкендами:</strong> Адаптеры One-KVM v2, PiKVM (<code>kvmd</code>), NanoKVM и JetKVM плюс скрипт быстрой настройки LAN <code>scripts/aikvm-lan-provision.mjs</code>.",
-    aikvm_cap_h264: "Реальное железо OneCloud · окно управления 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID (внутри рабочего стола показан aiDesk.to; онлайн-ID скрыт).",
+    aikvm_cap_h264: "Реальное железо AIKVMbox · окно управления 1920×1080 H.264 (Native V4L2 M2M) V4L2 + HID (внутри рабочего стола показан aiDesk.to; онлайн-ID скрыт).",
     aikvm_cap_msd: "Virtual Media (MSD) · Загрузка или подтягивание удалённых ISO-образов для установки и восстановления на уровне BIOS.",
     aikvm_bom_title: "Ориентировочный список железа (~$15, цены б/у)",
     aikvm_col_part: "Компонент",

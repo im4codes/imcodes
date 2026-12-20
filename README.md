@@ -19,7 +19,7 @@ IM.codes unifies your AI agents, computers, and team documents in one real-time 
 | **Task Pairs & Cross-Vendor Execution Pool (`Pair`)** | Flagship Brain decomposes goals into dependent Briefs & checklists, dispatches isolated `Executor × Auditor` pairs in native Split View, eliminates single-model blind spots, and spreads usage across providers and switches within your configured Execution Pool when rate limits occur with structured `PASS` / `REWORK` convergence. |
 | **Controlled Nodes & AI Computer Use (`OCU`)** | Turn behind-NAT Linux, Windows, and macOS machines into AI-operated nodes — no public IP, VPN, or port forwarding. Scoped `exec_remote`, direct/relay file transfers, and typed GUI/CDP browser automation via `computer_use_call` (`^^(nodeId)`). |
 | **Built-in 4K Remote Desktop** | Built directly into IM.codes with no separate remote-desktop add-on fees under your IM.codes license. Open live 4K desktops across Windows, macOS, and Linux from any browser or phone, monitor up to 4 hosts on the Desktop Wall, and stay in ultimate human control anytime. |
-| **AIKVM (~$15 OneCloud IP-KVM)** | BIOS-level AI & human IP-KVM powered by `imcodes-edge` on secondhand ~$15 OneCloud + MS2109 hardware: `V4L2 M2M` H.264 + MJPEG fallback, Virtual Media (MSD), ATX GPIO, driverless CDC-ACM `imcodes-aikvm-bridge`, and multi-backend compatibility. Showcase: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
+| **AIKVM (~$15 AIKVMbox IP-KVM)** | BIOS-level AI & human IP-KVM powered by `imcodes-edge` on ~$15 AIKVMbox hardware (reference: OneCloud + MS2109): `V4L2 M2M` H.264 + MJPEG fallback, Virtual Media (MSD), ATX GPIO, driverless CDC-ACM `imcodes-aikvm-bridge`, and multi-backend compatibility. Showcase: [aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk). |
 | **Cloud Docs & Collaborative Editing** | Built-in Cloud Docs + ONLYOFFICE + DocBuilder. Store specs, runbooks, and AI Skills, inject any doc straight into chat with `&`, and collaboratively create, convert, and edit DOCX/XLSX/PPTX/Markdown. |
 | **Real-Time Team Collaboration** | Collaborate in real time on team dev computers, Controlled Nodes, live sessions/sub-sessions, and Cloud Docs per user or group (`viewer` or `participant`) with one-click revoke; private groups keep personal and family machines isolated. |
 | **3-Screen & iPhone Duo Sync** | Seamless desktop, tablet, **iPhone Duo / Foldable** dual-screen span, mobile, and Apple Watch continuity with synced tabs, panels, and push notifications. |
@@ -94,9 +94,9 @@ Turn Linux, Windows, and macOS computers behind NAT into AI-operated nodes and h
 - **4-Tile Multi-Host Desktop Wall.** Monitor and interact with up to four remote machines side-by-side on one screen — the human owner always stays in ultimate control.
 - **Scoped and revocable.** Every node uses independent credentials, remains isolated from normal server/session lists, and can have execution or remote desktop access disabled or revoked in one click.
 
-## AIKVM — BIOS-level IP-KVM (~$15 OneCloud Hardware)
+## AIKVM — BIOS-level IP-KVM (~$15 AIKVMbox)
 
-Turn a secondhand ~$15 Amlogic S805 OneCloud box and MS2109 HDMI capture dongle into a BIOS-level AI & human IP-KVM node managed by `imcodes-edge` — **Powered by IM.codes**. Showcase repositories: [im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk).
+Turn a ~$15 **AIKVMbox** (DIY reference hardware: secondhand Amlogic S805 + MS2109 HDMI capture dongle) into a BIOS-level AI & human IP-KVM node managed by `imcodes-edge` — **Powered by IM.codes**. Showcase repositories: [im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk).
 
 - **Native V4L2 Capture & H.264 HW Encode:** `V4L2 M2M` H.264 encoding (1920×1080) with automatic MJPEG fallback and backoff recovery, streamed over WebRTC P2P/TURN or encrypted WS relay (`crates/imcodes-edge/src/kvm/`).
 - **USB OTG HID, Virtual Media (MSD) & ATX:** USB OTG HID / CH9329 keyboard & mouse, image upload or remote URL pull/mount for BIOS-level OS installs, and `/dev/gpiochipN` ATX power control with One-KVM SQLite auto-detection.
@@ -104,7 +104,7 @@ Turn a secondhand ~$15 Amlogic S805 OneCloud box and MS2109 HDMI capture dongle 
 - **Multi-Backend & LAN Provisioning:** Compatible with One-KVM v2, PiKVM (`kvmd`), NanoKVM, and JetKVM adapters, plus `scripts/aikvm-lan-provision.mjs` for rapid LAN setup.
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="landing/aikvm-control-h264.png" width="49%" alt="OneCloud 1920x1080 H.264 V4L2 M2M control view" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M control view" /></a>
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-virtual-media.png"><img src="landing/aikvm-virtual-media.png" width="49%" alt="Virtual Media MSD ISO mount UI" /></a>
 </p>
 
