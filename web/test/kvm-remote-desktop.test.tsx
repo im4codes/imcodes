@@ -53,10 +53,13 @@ import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '@shared/controlled-node-
 import { KvmRemoteDesktopView, parseKvmMsdState } from '../src/components/KvmRemoteDesktopView.js';
 import {
   KvmAtxPopover,
+  KvmMsdDrawer,
   computeKvmAtxPopoverPosition,
   formatKvmErrorMessage,
   parseKvmAtxState,
+  useKvmDeviceControls,
 } from '../src/components/KvmDeviceControls.js';
+import { FILE_UPLOAD_TRANSPORT_MODE } from '../src/direct-file-transfer.js';
 import { RemoteDesktopPanel } from '../src/components/RemoteDesktopPanel.js';
 import type { ControlledMachineRecord } from '../src/controlled-node-remote-desktop.js';
 import type { RemoteDesktopConnectionManager } from '../src/remote-desktop-connection-manager.js';
@@ -124,6 +127,15 @@ const i18nMock = vi.hoisted(() => ({
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: i18nMock.t }),
 }));
+
+const uploadFileMock = vi.hoisted(() => vi.fn());
+vi.mock('../src/direct-file-transfer.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/direct-file-transfer.js')>();
+  return {
+    ...actual,
+    uploadFileWithDirectFallback: (...args: unknown[]) => uploadFileMock(...args),
+  };
+});
 
 class FakeWebSocket extends EventTarget {
   static CONNECTING = 0;
@@ -3774,6 +3786,255 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
     expect(r4.btn!.disabled).toBe(false);
     fireEvent.click(r4.btn!);
     expect(r4.requestUnlock).toHaveBeenCalledTimes(1);
+    cleanup();
+  });
+
+  it('parses MSD storagePath and supports local image upload, drag-drop isolation, progress, cancel, refresh, and error handling', async () => {
+    // 1. parseKvmMsdState extracts storagePath alongside free/size bytes.
+    const parsedWithPath = parseKvmMsdState({
+      enabled: true,
+      drive: { connected: false, cdrom: true },
+      storage: {
+        path: '  /var/lib/imcodes/kvm-msd  ',
+        free: 4_000_000_000,
+        size: 8_000_000_000,
+        images: [{ name: 'boot.iso', size: 1024, complete: true }],
+      },
+    });
+    expect(parsedWithPath.storagePath).toBe('/var/lib/imcodes/kvm-msd');
+    expect(parsedWithPath.storageFreeBytes).toBe(4_000_000_000);
+    expect(parsedWithPath.storageSizeBytes).toBe(8_000_000_000);
+
+    const parsedWithoutPath = parseKvmMsdState({
+      enabled: true,
+      storage: { path: '   ', free: 100 },
+    });
+    expect(parsedWithoutPath.storagePath).toBeUndefined();
+    expect(parsedWithoutPath.storageFreeBytes).toBe(100);
+
+    // 2. KvmMsdDrawer disables upload when storagePath is missing or surfaceOperable=false.
+    const onUploadSpy = vi.fn();
+    const viewNoPath = render(
+      h(KvmMsdDrawer, {
+        open: true,
+        isSurfaceVisible: true,
+        inputActive: true,
+        mobileDevice: false,
+        displayName: 'AIKVM',
+        msdAllowedByDevice: true,
+        surfaceOperable: true,
+        msdState: { enabled: true, connected: false, activeImage: null, mode: KVM_MSD_DRIVE_MODE.CDROM, images: [] },
+        msdBusy: false,
+        msdError: null,
+        msdErrorCode: null,
+        msdUrlInput: '',
+        setMsdUrlInput: vi.fn(),
+        msdImageNameInput: '',
+        setMsdImageNameInput: vi.fn(),
+        setMsdError: vi.fn(),
+        onUploadLocalFile: onUploadSpy,
+        onCancelLocalUpload: vi.fn(),
+        onRefresh: vi.fn(),
+        onClose: vi.fn(),
+        onRunAction: vi.fn(),
+      }),
+    );
+    expect((viewNoPath.getByTestId('kvm-msd-file-input') as HTMLInputElement).disabled).toBe(true);
+    expect((viewNoPath.getByText('kvm.msd_local_upload_button') as HTMLButtonElement).disabled).toBe(true);
+    expect(viewNoPath.getByText('kvm.msd_local_upload_unavailable')).toBeTruthy();
+    cleanup();
+
+    const viewInoperable = render(
+      h(KvmMsdDrawer, {
+        open: true,
+        isSurfaceVisible: true,
+        inputActive: true,
+        mobileDevice: false,
+        displayName: 'AIKVM',
+        msdAllowedByDevice: true,
+        surfaceOperable: false,
+        msdState: parsedWithPath,
+        msdBusy: false,
+        msdError: null,
+        msdErrorCode: null,
+        msdUrlInput: '',
+        setMsdUrlInput: vi.fn(),
+        msdImageNameInput: '',
+        setMsdImageNameInput: vi.fn(),
+        setMsdError: vi.fn(),
+        onUploadLocalFile: onUploadSpy,
+        onCancelLocalUpload: vi.fn(),
+        onRefresh: vi.fn(),
+        onClose: vi.fn(),
+        onRunAction: vi.fn(),
+      }),
+    );
+    expect((viewInoperable.getByTestId('kvm-msd-file-input') as HTMLInputElement).disabled).toBe(true);
+    cleanup();
+
+    // 3. Drag-and-drop does not bubble to outer panel drop handler.
+    const outerDrop = vi.fn();
+    const dropFile = new File(['iso-bytes'], 'alpine.iso', { type: 'application/octet-stream' });
+    const viewDrop = render(
+      h('div', { onDrop: outerDrop },
+        h(KvmMsdDrawer, {
+          open: true,
+          isSurfaceVisible: true,
+          inputActive: true,
+          mobileDevice: false,
+          displayName: 'AIKVM',
+          msdAllowedByDevice: true,
+          surfaceOperable: true,
+          msdState: parsedWithPath,
+          msdBusy: false,
+          msdError: null,
+          msdErrorCode: null,
+          msdUrlInput: '',
+          setMsdUrlInput: vi.fn(),
+          msdImageNameInput: '',
+          setMsdImageNameInput: vi.fn(),
+          setMsdError: vi.fn(),
+          onUploadLocalFile: onUploadSpy,
+          onCancelLocalUpload: vi.fn(),
+          onRefresh: vi.fn(),
+          onClose: vi.fn(),
+          onRunAction: vi.fn(),
+        }),
+      ),
+    );
+    const input = viewDrop.getByTestId('kvm-msd-file-input') as HTMLInputElement;
+    expect(input.accept).toBe('.iso,.img,.bin,.ima,.vhd,.vhdx,.raw');
+    const dropzone = viewDrop.getByTestId('kvm-msd-local-upload');
+    fireEvent.dragOver(dropzone, { dataTransfer: { files: [dropFile] } });
+    expect(dropzone.className).toContain('is-drag-over');
+    fireEvent.drop(dropzone, { dataTransfer: { files: [dropFile] } });
+    expect(onUploadSpy).toHaveBeenCalledWith(dropFile);
+    expect(outerDrop).not.toHaveBeenCalled();
+    cleanup();
+
+    // 4. End-to-end hook flow via useKvmDeviceControls + KvmMsdDrawer:
+    //    uploads to storagePath, shows progress + transport badge, refreshes MSD list on completion,
+    //    handles cancel without error, handles HTTP relay disabled & generic errors,
+    //    and aborts in-flight upload on serverId change / unmount.
+    let resolveUpload!: (v: unknown) => void;
+    let rejectUpload!: (e: unknown) => void;
+    let capturedOpts: {
+      serverId: string;
+      destinationDirectory?: string;
+      signal?: AbortSignal;
+      onProgress?: (pct: number) => void;
+      onMode?: (mode: string) => void;
+    } | null = null;
+    uploadFileMock.mockReset();
+    uploadFileMock.mockImplementation((opts) => {
+      capturedOpts = opts;
+      return new Promise((resolve, reject) => {
+        resolveUpload = resolve;
+        rejectUpload = reject;
+      });
+    });
+
+    const sendMsdAction = vi.fn().mockResolvedValue({
+      type: KVM_MSG.MSD_RESPONSE,
+      requestId: 'r1',
+      ok: true,
+      result: {
+        enabled: true,
+        drive: { connected: false, cdrom: true },
+        storage: { path: '/var/lib/imcodes/kvm-msd', free: 5_000_000_000, images: [{ name: 'boot.iso', size: 1024 }] },
+      },
+    });
+    const onToast = vi.fn();
+    function Harness({ serverId }: { serverId: string }) {
+      const c = useKvmDeviceControls({
+        serverId,
+        ws: null,
+        msdAllowedByDevice: true,
+        atxAllowedByDevice: false,
+        surfaceOperable: true,
+        connected: true,
+        connectionGeneration: 1,
+        sendMsdAction,
+        sendAtxAction: vi.fn(),
+        onToast,
+      });
+      return h('div', null,
+        h('button', { type: 'button', 'data-testid': 'open-msd', onClick: () => c.toggleMsdDrawer() }, 'open'),
+        h(KvmMsdDrawer, {
+          open: c.msdDrawerOpen,
+          isSurfaceVisible: true,
+          inputActive: true,
+          mobileDevice: false,
+          displayName: 'AIKVM',
+          msdAllowedByDevice: true,
+          surfaceOperable: true,
+          msdState: c.msdState,
+          msdBusy: c.msdBusy,
+          msdError: c.msdError,
+          msdErrorCode: c.msdErrorCode,
+          msdUrlInput: c.msdUrlInput,
+          setMsdUrlInput: c.setMsdUrlInput,
+          msdImageNameInput: c.msdImageNameInput,
+          setMsdImageNameInput: c.setMsdImageNameInput,
+          setMsdError: c.setMsdError,
+          localUpload: c.localUpload,
+          onUploadLocalFile: (f) => { void c.startLocalMsdUpload(f); },
+          onCancelLocalUpload: c.cancelLocalMsdUpload,
+          onRefresh: () => { void c.refreshMsd(); },
+          onClose: () => c.setMsdDrawerOpen(false),
+          onRunAction: (p) => { void c.runMsdAction(p); },
+        }),
+      );
+    }
+
+    const harness = render(h(Harness, { serverId: 'srv_msd_1' }));
+    fireEvent.click(harness.getByTestId('open-msd'));
+    await waitFor(() => expect(sendMsdAction).toHaveBeenCalledTimes(1));
+
+    const file1 = new File(['abc'], 'debian.iso', { type: 'application/octet-stream' });
+    const fileInput = harness.getByTestId('kvm-msd-file-input') as HTMLInputElement;
+    Object.defineProperty(fileInput, 'files', { configurable: true, value: [file1] });
+    fireEvent(fileInput, new Event('change', { bubbles: true }));
+
+    await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(1));
+    expect(capturedOpts!.serverId).toBe('srv_msd_1');
+    expect(capturedOpts!.destinationDirectory).toBe('/var/lib/imcodes/kvm-msd');
+
+    capturedOpts!.onMode?.(FILE_UPLOAD_TRANSPORT_MODE.DIRECT);
+    capturedOpts!.onProgress?.(64);
+    await waitFor(() => {
+      expect(harness.getByTestId('kvm-msd-upload-status').textContent).toContain('64%');
+      expect(harness.getByTestId('kvm-msd-upload-status').textContent).toContain('kvm.msd_local_upload_mode_direct');
+    });
+
+    resolveUpload({ ok: true, attachment: {} });
+    await waitFor(() => expect(sendMsdAction).toHaveBeenCalledTimes(2));
+    expect(onToast).toHaveBeenCalledWith(expect.stringContaining('kvm.msd_local_upload_done'));
+
+    // Cancel flow clears status without error.
+    Object.defineProperty(fileInput, 'files', { configurable: true, value: [file1] });
+    fireEvent(fileInput, new Event('change', { bubbles: true }));
+    await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(2));
+    const cancelSignal = capturedOpts!.signal!;
+    fireEvent.click(harness.getByText('common.cancel'));
+    expect(cancelSignal.aborted).toBe(true);
+    await waitFor(() => expect(harness.queryByTestId('kvm-msd-upload-status')).toBeNull());
+    expect(harness.queryByRole('alert')).toBeNull();
+
+    // Error flow shows localized failure message.
+    Object.defineProperty(fileInput, 'files', { configurable: true, value: [file1] });
+    fireEvent(fileInput, new Event('change', { bubbles: true }));
+    await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(3));
+    rejectUpload(new Error('network boom'));
+    await waitFor(() => expect(harness.getByRole('alert').textContent).toBe('kvm.msd_local_upload_failed'));
+
+    // Switching serverId aborts in-flight upload.
+    Object.defineProperty(fileInput, 'files', { configurable: true, value: [file1] });
+    fireEvent(fileInput, new Event('change', { bubbles: true }));
+    await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(4));
+    const switchSignal = capturedOpts!.signal!;
+    harness.rerender(h(Harness, { serverId: 'srv_msd_2' }));
+    expect(switchSignal.aborted).toBe(true);
     cleanup();
   });
 });

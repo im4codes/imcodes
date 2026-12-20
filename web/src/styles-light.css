@@ -13554,6 +13554,30 @@ html[data-theme="light"] .kvm-msd-image-item {
   color: #0f172a;
 }
 
+html[data-theme="light"] .kvm-msd-local-upload {
+  background: rgba(248, 250, 252, 0.96);
+  border-color: rgba(15, 23, 42, 0.22);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .kvm-msd-local-upload.is-drag-over {
+  background: rgba(2, 132, 199, 0.1);
+  border-color: rgba(2, 132, 199, 0.72);
+}
+
+html[data-theme="light"] .kvm-msd-upload-badge {
+  background: rgba(2, 132, 199, 0.14);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .kvm-msd-upload-progress {
+  background: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .kvm-msd-upload-progress-fill {
+  background: #0284c7;
+}
+
 html[data-theme="light"] .kvm-msd-non-otg,
 html[data-theme="light"] .kvm-unavailable-note {
   background: #fffbeb;

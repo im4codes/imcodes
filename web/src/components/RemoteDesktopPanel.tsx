@@ -621,6 +621,7 @@ function WebRtcRemoteDesktopPanel({
   }, [kvmToastText]);
   const kvmControls = useKvmDeviceControls({
     serverId: machine.serverId,
+    ws,
     msdAllowedByDevice: aikvmCaps.aikvm && aikvmCaps.msd,
     atxAllowedByDevice: aikvmCaps.aikvm && aikvmCaps.atx,
     surfaceOperable: kvmDeviceControlsOperable,
@@ -6015,6 +6016,9 @@ function WebRtcRemoteDesktopPanel({
               msdImageNameInput={kvmControls.msdImageNameInput}
               setMsdImageNameInput={kvmControls.setMsdImageNameInput}
               setMsdError={kvmControls.setMsdError}
+              localUpload={kvmControls.localUpload}
+              onUploadLocalFile={(file) => { void kvmControls.startLocalMsdUpload(file); }}
+              onCancelLocalUpload={kvmControls.cancelLocalMsdUpload}
               onRefresh={() => { void kvmControls.refreshMsd(); }}
               onClose={() => kvmControls.setMsdDrawerOpen(false)}
               onRunAction={(params) => { void kvmControls.runMsdAction(params); }}

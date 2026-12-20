@@ -118,6 +118,7 @@ function normalizeWheelDelta(delta: number, deltaMode: number): number {
 
 export function KvmRemoteDesktopView({
   machine,
+  ws,
   standalone = false,
   embedded = false,
   active = true,
@@ -271,6 +272,7 @@ export function KvmRemoteDesktopView({
 
   const deviceControls = useKvmDeviceControls({
     serverId: machine.serverId,
+    ws,
     msdAllowedByDevice,
     atxAllowedByDevice,
     surfaceOperable,
@@ -306,6 +308,9 @@ export function KvmRemoteDesktopView({
     setMsdUrlInput,
     msdImageNameInput,
     setMsdImageNameInput,
+    localUpload,
+    startLocalMsdUpload,
+    cancelLocalMsdUpload,
     atxState,
     setAtxState,
     atxBusy,
@@ -1599,6 +1604,9 @@ export function KvmRemoteDesktopView({
         msdImageNameInput={msdImageNameInput}
         setMsdImageNameInput={setMsdImageNameInput}
         setMsdError={setMsdError}
+        localUpload={localUpload}
+        onUploadLocalFile={(file) => { void startLocalMsdUpload(file); }}
+        onCancelLocalUpload={cancelLocalMsdUpload}
         onRefresh={() => { void refreshMsd(); }}
         onClose={() => setMsdDrawerOpen(false)}
         onRunAction={(params) => { void runMsdAction(params); }}

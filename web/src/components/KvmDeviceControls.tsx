@@ -17,7 +17,33 @@ import {
   REMOTE_DESKTOP_OVERLAY_CLASS,
   REMOTE_DESKTOP_POINTER_OVERLAY_CLASS,
 } from '../remote-desktop-pointer-overlay.js';
+import {
+  FILE_UPLOAD_TRANSPORT_MODE,
+  isFileUploadCanceled,
+  uploadFileWithDirectFallback,
+  type FileUploadTransportMode,
+} from '../direct-file-transfer.js';
+import { isHttpFileRelayDisabledError } from '../upload-error.js';
+import type { WsClient } from '../ws-client.js';
 import { formatByteSize } from '../util/byte-size.js';
+
+export const KVM_MSD_IMAGE_ACCEPT = '.iso,.img,.bin,.ima,.vhd,.vhdx,.raw';
+
+export interface KvmMsdLocalUploadState {
+  uploading: boolean;
+  fileName: string | null;
+  sizeBytes: number;
+  progress: number;
+  transport: FileUploadTransportMode | null;
+}
+
+const IDLE_LOCAL_MSD_UPLOAD: KvmMsdLocalUploadState = {
+  uploading: false,
+  fileName: null,
+  sizeBytes: 0,
+  progress: 0,
+  transport: null,
+};
 
 export interface ParsedMsdImage {
   name: string;
@@ -31,6 +57,7 @@ export interface ParsedMsdState {
   activeImage: string | null;
   mode: KvmMsdDriveMode;
   images: ParsedMsdImage[];
+  storagePath?: string;
   storageFreeBytes?: number;
   storageSizeBytes?: number;
 }
@@ -109,12 +136,17 @@ export function parseKvmMsdState(raw: unknown): ParsedMsdState {
     }
   }
 
+  const storagePath = typeof storage?.path === 'string' && storage.path.trim()
+    ? storage.path.trim()
+    : undefined;
+
   return {
     enabled: root.enabled !== false,
     connected,
     activeImage,
     mode,
     images,
+    ...(storagePath ? { storagePath } : {}),
     ...(typeof storage?.free === 'number' ? { storageFreeBytes: storage.free } : {}),
     ...(typeof storage?.size === 'number' ? { storageSizeBytes: storage.size } : {}),
   };
@@ -176,6 +208,7 @@ export interface KvmMsdActionParams {
 
 export interface UseKvmDeviceControlsOptions {
   serverId: string;
+  ws?: WsClient | null;
   msdAllowedByDevice: boolean;
   atxAllowedByDevice: boolean;
   surfaceOperable: boolean;
@@ -188,6 +221,7 @@ export interface UseKvmDeviceControlsOptions {
 
 export function useKvmDeviceControls({
   serverId,
+  ws = null,
   msdAllowedByDevice,
   atxAllowedByDevice,
   surfaceOperable,
@@ -210,18 +244,25 @@ export function useKvmDeviceControls({
   const [atxState, setAtxState] = useState<ParsedAtxState | null>(null);
   const [atxBusy, setAtxBusy] = useState(false);
   const [atxError, setAtxError] = useState<string | null>(null);
+  const [localUpload, setLocalUpload] = useState<KvmMsdLocalUploadState>(IDLE_LOCAL_MSD_UPLOAD);
   const atxTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const msdOpSeqRef = useRef(0);
   const atxOpSeqRef = useRef(0);
+  const localUploadSeqRef = useRef(0);
+  const localUploadAbortRef = useRef<AbortController | null>(null);
+  const latestMsdStateRef = useRef<ParsedMsdState | null>(null);
+  latestMsdStateRef.current = msdState;
   const latestCtxRef = useRef({
     serverId,
+    ws,
     connectionGeneration,
     sendMsdAction,
     sendAtxAction,
   });
   latestCtxRef.current = {
     serverId,
+    ws,
     connectionGeneration,
     sendMsdAction,
     sendAtxAction,
@@ -241,6 +282,10 @@ export function useKvmDeviceControls({
   useEffect(() => {
     msdOpSeqRef.current += 1;
     atxOpSeqRef.current += 1;
+    localUploadSeqRef.current += 1;
+    localUploadAbortRef.current?.abort();
+    localUploadAbortRef.current = null;
+    setLocalUpload(IDLE_LOCAL_MSD_UPLOAD);
     setMsdBusy(false);
     setAtxBusy(false);
     setMsdState(null);
@@ -251,6 +296,12 @@ export function useKvmDeviceControls({
     setAtxMenuOpen(false);
     setAtxConfirmAction(null);
   }, [serverId]);
+
+  useEffect(() => () => {
+    localUploadSeqRef.current += 1;
+    localUploadAbortRef.current?.abort();
+    localUploadAbortRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (!atxAllowedByDevice) {
@@ -462,6 +513,100 @@ export function useKvmDeviceControls({
     });
   }, [atxAllowedByDevice, refreshAtx, surfaceOperable]);
 
+  const cancelLocalMsdUpload = useCallback(() => {
+    localUploadSeqRef.current += 1;
+    localUploadAbortRef.current?.abort();
+    localUploadAbortRef.current = null;
+    setLocalUpload(IDLE_LOCAL_MSD_UPLOAD);
+  }, []);
+
+  const startLocalMsdUpload = useCallback(async (file: File) => {
+    if (!msdAllowedByDevice || !surfaceOperable) return;
+    if (!file || !file.name.trim()) return;
+    const destinationDirectory = latestMsdStateRef.current?.storagePath;
+    if (!destinationDirectory) return;
+    if (localUploadAbortRef.current) return;
+
+    const expectedServerId = serverId;
+    const uploadSeq = ++localUploadSeqRef.current;
+    const controller = new AbortController();
+    localUploadAbortRef.current = controller;
+    setMsdError(null);
+    setMsdErrorCode(null);
+    setLocalUpload({
+      uploading: true,
+      fileName: file.name,
+      sizeBytes: file.size,
+      progress: 0,
+      transport: FILE_UPLOAD_TRANSPORT_MODE.CONNECTING,
+    });
+    try {
+      const activeWs = latestCtxRef.current.ws;
+      await uploadFileWithDirectFallback({
+        ws: activeWs?.targetsServer(expectedServerId) ? activeWs : null,
+        serverId: expectedServerId,
+        file,
+        destinationDirectory,
+        signal: controller.signal,
+        onProgress: (pct) => {
+          if (
+            localUploadSeqRef.current !== uploadSeq
+            || latestCtxRef.current.serverId !== expectedServerId
+          ) {
+            return;
+          }
+          const clamped = Number.isFinite(pct) ? Math.max(0, Math.min(100, Math.round(pct))) : 0;
+          setLocalUpload((prev) => (prev.uploading ? { ...prev, progress: clamped } : prev));
+        },
+        onMode: (transport) => {
+          if (
+            localUploadSeqRef.current !== uploadSeq
+            || latestCtxRef.current.serverId !== expectedServerId
+          ) {
+            return;
+          }
+          setLocalUpload((prev) => (prev.uploading ? { ...prev, transport } : prev));
+        },
+      });
+      if (
+        localUploadSeqRef.current !== uploadSeq
+        || latestCtxRef.current.serverId !== expectedServerId
+      ) {
+        return;
+      }
+      localUploadAbortRef.current = null;
+      setLocalUpload(IDLE_LOCAL_MSD_UPLOAD);
+      onToast?.(t('kvm.msd_local_upload_done', { name: file.name }));
+      await refreshMsd();
+    } catch (err) {
+      if (
+        localUploadSeqRef.current !== uploadSeq
+        || latestCtxRef.current.serverId !== expectedServerId
+      ) {
+        return;
+      }
+      if (isFileUploadCanceled(err) || controller.signal.aborted) {
+        setLocalUpload(IDLE_LOCAL_MSD_UPLOAD);
+        return;
+      }
+      setMsdError(
+        isHttpFileRelayDisabledError(err)
+          ? t('upload.http_file_relay_disabled')
+          : t('kvm.msd_local_upload_failed'),
+      );
+    } finally {
+      if (localUploadAbortRef.current === controller) {
+        localUploadAbortRef.current = null;
+      }
+      if (
+        localUploadSeqRef.current === uploadSeq
+        && latestCtxRef.current.serverId === expectedServerId
+      ) {
+        setLocalUpload(IDLE_LOCAL_MSD_UPLOAD);
+      }
+    }
+  }, [msdAllowedByDevice, onToast, refreshMsd, serverId, surfaceOperable, t]);
+
   return {
     msdDrawerOpen,
     setMsdDrawerOpen,
@@ -480,6 +625,9 @@ export function useKvmDeviceControls({
     setMsdUrlInput,
     msdImageNameInput,
     setMsdImageNameInput,
+    localUpload,
+    startLocalMsdUpload,
+    cancelLocalMsdUpload,
     atxState,
     setAtxState,
     atxBusy,
@@ -670,9 +818,27 @@ export interface KvmMsdDrawerProps {
   msdImageNameInput: string;
   setMsdImageNameInput: (val: string) => void;
   setMsdError: (err: string | null) => void;
+  localUpload?: KvmMsdLocalUploadState;
+  onUploadLocalFile?: (file: File) => void;
+  onCancelLocalUpload?: () => void;
   onRefresh: () => void;
   onClose: () => void;
   onRunAction: (params: KvmMsdActionParams) => void;
+}
+
+function formatMsdUploadTransportLabel(
+  mode: FileUploadTransportMode | null,
+  t: (key: string) => string,
+): string {
+  switch (mode) {
+    case FILE_UPLOAD_TRANSPORT_MODE.DIRECT:
+      return t('kvm.msd_local_upload_mode_direct');
+    case FILE_UPLOAD_TRANSPORT_MODE.RELAY:
+    case FILE_UPLOAD_TRANSPORT_MODE.FALLING_BACK:
+      return t('kvm.msd_local_upload_mode_relay');
+    default:
+      return t('kvm.msd_local_upload_mode_connecting');
+  }
 }
 
 export function KvmMsdDrawer({
@@ -692,12 +858,19 @@ export function KvmMsdDrawer({
   msdImageNameInput,
   setMsdImageNameInput,
   setMsdError,
+  localUpload,
+  onUploadLocalFile,
+  onCancelLocalUpload,
   onRefresh,
   onClose,
   onRunAction,
 }: KvmMsdDrawerProps) {
   const { t } = useTranslation();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [dragOver, setDragOver] = useState(false);
   if (!open || !isSurfaceVisible || !inputActive) return null;
+  const uploading = Boolean(localUpload?.uploading);
+  const canUploadLocal = Boolean(surfaceOperable && msdState?.storagePath && !uploading && onUploadLocalFile);
   return (
     <aside
       class={`remote-desktop-file-drawer kvm-msd-drawer ${mobileDevice ? 'is-mobile ' : ''}${REMOTE_DESKTOP_OVERLAY_CLASS}`}
@@ -754,6 +927,101 @@ export function KvmMsdDrawer({
                 >{t('kvm.msd_unmount')}</button>
               )}
             </div>
+
+            {onUploadLocalFile && (
+              <div
+                class={`kvm-msd-local-upload${dragOver ? ' is-drag-over' : ''}`}
+                data-testid="kvm-msd-local-upload"
+                onDragEnter={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (canUploadLocal) setDragOver(true);
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (canUploadLocal) setDragOver(true);
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const nextTarget = e.relatedTarget as Node | null;
+                  if (!nextTarget || !e.currentTarget.contains(nextTarget)) {
+                    setDragOver(false);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDragOver(false);
+                  if (!canUploadLocal) return;
+                  const droppedFile = e.dataTransfer?.files?.[0];
+                  if (droppedFile) onUploadLocalFile(droppedFile);
+                }}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept={KVM_MSD_IMAGE_ACCEPT}
+                  data-testid="kvm-msd-file-input"
+                  style={{ display: 'none' }}
+                  disabled={!canUploadLocal}
+                  onChange={(e) => {
+                    const input = e.currentTarget as HTMLInputElement;
+                    const pickedFile = input.files?.[0];
+                    input.value = '';
+                    if (pickedFile && canUploadLocal) {
+                      onUploadLocalFile(pickedFile);
+                    }
+                  }}
+                />
+                <div class="kvm-msd-local-upload-head">
+                  <div class="kvm-msd-local-upload-copy">
+                    <strong>{t('kvm.msd_local_upload_label')}</strong>
+                    <span>
+                      {msdState?.storagePath
+                        ? t('kvm.msd_local_upload_hint')
+                        : t('kvm.msd_local_upload_unavailable')}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    class="kvm-msd-local-upload-btn"
+                    disabled={!canUploadLocal}
+                    onClick={() => { fileInputRef.current?.click(); }}
+                  >{t('kvm.msd_local_upload_button')}</button>
+                </div>
+                {uploading && localUpload && (
+                  <div class="kvm-msd-upload-status" data-testid="kvm-msd-upload-status">
+                    <div class="kvm-msd-upload-meta">
+                      <span class="kvm-msd-upload-name">{localUpload.fileName ?? ''}</span>
+                      <span class="kvm-msd-upload-size">{formatByteSize(localUpload.sizeBytes)}</span>
+                      <span class="kvm-msd-upload-badge">
+                        {formatMsdUploadTransportLabel(localUpload.transport, t)}
+                      </span>
+                      <span class="kvm-msd-upload-pct">{localUpload.progress}%</span>
+                      <button
+                        type="button"
+                        class="is-danger kvm-msd-upload-cancel"
+                        onClick={() => { onCancelLocalUpload?.(); }}
+                      >{t('common.cancel')}</button>
+                    </div>
+                    <div
+                      class="kvm-msd-upload-progress"
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={localUpload.progress}
+                    >
+                      <div
+                        class="kvm-msd-upload-progress-fill"
+                        style={{ width: `${localUpload.progress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <form
               class="kvm-msd-url-form"
