@@ -614,7 +614,7 @@ function utf8Bytes(value: string): number {
   return UTF8_ENCODER.encode(value).length;
 }
 
-function decodedBase64Bytes(b64: string): number {
+export function decodedBase64Bytes(b64: string): number {
   let padding = 0;
   if (b64.endsWith('==')) padding = 2;
   else if (b64.endsWith('=')) padding = 1;
