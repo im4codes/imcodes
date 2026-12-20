@@ -4051,6 +4051,24 @@ describe('styles.css regression contracts', () => {
       '.daemon-upgrading-spinner',
       '.quick-sdk-refresh-btn.is-loading .quick-sdk-refresh-icon',
       '.voice-hold-starting-spinner',
+      '.controls-composer-voice-holding .controls-input',
+      '.btn-voice.btn-voice-inline-active::before',
+      '.btn-voice-active',
+      '.voice-active-service-dot',
+      '.voice-model-loading-dot',
+      '.voice-status-dot-active',
+      '.voice-recognizing-dots i',
+      '.voice-overlay-mic-active',
+      '.session-file-drop-overlay',
+      '.cloud-docs-fab-busy-dot',
+      '.cloud-docs-mini-chat-status.busy .cloud-docs-mini-chat-status-dot',
+      '.chat-tts-autoread-btn.is-speaking',
+      '.chat-tool-state-dot',
+      '.chat-local-image-preview-loading',
+      '.repo-tab-live-dot',
+      '.repo-status-dot.is-pulsing',
+      'body .pinch-task-mode-indicator.is-armed .pinch-task-mode-indicator-dot',
+      '.pinch-task-mode-indicator.is-armed .pinch-task-mode-indicator-dot',
       '.controlled-nodes-refresh-icon.is-spinning',
       '.chat-sync-btn.spinning',
       '.chat-user-status-pending',
@@ -4237,16 +4255,35 @@ describe('styles.css regression contracts', () => {
           <div class="tab busy"></div>
           <div class="controls-wrapper controls-wrapper-running">
             <div class="controls-composer-voice-ready"></div>
+            <div class="controls-composer-voice-holding"><textarea class="controls-input"></textarea></div>
+            <button class="btn-voice btn-voice-inline-active"></button>
+            <button class="btn-voice-active"></button>
             <button class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-supervised shortcut-btn-auto-active"><span class="shortcut-btn-auto-dot"></span><span class="shortcut-btn-auto-label">Auto</span></button>
           </div>
           <div class="subcard subcard-running-pulse"></div>
-          <button class="global-task-mode-entry-btn is-attention"></button>
+          <button id="tm-normal" class="global-task-mode-entry-btn"></button>
+          <button id="tm-attention" class="global-task-mode-entry-btn is-attention"></button>
           <div class="discussions-pulse"></div>
-          <div class="discussions-progress-node is-active"><span class="discussions-progress-node-dot"></span></div>
-          <div class="cloud-docs-fab"><span class="cloud-docs-fab-aura"></span></div>
+          <div class="discussions-progress-segment is-active"></div>
+          <div class="discussions-progress-node is-active"><span class="discussions-progress-node-dot"></span><span class="discussions-progress-node-label">Node</span></div>
+          <div class="cloud-docs-fab busy"><span class="cloud-docs-fab-aura"></span><span class="cloud-docs-fab-busy-dot"></span></div>
+          <span class="cloud-docs-mini-chat-status busy"><span class="cloud-docs-mini-chat-status-dot"></span></span>
           <button class="desktop-cloud-docs-btn"></button>
+          <div class="voice-status-dot voice-status-dot-active"></div>
+          <span class="voice-active-service-dot"></span>
+          <span class="voice-model-loading-dot"></span>
+          <span class="voice-recognizing-dots"><i></i></span>
+          <button class="voice-overlay-mic-active"></button>
+          <button class="chat-tts-autoread-btn is-speaking"></button>
+          <span class="chat-tool-state-dot"></span>
+          <span class="chat-local-image-preview-loading"></span>
+          <span class="repo-tab-live-dot"></span>
+          <span class="repo-status-dot is-pulsing"></span>
+          <div class="pinch-task-mode-indicator is-armed"><span class="pinch-task-mode-indicator-dot"></span></div>
+          <div class="ask-question-timeline-card-interactive"></div>
           <div class="chat-tool-activity is-running"><span class="chat-tool-activity-core"></span></div>
           <div class="remote-desktop-wall-state is-connecting"><span class="remote-desktop-wall-status-dot"></span></div>
+          <div class="pc-app-update-progress"><div class="pc-app-update-progress-fill is-indeterminate"></div></div>
           <div class="spinner"></div>
           <div class="session-usage-footer">
             <div class="session-usage-stats">
@@ -4285,12 +4322,33 @@ describe('styles.css regression contracts', () => {
         };
         return {
           voiceReadyAfter: anim('.controls-composer-voice-ready', '::after'),
-          taskModeNormal: anim('.global-task-mode-entry-btn', '::after'),
-          taskModeAttention: anim('.global-task-mode-entry-btn.is-attention', '::after'),
+          taskModeNormal: anim('#tm-normal', '::after'),
+          taskModeAttention: anim('#tm-attention', '::after'),
           discussionsPulse: anim('.discussions-pulse'),
+          discussionsSegment: anim('.discussions-progress-segment.is-active'),
           discussionsNode: anim('.discussions-progress-node.is-active'),
+          discussionsNodeDot: anim('.discussions-progress-node.is-active .discussions-progress-node-dot'),
+          discussionsNodeLabel: anim('.discussions-progress-node.is-active .discussions-progress-node-label'),
           cloudDocsAura: anim('.cloud-docs-fab-aura'),
           cloudDocsDesktopBefore: anim('.desktop-cloud-docs-btn', '::before'),
+          cloudDocsBusyDot: anim('.cloud-docs-fab-busy-dot'),
+          cloudDocsMiniChatBusyDot: anim('.cloud-docs-mini-chat-status.busy .cloud-docs-mini-chat-status-dot'),
+          voiceHoldingInput: anim('.controls-composer-voice-holding .controls-input'),
+          voiceInlineActiveBefore: anim('.btn-voice.btn-voice-inline-active', '::before'),
+          voiceBtnActive: anim('.btn-voice-active'),
+          voiceActiveServiceDot: anim('.voice-active-service-dot'),
+          voiceModelLoadingDot: anim('.voice-model-loading-dot'),
+          voiceStatusDotActive: anim('.voice-status-dot-active'),
+          voiceRecognizingDot: anim('.voice-recognizing-dots i'),
+          voiceOverlayMicActive: anim('.voice-overlay-mic-active'),
+          ttsSpeaking: anim('.chat-tts-autoread-btn.is-speaking'),
+          chatToolStateDot: anim('.chat-tool-state-dot'),
+          chatImagePreviewLoading: anim('.chat-local-image-preview-loading'),
+          repoTabLiveDot: anim('.repo-tab-live-dot'),
+          repoStatusDotPulsing: anim('.repo-status-dot.is-pulsing'),
+          pinchArmedDot: anim('.pinch-task-mode-indicator.is-armed .pinch-task-mode-indicator-dot'),
+          askQuestionCardAfter: anim('.ask-question-timeline-card-interactive', '::after'),
+          pcAppUpdateIndeterminate: anim('.pc-app-update-progress-fill.is-indeterminate'),
           remoteWallDot: anim('.remote-desktop-wall-status-dot'),
           spinner: anim('.spinner'),
           autoOrbitBefore: anim('.shortcut-btn-auto-active', '::before'),
@@ -4321,6 +4379,10 @@ describe('styles.css regression contracts', () => {
       expect(browserAnim.taskModeNormal).not.toBe('none');
       expect(browserAnim.taskModeAttention).not.toBe('none');
       expect(browserAnim.remoteWallDot).not.toBe('none');
+      expect(browserAnim.voiceStatusDotActive).not.toBe('none');
+      expect(browserAnim.voiceModelLoadingDot).not.toBe('none');
+      expect(browserAnim.cloudDocsBusyDot).not.toBe('none');
+      expect(browserAnim.ttsSpeaking).not.toBe('none');
 
       // Native iOS dark & light (including pro-unlocked): purely decorative ambient idle animations
       // stay stopped, while all meaningful status indicators stay smoothly animated on GPU layers
@@ -4353,7 +4415,28 @@ describe('styles.css regression contracts', () => {
           'toolActivityCore',
           'taskModeNormal',
           'taskModeAttention',
+          'discussionsSegment',
           'discussionsNode',
+          'discussionsNodeDot',
+          'discussionsNodeLabel',
+          'cloudDocsBusyDot',
+          'cloudDocsMiniChatBusyDot',
+          'voiceHoldingInput',
+          'voiceInlineActiveBefore',
+          'voiceBtnActive',
+          'voiceActiveServiceDot',
+          'voiceModelLoadingDot',
+          'voiceStatusDotActive',
+          'voiceRecognizingDot',
+          'voiceOverlayMicActive',
+          'ttsSpeaking',
+          'chatToolStateDot',
+          'chatImagePreviewLoading',
+          'repoTabLiveDot',
+          'repoStatusDotPulsing',
+          'pinchArmedDot',
+          'askQuestionCardAfter',
+          'pcAppUpdateIndeterminate',
           'remoteWallDot',
         ] as const;
         for (const key of activeKeys) {
@@ -4370,6 +4453,40 @@ describe('styles.css regression contracts', () => {
         expect(iosAnim.liveTool!.paddingLeft).toBe('2px');
         expect(iosAnim.liveInline!.overflow).toBe('visible');
         expect(iosAnim.liveRobot!.transform).not.toContain('1.125');
+      }
+
+      // Reduced motion: restored status pulses MUST stop cleanly on native iOS
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.setContent(`<!doctype html><html data-native-platform="ios"><head><style>${css}\n${lightCss}\n${remoteWallCss}</style></head><body>${htmlBody}</body></html>`);
+      const reducedAnim = await sampleAnimations();
+      for (const key of [
+        'discussionsSegment',
+        'discussionsNode',
+        'discussionsNodeDot',
+        'discussionsNodeLabel',
+        'remoteWallDot',
+        'voiceActiveServiceDot',
+        'voiceModelLoadingDot',
+        'voiceStatusDotActive',
+        'voiceRecognizingDot',
+        'voiceOverlayMicActive',
+        'voiceHoldingInput',
+        'voiceInlineActiveBefore',
+        'voiceBtnActive',
+        'cloudDocsBusyDot',
+        'cloudDocsMiniChatBusyDot',
+        'ttsSpeaking',
+        'chatToolStateDot',
+        'chatImagePreviewLoading',
+        'repoTabLiveDot',
+        'repoStatusDotPulsing',
+        'pinchArmedDot',
+        'askQuestionCardAfter',
+        'taskModeNormal',
+        'taskModeAttention',
+        'pcAppUpdateIndeterminate',
+      ] as const) {
+        expect(reducedAnim[key], `[reduced-motion] "${key}" must be stopped`).toBe('none');
       }
 
       await page.close();

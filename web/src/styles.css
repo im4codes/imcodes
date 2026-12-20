@@ -4612,6 +4612,7 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   flex-shrink: 0;
   border-radius: 50%;
   background: #22d3ee;
+  contain: layout style paint;
   animation: voice-pulse 1s ease-in-out infinite;
 }
 .voice-active-service-text {
@@ -4639,9 +4640,10 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   height: 6px;
   border-radius: 50%;
   background: #38bdf8;
+  contain: layout style paint;
   animation: voice-pulse 1s ease-in-out infinite;
 }
-.btn-voice-active { color: #ef4444; animation: voice-pulse 1s ease-in-out infinite; }
+.btn-voice-active { color: #ef4444; contain: layout style; animation: voice-pulse 1s ease-in-out infinite; }
 .btn-voice.btn-voice-inline-active {
   position: relative;
   color: #38bdf8;
@@ -4889,6 +4891,7 @@ html.pro-unlocked .voice-mic-auto-glyph {
 .voice-recognizing-dots i {
   display: inline-block; width: 4px; height: 4px; border-radius: 50%;
   background: #38bdf8;
+  contain: layout style paint;
   animation: voice-recognizing-bounce 1s ease-in-out infinite;
 }
 .voice-recognizing-dots i:nth-child(2) { animation-delay: 0.16s; }
@@ -9792,6 +9795,7 @@ html.pro-unlocked .login-brand-logo {
 }
 .chat-tts-autoread-btn.is-speaking {
   color: #22d3ee; background: rgba(34, 211, 238, 0.22);
+  contain: layout style;
   animation: chat-tts-autoread-pulse 1.4s ease-in-out infinite;
 }
 .chat-tts-settings-btn {
@@ -11243,6 +11247,8 @@ html.pro-unlocked .login-brand-logo {
   border-radius: 50%;
   background: #38bdf8;
   box-shadow: 0 0 6px rgba(56, 189, 248, 0.72);
+  contain: layout style;
+  isolation: isolate;
   animation: chat-tool-activity-core 1.25s ease-in-out infinite;
 }
 @media (prefers-reduced-motion: reduce) {
@@ -18059,6 +18065,8 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   border-radius: 9999px;
   background: #22d3ee;
   box-shadow: 0 0 8px rgba(34, 211, 238, 0.85);
+  contain: layout style;
+  isolation: isolate;
   animation: repo-pulse 1.6s ease-in-out infinite;
   flex-shrink: 0;
 }
@@ -18370,6 +18378,8 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 }
 
 .repo-status-dot.is-pulsing {
+  contain: layout style;
+  isolation: isolate;
   animation: repo-pulse 1.5s ease-in-out infinite;
 }
 
@@ -31081,6 +31091,7 @@ button.quick-agent-delegation-preset.active {
 
 .cloud-docs-mini-chat-status.busy .cloud-docs-mini-chat-status-dot {
   background: #38bdf8;
+  contain: layout style paint;
   animation: cloudDocsPulse 1.3s ease-in-out infinite;
 }
 
@@ -32684,19 +32695,12 @@ html[data-native-platform="ios"] .shared-context-shell-tech *,
 
 /* Pause ambient/decorative idle infinite animations on native iOS so scrolling
    and typing run without continuous compositor churn, while keeping active
-   running/progress status indicators, marquees, and transient spinners smooth. */
+   running/recording/loading/busy/speaking/progress status indicators smooth. */
 html[data-native-platform="ios"] .controls-queued-hint::after,
 html[data-native-platform="ios"] .controls-queued-pill::after,
 html[data-native-platform="ios"] .controls-target-bubble::after,
 html[data-native-platform="ios"] .controls-target-pulse,
 html[data-native-platform="ios"] .controls-composer-voice-ready::after,
-html[data-native-platform="ios"] .controls-composer-voice-holding .controls-input,
-html[data-native-platform="ios"] .btn-voice.btn-voice-inline-active::before,
-html[data-native-platform="ios"] .btn-voice-active,
-html[data-native-platform="ios"] .voice-active-service-dot,
-html[data-native-platform="ios"] .voice-model-loading-dot,
-html[data-native-platform="ios"] .voice-status-dot-active,
-html[data-native-platform="ios"] .voice-recognizing-dots i,
 html[data-native-platform="ios"] .voice-hold-hud-aurora,
 html[data-native-platform="ios"] .voice-hold-hud-aurora-core,
 html[data-native-platform="ios"] .voice-hold-hud-waveform.is-ambient-wave .voice-hold-hud-bar,
@@ -32707,8 +32711,6 @@ html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-
 html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-aura,
 html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-eye,
 html[data-native-platform="ios"] .voice-waveform-bg.is-ambient-wave .voice-waveform-bar,
-html[data-native-platform="ios"] .voice-overlay-mic-active,
-html[data-native-platform="ios"] .session-file-drop-overlay,
 html[data-native-platform="ios"] .shortcut-btn-stop:hover:not(:disabled)::before,
 html[data-native-platform="ios"] .shortcut-btn-tools.is-undecided,
 html[data-native-platform="ios"] .shortcut-btn-tools-bubble,
@@ -32718,25 +32720,36 @@ html[data-native-platform="ios"] .discussions-pulse,
 html[data-native-platform="ios"] .cloud-docs-fab::before,
 html[data-native-platform="ios"] .cloud-docs-fab-aura,
 html[data-native-platform="ios"] .cloud-docs-fab-ring::before,
-html[data-native-platform="ios"] .cloud-docs-fab-busy-dot,
-html[data-native-platform="ios"] .cloud-docs-mini-chat-status.busy .cloud-docs-mini-chat-status-dot,
 html[data-native-platform="ios"] .desktop-cloud-docs-btn::before,
 html[data-native-platform="ios"] .btn.desktop-cloud-docs-marquee-btn::before,
 html[data-native-platform="ios"] .view-toggle.mobile-cloud-docs-marquee-btn::before,
 html[data-native-platform="ios"] .supervision-task-console-task.activity-idle,
-html[data-native-platform="ios"] .chat-tts-autoread-btn.is-speaking,
-html[data-native-platform="ios"] .chat-tool-state-dot,
-html[data-native-platform="ios"] .chat-local-image-preview-loading,
 html[data-native-platform="ios"] .daemon-upgrade-icon,
 html[data-native-platform="ios"] .server-icon-upgrade,
 html[data-native-platform="ios"] .pinch-task-mode-hint-finger--left,
 html[data-native-platform="ios"] .pinch-task-mode-hint-finger--right,
-html[data-native-platform="ios"] body .pinch-task-mode-indicator.is-armed .pinch-task-mode-indicator-dot,
 html[data-native-platform="ios"] .queue-append-success-toast::after,
-html[data-native-platform="ios"] .controlled-nodes-empty-radar i,
-html[data-native-platform="ios"] .repo-tab-live-dot,
-html[data-native-platform="ios"] .repo-status-dot.is-pulsing {
+html[data-native-platform="ios"] .controlled-nodes-empty-radar i {
   animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-active-service-dot,
+  .voice-model-loading-dot,
+  .voice-overlay-mic-active,
+  .session-file-drop-overlay,
+  .cloud-docs-mini-chat-status.busy .cloud-docs-mini-chat-status-dot,
+  .chat-tts-autoread-btn.is-speaking,
+  .repo-tab-live-dot,
+  .repo-status-dot.is-pulsing,
+  .discussions-progress-segment.is-active,
+  .discussions-progress-node.is-active,
+  .discussions-progress-node.is-active .discussions-progress-node-label,
+  .discussions-progress-node.is-active .discussions-progress-node-dot {
+    animation: none !important;
+    transform: none;
+    opacity: 1;
+  }
 }
 
 html[data-native-platform="ios"] .discussions-pulse {
