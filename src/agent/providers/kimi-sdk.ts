@@ -2340,7 +2340,7 @@ export class KimiSdkProvider implements TransportProvider {
       && !state.agyForeground?.isBehindContinuationWatermark(cursor);
     const isNativeMessageWakeup = state.agyForeground
       ? state.agyForeground.isNativeMessageWakeup(row, nativeId)
-      : isAgyNativeMessageWakeup(row);
+      : isAgyNativeMessageWakeup(row, nativeId);
     const claimedByForeground = state.agyForeground?.observe(row, cursor, nativeId) === true;
     if (isNativeMessageWakeup) {
       if (isNewTranscriptRow) state.agyPendingNativeQuestion = undefined;

@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, renameSync, rmSync, statSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { AgyForegroundOwnership, isTerminalForegroundRow, NATIVE_OUTPUT_DEADLINE_MS } from '../../src/agent/agy-foreground-ownership.js';
+import {
+  AgyForegroundOwnership,
+  isAgyNativeMessageWakeup,
+  isTerminalForegroundRow,
+  NATIVE_OUTPUT_DEADLINE_MS,
+} from '../../src/agent/agy-foreground-ownership.js';
 import { AgyTranscriptBridge, type AgyTranscriptRow } from '../../src/agent/agy-transcript-bridge.js';
 const row = (step: number, type: string, content: string, source = 'MODEL'): AgyTranscriptRow => ({step_index:step,type,content,source,status:'DONE'});
 describe('AG captured native foreground ownership', () => {
@@ -1639,6 +1644,30 @@ describe('AG captured native foreground ownership', () => {
         content: `[Message] timestamp=2026-12-20T12:05:46Z sender=${convId}/task--1 priority=MESSAGE_PRIORITY_HIGH content=bad`,
       },
       {
+        name: 'missing sender in real envelope',
+        content: '[Message] timestamp=2026-12-20T12:05:46Z priority=MESSAGE_PRIORITY_HIGH content=hello',
+      },
+      {
+        name: 'empty sender in real envelope',
+        content: '[Message] timestamp=2026-12-20T12:05:46Z sender= priority=MESSAGE_PRIORITY_HIGH content=hello',
+      },
+      {
+        name: 'content before sender in envelope',
+        content: `[Message] content=spoof sender=${convId}/task-99`,
+      },
+      {
+        name: 'duplicate sender fields in envelope',
+        content: `[Message] timestamp=2026-12-20T12:05:46Z sender=${convId}/task-99 sender=peer content=done`,
+      },
+      {
+        name: 'bare Message header without fields',
+        content: '<SYSTEM_MESSAGE>\n[Message]\n</SYSTEM_MESSAGE>',
+      },
+      {
+        name: 'multiline Message header with sender on next line',
+        content: `<SYSTEM_MESSAGE>\n[Message]\ntimestamp=2026-12-20T12:05:46Z\nsender=${convId}/task-99\n</SYSTEM_MESSAGE>`,
+      },
+      {
         name: 'mixed own + real timestamped peer envelope after Command output',
         content: [
           '<SYSTEM_MESSAGE>',
@@ -1676,6 +1705,41 @@ describe('AG captured native foreground ownership', () => {
       owner.observe(row(120, 'SYSTEM_MESSAGE', c.content, 'SYSTEM'), 150, c.passedConvId ?? (c.name === 'missing conversationId' ? undefined : activeConv));
       expect(owner.observe(row(121, 'PLANNER_RESPONSE', 'Should be rejected'), 200, activeConv), c.name).toBe(false);
       expect(await owner.output(1), c.name).toBeUndefined();
+    }
+  });
+
+  it('keeps legacy behavior when conversationId is omitted and ignores plain non-envelope SYSTEM_MESSAGE rows', async () => {
+    const convId = 'conv-main-123';
+    const missingSender = row(20, 'SYSTEM_MESSAGE', '[Message] timestamp=2026-12-20T12:05:46Z content=hello', 'SYSTEM');
+    const emptySender = row(21, 'SYSTEM_MESSAGE', '[Message] timestamp=2026-12-20T12:05:46Z sender= content=hello', 'SYSTEM');
+
+    // Without conversationId, legacy sender= gate is preserved.
+    expect(isAgyNativeMessageWakeup(missingSender)).toBe(false);
+    expect(isAgyNativeMessageWakeup(emptySender)).toBe(true);
+
+    // With conversationId, both missing and empty sender fail closed as wakeups.
+    expect(isAgyNativeMessageWakeup(missingSender, convId, 10)).toBe(true);
+    expect(isAgyNativeMessageWakeup(emptySender, convId, 10)).toBe(true);
+
+    // Plain non-envelope SYSTEM_MESSAGE rows stay non-wakeups and preserve interactiveResume.
+    for (const nonEnvelope of [
+      '[Background Task] timer fired',
+      'reactive wakeup',
+      'Note mentioning [Message] inline without sender',
+    ]) {
+      const msgRow = row(11, 'SYSTEM_MESSAGE', nonEnvelope, 'SYSTEM');
+      expect(isAgyNativeMessageWakeup(msgRow, convId, 10), nonEnvelope).toBe(false);
+
+      const owner = new AgyForegroundOwnership(50);
+      owner.observe({
+        ...row(10, 'PLANNER_RESPONSE', 'Pick?'),
+        tool_calls: [{ name: 'ask_question', args: { question: 'Q?' } }],
+      }, 100, convId);
+      owner.beginTurn();
+      owner.register(1, 'Option A', false, 100);
+      expect(owner.observe(msgRow, 150, convId), nonEnvelope).toBe(false);
+      expect(owner.observe(row(12, 'PLANNER_RESPONSE', 'Continued cleanly'), 200, convId), nonEnvelope).toBe(true);
+      expect((await owner.output(1))?.content, nonEnvelope).toBe('Continued cleanly');
     }
   });
 });

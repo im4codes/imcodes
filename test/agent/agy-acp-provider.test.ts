@@ -10007,6 +10007,31 @@ rl.on('line', (line) => {
       content: '[Message] timestamp=2026-12-20T12:05:48Z sender=peer-uuid priority=MESSAGE_PRIORITY_HIGH content=wake-idle',
     });
     expect(state.agyReactive).toBe(true);
+
+    // Missing/empty sender envelopes also clear agyPendingNativeQuestion even when agyForeground is absent.
+    for (const [offset, envelope] of [
+      [110, '[Message] timestamp=2026-12-20T12:05:50Z priority=MESSAGE_PRIORITY_HIGH content=no-sender'],
+      [120, '[Message] timestamp=2026-12-20T12:05:51Z sender= priority=MESSAGE_PRIORITY_HIGH content=empty-sender'],
+    ] as const) {
+      state.agyForeground = undefined;
+      state.agyReactive = false;
+      (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+        step_index: offset,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'Confirm again?',
+        tool_calls: [{ name: 'ask_question', args: { question: 'Confirm?' } }],
+      });
+      expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: offset });
+      (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+        step_index: offset + 1,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: envelope,
+      });
+      expect(state.agyPendingNativeQuestion).toBeUndefined();
+      expect(state.agyReactive).toBe(true);
+    }
   });
 
   it('attributes ask_question interactiveResume output after own background task completion in handleAgyTranscriptRow', async () => {

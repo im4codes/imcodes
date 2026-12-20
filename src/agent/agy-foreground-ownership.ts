@@ -26,6 +26,7 @@ const ONLY_SLASH_TOKENS_RE = /^(?:\s*\/[a-z][a-z0-9_-]*)+$/i;
 const MAX_SLASH_ECHO_PEEL = 16;
 const NATIVE_MESSAGE_WAKEUP_RE = /\[Message\].*sender=/;
 const MESSAGE_HEADER_LINE_RE = /^\[Message\](?=\s|$)/;
+const MESSAGE_HEADER_MULTILINE_RE = /(?:^|\n)\[Message\](?=\s|$)/;
 const MESSAGE_HEADER_SENDER_RE = /(?:^|\s)sender=([^\s]+)/g;
 const MESSAGE_HEADER_TIMESTAMP_RE = /(?:^|\s)timestamp=\S+/;
 const MESSAGE_HEADER_CONTENT_RE = /(?:^|\s)content=/;
@@ -99,7 +100,12 @@ export function isAgyNativeMessageWakeup(
   conversationId?: string,
   afterStep?: number,
 ): boolean {
-  if (row.type !== 'SYSTEM_MESSAGE' || !NATIVE_MESSAGE_WAKEUP_RE.test(row.content ?? '')) {
+  if (row.type !== 'SYSTEM_MESSAGE') return false;
+  const content = row.content ?? '';
+  if (conversationId === undefined) {
+    return NATIVE_MESSAGE_WAKEUP_RE.test(content);
+  }
+  if (!NATIVE_MESSAGE_WAKEUP_RE.test(content) && !MESSAGE_HEADER_MULTILINE_RE.test(content)) {
     return false;
   }
   return !isOwnActiveTurnBackgroundTask(row, conversationId, afterStep);
