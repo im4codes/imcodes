@@ -18849,11 +18849,18 @@ public static class ImcodesWinUia {
 $resolveTargetProcess = {
   param($appName)
   if ([string]::IsNullOrWhiteSpace($appName)) { return $null }
-  $procName = [System.IO.Path]::GetFileNameWithoutExtension($appName)
+  $trimmedApp = $appName.Trim()
+  $fileName = [System.IO.Path]::GetFileName($trimmedApp)
   $wins = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 })
-  $candidates = @($wins | Where-Object { $_.ProcessName -ieq $procName })
+  $candidates = @($wins | Where-Object { $_.ProcessName -ieq $trimmedApp -or $_.ProcessName -ieq $fileName })
+  if ($candidates.Count -eq 0 -and $fileName.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $procName = [System.IO.Path]::GetFileNameWithoutExtension($fileName)
+    if (-not [string]::IsNullOrWhiteSpace($procName)) {
+      $candidates = @($wins | Where-Object { $_.ProcessName -ieq $procName })
+    }
+  }
   if ($candidates.Count -eq 0) {
-    $candidates = @($wins | Where-Object { $_.MainWindowTitle -like "*$appName*" })
+    $candidates = @($wins | Where-Object { $_.MainWindowTitle -like "*$trimmedApp*" })
   }
   if ($candidates.Count -eq 0) { return $null }
   if ($candidates.Count -gt 1) {
@@ -21626,6 +21633,216 @@ fn check_linux_x11_occlusion_or_missing_stacking(
     ))
 }
 
+#[cfg(any(target_os = "linux", test))]
+const LINUX_PROC_MATCH_MAX_PIDS: usize = 16;
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_PROC_SCAN_MAX_ENTRIES: usize = 4096;
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_proc_comm_matches_app(comm: &str, app: &str) -> bool {
+    let trimmed_app = app.trim();
+    if trimmed_app.is_empty()
+        || trimmed_app.contains('/')
+        || trimmed_app.contains('\\')
+        || trimmed_app.contains('\0')
+    {
+        return false;
+    }
+    let trimmed_comm = comm.trim();
+    if trimmed_comm.is_empty() {
+        return false;
+    }
+    trimmed_comm.eq_ignore_ascii_case(trimmed_app)
+        || trimmed_comm.eq_ignore_ascii_case(&format!("{trimmed_app}.bin"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dedup_linux_x11_window_ids<I>(raw_ids: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in raw_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed.chars().all(|c| c.is_ascii_digit())
+            && seen.insert(trimmed.to_string())
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn collect_matching_linux_pids_from_proc(
+    proc_root: &Path,
+    app: &str,
+    expected_uid: Option<u32>,
+    max_pids: usize,
+    max_entries: usize,
+    deadline: Option<Instant>,
+) -> Vec<u32> {
+    if max_pids == 0 || max_entries == 0 {
+        return Vec::new();
+    }
+    let trimmed_app = app.trim();
+    if trimmed_app.is_empty()
+        || trimmed_app.contains('/')
+        || trimmed_app.contains('\\')
+        || trimmed_app.contains('\0')
+    {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut matched = Vec::new();
+    let mut scanned = 0usize;
+    for entry in entries.flatten() {
+        if scanned >= max_entries || matched.len() >= max_pids {
+            break;
+        }
+        if let Some(dl) = deadline {
+            if remaining_until(dl).is_zero() {
+                break;
+            }
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        scanned += 1;
+        let pid_path = entry.path();
+        if let Some(uid) = expected_uid {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(meta) = std::fs::metadata(&pid_path) else {
+                    continue;
+                };
+                if meta.uid() != uid {
+                    continue;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = uid;
+            }
+        }
+        let Ok(comm) = std::fs::read_to_string(pid_path.join("comm")) else {
+            continue;
+        };
+        if linux_proc_comm_matches_app(&comm, trimmed_app) {
+            matched.push(pid);
+        }
+    }
+    matched
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn resolve_linux_x11_window_from_candidates(
+    ctx: &LinuxDesktopContext,
+    xdotool: &Path,
+    ids: &[String],
+    cached_active: &mut Option<Option<String>>,
+    cached_stacking: &mut Option<Vec<i64>>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<Option<String>, DirectInputOutcome> {
+    if ids.len() == 1 {
+        return Ok(Some(ids[0].clone()));
+    }
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    if cached_active.is_none() {
+        let active_argv = vec!["getactivewindow".to_string()];
+        let active = match run_linux_desktop_cmd_output(
+            ctx,
+            xdotool,
+            &active_argv,
+            None,
+            deadline,
+            cancel_rx,
+        )
+        .await
+        {
+            Ok((true, active_out)) => {
+                let trimmed = active_out.trim();
+                if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                    Some(trimmed.to_string())
+                } else {
+                    None
+                }
+            }
+            Ok((false, _)) => None,
+            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                return Err(DirectInputOutcome::Fatal {
+                    error: code.to_string(),
+                    timed_out,
+                    cancelled,
+                });
+            }
+            Err(_) => None,
+        };
+        *cached_active = Some(active);
+    }
+    let active_ref = cached_active.as_ref().and_then(|o| o.as_deref());
+    if let Some(hit) = select_linux_x11_window_id_from_candidates(ids, active_ref, &[]) {
+        return Ok(Some(hit));
+    }
+    if cached_stacking.is_none() {
+        let path_var = ctx.env.get("PATH").map(|s| s.as_str());
+        let mut stacking = Vec::new();
+        if let Some(xprop) = find_in_path_env(path_var, "xprop") {
+            let xprop_argv = vec!["-root".to_string(), "_NET_CLIENT_LIST_STACKING".to_string()];
+            match run_linux_desktop_cmd_output_bounded(
+                ctx,
+                &xprop,
+                &xprop_argv,
+                None,
+                64 * 1024,
+                deadline,
+                cancel_rx,
+            )
+            .await
+            {
+                Ok((true, stack_out, false)) => {
+                    stacking = parse_x11_client_list_stacking(&stack_out);
+                }
+                Ok((true, _, true)) | Ok((false, _, _)) => {}
+                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                    return Err(DirectInputOutcome::Fatal {
+                        error: code.to_string(),
+                        timed_out,
+                        cancelled,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        *cached_stacking = Some(stacking);
+    }
+    let stacking_ref = cached_stacking.as_deref().unwrap_or(&[]);
+    Ok(select_linux_x11_window_id_from_candidates(
+        ids,
+        active_ref,
+        stacking_ref,
+    ))
+}
+
 #[cfg(all(target_os = "linux", not(test)))]
 async fn find_linux_x11_window_id(
     ctx: &LinuxDesktopContext,
@@ -21647,91 +21864,19 @@ async fn find_linux_x11_window_id(
         ];
         match run_linux_desktop_cmd_output(ctx, xdotool, &argv, None, deadline, cancel_rx).await {
             Ok((true, out)) => {
-                let ids: Vec<String> = out
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()))
-                    .map(ToString::to_string)
-                    .collect();
-                if ids.len() == 1 {
-                    return Ok(ids[0].clone());
-                }
-                if ids.len() > 1 {
-                    if cached_active.is_none() {
-                        let active_argv = vec!["getactivewindow".to_string()];
-                        let active = match run_linux_desktop_cmd_output(
-                            ctx,
-                            xdotool,
-                            &active_argv,
-                            None,
-                            deadline,
-                            cancel_rx,
-                        )
-                        .await
-                        {
-                            Ok((true, active_out)) => {
-                                let trimmed = active_out.trim();
-                                if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
-                                    Some(trimmed.to_string())
-                                } else {
-                                    None
-                                }
-                            }
-                            Ok((false, _)) => None,
-                            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                                return Err(DirectInputOutcome::Fatal {
-                                    error: code.to_string(),
-                                    timed_out,
-                                    cancelled,
-                                });
-                            }
-                            Err(_) => None,
-                        };
-                        cached_active = Some(active);
-                    }
-                    let active_ref = cached_active.as_ref().and_then(|o| o.as_deref());
-                    if let Some(hit) = select_linux_x11_window_id_from_candidates(&ids, active_ref, &[]) {
-                        return Ok(hit);
-                    }
-                    if cached_stacking.is_none() {
-                        let path_var = ctx.env.get("PATH").map(|s| s.as_str());
-                        let mut stacking = Vec::new();
-                        if let Some(xprop) = find_in_path_env(path_var, "xprop") {
-                            let xprop_argv =
-                                vec!["-root".to_string(), "_NET_CLIENT_LIST_STACKING".to_string()];
-                            match run_linux_desktop_cmd_output_bounded(
-                                ctx,
-                                &xprop,
-                                &xprop_argv,
-                                None,
-                                64 * 1024,
-                                deadline,
-                                cancel_rx,
-                            )
-                            .await
-                            {
-                                Ok((true, stack_out, false)) => {
-                                    stacking = parse_x11_client_list_stacking(&stack_out);
-                                }
-                                Ok((true, _, true)) | Ok((false, _, _)) => {}
-                                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                                    return Err(DirectInputOutcome::Fatal {
-                                        error: code.to_string(),
-                                        timed_out,
-                                        cancelled,
-                                    });
-                                }
-                                Err(_) => {}
-                            }
-                        }
-                        cached_stacking = Some(stacking);
-                    }
-                    let stacking_ref = cached_stacking.as_deref().unwrap_or(&[]);
-                    if let Some(hit) =
-                        select_linux_x11_window_id_from_candidates(&ids, active_ref, stacking_ref)
-                    {
-                        return Ok(hit);
-                    }
+                let ids = dedup_linux_x11_window_ids(out.lines().map(ToString::to_string));
+                if let Some(hit) = resolve_linux_x11_window_from_candidates(
+                    ctx,
+                    xdotool,
+                    &ids,
+                    &mut cached_active,
+                    &mut cached_stacking,
+                    deadline,
+                    cancel_rx,
+                )
+                .await?
+                {
+                    return Ok(hit);
                 }
             }
             Ok((false, _)) => {}
@@ -21743,6 +21888,86 @@ async fn find_linux_x11_window_id(
                 });
             }
             Err(_) => {}
+        }
+    }
+    // Fallback for apps whose AT-SPI name differs from X11 WM_CLASS (e.g. LibreOffice reports
+    // AT-SPI "soffice", comm "soffice.bin", WM_CLASS "libreoffice"): only scan /proc after all
+    // three fast xdotool searches miss.
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return Err(DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        });
+    }
+    if remaining_until(deadline).is_zero() {
+        return Err(DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        });
+    }
+    let expected_uid = ctx.user.as_ref().map(|u| u.uid);
+    let pids = collect_matching_linux_pids_from_proc(
+        Path::new("/proc"),
+        app,
+        expected_uid,
+        LINUX_PROC_MATCH_MAX_PIDS,
+        LINUX_PROC_SCAN_MAX_ENTRIES,
+        Some(deadline),
+    );
+    if !pids.is_empty() {
+        let mut raw_ids = Vec::new();
+        for pid in pids {
+            if cancel_rx.has_changed().unwrap_or(false) {
+                return Err(DirectInputOutcome::Fatal {
+                    error: "authority_revoked".to_string(),
+                    timed_out: false,
+                    cancelled: true,
+                });
+            }
+            if remaining_until(deadline).is_zero() {
+                return Err(DirectInputOutcome::Fatal {
+                    error: "deadline_exceeded".to_string(),
+                    timed_out: true,
+                    cancelled: false,
+                });
+            }
+            let argv = vec![
+                "search".to_string(),
+                "--onlyvisible".to_string(),
+                "--pid".to_string(),
+                pid.to_string(),
+            ];
+            match run_linux_desktop_cmd_output(ctx, xdotool, &argv, None, deadline, cancel_rx).await
+            {
+                Ok((true, out)) => {
+                    raw_ids.extend(out.lines().map(ToString::to_string));
+                }
+                Ok((false, _)) => {}
+                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                    return Err(DirectInputOutcome::Fatal {
+                        error: code.to_string(),
+                        timed_out,
+                        cancelled,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        let ids = dedup_linux_x11_window_ids(raw_ids);
+        if let Some(hit) = resolve_linux_x11_window_from_candidates(
+            ctx,
+            xdotool,
+            &ids,
+            &mut cached_active,
+            &mut cached_stacking,
+            deadline,
+            cancel_rx,
+        )
+        .await?
+        {
+            return Ok(hit);
         }
     }
     Err(DirectInputOutcome::Fallback(
@@ -44655,13 +44880,25 @@ done
         let proc_end = script[proc_start..].find("\n}").unwrap() + proc_start;
         let proc_body = &script[proc_start..proc_end];
         assert!(
-            proc_body.contains("GetForegroundWindow()")
+            proc_body.contains("$trimmedApp = $appName.Trim()")
+                && proc_body.contains("$fileName = [System.IO.Path]::GetFileName($trimmedApp)")
+                && proc_body.contains("$_.ProcessName -ieq $trimmedApp -or $_.ProcessName -ieq $fileName")
+                && proc_body.contains("$fileName.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase)")
+                && proc_body.contains("$_.MainWindowTitle -like \"*$trimmedApp*\"")
+                && proc_body.contains("GetForegroundWindow()")
                 && proc_body.contains("GetAncestor($fg, 2)")
                 && proc_body.contains("$candidates.Count -gt 1")
                 && proc_body.contains("$_.MainWindowHandle -eq $fg")
                 && !proc_body.contains("ResolveActivePopup"),
-            "$resolveTargetProcess must prefer foreground/GA_ROOT MainWindowHandle for multi-window apps without popups"
+            "$resolveTargetProcess must preserve .bin suffix, handle .exe/paths/titles, and prefer foreground/GA_ROOT MainWindowHandle without popups"
         );
+        // Exact match on raw/filename MUST precede GetFileNameWithoutExtension stripping.
+        let exact_pos = proc_body
+            .find("$_.ProcessName -ieq $trimmedApp -or $_.ProcessName -ieq $fileName")
+            .unwrap();
+        let strip_pos = proc_body.find("GetFileNameWithoutExtension($fileName)").unwrap();
+        let title_pos = proc_body.find("$_.MainWindowTitle -like").unwrap();
+        assert!(exact_pos < strip_pos && strip_pos < title_pos);
         let uia_start = script.find("if ([string]$payload.action -eq 'uiaTree')").unwrap();
         let uia_end = script[uia_start..].find("if ([string]$payload.action -eq 'uiaElementAction')").unwrap() + uia_start;
         assert!(
@@ -45319,6 +45556,111 @@ SCREEN=0
             ),
             None
         );
+
+        // Linux /proc/<pid>/comm matching (exact app or <app>.bin; reject substring/traversal).
+        assert!(linux_proc_comm_matches_app("soffice.bin", "soffice"));
+        assert!(linux_proc_comm_matches_app("soffice.bin\n", "soffice"));
+        assert!(linux_proc_comm_matches_app("soffice", "soffice"));
+        assert!(linux_proc_comm_matches_app("SOFFICE.BIN", "soffice"));
+        for (comm, app) in [
+            ("mysoffice", "soffice"),
+            ("soffice.bin.bak", "soffice"),
+            ("soffice.bak", "soffice"),
+            ("soffice", "a/b"),
+            ("soffice", "a\\b"),
+            ("", "soffice"),
+            ("soffice", ""),
+            ("soffice", "   "),
+            ("soffice", "sof\0fice"),
+        ] {
+            assert!(
+                !linux_proc_comm_matches_app(comm, app),
+                "expected reject for comm={comm:?} app={app:?}"
+            );
+        }
+
+        // Window ID deduplication preserves first-seen order and drops non-numeric lines.
+        assert_eq!(
+            dedup_linux_x11_window_ids(vec![
+                "202".into(),
+                "  101 ".into(),
+                "202".into(),
+                "".into(),
+                "abc".into(),
+                "303".into(),
+                "101".into(),
+            ]),
+            vec!["202".to_string(), "101".to_string(), "303".to_string()]
+        );
+
+        // Bounded /proc/<pid>/comm scanning with temp fixture dir.
+        let fake_proc = std::env::temp_dir().join(format!(
+            "imcodes-fake-proc-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&fake_proc).unwrap();
+        for (name, comm) in [
+            ("1001", "soffice.bin\n"),
+            ("1002", "soffice\n"),
+            ("1003", "mysoffice\n"),
+            ("1004", "soffice.bin.bak\n"),
+            ("notapid", "soffice.bin\n"),
+        ] {
+            let p = fake_proc.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("comm"), comm).unwrap();
+        }
+        let mut found = collect_matching_linux_pids_from_proc(
+            &fake_proc,
+            "soffice",
+            None,
+            16,
+            4096,
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        found.sort_unstable();
+        assert_eq!(found, vec![1001, 1002]);
+        // max_pids cap is strictly enforced.
+        let capped = collect_matching_linux_pids_from_proc(&fake_proc, "soffice", None, 1, 4096, None);
+        assert_eq!(capped.len(), 1);
+        // Expired deadline returns empty immediately.
+        let expired = collect_matching_linux_pids_from_proc(
+            &fake_proc,
+            "soffice",
+            None,
+            16,
+            4096,
+            Some(Instant::now() - Duration::from_millis(1)),
+        );
+        assert!(expired.is_empty());
+        // Invalid app containing '/' returns empty.
+        assert!(collect_matching_linux_pids_from_proc(&fake_proc, "foo/bar", None, 16, 4096, None).is_empty());
+        // UID filtering matches owner and rejects mismatched uid on Unix.
+        #[cfg(unix)]
+        {
+            let cur_uid = unsafe { libc::geteuid() };
+            let mut same_uid = collect_matching_linux_pids_from_proc(
+                &fake_proc,
+                "soffice",
+                Some(cur_uid),
+                16,
+                4096,
+                None,
+            );
+            same_uid.sort_unstable();
+            assert_eq!(same_uid, vec![1001, 1002]);
+            let wrong_uid = cur_uid.wrapping_add(1);
+            let none_uid = collect_matching_linux_pids_from_proc(
+                &fake_proc,
+                "soffice",
+                Some(wrong_uid),
+                16,
+                4096,
+                None,
+            );
+            assert!(none_uid.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&fake_proc);
 
         // Linux pre-dispatch occlusion/bounds/activate rejections fail closed; tool/spawn issues stay Fallback.
         for code in [
