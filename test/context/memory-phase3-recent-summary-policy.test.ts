@@ -1546,4 +1546,96 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
       setMemoryDaemonEnabled(true);
     }
   });
+
+  it('R5-P0-1: releases current-daemon claim on lost claim receipt, listContextEvents error, and failed initial release while protecting other owners', async () => {
+    const t0 = Date.now();
+    const makeIngestion = (instanceId: string) => new LiveContextIngestion({
+      sessionLookup: () => undefined,
+      resolveBootstrap: async () => ({ namespace, diagnostics: [] }),
+      sourceServerId: 'srv-r5-p1',
+      instanceId,
+      compressor: makeOkCompressor('## Done\nrecovered after rpc fault'),
+    });
+
+    // Case 1: claim succeeded, listContextEvents throws once AND initial release fails once ->
+    // same coordinator recovers on next poll across worker DB reopen.
+    const tListErr: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_r5_listerr' };
+    const ing1 = makeIngestion('inst-r5-1');
+    await ing1.flushDueTargets(t0); // complete initial orphan recovery
+    await ing1.coordinator.ingestEvent({ id: 'evt-r5-1', target: tListErr, eventType: 'assistant.text', content: 'single turn', createdAt: t0 });
+    addPendingForceFlushTargets([serializeContextTarget(tListErr)]);
+
+    const client = getContextStoreClient();
+    const realRun = client.run.bind(client);
+    let failListOnce = true;
+    let failReleaseOnce = true;
+    const spy1 = vi.spyOn(client, 'run').mockImplementation((op, args, opts) => {
+      if (op === 'listContextEvents' && failListOnce) {
+        failListOnce = false;
+        return Promise.reject(Object.assign(new Error('worker down'), { code: 'context_store_unavailable' }));
+      }
+      if (op === 'releaseClaimedContextJob' && failReleaseOnce) {
+        failReleaseOnce = false;
+        return Promise.reject(Object.assign(new Error('release down'), { code: 'context_store_unavailable' }));
+      }
+      return realRun(op, args, opts);
+    });
+    await expect(ing1.flushDueTargets(t0 + 1_000)).rejects.toThrow('worker down');
+    spy1.mockRestore();
+
+    // Simulate worker DB reopen keeping the SAME coordinator instance.
+    resetContextStoreClientForTests();
+    resetContextStoreForTests();
+    await ing1.flushDueTargets(t0 + 5_000);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tListErr.sessionName })).toHaveLength(1);
+    expect(listPendingForceFlushTargets()).toEqual([]);
+    await ing1.flushDueTargets(t0 + 750_000);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tListErr.sessionName })).toHaveLength(1);
+
+    // Case 2: claim UPDATE actually committed, then RPC threw lost-receipt error ->
+    // released conditionally back to pending and recovered on next poll by SAME coordinator.
+    const tLostAck: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_r5_lostack' };
+    await ing1.coordinator.ingestEvent({ id: 'evt-r5-2', target: tLostAck, eventType: 'assistant.text', content: 'lost ack turn', createdAt: t0 + 10_000 });
+    addPendingForceFlushTargets([serializeContextTarget(tLostAck)]);
+    const client2 = getContextStoreClient();
+    const realRun2 = client2.run.bind(client2);
+    let loseClaimAckOnce = true;
+    const spy2 = vi.spyOn(client2, 'run').mockImplementation(async (op, args, opts) => {
+      if (op === 'claimContextJob' && loseClaimAckOnce) {
+        loseClaimAckOnce = false;
+        await realRun2(op, args, opts); // commit claim in SQLite first
+        throw Object.assign(new Error('receipt lost'), { code: 'context_store_indeterminate' });
+      }
+      return realRun2(op, args, opts);
+    });
+    await expect(ing1.flushDueTargets(t0 + 10_000)).rejects.toThrow('receipt lost');
+    spy2.mockRestore();
+    const dbCheck = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    const row = dbCheck.prepare('SELECT status, claim_owner FROM context_jobs WHERE session_name = ?').get(tLostAck.sessionName) as { status: string; claim_owner: string | null };
+    dbCheck.close();
+    expect(row.status).toBe('pending');
+    expect(row.claim_owner).toBeNull();
+    await ing1.flushDueTargets(t0 + 11_000);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tLostAck.sessionName })).toHaveLength(1);
+    expect(listPendingForceFlushTargets()).toEqual([]);
+
+    // Case 3: another owner's claim is NEVER released by conditional cleanup on fault.
+    const tOther: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_r5_other' };
+    const otherJob = enqueueContextJob(tOther, 'materialize_session', 'manual', t0 + 20_000);
+    expect(claimContextJob(otherJob.id, t0 + 20_000, 'other-owner:att1')).toBe(true);
+    let failClaimNoCommit = true;
+    const spy3 = vi.spyOn(client2, 'run').mockImplementation((op, args, opts) => {
+      if (op === 'claimContextJob' && failClaimNoCommit) {
+        failClaimNoCommit = false;
+        return Promise.reject(Object.assign(new Error('indeterminate'), { code: 'context_store_indeterminate' }));
+      }
+      return realRun2(op, args, opts);
+    });
+    await expect(ing1.coordinator.materializeTarget(tOther, 'manual', t0 + 20_000)).rejects.toThrow('indeterminate');
+    spy3.mockRestore();
+    const dbCheck2 = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    const otherRow = dbCheck2.prepare('SELECT status, claim_owner FROM context_jobs WHERE id = ?').get(otherJob.id) as { status: string; claim_owner: string | null };
+    dbCheck2.close();
+    expect(otherRow).toEqual({ status: 'running', claim_owner: 'other-owner:att1' });
+  });
 });

@@ -432,13 +432,13 @@ export class MaterializationCoordinator {
     }
   }
 
-  private async releasePausedClaimedJobs(now = Date.now()): Promise<void> {
+  private async releasePausedClaimedJobs(_now = Date.now()): Promise<void> {
     if (this.pausedClaimedJobs.size === 0 || !isMemoryDaemonEnabled()) return;
     const client = getContextStoreClient();
     for (const [jobId, claimOwner] of [...this.pausedClaimedJobs.entries()]) {
       if (!isMemoryDaemonEnabled()) return;
       try {
-        await client.run<boolean>('releaseClaimedContextJob', [jobId, now, claimOwner]);
+        await client.run<boolean>('releaseClaimedContextJob', [jobId, Date.now(), claimOwner]);
         this.pausedClaimedJobs.delete(jobId);
       } catch {
         // Retain un-released job IDs so the next enabled pass can retry safely.
@@ -471,7 +471,19 @@ export class MaterializationCoordinator {
     if (!isMemoryDaemonEnabled() || isCancelled?.()) return { replicationQueued: false, disabled: true };
     const claimOwner = `${this._instanceId}:${randomUUID()}`;
     // Always stamp lease `updated_at` with wall-clock claim time (never historical event `now`).
-    const claimed = await client.run<boolean>('claimContextJob', [job.id, Date.now(), claimOwner]);
+    let claimed: boolean;
+    try {
+      claimed = await client.run<boolean>('claimContextJob', [job.id, Date.now(), claimOwner]);
+    } catch (error) {
+      // Claim UPDATE may have committed before receipt was lost (e.g. timeout / indeterminate).
+      // Conditionally release only this unique claimOwner (or enqueue in pausedClaimedJobs).
+      if (isMemoryDisabledError(error) || !isMemoryDaemonEnabled()) {
+        this.pauseClaimedMaterializationJob(job.id, claimOwner);
+      } else {
+        await this.releaseClaimedJobNow(job.id, claimOwner, Date.now());
+      }
+      throw error;
+    }
     if (!claimed) {
       // Another overlapping poll pass already owns this exact job. Returning
       // before the staged-event read is essential: compressor inputs capture
@@ -480,29 +492,34 @@ export class MaterializationCoordinator {
       return { replicationQueued: false };
     }
     options?.onClaimed?.(job.id, claimOwner);
-    if (!isMemoryDaemonEnabled() || isCancelled?.()) {
-      return isCancelled?.()
-        ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
-        : this.pauseClaimedMaterializationJob(job.id, claimOwner);
-    }
-    // Heavy reads run in the worker when warm (staged events can be large), off
-    // the daemon main thread; in-process fallback when not ready.
-    const allEvents = await client.run<LocalContextEvent[]>(
-      'listContextEvents', [target],
-    );
-    if (!isMemoryDaemonEnabled() || isCancelled?.()) {
-      return isCancelled?.()
-        ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
-        : this.pauseClaimedMaterializationJob(job.id, claimOwner);
-    }
-    // Only memory-eligible events are used for summary generation.
-    // Streaming deltas, tool calls/results, and system events are excluded.
-    const events = allEvents.filter((e) => {
-      if (!isMemoryEligibleEvent(e.eventType) || isElidedOnlyMemoryText(e.content ?? '')) return false;
-      if ((e.eventType === 'assistant.text' || e.eventType === 'assistant.turn') && isMemoryNoiseTurn(e.content)) return false;
-      return true;
-    });
-    const sourceEventIds = allEvents.map((event) => event.id);
+    let commit: MaterializationCommitResult;
+    let allEvents: LocalContextEvent[];
+    let sourceEventIds: string[];
+    let compression: CompressionResult;
+    try {
+      if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+        return isCancelled?.()
+          ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
+          : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+      }
+      // Heavy reads run in the worker when warm (staged events can be large), off
+      // the daemon main thread; in-process fallback when not ready.
+      allEvents = await client.run<LocalContextEvent[]>(
+        'listContextEvents', [target],
+      );
+      if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+        return isCancelled?.()
+          ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
+          : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+      }
+      // Only memory-eligible events are used for summary generation.
+      // Streaming deltas, tool calls/results, and system events are excluded.
+      const events = allEvents.filter((e) => {
+        if (!isMemoryEligibleEvent(e.eventType) || isElidedOnlyMemoryText(e.content ?? '')) return false;
+        if ((e.eventType === 'assistant.text' || e.eventType === 'assistant.turn') && isMemoryNoiseTurn(e.content)) return false;
+        return true;
+      });
+      sourceEventIds = allEvents.map((event) => event.id);
     const hadNoiseAssistantTurn = allEvents.some((event) =>
       (event.eventType === 'assistant.text' || event.eventType === 'assistant.turn') && isMemoryNoiseTurn(event.content),
     );
@@ -552,7 +569,6 @@ export class MaterializationCoordinator {
       this._resolveUsageContext?.(target),
     );
     const compressFn = this._compressor ?? compressWithSdk;
-    let compression: CompressionResult;
     try {
       const pinnedNotes = target.namespace.scope === 'personal'
         ? await collectPinnedNotesForNamespace(target.namespace)
@@ -924,7 +940,6 @@ export class MaterializationCoordinator {
       targetKey: serializeContextTarget(target),
       bucketIndex: computeSummaryBucketIndex(now, this._bucketWindowMs),
     };
-    let commit: MaterializationCommitResult;
     try {
       commit = await this.runMaterializationCommit({
         archiveEvents: allEvents,
@@ -967,6 +982,17 @@ export class MaterializationCoordinator {
         replicationQueued: false,
         compression,
       };
+    }
+    } catch (error) {
+      // Any uncaught RPC/runtime error after claiming must conditionally release
+      // this exact claimOwner (or enqueue in pausedClaimedJobs when release fails)
+      // so the same daemon never leaves a job stuck in `running`.
+      if (isMemoryDisabledError(error) || !isMemoryDaemonEnabled()) {
+        this.pauseClaimedMaterializationJob(job.id, claimOwner);
+      } else {
+        await this.releaseClaimedJobNow(job.id, claimOwner, Date.now());
+      }
+      throw error;
     }
 
     const summaryProjection = commit.summaryProjection;
