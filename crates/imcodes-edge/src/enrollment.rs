@@ -1,6 +1,7 @@
 use crate::config::{
-    host_name_fallback, now_epoch_ms, runtime_arch, runtime_os, ABI_PROFILE_EDGE, EdgeConfig,
+    now_epoch_ms, runtime_arch, runtime_os, ABI_PROFILE_EDGE, EdgeConfig,
 };
+use crate::hardware_id::enrollment_hostname_fallback;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -348,6 +349,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Redeems an enrollment payload against `<serverUrl>/api/enroll/v2/redeem`.
 pub async fn redeem_enrollment_v2(payload: &EnrollmentPayload) -> Result<ControlledNodeCredential, String> {
+    let hostname = enrollment_hostname_fallback();
+    redeem_enrollment_v2_with_hostname(payload, &hostname).await
+}
+
+pub(crate) async fn redeem_enrollment_v2_with_hostname(
+    payload: &EnrollmentPayload,
+    hostname: &str,
+) -> Result<ControlledNodeCredential, String> {
     let validated = validate_enrollment_payload(payload)?;
     let node_token = generate_random_hex_token(32)?;
     let node_token_hash = sha256_hex(node_token.as_bytes());
@@ -365,7 +374,7 @@ pub async fn redeem_enrollment_v2(payload: &EnrollmentPayload) -> Result<Control
         "enrollToken": validated.enroll_token,
         "installId": install_id,
         "nodeTokenHash": node_token_hash,
-        "hostname": host_name_fallback(),
+        "hostname": hostname,
         "os": runtime_os(),
         "arch": runtime_arch(),
         "abiProfile": ABI_PROFILE_EDGE,
@@ -443,12 +452,15 @@ pub async fn redeem_enrollment_v2(payload: &EnrollmentPayload) -> Result<Control
     })
 }
 
-fn sanitize_anonymous_device_name(raw: Option<&str>) -> Option<String> {
+fn sanitize_anonymous_device_name_with_fallback<F>(raw: Option<&str>, fallback: F) -> Option<String>
+where
+    F: FnOnce() -> String,
+{
     let candidate = raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .unwrap_or_else(host_name_fallback);
+        .unwrap_or_else(fallback);
     let trimmed: String = candidate.trim().chars().take(64).collect();
     if trimmed.is_empty() {
         None
@@ -462,6 +474,17 @@ pub async fn anonymous_enroll(
     server_url: &str,
     node_role: Option<&str>,
     device_name: Option<&str>,
+    install_id: Option<&str>,
+) -> Result<ControlledNodeCredential, String> {
+    let resolved_device_name =
+        sanitize_anonymous_device_name_with_fallback(device_name, enrollment_hostname_fallback);
+    anonymous_enroll_with_resolved_name(server_url, node_role, resolved_device_name, install_id).await
+}
+
+async fn anonymous_enroll_with_resolved_name(
+    server_url: &str,
+    node_role: Option<&str>,
+    resolved_device_name: Option<String>,
     install_id: Option<&str>,
 ) -> Result<ControlledNodeCredential, String> {
     let origin = normalize_server_origin(server_url)?;
@@ -481,8 +504,8 @@ pub async fn anonymous_enroll(
         "nodeRole": role,
         "installId": resolved_install_id,
     });
-    if let Some(name) = sanitize_anonymous_device_name(device_name) {
-        body["deviceName"] = Value::String(name);
+    if let Some(ref name) = resolved_device_name {
+        body["deviceName"] = Value::String(name.clone());
     }
 
     let endpoint = format!("{origin}/api/enroll/anonymous");
@@ -561,7 +584,7 @@ pub async fn anonymous_enroll(
         abi_profile: ABI_PROFILE_EDGE.to_string(),
         node_role: resp_role,
         ref_name: None,
-        display_name: sanitize_anonymous_device_name(device_name),
+        display_name: resolved_device_name,
         enrolled_at: Some(now_epoch_ms()),
         bound_user: None,
         claim_state: Some(claim_state),
@@ -1537,5 +1560,144 @@ mod tests {
         assert_eq!(polled.node_id.as_deref(), Some("2345678901"));
 
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redeem_and_anonymous_enroll_send_aikvm_serial_hostname_and_preserve_explicit_name() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("imcodes_enroll_hwid_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_dir.join("etc/one-kvm")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("proc")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("sys/block/mmcblk1/device")).unwrap();
+        std::fs::write(tmp_dir.join("etc/one-kvm/one-kvm.db"), b"sqlite").unwrap();
+        std::fs::write(
+            tmp_dir.join("proc/cpuinfo"),
+            b"Serial\t\t: 0000000000000000\n",
+        )
+        .unwrap();
+        std::fs::write(tmp_dir.join("sys/block/mmcblk1/device/type"), b"MMC\n").unwrap();
+        std::fs::write(
+            tmp_dir.join("sys/block/mmcblk1/device/serial"),
+            b"0x016f41b1\n",
+        )
+        .unwrap();
+
+        let ctx = crate::hardware_id::HardwareSerialProbeContext::isolated(&tmp_dir);
+        let aikvm_hostname = crate::hardware_id::enrollment_hostname_for_host("onecloud", &ctx);
+        assert_eq!(aikvm_hostname, "onecloud-016f41b1");
+
+        // Explicit device_name must win over fallback; None / blank must use the AIKVM serial name.
+        assert_eq!(
+            sanitize_anonymous_device_name_with_fallback(None, || aikvm_hostname.clone()),
+            Some("onecloud-016f41b1".to_string())
+        );
+        assert_eq!(
+            sanitize_anonymous_device_name_with_fallback(Some("   "), || aikvm_hostname.clone()),
+            Some("onecloud-016f41b1".to_string())
+        );
+        assert_eq!(
+            sanitize_anonymous_device_name_with_fallback(
+                Some("Custom Lab Box"),
+                || aikvm_hostname.clone()
+            ),
+            Some("Custom Lab Box".to_string())
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let origin_srv = origin.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: Value = serde_json::from_str(body_part).unwrap();
+                captured.push(parsed);
+                let (status, resp_body) = if idx == 0 {
+                    assert!(req.starts_with("POST /api/enroll/v2/redeem "), "{req}");
+                    (
+                        "200 OK",
+                        json!({
+                            "serverId": "srv_redeem_1",
+                            "nodeId": "3456789012",
+                            "nodeRole": "controlled",
+                            "abiProfile": ABI_PROFILE_EDGE,
+                            "displayName": "onecloud-016f41b1 (linux)",
+                        }),
+                    )
+                } else {
+                    assert!(req.starts_with("POST /api/enroll/anonymous "), "{req}");
+                    (
+                        "201 Created",
+                        json!({
+                            "serverId": format!("srv_anon_{idx}"),
+                            "token": "tok_anon_secret",
+                            "nodeId": "3456789012",
+                            "serverUrl": origin_srv,
+                            "claimState": "unclaimed",
+                            "nodeRole": "controlled",
+                        }),
+                    )
+                };
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            captured
+        });
+
+        let payload = EnrollmentPayload {
+            server_url: origin.clone(),
+            enroll_token: "enr_test_token_1234567890abcdef".to_string(),
+            abi_profile: Some(ABI_PROFILE_EDGE.to_string()),
+            owner_name: None,
+            with_remote_desktop: None,
+        };
+        let redeemed = redeem_enrollment_v2_with_hostname(&payload, &aikvm_hostname)
+            .await
+            .unwrap();
+        assert_eq!(redeemed.display_name.as_deref(), Some("onecloud-016f41b1 (linux)"));
+
+        let anon_default = anonymous_enroll_with_resolved_name(
+            &origin,
+            None,
+            sanitize_anonymous_device_name_with_fallback(None, || aikvm_hostname.clone()),
+            Some("inst_anon_default"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(anon_default.display_name.as_deref(), Some("onecloud-016f41b1"));
+
+        let anon_explicit = anonymous_enroll_with_resolved_name(
+            &origin,
+            None,
+            sanitize_anonymous_device_name_with_fallback(
+                Some("Custom Lab Box"),
+                || aikvm_hostname.clone(),
+            ),
+            Some("inst_anon_explicit"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(anon_explicit.display_name.as_deref(), Some("Custom Lab Box"));
+
+        let captured = server_task.await.unwrap();
+        assert_eq!(captured[0]["hostname"], json!("onecloud-016f41b1"));
+        assert_eq!(captured[1]["deviceName"], json!("onecloud-016f41b1"));
+        assert_eq!(captured[2]["deviceName"], json!("Custom Lab Box"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

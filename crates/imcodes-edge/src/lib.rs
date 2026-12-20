@@ -5,6 +5,7 @@ pub mod enrollment;
 pub mod exec;
 pub mod extension;
 pub mod file_transfer;
+pub mod hardware_id;
 pub mod install_report;
 pub mod instance_lock;
 pub mod kvm;
