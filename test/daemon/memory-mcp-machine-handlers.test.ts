@@ -152,8 +152,17 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
     expect((r as { text: string }).text).toContain('get_app_state');
     const tools = await handlers[computerUseDocs]({ topic: 'tools' });
     expect(tools).toMatchObject({ status: 'ok', topic: 'tools' });
-    expect((tools as { text: string }).text).toContain('screen-absolute coordinates');
-    expect((tools as { text: string }).text).toContain('window-relative coordinates');
+    const toolsText = (tools as { text: string }).text;
+    expect(toolsText).toContain('screen-absolute coordinates');
+    expect(toolsText).toContain('On macOS native app coordinate paths');
+    expect(toolsText).toContain('window-relative coordinates');
+    expect(toolsText).toContain('AIKVM (kvm.aikvm.v1)');
+    expect(toolsText).toContain('frame coordinates directly');
+    const callSchema = (await import('../../shared/memory-mcp-contracts.js')).MEMORY_MCP_TOOL_CONTRACTS[computerUseCall];
+    const argsDesc = String((callSchema.inputSchema as { properties: { arguments: { description: string } } }).properties.arguments.description);
+    expect(argsDesc).toContain('macOS native {app,x,y} is window-relative');
+    expect(argsDesc).toContain('screen-absolute');
+    expect(argsDesc).toContain('AIKVM x/y is frame-relative');
   });
 
   it('computer_use_call validates input before dispatching', async () => {

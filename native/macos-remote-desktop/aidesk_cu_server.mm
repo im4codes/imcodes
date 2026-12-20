@@ -98,6 +98,14 @@ bool BoundsMatchFocusedWindow(CGRect a, CGRect b) {
          std::fabs(a.size.height - b.size.height) <= 2.0;
 }
 
+float ComputeAxHintTimeoutSec(std::chrono::steady_clock::time_point deadline,
+                              std::chrono::steady_clock::time_point now) {
+  auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+  if (remMs <= 0) return 0.0f;
+  // Strictly cap by remaining request budget (never raise 1-9ms up to 10ms) and 50ms per AX call.
+  return std::min(static_cast<float>(remMs) / 1000.0f, 0.05f);
+}
+
 bool QueryAxFocusedWindowHint(pid_t activePid,
                               std::chrono::steady_clock::time_point deadline,
                               CGRect* outFrame,
@@ -107,14 +115,7 @@ bool QueryAxFocusedWindowHint(pid_t activePid,
   if (outTitle) *outTitle = nil;
   if (outTimedOut) *outTimedOut = false;
   if (activePid <= 0 || !AXIsProcessTrusted()) return false;
-  auto remHintTimeoutSec = [&]() -> float {
-    auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                     deadline - std::chrono::steady_clock::now())
-                     .count();
-    if (remMs <= 0) return 0.0f;
-    return std::clamp(static_cast<float>(remMs) / 1000.0f, 0.01f, 0.05f);
-  };
-  float timeoutSec = remHintTimeoutSec();
+  float timeoutSec = ComputeAxHintTimeoutSec(deadline, std::chrono::steady_clock::now());
   if (timeoutSec <= 0.0f) {
     if (outTimedOut) *outTimedOut = true;
     return false;
@@ -130,7 +131,7 @@ bool QueryAxFocusedWindowHint(pid_t activePid,
     return false;
   }
   if (!focusedWin) return false;
-  timeoutSec = remHintTimeoutSec();
+  timeoutSec = ComputeAxHintTimeoutSec(deadline, std::chrono::steady_clock::now());
   if (timeoutSec <= 0.0f) {
     if (outTimedOut) *outTimedOut = true;
     return false;
@@ -1531,7 +1532,7 @@ NSUInteger SelectTargetWindowCandidateIndex(
     CGRect focusedFrame,
     NSString* focusedTitle) {
   if (candidates.empty()) return NSNotFound;
-  if (candidates.size() == 1 || !hasFocusedHint) {
+  if (!hasFocusedHint) {
     return 0;
   }
   NSUInteger bestIdx = NSNotFound;
@@ -1545,15 +1546,73 @@ NSUInteger SelectTargetWindowCandidateIndex(
     }
     if (bestIdx == NSNotFound) bestIdx = i;
   }
-  return bestIdx != NSNotFound ? bestIdx : 0;
+  // When AX confirmed a focused window, fail closed (NSNotFound) if that geometry is gone.
+  return bestIdx;
 }
 
-bool ResolveScreenPointForRequest(
+bool CollectTargetWindowCandidates(
+    NSArray* arr,
+    NSString* app,
+    pid_t bundlePid,
+    std::vector<WindowCandidateRect>* outCandidates) {
+  outCandidates->clear();
+  for (NSUInteger i = 0; i < arr.count; ++i) {
+    NSDictionary* entry = arr[i];
+    NSNumber* layer = entry[(id)kCGWindowLayer];
+    if (!layer || layer.intValue != 0) continue;
+    NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
+    CGRect bounds = CGRectZero;
+    if (!boundsDict ||
+        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+      continue;
+    }
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
+    NSString* owner = entry[(id)kCGWindowOwnerName];
+    if ([owner isKindOfClass:[NSString class]] && AppMatchesTarget(owner, app)) {
+      NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
+      outCandidates->push_back(WindowCandidateRect{
+          bounds,
+          SanitizeInlineText(entry[(id)kCGWindowName], 160),
+          i,
+          pidNum ? static_cast<pid_t>(pidNum.intValue) : 0,
+      });
+    }
+  }
+  if (outCandidates->empty() && bundlePid > 0) {
+    for (NSUInteger i = 0; i < arr.count; ++i) {
+      NSDictionary* entry = arr[i];
+      NSNumber* layer = entry[(id)kCGWindowLayer];
+      if (!layer || layer.intValue != 0) continue;
+      NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
+      if (!pidNum || pidNum.intValue != bundlePid) continue;
+      NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
+      CGRect bounds = CGRectZero;
+      if (!boundsDict ||
+          !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+        continue;
+      }
+      if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
+      outCandidates->push_back(WindowCandidateRect{
+          bounds,
+          SanitizeInlineText(entry[(id)kCGWindowName], 160),
+          i,
+          bundlePid,
+      });
+    }
+  }
+  return !outCandidates->empty();
+}
+
+template <typename CopyListFn, typename QueryAxFn>
+bool ResolveWindowPointWithProviders(
     NSDictionary* req,
     NSString* xKey,
     NSString* yKey,
     bool checkOcclusion,
     std::chrono::steady_clock::time_point deadline,
+    pid_t bundlePid,
+    CopyListFn&& copyWindowList,
+    QueryAxFn&& queryAxHint,
     CGPoint* outPt,
     NSString** outErrCode) {
   double x = 0.0;
@@ -1582,68 +1641,13 @@ bool ResolveScreenPointForRequest(
     if (outErrCode) *outErrCode = @"coords_out_of_window";
     return false;
   }
-  CFArrayRef list = CGWindowListCopyWindowInfo(
-      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-      kCGNullWindowID);
-  if (!list) {
+  NSArray* arr = copyWindowList();
+  if (!arr) {
     if (outErrCode) *outErrCode = @"macos_window_list_unavailable";
     return false;
   }
-  NSArray* arr = CFBridgingRelease(list);
-  pid_t bundlePid = 0;
-  if ([app containsString:@"."]) {
-    NSArray<NSRunningApplication*>* apps =
-        [NSRunningApplication runningApplicationsWithBundleIdentifier:app];
-    if (apps.count > 0 && apps.firstObject.processIdentifier > 0) {
-      bundlePid = apps.firstObject.processIdentifier;
-    }
-  }
   std::vector<WindowCandidateRect> candidates;
-  for (NSUInteger i = 0; i < arr.count; ++i) {
-    NSDictionary* entry = arr[i];
-    NSNumber* layer = entry[(id)kCGWindowLayer];
-    if (!layer || layer.intValue != 0) continue;
-    NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
-    CGRect bounds = CGRectZero;
-    if (!boundsDict ||
-        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
-      continue;
-    }
-    if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
-    NSString* owner = entry[(id)kCGWindowOwnerName];
-    if ([owner isKindOfClass:[NSString class]] && AppMatchesTarget(owner, app)) {
-      NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
-      candidates.push_back(WindowCandidateRect{
-          bounds,
-          SanitizeInlineText(entry[(id)kCGWindowName], 160),
-          i,
-          pidNum ? static_cast<pid_t>(pidNum.intValue) : 0,
-      });
-    }
-  }
-  if (candidates.empty() && bundlePid > 0) {
-    for (NSUInteger i = 0; i < arr.count; ++i) {
-      NSDictionary* entry = arr[i];
-      NSNumber* layer = entry[(id)kCGWindowLayer];
-      if (!layer || layer.intValue != 0) continue;
-      NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
-      if (!pidNum || pidNum.intValue != bundlePid) continue;
-      NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
-      CGRect bounds = CGRectZero;
-      if (!boundsDict ||
-          !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
-        continue;
-      }
-      if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
-      candidates.push_back(WindowCandidateRect{
-          bounds,
-          SanitizeInlineText(entry[(id)kCGWindowName], 160),
-          i,
-          bundlePid,
-      });
-    }
-  }
-  if (candidates.empty()) {
+  if (!CollectTargetWindowCandidates(arr, app, bundlePid, &candidates)) {
     if (outErrCode) *outErrCode = @"window_not_found";
     return false;
   }
@@ -1666,13 +1670,32 @@ bool ResolveScreenPointForRequest(
     NSString* focusedTitle = nil;
     bool axTimedOut = false;
     bool hasFocusedHint =
-        QueryAxFocusedWindowHint(targetPid, deadline, &focusedFrame, &focusedTitle, &axTimedOut);
+        queryAxHint(targetPid, deadline, &focusedFrame, &focusedTitle, &axTimedOut);
     if (axTimedOut) {
       if (outErrCode) *outErrCode = @"deadline_exceeded";
       return false;
     }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      if (outErrCode) *outErrCode = @"deadline_exceeded";
+      return false;
+    }
+    // Refresh CGWindowList AFTER the synchronous AX query so bounds and occlusion
+    // checks reflect the current stacking order rather than a stale pre-AX snapshot.
+    arr = copyWindowList();
+    if (!arr) {
+      if (outErrCode) *outErrCode = @"macos_window_list_unavailable";
+      return false;
+    }
+    if (!CollectTargetWindowCandidates(arr, app, bundlePid, &candidates)) {
+      if (outErrCode) *outErrCode = @"window_not_found";
+      return false;
+    }
     selectedIdx = SelectTargetWindowCandidateIndex(
         candidates, targetPid, hasFocusedHint, focusedFrame, focusedTitle);
+    if (selectedIdx == NSNotFound) {
+      if (outErrCode) *outErrCode = @"window_not_found";
+      return false;
+    }
   }
   NSUInteger matchedIdx = candidates[selectedIdx].index;
   CGRect bounds = candidates[selectedIdx].bounds;
@@ -1705,6 +1728,51 @@ bool ResolveScreenPointForRequest(
   }
   *outPt = CGPointMake(sx, sy);
   return true;
+}
+
+bool ResolveScreenPointForRequest(
+    NSDictionary* req,
+    NSString* xKey,
+    NSString* yKey,
+    bool checkOcclusion,
+    std::chrono::steady_clock::time_point deadline,
+    CGPoint* outPt,
+    NSString** outErrCode) {
+  NSString* app = [req[@"app"] isKindOfClass:[NSString class]]
+                      ? [(NSString*)req[@"app"] stringByTrimmingCharactersInSet:
+                                                     [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                      : @"";
+  pid_t bundlePid = 0;
+  if ([app containsString:@"."]) {
+    NSArray<NSRunningApplication*>* apps =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:app];
+    if (apps.count > 0 && apps.firstObject.processIdentifier > 0) {
+      bundlePid = apps.firstObject.processIdentifier;
+    }
+  }
+  return ResolveWindowPointWithProviders(
+      req,
+      xKey,
+      yKey,
+      checkOcclusion,
+      deadline,
+      bundlePid,
+      []() -> NSArray* {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID);
+        if (!list) return nil;
+        return CFBridgingRelease(list);
+      },
+      [](pid_t pid,
+         std::chrono::steady_clock::time_point dl,
+         CGRect* outFrame,
+         NSString** outTitle,
+         bool* outTimedOut) -> bool {
+        return QueryAxFocusedWindowHint(pid, dl, outFrame, outTitle, outTimedOut);
+      },
+      outPt,
+      outErrCode);
 }
 
 class CuStdinReader {
@@ -2509,6 +2577,89 @@ extern "C" int AideskCuTestBufferedCancel(
   return detected ? 1 : 0;
 }
 
+extern "C" float AideskCuTestComputeAxHintTimeoutSec(int64_t remMs) {
+  auto now = std::chrono::steady_clock::now();
+  return ComputeAxHintTimeoutSec(now + std::chrono::milliseconds(remMs), now);
+}
+
+extern "C" int AideskCuTestResolveWindowPointWithSnapshots(
+    const char* reqJson,
+    const char* preAxListJson,
+    const char* postAxListJson,
+    int bundlePid,
+    bool hasFocusedHint,
+    double fx,
+    double fy,
+    double fw,
+    double fh,
+    const char* focusedTitleUtf8,
+    bool axTimedOut,
+    int64_t remMs,
+    double* outX,
+    double* outY,
+    char* outErrBuf,
+    size_t outErrLen,
+    int* outWindowListCalls,
+    int* outAxCalls) {
+  @autoreleasepool {
+    if (outErrBuf && outErrLen > 0) outErrBuf[0] = '\0';
+    if (outWindowListCalls) *outWindowListCalls = 0;
+    if (outAxCalls) *outAxCalls = 0;
+    auto parseJson = [](const char* raw) -> id {
+      if (!raw) return nil;
+      NSData* d = [NSData dataWithBytes:raw length:std::strlen(raw)];
+      return [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    };
+    id reqObj = parseJson(reqJson);
+    if (![reqObj isKindOfClass:[NSDictionary class]]) return -1;
+    id preObj = parseJson(preAxListJson);
+    id postObj = parseJson(postAxListJson);
+    NSArray* preList = [preObj isKindOfClass:[NSArray class]] ? (NSArray*)preObj : nil;
+    NSArray* postList = [postObj isKindOfClass:[NSArray class]] ? (NSArray*)postObj : nil;
+    int listCalls = 0;
+    int axCalls = 0;
+    CGPoint pt = CGPointZero;
+    NSString* err = nil;
+    auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(remMs);
+    bool ok = ResolveWindowPointWithProviders(
+        (NSDictionary*)reqObj,
+        @"x",
+        @"y",
+        true,
+        dl,
+        static_cast<pid_t>(bundlePid),
+        [&]() -> NSArray* {
+          listCalls++;
+          return listCalls == 1 ? preList : postList;
+        },
+        [&](pid_t,
+            std::chrono::steady_clock::time_point,
+            CGRect* outFrame,
+            NSString** outTitle,
+            bool* outTimedOut) -> bool {
+          axCalls++;
+          if (outTimedOut) *outTimedOut = axTimedOut;
+          if (axTimedOut || !hasFocusedHint) return false;
+          *outFrame = CGRectMake(fx, fy, fw, fh);
+          if (outTitle) {
+            *outTitle = focusedTitleUtf8 ? [NSString stringWithUTF8String:focusedTitleUtf8] : nil;
+          }
+          return true;
+        },
+        &pt,
+        &err);
+    if (outWindowListCalls) *outWindowListCalls = listCalls;
+    if (outAxCalls) *outAxCalls = axCalls;
+    if (outX) *outX = pt.x;
+    if (outY) *outY = pt.y;
+    if (!ok && err && outErrBuf && outErrLen > 0 && err.UTF8String) {
+      std::strncpy(outErrBuf, err.UTF8String, outErrLen - 1);
+      outErrBuf[outErrLen - 1] = '\0';
+    }
+    return ok ? 1 : 0;
+  }
+}
+
 extern "C" int AideskCuTestSelectTargetWindow(
     const char* candidatesJson,
     int targetPid,
@@ -3109,6 +3260,28 @@ extern "C" int AideskCuTestBufferedCancel(
     const char* payload,
     size_t payloadLen,
     bool closeWriteEnd);
+
+extern "C" float AideskCuTestComputeAxHintTimeoutSec(int64_t remMs);
+
+extern "C" int AideskCuTestResolveWindowPointWithSnapshots(
+    const char* reqJson,
+    const char* preAxListJson,
+    const char* postAxListJson,
+    int bundlePid,
+    bool hasFocusedHint,
+    double fx,
+    double fy,
+    double fw,
+    double fh,
+    const char* focusedTitleUtf8,
+    bool axTimedOut,
+    int64_t remMs,
+    double* outX,
+    double* outY,
+    char* outErrBuf,
+    size_t outErrLen,
+    int* outWindowListCalls,
+    int* outAxCalls);
 
 extern "C" int AideskCuTestSelectTargetWindow(
     const char* candidatesJson,
