@@ -8,19 +8,45 @@ Capabilities advertised in `ping`:
 
 ## 1. Enable `acm.usb0` in Linux ConfigFS Composite Gadget
 
-Add an ACM serial function alongside your existing HID/MSD functions. Set `GADGET` to your existing composite gadget directory, save and unbind `UDC` before linking `acm.usb0`, then rebind `UDC`:
+Add an ACM serial function alongside your existing HID/MSD functions. Set `GADGET` to your existing composite gadget directory. The script pre-checks required directories, saves and unbinds `UDC` before linking `acm.usb0`, and rolls back on failure (removing only a newly created symlink and restoring `PREV_UDC` so existing HID/MSD stays online):
 
 ```sh
 set -eu
 GADGET="${GADGET:?set GADGET to /sys/kernel/config/usb_gadget/<name>}"
+test -f "$GADGET/UDC"
+test -d "$GADGET/functions"
+test -d "$GADGET/configs/c.1"
 PREV_UDC="$(cat "$GADGET/UDC")"
 test -n "$PREV_UDC"
+LINK="$GADGET/configs/c.1/acm.usb0"
+CREATED_LINK=0
+UNBOUND=0
+rollback() {
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$CREATED_LINK" -eq 1 ]; then
+      rm -f "$LINK"
+    fi
+    if [ "$UNBOUND" -eq 1 ]; then
+      printf '%s\n' "$PREV_UDC" > "$GADGET/UDC" || true
+    fi
+  fi
+}
+trap rollback EXIT
 printf '\n' > "$GADGET/UDC"
+UNBOUND=1
 mkdir -p "$GADGET/functions/acm.usb0"
-ln -sfn "$GADGET/functions/acm.usb0" "$GADGET/configs/c.1/acm.usb0"
+if [ ! -e "$LINK" ] && [ ! -L "$LINK" ]; then
+  ln -s "$GADGET/functions/acm.usb0" "$LINK"
+  CREATED_LINK=1
+fi
 printf '%s\n' "$PREV_UDC" > "$GADGET/UDC"
-test -c /dev/ttyGS0 && echo "ACM serial ready at /dev/ttyGS0"
+UNBOUND=0
+trap - EXIT
+test -c "${IMCODES_KVM_UI_SERIAL_DEV:-/dev/ttyGS0}" && echo "ACM serial ready"
 ```
+
+Note: USB gadget controllers with limited TX FIFOs (for example 5-TX-FIFO controllers) may fail to rebind when HID + MSD + ACM exceed available endpoints; if rebinding fails, the rollback trap removes the newly added `acm.usb0` link and restores the previous HID/MSD gadget.
 
 You can override the Linux serial device path with `IMCODES_KVM_UI_SERIAL_DEV`. Windows automatically binds `usbser.sys` and exposes a `USB Serial Device (COMx)` matching the gadget VID/PID (`1d6b:0104` by default).
 

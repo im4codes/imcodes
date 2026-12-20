@@ -21,6 +21,43 @@ pub const KVM_ERROR_UI_BRIDGE_CANCELLED: &str = "cancelled";
 
 const NEGATIVE_PROBE_CACHE_TTL: Duration = Duration::from_secs(3);
 const POSITIVE_PING_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Invalidates any half-written JSON frame (including a complete `{...}` missing only `\n`)
+/// and terminates the line so the next NDJSON request starts cleanly at column 0.
+pub(crate) const FRAME_RESYNC_BYTES: &[u8] = b"!\n";
+
+fn check_pre_write_gate(
+    ctx: &UiBridgeCancelContext,
+    is_side_effecting: bool,
+    written: usize,
+) -> Result<(), KvmError> {
+    if ctx.is_cancelled() {
+        return Err(if is_side_effecting && written > 0 {
+            KvmError::new(
+                ERR_PARTIAL_DELIVERY,
+                "UI bridge type_text cancelled after partial serial write",
+            )
+        } else {
+            KvmError::new(
+                KVM_ERROR_UI_BRIDGE_CANCELLED,
+                "UI bridge request cancelled before write",
+            )
+        });
+    }
+    if ctx.remaining().is_zero() {
+        return Err(if is_side_effecting && written > 0 {
+            KvmError::new(
+                ERR_PARTIAL_DELIVERY,
+                "Timed out writing type_text to USB UIA bridge after partial serial write",
+            )
+        } else {
+            KvmError::new(
+                KVM_ERROR_TIMEOUT,
+                "Timed out writing to USB UIA bridge before dispatch",
+            )
+        });
+    }
+    Ok(())
+}
 
 /// Caller-supplied cancellation, connection-generation, and enqueue-time deadline context
 /// shared across queueing, serial polling, and response validation for side-effecting ops.
@@ -91,11 +128,18 @@ pub trait SerialBridgeTransport: Send + Sync + 'static {
     fn device_label(&self) -> String;
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LinuxSerialState {
+    file: Option<std::fs::File>,
+    needs_resync: bool,
+}
+
 /// Real Linux USB CDC-ACM gadget tty client (`/dev/ttyGS0` <-> Windows `usbser.sys` `COMx`).
 pub struct LinuxSerialBridgeTransport {
     configured_dev: RwLock<Option<PathBuf>>,
     #[cfg(target_os = "linux")]
-    fd: StdMutex<Option<std::fs::File>>,
+    fd: StdMutex<LinuxSerialState>,
 }
 
 impl LinuxSerialBridgeTransport {
@@ -110,7 +154,7 @@ impl LinuxSerialBridgeTransport {
         Self {
             configured_dev: RwLock::new(initial),
             #[cfg(target_os = "linux")]
-            fd: StdMutex::new(None),
+            fd: StdMutex::new(LinuxSerialState::default()),
         }
     }
 
@@ -119,8 +163,9 @@ impl LinuxSerialBridgeTransport {
             if *g != dev {
                 *g = dev;
                 #[cfg(target_os = "linux")]
-                if let Ok(mut f) = self.fd.lock() {
-                    *f = None;
+                if let Ok(mut s) = self.fd.lock() {
+                    s.file = None;
+                    s.needs_resync = false;
                 }
             }
         }
@@ -275,39 +320,30 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
                 "UI bridge request cancelled before open/drain",
             ));
         }
-        if guard.is_none() {
+        if guard.file.is_none() {
             let file = open_tty_nonblock(&path).map_err(|e| {
                 KvmError::new(
                     KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
                     format!("Failed to open {} ({e}); ensure {BRIDGE_BINARY_NAME} is running", path.display()),
                 )
             })?;
-            *guard = Some(file);
+            guard.file = Some(file);
         }
 
-        let raw_fd = guard.as_ref().unwrap().as_raw_fd();
+        let raw_fd = guard.file.as_ref().unwrap().as_raw_fd();
 
         // Drain any stale buffered bytes left over from a previous timed-out request.
         let mut stale = [0u8; 4096];
         loop {
-            if ctx.is_cancelled() {
-                return Err(KvmError::new(
-                    KVM_ERROR_UI_BRIDGE_CANCELLED,
-                    "UI bridge request cancelled before write",
-                ));
+            if let Err(err) = check_pre_write_gate(ctx, false, 0) {
+                return Err(err);
             }
-            if ctx.remaining().is_zero() {
-                return Err(KvmError::new(
-                    KVM_ERROR_TIMEOUT,
-                    "Timed out draining stale USB UIA bytes before dispatch",
-                ));
-            }
-            match guard.as_mut().unwrap().read(&mut stale) {
+            match guard.file.as_mut().unwrap().read(&mut stale) {
                 Ok(0) => break,
                 Ok(_) => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => {
-                    *guard = None;
+                    guard.file = None;
                     return Err(KvmError::new(
                         KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
                         format!("USB UIA serial {} disconnected; install/run {BRIDGE_BINARY_NAME}", path.display()),
@@ -316,45 +352,88 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
             }
         }
 
+        // If a previous request aborted mid-frame, poison+terminate that partial frame with `!\n`
+        // BEFORE sending byte 0 of this new request so stale JSON can never execute or corrupt it.
+        if guard.needs_resync {
+            let mut resync_written = 0usize;
+            while resync_written < FRAME_RESYNC_BYTES.len() {
+                if let Err(err) = check_pre_write_gate(ctx, false, 0) {
+                    return Err(err);
+                }
+                let rem = ctx.remaining();
+                let revents = match poll_fd(raw_fd, libc::POLLOUT, rem.as_millis().clamp(1, 50) as i32) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        guard.file = None;
+                        return Err(KvmError::new(KVM_ERROR_UI_BRIDGE_UNAVAILABLE, format!("poll resync failed: {e}")));
+                    }
+                };
+                if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    guard.file = None;
+                    return Err(KvmError::new(
+                        KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                        format!("USB UIA serial {} closed during frame resync", path.display()),
+                    ));
+                }
+                if (revents & libc::POLLOUT) == 0 {
+                    continue;
+                }
+                if let Err(err) = check_pre_write_gate(ctx, false, 0) {
+                    return Err(err);
+                }
+                match guard.file.as_mut().unwrap().write(&FRAME_RESYNC_BYTES[resync_written..]) {
+                    Ok(0) => {
+                        guard.file = None;
+                        return Err(KvmError::new(
+                            KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                            format!("USB UIA serial {} returned 0-byte resync write", path.display()),
+                        ));
+                    }
+                    Ok(n) => resync_written += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => {
+                        guard.file = None;
+                        return Err(KvmError::new(
+                            KVM_ERROR_UI_BRIDGE_UNAVAILABLE,
+                            format!("USB UIA serial {} resync write failed: {e}", path.display()),
+                        ));
+                    }
+                }
+            }
+            guard.needs_resync = false;
+        }
+
+        // Helper: best-effort poison+terminate when aborting after a partial frame write.
+        let poison_partial_frame = |state: &mut LinuxSerialState| {
+            state.needs_resync = true;
+            if let Some(f) = state.file.as_mut() {
+                if let Ok(n) = f.write(FRAME_RESYNC_BYTES) {
+                    if n == FRAME_RESYNC_BYTES.len() {
+                        state.needs_resync = false;
+                    }
+                }
+            }
+        };
+
         // Write bounded request frame.
         // Side-effecting type_text frames must NOT return replayable errors once byte 0 is written.
         let mut written = 0usize;
         while written < request_frame.len() {
-            if ctx.is_cancelled() {
+            if let Err(err) = check_pre_write_gate(ctx, is_side_effecting, written) {
                 if written > 0 {
-                    *guard = None;
+                    poison_partial_frame(&mut guard);
+                    guard.file = None;
                 }
-                return Err(if is_side_effecting && written > 0 {
-                    KvmError::new(
-                        ERR_PARTIAL_DELIVERY,
-                        "UI bridge type_text cancelled after partial serial write",
-                    )
-                } else {
-                    KvmError::new(
-                        KVM_ERROR_UI_BRIDGE_CANCELLED,
-                        "UI bridge request cancelled before write",
-                    )
-                });
+                return Err(err);
             }
             let rem = ctx.remaining();
-            if rem.is_zero() {
-                *guard = None;
-                return Err(if is_side_effecting && written > 0 {
-                    KvmError::new(
-                        ERR_PARTIAL_DELIVERY,
-                        format!("Timed out writing type_text to USB UIA bridge on {}", path.display()),
-                    )
-                } else {
-                    KvmError::new(
-                        KVM_ERROR_TIMEOUT,
-                        format!("Timed out writing to USB UIA bridge on {}", path.display()),
-                    )
-                });
-            }
             let revents = match poll_fd(raw_fd, libc::POLLOUT, rem.as_millis().clamp(1, 50) as i32) {
                 Ok(r) => r,
                 Err(e) => {
-                    *guard = None;
+                    if written > 0 {
+                        guard.needs_resync = true;
+                    }
+                    guard.file = None;
                     let code = if is_side_effecting && written > 0 {
                         ERR_PARTIAL_DELIVERY
                     } else {
@@ -364,7 +443,10 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
                 }
             };
             if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                *guard = None;
+                if written > 0 {
+                    guard.needs_resync = true;
+                }
+                guard.file = None;
                 let code = if is_side_effecting && written > 0 {
                     ERR_PARTIAL_DELIVERY
                 } else {
@@ -381,25 +463,20 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
             if (revents & libc::POLLOUT) == 0 {
                 continue;
             }
-            if ctx.is_cancelled() {
+            // Re-check BOTH cancel and deadline immediately after POLLOUT and before write().
+            if let Err(err) = check_pre_write_gate(ctx, is_side_effecting, written) {
                 if written > 0 {
-                    *guard = None;
+                    poison_partial_frame(&mut guard);
+                    guard.file = None;
                 }
-                return Err(if is_side_effecting && written > 0 {
-                    KvmError::new(
-                        ERR_PARTIAL_DELIVERY,
-                        "UI bridge type_text cancelled after partial serial write",
-                    )
-                } else {
-                    KvmError::new(
-                        KVM_ERROR_UI_BRIDGE_CANCELLED,
-                        "UI bridge request cancelled before write",
-                    )
-                });
+                return Err(err);
             }
-            match guard.as_mut().unwrap().write(&request_frame[written..]) {
+            match guard.file.as_mut().unwrap().write(&request_frame[written..]) {
                 Ok(0) => {
-                    *guard = None;
+                    if written > 0 {
+                        guard.needs_resync = true;
+                    }
+                    guard.file = None;
                     let code = if is_side_effecting && written > 0 {
                         ERR_PARTIAL_DELIVERY
                     } else {
@@ -413,7 +490,10 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
                 Ok(n) => written += n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(e) => {
-                    *guard = None;
+                    if written > 0 {
+                        guard.needs_resync = true;
+                    }
+                    guard.file = None;
                     let code = if is_side_effecting && written > 0 {
                         ERR_PARTIAL_DELIVERY
                     } else {
@@ -475,7 +555,7 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
             let revents = match poll_fd(raw_fd, libc::POLLIN, rem.as_millis().clamp(1, 50) as i32) {
                 Ok(r) => r,
                 Err(e) => {
-                    *guard = None;
+                    guard.file = None;
                     return Err(KvmError::new(
                         post_write_err_code,
                         format!("poll read failed: {e}"),
@@ -483,7 +563,7 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
                 }
             };
             if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                *guard = None;
+                guard.file = None;
                 return Err(KvmError::new(
                     post_write_err_code,
                     format!(
@@ -495,7 +575,7 @@ impl SerialBridgeTransport for LinuxSerialBridgeTransport {
             if (revents & libc::POLLIN) == 0 {
                 continue;
             }
-            let n = match guard.as_mut().unwrap().read(&mut read_buf) {
+            let n = match guard.file.as_mut().unwrap().read(&mut read_buf) {
                 Ok(0) => {
                     *guard = None;
                     return Err(KvmError::new(
@@ -1161,5 +1241,90 @@ mod tests {
         // Must re-ping even though get_ui_tree just refreshed `connected`.
         assert!(upg_client.ensure_type_text_capability(Duration::from_secs(1)).await.unwrap());
         assert_eq!(upg_tx.captured.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn pre_write_gate_checks_deadline_and_resync_poisons_stale_complete_json_without_executing() {
+        use imcodes_aikvm_bridge::protocol::{CAP_TYPE_TEXT, CAP_UI_TREE, TypeTextSendError};
+        use imcodes_aikvm_bridge::reconnect::{process_raw_frame, BridgeRuntimeInfo, UiTreeProvider, UiTreeSnapshot};
+
+        // 1. Expired deadline right after POLLOUT: written==0 -> timeout; written>0 -> partial delivery.
+        let expired = UiBridgeCancelContext {
+            cancel_flag: None,
+            conn_gen: None,
+            expected_conn_gen: None,
+            deadline: Instant::now() - Duration::from_millis(1),
+        };
+        assert_eq!(check_pre_write_gate(&expired, true, 0).unwrap_err().code, KVM_ERROR_TIMEOUT);
+        assert_eq!(check_pre_write_gate(&expired, true, 12).unwrap_err().code, ERR_PARTIAL_DELIVERY);
+
+        // 2. Cancelled right after POLLOUT: written==0 -> cancelled; written>0 -> partial delivery.
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let cancelled = UiBridgeCancelContext {
+            cancel_flag: Some(cancel_flag),
+            conn_gen: None,
+            expected_conn_gen: None,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        assert_eq!(check_pre_write_gate(&cancelled, true, 0).unwrap_err().code, KVM_ERROR_UI_BRIDGE_CANCELLED);
+        assert_eq!(check_pre_write_gate(&cancelled, true, 12).unwrap_err().code, ERR_PARTIAL_DELIVERY);
+
+        // 3. Stale complete JSON missing ONLY trailing `\n` + FRAME_RESYNC_BYTES + NEW frame:
+        //    OLD must NOT execute, NEW must execute EXACTLY ONCE.
+        struct RecordingTextProvider {
+            typed: StdMutex<Vec<String>>,
+        }
+        impl UiTreeProvider for RecordingTextProvider {
+            fn runtime_info(&self) -> BridgeRuntimeInfo {
+                BridgeRuntimeInfo { os: "windows", ui_access: true, elevated: false }
+            }
+            fn capabilities(&self) -> &'static [&'static str] {
+                &[CAP_UI_TREE, CAP_TYPE_TEXT]
+            }
+            fn capture_ui_tree(&self, _: TreeLimits, _: &str, _: Duration) -> Result<UiTreeSnapshot, String> {
+                Err("unused".into())
+            }
+            fn type_text(&self, text: &str) -> Result<(), TypeTextSendError> {
+                self.typed.lock().unwrap().push(text.to_string());
+                Ok(())
+            }
+        }
+
+        let provider = RecordingTextProvider { typed: StdMutex::new(Vec::new()) };
+        let mut decoder = LineFrameDecoder::new(MAX_FRAME_BYTES);
+        let old_no_nl = encode_frame(&BridgeRequest::type_text("type-old", "OLD")).unwrap();
+        let old_no_nl = &old_no_nl[..old_no_nl.len() - 1]; // strip ONLY trailing `\n`
+        let new_wire = encode_frame(&BridgeRequest::type_text("type-new", "NEW")).unwrap();
+
+        let mut replies = Vec::new();
+        for chunk in [old_no_nl, FRAME_RESYNC_BYTES, new_wire.as_slice()] {
+            for frame in decoder.push(chunk) {
+                if let Ok(line) = frame {
+                    if let Some(reply) = process_raw_frame(&line, &provider) {
+                        replies.push(decode_frame::<BridgeResponse>(reply.strip_suffix(b"\n").unwrap()).unwrap());
+                    }
+                }
+            }
+        }
+        assert_eq!(*provider.typed.lock().unwrap(), vec!["NEW".to_string()]);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, "type-new");
+        assert!(replies[0].ok);
+
+        // 4. Truncated mid-string JSON + FRAME_RESYNC_BYTES + NEW2 frame -> executes only NEW2.
+        let mut replies2 = Vec::new();
+        let new2_wire = encode_frame(&BridgeRequest::type_text("type-new2", "NEW2")).unwrap();
+        for chunk in [br#"{"v":1,"id":"type-mid","op":"type_text","text":"PA"#.as_slice(), FRAME_RESYNC_BYTES, new2_wire.as_slice()] {
+            for frame in decoder.push(chunk) {
+                if let Ok(line) = frame {
+                    if let Some(reply) = process_raw_frame(&line, &provider) {
+                        replies2.push(decode_frame::<BridgeResponse>(reply.strip_suffix(b"\n").unwrap()).unwrap());
+                    }
+                }
+            }
+        }
+        assert_eq!(*provider.typed.lock().unwrap(), vec!["NEW".to_string(), "NEW2".to_string()]);
+        assert_eq!(replies2.len(), 1);
+        assert_eq!(replies2[0].id, "type-new2");
     }
 }
