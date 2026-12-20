@@ -268,6 +268,7 @@ pub fn is_aikvm_enrollment_host(ctx: &HardwareSerialProbeContext) -> bool {
             "IMCODES_KVM_GADGET_PATH",
             ENV_KVM_UI_SERIAL_DEV,
             ENV_KVM_HID_SERIAL_DEV,
+            "IMCODES_KVM_HID_SERIAL_DEVICE",
             "IMCODES_KVM_ATX_POWER_GPIO",
             "IMCODES_KVM_ATX_RESET_GPIO",
             "IMCODES_KVM_ATX_POWER_LED",
@@ -275,8 +276,9 @@ pub fn is_aikvm_enrollment_host(ctx: &HardwareSerialProbeContext) -> bool {
         ],
     )
     .is_some()
-        || read_first_env(ctx, &["IMCODES_KVM_AUTO_GADGET", "IMCODES_KVM_ENABLE_UI_SERIAL"])
-            .is_some_and(|v| is_truthy_env(&v))
+        || ["IMCODES_KVM_AUTO_GADGET", "IMCODES_KVM_ENABLE_UI_SERIAL"]
+            .iter()
+            .any(|key| ctx.read_env(key).is_some_and(|v| is_truthy_env(&v)))
     {
         return true;
     }
@@ -1076,6 +1078,65 @@ mod tests {
             "false".to_string(),
         )]);
         assert!(!is_aikvm_enrollment_host(&ctx));
+    }
+
+    #[test]
+    fn hid_serial_env_aliases_and_independent_boolean_flags_do_not_shadow_each_other() {
+        let tmp = TestTempDir::new();
+        let mut ctx = HardwareSerialProbeContext::isolated(tmp.path());
+        write_file(&ctx.sys_root.join("block/mmcblk1/device/type"), b"MMC\n");
+        write_file(
+            &ctx.sys_root.join("block/mmcblk1/device/serial"),
+            b"0x016f41b1\n",
+        );
+
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (&[(ENV_KVM_HID_SERIAL_DEV, "/dev/ttyUSB0")], "box-016f41b1"),
+            (&[("IMCODES_KVM_HID_SERIAL_DEVICE", "/dev/ttyUSB0")], "box-016f41b1"),
+            (&[("IMCODES_KVM_ENABLE_UI_SERIAL", "1")], "box-016f41b1"),
+            (
+                &[
+                    ("IMCODES_KVM_AUTO_GADGET", "0"),
+                    ("IMCODES_KVM_ENABLE_UI_SERIAL", "1"),
+                ],
+                "box-016f41b1",
+            ),
+            (
+                &[
+                    ("IMCODES_KVM_AUTO_GADGET", "1"),
+                    ("IMCODES_KVM_ENABLE_UI_SERIAL", "0"),
+                ],
+                "box-016f41b1",
+            ),
+            (
+                &[
+                    ("IMCODES_KVM_AUTO_GADGET", "0"),
+                    ("IMCODES_KVM_ENABLE_UI_SERIAL", "0"),
+                ],
+                "box",
+            ),
+            (
+                &[
+                    ("IMCODES_KVM_DRIVER", "none"),
+                    ("IMCODES_KVM_HID_SERIAL_DEVICE", "/dev/ttyUSB0"),
+                    ("IMCODES_KVM_ENABLE_UI_SERIAL", "1"),
+                ],
+                "box",
+            ),
+        ];
+
+        for (envs, expected) in cases {
+            ctx.env_overrides = Some(
+                envs.iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+            assert_eq!(
+                enrollment_hostname_for_host("box", &ctx),
+                *expected,
+                "unexpected enrollment hostname for envs {envs:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

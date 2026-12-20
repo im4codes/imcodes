@@ -1801,7 +1801,7 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let mut captured = Vec::new();
-            for idx in 0..7 {
+            for idx in 0..11 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 8192];
                 let n = sock.read(&mut buf).await.unwrap();
@@ -1897,6 +1897,35 @@ mod tests {
             .await
             .unwrap();
 
+        // 4. Env alias IMCODES_KVM_HID_SERIAL_DEVICE and independent boolean flags
+        // (IMCODES_KVM_AUTO_GADGET=0 + IMCODES_KVM_ENABLE_UI_SERIAL=1) must both
+        // enable serial naming on both redeem and anonymous default paths.
+        let mut ctx_hid_alias = HardwareSerialProbeContext::isolated(&tmp_dir);
+        ctx_hid_alias.state_dir = Some(plain_dir.clone());
+        ctx_hid_alias.env_overrides = Some(vec![(
+            "IMCODES_KVM_HID_SERIAL_DEVICE".to_string(),
+            "/dev/ttyUSB0".to_string(),
+        )]);
+        redeem_enrollment_v2_with_context(&payload, "box", &ctx_hid_alias)
+            .await
+            .unwrap();
+        anonymous_enroll_with_context(&origin, None, None, Some("i5"), "box", &ctx_hid_alias)
+            .await
+            .unwrap();
+
+        let mut ctx_bool_flags = HardwareSerialProbeContext::isolated(&tmp_dir);
+        ctx_bool_flags.state_dir = Some(plain_dir.clone());
+        ctx_bool_flags.env_overrides = Some(vec![
+            ("IMCODES_KVM_AUTO_GADGET".to_string(), "0".to_string()),
+            ("IMCODES_KVM_ENABLE_UI_SERIAL".to_string(), "1".to_string()),
+        ]);
+        redeem_enrollment_v2_with_context(&payload, "box", &ctx_bool_flags)
+            .await
+            .unwrap();
+        anonymous_enroll_with_context(&origin, None, None, Some("i6"), "box", &ctx_bool_flags)
+            .await
+            .unwrap();
+
         let captured = server_task.await.unwrap();
         assert_eq!(captured[0].1["hostname"], json!("box-7777aaaa"));
         assert_eq!(captured[1].1["deviceName"], json!("box-7777aaaa"));
@@ -1905,6 +1934,10 @@ mod tests {
         assert_eq!(captured[4].1["deviceName"], json!("box"));
         assert_eq!(captured[5].1["hostname"], json!("box"));
         assert_eq!(captured[6].1["deviceName"], json!("box"));
+        assert_eq!(captured[7].1["hostname"], json!("box-7777aaaa"));
+        assert_eq!(captured[8].1["deviceName"], json!("box-7777aaaa"));
+        assert_eq!(captured[9].1["hostname"], json!("box-7777aaaa"));
+        assert_eq!(captured[10].1["deviceName"], json!("box-7777aaaa"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
