@@ -17214,7 +17214,11 @@ async fn try_direct_extra_input(
     }
     #[cfg(any(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
     {
-        let _ = (tool, args, coords_are_screen, bound_user, win_fast, macos_aidesk_slot, deadline, cancel_rx);
+        let _ = (bound_user, win_fast, macos_aidesk_slot, deadline, cancel_rx);
+        #[cfg(test)]
+        if let Some(handler) = direct_extra_input_test_hook_slot().lock().unwrap().clone() {
+            return handler(tool, args, coords_are_screen);
+        }
         DirectInputOutcome::Fallback("extra_input_unsupported_platform".to_string())
     }
 }
@@ -19281,10 +19285,40 @@ fn is_windows_fast_input_fail_closed_code(code: &str) -> bool {
             | "window_not_visible"
             | "set_foreground_failed"
             | "invalid_coordinates"
+            | "invalid_drag_coordinates"
             | "get_window_rect_failed"
             | "window_origin_unavailable"
             | "authority_revoked"
     )
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn classify_windows_fast_input_precheck_error(code: &str) -> DirectInputOutcome {
+    if is_windows_fast_input_fail_closed_code(code) {
+        let bare = code
+            .strip_prefix("windows_not_dispatched:")
+            .unwrap_or(code)
+            .trim();
+        DirectInputOutcome::Fatal {
+            error: code.to_string(),
+            timed_out: false,
+            cancelled: bare == "authority_revoked",
+        }
+    } else {
+        DirectInputOutcome::Fallback(code.to_string())
+    }
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_fast_extra_input_or_outcome(
+    tool: &str,
+    args: &Map<String, Value>,
+    coords_are_screen: bool,
+) -> Result<FastExtraInputOp, DirectInputOutcome> {
+    parse_fast_extra_input_args(tool, args, coords_are_screen)
+        .map_err(classify_windows_fast_input_precheck_error)
 }
 
 #[cfg(any(windows, test))]
@@ -19330,18 +19364,7 @@ fn parse_windows_fast_input_response(trimmed: &str, expected_id: u64) -> Option<
             cancelled: false,
         });
     }
-    if is_windows_fast_input_fail_closed_code(code) {
-        let bare = code
-            .strip_prefix("windows_not_dispatched:")
-            .unwrap_or(code)
-            .trim();
-        return Some(DirectInputOutcome::Fatal {
-            error: code.to_string(),
-            timed_out: false,
-            cancelled: bare == "authority_revoked",
-        });
-    }
-    Some(DirectInputOutcome::Fallback(code.to_string()))
+    Some(classify_windows_fast_input_precheck_error(code))
 }
 
 #[cfg(all(windows, not(test)))]
@@ -20166,9 +20189,9 @@ async fn run_direct_windows_extra_input(
             cancelled: false,
         };
     }
-    let op = match parse_fast_extra_input_args(tool, args, coords_are_screen) {
+    let op = match parse_windows_fast_extra_input_or_outcome(tool, args, coords_are_screen) {
         Ok(op) => op,
-        Err(code) => return DirectInputOutcome::Fallback(code.to_string()),
+        Err(outcome) => return outcome,
     };
     let Some(slot) = win_fast else {
         return DirectInputOutcome::Fallback("windows_fast_input_slot_missing".to_string());
@@ -21542,13 +21565,65 @@ fn classify_linux_x11_precheck_error(code: &str) -> DirectInputOutcome {
         | "coords_out_of_window"
         | "linux_window_activate_failed"
         | "linux_occlusion_unverified"
-        | "invalid_coordinates" => DirectInputOutcome::Fatal {
+        | "invalid_coordinates"
+        | "invalid_drag_coordinates" => DirectInputOutcome::Fatal {
             error: code.to_string(),
             timed_out: false,
             cancelled: false,
         },
         _ => DirectInputOutcome::Fallback(code.to_string()),
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_fast_extra_input_or_outcome(
+    tool: &str,
+    args: &Map<String, Value>,
+    coords_are_screen: bool,
+) -> Result<FastExtraInputOp, DirectInputOutcome> {
+    parse_fast_extra_input_args(tool, args, coords_are_screen)
+        .map_err(classify_linux_x11_precheck_error)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn check_linux_x11_occlusion_or_missing_stacking(
+    stacking: &[i64],
+    target_num: i64,
+    target_pos: Option<usize>,
+    bounds_map: &HashMap<i64, WindowBoundsEntry>,
+    abs_x: f64,
+    abs_y: f64,
+    hit_wid: Option<i64>,
+    check_bounds: bool,
+    tree_ids: Option<&HashSet<i64>>,
+) -> Result<(), DirectInputOutcome> {
+    if target_pos.is_some() {
+        let res = if check_bounds {
+            check_linux_no_coord_target_cursor(stacking, target_num, bounds_map, abs_x, abs_y)
+        } else {
+            check_x11_window_occlusion(stacking, target_num, bounds_map, abs_x, abs_y)
+        };
+        return res.map_err(classify_linux_x11_precheck_error);
+    }
+    if check_bounds {
+        return check_linux_no_coord_hit_window_fallback(
+            target_num,
+            hit_wid,
+            bounds_map.get(&target_num),
+            abs_x,
+            abs_y,
+            tree_ids,
+        )
+        .map_err(classify_linux_x11_precheck_error);
+    }
+    // Coordinate operations without a valid stacking entry cannot safely verify occlusion
+    // at (abs_x, abs_y) via getactivewindow alone (an unfocused topmost window can still
+    // occlude the target point). Fail closed instead of dispatching natively or via OCU.
+    Err(classify_linux_x11_precheck_error(
+        "linux_occlusion_unverified",
+    ))
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -21816,17 +21891,8 @@ async fn verify_linux_x11_active_fallback_if_needed(
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<(), DirectInputOutcome> {
-    if target_pos.is_some() {
-        let res = if check_bounds {
-            check_linux_no_coord_target_cursor(stacking, target_num, bounds_map, abs_x, abs_y)
-        } else {
-            check_x11_window_occlusion(stacking, target_num, bounds_map, abs_x, abs_y)
-        };
-        return res.map_err(classify_linux_x11_precheck_error);
-    }
-    if check_bounds {
-        let tb = bounds_map.get(&target_num);
-        let mut tree_ids: Option<HashSet<i64>> = None;
+    let mut tree_ids: Option<HashSet<i64>> = None;
+    if target_pos.is_none() && check_bounds {
         if let Some(hit) = hit_wid.filter(|&w| w > 0 && w != target_num) {
             let path_var = ctx.env.get("PATH").map(|s| s.as_str());
             if let Some(xwininfo) = find_in_path_env(path_var, "xwininfo") {
@@ -21846,31 +21912,18 @@ async fn verify_linux_x11_active_fallback_if_needed(
                 }
             }
         }
-        return check_linux_no_coord_hit_window_fallback(
-            target_num,
-            hit_wid,
-            tb,
-            abs_x,
-            abs_y,
-            tree_ids.as_ref(),
-        )
-        .map_err(classify_linux_x11_precheck_error);
     }
-    let active_argv = vec!["getactivewindow".to_string()];
-    match run_linux_desktop_cmd_output(ctx, xdotool, &active_argv, None, deadline, cancel_rx).await {
-        Ok((true, active_out)) if active_out.trim() == win_id => Ok(()),
-        Ok(_) => Err(classify_linux_x11_precheck_error(
-            "linux_occlusion_unverified",
-        )),
-        Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-            Err(DirectInputOutcome::Fatal {
-                error: code.to_string(),
-                timed_out,
-                cancelled,
-            })
-        }
-        Err(e) => Err(DirectInputOutcome::Fallback(e.0.to_string())),
-    }
+    check_linux_x11_occlusion_or_missing_stacking(
+        stacking,
+        target_num,
+        target_pos,
+        bounds_map,
+        abs_x,
+        abs_y,
+        hit_wid,
+        check_bounds,
+        tree_ids.as_ref(),
+    )
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -22385,9 +22438,9 @@ async fn run_direct_linux_extra_input(
             cancelled: false,
         };
     }
-    let op = match parse_fast_extra_input_args(tool, args, coords_are_screen) {
+    let op = match parse_linux_fast_extra_input_or_outcome(tool, args, coords_are_screen) {
         Ok(op) => op,
-        Err(code) => return DirectInputOutcome::Fallback(code.to_string()),
+        Err(outcome) => return outcome,
     };
     let ctx = match resolve_linux_desktop_context(true, false, bound_user).await {
         Ok(c) => c,
@@ -22696,6 +22749,9 @@ type DirectKeyboardTestFn = Arc<dyn Fn(&str) -> DirectInputOutcome + Send + Sync
 type DirectClickTestFn = Arc<dyn Fn(&CoordinateClickArgs) -> DirectInputOutcome + Send + Sync>;
 
 #[cfg(test)]
+type DirectExtraInputTestFn = Arc<dyn Fn(&str, &Map<String, Value>, bool) -> DirectInputOutcome + Send + Sync>;
+
+#[cfg(test)]
 type OcuCallTestFn = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
 
 #[cfg(test)]
@@ -22711,6 +22767,10 @@ static TEST_DIRECT_CLICK_IS_MACOS_OVERRIDE: OnceLock<std::sync::Mutex<Option<boo
     OnceLock::new();
 
 #[cfg(test)]
+static TEST_DIRECT_EXTRA_INPUT_HOOK: OnceLock<std::sync::Mutex<Option<DirectExtraInputTestFn>>> =
+    OnceLock::new();
+
+#[cfg(test)]
 static TEST_OCU_CALL_HOOK: OnceLock<std::sync::Mutex<Option<OcuCallTestFn>>> = OnceLock::new();
 
 #[cfg(test)]
@@ -22721,6 +22781,29 @@ fn direct_keyboard_test_hook_slot() -> &'static std::sync::Mutex<Option<DirectKe
 #[cfg(test)]
 fn direct_click_test_hook_slot() -> &'static std::sync::Mutex<Option<DirectClickTestFn>> {
     TEST_DIRECT_CLICK_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+fn direct_extra_input_test_hook_slot() -> &'static std::sync::Mutex<Option<DirectExtraInputTestFn>> {
+    TEST_DIRECT_EXTRA_INPUT_HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+struct DirectExtraInputTestHookGuard;
+
+#[cfg(test)]
+impl DirectExtraInputTestHookGuard {
+    fn install(handler: DirectExtraInputTestFn) -> Self {
+        *direct_extra_input_test_hook_slot().lock().unwrap() = Some(handler);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for DirectExtraInputTestHookGuard {
+    fn drop(&mut self) {
+        *direct_extra_input_test_hook_slot().lock().unwrap() = None;
+    }
 }
 
 #[cfg(test)]
@@ -45244,6 +45327,7 @@ SCREEN=0
             "linux_window_activate_failed",
             "linux_occlusion_unverified",
             "invalid_coordinates",
+            "invalid_drag_coordinates",
         ] {
             assert_eq!(
                 classify_linux_x11_precheck_error(code),
@@ -45253,6 +45337,124 @@ SCREEN=0
                     cancelled: false,
                 },
                 "Linux pre-check rejection {code} must fail closed"
+            );
+        }
+        // Missing stacking on coordinate input must fail closed with linux_occlusion_unverified
+        // (never treat active window == target as proof that an unfocused topmost window does not occlude).
+        assert_eq!(
+            check_linux_x11_occlusion_or_missing_stacking(
+                &[],
+                10,
+                None,
+                &ab_map,
+                50.0,
+                50.0,
+                None,
+                false,
+                None,
+            ),
+            Err(DirectInputOutcome::Fatal {
+                error: "linux_occlusion_unverified".to_string(),
+                timed_out: false,
+                cancelled: false,
+            }),
+            "empty stacking on Linux coordinate input must fail closed"
+        );
+        // Valid stacking + clear point still passes.
+        assert_eq!(
+            check_linux_x11_occlusion_or_missing_stacking(
+                &[10, 20],
+                10,
+                Some(0),
+                &ab_map,
+                50.0,
+                50.0,
+                None,
+                false,
+                None,
+            ),
+            Ok(())
+        );
+        // Local extra-input coordinate parsing must fail closed on both Windows and Linux,
+        // while keeping screen-mode negative coordinates and non-coordinate fallback errors intact.
+        {
+            let neg_mv: Map<String, Value> =
+                json!({ "app": "Editor", "x": -1, "y": 10 }).as_object().unwrap().clone();
+            assert_eq!(
+                parse_windows_fast_extra_input_or_outcome("move", &neg_mv, false),
+                Err(DirectInputOutcome::Fatal {
+                    error: "coords_out_of_window".to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                })
+            );
+            assert_eq!(
+                parse_linux_fast_extra_input_or_outcome("move", &neg_mv, false),
+                Err(DirectInputOutcome::Fatal {
+                    error: "coords_out_of_window".to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                })
+            );
+            assert!(
+                matches!(
+                    parse_windows_fast_extra_input_or_outcome("move", &neg_mv, true),
+                    Ok(FastExtraInputOp::Move { x, y, coords_are_screen: true, .. }) if x == -1.0 && y == 10.0
+                ),
+                "Windows screen-mode negative coordinates must stay allowed"
+            );
+            assert!(
+                matches!(
+                    parse_linux_fast_extra_input_or_outcome("move", &neg_mv, true),
+                    Ok(FastExtraInputOp::Move { x, y, coords_are_screen: true, .. }) if x == -1.0 && y == 10.0
+                ),
+                "Linux screen-mode negative coordinates must stay allowed"
+            );
+            let missing_y: Map<String, Value> =
+                json!({ "app": "Editor", "x": 10 }).as_object().unwrap().clone();
+            assert_eq!(
+                parse_windows_fast_extra_input_or_outcome("move", &missing_y, false),
+                Err(DirectInputOutcome::Fatal {
+                    error: "invalid_coordinates".to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                })
+            );
+            assert_eq!(
+                parse_linux_fast_extra_input_or_outcome("move", &missing_y, false),
+                Err(DirectInputOutcome::Fatal {
+                    error: "invalid_coordinates".to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                })
+            );
+            let missing_drag: Map<String, Value> =
+                json!({ "app": "Editor", "from_x": 10, "from_y": 20 }).as_object().unwrap().clone();
+            assert_eq!(
+                parse_windows_fast_extra_input_or_outcome("drag", &missing_drag, false),
+                Err(DirectInputOutcome::Fatal {
+                    error: "invalid_drag_coordinates".to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                })
+            );
+            assert_eq!(
+                parse_linux_fast_extra_input_or_outcome("drag", &missing_drag, false),
+                Err(DirectInputOutcome::Fatal {
+                    error: "invalid_drag_coordinates".to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                })
+            );
+            let bad_keys: Map<String, Value> =
+                json!({ "app": "Editor", "keys": [] }).as_object().unwrap().clone();
+            assert_eq!(
+                parse_windows_fast_extra_input_or_outcome("press_key", &bad_keys, false),
+                Err(DirectInputOutcome::Fallback("invalid_keys".to_string()))
+            );
+            assert_eq!(
+                parse_linux_fast_extra_input_or_outcome("press_key", &bad_keys, false),
+                Err(DirectInputOutcome::Fallback("invalid_keys".to_string()))
             );
         }
         for code in [
@@ -45520,6 +45722,95 @@ SCREEN=0
             assert!(sa_res.to_string().contains(DIRECT_INPUT_PARTIAL_DELIVERY_ERROR), "{sa_res}");
             assert_eq!(direct_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(ocu_tools.lock().unwrap().is_empty(), "{:?}", ocu_tools.lock().unwrap());
+
+            // P0 rework counterexamples: missing-stacking occlusion rejection on coordinate click
+            // and negative window-relative move coordinates must both abort before native input or OCU.
+            drop(_click_guard);
+            let native_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let native_calls_click = Arc::clone(&native_calls);
+            let stack_ab_map = HashMap::from([(
+                10i64,
+                WindowBoundsEntry { layer: 0, pid: 1, owner_name: "Calc".into(), x: 0.0, y: 0.0, width: 500.0, height: 500.0, alpha: 1.0 },
+            )]);
+            let _click_guard_occ = DirectClickTestHookGuard::install(Arc::new(move |args| {
+                if let Err(outcome) = check_linux_x11_occlusion_or_missing_stacking(
+                    &[],
+                    10,
+                    None,
+                    &stack_ab_map,
+                    args.x,
+                    args.y,
+                    None,
+                    false,
+                    None,
+                ) {
+                    return outcome;
+                }
+                native_calls_click.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                DirectInputOutcome::Completed
+            }));
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_p0_missing_stacking_click",
+                    "tool": "click",
+                    "arguments": { "app": "Calc", "x": 50.0, "y": 50.0 },
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let occ_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(occ_res["ok"], false, "{occ_res}");
+            assert!(occ_res.to_string().contains("linux_occlusion_unverified"), "{occ_res}");
+            assert_eq!(native_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(ocu_tools.lock().unwrap().is_empty(), "{:?}", ocu_tools.lock().unwrap());
+            drop(_click_guard_occ);
+
+            for (label, use_win) in [("win_neg_move", true), ("linux_neg_move", false)] {
+                let extra_native = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let extra_native_ref = Arc::clone(&extra_native);
+                let _extra_guard = DirectExtraInputTestHookGuard::install(Arc::new(move |tool, args, is_screen| {
+                    let parsed = if use_win {
+                        parse_windows_fast_extra_input_or_outcome(tool, args, is_screen)
+                    } else {
+                        parse_linux_fast_extra_input_or_outcome(tool, args, is_screen)
+                    };
+                    if let Err(outcome) = parsed {
+                        return outcome;
+                    }
+                    extra_native_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    DirectInputOutcome::Completed
+                }));
+                mgr.dispatch(
+                    json!({
+                        "type": "computer.use",
+                        "correlationId": format!("corr_p0_{label}"),
+                        "tool": "move",
+                        "arguments": { "app": "Editor", "x": -1, "y": 10 },
+                        "timeoutMs": 3000
+                    }),
+                    out_tx.clone(),
+                    auth_rx.clone(),
+                )
+                .await;
+                let mv_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+                assert_eq!(mv_res["ok"], false, "{label}: {mv_res}");
+                assert!(mv_res.to_string().contains("coords_out_of_window"), "{label}: {mv_res}");
+                assert_eq!(extra_native.load(std::sync::atomic::Ordering::SeqCst), 0, "{label}");
+                assert!(ocu_tools.lock().unwrap().is_empty(), "{label}: {:?}", ocu_tools.lock().unwrap());
+            }
+
+            let direct_hits_batch = Arc::clone(&direct_hits);
+            let _click_guard = DirectClickTestHookGuard::install(Arc::new(move |_args| {
+                direct_hits_batch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                }
+            }));
 
             mgr.dispatch(
                 json!({
