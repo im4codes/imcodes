@@ -1552,6 +1552,10 @@ describe('styles.css regression contracts', () => {
     expect(panelRule).toMatch(/grid-template-rows:\s*auto auto minmax\(0, 1fr\) auto auto/);
     expect(css).toMatch(/\.remote-desktop-stage\s*\{[\s\S]*?grid-row:\s*3/);
     expect(css).toMatch(/\.remote-desktop-footer\s*\{[\s\S]*?grid-row:\s*5/);
+    expect(css).toMatch(/\.remote-desktop-panel\s*>\s*\.remote-desktop-footer\s*\{[^}]*height:\s*36px;[^}]*min-height:\s*36px;[^}]*max-height:\s*36px;[^}]*flex-wrap:\s*nowrap;/);
+    expect(css).toMatch(/\.remote-desktop-panel\s*>\s*\.remote-desktop-footer\s+\.remote-desktop-stats\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto;/);
+    expect(css).toMatch(/\.remote-desktop-panel\s*>\s*\.remote-desktop-footer\s*>\s*\.remote-desktop-diagnostics\s*\{[^}]*position:\s*absolute;[^}]*bottom:\s*100%;/);
+    expect(css).toMatch(/\.remote-desktop-nerd-toggle\s*\{[^}]*flex:\s*0 0 auto;[^}]*white-space:\s*nowrap;/);
     expect(css).toMatch(/@media\s*\(max-width:\s*720px\)[\s\S]*?\.remote-desktop-footer\s*\{[\s\S]*?height:\s*44px;[\s\S]*?min-height:\s*44px;[\s\S]*?max-height:\s*44px;[\s\S]*?overflow-y:\s*auto/);
     expect(css).toMatch(/@media\s*\(pointer:\s*coarse\)[\s\S]*?\.remote-desktop-footer\s*\{[\s\S]*?height:\s*44px;[\s\S]*?min-height:\s*44px;[\s\S]*?max-height:\s*44px;[\s\S]*?overflow-y:\s*auto/);
   });

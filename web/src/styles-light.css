@@ -10157,6 +10157,22 @@ html[data-theme="light"] .remote-desktop-stats {
   color: var(--light-text-secondary);
 }
 
+html[data-theme="light"] .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+  background-color: rgba(248, 251, 255, 0.96);
+  background-image: var(--lg-surface-chrome);
+  border-top-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 -8px 24px rgba(15, 23, 42, 0.12);
+}
+
+@media (max-width: 720px), (max-height: 520px), (pointer: coarse) {
+  html[data-theme="light"] .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+    background: none;
+    background-image: none;
+    border-top-color: transparent;
+    box-shadow: none;
+  }
+}
+
 html[data-theme="light"] .remote-desktop-header > div:first-child > span::before {
   background: #10b981;
   box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.20);

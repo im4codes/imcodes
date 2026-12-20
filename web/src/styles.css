@@ -23171,6 +23171,19 @@ button.quick-agent-delegation-preset.active {
   border-top: 1px solid rgb(122 178 218 / 14%);
 }
 
+/* Lock the footer row height inside the panel so live telemetry updates,
+   wrapping, or expanding diagnostics never change the video stage height. */
+.remote-desktop-panel > .remote-desktop-footer {
+  position: relative;
+  height: 36px;
+  min-height: 36px;
+  max-height: 36px;
+  padding: 6px 12px;
+  box-sizing: border-box;
+  flex-wrap: nowrap;
+  overflow: visible;
+}
+
 .remote-desktop-connection-summary {
   width: 100%;
   display: flex;
@@ -23178,8 +23191,16 @@ button.quick-agent-delegation-preset.active {
   gap: 10px;
 }
 
+.remote-desktop-panel > .remote-desktop-footer > .remote-desktop-connection-summary {
+  min-width: 0;
+  height: 100%;
+  flex-wrap: nowrap;
+}
+
 .remote-desktop-nerd-toggle {
   margin-left: auto;
+  flex: 0 0 auto;
+  white-space: nowrap;
   padding: 2px 8px;
   color: #8fb4d0;
   background: transparent;
@@ -23837,11 +23858,44 @@ button.quick-agent-delegation-preset.active {
   flex: 1 0 100%;
 }
 
+.remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  z-index: 25;
+  padding: 8px 14px;
+  background: rgb(11 24 40 / 96%);
+  border-top: 1px solid rgb(122 178 218 / 24%);
+  box-shadow: 0 -8px 24px rgb(0 0 0 / 35%);
+  max-height: min(42vh, 240px);
+  overflow-y: auto;
+}
+
 /* Takes the row and lets the nerd toggle keep its natural width at the end.
-   min-width:0 so a long field wraps instead of shoving the button off. */
+   min-width:0 so a long field scrolls horizontally instead of wrapping or
+   shoving the button off. */
 .remote-desktop-stats {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+.remote-desktop-panel > .remote-desktop-footer .remote-desktop-stats {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: none;
+  min-width: 0;
+}
+
+.remote-desktop-panel > .remote-desktop-footer .remote-desktop-stats::-webkit-scrollbar {
+  display: none;
+}
+
+.remote-desktop-panel > .remote-desktop-footer .remote-desktop-stats > span {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .remote-desktop-diagnostics > span,
@@ -24448,6 +24502,33 @@ button.quick-agent-delegation-preset.active {
     box-sizing: border-box;
   }
 
+  .remote-desktop-panel > .remote-desktop-footer {
+    height: 44px;
+    min-height: 44px;
+    max-height: 44px;
+    padding: 7px 10px;
+    flex-wrap: wrap;
+    overflow-y: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-connection-summary {
+    height: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+    position: static;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    z-index: auto;
+    padding: 0;
+    background: none;
+    border-top: 0;
+    box-shadow: none;
+    max-height: none;
+    overflow-y: visible;
+  }
+
   .remote-desktop-diagnostics {
     gap: 0 12px;
     row-gap: 5px;
@@ -24522,6 +24603,32 @@ button.quick-agent-delegation-preset.active {
   }
 
   .remote-desktop-footer { height: 44px; min-height: 44px; max-height: 44px; }
+
+  .remote-desktop-panel > .remote-desktop-footer {
+    height: 44px;
+    min-height: 44px;
+    max-height: 44px;
+    flex-wrap: wrap;
+    overflow-y: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-connection-summary {
+    height: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+    position: static;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    z-index: auto;
+    padding: 0;
+    background: none;
+    border-top: 0;
+    box-shadow: none;
+    max-height: none;
+    overflow-y: visible;
+  }
 }
 
 @media (max-height: 520px) and (min-width: 721px) {
@@ -24573,6 +24680,32 @@ button.quick-agent-delegation-preset.active {
     max-height: 44px;
     overflow-y: auto;
     box-sizing: border-box;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer {
+    height: 44px;
+    min-height: 44px;
+    max-height: 44px;
+    flex-wrap: wrap;
+    overflow-y: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-connection-summary {
+    height: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+    position: static;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    z-index: auto;
+    padding: 0;
+    background: none;
+    border-top: 0;
+    box-shadow: none;
+    max-height: none;
+    overflow-y: visible;
   }
 }
 
