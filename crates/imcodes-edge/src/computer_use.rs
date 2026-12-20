@@ -18842,6 +18842,26 @@ public static class ImcodesWinUia {
   $script:uiaReady = $false
 }
 [ImcodesWinFastInput]::WriteLineLocked('{"ready":true}')
+$resolveTargetProcess = {
+  param($appName)
+  if ([string]::IsNullOrWhiteSpace($appName)) { return $null }
+  $procName = [System.IO.Path]::GetFileNameWithoutExtension($appName)
+  $wins = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 })
+  $candidates = @($wins | Where-Object { $_.ProcessName -ieq $procName })
+  if ($candidates.Count -eq 0) {
+    $candidates = @($wins | Where-Object { $_.MainWindowTitle -like "*$appName*" })
+  }
+  if ($candidates.Count -eq 0) { return $null }
+  if ($candidates.Count -gt 1) {
+    $fg = [ImcodesWinFastInput]::GetForegroundWindow()
+    if ($fg -ne [IntPtr]::Zero) {
+      $fgRoot = [ImcodesWinFastInput]::GetAncestor($fg, 2)
+      $fgMatch = $candidates | Where-Object { $_.MainWindowHandle -eq $fg -or ($fgRoot -ne [IntPtr]::Zero -and $_.MainWindowHandle -eq $fgRoot) } | Select-Object -First 1
+      if ($null -ne $fgMatch) { return $fgMatch }
+    }
+  }
+  return $candidates[0]
+}
 while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
   $payload = $null
@@ -18874,10 +18894,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
           $resolvedName = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$fg.appB64))
         }
       } else {
-        $processName = [System.IO.Path]::GetFileNameWithoutExtension($targetApp)
-        $windows = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
-        $p = $windows | Where-Object { $_.ProcessName -ieq $processName } | Select-Object -First 1
-        if ($null -eq $p) { $p = $windows | Where-Object { $_.MainWindowTitle -like "*$targetApp*" } | Select-Object -First 1 }
+        $p = & $resolveTargetProcess $targetApp
         if ($null -ne $p) { $hwnd = $p.MainWindowHandle; $resolvedName = $p.ProcessName }
       }
       $mn = if ($null -ne $payload.maxNodes) { [int]$payload.maxNodes } else { 200 }
@@ -18914,11 +18931,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
     }
     $resolveTargetHwnd = {
       param($appName)
-      if ([string]::IsNullOrWhiteSpace($appName)) { return [IntPtr]::Zero }
-      $procName = [System.IO.Path]::GetFileNameWithoutExtension($appName)
-      $wins = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
-      $match = $wins | Where-Object { $_.ProcessName -ieq $procName } | Select-Object -First 1
-      if ($null -eq $match) { $match = $wins | Where-Object { $_.MainWindowTitle -like "*$appName*" } | Select-Object -First 1 }
+      $match = & $resolveTargetProcess $appName
       if ($null -eq $match) { return [IntPtr]::Zero }
       return $match.MainWindowHandle
     }
@@ -19255,6 +19268,27 @@ fn parse_windows_fast_uia_tree_response(
 
 #[cfg(any(windows, test))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_windows_fast_input_fail_closed_code(code: &str) -> bool {
+    let bare = code
+        .strip_prefix("windows_not_dispatched:")
+        .unwrap_or(code)
+        .trim();
+    matches!(
+        bare,
+        "window_occluded"
+            | "coords_out_of_window"
+            | "window_not_found"
+            | "window_not_visible"
+            | "set_foreground_failed"
+            | "invalid_coordinates"
+            | "get_window_rect_failed"
+            | "window_origin_unavailable"
+            | "authority_revoked"
+    )
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_windows_fast_input_response(trimmed: &str, expected_id: u64) -> Option<DirectInputOutcome> {
     if trimmed.is_empty() || trimmed.contains("\"ready\":true") {
         return None;
@@ -19294,6 +19328,17 @@ fn parse_windows_fast_input_response(trimmed: &str, expected_id: u64) -> Option<
             error: code.to_string(),
             timed_out: true,
             cancelled: false,
+        });
+    }
+    if is_windows_fast_input_fail_closed_code(code) {
+        let bare = code
+            .strip_prefix("windows_not_dispatched:")
+            .unwrap_or(code)
+            .trim();
+        return Some(DirectInputOutcome::Fatal {
+            error: code.to_string(),
+            timed_out: false,
+            cancelled: bare == "authority_revoked",
         });
     }
     Some(DirectInputOutcome::Fallback(code.to_string()))
@@ -21461,6 +21506,51 @@ async fn run_direct_linux_type_text(
     execute_linux_keyboard_segments_with(&backend, text, deadline, cancel_rx, &mut runner).await
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_linux_x11_window_id_from_candidates(
+    ids: &[String],
+    active_win_id: Option<&str>,
+    stacking: &[i64],
+) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    if ids.len() == 1 {
+        return Some(ids[0].clone());
+    }
+    if let Some(active) = active_win_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(hit) = ids.iter().find(|id| id.as_str() == active) {
+            return Some(hit.clone());
+        }
+    }
+    // _NET_CLIENT_LIST_STACKING is ordered bottom-to-top; pick the topmost matching window.
+    for &wid_num in stacking.iter().rev() {
+        let wid_str = wid_num.to_string();
+        if let Some(hit) = ids.iter().find(|id| id.as_str() == wid_str) {
+            return Some(hit.clone());
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn classify_linux_x11_precheck_error(code: &str) -> DirectInputOutcome {
+    match code.trim() {
+        "window_occluded"
+        | "coords_out_of_window"
+        | "linux_window_activate_failed"
+        | "linux_occlusion_unverified"
+        | "invalid_coordinates" => DirectInputOutcome::Fatal {
+            error: code.to_string(),
+            timed_out: false,
+            cancelled: false,
+        },
+        _ => DirectInputOutcome::Fallback(code.to_string()),
+    }
+}
+
 #[cfg(all(target_os = "linux", not(test)))]
 async fn find_linux_x11_window_id(
     ctx: &LinuxDesktopContext,
@@ -21470,6 +21560,8 @@ async fn find_linux_x11_window_id(
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<String, DirectInputOutcome> {
     let pattern = format!("^{}$", xdotool_escape_regex(app));
+    let mut cached_active: Option<Option<String>> = None;
+    let mut cached_stacking: Option<Vec<i64>> = None;
     for flag in ["--classname", "--class", "--name"] {
         let argv = vec![
             "search".to_string(),
@@ -21488,6 +21580,83 @@ async fn find_linux_x11_window_id(
                     .collect();
                 if ids.len() == 1 {
                     return Ok(ids[0].clone());
+                }
+                if ids.len() > 1 {
+                    if cached_active.is_none() {
+                        let active_argv = vec!["getactivewindow".to_string()];
+                        let active = match run_linux_desktop_cmd_output(
+                            ctx,
+                            xdotool,
+                            &active_argv,
+                            None,
+                            deadline,
+                            cancel_rx,
+                        )
+                        .await
+                        {
+                            Ok((true, active_out)) => {
+                                let trimmed = active_out.trim();
+                                if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                                    Some(trimmed.to_string())
+                                } else {
+                                    None
+                                }
+                            }
+                            Ok((false, _)) => None,
+                            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                                return Err(DirectInputOutcome::Fatal {
+                                    error: code.to_string(),
+                                    timed_out,
+                                    cancelled,
+                                });
+                            }
+                            Err(_) => None,
+                        };
+                        cached_active = Some(active);
+                    }
+                    let active_ref = cached_active.as_ref().and_then(|o| o.as_deref());
+                    if let Some(hit) = select_linux_x11_window_id_from_candidates(&ids, active_ref, &[]) {
+                        return Ok(hit);
+                    }
+                    if cached_stacking.is_none() {
+                        let path_var = ctx.env.get("PATH").map(|s| s.as_str());
+                        let mut stacking = Vec::new();
+                        if let Some(xprop) = find_in_path_env(path_var, "xprop") {
+                            let xprop_argv =
+                                vec!["-root".to_string(), "_NET_CLIENT_LIST_STACKING".to_string()];
+                            match run_linux_desktop_cmd_output_bounded(
+                                ctx,
+                                &xprop,
+                                &xprop_argv,
+                                None,
+                                64 * 1024,
+                                deadline,
+                                cancel_rx,
+                            )
+                            .await
+                            {
+                                Ok((true, stack_out, false)) => {
+                                    stacking = parse_x11_client_list_stacking(&stack_out);
+                                }
+                                Ok((true, _, true)) | Ok((false, _, _)) => {}
+                                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                                    return Err(DirectInputOutcome::Fatal {
+                                        error: code.to_string(),
+                                        timed_out,
+                                        cancelled,
+                                    });
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        cached_stacking = Some(stacking);
+                    }
+                    let stacking_ref = cached_stacking.as_deref().unwrap_or(&[]);
+                    if let Some(hit) =
+                        select_linux_x11_window_id_from_candidates(&ids, active_ref, stacking_ref)
+                    {
+                        return Ok(hit);
+                    }
                 }
             }
             Ok((false, _)) => {}
@@ -21653,7 +21822,7 @@ async fn verify_linux_x11_active_fallback_if_needed(
         } else {
             check_x11_window_occlusion(stacking, target_num, bounds_map, abs_x, abs_y)
         };
-        return res.map_err(|e| DirectInputOutcome::Fallback(e.to_string()));
+        return res.map_err(classify_linux_x11_precheck_error);
     }
     if check_bounds {
         let tb = bounds_map.get(&target_num);
@@ -21685,13 +21854,13 @@ async fn verify_linux_x11_active_fallback_if_needed(
             abs_y,
             tree_ids.as_ref(),
         )
-        .map_err(|e| DirectInputOutcome::Fallback(e.to_string()));
+        .map_err(classify_linux_x11_precheck_error);
     }
     let active_argv = vec!["getactivewindow".to_string()];
     match run_linux_desktop_cmd_output(ctx, xdotool, &active_argv, None, deadline, cancel_rx).await {
         Ok((true, active_out)) if active_out.trim() == win_id => Ok(()),
-        Ok(_) => Err(DirectInputOutcome::Fallback(
-            "linux_occlusion_unverified".to_string(),
+        Ok(_) => Err(classify_linux_x11_precheck_error(
+            "linux_occlusion_unverified",
         )),
         Err((code, timed_out, cancelled)) if timed_out || cancelled => {
             Err(DirectInputOutcome::Fatal {
@@ -21731,13 +21900,13 @@ async fn resolve_and_verify_linux_x11_cursor_on_app(
             }
         };
     if !ok {
-        return Err(DirectInputOutcome::Fallback(
-            "linux_occlusion_unverified".to_string(),
+        return Err(classify_linux_x11_precheck_error(
+            "linux_occlusion_unverified",
         ));
     }
     let Some((cur_x, cur_y, hit_wid)) = parse_xdotool_mouselocation_with_window_shell(&loc_out) else {
-        return Err(DirectInputOutcome::Fallback(
-            "linux_occlusion_unverified".to_string(),
+        return Err(classify_linux_x11_precheck_error(
+            "linux_occlusion_unverified",
         ));
     };
     let (stacking, target_pos, bounds_map) =
@@ -21787,20 +21956,21 @@ async fn resolve_and_verify_linux_x11_point(
     .await?;
     let bounds = bounds_map[&target_num].clone();
     let (abs_x, abs_y) = if coords_are_screen {
+        if !rel_x.is_finite() || !rel_y.is_finite() {
+            return Err(classify_linux_x11_precheck_error("invalid_coordinates"));
+        }
         if rel_x < bounds.x
             || rel_y < bounds.y
             || rel_x > bounds.x + bounds.width
             || rel_y > bounds.y + bounds.height
         {
-            return Err(DirectInputOutcome::Fallback(
-                "coords_out_of_window".to_string(),
-            ));
+            return Err(classify_linux_x11_precheck_error("coords_out_of_window"));
         }
         (rel_x, rel_y)
     } else {
         match resolve_target_window_screen_point(&[bounds.clone()], "", rel_x, rel_y, Some(0)) {
             Ok(pt) => pt,
-            Err(e) => return Err(DirectInputOutcome::Fallback(e.to_string())),
+            Err(e) => return Err(classify_linux_x11_precheck_error(e)),
         }
     };
 
@@ -22245,7 +22415,9 @@ async fn run_direct_linux_extra_input(
                 let act_argv = vec!["windowactivate".to_string(), "--sync".to_string(), wid];
                 match run_linux_desktop_cmd_output(&ctx, &xdotool, &act_argv, None, deadline, cancel_rx).await {
                     Ok((true, _)) => {}
-                    Ok((false, _)) => return DirectInputOutcome::Fallback("linux_window_activate_failed".to_string()),
+                    Ok((false, _)) => {
+                        return classify_linux_x11_precheck_error("linux_window_activate_failed");
+                    }
                     Err((code, timed_out, cancelled)) => {
                         return if timed_out || cancelled {
                             DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
@@ -22276,7 +22448,9 @@ async fn run_direct_linux_extra_input(
                     let act_argv = vec!["windowactivate".to_string(), "--sync".to_string(), wid];
                     match run_linux_desktop_cmd_output(&ctx, &xdotool, &act_argv, None, deadline, cancel_rx).await {
                         Ok((true, _)) => {}
-                        Ok((false, _)) => return DirectInputOutcome::Fallback("linux_window_activate_failed".to_string()),
+                        Ok((false, _)) => {
+                            return classify_linux_x11_precheck_error("linux_window_activate_failed");
+                        }
                         Err((code, timed_out, cancelled)) => {
                             return if timed_out || cancelled {
                                 DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
@@ -22486,7 +22660,7 @@ async fn run_direct_linux_extra_input(
                 } else {
                     match resolve_target_window_screen_point(&[bounds], "", to_x, to_y, Some(0)) {
                         Ok(pt) => pt,
-                        Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+                        Err(e) => return classify_linux_x11_precheck_error(e),
                     }
                 };
                 (ax, ay, bx, by)
@@ -44303,6 +44477,48 @@ done
                 cancelled: false,
             })
         );
+        // Pre-dispatch safety/focus/geometry rejections must fail closed (never silently fall back to OCU).
+        for (raw_code, expect_cancelled) in [
+            ("windows_not_dispatched:window_occluded", false),
+            ("window_occluded", false),
+            ("windows_not_dispatched:coords_out_of_window", false),
+            ("coords_out_of_window", false),
+            ("windows_not_dispatched:window_not_found", false),
+            ("window_not_found", false),
+            ("windows_not_dispatched:window_not_visible", false),
+            ("windows_not_dispatched:set_foreground_failed", false),
+            ("windows_not_dispatched:invalid_coordinates", false),
+            ("windows_not_dispatched:get_window_rect_failed", false),
+            ("windows_not_dispatched:window_origin_unavailable", false),
+            ("windows_not_dispatched:authority_revoked", true),
+        ] {
+            let payload = format!(
+                r#"{{"id":11,"ok":false,"code":"{raw_code}","partial":false,"timedOut":false}}"#
+            );
+            assert_eq!(
+                parse_windows_fast_input_response(&payload, 11),
+                Some(DirectInputOutcome::Fatal {
+                    error: raw_code.to_string(),
+                    timed_out: false,
+                    cancelled: expect_cancelled,
+                }),
+                "Windows pre-dispatch rejection {raw_code} must fail closed"
+            );
+        }
+        // Capability-missing/helper codes keep Fallback.
+        for fallback_code in [
+            "windows_not_dispatched:invalid_keys",
+            "windows_not_dispatched:helper_unavailable",
+        ] {
+            let payload = format!(
+                r#"{{"id":12,"ok":false,"code":"{fallback_code}","partial":false,"timedOut":false}}"#
+            );
+            assert_eq!(
+                parse_windows_fast_input_response(&payload, 12),
+                Some(DirectInputOutcome::Fallback(fallback_code.to_string())),
+                "Windows capability/helper code {fallback_code} must remain Fallback"
+            );
+        }
 
         let script = build_windows_sendinput_ps_script();
         for needle in [
@@ -44352,11 +44568,30 @@ done
         assert!(!script.contains("$\""));
         assert!(!script.contains("?."));
         // P0 #4: coordinate lookup must stay on MainWindowHandle (never replaced by modeless popup).
+        let proc_start = script.find("$resolveTargetProcess = {").unwrap();
+        let proc_end = script[proc_start..].find("\n}").unwrap() + proc_start;
+        let proc_body = &script[proc_start..proc_end];
+        assert!(
+            proc_body.contains("GetForegroundWindow()")
+                && proc_body.contains("GetAncestor($fg, 2)")
+                && proc_body.contains("$candidates.Count -gt 1")
+                && proc_body.contains("$_.MainWindowHandle -eq $fg")
+                && !proc_body.contains("ResolveActivePopup"),
+            "$resolveTargetProcess must prefer foreground/GA_ROOT MainWindowHandle for multi-window apps without popups"
+        );
+        let uia_start = script.find("if ([string]$payload.action -eq 'uiaTree')").unwrap();
+        let uia_end = script[uia_start..].find("if ([string]$payload.action -eq 'uiaElementAction')").unwrap() + uia_start;
+        assert!(
+            script[uia_start..uia_end].contains("& $resolveTargetProcess $targetApp"),
+            "uiaTree lookup must reuse $resolveTargetProcess"
+        );
         let resolve_start = script.find("$resolveTargetHwnd = {").unwrap();
         let resolve_end = script[resolve_start..].find("\n    }").unwrap() + resolve_start;
         assert!(
-            !script[resolve_start..resolve_end].contains("ResolveActivePopup"),
-            "$resolveTargetHwnd must not replace MainWindowHandle with a popup"
+            script[resolve_start..resolve_end].contains("& $resolveTargetProcess $appName")
+                && script[resolve_start..resolve_end].contains("return $match.MainWindowHandle")
+                && !script[resolve_start..resolve_end].contains("ResolveActivePopup"),
+            "$resolveTargetHwnd must reuse $resolveTargetProcess and not replace MainWindowHandle with a popup"
         );
         // P0 #4: menubar must NOT bypass hidden/zero-size bounds check.
         let skip_start = script.find("static bool ShouldSkipHiddenMenuChildren").unwrap();
@@ -44971,6 +45206,67 @@ SCREEN=0
             check_linux_no_coord_hit_window_fallback(10, Some(10), ab_map.get(&10), 50.0, 50.0, None),
             Ok(())
         );
+
+        // Multi-window X11 candidate selection: single fast path, active hit, stacking top-down, none.
+        assert_eq!(
+            select_linux_x11_window_id_from_candidates(&["101".into()], None, &[]),
+            Some("101".into())
+        );
+        assert_eq!(
+            select_linux_x11_window_id_from_candidates(
+                &["101".into(), "202".into()],
+                Some("202\n"),
+                &[202, 101]
+            ),
+            Some("202".into())
+        );
+        assert_eq!(
+            select_linux_x11_window_id_from_candidates(
+                &["101".into(), "202".into()],
+                Some("999"),
+                &[101, 303, 202, 404]
+            ),
+            Some("202".into())
+        );
+        assert_eq!(
+            select_linux_x11_window_id_from_candidates(
+                &["101".into(), "202".into()],
+                Some("999"),
+                &[303, 404]
+            ),
+            None
+        );
+
+        // Linux pre-dispatch occlusion/bounds/activate rejections fail closed; tool/spawn issues stay Fallback.
+        for code in [
+            "window_occluded",
+            "coords_out_of_window",
+            "linux_window_activate_failed",
+            "linux_occlusion_unverified",
+            "invalid_coordinates",
+        ] {
+            assert_eq!(
+                classify_linux_x11_precheck_error(code),
+                DirectInputOutcome::Fatal {
+                    error: code.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                },
+                "Linux pre-check rejection {code} must fail closed"
+            );
+        }
+        for code in [
+            "linux_desktop_tool_spawn_failed",
+            "linux_window_origin_unavailable",
+            "linux_xdotool_unavailable",
+            "linux_x11_display_required",
+        ] {
+            assert_eq!(
+                classify_linux_x11_precheck_error(code),
+                DirectInputOutcome::Fallback(code.to_string()),
+                "Linux capability error {code} must remain Fallback"
+            );
+        }
 
         // P0 #2 (round 3): pre-cancelled press_key spawns 0 cmds; mid-combo failure runs reverse keyup cleanup!
         {
