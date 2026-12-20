@@ -415,6 +415,7 @@ vi.mock('../src/ws-client.js', () => ({
     discussionList = vi.fn();
     discussionStop = vi.fn();
     askAnswer = vi.fn();
+    sendAskCancel = vi.fn(() => true);
     sendSessionMessage = vi.fn();
     repoDetect = vi.fn();
     resumeConnection = vi.fn();
