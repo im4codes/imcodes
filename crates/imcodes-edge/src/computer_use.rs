@@ -45039,7 +45039,7 @@ done
         // against mocked soffice/soffice.bin, notepad.exe, full-path, title, and foreground multi-window fixtures.
         let pwsh_bin = ["pwsh", "powershell"].into_iter().find(|bin| {
             std::process::Command::new(bin)
-                .arg("-Version")
+                .args(["-NoProfile", "-Command", "exit 0"])
                 .output()
                 .is_ok_and(|o| o.status.success())
         });
@@ -45073,13 +45073,18 @@ function Assert-Handle($app, $expected) {{
   if ($got -ne $expected) {{ throw "app=$app expected=$expected got=$got" }}
 }}
 Assert-Handle 'soffice.bin' 222
-Assert-Handle 'C:\Program Files\LibreOffice\program\soffice.bin' 222
 Assert-Handle 'soffice' 111
 Assert-Handle 'notepad.exe' 333
-Assert-Handle 'C:\Windows\System32\notepad.exe' 333
 Assert-Handle 'notepad' 333
 Assert-Handle 'LibreOffice Calc' 222
 Assert-Handle 'calc.exe' 444
+if ([System.IO.Path]::DirectorySeparatorChar -eq [char]'\') {{
+  Assert-Handle 'C:\Program Files\LibreOffice\program\soffice.bin' 222
+  Assert-Handle 'C:\Windows\System32\notepad.exe' 333
+}} else {{
+  Assert-Handle '/opt/libreoffice/program/soffice.bin' 222
+  Assert-Handle '/usr/bin/notepad.exe' 333
+}}
 [ImcodesWinFastInput]::Fg = 999
 [ImcodesWinFastInput]::FgRoot = 666
 Assert-Handle 'multi' 666
