@@ -19,6 +19,21 @@ import { redactSensitiveText } from '../../../shared/redact-secrets.js';
 import logger from './logger.js';
 import { getEmbeddingPool } from './embedding-pool.js';
 import type { Database } from '../db/client.js';
+import {
+  isWatermarkAfter,
+  readMemoryMaintenanceWatermark,
+  writeMemoryMaintenanceWatermark,
+  type MemoryMaintenanceWatermark,
+} from './memory-maintenance-watermark.js';
+
+export const BACKFILL_EMBEDDINGS_WATERMARK_NAME = 'embedding_backfill';
+export const DEFAULT_BACKFILL_BATCH_SIZE = 500;
+export const DEFAULT_BACKFILL_MAX_BATCHES = 1;
+
+export interface BackfillEmbeddingsOptions {
+  batchSize?: number;
+  maxBatches?: number;
+}
 
 export { EMBEDDING_DIM, cosineSimilarity, embeddingToSql, sqlToEmbedding } from '../../../shared/embedding-config.js';
 
@@ -72,10 +87,16 @@ export async function isEmbeddingAvailable(): Promise<boolean> {
  * intent. The security boundary lives on stored projection vectors.
  * (memory-system-1.1-foundations spec.md:178)
  */
-export async function storeProjectionEmbedding(db: Database, projectionId: string, summary: string): Promise<void> {
+type StoreEmbeddingOutcome = 'stored' | 'skipped_changed' | 'failed';
+
+async function storeProjectionEmbeddingWithStatus(
+  db: Database,
+  projectionId: string,
+  summary: string,
+): Promise<StoreEmbeddingOutcome> {
   const cleaned = redactSensitiveText(summary);
   const embedding = await generateEmbedding(cleaned);
-  if (!embedding) return;
+  if (!embedding) return 'failed';
 
   const upsertSql = `INSERT INTO shared_context_embeddings (id, source_kind, source_id, embedding_model, embedding, created_at)
      VALUES ($1, 'projection', $2, $3, $4, $5)
@@ -86,7 +107,7 @@ export async function storeProjectionEmbedding(db: Database, projectionId: strin
   const upsertParams = [`emb:${projectionId}`, projectionId, EMBEDDING_MODEL, embeddingToSql(embedding), Date.now()];
 
   if (typeof db.transaction === 'function') {
-    await db.transaction(async (tx) => {
+    return db.transaction(async (tx) => {
       const current = await tx.queryOne<{ status: string | null; summary: string }>(
         `SELECT status, summary
          FROM shared_context_projections
@@ -94,46 +115,124 @@ export async function storeProjectionEmbedding(db: Database, projectionId: strin
          FOR UPDATE`,
         [projectionId],
       );
-      if (!current || (current.status ?? 'active') !== 'active') return;
-      if (redactSensitiveText(current.summary) !== cleaned) return;
+      if (!current || (current.status ?? 'active') !== 'active') return 'skipped_changed';
+      if (redactSensitiveText(current.summary) !== cleaned) return 'skipped_changed';
       await tx.execute(upsertSql, upsertParams);
+      return 'stored';
     });
-    return;
   }
 
   await db.execute(upsertSql, upsertParams);
+  return 'stored';
+}
+
+export async function storeProjectionEmbedding(db: Database, projectionId: string, summary: string): Promise<void> {
+  await storeProjectionEmbeddingWithStatus(db, projectionId, summary);
 }
 
 /**
- * Backfill embeddings for all projections that don't have one yet.
- * Idempotent — safe to call on every server startup.
+ * Backfill embeddings for active projections that don't have one yet.
+ * Batched and watermark-gated so routine restarts never run a full-table
+ * anti-join when no new projections have arrived.
  */
-export async function backfillEmbeddings(db: Database): Promise<number> {
-  const missing = await db.query<{ id: string; summary: string }>(
-    `SELECT p.id, p.summary
-     FROM shared_context_projections p
-     LEFT JOIN shared_context_embeddings e ON e.source_id = p.id AND e.source_kind = 'projection'
-     WHERE COALESCE(p.status, 'active') = 'active'
-       AND e.id IS NULL
-       AND p.summary IS NOT NULL
-       AND p.summary != ''
-     LIMIT 500`,
-  );
+export async function backfillEmbeddings(
+  db: Database,
+  options?: BackfillEmbeddingsOptions,
+): Promise<number> {
+  const batchSize =
+    Number.isFinite(options?.batchSize) && (options?.batchSize ?? 0) > 0
+      ? Math.min(2000, Math.floor(options!.batchSize!))
+      : DEFAULT_BACKFILL_BATCH_SIZE;
+  const maxBatches =
+    Number.isFinite(options?.maxBatches) && (options?.maxBatches ?? 0) > 0
+      ? Math.min(100, Math.floor(options!.maxBatches!))
+      : DEFAULT_BACKFILL_MAX_BATCHES;
 
-  if (missing.length === 0) return 0;
+  let cursor: MemoryMaintenanceWatermark = (await readMemoryMaintenanceWatermark(db, BACKFILL_EMBEDDINGS_WATERMARK_NAME)) ?? {
+    updatedAt: 0,
+    id: '',
+  };
+  let totalFilled = 0;
 
-  logger.info({ count: missing.length }, 'Backfilling embeddings for projections...');
+  for (let batch = 0; batch < maxBatches; batch++) {
+    const candidates = await db.query<{ id: string; summary: string; updated_at?: number | string | null }>(
+      `SELECT p.id, p.summary, p.updated_at
+       FROM shared_context_projections p
+       WHERE p.status = 'active'
+         AND p.summary IS NOT NULL
+         AND p.summary != ''
+         AND (p.updated_at, p.id) > ($1::bigint, $2::text)
+       ORDER BY p.updated_at ASC, p.id ASC
+       LIMIT $3`,
+      [Math.trunc(cursor.updatedAt), cursor.id, batchSize],
+    );
 
-  let filled = 0;
-  for (const row of missing) {
-    try {
-      await storeProjectionEmbedding(db, row.id, row.summary);
-      filled++;
-    } catch {
-      // Non-fatal — will be retried on next startup
+    if (candidates.length === 0) break;
+
+    const candidateIds = candidates.map((row) => row.id);
+    const existingRows = await db.query<{ source_id: string }>(
+      `SELECT source_id
+       FROM shared_context_embeddings
+       WHERE source_kind = 'projection'
+         AND source_id = ANY($1::text[])`,
+      [candidateIds],
+    );
+    const existingIds = new Set(existingRows.map((row) => row.source_id));
+    const missingCount = candidates.reduce((acc, row) => acc + (existingIds.has(row.id) ? 0 : 1), 0);
+
+    if (missingCount > 0) {
+      if (!getEmbeddingPool().isAvailable()) {
+        // Worker unavailable: do not advance watermark past unembedded rows.
+        break;
+      }
+      logger.info({ count: missingCount, scanned: candidates.length }, 'Backfilling embeddings for projections...');
     }
+
+    let filled = 0;
+    let safeCursor: MemoryMaintenanceWatermark | null = null;
+    let blocked = false;
+
+    for (const row of candidates) {
+      const rowUpdatedAt = Number(row.updated_at ?? 0);
+      if (!existingIds.has(row.id)) {
+        try {
+          if (!getEmbeddingPool().isAvailable()) {
+            blocked = true;
+            break;
+          }
+          const outcome = await storeProjectionEmbeddingWithStatus(db, row.id, row.summary);
+          if (outcome === 'failed' || !getEmbeddingPool().isAvailable()) {
+            // Embedding generation failed or sticky-disabled the worker; retry next run.
+            blocked = true;
+            break;
+          }
+          if (outcome === 'stored') {
+            filled++;
+          }
+        } catch {
+          // Stop advancing watermark at the first failed row so it is retried next run.
+          blocked = true;
+          break;
+        }
+      }
+      if (Number.isFinite(rowUpdatedAt)) {
+        safeCursor = { updatedAt: rowUpdatedAt, id: row.id };
+      }
+    }
+
+    totalFilled += filled;
+
+    if (safeCursor && isWatermarkAfter(safeCursor, cursor)) {
+      cursor = safeCursor;
+      await writeMemoryMaintenanceWatermark(db, BACKFILL_EMBEDDINGS_WATERMARK_NAME, cursor);
+    }
+
+    if (missingCount > 0) {
+      logger.info({ filled, total: missingCount, blocked }, 'Embedding backfill batch complete');
+    }
+
+    if (blocked || candidates.length < batchSize) break;
   }
 
-  logger.info({ filled, total: missing.length }, 'Embedding backfill complete');
-  return filled;
+  return totalFilled;
 }

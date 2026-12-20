@@ -213,14 +213,23 @@ describe('runMigrations', () => {
     expect(ext?.extname).toBe('pg_trgm');
   });
 
-  it('shared_context_projections has trigram GIN index on summary (migration 040)', async () => {
-    const idx = await db.queryOne<{ indexname: string }>(
+  it('shared_context_projections drops legacy trigram/HNSW indexes and has active partial + cursor B-trees (migration 158)', async () => {
+    const indexes = await db.query<{ indexname: string }>(
       `SELECT indexname FROM pg_indexes
-       WHERE tablename = 'shared_context_projections'
-         AND indexname = 'idx_shared_context_projections_summary_trgm'`,
+       WHERE tablename IN ('shared_context_projections', 'shared_context_embeddings')
+         AND indexname IN (
+           'idx_shared_context_projections_active_user_proj',
+           'idx_shared_context_projections_updated_id',
+           'idx_shared_context_projections_summary_trgm',
+           'idx_shared_context_embeddings_hnsw'
+         )`,
       [],
     );
-    expect(idx?.indexname).toBe('idx_shared_context_projections_summary_trgm');
+    const names = new Set(indexes.map((r) => r.indexname));
+    expect(names.has('idx_shared_context_projections_active_user_proj')).toBe(true);
+    expect(names.has('idx_shared_context_projections_updated_id')).toBe(true);
+    expect(names.has('idx_shared_context_projections_summary_trgm')).toBe(false);
+    expect(names.has('idx_shared_context_embeddings_hnsw')).toBe(false);
   });
 
   it('shared_context_projections has hit_count, last_used_at, status columns (migration 041)', async () => {

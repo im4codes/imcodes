@@ -53,14 +53,14 @@ describe('memoryPruningCron', () => {
     vi.clearAllMocks();
   });
 
-  it('converts expired archived and superseded projections older than 90 days into permanent tombstones', async () => {
+  it('converts expired archived and superseded projections older than 90 days into permanent tombstones and sweeps orphans', async () => {
     const { db, executeCalls } = makeMockDb(3);
     const env = makeEnv(db);
 
-    const { memoryPruningCron } = await import('../src/cron/memory-pruning.js');
+    const { memoryPruningCron, ORPHAN_EMBEDDING_SWEEP_LIMIT } = await import('../src/cron/memory-pruning.js');
     await memoryPruningCron(env);
 
-    expect(executeCalls).toHaveLength(1);
+    expect(executeCalls).toHaveLength(2);
     const call = executeCalls[0]!;
     const sql = call.sql.toLowerCase();
 
@@ -73,6 +73,14 @@ describe('memoryPruningCron', () => {
     const expectedCutoff = Date.now() - NINETY_DAYS_MS;
     expect(cutoff).toBeGreaterThan(expectedCutoff - 5000);
     expect(cutoff).toBeLessThanOrEqual(expectedCutoff + 5000);
+
+    const sweepCall = executeCalls[1]!;
+    expect(sweepCall.sql.toLowerCase()).toContain('delete from shared_context_embeddings');
+    expect(sweepCall.sql.toLowerCase()).toContain('left join shared_context_projections');
+    expect(sweepCall.sql.toLowerCase()).toContain('p.id is null');
+    expect(sweepCall.sql.toLowerCase()).toContain('limit $1');
+    expect(ORPHAN_EMBEDDING_SWEEP_LIMIT).toBeLessThanOrEqual(5000);
+    expect(sweepCall.params).toEqual([ORPHAN_EMBEDDING_SWEEP_LIMIT]);
   });
 
   it('does not touch active projections', async () => {
@@ -82,7 +90,7 @@ describe('memoryPruningCron', () => {
     const { memoryPruningCron } = await import('../src/cron/memory-pruning.js');
     await memoryPruningCron(env);
 
-    expect(executeCalls).toHaveLength(1);
+    expect(executeCalls).toHaveLength(2);
     const sql = executeCalls[0]!.sql.toLowerCase();
     expect(sql).toContain("status in ('archived', 'superseded')");
     expect(sql).not.toContain("status = 'active'");
@@ -95,10 +103,36 @@ describe('memoryPruningCron', () => {
     const { memoryPruningCron } = await import('../src/cron/memory-pruning.js');
     await memoryPruningCron(env);
 
-    expect(executeCalls).toHaveLength(1);
+    expect(executeCalls).toHaveLength(2);
     const call = executeCalls[0]!;
     expect(call.sql.toLowerCase()).toContain('coalesce(retired_at, updated_at) < $2');
     const cutoff = call.params[1] as number;
     expect(cutoff).toBeLessThan(Date.now());
+  });
+
+  it('sweeps orphan embeddings in bounded batches even when transactional tombstone query finds 0 expired rows', async () => {
+    const executeCalls: ExecuteCall[] = [];
+    const tx = {
+      query: async () => [],
+      queryOne: async () => null,
+      execute: async () => ({ changes: 0 }),
+    } as unknown as Database;
+    const db: Database = {
+      queryOne: async () => null,
+      query: async () => [],
+      execute: async (sql: string, params: unknown[] = []) => {
+        executeCalls.push({ sql, params });
+        return { changes: 42 };
+      },
+      transaction: async <T>(fn: (innerTx: Database) => Promise<T>) => fn(tx),
+    } as unknown as Database;
+
+    const { memoryPruningCron, ORPHAN_EMBEDDING_SWEEP_LIMIT } = await import('../src/cron/memory-pruning.js');
+    await memoryPruningCron(makeEnv(db));
+
+    expect(executeCalls).toHaveLength(1);
+    expect(executeCalls[0]!.sql.toLowerCase()).toContain('delete from shared_context_embeddings');
+    expect(executeCalls[0]!.params).toEqual([ORPHAN_EMBEDDING_SWEEP_LIMIT]);
+    expect(ORPHAN_EMBEDDING_SWEEP_LIMIT).toBeLessThanOrEqual(5000);
   });
 });

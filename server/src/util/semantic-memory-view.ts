@@ -82,7 +82,7 @@ export function buildScopedWhereClause(
 
   const alias = includeAliases ? 'p.' : '';
   const conditions: string[] = [
-    `COALESCE(${alias}status, 'active') = 'active'`,
+    `${alias}status = 'active'`,
   ];
 
   if (input.scope === 'personal') {

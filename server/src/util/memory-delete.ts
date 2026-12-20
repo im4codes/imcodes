@@ -84,7 +84,8 @@ export async function deletePersonalMemoryProjection(db: Database, userId: strin
          FROM shared_context_projections
         WHERE id = $1
           AND scope = 'personal'
-          AND user_id = $2`,
+          AND user_id = $2
+        FOR UPDATE`,
       [projectionId, userId],
     );
     if (!row) return false;

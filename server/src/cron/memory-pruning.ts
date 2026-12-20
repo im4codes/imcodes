@@ -1,12 +1,30 @@
 /**
- * Cron handler: clean child records/embeddings and convert expired retired
+ * Cron handler: clean child records/embeddings, convert expired retired
  * projections ('archived' or 'superseded' older than 90 days) into permanent
- * lightweight 'deleted' tombstones so daemon re-sync can never resurrect them.
+ * lightweight 'deleted' tombstones so daemon re-sync can never resurrect them,
+ * and sweep orphan projection embeddings in bounded chunks.
  */
 import type { Env } from '../env.js';
 import logger from '../util/logger.js';
 
 const ARCHIVED_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+export const ORPHAN_EMBEDDING_SWEEP_LIMIT = 5000;
+
+async function sweepOrphanProjectionEmbeddings(db: Env['DB']): Promise<number> {
+  const result = await db.execute(
+    `DELETE FROM shared_context_embeddings
+     WHERE id IN (
+       SELECT e.id
+       FROM shared_context_embeddings e
+       LEFT JOIN shared_context_projections p ON p.id = e.source_id
+       WHERE e.source_kind = 'projection'
+         AND p.id IS NULL
+       LIMIT $1
+     )`,
+    [ORPHAN_EMBEDDING_SWEEP_LIMIT],
+  );
+  return result.changes;
+}
 
 export async function memoryPruningCron(env: Env): Promise<void> {
   const now = Date.now();
@@ -54,8 +72,12 @@ export async function memoryPruningCron(env: Env): Promise<void> {
       return { tombstoned: res.changes };
     });
 
-    if (counts.tombstoned > 0) {
-      logger.info(counts, 'memory-pruning: converted expired retired projections to permanent tombstones');
+    const orphansDeleted = await sweepOrphanProjectionEmbeddings(env.DB);
+    if (counts.tombstoned > 0 || orphansDeleted > 0) {
+      logger.info(
+        { ...counts, orphansDeleted },
+        'memory-pruning: converted expired retired projections to permanent tombstones and swept orphan embeddings',
+      );
     }
     return;
   }
@@ -76,7 +98,11 @@ export async function memoryPruningCron(env: Env): Promise<void> {
   );
 
   const tombstoned = result.changes;
-  if (tombstoned > 0) {
-    logger.info({ tombstoned }, 'memory-pruning: converted expired retired projections to tombstones');
+  const orphansDeleted = await sweepOrphanProjectionEmbeddings(env.DB);
+  if (tombstoned > 0 || orphansDeleted > 0) {
+    logger.info(
+      { tombstoned, orphansDeleted },
+      'memory-pruning: converted expired retired projections to tombstones and swept orphan embeddings',
+    );
   }
 }

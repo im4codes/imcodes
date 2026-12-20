@@ -33,6 +33,7 @@ import {
 } from '../../../shared/feature-flags.js';
 import { searchSemanticMemoryView } from '../util/semantic-memory-view.js';
 import { clampIntLimit } from '../util/clamp-int-limit.js';
+import logger from '../util/logger.js';
 import { applyRuntimeAuthoredContextBudget } from '../memory/authored-context-runtime.js';
 import {
   broadcastSharedContextAclInvalidated,
@@ -75,6 +76,9 @@ type EnterpriseRole = 'owner' | 'admin' | 'member';
 type BindingMode = 'required' | 'advisory';
 type DocumentKind = 'coding_standard' | 'architecture_guideline' | 'repo_playbook' | 'knowledge_doc';
 type RepositoryAliasReason = 'ssh-https-equivalent' | 'explicit-migration';
+
+const SLOW_MEMORY_SEARCH_MS = 200;
+const TRIGRAM_FALLBACK_SCAN_LIMIT = 5000;
 
 export const sharedContextRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 sharedContextRoutes.use('*', requireAuth());
@@ -512,7 +516,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
        FROM shared_context_projections
        WHERE user_id = $1
          AND scope = 'personal'
-         AND COALESCE(status, 'active') = 'active'
+         AND status = 'active'
          ${projectId ? 'AND project_id = $2' : ''}
          ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}`,
       [userId, ...(projectId ? [projectId] : []), ...(projectionClass ? [projectionClass] : [])],
@@ -522,7 +526,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
        FROM shared_context_projections
        WHERE user_id = $1
          AND scope = 'personal'
-         AND COALESCE(status, 'active') = 'active'
+         AND status = 'active'
          ${projectId ? 'AND project_id = $2' : ''}
          ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}
        ORDER BY updated_at DESC
@@ -538,7 +542,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
        FROM shared_context_projections
        WHERE user_id = $1
          AND scope = 'personal'
-         AND COALESCE(status, 'active') = 'active'
+         AND status = 'active'
          ${projectId ? 'AND project_id = $2' : ''}
          ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}
        GROUP BY project_id
@@ -570,7 +574,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
      FROM shared_context_projections
      WHERE user_id = $1
        AND scope = 'personal'
-       AND COALESCE(status, 'active') = 'active'
+       AND status = 'active'
        ${projectId ? 'AND project_id = $2' : ''}
        ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}
      ORDER BY updated_at DESC`,
@@ -689,6 +693,7 @@ sharedContextRoutes.post('/memory/search', async (c) => {
     const allowedPersonal = sharedScopes.includes('personal');
     const enterpriseCandidateScopes = sharedScopes.filter((scope) => scope !== 'personal');
 
+    const searchStartedAt = Date.now();
     const rows = await fetchAuthorizedPagedRows({
       limit,
       fetchPage: async (offset, pageLimit) => {
@@ -713,7 +718,7 @@ sharedContextRoutes.post('/memory/search', async (c) => {
                   p.hit_count, COALESCE(cc.cite_count, 0) AS cite_count
            FROM shared_context_projections p
            LEFT JOIN shared_context_projection_cite_counts cc ON cc.projection_id = p.id
-           WHERE COALESCE(p.status, 'active') = 'active'
+           WHERE p.status = 'active'
              AND (${projectParam}::text IS NULL OR p.project_id = ${projectParam})
              AND (${classParam}::text IS NULL OR p.projection_class = ${classParam})
              AND (${queryParam}::text = '' OR p.summary ILIKE ${likeParam})
@@ -744,6 +749,20 @@ sharedContextRoutes.post('/memory/search', async (c) => {
         })
       ),
     });
+    if (query) {
+      const durationMs = Date.now() - searchStartedAt;
+      if (durationMs >= SLOW_MEMORY_SEARCH_MS) {
+        logger.info(
+          {
+            durationMs,
+            rowCount: rows.length,
+            hasProjectId: Boolean(body?.projectId?.trim()),
+            scope: requestedScope,
+          },
+          'memory-search: slow non-empty ILIKE query',
+        );
+      }
+    }
 
     for (const row of rows) {
       results.push({
@@ -803,7 +822,7 @@ async function getAuthorizedCitationProjection(
   const row = await c.env.DB.queryOne<CitationProjectionRow>(
     `SELECT id, scope, enterprise_id, workspace_id, user_id, project_id, summary, content_json, content_hash
      FROM shared_context_projections
-     WHERE id = $1 AND COALESCE(status, 'active') = 'active'`,
+     WHERE id = $1 AND status = 'active'`,
     [projectionId],
   );
   if (!row) return null;
@@ -1678,7 +1697,7 @@ sharedContextRoutes.get('/enterprises/:enterpriseId/memory', async (c) => {
   if (projectionClass) {
     whereParts.push(`projection_class = ${pFilter(projectionClass)}`);
   }
-  whereParts.push(`COALESCE(status, 'active') = 'active'`);
+  whereParts.push(`status = 'active'`);
   if (authorizedScope) {
     whereParts.push(`scope = ANY(${pFilter(authorizedScope.allowedScopes)}::text[])`);
     whereParts.push(`(workspace_id IS NULL OR workspace_id = ANY(${pFilter(authorizedScope.allowedTeamIds)}::text[]))`);
@@ -2136,7 +2155,7 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
             1.0 AS score, 'exact' AS match_kind
        FROM shared_context_projections p
       WHERE p.scope = 'personal' AND p.user_id = $1
-        AND COALESCE(p.status, 'active') = 'active'
+        AND p.status = 'active'
         ${projectId ? 'AND p.project_id = $2' : 'AND p.project_id IS NULL'}
         AND EXISTS (
           SELECT 1 FROM unnest($${projectId ? 3 : 2}::text[]) AS pat(pattern)
@@ -2161,7 +2180,7 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
   const buildEnterpriseScopeSql = (p: (value: unknown) => string) => {
     const predicate = scopeFilter.buildEnterprisePredicate('p', userId, p, allowedEnterpriseScopes);
     const conditions = [
-      `COALESCE(p.status, 'active') = 'active'`,
+      `p.status = 'active'`,
       `p.project_id = ${p(projectId!)}`,
       predicate,
     ];
@@ -2216,7 +2235,7 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
        FROM shared_context_projections p
        JOIN shared_context_embeddings e ON e.source_id = p.id AND e.source_kind = 'projection'
        WHERE p.scope = 'personal' AND p.user_id = $2
-         AND COALESCE(p.status, 'active') = 'active'
+         AND p.status = 'active'
          ${projectId ? 'AND p.project_id = $3' : 'AND p.project_id IS NULL'}
        ORDER BY e.embedding <=> $1::vector
        LIMIT $${projectId ? 4 : 3}`,
@@ -2264,17 +2283,23 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
       loadPersonalLexicalRows(),
       loadEnterpriseLexicalRows(),
       c.env.DB.query<RecallRow>(
-      `SELECT id, project_id, projection_class, summary, updated_at,
-              hit_count, last_used_at, enterprise_id, server_id AS origin_server_id,
-              similarity(summary, $1) AS score, 'trigram' AS match_kind
-       FROM shared_context_projections
-       WHERE scope = 'personal' AND user_id = $2
-         AND COALESCE(status, 'active') = 'active'
-         ${projectId ? 'AND project_id = $3' : 'AND project_id IS NULL'}
-         AND summary % $1
+      `SELECT p.id, p.project_id, p.projection_class, p.summary, p.updated_at,
+              p.hit_count, p.last_used_at, p.enterprise_id, p.server_id AS origin_server_id,
+              similarity(p.summary, $1) AS score, 'trigram' AS match_kind
+       FROM (
+         SELECT id, project_id, projection_class, summary, updated_at,
+                hit_count, last_used_at, enterprise_id, server_id
+         FROM shared_context_projections
+         WHERE scope = 'personal' AND user_id = $2
+           AND status = 'active'
+           ${projectId ? 'AND project_id = $3' : 'AND project_id IS NULL'}
+         ORDER BY updated_at DESC
+         LIMIT $${projectId ? 5 : 4}
+       ) p
+       WHERE p.summary % $1
        ORDER BY score DESC
        LIMIT $${projectId ? 4 : 3}`,
-      [query, userId, ...(projectId ? [projectId] : []), candidateLimit],
+      [query, userId, ...(projectId ? [projectId] : []), candidateLimit, TRIGRAM_FALLBACK_SCAN_LIMIT],
       ),
       (async (): Promise<RecallRow[]> => {
         if (!projectId) return [];
@@ -2288,6 +2313,7 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
             };
             const queryPlaceholder = p(query);
             const { conditions } = buildEnterpriseScopeSql(p);
+            const scanLimitPlaceholder = p(TRIGRAM_FALLBACK_SCAN_LIMIT);
             const limitPlaceholder = p(pageLimit);
             const offsetPlaceholder = p(offset);
             return c.env.DB.query<ScopedRecallRow>(
@@ -2295,9 +2321,16 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
                       p.hit_count, p.last_used_at, p.enterprise_id, p.workspace_id, p.user_id, p.scope,
                       p.server_id AS origin_server_id,
                       similarity(p.summary, ${queryPlaceholder}) AS score, 'trigram' AS match_kind
-               FROM shared_context_projections p
-               WHERE ${conditions.join('\n                 AND ')}
-                 AND p.summary % ${queryPlaceholder}
+               FROM (
+                 SELECT p.id, p.project_id, p.projection_class, p.summary, p.updated_at,
+                        p.hit_count, p.last_used_at, p.enterprise_id, p.workspace_id, p.user_id, p.scope,
+                        p.server_id
+                 FROM shared_context_projections p
+                 WHERE ${conditions.join('\n                   AND ')}
+                 ORDER BY p.updated_at DESC, p.id ASC
+                 LIMIT ${scanLimitPlaceholder}
+               ) p
+               WHERE p.summary % ${queryPlaceholder}
                ORDER BY score DESC, p.id ASC
                LIMIT ${limitPlaceholder}
                OFFSET ${offsetPlaceholder}`,
