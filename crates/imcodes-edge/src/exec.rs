@@ -1307,7 +1307,7 @@ fn build_shell_command_with_user_and_cwd_support(
             {
                 wrap_unix_exec_scoped_command(
                     "bash",
-                    vec!["-l".to_string(), "-c".to_string(), command.to_string()],
+                    vec!["-c".to_string(), command.to_string()],
                     scope,
                     &extra_scope_args,
                     &scope_spec,
@@ -1326,7 +1326,7 @@ fn build_shell_command_with_user_and_cwd_support(
             {
                 wrap_unix_exec_scoped_command(
                     "sh",
-                    vec!["-l".to_string(), "-c".to_string(), command.to_string()],
+                    vec!["-c".to_string(), command.to_string()],
                     scope,
                     &extra_scope_args,
                     &scope_spec,
@@ -3138,11 +3138,11 @@ mod tests {
                 "MemoryAccounting=yes",
                 "--",
                 "bash",
-                "-l",
                 "-c",
                 "echo hi",
             ]
         );
+        assert!(!sys_args.iter().any(|a| a == "-l" || a == "-i"));
 
         let usr = crate::service::SystemdTransientScopeConfig {
             is_user: true,
@@ -3178,11 +3178,11 @@ mod tests {
                 "MemoryAccounting=yes",
                 "--",
                 "sh",
-                "-l",
                 "-c",
                 "echo hi",
             ]
         );
+        assert!(!usr_args.iter().any(|a| a == "-l" || a == "-i"));
 
         let direct_cmd = build_shell_command_with_scope("sh", "echo hi", None, None, None).unwrap();
         assert_eq!(direct_cmd.as_std().get_program(), "sh");
@@ -3192,8 +3192,8 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(direct_args, vec!["-l", "-c", "echo hi"]);
-        assert!(!direct_args.iter().any(|a| a == "-i"));
+        assert_eq!(direct_args, vec!["-c", "echo hi"]);
+        assert!(!direct_args.iter().any(|a| a == "-l" || a == "-i"));
 
         let target_user = crate::user_context::UnixTargetUser {
             username: "testuser".to_string(),
@@ -3249,7 +3249,7 @@ mod tests {
         full_scope_args.extend(scope_spec_modern.extra_scope_args.iter().cloned());
         let delegated_cmd = wrap_unix_exec_scoped_command(
             "bash",
-            vec!["-l".to_string(), "-c".to_string(), "id".to_string()],
+            vec!["-c".to_string(), "id".to_string()],
             Some(&sys),
             &full_scope_args,
             &scope_spec_modern,
@@ -3290,13 +3290,13 @@ mod tests {
         assert!(delegated_args
             .iter()
             .any(|a| a.starts_with("PATH=/home/testuser/.local/bin:")));
-        assert!(delegated_args.windows(3).any(|w| {
+        assert!(delegated_args.windows(2).any(|w| {
             w == [
                 crate::user_context::trusted_unix_shell_path("bash"),
-                "-l",
                 "-c",
             ]
         }));
+        assert!(!delegated_args.iter().any(|a| a == "-l" || a == "-i"));
 
         // Old systemd (219): no --working-directory in argv; cwd wrapper sits inside env.
         let tricky_cwd = "/tmp/with space 'q' \"$VAR\" -dash 中文";
@@ -3316,7 +3316,7 @@ mod tests {
         args_219.extend(scope_spec_219.extra_scope_args.iter().cloned());
         let cmd_219 = wrap_unix_exec_scoped_command(
             "bash",
-            vec!["-l".to_string(), "-c".to_string(), "pwd".to_string()],
+            vec!["-c".to_string(), "pwd".to_string()],
             Some(&sys),
             &args_219,
             &scope_spec_219,
@@ -3341,7 +3341,6 @@ mod tests {
             "sh".to_string(),
             tricky_cwd.to_string(),
             crate::user_context::trusted_unix_shell_path("bash").to_string(),
-            "-l".to_string(),
             "-c".to_string(),
             "pwd".to_string(),
         ];
@@ -3349,6 +3348,7 @@ mod tests {
             argv_219.ends_with(&expected_tail),
             "expected tail {expected_tail:?}, got {argv_219:?}"
         );
+        assert!(!argv_219.iter().any(|a| a == "-l" || a == "-i"));
 
         // Fail-closed invalid cwd check works on both old and modern systemd paths.
         assert_eq!(
@@ -3498,6 +3498,122 @@ mod tests {
                     .unwrap();
             assert_eq!(direct_fallback.as_std().get_program(), "sh");
             let _ = std::fs::remove_dir_all(&hang_dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_exec_skips_login_profiles_and_preserves_env_and_quoting() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp = TempDirGuard(
+            std::env::temp_dir().join(format!("imcodes_exec_nologin_{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        let home_str = tmp.0.to_str().unwrap();
+
+        // Poison every login-shell startup file so a login shell (`-l`) prints pollution and exits 99.
+        let poison = "echo LOGIN_PROFILE_POLLUTED\nexit 99\n";
+        for name in [".profile", ".bash_profile", ".bash_login"] {
+            std::fs::write(tmp.0.join(name), poison).unwrap();
+        }
+
+        // Positive control: confirm invoking bash/sh WITH `-l` actually hits the poisoned profile.
+        for shell in ["bash", "sh"] {
+            let ctrl = std::process::Command::new(shell)
+                .args(["-l", "-c", "echo OK"])
+                .env("HOME", home_str)
+                .stdin(Stdio::null())
+                .output()
+                .expect("login shell control");
+            assert_eq!(ctrl.status.code(), Some(99), "{shell} -l should trigger poisoned profile");
+            assert!(
+                String::from_utf8_lossy(&ctrl.stdout).contains("LOGIN_PROFILE_POLLUTED"),
+                "{shell} -l stdout should reflect poisoned profile"
+            );
+        }
+
+        // Verify exec_remote's bash & sh commands never pass -l/-i, skip poisoned profiles,
+        // keep runtime env vars + baseline PATH + cwd, and preserve quoting/multiline/$HOME/$PATH.
+        for shell in ["bash", "sh"] {
+            let cmd = build_shell_command_with_scope(shell, "echo OK", Some(home_str), None, None)
+                .unwrap();
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, vec!["-c", "echo OK"], "{shell} must use non-login -c");
+            assert!(!args.iter().any(|a| a == "-l" || a == "-i"));
+
+            let envs: std::collections::HashMap<String, Option<String>> = cmd
+                .as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            for key in ["HOME", "USER", "LOGNAME", "SHELL", "PATH"] {
+                assert!(
+                    envs.get(key).and_then(|v| v.as_deref()).is_some_and(|v| !v.is_empty()),
+                    "{shell} missing injected env {key}: {envs:?}"
+                );
+            }
+            let injected_path = envs.get("PATH").and_then(|v| v.as_deref()).unwrap();
+            for required in [".local/bin", ".cargo/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+                assert!(
+                    injected_path.contains(required),
+                    "{shell} injected PATH missing {required}: {injected_path}"
+                );
+            }
+            assert_eq!(
+                cmd.as_std().get_current_dir().and_then(|p| p.to_str()),
+                Some(home_str)
+            );
+
+            // Actual execution with poisoned HOME and null stdin (matching exec_remote stdio).
+            let mut run_cmd =
+                build_shell_command_with_scope(shell, "printf 'OK'", Some(home_str), None, None)
+                    .unwrap();
+            run_cmd.env("HOME", home_str).stdin(Stdio::null());
+            let out = tokio::time::timeout(Duration::from_secs(5), run_cmd.output())
+                .await
+                .expect("non-login shell completes promptly")
+                .expect("spawn non-login shell");
+            assert!(out.status.success(), "{shell} failed: {:?}", out);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "OK");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+
+            // Special characters, quotes, multiline script, $HOME and $PATH expansion.
+            let tricky_script =
+                "line1='hello \"world\"'\nprintf '%s\\n%s\\n%s\\n' \"$line1\" \"$HOME\" \"$PATH\"";
+            let mut tricky_cmd =
+                build_shell_command_with_scope(shell, tricky_script, Some(home_str), None, None)
+                    .unwrap();
+            tricky_cmd.env("HOME", home_str).stdin(Stdio::null());
+            let tricky_out = tokio::time::timeout(Duration::from_secs(5), tricky_cmd.output())
+                .await
+                .expect("tricky script completes promptly")
+                .expect("spawn tricky script");
+            assert!(tricky_out.status.success(), "{shell} tricky failed: {:?}", tricky_out);
+            let stdout_str = String::from_utf8_lossy(&tricky_out.stdout);
+            let lines: Vec<&str> = stdout_str.lines().collect();
+            assert_eq!(lines.len(), 3, "{shell} unexpected lines: {lines:?}");
+            assert_eq!(lines[0], "hello \"world\"");
+            assert_eq!(lines[1], home_str);
+            assert!(
+                lines[2].contains("/usr/local/bin") && lines[2].contains("/usr/bin"),
+                "{shell} expanded PATH missing baseline entries: {}",
+                lines[2]
+            );
         }
     }
 
