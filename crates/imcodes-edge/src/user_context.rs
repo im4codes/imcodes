@@ -1022,6 +1022,62 @@ pub fn select_unambiguous_macos_user_candidate(candidates: &[(&str, u32, &str, &
     }
 }
 
+/// Pure testable predicate identifying headless Linux AIKVM appliances so root-managed
+/// hardware appliances do not auto-bind to a leftover non-root `/etc/passwd` account.
+pub fn is_linux_aikvm_appliance_with(
+    onekvm_db_exists: bool,
+    has_kvm_env: bool,
+    has_udc_entry: bool,
+    has_video_dev: bool,
+) -> bool {
+    onekvm_db_exists || has_kvm_env || (has_udc_entry && has_video_dev)
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_linux_aikvm_appliance() -> bool {
+    let onekvm_db_exists = Path::new("/etc/one-kvm/one-kvm.db").exists();
+    let has_kvm_env = [
+        "IMCODES_KVM_BACKEND",
+        "IMCODES_KVM_DRIVER",
+        "IMCODES_KVM_ATX_POWER_GPIO",
+    ]
+    .iter()
+    .any(|k| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    });
+    let has_udc_entry = std::fs::read_dir("/sys/class/udc")
+        .ok()
+        .is_some_and(|mut it| it.any(|e| e.is_ok()));
+    let has_video_dev = std::fs::read_dir("/dev").ok().is_some_and(|it| {
+        it.flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("video"))
+    });
+    is_linux_aikvm_appliance_with(onekvm_db_exists, has_kvm_env, has_udc_entry, has_video_dev)
+}
+
+#[cfg(target_os = "linux")]
+pub fn detect_active_systemd_session_binding_user() -> Option<String> {
+    let entries = std::fs::read_dir("/run/systemd/sessions").ok()?;
+    let mut contents = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Ok(s) = std::fs::read_to_string(&p) {
+                contents.push(s);
+            }
+        }
+    }
+    let refs: Vec<&str> = contents.iter().map(String::as_str).collect();
+    let u = select_unambiguous_active_systemd_session_user(&refs)?;
+    if lookup_unix_user(&u).is_ok() {
+        Some(u)
+    } else {
+        None
+    }
+}
+
 /// Detects an unambiguous primary non-root user on macOS/Linux when running as `root`
 /// without `SUDO_USER`/`DOAS_USER` (e.g. LaunchDaemon / systemd restart or upgraded installs).
 #[cfg(unix)]
@@ -1074,22 +1130,8 @@ pub fn detect_unambiguous_host_binding_user() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         // 1. Check unambiguous single active non-root systemd session if available.
-        if let Ok(entries) = std::fs::read_dir("/run/systemd/sessions") {
-            let mut contents = Vec::new();
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() {
-                    if let Ok(s) = std::fs::read_to_string(&p) {
-                        contents.push(s);
-                    }
-                }
-            }
-            let refs: Vec<&str> = contents.iter().map(String::as_str).collect();
-            if let Some(u) = select_unambiguous_active_systemd_session_user(&refs) {
-                if lookup_unix_user(&u).is_ok() {
-                    return Some(u);
-                }
-            }
+        if let Some(u) = detect_active_systemd_session_binding_user() {
+            return Some(u);
         }
         // 2. Fallback: unambiguous single human UID>=1000 user in `/etc/passwd` with real home dir.
         if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
@@ -2736,5 +2778,15 @@ c:x:1002:1002::/home/c:/bin/sync
         assert!(!headless_path.to_ascii_lowercase().contains(r"c:\users\"));
         assert!(!headless_path.split(';').any(|p| p == "."));
         assert!(headless_path.contains(r"C:\Windows\system32"));
+    }
+
+    #[test]
+    fn is_linux_aikvm_appliance_with_detects_markers_without_false_positives() {
+        assert!(!is_linux_aikvm_appliance_with(false, false, false, false));
+        assert!(!is_linux_aikvm_appliance_with(false, false, true, false));
+        assert!(!is_linux_aikvm_appliance_with(false, false, false, true));
+        assert!(is_linux_aikvm_appliance_with(true, false, false, false));
+        assert!(is_linux_aikvm_appliance_with(false, true, false, false));
+        assert!(is_linux_aikvm_appliance_with(false, false, true, true));
     }
 }

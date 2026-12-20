@@ -1589,7 +1589,7 @@ const _: () = assert!(std::mem::size_of::<LinuxGpioChipInfo>() == 68);
 const _: () = assert!(std::mem::size_of::<LinuxGpioHandleRequest>() == 364);
 const _: () = assert!(std::mem::size_of::<LinuxGpioHandleData>() == 64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AtxGpioActiveLevel {
     High,
     Low,
@@ -1609,6 +1609,20 @@ impl AtxGpioActiveLevel {
             Self::High => "high",
             Self::Low => "low",
         }
+    }
+
+    /// Physical line value matching One-KVM `src/atx/gpio_linux.rs`:
+    /// - `Low`: active=`0`, inactive=`1`
+    /// - `High`: active=`1`, inactive=`0`
+    pub(crate) fn physical_value(self, active: bool) -> u8 {
+        match (self, active) {
+            (Self::High, true) | (Self::Low, false) => 1,
+            (Self::High, false) | (Self::Low, true) => 0,
+        }
+    }
+
+    pub(crate) fn inactive_physical_value(self) -> u8 {
+        self.physical_value(false)
     }
 }
 
@@ -1632,11 +1646,12 @@ pub(crate) fn is_valid_gpiochip_device_path(raw: &str) -> bool {
 }
 
 pub(crate) fn gpiohandle_request_flags(output: bool, active_level: AtxGpioActiveLevel) -> u32 {
-    let mut flags = if output {
-        GPIOHANDLE_REQUEST_OUTPUT
-    } else {
-        GPIOHANDLE_REQUEST_INPUT
-    };
+    if output {
+        // Exact One-KVM `src/atx/gpio_linux.rs` contract: request OUTPUT only (never ACTIVE_LOW)
+        // and drive explicit physical (active, inactive) values via `default_values` / `set_value`.
+        return GPIOHANDLE_REQUEST_OUTPUT;
+    }
+    let mut flags = GPIOHANDLE_REQUEST_INPUT;
     if active_level == AtxGpioActiveLevel::Low {
         flags |= GPIOHANDLE_REQUEST_ACTIVE_LOW;
     }
@@ -1754,7 +1769,122 @@ fn probe_gpiochip_accessible(_device: &Path, _line: u32) -> bool {
 /// deterministically unit-tested without real hardware.
 pub(crate) trait GpioLineOps {
     fn set_value(&mut self, active: bool) -> Result<(), String>;
+    fn read_raw_value(&self) -> Option<u8> {
+        None
+    }
     fn close_line(&mut self);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PersistentPulseReadback {
+    pub active: Option<u8>,
+    pub inactive: Option<u8>,
+}
+
+struct PersistentPulseBorrowGuard<'a, L: GpioLineOps> {
+    slot: &'a mut Option<L>,
+    asserted: bool,
+}
+
+impl<L: GpioLineOps> Drop for PersistentPulseBorrowGuard<'_, L> {
+    fn drop(&mut self) {
+        if self.asserted {
+            let deassert_err = self.slot.as_mut().and_then(|l| l.set_value(false).err());
+            if let Some(err) = deassert_err {
+                eprintln!(
+                    "[imcodes-edge] ATX GPIO fallback deassert failed during drop: {err}"
+                );
+                if let Some(mut broken) = self.slot.take() {
+                    broken.close_line();
+                }
+            } else {
+                self.asserted = false;
+            }
+        }
+    }
+}
+
+/// Pulses a cached persistent GPIO output line while holding it open at the inactive level
+/// across calls (matching One-KVM `src/atx/gpio_linux.rs`). Concurrent callers serialize on
+/// `slot`; a write failure on a cached handle drops and reopens once before returning `Err`.
+pub(crate) async fn pulse_persistent_line<L, FOpen, FOpenFut, FSleep, FSleepFut>(
+    slot: &tokio::sync::Mutex<Option<L>>,
+    mut open_fn: FOpen,
+    duration: Duration,
+    label: &str,
+    sleep_fn: FSleep,
+) -> Result<PersistentPulseReadback, KvmError>
+where
+    L: GpioLineOps,
+    FOpen: FnMut() -> FOpenFut,
+    FOpenFut: std::future::Future<Output = Result<L, KvmError>>,
+    FSleep: FnOnce(Duration) -> FSleepFut,
+    FSleepFut: std::future::Future<Output = ()>,
+{
+    let mut cached = slot.lock().await;
+    let was_cached = cached.is_some();
+    if !was_cached {
+        *cached = Some(open_fn().await?);
+    }
+
+    let first_assert = cached
+        .as_mut()
+        .expect("slot populated")
+        .set_value(true);
+    if let Err(first_err) = first_assert {
+        if was_cached {
+            if let Some(mut broken) = cached.take() {
+                broken.close_line();
+            }
+            *cached = Some(open_fn().await?);
+            if let Err(retry_err) = cached.as_mut().expect("slot reopened").set_value(true) {
+                if let Some(mut broken) = cached.take() {
+                    broken.close_line();
+                }
+                return Err(KvmError::new(
+                    KVM_ERROR_ATX_UNAVAILABLE,
+                    format!("Failed to assert {label}: {retry_err}"),
+                ));
+            }
+        } else {
+            if let Some(mut broken) = cached.take() {
+                broken.close_line();
+            }
+            return Err(KvmError::new(
+                KVM_ERROR_ATX_UNAVAILABLE,
+                format!("Failed to assert {label}: {first_err}"),
+            ));
+        }
+    }
+
+    let mut guard = PersistentPulseBorrowGuard {
+        slot: &mut *cached,
+        asserted: true,
+    };
+    let readback_active = guard.slot.as_ref().and_then(|l| l.read_raw_value());
+    sleep_fn(duration).await;
+    let deassert_res = guard
+        .slot
+        .as_mut()
+        .expect("persistent handle present")
+        .set_value(false);
+    if let Err(err) = deassert_res {
+        guard.asserted = false;
+        if let Some(mut broken) = guard.slot.take() {
+            broken.close_line();
+        }
+        return Err(KvmError::new(
+            KVM_ERROR_ATX_UNAVAILABLE,
+            format!("Failed to deassert {label}: {err}"),
+        ));
+    }
+    guard.asserted = false;
+    let readback_inactive = guard.slot.as_ref().and_then(|l| l.read_raw_value());
+    drop(guard);
+    Ok(PersistentPulseReadback {
+        active: readback_active,
+        inactive: readback_inactive,
+    })
 }
 
 pub(crate) struct GpioPulseGuard<L: GpioLineOps> {
@@ -1829,11 +1959,13 @@ where
 #[cfg(target_os = "linux")]
 struct GpioLineGuard {
     fd: i32,
+    active_level: AtxGpioActiveLevel,
+    output: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl GpioLineGuard {
-    fn get_value(&self) -> Result<bool, std::io::Error> {
+    fn get_raw_value(&self) -> Result<u8, std::io::Error> {
         let mut data = LinuxGpioHandleData { values: [0u8; 64] };
         let rc = unsafe {
             libc::ioctl(
@@ -1845,7 +1977,11 @@ impl GpioLineGuard {
         if rc < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(data.values[0] != 0)
+        Ok(data.values[0])
+    }
+
+    fn get_value(&self) -> Result<bool, std::io::Error> {
+        Ok(self.get_raw_value()? != 0)
     }
 }
 
@@ -1853,7 +1989,13 @@ impl GpioLineGuard {
 impl GpioLineOps for GpioLineGuard {
     fn set_value(&mut self, active: bool) -> Result<(), String> {
         let mut data = LinuxGpioHandleData { values: [0u8; 64] };
-        data.values[0] = if active { 1 } else { 0 };
+        data.values[0] = if self.output {
+            self.active_level.physical_value(active)
+        } else if active {
+            1
+        } else {
+            0
+        };
         let rc = unsafe {
             libc::ioctl(
                 self.fd,
@@ -1865,6 +2007,10 @@ impl GpioLineOps for GpioLineGuard {
             return Err(std::io::Error::last_os_error().to_string());
         }
         Ok(())
+    }
+
+    fn read_raw_value(&self) -> Option<u8> {
+        self.get_raw_value().ok()
     }
 
     fn close_line(&mut self) {
@@ -1916,6 +2062,9 @@ fn open_gpiochip_line_raw(
         lines: 1,
         fd: -1,
     };
+    if output {
+        req.default_values[0] = active_level.inactive_physical_value();
+    }
     req.lineoffsets[0] = line;
     let label = b"imcodes-atx";
     req.consumer_label[..label.len()].copy_from_slice(label);
@@ -1957,7 +2106,68 @@ fn open_gpiochip_line_raw(
             ),
         )));
     }
-    Ok(GpioLineGuard { fd: req.fd })
+    Ok(GpioLineGuard {
+        fd: req.fd,
+        active_level,
+        output,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct PersistentAtxGpioPool {
+    slots: StdMutex<HashMap<(PathBuf, u32, AtxGpioActiveLevel), Arc<tokio::sync::Mutex<Option<GpioLineGuard>>>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl PersistentAtxGpioPool {
+    fn slot(
+        &self,
+        device: &Path,
+        line: u32,
+        active_level: AtxGpioActiveLevel,
+    ) -> Arc<tokio::sync::Mutex<Option<GpioLineGuard>>> {
+        let key = (device.to_path_buf(), line, active_level);
+        let mut map = self.slots.lock().unwrap();
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+        )
+    }
+
+    /// Best-effort eager open for free lines at driver startup (never reclaims competing daemons).
+    fn eager_init_spec_if_free(&self, spec_raw: Option<&str>) {
+        let Some(raw) = spec_raw else {
+            return;
+        };
+        let Ok(AtxGpioSpec::Chardev {
+            device,
+            line,
+            active_level,
+        }) = parse_atx_gpio_spec(raw)
+        else {
+            return;
+        };
+        let slot = self.slot(&device, line, active_level);
+        let Ok(mut guard) = slot.try_lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        if let Ok(line_guard) = open_gpiochip_line_raw(&device, line, active_level, true) {
+            *guard = Some(line_guard);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct PersistentAtxGpioPool;
+
+#[cfg(not(target_os = "linux"))]
+impl PersistentAtxGpioPool {
+    fn eager_init_spec_if_free(&self, _spec_raw: Option<&str>) {}
 }
 
 #[cfg(target_os = "linux")]
@@ -2181,14 +2391,11 @@ impl GpioLineOps for SysfsLineOps {
     fn close_line(&mut self) {}
 }
 
-async fn pulse_atx_gpio_pin(spec_raw: &str, duration: Duration) -> Result<(), KvmError> {
-    pulse_atx_gpio_pin_with_reclaim_flag(spec_raw, duration, None).await
-}
-
 async fn pulse_atx_gpio_pin_with_reclaim_flag(
     spec_raw: &str,
     duration: Duration,
     reclaimed_flag: Option<&std::sync::atomic::AtomicBool>,
+    pool: Option<&PersistentAtxGpioPool>,
 ) -> Result<(), KvmError> {
     let spec = parse_atx_gpio_spec(spec_raw)?;
     match spec {
@@ -2219,67 +2426,77 @@ async fn pulse_atx_gpio_pin_with_reclaim_flag(
         } => {
             #[cfg(target_os = "linux")]
             {
-                let guard = match open_gpiochip_line_with_reclaim(
-                    &device,
-                    line,
-                    || open_gpiochip_line_raw(&device, line, active_level, true),
-                    |dev, ln| {
-                        let reclaimed = reclaim_competing_kvm_gpio_holders(dev, ln);
-                        if !reclaimed.is_empty() {
-                            if let Some(flag) = reclaimed_flag {
-                                flag.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                        }
-                        reclaimed
-                    },
-                    tokio::time::sleep,
-                )
-                .await
-                {
-                    Ok(g) => g,
-                    Err(e) => {
-                        let did_reclaim =
-                            reclaimed_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
-                        eprintln!(
-                            "imcodes-edge: kvm atx pulse device={} line={} active_level={:?} duration_ms={} reclaimed={} result=err(open:{})",
-                            device.display(),
+                let phys_active = active_level.physical_value(true);
+                let phys_inactive = active_level.inactive_physical_value();
+                let label = format!("GPIO {} line {line}", device.display());
+                let open_line = || {
+                    let dev = device.clone();
+                    async move {
+                        open_gpiochip_line_with_reclaim(
+                            &dev,
                             line,
-                            active_level,
-                            duration.as_millis(),
-                            did_reclaim,
-                            e.message
-                        );
-                        return Err(e);
+                            || open_gpiochip_line_raw(&dev, line, active_level, true),
+                            |d, ln| {
+                                let reclaimed = reclaim_competing_kvm_gpio_holders(d, ln);
+                                if !reclaimed.is_empty() {
+                                    if let Some(flag) = reclaimed_flag {
+                                        flag.store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                }
+                                reclaimed
+                            },
+                            tokio::time::sleep,
+                        )
+                        .await
                     }
                 };
-                let label = format!("GPIO {} line {line}", device.display());
-                let res = pulse_gpio_guard(guard, duration, &label, tokio::time::sleep).await;
+                let fallback_slot;
+                let slot = if let Some(p) = pool {
+                    p.slot(&device, line, active_level)
+                } else {
+                    fallback_slot = Arc::new(tokio::sync::Mutex::new(None));
+                    fallback_slot
+                };
+                let res = pulse_persistent_line(
+                    slot.as_ref(),
+                    open_line,
+                    duration,
+                    &label,
+                    tokio::time::sleep,
+                )
+                .await;
                 let did_reclaim =
                     reclaimed_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
                 match &res {
-                    Ok(()) => eprintln!(
-                        "imcodes-edge: kvm atx pulse device={} line={} active_level={:?} duration_ms={} reclaimed={} result=ok",
+                    Ok(rb) => eprintln!(
+                        "imcodes-edge: kvm atx pulse device={} line={} active_level={} phys_active={} phys_inactive={} readback_active={:?} readback_inactive={:?} duration_ms={} reclaimed={} result=ok",
                         device.display(),
                         line,
-                        active_level,
+                        active_level.as_str(),
+                        phys_active,
+                        phys_inactive,
+                        rb.active,
+                        rb.inactive,
                         duration.as_millis(),
                         did_reclaim
                     ),
                     Err(e) => eprintln!(
-                        "imcodes-edge: kvm atx pulse device={} line={} active_level={:?} duration_ms={} reclaimed={} result=err({})",
+                        "imcodes-edge: kvm atx pulse device={} line={} active_level={} phys_active={} phys_inactive={} readback_active=None readback_inactive=None duration_ms={} reclaimed={} result=err({})",
                         device.display(),
                         line,
-                        active_level,
+                        active_level.as_str(),
+                        phys_active,
+                        phys_inactive,
                         duration.as_millis(),
                         did_reclaim,
                         e.message
                     ),
                 }
-                res
+                res.map(|_| ())
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (device, line, active_level, duration, reclaimed_flag);
+                let _ = (device, line, active_level, duration, reclaimed_flag, pool);
                 Err(KvmError::new(
                     KVM_ERROR_ATX_UNAVAILABLE,
                     "Linux gpiochip ATX control is only supported on Linux",
@@ -2287,6 +2504,10 @@ async fn pulse_atx_gpio_pin_with_reclaim_flag(
             }
         }
     }
+}
+
+async fn pulse_atx_gpio_pin(spec_raw: &str, duration: Duration) -> Result<(), KvmError> {
+    pulse_atx_gpio_pin_with_reclaim_flag(spec_raw, duration, None, None).await
 }
 
 pub(crate) async fn execute_direct_atx_action_with<FSysfs, FChip, FRead, FPulse, Fut>(
@@ -2427,6 +2648,7 @@ pub struct V4l2HidDriver {
     chosen_capture_format: Arc<RwLock<Option<V4l2CapturePixelFormat>>>,
     gadget_bootstrapped: Arc<StdMutex<bool>>,
     last_gadget_rebootstrap: Arc<StdMutex<Option<std::time::Instant>>>,
+    atx_gpio_pool: Arc<PersistentAtxGpioPool>,
     http: Client,
     sysfs_hidg_root: PathBuf,
     sysfs_gadget_root: PathBuf,
@@ -2449,6 +2671,9 @@ impl V4l2HidDriver {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| Client::new());
+        let atx_gpio_pool = Arc::new(PersistentAtxGpioPool::default());
+        atx_gpio_pool.eager_init_spec_if_free(config.atx_power_gpio.as_deref());
+        atx_gpio_pool.eager_init_spec_if_free(config.atx_reset_gpio.as_deref());
         Self {
             config,
             capture,
@@ -2457,6 +2682,7 @@ impl V4l2HidDriver {
             chosen_capture_format: Arc::new(RwLock::new(None)),
             gadget_bootstrapped: Arc::new(StdMutex::new(false)),
             last_gadget_rebootstrap: Arc::new(StdMutex::new(None)),
+            atx_gpio_pool,
             http,
             sysfs_hidg_root: PathBuf::from(DEFAULT_SYSFS_HIDG_ROOT),
             sysfs_gadget_root,
@@ -2500,6 +2726,7 @@ impl V4l2HidDriver {
             chosen_capture_format: Arc::clone(&self.chosen_capture_format),
             gadget_bootstrapped: Arc::clone(&self.gadget_bootstrapped),
             last_gadget_rebootstrap: Arc::clone(&self.last_gadget_rebootstrap),
+            atx_gpio_pool: Arc::clone(&self.atx_gpio_pool),
             http: self.http.clone(),
             sysfs_hidg_root: self.sysfs_hidg_root.clone(),
             sysfs_gadget_root: self.sysfs_gadget_root.clone(),
@@ -3259,6 +3486,7 @@ impl KvmDriver for V4l2HidDriver {
         Box::pin(async move {
             let reclaimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let reclaimed_pulse = Arc::clone(&reclaimed);
+            let pool_pulse = Arc::clone(&self.atx_gpio_pool);
             let res = execute_direct_atx_action_with(
                 &self.config,
                 &action,
@@ -3267,8 +3495,10 @@ impl KvmDriver for V4l2HidDriver {
                 read_gpio_bool,
                 move |spec, dur| {
                     let flag = Arc::clone(&reclaimed_pulse);
+                    let pool = Arc::clone(&pool_pulse);
                     async move {
-                        pulse_atx_gpio_pin_with_reclaim_flag(&spec, dur, Some(&flag)).await
+                        pulse_atx_gpio_pin_with_reclaim_flag(&spec, dur, Some(&flag), Some(&pool))
+                            .await
                     }
                 },
             )

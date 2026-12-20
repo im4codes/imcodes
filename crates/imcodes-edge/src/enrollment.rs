@@ -832,12 +832,69 @@ pub fn detect_binding_user() -> Option<String> {
     None
 }
 
+/// Pure enrollment binding-user resolver supporting explicit `IMCODES_BIND_USER` overrides
+/// and root binding for headless Linux AIKVM appliances without sudo/active non-root sessions.
+#[cfg(unix)]
+pub(crate) fn resolve_binding_user_for_enrollment_with(
+    is_root: bool,
+    explicit_bind_user: Option<&str>,
+    detected: Option<String>,
+    active_systemd_user: Option<String>,
+    is_aikvm_appliance: bool,
+    host_fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(raw) = explicit_bind_user.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(valid) = normalize_persisted_bound_user(Some(raw)) {
+            return Some(valid);
+        }
+    }
+    if let Some(u) = detected {
+        return Some(u);
+    }
+    if is_root {
+        if let Some(u) = active_systemd_user {
+            return Some(u);
+        }
+        if is_aikvm_appliance {
+            return Some("root".to_string());
+        }
+    }
+    host_fallback()
+}
+
 /// Resolves a binding user during initial enrollment, falling back to an unambiguous
-/// primary non-root account on the host when `SUDO_USER`/`DOAS_USER` is absent.
+/// primary non-root account on the host when `SUDO_USER`/`DOAS_USER` is absent (or `"root"`
+/// on headless Linux AIKVM appliances without sudo or an active non-root session).
 pub fn resolve_binding_user_for_enrollment() -> Option<String> {
     #[cfg(unix)]
     {
-        detect_binding_user().or_else(crate::user_context::detect_unambiguous_host_binding_user)
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let explicit_bind_user = std::env::var("IMCODES_BIND_USER").ok();
+        let detected = detect_binding_user();
+        #[cfg(target_os = "linux")]
+        let active_systemd_user = if is_root && detected.is_none() {
+            crate::user_context::detect_active_systemd_session_binding_user()
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let active_systemd_user = None;
+        #[cfg(target_os = "linux")]
+        let is_appliance = if is_root && detected.is_none() && active_systemd_user.is_none() {
+            crate::user_context::is_linux_aikvm_appliance()
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let is_appliance = false;
+        resolve_binding_user_for_enrollment_with(
+            is_root,
+            explicit_bind_user.as_deref(),
+            detected,
+            active_systemd_user,
+            is_appliance,
+            crate::user_context::detect_unambiguous_host_binding_user,
+        )
     }
     #[cfg(not(unix))]
     {
@@ -852,7 +909,11 @@ fn normalize_persisted_bound_user(raw: Option<&str>) -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        normalize_non_root_binding_user(raw)
+        let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+        if trimmed == "root" {
+            return Some("root".to_string());
+        }
+        normalize_non_root_binding_user(Some(trimmed))
     }
 }
 
@@ -1416,6 +1477,80 @@ mod tests {
             detect_binding_user_with(true, Some("bad/user"), None, None, None, None),
             None
         );
+    }
+
+    #[test]
+    fn aikvm_appliance_enrollment_resolves_and_preserves_root_bound_user() {
+        // 1. Headless root AIKVM appliance (no sudo, no active systemd session) -> "root",
+        //    never invokes /etc/passwd host fallback.
+        assert_eq!(
+            resolve_binding_user_for_enrollment_with(true, None, None, None, true, || {
+                panic!("AIKVM appliance must not scan /etc/passwd for fallback user")
+            }),
+            Some("root".to_string())
+        );
+
+        // 2. Normal Linux host (not an appliance) keeps existing /etc/passwd fallback.
+        assert_eq!(
+            resolve_binding_user_for_enrollment_with(true, None, None, None, false, || {
+                Some("alice".to_string())
+            }),
+            Some("alice".to_string())
+        );
+
+        // 3. Explicit SUDO_USER / DOAS_USER still wins even on an appliance.
+        assert_eq!(
+            resolve_binding_user_for_enrollment_with(
+                true,
+                None,
+                Some("k1".to_string()),
+                None,
+                true,
+                || Some("admin".to_string()),
+            ),
+            Some("k1".to_string())
+        );
+
+        // 4. Active non-root systemd session still wins over appliance root fallback.
+        assert_eq!(
+            resolve_binding_user_for_enrollment_with(
+                true,
+                None,
+                None,
+                Some("ubuntu".to_string()),
+                true,
+                || Some("admin".to_string()),
+            ),
+            Some("ubuntu".to_string())
+        );
+
+        // 5. Explicit IMCODES_BIND_USER=root override is accepted and normalized.
+        assert_eq!(
+            resolve_binding_user_for_enrollment_with(
+                true,
+                Some("root"),
+                Some("ignored".to_string()),
+                None,
+                false,
+                || Some("admin".to_string()),
+            ),
+            Some("root".to_string())
+        );
+
+        // 6. Backfill persists "root" when unset and preserves existing "root" untouched.
+        let mut empty_cred: ControlledNodeCredential = serde_json::from_str(
+            r#"{
+                "version": 2,
+                "serverId": "srv_kvm",
+                "serverUrl": "https://im.example.com",
+                "token": "tok"
+            }"#,
+        )
+        .unwrap();
+        assert!(backfill_bound_user_with(&mut empty_cred, || Some("root".to_string())));
+        assert_eq!(empty_cred.bound_user.as_deref(), Some("root"));
+        assert!(!backfill_bound_user_with(&mut empty_cred, || Some("admin".to_string())));
+        assert_eq!(empty_cred.bound_user.as_deref(), Some("root"));
     }
 
     #[test]

@@ -15031,7 +15031,7 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
     assert_eq!(GPIOHANDLE_SET_LINE_VALUES_IOCTL, 0xC040_B409);
     assert_eq!(
         gpiohandle_request_flags(true, AtxGpioActiveLevel::Low),
-        GPIOHANDLE_REQUEST_OUTPUT | GPIOHANDLE_REQUEST_ACTIVE_LOW
+        GPIOHANDLE_REQUEST_OUTPUT
     );
     assert_eq!(
         gpiohandle_request_flags(true, AtxGpioActiveLevel::High),
@@ -15041,6 +15041,12 @@ async fn atx_gpiochip_and_onekvm_discovery_contracts() {
         gpiohandle_request_flags(false, AtxGpioActiveLevel::Low),
         GPIOHANDLE_REQUEST_INPUT | GPIOHANDLE_REQUEST_ACTIVE_LOW
     );
+    assert_eq!(AtxGpioActiveLevel::Low.physical_value(true), 0);
+    assert_eq!(AtxGpioActiveLevel::Low.physical_value(false), 1);
+    assert_eq!(AtxGpioActiveLevel::Low.inactive_physical_value(), 1);
+    assert_eq!(AtxGpioActiveLevel::High.physical_value(true), 1);
+    assert_eq!(AtxGpioActiveLevel::High.physical_value(false), 0);
+    assert_eq!(AtxGpioActiveLevel::High.inactive_physical_value(), 0);
 
     // 2b. Pulse / deassert / cancel-drop ordering using a fake GpioLineOps handle.
     struct FakeGpioLine {
@@ -17656,5 +17662,164 @@ fn v4l2_hid_rebootstrap_recovers_missing_gadget_with_cooldown_and_config_default
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp_off);
+}
+
+#[tokio::test]
+async fn persistent_atx_gpio_pool_reuses_handle_and_reopens_on_write_error() {
+    use super::v4l2_hid_driver::{
+        pulse_persistent_line, AtxGpioActiveLevel, GpioLineOps, PersistentPulseReadback,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    struct FakePersistentLine {
+        level: AtxGpioActiveLevel,
+        phys_val: u8,
+        fail_next_assert: Arc<AtomicBool>,
+        events: Arc<StdMutex<Vec<String>>>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl GpioLineOps for FakePersistentLine {
+        fn set_value(&mut self, active: bool) -> Result<(), String> {
+            let phys = self.level.physical_value(active);
+            if active && self.fail_next_assert.swap(false, Ordering::AcqRel) {
+                self.events.lock().unwrap().push("err_assert".to_string());
+                return Err("stale fd".to_string());
+            }
+            self.phys_val = phys;
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("set:{active}:phys={phys}"));
+            Ok(())
+        }
+        fn read_raw_value(&self) -> Option<u8> {
+            Some(self.phys_val)
+        }
+        fn close_line(&mut self) {
+            self.closes.fetch_add(1, Ordering::AcqRel);
+            self.events.lock().unwrap().push("close".to_string());
+        }
+    }
+
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let opens = Arc::new(AtomicUsize::new(0));
+    let closes = Arc::new(AtomicUsize::new(0));
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let slot: Arc<tokio::sync::Mutex<Option<FakePersistentLine>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+
+    let make_open = || {
+        let ev = Arc::clone(&events);
+        let op = Arc::clone(&opens);
+        let cl = Arc::clone(&closes);
+        let fn_err = Arc::clone(&fail_next);
+        move || {
+            let ev = Arc::clone(&ev);
+            let op = Arc::clone(&op);
+            let cl = Arc::clone(&cl);
+            let fn_err = Arc::clone(&fn_err);
+            async move {
+                op.fetch_add(1, Ordering::AcqRel);
+                ev.lock().unwrap().push("open:phys=1".to_string());
+                Ok(FakePersistentLine {
+                    level: AtxGpioActiveLevel::Low,
+                    phys_val: AtxGpioActiveLevel::Low.inactive_physical_value(),
+                    fail_next_assert: fn_err,
+                    events: ev,
+                    closes: cl,
+                })
+            }
+        }
+    };
+
+    // 1. First pulse opens once, drives active=0 then inactive=1, reads back both, keeps handle open.
+    let rb1 = pulse_persistent_line(
+        slot.as_ref(),
+        make_open(),
+        Duration::from_millis(1),
+        "gpiochip1:7",
+        |_| async {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rb1,
+        PersistentPulseReadback {
+            active: Some(0),
+            inactive: Some(1),
+        }
+    );
+    assert_eq!(opens.load(Ordering::Acquire), 1);
+    assert_eq!(closes.load(Ordering::Acquire), 0);
+
+    // 2. Second pulse reuses the SAME cached handle (no reopen, no close).
+    let rb2 = pulse_persistent_line(
+        slot.as_ref(),
+        make_open(),
+        Duration::from_millis(1),
+        "gpiochip1:7",
+        |_| async {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(rb2, rb1);
+    assert_eq!(opens.load(Ordering::Acquire), 1);
+    assert_eq!(closes.load(Ordering::Acquire), 0);
+
+    // 3. Cached handle write error drops/closes broken fd, reopens once, and succeeds.
+    fail_next.store(true, Ordering::Release);
+    let rb3 = pulse_persistent_line(
+        slot.as_ref(),
+        make_open(),
+        Duration::from_millis(1),
+        "gpiochip1:7",
+        |_| async {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(rb3, rb1);
+    assert_eq!(opens.load(Ordering::Acquire), 2);
+    assert_eq!(closes.load(Ordering::Acquire), 1);
+
+    // 4. Cancel mid-sleep deasserts back to inactive physical 1 while keeping the healthy handle open.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_tx = Arc::clone(&started);
+    let slot_cancel = Arc::clone(&slot);
+    let open_cancel = make_open();
+    let cancel_task = tokio::spawn(async move {
+        let _ = pulse_persistent_line(
+            slot_cancel.as_ref(),
+            open_cancel,
+            Duration::from_secs(10),
+            "gpiochip1:7",
+            |_| async move {
+                started_tx.notify_one();
+                std::future::pending::<()>().await;
+            },
+        )
+        .await;
+    });
+    started.notified().await;
+    tokio::task::yield_now().await;
+    cancel_task.abort();
+    let _ = cancel_task.await;
+    assert_eq!(closes.load(Ordering::Acquire), 1);
+    assert!(slot.lock().await.is_some());
+    assert_eq!(slot.lock().await.as_ref().unwrap().phys_val, 1);
+
+    // 5. Concurrent pulses serialize cleanly on the same slot without extra opens.
+    let s1 = Arc::clone(&slot);
+    let s2 = Arc::clone(&slot);
+    let o1 = make_open();
+    let o2 = make_open();
+    let (r1, r2) = tokio::join!(
+        pulse_persistent_line(s1.as_ref(), o1, Duration::from_millis(5), "gpiochip1:7", tokio::time::sleep),
+        pulse_persistent_line(s2.as_ref(), o2, Duration::from_millis(5), "gpiochip1:7", tokio::time::sleep),
+    );
+    assert!(r1.is_ok() && r2.is_ok());
+    assert_eq!(opens.load(Ordering::Acquire), 2);
+    assert_eq!(closes.load(Ordering::Acquire), 1);
 }
 
