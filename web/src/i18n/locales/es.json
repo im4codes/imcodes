@@ -87,6 +87,14 @@
       "machine_unresolved_failclosed": "No se pudo resolver esta máquina y no se envió."
     }
   },
+  "server_ref": {
+    "category": "Servidores",
+    "category_desc": "Referenciar un servidor para colaboración entre servidores",
+    "empty": "No hay servidores disponibles",
+    "no_results": "Ningún servidor coincide con tu búsqueda",
+    "current_badge": "Actual",
+    "offline_hint": "Sin conexión"
+  },
   "target_machine": {
     "button_title": "Equipo de destino (predeterminado: nodo Agent)",
     "agent_badge": "Agent",

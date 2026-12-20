@@ -30,6 +30,7 @@ import {
   renderChatPathActions,
   renderCloudDocAction,
   renderRemoteDesktopAction,
+  renderServerRefAction,
   isImagePreviewPath,
   splitTextWithCloudDocsAndUrls,
   type ChatPathDownloadHandler,
@@ -39,6 +40,11 @@ import {
   scanAgentSkillReferenceAt,
   splitTextByAgentSkillReferences,
 } from '@shared/agent-skill-references.js';
+import {
+  SERVER_MARKER_PREFIX,
+  scanServerReferenceAt,
+  splitTextByServerReferences,
+} from '@shared/server-reference.js';
 import {
   extractCloudDocIdToken,
   findPairedCloudDocIdInTrailingText,
@@ -281,6 +287,18 @@ function renderToken(
         key,
         name: t.name,
         source: t.source,
+        raw: t.raw,
+        labels: ctx.remoteDesktopLabels,
+      });
+    }
+
+    case 'serverRef': {
+      const t = token as unknown as { raw: string; serverId: string; label?: string };
+      if (inLink) return <span key={key}>{t.raw}</span>;
+      return renderServerRefAction({
+        key,
+        serverId: t.serverId,
+        label: t.label,
         raw: t.raw,
         labels: ctx.remoteDesktopLabels,
       });
@@ -751,7 +769,7 @@ export function __getChatMarkdownCacheSizeForTests(): number {
 // plain text instead of wedging the main thread.
 const MAX_FAILED_INLINE_SCAN_CHARS = 250_000;
 let activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
-let activeRemoteDesktopScanFlags = { rdCitation: false, machineRef: false, agentSkillRef: false };
+let activeRemoteDesktopScanFlags = { rdCitation: false, machineRef: false, agentSkillRef: false, serverRef: false };
 
 /**
  * Mirrors marked's opening-delimiter guard so O(1) rejections (closing delimiters,
@@ -798,6 +816,7 @@ function protectCitationPipesInTableLine(line: string): string {
     && !line.includes(REMOTE_DESKTOP_CITATION_PREFIX)
     && !line.includes(MACHINE_MARKER_PREFIX)
     && !line.includes(AGENT_SKILL_REFERENCE_MARKER)
+    && !line.includes(SERVER_MARKER_PREFIX)
   ) {
     return line;
   }
@@ -817,9 +836,17 @@ function protectCitationPipesInTableLine(line: string): string {
         continue;
       }
       for (const skillSeg of splitTextByAgentSkillReferences(rdSeg.value)) {
-        out += skillSeg.type === 'skill' && isSingleLineSinglePipeToken(skillSeg.value)
-          ? escapeUnescapedPipes(skillSeg.value)
-          : skillSeg.value;
+        if (skillSeg.type === 'skill') {
+          out += isSingleLineSinglePipeToken(skillSeg.value)
+            ? escapeUnescapedPipes(skillSeg.value)
+            : skillSeg.value;
+          continue;
+        }
+        for (const serverSeg of splitTextByServerReferences(skillSeg.value)) {
+          out += serverSeg.type === 'server_ref' && isSingleLineSinglePipeToken(serverSeg.value)
+            ? escapeUnescapedPipes(serverSeg.value)
+            : serverSeg.value;
+        }
       }
     }
   }
@@ -832,6 +859,7 @@ function protectCitationPipesInTableText(text: string): string {
     && !text.includes(REMOTE_DESKTOP_CITATION_PREFIX)
     && !text.includes(MACHINE_MARKER_PREFIX)
     && !text.includes(AGENT_SKILL_REFERENCE_MARKER)
+    && !text.includes(SERVER_MARKER_PREFIX)
   ) {
     return text;
   }
@@ -1309,6 +1337,28 @@ const chatMarkdownLexer = new Marked({
       },
     },
     {
+      name: 'serverRef',
+      level: 'inline',
+      start(src) {
+        if (!activeRemoteDesktopScanFlags.serverRef) return undefined;
+        const idx = src.indexOf(SERVER_MARKER_PREFIX);
+        return idx === -1 ? undefined : idx;
+      },
+      tokenizer(src) {
+        if (!activeRemoteDesktopScanFlags.serverRef || !src.startsWith(SERVER_MARKER_PREFIX)) {
+          return undefined;
+        }
+        const match = scanServerReferenceAt(src, 0);
+        if (!match.matched) return undefined;
+        return {
+          type: 'serverRef',
+          raw: src.slice(0, match.end),
+          serverId: match.serverId,
+          ...(match.label ? { label: match.label } : {}),
+        };
+      },
+    },
+    {
       name: 'remoteDesktopRef',
       level: 'inline',
       start(src) {
@@ -1368,6 +1418,7 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
     rdCitation: normalized.includes(REMOTE_DESKTOP_CITATION_PREFIX),
     machineRef: normalized.includes(MACHINE_MARKER_PREFIX),
     agentSkillRef: normalized.includes(AGENT_SKILL_REFERENCE_MARKER),
+    serverRef: normalized.includes(SERVER_MARKER_PREFIX),
   };
   let tokens: Token[];
   try {

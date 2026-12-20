@@ -87,6 +87,14 @@
       "machine_unresolved_failclosed": "Не удалось определить эту машину, сообщение не отправлено."
     }
   },
+  "server_ref": {
+    "category": "Серверы",
+    "category_desc": "Указать сервер для межсерверной совместной работы",
+    "empty": "Нет доступных серверов",
+    "no_results": "Нет серверов, соответствующих запросу",
+    "current_badge": "Текущий",
+    "offline_hint": "Не в сети"
+  },
   "target_machine": {
     "button_title": "Целевой компьютер (по умолчанию: узел Agent)",
     "agent_badge": "Agent",

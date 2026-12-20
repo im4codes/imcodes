@@ -121,7 +121,7 @@ export function buildMachineMarker(name: string): string {
   return `^^(${name})`;
 }
 
-function neutralizeUnbalancedParens(input: string): string {
+export function neutralizeUnbalancedParens(input: string): string {
   if (!input.includes('(') && !input.includes(')')) return input;
   const openStack: number[] = [];
   const replaceFullwidth = new Set<number>();
@@ -548,7 +548,7 @@ export function buildResolvedMachines(
 // ── Deprecated compatibility alias + mutable display name ───────────────────
 
 export const CONTROL_BIDI_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
-const CONTROL_BIDI_GLOBAL_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+export const CONTROL_BIDI_GLOBAL_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
 /**
  * Normalize an owner-supplied render-only machine name. A deprecated legacy

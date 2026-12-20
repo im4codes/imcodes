@@ -1,5 +1,6 @@
 /** Shared parsing contract for file references rendered in chat. */
 import { AGENT_SKILL_REFERENCE_MARKER, splitTextByAgentSkillReferences } from './agent-skill-references.js';
+import { SERVER_MARKER_PREFIX, splitTextByServerReferences } from './server-reference.js';
 
 export interface ChatFileReferenceMatch {
   raw: string;
@@ -642,7 +643,8 @@ const HARD_NON_LOCAL_GROUPS = new Set(['explicit', 'share', 'email', 'ipv4', 'ip
  */
 export function findNonLocalReferenceRanges(text: string): Array<[number, number]> {
   const hasSkillMarker = text.includes(AGENT_SKILL_REFERENCE_MARKER);
-  if (!hasSkillMarker && !text.includes('://') && !text.includes('\\\\') && !text.includes('//') && !text.includes('@') && !text.includes('.') && !text.includes(':')) {
+  const hasServerMarker = text.includes(SERVER_MARKER_PREFIX);
+  if (!hasSkillMarker && !hasServerMarker && !text.includes('://') && !text.includes('\\\\') && !text.includes('//') && !text.includes('@') && !text.includes('.') && !text.includes(':')) {
     return [];
   }
   NON_LOCAL_REFERENCE_RE.lastIndex = 0;
@@ -664,9 +666,16 @@ export function findNonLocalReferenceRanges(text: string): Array<[number, number
     if (ranges.length > 0 && start < ranges[ranges.length - 1][1]) continue;
     ranges.push([start, end]);
   }
-  if (hasSkillMarker) {
-    for (const seg of splitTextByAgentSkillReferences(text)) {
-      if (seg.type === 'skill') ranges.push([seg.start, seg.end]);
+  if (hasSkillMarker || hasServerMarker) {
+    if (hasSkillMarker) {
+      for (const seg of splitTextByAgentSkillReferences(text)) {
+        if (seg.type === 'skill') ranges.push([seg.start, seg.end]);
+      }
+    }
+    if (hasServerMarker) {
+      for (const seg of splitTextByServerReferences(text)) {
+        if (seg.type === 'server_ref') ranges.push([seg.start, seg.end]);
+      }
     }
     if (ranges.length > 1) {
       ranges.sort((left, right) => left[0] - right[0] || left[1] - right[1]);

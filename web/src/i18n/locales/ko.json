@@ -87,6 +87,14 @@
       "machine_unresolved_failclosed": "이 머신을 확인할 수 없어 전송되지 않았습니다."
     }
   },
+  "server_ref": {
+    "category": "서버",
+    "category_desc": "서버 간 협업을 위해 서버 참조",
+    "empty": "사용 가능한 서버가 없습니다",
+    "no_results": "검색과 일치하는 서버가 없습니다",
+    "current_badge": "현재",
+    "offline_hint": "오프라인"
+  },
   "target_machine": {
     "button_title": "대상 컴퓨터(기본값: Agent 노드)",
     "agent_badge": "Agent",

@@ -87,6 +87,14 @@
       "machine_unresolved_failclosed": "This machine could not be resolved and was not sent."
     }
   },
+  "server_ref": {
+    "category": "Servers",
+    "category_desc": "Reference a server for cross-server collaboration",
+    "empty": "No servers available",
+    "no_results": "No servers match your search",
+    "current_badge": "Current",
+    "offline_hint": "Offline"
+  },
   "target_machine": {
     "button_title": "Target Computer (default: Agent Node)",
     "agent_badge": "Agent",

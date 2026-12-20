@@ -112,6 +112,9 @@ import { useAliases } from '../hooks/useAliases.js';
 import { insertAliasMarkerAtCaret } from '../util/alias-insert.js';
 import { buildAliasSendExtra } from '../util/alias-send.js';
 import { filterMachines, useMachines } from '../hooks/useMachines.js';
+import { useCollabServers } from '../hooks/useCollabServers.js';
+import { buildServerComposerReference } from '@shared/server-reference.js';
+import { buildServerSendExtra } from '../util/server-send.js';
 import {
   formatOtherGroupBadge,
   type GroupedMachineSearchResult,
@@ -4458,7 +4461,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [menuOpen, setMenuOpen] = useState(false);
   const [atPickerOpen, setAtPickerOpen] = useState(false);
   const [atQuery, setAtQuery] = useState('');
-  const [atPickerStage, setAtPickerStage] = useState<'choose' | 'files' | 'agents' | 'mode' | 'team' | 'aliases' | 'machines' | 'skills'>('choose');
+  const [atPickerStage, setAtPickerStage] = useState<'choose' | 'files' | 'agents' | 'mode' | 'team' | 'aliases' | 'machines' | 'servers' | 'skills'>('choose');
   const atJustClosedRef = useRef(false);
   const atSelectionLockRef = useRef(false);
   const atSelectionSnapshotRef = useRef('');
@@ -5259,6 +5262,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     loaded: machineLoaded,
     refetch: refetchMachines,
   } = useMachines();
+  const { servers: collabServers } = useCollabServers();
   const refreshLocalNodeStatus = useCallback(() => {
     if (!pcAppLocalNodeBridge?.getStatus) return;
     void pcAppLocalNodeBridge.getStatus()
@@ -9726,6 +9730,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // and is simply not resolved — the server re-validates every serverId.
     if (!isShellLike) {
       Object.assign(extra, buildMachineSendExtra(composerBody, machineAll, liveSelectedTargetMachine));
+      Object.assign(extra, buildServerSendExtra(composerBody, collabServers));
     }
     return {
       text,
@@ -9733,7 +9738,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ...(isRawSlashControl && hasMountedSkills ? { preservesMountedSkills: true } : {}),
       ...(delegation ? { delegation } : {}),
     };
-  }, [activeSession, agentSkills, aliasAll, aliasError, aliasLoaded, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, attachments, mountedSkills, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
+  }, [activeSession, agentSkills, aliasAll, aliasError, aliasLoaded, collabServers, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, attachments, mountedSkills, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
 
   const buildModeOnlySendPayload = useCallback((rawText: string, modeOverride?: string): PendingSendPayload | null => {
     const text = rawText.trim();
@@ -9770,9 +9775,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // fail-closed gate (unresolved markers stay literal).
     if (!isShellLike) {
       Object.assign(extra, buildMachineSendExtra(cleanText, machineAll, liveSelectedTargetMachine));
+      Object.assign(extra, buildServerSendExtra(cleanText, collabServers));
     }
     return { text: cleanText, extra };
-  }, [activeSession, aliasAll, aliasError, aliasLoaded, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, i18n?.language, p2pExcludeSameType, p2pMode, p2pSavedConfig, refetchAliases, sessions, showSendWarning, subSessions, t]);
+  }, [activeSession, aliasAll, aliasError, aliasLoaded, collabServers, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, i18n?.language, p2pExcludeSameType, p2pMode, p2pSavedConfig, refetchAliases, sessions, showSendWarning, subSessions, t]);
 
   const makeCommandId = useCallback(() => (
     globalThis.crypto?.randomUUID?.() ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`
@@ -18035,6 +18041,48 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 } catch { /* jsdom lacks Selection API */ }
               }
               insertMachineMarker(refName, displayName, savedButtonSelection, undefined, capabilities);
+            }}
+            onSelectServer={(server) => {
+              const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const recordedRange = consumeInlineTriggerRange('at', ['at']);
+              const range = resolveTriggerReplaceRange('at', activeTrigger, { recorded: recordedRange });
+              if (range?.stale) {
+                setAtPickerOpen(false);
+                setAtPickerStage('choose');
+                return;
+              }
+              const marker = buildServerComposerReference(server.serverId, server.name);
+              let nextText: string;
+              if (range) {
+                nextText = replaceComposerRange(range.start, range.end, marker, {
+                  trailingSpace: true,
+                  leadingSpaceIfNeeded: false,
+                });
+              } else if (savedButtonSelection) {
+                nextText = applyButtonPickerInsertion(marker, savedButtonSelection);
+              } else {
+                const text = divRef.current ? readComposerElementText(divRef.current) : '';
+                const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+                nextText = `${before}${before && !before.endsWith(' ') ? ' ' : ''}${marker} `;
+                if (divRef.current) writeComposerManualText(divRef.current, nextText);
+                setHasText(true);
+                publishComposerText(nextText);
+                try {
+                  const sel = window.getSelection();
+                  const selRange = document.createRange();
+                  selRange.selectNodeContents(divRef.current!);
+                  selRange.collapse(false);
+                  sel?.removeAllRanges();
+                  sel?.addRange(selRange);
+                } catch { /* jsdom lacks Selection API */ }
+              }
+              atSelectionSnapshotRef.current = nextText;
+              atSelectionLockRef.current = true;
+              setAtPickerOpen(false);
+              setAtPickerStage('choose');
+              atJustClosedRef.current = true;
+              setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
             }}
             onSelectSkill={(skill) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');

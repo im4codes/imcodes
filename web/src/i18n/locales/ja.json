@@ -87,6 +87,14 @@
       "machine_unresolved_failclosed": "このマシンを解決できなかったため送信されませんでした。"
     }
   },
+  "server_ref": {
+    "category": "サーバー",
+    "category_desc": "サーバー間コラボ用にサーバーを参照",
+    "empty": "利用可能なサーバーがありません",
+    "no_results": "検索に一致するサーバーがありません",
+    "current_badge": "現在",
+    "offline_hint": "オフライン"
+  },
   "target_machine": {
     "button_title": "対象コンピュータ（デフォルト: Agent ノード）",
     "agent_badge": "Agent",

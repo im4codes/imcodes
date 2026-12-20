@@ -87,6 +87,14 @@
       "machine_unresolved_failclosed": "無法解析該機器，未傳送。"
     }
   },
+  "server_ref": {
+    "category": "伺服器",
+    "category_desc": "引用伺服器以進行跨伺服器協作",
+    "empty": "尚無可用伺服器",
+    "no_results": "沒有符合的伺服器",
+    "current_badge": "目前",
+    "offline_hint": "離線"
+  },
   "target_machine": {
     "button_title": "目標電腦（預設：Agent 節點）",
     "agent_badge": "Agent",

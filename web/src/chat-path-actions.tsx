@@ -28,6 +28,10 @@ import {
   AGENT_SKILL_REFERENCE_MARKER,
   splitTextByAgentSkillReferences,
 } from '@shared/agent-skill-references.js';
+import {
+  buildServerMarker,
+  splitTextByServerReferences,
+} from '@shared/server-reference.js';
 import { splitTextByHttpUrls } from './link-detection.js';
 import { formatCopyReference } from './util/dom-to-text.js';
 import {
@@ -588,6 +592,90 @@ export function renderAgentSkillAction(options: ChatAgentSkillActionOptions): h.
   return <ChatAgentSkillChip key={key} {...rest} />;
 }
 
+function ServerGlobeIcon({ class: className }: { class?: string }): h.JSX.Element {
+  return (
+    <svg
+      class={className}
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.85"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18" />
+      <path d="M12 3a14 14 0 0 1 0 18" />
+      <path d="M12 3a14 14 0 0 0 0 18" />
+    </svg>
+  );
+}
+
+export interface ChatServerRefActionOptions {
+  key?: string | number;
+  serverId: string;
+  label?: string;
+  raw?: string;
+  labels?: ChatSkillActionLabels;
+}
+
+function ChatServerRefChip({
+  serverId,
+  label,
+  raw,
+  labels,
+}: ChatServerRefActionOptions): h.JSX.Element {
+  const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+  }, []);
+
+  const displayLabel = label?.trim() || serverId;
+  const rawMarker = raw ?? (label ? `${buildServerMarker(serverId)}-(${label})` : buildServerMarker(serverId));
+  const copyLabel = labels?.copy ?? 'Copy';
+  const copiedLabel = labels?.copied ?? 'Copied!';
+  const tooltip = displayLabel !== serverId ? `${displayLabel} (${serverId})` : serverId;
+
+  const handleCopy = (e: Event) => {
+    e.stopPropagation();
+    copyToClipboard(rawMarker, () => {
+      setCopied(true);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
+    });
+  };
+
+  return (
+    <button
+      type="button"
+      class={`chat-server-ref-chip${copied ? ' is-copied' : ''}`}
+      data-testid="chat-server-ref-chip"
+      data-server-id={serverId}
+      data-copy-text={rawMarker}
+      title={copied ? copiedLabel : `${tooltip} — ${copyLabel}`}
+      aria-label={copied ? copiedLabel : tooltip}
+      onClick={handleCopy}
+    >
+      <ServerGlobeIcon class="chat-server-ref-chip-icon" />
+      <span class="chat-server-ref-chip-label">{displayLabel}</span>
+    </button>
+  );
+}
+
+/** Render a cross-server reference pill for `::(<serverId>)` / `::(<serverId>)-(<name>)` markers. */
+export function renderServerRefAction(options: ChatServerRefActionOptions): h.JSX.Element {
+  const { key, ...rest } = options;
+  return <ChatServerRefChip key={key} {...rest} />;
+}
+
 /**
  * Split plain text by Cloud Doc quote tags, Remote Desktop citation tags,
  * agent skill markers (`$$(...)`), HTTP(S) URLs, `cdoc_...` IDs, and filenames
@@ -653,8 +741,21 @@ export function splitTextWithCloudDocsAndUrls(
           continue;
         }
 
-        for (const urlChunk of splitTextByHttpUrls(skillSeg.value)) {
-          const urlBase = skillBase + urlChunk.start;
+        for (const serverSeg of splitTextByServerReferences(skillSeg.value)) {
+          const serverBase = skillBase + serverSeg.start;
+          if (serverSeg.type === 'server_ref' && serverSeg.serverId) {
+            parts.push(renderServerRefAction({
+              key: `srv${serverBase}`,
+              serverId: serverSeg.serverId,
+              label: serverSeg.label,
+              raw: serverSeg.value,
+              labels: options.skillLabels ?? options.remoteDesktopLabels,
+            }));
+            continue;
+          }
+
+          for (const urlChunk of splitTextByHttpUrls(serverSeg.value)) {
+            const urlBase = serverBase + urlChunk.start;
           if (urlChunk.type === 'url') {
             parts.push(
               <ChatLoopbackLink
@@ -683,6 +784,7 @@ export function splitTextWithCloudDocsAndUrls(
               parts.push(...options.renderPlainText(idSeg.value, segBase));
             }
           }
+        }
         }
       }
     }

@@ -118,6 +118,11 @@ import {
   extractTargetMachineNodeIdFromPreamble,
 } from '../../shared/machine-reference.js';
 import {
+  SERVER_SEND_FIELD,
+  buildReferencedServersPreamble,
+  sanitizeResolvedServers,
+} from '../../shared/server-reference.js';
+import {
   recordFsWorkerMetric,
   recordTimelineBudgetShape,
   recordTransportListModelsStaleCompletion,
@@ -7015,10 +7020,21 @@ async function handleSendBound(
   const targetMachinePreamble = isControlOrVerbatimCommand
     ? undefined
     : buildTargetMachinePreamble(cmd.targetMachine);
+  const referencedServersPreamble = isControlOrVerbatimCommand
+    ? undefined
+    : buildReferencedServersPreamble(
+        displayText,
+        sanitizeResolvedServers((cmd as Record<string, unknown>)[SERVER_SEND_FIELD]),
+        preferenceServerId,
+      );
   const targetMachineNodeId = targetMachinePreamble
     ? extractTargetMachineNodeIdFromPreamble(targetMachinePreamble)
     : undefined;
-  const processAgentPreamble = mergeAgentMessagePreambles(targetMachinePreamble, attachmentRetentionPreamble);
+  const processAgentPreamble = mergeAgentMessagePreambles(
+    targetMachinePreamble,
+    referencedServersPreamble,
+    attachmentRetentionPreamble,
+  );
   const persistedSupervisionSnapshot = isSupportedSupervisionTargetSessionType(record?.agentType)
     ? extractSessionSupervisionSnapshot(record?.transportConfig ?? null)
     : null;
@@ -7052,6 +7068,7 @@ async function handleSendBound(
   const shouldTrackSupervisionTaskRun = supervisionRunRequested && supervisionPoolGate.ok;
   const agentMessagePreamble = mergeAgentMessagePreambles(
     targetMachinePreamble,
+    referencedServersPreamble,
     preferenceMessagePreamble,
     attachmentRetentionPreamble,
     shouldTrackSupervisionTaskRun && supervisionSnapshot

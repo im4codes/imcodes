@@ -87,6 +87,14 @@
       "machine_unresolved_failclosed": "无法解析该机器，未发送。"
     }
   },
+  "server_ref": {
+    "category": "服务器",
+    "category_desc": "引用服务器以进行跨服务器协作",
+    "empty": "暂无可用服务器",
+    "no_results": "没有匹配的服务器",
+    "current_badge": "当前",
+    "offline_hint": "离线"
+  },
   "target_machine": {
     "button_title": "目标电脑（默认：Agent 节点）",
     "agent_badge": "Agent",

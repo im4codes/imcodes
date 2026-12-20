@@ -15,6 +15,7 @@ import { useP2pCustomCombos } from './p2p-combos.js';
 import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 import { useAliases } from '../hooks/useAliases.js';
 import { filterMachines, useMachines } from '../hooks/useMachines.js';
+import { useCollabServers, type CollabServerOption } from '../hooks/useCollabServers.js';
 import {
   formatOtherGroupBadge,
   MACHINE_GROUP_ALL,
@@ -70,6 +71,8 @@ interface AtPickerProps {
   onSelectAlias?: (name: string) => void;
   /** Insert the canonical nodeId marker plus its human-readable display note. */
   onSelectMachine?: (nodeId: string, displayName: string, capabilities?: readonly unknown[]) => void;
+  /** Insert the canonical `::(<serverId>)-(<serverName>)` cross-server reference marker. */
+  onSelectServer?: (server: CollabServerOption) => void;
   onSelectSkill?: (skill: AgentSkillEntry) => void;
   serverId?: string;
   onSelectAllConfig?: (config: P2pSavedConfig, rounds: number, modeOverride: string) => void;
@@ -77,11 +80,11 @@ interface AtPickerProps {
   onLaunchTeam?: (modeKey: string, rounds: number) => void;
   p2pConfig?: P2pSavedConfig | null;
   onClose: () => void;
-  onStageChange?: (stage: 'choose' | 'files' | 'agents' | 'mode' | 'team' | 'aliases' | 'machines' | 'skills') => void;
+  onStageChange?: (stage: 'choose' | 'files' | 'agents' | 'mode' | 'team' | 'aliases' | 'machines' | 'servers' | 'skills') => void;
   visible: boolean;
 }
 
-type Category = 'choose' | 'files' | 'agents' | 'team' | 'aliases' | 'machines' | 'skills';
+type Category = 'choose' | 'files' | 'agents' | 'team' | 'aliases' | 'machines' | 'servers' | 'skills';
 
 const DEBOUNCE_MS = 200;
 
@@ -204,6 +207,7 @@ export function AtPicker({
   onSelectDelegateAgent,
   onSelectAlias,
   onSelectMachine,
+  onSelectServer,
   onSelectSkill,
   serverId,
   onLaunchTeam,
@@ -221,6 +225,7 @@ export function AtPicker({
       { id: 'aliases' as const, icon: '🔖', titleKey: 'alias.category', descKey: 'alias.category_desc' },
       { id: 'skills' as const, icon: '🧩', titleKey: 'skill.category', descKey: 'skill.category_desc' },
       { id: 'machines' as const, icon: '🖥️', titleKey: 'machine.category', descKey: 'machine.category_desc' },
+      { id: 'servers' as const, icon: '🌐', titleKey: 'server_ref.category', descKey: 'server_ref.category_desc' },
     ],
     [nonDeveloperMode],
   );
@@ -234,6 +239,8 @@ export function AtPicker({
   // Alias list is filtered by the same inline query (name + description) the
   // rest of the picker uses. Selecting one inserts its `;;(name)` marker only.
   const { filtered: aliasResults } = useAliases(category === 'aliases' ? query : undefined);
+  // FULL servers (daemon hosts) for cross-server collaboration references.
+  const { servers: serverAll, filtered: serverResults } = useCollabServers(category === 'servers' ? query : undefined);
   // Machine list, filtered by the remembered group (when groups exist) plus the
   // same inline query. Online state is status context only: both online and
   // offline nodes can be referenced for a task that may run after reconnect.
@@ -321,7 +328,9 @@ export function AtPicker({
       ? aliasResults.length
       : category === 'machines'
         ? machineResults.length
-      : category === 'skills'
+        : category === 'servers'
+          ? serverResults.length
+          : category === 'skills'
         ? filteredSkills.length
         : category === 'team'
           ? teamComboOptions.length
@@ -520,6 +529,18 @@ export function AtPicker({
         return;
       }
 
+      if (category === 'servers') {
+        const count = serverResults.length;
+        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(chooserIndexFor('servers')); return; }
+        if (handleNavigationKey(e)) return;
+        if ((e.key === 'Enter' || e.key === 'Tab') && count > 0) {
+          e.preventDefault(); e.stopPropagation();
+          const server = serverResults[activeNavigationIndex];
+          if (server) onSelectServer?.(server);
+        }
+        return;
+      }
+
       if (category === 'skills') {
         const count = filteredSkills.length;
         if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(chooserIndexFor('skills')); return; }
@@ -567,7 +588,7 @@ export function AtPicker({
         }
       }
     },
-    [visible, category, activeNavigationIndex, fileResults, delegateAgents, aliasResults, machineResults, machineAll, machineGroups.length, activeMachineGroup, setMachineGroup, filteredSkills, teamRoundsIdx, teamComboOptions, handleNavigationKey, onClose, onSelectFile, onSelectDelegateAgent, onSelectAlias, onSelectMachine, onSelectSkill, onLaunchTeam],
+    [visible, category, activeNavigationIndex, fileResults, delegateAgents, aliasResults, machineResults, machineAll, machineGroups.length, activeMachineGroup, setMachineGroup, serverResults, filteredSkills, teamRoundsIdx, teamComboOptions, chooserIndexFor, handleNavigationKey, onClose, onSelectFile, onSelectDelegateAgent, onSelectAlias, onSelectMachine, onSelectServer, onSelectSkill, onLaunchTeam],
   );
 
   // Keep one capture listener for the lifetime of the open picker. Rebinding a
@@ -748,6 +769,79 @@ export function AtPicker({
             ↑↓ · ◂▸ {t('controlled_nodes.group_filter_label')} · ⏎
           </div>
         )}
+      </div>
+    );
+  }
+
+  // ── Servers list ── FULL daemon hosts for cross-server collaboration.
+  if (category === 'servers') {
+    return (
+      <div ref={containerRef} class="at-picker" style={containerStyle}>
+        <AtPickerBackButton
+          label={t('p2p.picker.back')}
+          onClick={() => { setCategory('choose'); setHighlightIdx(chooserIndexFor('servers')); }}
+        />
+        <div style={groupLabelStyle}>
+          {t('server_ref.category')} {query ? `— "${query}"` : ''}
+        </div>
+        {serverResults.length === 0 && (
+          <div style={{ ...itemStyle, color: 'var(--light-text-muted, #64748b)', justifyContent: 'center' }}>
+            {query || serverAll.length > 0 ? t('server_ref.no_results') : t('server_ref.empty')}
+          </div>
+        )}
+        <div role="listbox" aria-label={t('server_ref.category')}>
+          {serverResults.map((s, idx) => {
+            const hl = idx === activeNavigationIndex;
+            const isCurrent = Boolean(serverId && s.serverId === serverId);
+            return (
+              <div
+                key={s.serverId}
+                role="option"
+                aria-selected={hl ? 'true' : 'false'}
+                data-hl={hl ? 'true' : undefined}
+                data-testid={`at-picker-server-${s.serverId}`}
+                style={hl ? itemHighlightStyle : itemStyle}
+                onClick={() => onSelectServer?.(s)}
+                onMouseEnter={() => setHighlightIdx(idx)}
+              >
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    flexShrink: 0,
+                    background: s.online ? 'var(--light-success, #22c55e)' : 'var(--light-text-muted, #64748b)',
+                  }}
+                  title={s.online ? undefined : t('server_ref.offline_hint')}
+                />
+                <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                    <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.name}</span>
+                    <span style={dimStyle}>{s.serverId}</span>
+                    {isCurrent && (
+                      <span
+                        class="controlled-node-other-group-badge"
+                        data-testid={`at-picker-server-current-${s.serverId}`}
+                      >
+                        {t('server_ref.current_badge')}
+                      </span>
+                    )}
+                    {!s.online && <span style={dimStyle}>{t('server_ref.offline_hint')}</span>}
+                  </span>
+                  {s.remark && (
+                    <span
+                      class="server-remark-subtitle"
+                      title={s.remark}
+                      style={{ fontSize: 10.5, color: 'var(--light-text-muted, #94a3b8)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
+                    >
+                      {s.remark}
+                    </span>
+                  )}
+                </span>
+              </div>
+            );
+          })}
+        </div>
       </div>
     );
   }
