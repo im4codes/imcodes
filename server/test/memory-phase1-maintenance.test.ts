@@ -116,12 +116,14 @@ describe('Memory Optimization Phase 1', () => {
     expect(ops[2]!.sql).toContain('DELETE FROM shared_context_projections');
   });
 
-  it('backfillEmbeddings uses p.status = active, respects watermark, backfills new rows, and halts watermark on error', async () => {
-    const projections = [
+  it('backfillEmbeddings uses p.status = active, retries failed rows via pending without blocking later rows, and continues across batches past 500 embedded rows', async () => {
+    const projections: Array<{ id: string; summary: string; updated_at: number; status: string }> = [
       { id: 'p1', summary: 'One', updated_at: 100, status: 'active' },
       { id: 'p2', summary: 'Two', updated_at: 200, status: 'active' },
+      { id: 'p3', summary: 'Three', updated_at: 300, status: 'active' },
     ];
-    const embeddings = new Set<string>(['p1']); // p1 already embedded, p2 missing
+    const embeddings = new Map<string, number>([['p1', 1000]]);
+    const pending = new Map<string, { projection_id: string; enqueued_at: number; attempts: number; next_retry_at: number }>();
     let watermark: { watermark_updated_at: number; watermark_id: string } | null = null;
     const candidateSqls: string[] = [];
     let existingProbeCount = 0;
@@ -130,11 +132,26 @@ describe('Memory Optimization Phase 1', () => {
       queryOne: async (sql: string) => {
         if (sql.includes('memory_maintenance_watermarks')) return watermark;
         if (sql.includes('FROM shared_context_projections')) {
-          return { status: 'active', summary: projections.find((p) => p.id === 'p2')?.summary ?? 'Three' };
+          return { status: 'active', summary: projections[projections.length - 1]?.summary ?? 'Three' };
         }
         return null;
       },
       query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM memory_maintenance_pending')) {
+          const now = params[1] as number;
+          return [...pending.values()]
+            .filter((q) => q.next_retry_at <= now)
+            .map((q) => {
+              const p = projections.find((r) => r.id === q.projection_id);
+              return {
+                ...q,
+                summary: p?.summary ?? null,
+                status: p?.status ?? null,
+                existing_source_id: p && embeddings.has(p.id) ? p.id : null,
+                existing_created_at: p && embeddings.has(p.id) ? embeddings.get(p.id)! : null,
+              };
+            });
+        }
         if (sql.includes('FROM shared_context_projections p')) {
           candidateSqls.push(sql);
           const [wmTs, wmId, limit] = params as [number, string, number];
@@ -151,12 +168,26 @@ describe('Memory Optimization Phase 1', () => {
         return [];
       },
       execute: async (sql: string, params: unknown[] = []) => {
-        if (sql.includes('memory_maintenance_watermarks')) {
+        if (sql.includes('INSERT INTO memory_maintenance_watermarks')) {
           watermark = { watermark_updated_at: params[1] as number, watermark_id: params[2] as string };
           return { changes: 1 };
         }
+        if (sql.includes('INSERT INTO memory_maintenance_pending')) {
+          const id = params[1] as string;
+          pending.set(id, {
+            projection_id: id,
+            enqueued_at: params[2] as number,
+            attempts: 0,
+            next_retry_at: 0,
+          });
+          return { changes: 1 };
+        }
+        if (sql.includes('DELETE FROM memory_maintenance_pending')) {
+          pending.delete(params[1] as string);
+          return { changes: 1 };
+        }
         if (sql.includes('INSERT INTO shared_context_embeddings')) {
-          embeddings.add(params[1] as string);
+          embeddings.set(params[1] as string, Date.now());
           return { changes: 1 };
         }
         return { changes: 0 };
@@ -165,36 +196,54 @@ describe('Memory Optimization Phase 1', () => {
 
     const db = makeDb();
 
-    // Fail embedding on p2 first -> watermark stops at p1 (NOT p2!)
-    embedMock.mockRejectedValueOnce(new Error('transient_worker_err'));
-    await expect(backfillEmbeddings(db, { batchSize: 10, maxBatches: 1 })).resolves.toBe(0);
+    // Fail embedding on p2 first -> p2 is enqueued for retry, p3 STILL embeds in the same pass!
+    embedMock
+      .mockRejectedValueOnce(new Error('transient_worker_err'))
+      .mockResolvedValueOnce(new Float32Array(384).fill(0.3));
+    await expect(backfillEmbeddings(db, { batchSize: 10, maxBatches: 1 })).resolves.toBe(1);
     expect(candidateSqls[0]).toContain("p.status = 'active'");
     expect(candidateSqls[0]).not.toContain('COALESCE(p.status');
-    expect(watermark).toEqual({ watermark_updated_at: 100, watermark_id: 'p1' });
+    expect(embeddings.has('p2')).toBe(false);
+    expect(embeddings.has('p3')).toBe(true);
+    expect(pending.has('p2')).toBe(true);
+    expect(watermark).toEqual({ watermark_updated_at: 300, watermark_id: 'p3' });
 
-    // Next boot retries p2 and succeeds -> watermark advances to p2
+    // Next tick drains p2 from pending queue and succeeds!
     embedMock.mockResolvedValueOnce(new Float32Array(384).fill(0.2));
     await expect(backfillEmbeddings(db, { batchSize: 10, maxBatches: 1 })).resolves.toBe(1);
     expect(embeddings.has('p2')).toBe(true);
-    expect(watermark).toEqual({ watermark_updated_at: 200, watermark_id: 'p2' });
+    expect(pending.has('p2')).toBe(false);
 
-    // Routine boot with 0 new rows does NOT probe shared_context_embeddings at all
+    // Idle boot with 0 new rows does NOT probe shared_context_embeddings at all
     const probesBeforeIdleBoot = existingProbeCount;
     await expect(backfillEmbeddings(db, { batchSize: 10, maxBatches: 1 })).resolves.toBe(0);
     expect(existingProbeCount).toBe(probesBeforeIdleBoot);
 
-    // Newly inserted row after watermark IS picked up and embedded
-    projections.push({ id: 'p3', summary: 'Three', updated_at: 300, status: 'active' });
-    embedMock.mockResolvedValueOnce(new Float32Array(384).fill(0.3));
-    await expect(backfillEmbeddings(db, { batchSize: 10, maxBatches: 1 })).resolves.toBe(1);
-    expect(embeddings.has('p3')).toBe(true);
-    expect(watermark).toEqual({ watermark_updated_at: 300, watermark_id: 'p3' });
+    // First 500 embedded + row 501 missing: default multi-batch scan walks past 500 and embeds row 501 in one call!
+    for (let i = 1; i <= 500; i++) {
+      const id = `bulk-${String(i).padStart(4, '0')}`;
+      projections.push({ id, summary: `Bulk ${i}`, updated_at: 1000 + i, status: 'active' });
+      embeddings.set(id, 2000 + i);
+    }
+    projections.push({ id: 'bulk-0501', summary: 'Missing 501', updated_at: 2000, status: 'active' });
+    embedMock.mockResolvedValueOnce(new Float32Array(384).fill(0.5));
+    await expect(backfillEmbeddings(db)).resolves.toBe(1);
+    expect(embeddings.has('bulk-0501')).toBe(true);
 
-    // Unavailable embedding worker does not skip newly arrived rows
-    projections.push({ id: 'p4', summary: 'Four', updated_at: 400, status: 'active' });
+    // Late/out-of-order row (updated_at=50 < watermark) enqueued by trigger IS embedded via pending!
+    projections.push({ id: 'late-0', summary: 'Late summary', updated_at: 50, status: 'active' });
+    pending.set('late-0', { projection_id: 'late-0', enqueued_at: Date.now() + 1000, attempts: 0, next_retry_at: 0 });
+    embedMock.mockResolvedValueOnce(new Float32Array(384).fill(0.6));
+    await expect(backfillEmbeddings(db)).resolves.toBe(1);
+    expect(embeddings.has('late-0')).toBe(true);
+    expect(pending.has('late-0')).toBe(false);
+
+    // Unavailable embedding worker does not advance watermark past unembedded row
+    const wmBeforeUnavailable = watermark;
+    projections.push({ id: 'p-unavail', summary: 'Unavail', updated_at: 3000, status: 'active' });
     poolState.available = false;
     await expect(backfillEmbeddings(db, { batchSize: 10, maxBatches: 1 })).resolves.toBe(0);
-    expect(watermark).toEqual({ watermark_updated_at: 300, watermark_id: 'p3' });
+    expect(watermark).toEqual(wmBeforeUnavailable);
     expect(BACKFILL_EMBEDDINGS_WATERMARK_NAME).toBe('embedding_backfill');
   });
 

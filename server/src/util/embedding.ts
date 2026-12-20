@@ -20,22 +20,29 @@ import logger from './logger.js';
 import { getEmbeddingPool } from './embedding-pool.js';
 import type { Database } from '../db/client.js';
 import {
+  completeMemoryMaintenancePending,
+  enqueueMemoryMaintenancePending,
   isWatermarkAfter,
+  markMemoryMaintenancePendingRetry,
+  PENDING_RETRY_BASE_MS,
+  readDueMemoryMaintenancePending,
   readMemoryMaintenanceWatermark,
   writeMemoryMaintenanceWatermark,
   type MemoryMaintenanceWatermark,
 } from './memory-maintenance-watermark.js';
 
+export { EMBEDDING_DIM, cosineSimilarity, embeddingToSql, sqlToEmbedding } from '../../../shared/embedding-config.js';
+
 export const BACKFILL_EMBEDDINGS_WATERMARK_NAME = 'embedding_backfill';
 export const DEFAULT_BACKFILL_BATCH_SIZE = 500;
-export const DEFAULT_BACKFILL_MAX_BATCHES = 1;
+export const DEFAULT_BACKFILL_MAX_BATCHES = 4;
+export const DEFAULT_BACKFILL_MAX_EMBED_PER_RUN = 200;
 
 export interface BackfillEmbeddingsOptions {
   batchSize?: number;
   maxBatches?: number;
+  maxEmbedPerRun?: number;
 }
-
-export { EMBEDDING_DIM, cosineSimilarity, embeddingToSql, sqlToEmbedding } from '../../../shared/embedding-config.js';
 
 /**
  * Generate a normalized embedding vector for a text string.
@@ -75,18 +82,6 @@ export async function isEmbeddingAvailable(): Promise<boolean> {
   }
 }
 
-/**
- * Generate an embedding for a projection summary and store it in shared_context_embeddings.
- * Upserts — safe to call multiple times for the same projection.
- *
- * Defense-in-depth redaction: replicated daemon summaries are already redacted at
- * the producer, but a misbehaving daemon (or a custom-pattern miss) must not be
- * able to leak secrets into the server's vector store. We re-run the deterministic
- * baseline redaction here before generating the embedding. Query embeddings are
- * NOT redacted by design — redacting user query text would degrade retrieval
- * intent. The security boundary lives on stored projection vectors.
- * (memory-system-1.1-foundations spec.md:178)
- */
 type StoreEmbeddingOutcome = 'stored' | 'skipped_changed' | 'failed';
 
 async function storeProjectionEmbeddingWithStatus(
@@ -126,14 +121,117 @@ async function storeProjectionEmbeddingWithStatus(
   return 'stored';
 }
 
+/**
+ * Generate an embedding for a projection summary and store it in shared_context_embeddings.
+ * Upserts — safe to call multiple times for the same projection.
+ *
+ * Defense-in-depth redaction: replicated daemon summaries are already redacted at
+ * the producer, but a misbehaving daemon (or a custom-pattern miss) must not be
+ * able to leak secrets into the server's vector store. We re-run the deterministic
+ * baseline redaction here before generating the embedding. Query embeddings are
+ * NOT redacted by design — redacting user query text would degrade retrieval
+ * intent. The security boundary lives on stored projection vectors.
+ * (memory-system-1.1-foundations spec.md:178)
+ */
 export async function storeProjectionEmbedding(db: Database, projectionId: string, summary: string): Promise<void> {
   await storeProjectionEmbeddingWithStatus(db, projectionId, summary);
 }
 
+interface PendingEmbeddingRow {
+  projection_id: string;
+  enqueued_at: number | string;
+  attempts: number;
+  summary: string | null;
+  status: string | null;
+  existing_source_id: string | null;
+  existing_created_at: number | string | null;
+}
+
+async function drainPendingEmbeddingBackfill(
+  db: Database,
+  batchSize: number,
+  maxEmbedAttempts: number,
+): Promise<{ filled: number; attemptsUsed: number; workerUnavailable: boolean }> {
+  const now = Date.now();
+  const pendingRows = await readDueMemoryMaintenancePending<PendingEmbeddingRow>(
+    db,
+    `SELECT q.projection_id, q.enqueued_at, q.attempts,
+            p.summary, p.status,
+            e.source_id AS existing_source_id, e.created_at AS existing_created_at
+     FROM memory_maintenance_pending q
+     LEFT JOIN shared_context_projections p ON p.id = q.projection_id
+     LEFT JOIN shared_context_embeddings e ON e.source_id = q.projection_id AND e.source_kind = 'projection'
+     WHERE q.task_kind = $1
+       AND q.next_retry_at <= $2::bigint
+     ORDER BY q.next_retry_at ASC, q.enqueued_at ASC, q.projection_id ASC
+     LIMIT $3`,
+    [BACKFILL_EMBEDDINGS_WATERMARK_NAME, now, batchSize],
+  );
+  if (pendingRows.length === 0) return { filled: 0, attemptsUsed: 0, workerUnavailable: false };
+
+  let filled = 0;
+  let attemptsUsed = 0;
+
+  for (const row of pendingRows) {
+    const enqueuedAt = Number(row.enqueued_at);
+    if ((row.status ?? 'active') !== 'active' || !row.summary) {
+      await completeMemoryMaintenancePending(db, BACKFILL_EMBEDDINGS_WATERMARK_NAME, row.projection_id, enqueuedAt);
+      continue;
+    }
+    const existingCreatedAt = row.existing_created_at === null || row.existing_created_at === undefined
+      ? null
+      : Number(row.existing_created_at);
+    if (row.existing_source_id && existingCreatedAt !== null && Number.isFinite(existingCreatedAt) && existingCreatedAt >= enqueuedAt) {
+      await completeMemoryMaintenancePending(db, BACKFILL_EMBEDDINGS_WATERMARK_NAME, row.projection_id, enqueuedAt);
+      continue;
+    }
+    if (attemptsUsed >= maxEmbedAttempts) {
+      break;
+    }
+    if (!getEmbeddingPool().isAvailable()) {
+      return { filled, attemptsUsed, workerUnavailable: true };
+    }
+    attemptsUsed++;
+    try {
+      const outcome = await storeProjectionEmbeddingWithStatus(db, row.projection_id, row.summary);
+      if (outcome === 'failed' || !getEmbeddingPool().isAvailable()) {
+        await markMemoryMaintenancePendingRetry(
+          db,
+          BACKFILL_EMBEDDINGS_WATERMARK_NAME,
+          row.projection_id,
+          enqueuedAt,
+          row.attempts,
+          'embedding_failed',
+        );
+        if (!getEmbeddingPool().isAvailable()) {
+          return { filled, attemptsUsed, workerUnavailable: true };
+        }
+        continue;
+      }
+      if (outcome === 'stored') {
+        filled++;
+      }
+      await completeMemoryMaintenancePending(db, BACKFILL_EMBEDDINGS_WATERMARK_NAME, row.projection_id, enqueuedAt);
+    } catch (err) {
+      await markMemoryMaintenancePendingRetry(
+        db,
+        BACKFILL_EMBEDDINGS_WATERMARK_NAME,
+        row.projection_id,
+        enqueuedAt,
+        row.attempts,
+        err instanceof Error ? err.message.slice(0, 200) : 'embedding_error',
+      );
+    }
+  }
+
+  return { filled, attemptsUsed, workerUnavailable: false };
+}
+
 /**
  * Backfill embeddings for active projections that don't have one yet.
- * Batched and watermark-gated so routine restarts never run a full-table
- * anti-join when no new projections have arrived.
+ * Drains the durable pending queue (covering late/out-of-order writes, retries,
+ * and summary updates) and advances a bounded `(updated_at, id)` cursor over
+ * historical rows so routine restarts never run a full-table anti-join.
  */
 export async function backfillEmbeddings(
   db: Database,
@@ -147,12 +245,22 @@ export async function backfillEmbeddings(
     Number.isFinite(options?.maxBatches) && (options?.maxBatches ?? 0) > 0
       ? Math.min(100, Math.floor(options!.maxBatches!))
       : DEFAULT_BACKFILL_MAX_BATCHES;
+  const maxEmbedPerRun =
+    Number.isFinite(options?.maxEmbedPerRun) && (options?.maxEmbedPerRun ?? 0) > 0
+      ? Math.min(2000, Math.floor(options!.maxEmbedPerRun!))
+      : DEFAULT_BACKFILL_MAX_EMBED_PER_RUN;
+
+  const pendingResult = await drainPendingEmbeddingBackfill(db, batchSize, maxEmbedPerRun);
+  let totalFilled = pendingResult.filled;
+  let remainingEmbedBudget = maxEmbedPerRun - pendingResult.attemptsUsed;
+  if (pendingResult.workerUnavailable || remainingEmbedBudget <= 0) {
+    return totalFilled;
+  }
 
   let cursor: MemoryMaintenanceWatermark = (await readMemoryMaintenanceWatermark(db, BACKFILL_EMBEDDINGS_WATERMARK_NAME)) ?? {
     updatedAt: 0,
     id: '',
   };
-  let totalFilled = 0;
 
   for (let batch = 0; batch < maxBatches; batch++) {
     const candidates = await db.query<{ id: string; summary: string; updated_at?: number | string | null }>(
@@ -191,28 +299,44 @@ export async function backfillEmbeddings(
     let filled = 0;
     let safeCursor: MemoryMaintenanceWatermark | null = null;
     let blocked = false;
+    let failedCount = 0;
 
     for (const row of candidates) {
       const rowUpdatedAt = Number(row.updated_at ?? 0);
       if (!existingIds.has(row.id)) {
-        try {
-          if (!getEmbeddingPool().isAvailable()) {
-            blocked = true;
-            break;
-          }
-          const outcome = await storeProjectionEmbeddingWithStatus(db, row.id, row.summary);
-          if (outcome === 'failed' || !getEmbeddingPool().isAvailable()) {
-            // Embedding generation failed or sticky-disabled the worker; retry next run.
-            blocked = true;
-            break;
-          }
-          if (outcome === 'stored') {
-            filled++;
-          }
-        } catch {
-          // Stop advancing watermark at the first failed row so it is retried next run.
+        if (remainingEmbedBudget <= 0 || !getEmbeddingPool().isAvailable()) {
           blocked = true;
           break;
+        }
+        remainingEmbedBudget--;
+        try {
+          const outcome = await storeProjectionEmbeddingWithStatus(db, row.id, row.summary);
+          if (outcome === 'failed' || !getEmbeddingPool().isAvailable()) {
+            if (!getEmbeddingPool().isAvailable()) {
+              blocked = true;
+              break;
+            }
+            // Enqueue failed row for retry so it never blocks subsequent rows permanently.
+            await enqueueMemoryMaintenancePending(
+              db,
+              BACKFILL_EMBEDDINGS_WATERMARK_NAME,
+              row.id,
+              PENDING_RETRY_BASE_MS,
+              'embedding_failed',
+            );
+            failedCount++;
+          } else if (outcome === 'stored') {
+            filled++;
+          }
+        } catch (err) {
+          await enqueueMemoryMaintenancePending(
+            db,
+            BACKFILL_EMBEDDINGS_WATERMARK_NAME,
+            row.id,
+            PENDING_RETRY_BASE_MS,
+            err instanceof Error ? err.message.slice(0, 200) : 'embedding_error',
+          );
+          failedCount++;
         }
       }
       if (Number.isFinite(rowUpdatedAt)) {
@@ -228,7 +352,7 @@ export async function backfillEmbeddings(
     }
 
     if (missingCount > 0) {
-      logger.info({ filled, total: missingCount, blocked }, 'Embedding backfill batch complete');
+      logger.info({ filled, failed: failedCount, total: missingCount, blocked }, 'Embedding backfill batch complete');
     }
 
     if (blocked || candidates.length < batchSize) break;

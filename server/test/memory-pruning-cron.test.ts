@@ -1,9 +1,11 @@
 /**
  * Tests for the cloud memory pruning cron handler.
  *
- * Verifies that memoryPruningCron strips expired 'archived' / 'superseded'
- * projections (>90 days) into permanent lightweight 'deleted' tombstones
- * without physically deleting rows or touching active/recently retired items.
+ * Verifies that memoryPruningCron:
+ * - strips expired 'archived' / 'superseded' projections (>90 days) into permanent tombstones
+ * - sweeps orphan projection embeddings in bounded chunks using MATERIALIZED CTE + ctid
+ * - continues bounded noise cleanup & embedding backfill across ticks
+ * - prevents overlapping in-process runs and honors advisory locks across pods
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Env } from '../src/env.js';
@@ -53,7 +55,7 @@ describe('memoryPruningCron', () => {
     vi.clearAllMocks();
   });
 
-  it('converts expired archived and superseded projections older than 90 days into permanent tombstones and sweeps orphans', async () => {
+  it('converts expired archived and superseded projections older than 90 days into permanent tombstones and sweeps orphans with ctid binding', async () => {
     const { db, executeCalls } = makeMockDb(3);
     const env = makeEnv(db);
 
@@ -75,10 +77,13 @@ describe('memoryPruningCron', () => {
     expect(cutoff).toBeLessThanOrEqual(expectedCutoff + 5000);
 
     const sweepCall = executeCalls[1]!;
-    expect(sweepCall.sql.toLowerCase()).toContain('delete from shared_context_embeddings');
-    expect(sweepCall.sql.toLowerCase()).toContain('left join shared_context_projections');
-    expect(sweepCall.sql.toLowerCase()).toContain('p.id is null');
-    expect(sweepCall.sql.toLowerCase()).toContain('limit $1');
+    const sweepSql = sweepCall.sql.toLowerCase();
+    expect(sweepSql).toContain('with candidates as materialized');
+    expect(sweepSql).toContain('e.ctid as target_ctid');
+    expect(sweepSql).toContain('e.ctid = c.target_ctid');
+    expect(sweepSql).toContain('and e.id = c.id');
+    expect(sweepSql).toContain('not exists');
+    expect(sweepSql).toContain('limit $1');
     expect(ORPHAN_EMBEDDING_SWEEP_LIMIT).toBeLessThanOrEqual(5000);
     expect(sweepCall.params).toEqual([ORPHAN_EMBEDDING_SWEEP_LIMIT]);
   });
@@ -110,8 +115,9 @@ describe('memoryPruningCron', () => {
     expect(cutoff).toBeLessThan(Date.now());
   });
 
-  it('sweeps orphan embeddings in bounded batches even when transactional tombstone query finds 0 expired rows', async () => {
+  it('sweeps orphan embeddings and runs bounded noise/backfill continuation even when 0 expired retired rows exist', async () => {
     const executeCalls: ExecuteCall[] = [];
+    const queries: string[] = [];
     const tx = {
       query: async () => [],
       queryOne: async () => null,
@@ -119,7 +125,10 @@ describe('memoryPruningCron', () => {
     } as unknown as Database;
     const db: Database = {
       queryOne: async () => null,
-      query: async () => [],
+      query: async (sql: string) => {
+        queries.push(sql);
+        return [];
+      },
       execute: async (sql: string, params: unknown[] = []) => {
         executeCalls.push({ sql, params });
         return { changes: 42 };
@@ -133,6 +142,43 @@ describe('memoryPruningCron', () => {
     expect(executeCalls).toHaveLength(1);
     expect(executeCalls[0]!.sql.toLowerCase()).toContain('delete from shared_context_embeddings');
     expect(executeCalls[0]!.params).toEqual([ORPHAN_EMBEDDING_SWEEP_LIMIT]);
-    expect(ORPHAN_EMBEDDING_SWEEP_LIMIT).toBeLessThanOrEqual(5000);
+    // Both pending queues and historical cursor scans were invoked cleanly (0 rows -> instant exit)
+    expect(queries.some((s) => s.includes('memory_maintenance_pending'))).toBe(true);
+    expect(queries.some((s) => s.includes('ORDER BY updated_at ASC, id ASC'))).toBe(true);
+    expect(queries.some((s) => s.includes('ORDER BY p.updated_at ASC, p.id ASC'))).toBe(true);
+  });
+
+  it('skips concurrent pod run when advisory lock is not acquired and releases lock on completion', async () => {
+    const calls: string[] = [];
+    let acquired = false;
+    const conn = {
+      queryOne: async (sql: string) => {
+        if (sql.includes('pg_try_advisory_lock')) {
+          calls.push('try_lock');
+          return { acquired };
+        }
+        return null;
+      },
+      query: async () => [],
+      execute: async (sql: string) => {
+        if (sql.includes('pg_advisory_unlock')) calls.push('unlock');
+        else calls.push('exec');
+        return { changes: 0 };
+      },
+    } as unknown as Database;
+    const db = {
+      withConnection: async <T>(fn: (c: Database) => Promise<T>) => fn(conn),
+    } as unknown as Database;
+
+    const { memoryPruningCron } = await import('../src/cron/memory-pruning.js');
+    await memoryPruningCron(makeEnv(db));
+    expect(calls).toEqual(['try_lock']); // Did not run body or unlock
+
+    calls.length = 0;
+    acquired = true;
+    await memoryPruningCron(makeEnv(db));
+    expect(calls[0]).toBe('try_lock');
+    expect(calls).toContain('exec');
+    expect(calls[calls.length - 1]).toBe('unlock');
   });
 });

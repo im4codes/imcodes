@@ -397,7 +397,14 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
     });
     expect(vecRecallRes.status).toBe(200);
     const vecBody = await vecRecallRes.json() as { results: Array<{ id: string }> };
-    expect(vecBody.results.map((r) => r.id)).toEqual([activeAllowedId]);
+    const vecIds = vecBody.results.map((r) => r.id);
+    // memoryPruningCron in the prior test may backfill the active authorized replacement row
+    // when an embedding model is available; denied/archived/superseded rows must never appear.
+    expect(vecIds).toContain(activeAllowedId);
+    expect(vecIds).not.toContain(activeDeniedId);
+    expect(vecIds).not.toContain(archivedId);
+    expect(vecIds).not.toContain(supersededId);
+    expect(vecIds.every((id) => id === activeAllowedId || id === `p-ret-replace-${tag}`)).toBe(true);
 
     // 1b. Trigram + lexical recall (embedding unavailable)
     vi.spyOn(embeddingMod, 'generateEmbedding').mockResolvedValueOnce(null);

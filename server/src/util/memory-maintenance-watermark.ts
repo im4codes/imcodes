@@ -1,18 +1,23 @@
 import type { Database } from '../db/client.js';
 
+export type MemoryMaintenanceTaskKind = 'noise_cleanup' | 'embedding_backfill';
+
 export interface MemoryMaintenanceWatermark {
   updatedAt: number;
   id: string;
 }
 
-function isMissingWatermarkTableError(err: unknown): boolean {
+export const PENDING_RETRY_BASE_MS = 30_000;
+export const PENDING_RETRY_MAX_MS = 3_600_000;
+
+function isMissingMaintenanceTableError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code = (err as { code?: unknown }).code;
   if (code === '42P01') return true;
   const message = (err as { message?: unknown }).message;
   return (
     typeof message === 'string'
-    && /relation ["']?memory_maintenance_watermarks["']? does not exist/i.test(message)
+    && /relation ["']?memory_maintenance_(?:watermarks|pending)["']? does not exist/i.test(message)
   );
 }
 
@@ -24,6 +29,11 @@ export function isWatermarkAfter(
     return candidate.updatedAt > baseline.updatedAt;
   }
   return candidate.id > baseline.id;
+}
+
+export function computePendingRetryDelayMs(attempts: number): number {
+  const exp = Math.max(0, Math.min(7, Math.trunc(attempts)));
+  return Math.min(PENDING_RETRY_MAX_MS, PENDING_RETRY_BASE_MS * 2 ** exp);
 }
 
 export async function readMemoryMaintenanceWatermark(
@@ -47,7 +57,7 @@ export async function readMemoryMaintenanceWatermark(
     if (!Number.isFinite(updatedAt)) return null;
     return { updatedAt, id };
   } catch (err) {
-    if (isMissingWatermarkTableError(err)) return null;
+    if (isMissingMaintenanceTableError(err)) return null;
     throw err;
   }
 }
@@ -79,7 +89,96 @@ export async function writeMemoryMaintenanceWatermark(
       [name, Math.trunc(watermark.updatedAt), watermark.id, Date.now()],
     );
   } catch (err) {
-    if (isMissingWatermarkTableError(err)) return;
+    if (isMissingMaintenanceTableError(err)) return;
+    throw err;
+  }
+}
+
+export async function enqueueMemoryMaintenancePending(
+  db: Database,
+  taskKind: MemoryMaintenanceTaskKind,
+  projectionId: string,
+  delayMs = 0,
+  lastError: string | null = null,
+): Promise<void> {
+  if (typeof db.execute !== 'function') return;
+  const now = Date.now();
+  const nextRetryAt = now + Math.max(0, Math.trunc(delayMs));
+  try {
+    await db.execute(
+      `INSERT INTO memory_maintenance_pending (task_kind, projection_id, enqueued_at, attempts, next_retry_at, last_error)
+       VALUES ($1, $2, $3::bigint, 0, $4::bigint, $5)
+       ON CONFLICT (task_kind, projection_id) DO UPDATE SET
+         enqueued_at = GREATEST(memory_maintenance_pending.enqueued_at, EXCLUDED.enqueued_at),
+         next_retry_at = LEAST(memory_maintenance_pending.next_retry_at, EXCLUDED.next_retry_at),
+         last_error = COALESCE(EXCLUDED.last_error, memory_maintenance_pending.last_error)`,
+      [taskKind, projectionId, now, nextRetryAt, lastError],
+    );
+  } catch (err) {
+    if (isMissingMaintenanceTableError(err)) return;
+    throw err;
+  }
+}
+
+export async function markMemoryMaintenancePendingRetry(
+  db: Database,
+  taskKind: MemoryMaintenanceTaskKind,
+  projectionId: string,
+  observedEnqueuedAt: number,
+  currentAttempts: number,
+  lastError: string | null = null,
+): Promise<void> {
+  if (typeof db.execute !== 'function') return;
+  const nextAttempts = Math.max(0, Math.trunc(currentAttempts)) + 1;
+  const nextRetryAt = Date.now() + computePendingRetryDelayMs(nextAttempts - 1);
+  try {
+    await db.execute(
+      `UPDATE memory_maintenance_pending
+       SET attempts = $4,
+           next_retry_at = $5::bigint,
+           last_error = $6
+       WHERE task_kind = $1
+         AND projection_id = $2
+         AND enqueued_at <= $3::bigint`,
+      [taskKind, projectionId, Math.trunc(observedEnqueuedAt), nextAttempts, nextRetryAt, lastError],
+    );
+  } catch (err) {
+    if (isMissingMaintenanceTableError(err)) return;
+    throw err;
+  }
+}
+
+export async function completeMemoryMaintenancePending(
+  db: Database,
+  taskKind: MemoryMaintenanceTaskKind,
+  projectionId: string,
+  observedEnqueuedAt: number,
+): Promise<void> {
+  if (typeof db.execute !== 'function') return;
+  try {
+    await db.execute(
+      `DELETE FROM memory_maintenance_pending
+       WHERE task_kind = $1
+         AND projection_id = $2
+         AND enqueued_at <= $3::bigint`,
+      [taskKind, projectionId, Math.trunc(observedEnqueuedAt)],
+    );
+  } catch (err) {
+    if (isMissingMaintenanceTableError(err)) return;
+    throw err;
+  }
+}
+
+export async function readDueMemoryMaintenancePending<T = { projection_id: string; enqueued_at: number | string; attempts: number }>(
+  db: Database,
+  sql: string,
+  params: unknown[],
+): Promise<T[]> {
+  if (typeof db.query !== 'function') return [];
+  try {
+    return await db.query<T>(sql, params);
+  } catch (err) {
+    if (isMissingMaintenanceTableError(err)) return [];
     throw err;
   }
 }

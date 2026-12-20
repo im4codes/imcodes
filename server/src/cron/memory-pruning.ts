@@ -2,33 +2,50 @@
  * Cron handler: clean child records/embeddings, convert expired retired
  * projections ('archived' or 'superseded' older than 90 days) into permanent
  * lightweight 'deleted' tombstones so daemon re-sync can never resurrect them,
- * and sweep orphan projection embeddings in bounded chunks.
+ * sweep orphan projection embeddings safely in bounded chunks (binding ctid so
+ * concurrent upserts are never deleted), and continue bounded background noise
+ * cleanup and embedding backfill across ticks.
  */
 import type { Env } from '../env.js';
+import type { Database } from '../db/client.js';
 import logger from '../util/logger.js';
+import { purgeRemoteMemoryNoiseProjections } from '../util/memory-noise-cleanup.js';
+import { backfillEmbeddings } from '../util/embedding.js';
 
 const ARCHIVED_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 export const ORPHAN_EMBEDDING_SWEEP_LIMIT = 5000;
+const MEMORY_PRUNING_ADVISORY_LOCK_KEY = 42_159_001;
 
-async function sweepOrphanProjectionEmbeddings(db: Env['DB']): Promise<number> {
+let pruningInFlight = false;
+
+async function sweepOrphanProjectionEmbeddings(db: Database): Promise<number> {
+  // Bind each selected tuple by (ctid, id) in a MATERIALIZED CTE so a concurrent
+  // INSERT/ON CONFLICT DO UPDATE refreshing the same emb:<id> is never deleted.
   const result = await db.execute(
-    `DELETE FROM shared_context_embeddings
-     WHERE id IN (
-       SELECT e.id
+    `WITH candidates AS MATERIALIZED (
+       SELECT e.ctid AS target_ctid, e.id
        FROM shared_context_embeddings e
-       LEFT JOIN shared_context_projections p ON p.id = e.source_id
        WHERE e.source_kind = 'projection'
-         AND p.id IS NULL
+         AND NOT EXISTS (
+           SELECT 1
+           FROM shared_context_projections p
+           WHERE p.id = e.source_id
+         )
        LIMIT $1
-     )`,
+     )
+     DELETE FROM shared_context_embeddings e
+     USING candidates c
+     WHERE e.ctid = c.target_ctid
+       AND e.id = c.id`,
     [ORPHAN_EMBEDDING_SWEEP_LIMIT],
   );
   return result.changes;
 }
 
-export async function memoryPruningCron(env: Env): Promise<void> {
+async function runMemoryPruningBody(env: Env): Promise<void> {
   const now = Date.now();
   const cutoff = now - ARCHIVED_MAX_AGE_MS;
+  let tombstoned = 0;
 
   if (typeof env.DB.transaction === 'function') {
     const counts = await env.DB.transaction(async (tx) => {
@@ -71,38 +88,71 @@ export async function memoryPruningCron(env: Env): Promise<void> {
 
       return { tombstoned: res.changes };
     });
-
-    const orphansDeleted = await sweepOrphanProjectionEmbeddings(env.DB);
-    if (counts.tombstoned > 0 || orphansDeleted > 0) {
-      logger.info(
-        { ...counts, orphansDeleted },
-        'memory-pruning: converted expired retired projections to permanent tombstones and swept orphan embeddings',
-      );
-    }
-    return;
+    tombstoned = counts.tombstoned;
+  } else {
+    const result = await env.DB.execute(
+      `UPDATE shared_context_projections
+       SET status = 'deleted',
+           superseded_by_id = NULL,
+           summary = '',
+           content_json = '{}'::jsonb,
+           source_event_ids_json = '[]'::jsonb,
+           content_hash = NULL,
+           retired_at = COALESCE(retired_at, $1),
+           updated_at = $1
+       WHERE status IN ('archived', 'superseded')
+         AND COALESCE(retired_at, updated_at) < $2`,
+      [now, cutoff],
+    );
+    tombstoned = result.changes;
   }
 
-  const result = await env.DB.execute(
-    `UPDATE shared_context_projections
-     SET status = 'deleted',
-         superseded_by_id = NULL,
-         summary = '',
-         content_json = '{}'::jsonb,
-         source_event_ids_json = '[]'::jsonb,
-         content_hash = NULL,
-         retired_at = COALESCE(retired_at, $1),
-         updated_at = $1
-     WHERE status IN ('archived', 'superseded')
-       AND COALESCE(retired_at, updated_at) < $2`,
-    [now, cutoff],
-  );
-
-  const tombstoned = result.changes;
   const orphansDeleted = await sweepOrphanProjectionEmbeddings(env.DB);
-  if (tombstoned > 0 || orphansDeleted > 0) {
+  const noiseDeleted = await purgeRemoteMemoryNoiseProjections(env.DB, {
+    batchSize: 1000,
+    maxBatches: 2,
+  }).catch((err) => {
+    logger.warn({ err }, 'memory-pruning: bounded noise cleanup continuation failed');
+    return 0;
+  });
+  const embeddingsBackfilled = await backfillEmbeddings(env.DB, {
+    batchSize: 500,
+    maxBatches: 4,
+    maxEmbedPerRun: 200,
+  }).catch((err) => {
+    logger.warn({ err }, 'memory-pruning: bounded embedding backfill continuation failed');
+    return 0;
+  });
+
+  if (tombstoned > 0 || orphansDeleted > 0 || noiseDeleted > 0 || embeddingsBackfilled > 0) {
     logger.info(
-      { tombstoned, orphansDeleted },
-      'memory-pruning: converted expired retired projections to tombstones and swept orphan embeddings',
+      { tombstoned, orphansDeleted, noiseDeleted, embeddingsBackfilled },
+      'memory-pruning: maintenance tick completed',
     );
+  }
+}
+
+export async function memoryPruningCron(env: Env): Promise<void> {
+  if (pruningInFlight) return;
+  pruningInFlight = true;
+  try {
+    if (typeof env.DB.withConnection === 'function') {
+      await env.DB.withConnection(async (conn) => {
+        const lock = await conn.queryOne<{ acquired: boolean }>(
+          'SELECT pg_try_advisory_lock($1::bigint) AS acquired',
+          [MEMORY_PRUNING_ADVISORY_LOCK_KEY],
+        );
+        if (!lock?.acquired) return;
+        try {
+          await runMemoryPruningBody({ ...env, DB: conn });
+        } finally {
+          await conn.execute('SELECT pg_advisory_unlock($1::bigint)', [MEMORY_PRUNING_ADVISORY_LOCK_KEY]).catch(() => {});
+        }
+      });
+      return;
+    }
+    await runMemoryPruningBody(env);
+  } finally {
+    pruningInFlight = false;
   }
 }
