@@ -965,7 +965,6 @@ function ensureDb(): DatabaseSyncInstance {
       now: Date.now(),
       pollutedScanLimit: 256,
       dirtyReferenceScanLimit: 256,
-      releaseClaimedOnOpen: true,
     });
     materializationRepairRanForPath = dbPath;
   }
@@ -1889,7 +1888,9 @@ export interface MaterializationRepairOptions {
   dirtyReferenceScanLimit?: number;
   /** Live claim owner that must never be reset as stale during repair. */
   activeClaimOwner?: string;
-  /** Reset owner-stamped running jobs back to `pending` when a DB is freshly opened on startup. */
+  /** Live daemon instance prefixes (`<pid>:<uuid>`) whose claims must never be reset. */
+  activeClaimOwnerPrefixes?: readonly string[];
+  /** Reset owner-stamped running jobs not matching active prefixes back to `pending` (daemon startup only). */
   releaseClaimedOnOpen?: boolean;
 }
 
@@ -1951,54 +1952,39 @@ function repairMaterializationStateForDb(
 
   let releasedOrphanedClaimed = 0;
   if (options.releaseClaimedOnOpen) {
-    const releaseOrphansResult = options.activeClaimOwner
-      ? database.prepare(`
-          UPDATE context_jobs
-          SET status = 'pending',
-              updated_at = ?,
-              error = NULL,
-              claim_owner = NULL
-          WHERE status = 'running'
-            AND job_type IN ('materialize_session', 'materialize_project')
-            AND claim_owner IS NOT NULL
-            AND claim_owner <> ?
-        `).run(now, options.activeClaimOwner) as { changes?: number }
-      : database.prepare(`
-          UPDATE context_jobs
-          SET status = 'pending',
-              updated_at = ?,
-              error = NULL,
-              claim_owner = NULL
-          WHERE status = 'running'
-            AND job_type IN ('materialize_session', 'materialize_project')
-            AND claim_owner IS NOT NULL
-        `).run(now) as { changes?: number };
-    releasedOrphanedClaimed = releaseOrphansResult.changes ?? 0;
+    releasedOrphanedClaimed = releaseOrphanedRunningContextJobsForDb(
+      database,
+      options.activeClaimOwnerPrefixes,
+      now,
+      options.activeClaimOwner,
+    );
   }
 
   const staleCutoff = now - staleRunningMs;
-  const staleRunningResult = options.activeClaimOwner
-    ? database.prepare(`
-        UPDATE context_jobs
-        SET status = 'materialization_failed',
-            updated_at = ?,
-            claim_owner = NULL,
-            error = COALESCE(error, 'stale running materialization job reset on daemon startup/repair')
-        WHERE status = 'running'
-          AND job_type IN ('materialize_session', 'materialize_project')
-          AND updated_at < ?
-          AND (claim_owner IS NULL OR claim_owner <> ?)
-      `).run(now, staleCutoff, options.activeClaimOwner) as { changes?: number }
-    : database.prepare(`
-        UPDATE context_jobs
-        SET status = 'materialization_failed',
-            updated_at = ?,
-            claim_owner = NULL,
-            error = COALESCE(error, 'stale running materialization job reset on daemon startup/repair')
-        WHERE status = 'running'
-          AND job_type IN ('materialize_session', 'materialize_project')
-          AND updated_at < ?
-      `).run(now, staleCutoff) as { changes?: number };
+  const activePrefixes = normalizeActiveClaimPrefixes(options.activeClaimOwnerPrefixes);
+  const staleConditions: string[] = [
+    "status = 'running'",
+    "job_type IN ('materialize_session', 'materialize_project')",
+    'updated_at < ?',
+  ];
+  const staleParams: Array<string | number> = [now, staleCutoff];
+  if (options.activeClaimOwner) {
+    staleConditions.push('(claim_owner IS NULL OR claim_owner <> ?)');
+    staleParams.push(options.activeClaimOwner);
+  }
+  for (const prefix of activePrefixes) {
+    const stem = `${prefix}:`;
+    staleConditions.push('(claim_owner IS NULL OR substr(claim_owner, 1, length(?)) <> ?)');
+    staleParams.push(stem, stem);
+  }
+  const staleRunningResult = database.prepare(`
+    UPDATE context_jobs
+    SET status = 'materialization_failed',
+        updated_at = ?,
+        claim_owner = NULL,
+        error = COALESCE(error, 'stale running materialization job reset on daemon startup/repair')
+    WHERE ${staleConditions.join('\n      AND ')}
+  `).run(...staleParams) as { changes?: number };
 
   const dirtyRows = database.prepare(`
     SELECT d.target_key, d.pending_job_id, j.status
@@ -4105,6 +4091,59 @@ export function releaseClaimedContextJob(jobId: string, now = Date.now(), expect
         WHERE id = ? AND status = 'running'
       `).run(now, jobId) as { changes?: number };
   return (result.changes ?? 0) === 1;
+}
+
+function normalizeActiveClaimPrefixes(prefixes?: readonly string[]): string[] {
+  if (!prefixes || prefixes.length === 0) return [];
+  return Array.from(new Set(prefixes.map((p) => p.trim()).filter((p) => p.length > 0)));
+}
+
+function releaseOrphanedRunningContextJobsForDb(
+  database: DatabaseSyncInstance,
+  activeInstancePrefixes?: readonly string[],
+  now = Date.now(),
+  activeClaimOwner?: string,
+): number {
+  const activePrefixes = normalizeActiveClaimPrefixes(activeInstancePrefixes);
+  const conditions: string[] = [
+    "status = 'running'",
+    "job_type IN ('materialize_session', 'materialize_project')",
+    'claim_owner IS NOT NULL',
+  ];
+  const params: Array<string | number> = [now];
+  if (activeClaimOwner) {
+    conditions.push('claim_owner <> ?');
+    params.push(activeClaimOwner);
+  }
+  for (const prefix of activePrefixes) {
+    const stem = `${prefix}:`;
+    conditions.push('substr(claim_owner, 1, length(?)) <> ?');
+    params.push(stem, stem);
+  }
+  const result = database.prepare(`
+    UPDATE context_jobs
+    SET status = 'pending',
+        updated_at = ?,
+        error = NULL,
+        claim_owner = NULL
+    WHERE ${conditions.join('\n      AND ')}
+  `).run(...params) as { changes?: number };
+  return result.changes ?? 0;
+}
+
+/**
+ * Release owner-stamped `running` materialization jobs belonging to DEAD daemon
+ * instances back to `pending` so a fast restart recovers immediately without
+ * stealing active claims owned by the current daemon instance (including across
+ * worker respawns). Call strictly at daemon startup or from explicit recovery.
+ */
+export function releaseOrphanedRunningContextJobs(
+  activeInstancePrefixes?: readonly string[],
+  now = Date.now(),
+): number {
+  clearPanelReadCache();
+  const database = ensureDb();
+  return releaseOrphanedRunningContextJobsForDb(database, activeInstancePrefixes, now);
 }
 
 /**

@@ -119,6 +119,8 @@ export interface MaterializationCoordinatorOptions {
   memoryConfig?: MemoryConfig;
   /** Per-target/project resolver; preferred for multi-project daemons. */
   memoryConfigResolver?: MemoryConfigResolver;
+  /** Optional daemon instance ID prefix used for job claim ownership across worker respawns. */
+  instanceId?: string;
   /** Override the SDK compressor (for testing or environments without SDK access). */
   compressor?: (input: import('./summary-compressor.js').CompressionInput) => Promise<import('./summary-compressor.js').CompressionResult>;
   /** Override archive writes for failure-injection tests. */
@@ -194,6 +196,7 @@ const DEFAULT_THRESHOLDS: MaterializationThresholds = {
  */
 const MAX_SDK_RETRY_ATTEMPTS = 3;
 const MAX_SKILL_REVIEW_EVIDENCE_TARGETS = 256;
+export const DEFAULT_MATERIALIZATION_INSTANCE_ID = `${process.pid}:${randomUUID()}`;
 
 export class MaterializationCoordinator {
   readonly thresholds: MaterializationThresholds;
@@ -213,7 +216,7 @@ export class MaterializationCoordinator {
   private readonly _resolveUsageContext?: MaterializationCoordinatorOptions['resolveUsageContext'];
   private readonly _sourceServerId?: string;
   private readonly _bucketWindowMs: number;
-  private readonly _coordinatorId = `${process.pid}:${randomUUID()}`;
+  private readonly _instanceId: string;
   private readonly skillReviewEvidenceByTarget = new Map<string, SkillReviewTriggerEvidence>();
   private readonly pausedClaimedJobs = new Map<string, string>();
 
@@ -239,6 +242,7 @@ export class MaterializationCoordinator {
     this._selfLearningEnabled = options?.selfLearningEnabled;
     this._resolveUsageContext = options?.resolveUsageContext;
     this._sourceServerId = options?.sourceServerId;
+    this._instanceId = options?.instanceId?.trim() || DEFAULT_MATERIALIZATION_INSTANCE_ID;
     this._bucketWindowMs = Math.max(1, Math.floor(options?.bucketWindowMs ?? RECENT_SUMMARY_BUCKET_WINDOW_MS));
     this.resolveMemoryConfig = options?.memoryConfigResolver ?? createMemoryConfigResolver({
       fixedConfig: options?.memoryConfig,
@@ -441,7 +445,7 @@ export class MaterializationCoordinator {
       'enqueueContextJob', [target, jobType, trigger, now],
     );
     if (!isMemoryDaemonEnabled() || isCancelled?.()) return { replicationQueued: false, disabled: true };
-    const claimOwner = `${this._coordinatorId}:${randomUUID()}`;
+    const claimOwner = `${this._instanceId}:${randomUUID()}`;
     const claimed = await client.run<boolean>('claimContextJob', [job.id, now, claimOwner]);
     if (!claimed) {
       // Another overlapping poll pass already owns this exact job. Returning

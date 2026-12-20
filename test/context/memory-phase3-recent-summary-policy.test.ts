@@ -31,6 +31,7 @@ import {
   ensureContextNamespace,
   estimateStagedTokenUpperBound,
   getProcessedProjectionById,
+  getContextMeta,
   getReplicationState,
   getSummaryBucket,
   listContextEvents,
@@ -40,6 +41,7 @@ import {
   listProcessedProjections,
   pruneLocalMemory,
   pruneStaleLocalRecentSummaries,
+  releaseOrphanedRunningContextJobs,
   repairMaterializationState,
   resetContextStoreForTests,
   setReplicationState,
@@ -882,11 +884,13 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
     expect(protectedRepair.staleRunningReset).toBe(0);
     dbCheck.close();
 
-    // Simulate full DB close + reopen (daemon restart) with a brand-new coordinator.
+    // Simulate full daemon restart: DB close + reopen + startup orphan release with new instanceId.
     resetContextStoreClientForTests();
     resetContextStoreForTests();
+    expect(releaseOrphanedRunningContextJobs(['inst-r2p1-restarted'], now + 5_000)).toBe(1);
     const restarted = new MaterializationCoordinator({
       sourceServerId: 'srv-r2-p1',
+      instanceId: 'inst-r2p1-restarted',
       compressor: makeOkCompressor('## Done\nrecovered on fast restart'),
     });
 
@@ -1143,5 +1147,231 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
       { namespace, projection: { ...p1, class: 'recent_summary' }, supersedeTargetId: p3.id },
     );
     expect(supOk).toEqual({ acceptedIds: [p1.id], retiredIds: [p3.id] });
+  });
+
+  it('R3-P0-1: preserves active multi-target claims across worker DB reopen and releases only dead-instance claims on daemon startup', async () => {
+    const t0 = Date.now();
+    const tA: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_wrespawn_a' };
+    const tB: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_wrespawn_b' };
+    let callsA = 0;
+    let callsB = 0;
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const gateA = new Promise<void>((r) => { releaseA = r; });
+    const gateB = new Promise<void>((r) => { releaseB = r; });
+    let startedA!: () => void;
+    let startedB!: () => void;
+    const startedAPromise = new Promise<void>((r) => { startedA = r; });
+    const startedBPromise = new Promise<void>((r) => { startedB = r; });
+
+    const coord = new MaterializationCoordinator({
+      sourceServerId: 'srv-r3-p1',
+      instanceId: 'inst-live',
+      compressor: async (input) => {
+        if (input.watchdogSessionName === tA.sessionName) {
+          callsA += 1;
+          startedA();
+          await gateA;
+        } else {
+          callsB += 1;
+          startedB();
+          await gateB;
+        }
+        return {
+          summary: `## Done\n${input.watchdogSessionName}`,
+          model: 'm',
+          backend: 'b',
+          usedBackup: false,
+          fromSdk: true,
+          inputTokens: 10,
+          outputTokens: 10,
+          targetTokens: 50,
+          durationMs: 1,
+        };
+      },
+    });
+    await coord.ingestEvent({ id: 'evt-r3p1-a', target: tA, eventType: 'assistant.text', content: 'a', createdAt: t0 });
+    await coord.ingestEvent({ id: 'evt-r3p1-b', target: tB, eventType: 'assistant.text', content: 'b', createdAt: t0 });
+    const runA = coord.materializeTarget(tA, 'manual', t0);
+    const runB = coord.materializeTarget(tB, 'manual', t0);
+    await Promise.all([startedAPromise, startedBPromise]);
+
+    // Simulate worker respawn inside SAME daemon process: DB closes & reopens via getContextMeta.
+    resetContextStoreClientForTests();
+    resetContextStoreForTests();
+    expect(getContextMeta('__context_store_worker_warmup__')).toBeUndefined();
+
+    // Same coordinator MUST NOT re-claim or double-compress either active target.
+    const dupA = await coord.materializeTarget(tA, 'manual', t0 + 100);
+    const dupB = await coord.materializeTarget(tB, 'manual', t0 + 100);
+    expect(dupA.summaryProjection).toBeUndefined();
+    expect(dupB.summaryProjection).toBeUndefined();
+    expect(callsA).toBe(1);
+    expect(callsB).toBe(1);
+
+    // Explicit repair with activeClaimOwnerPrefixes MUST protect both live instance claims.
+    expect(repairMaterializationState({ now: t0 + 15 * 60_000, staleRunningMs: 10 * 60_000, activeClaimOwnerPrefixes: ['inst-live'] }).staleRunningReset).toBe(0);
+
+    // Letting live runs finish commits cleanly exactly once each.
+    releaseA();
+    releaseB();
+    const [resA, resB] = await Promise.all([runA, runB]);
+    expect(resA.summaryProjection).toBeDefined();
+    expect(resB.summaryProjection).toBeDefined();
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tA.sessionName })).toHaveLength(1);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tB.sessionName })).toHaveLength(1);
+
+    // Now verify dead-instance release: claim with dead-inst, keep live-inst protected.
+    const tDead: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_dead' };
+    const tCur: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_cur' };
+    const jDead = enqueueContextJob(tDead, 'materialize_session', 'manual', t0 + 200);
+    const jCur = enqueueContextJob(tCur, 'materialize_session', 'manual', t0 + 200);
+    expect(claimContextJob(jDead.id, t0 + 200, 'inst-dead:att1')).toBe(true);
+    expect(claimContextJob(jCur.id, t0 + 200, 'inst-next:att1')).toBe(true);
+    expect(releaseOrphanedRunningContextJobs(['inst-next'], t0 + 250)).toBe(1);
+    expect(claimContextJob(jDead.id, t0 + 260, 'inst-next:att2')).toBe(true);
+    expect(claimContextJob(jCur.id, t0 + 260, 'inst-other:att1')).toBe(false);
+  });
+
+  it('R3-P0-2: does not poison reopened same-name sessions after close timeout', async () => {
+    const t0 = 1_700_000_000_000;
+    let releaseBootstrap!: () => void;
+    let blockFirst = true;
+    let currentSession: SessionRecord = {
+      name: 'deck_cd_reopen',
+      projectName: 'cd',
+      role: 'brain',
+      agentType: 'claude-code',
+      runtimeType: 'transport',
+      projectDir: '/tmp/cd',
+      state: 'idle',
+      restarts: 0,
+      createdAt: t0,
+      updatedAt: t0,
+    };
+    const ingestion = new LiveContextIngestion({
+      sessionLookup: (name) => (name === currentSession.name ? currentSession : undefined),
+      resolveBootstrap: async () => {
+        if (blockFirst) {
+          blockFirst = false;
+          await new Promise<void>((r) => { releaseBootstrap = r; });
+        }
+        return { namespace, diagnostics: [] };
+      },
+      sourceServerId: 'srv-r3-p2',
+      compressor: makeOkCompressor('## Done\nclosing event'),
+    });
+
+    const lateEvent = ingestion.handleTimelineEvent({
+      sessionId: currentSession.name,
+      eventId: 'evt-old-closing',
+      type: 'assistant.text',
+      ts: t0 + 10,
+      seq: 1,
+      epoch: 1,
+      payload: { text: 'old closing message' },
+    });
+    // Close times out at 20ms while old bootstrap is still blocked.
+    expect(await ingestion.flushSessionTargetForClose(currentSession.name, t0 + 20, 20)).toBe(false);
+    releaseBootstrap();
+    await lateEvent;
+
+    // Delayed closing event landed and MUST carry force-flush marker; flushDueTargets recovers it & clears marker.
+    expect(listPendingForceFlushTargets()).toContain(serializeContextTarget({ namespace, kind: 'session', sessionName: currentSession.name }));
+    await ingestion.flushDueTargets(t0 + 2_000);
+    expect(listPendingForceFlushTargets()).toEqual([]);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: currentSession.name })).toHaveLength(1);
+
+    // Reopen brand-new session with SAME name (new createdAt/updatedAt) and send a short ordinary message.
+    currentSession = {
+      ...currentSession,
+      createdAt: t0 + 2_500,
+      updatedAt: t0 + 2_500,
+    };
+    await ingestion.handleTimelineEvent({
+      sessionId: currentSession.name,
+      eventId: 'evt-new-reopened',
+      type: 'assistant.text',
+      ts: t0 + 3_000,
+      seq: 1,
+      epoch: 2,
+      payload: { text: 'new ordinary message' },
+    });
+    expect(listPendingForceFlushTargets()).toEqual([]);
+    expect(await ingestion.coordinator.scheduleDueTargets(t0 + 4_000)).toEqual([]);
+  });
+
+  it('R3-P0-3: bounds in-flight retry execution by shutdown deadline while preserving already-staged targets for restart recovery', async () => {
+    const t0 = 1_700_000_000_000;
+    const tStaged: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_r3_staged' };
+    const retrySession: SessionRecord = {
+      name: 'deck_cd_r3_slow_retry',
+      projectName: 'cd',
+      role: 'w1',
+      agentType: 'claude-code',
+      runtimeType: 'transport',
+      projectDir: '/tmp/cd',
+      state: 'idle',
+      restarts: 0,
+      createdAt: t0,
+      updatedAt: t0,
+    };
+    let bootstrapAttempt = 0;
+    let releaseSlowRetry!: () => void;
+    const slowRetryPromise = new Promise<void>((r) => { releaseSlowRetry = r; });
+    const ingestion = new LiveContextIngestion({
+      sessionLookup: (name) => (name === retrySession.name ? retrySession : undefined),
+      resolveBootstrap: async () => {
+        bootstrapAttempt += 1;
+        if (bootstrapAttempt === 1) {
+          throw Object.assign(new Error('transient'), { code: 'context_store_unavailable' });
+        }
+        await slowRetryPromise;
+        return { namespace, diagnostics: [] };
+      },
+      sourceServerId: 'srv-r3-p3',
+      compressor: makeOkCompressor('## Done\nrecovered once'),
+    });
+
+    // Already-staged single-event target in SQLite.
+    await ingestion.coordinator.ingestEvent({ id: 'evt-r3p3-staged', target: tStaged, eventType: 'assistant.text', content: 'already staged', createdAt: t0 });
+    // Queue retry-buffered event whose second bootstrap will stall 250ms.
+    await ingestion.handleTimelineEvent({
+      sessionId: retrySession.name,
+      eventId: 'evt-r3p3-retry',
+      type: 'assistant.text',
+      ts: t0 + 10,
+      seq: 1,
+      epoch: 1,
+      payload: { text: 'slow retry reply' },
+    });
+
+    const start = Date.now();
+    const flushed = await ingestion.flushDirtyTargetsForShutdown(t0 + 20, 40);
+    const elapsedMs = Date.now() - start;
+    expect(flushed).toBe(0);
+    expect(elapsedMs).toBeLessThan(180);
+    // Already-staged target MUST be durably marked even though retry timed out.
+    expect(listPendingForceFlushTargets()).toContain(serializeContextTarget(tStaged));
+
+    // Late-completing slow retry lands and marks itself idempotently before simulated restart.
+    setTimeout(releaseSlowRetry, 10);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Simulated daemon restart recovers both targets exactly once.
+    resetContextStoreClientForTests();
+    resetContextStoreForTests();
+    releaseOrphanedRunningContextJobs(['inst-r3p3-restarted'], t0 + 5_000);
+    const restarted = new LiveContextIngestion({
+      sessionLookup: () => undefined,
+      resolveBootstrap: async () => ({ namespace, diagnostics: [] }),
+      sourceServerId: 'srv-r3-p3',
+      instanceId: 'inst-r3p3-restarted',
+      compressor: makeOkCompressor('## Done\nrecovered cleanly'),
+    });
+    await restarted.flushDueTargets(t0 + 5_000);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: tStaged.sessionName })).toHaveLength(1);
+    expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: retrySession.name })).toHaveLength(1);
+    expect(listPendingForceFlushTargets()).toEqual([]);
   });
 });

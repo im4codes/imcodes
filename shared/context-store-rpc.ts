@@ -96,6 +96,7 @@ export const CONTEXT_STORE_L1_OPS = [
   'enqueueContextJob',
   'claimContextJob',
   'releaseClaimedContextJob',
+  'releaseOrphanedRunningContextJobs',
   'updateContextJob',
   'deleteStagedEventsByIds',
   'deleteTentativeProjections',

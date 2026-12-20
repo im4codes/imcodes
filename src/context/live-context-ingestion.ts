@@ -108,8 +108,13 @@ type BootstrapCacheEntry = {
   value: TransportContextBootstrap;
 };
 
+interface ActionClosingRef {
+  closing: boolean;
+}
+
 interface BufferedTimelineEvent {
   action: RetryableTimelineAction;
+  closingRef: ActionClosingRef;
   firstEnqueuedAt: number;
   nextAttemptAt: number;
   backoffMs: number;
@@ -144,7 +149,7 @@ export class LiveContextIngestion {
   private readonly bootstrapCache = new Map<string, BootstrapCacheEntry>();
   private readonly retryBuffer = new Map<string, BufferedTimelineEvent[]>();
   private readonly retryDrainTimers = new Map<string, NodeJS.Timeout>();
-  private readonly deferredShutdownSessions = new Set<string>();
+  private readonly inFlightSessionActions = new Map<string, Set<ActionClosingRef>>();
   private shutdownStarted = false;
   private disposed = false;
   private readonly unsubscribeCacheInvalidation: () => void;
@@ -191,37 +196,52 @@ export class LiveContextIngestion {
 
   handleTimelineEvent(event: TimelineEvent): Promise<void> {
     if (!isMemoryDaemonEnabled() || this.shutdownStarted || this.disposed) return Promise.resolve();
+    const closingRef: ActionClosingRef = { closing: false };
+    let refs = this.inFlightSessionActions.get(event.sessionId);
+    if (!refs) {
+      refs = new Set();
+      this.inFlightSessionActions.set(event.sessionId, refs);
+    }
+    refs.add(closingRef);
     return this.enqueueSessionWork(event.sessionId, async () => {
-      if (!isMemoryDaemonEnabled() || this.disposed) return;
-      let action: PreparedTimelineAction;
       try {
-        action = await this.prepareTimelineAction(event);
-      } catch (error) {
+        if (!isMemoryDaemonEnabled() || this.disposed) return;
+        let action: PreparedTimelineAction;
+        try {
+          action = await this.prepareTimelineAction(event);
+        } catch (error) {
+          if (!isMemoryDaemonEnabled()) return;
+          this.enqueuePrepareRetryableEvent(event, error, { scheduleMarkdownIngest: true }, closingRef);
+          return;
+        }
+
+        if (action.kind === 'noop' || !isMemoryDaemonEnabled()) return;
+        if (action.kind === 'toolEvidence') {
+          await this.executeTimelineAction(action, closingRef);
+          return;
+        }
+
+        const preFlush = await this.flushRetryBuffer(event.sessionId);
         if (!isMemoryDaemonEnabled()) return;
-        this.enqueuePrepareRetryableEvent(event, error, { scheduleMarkdownIngest: true });
-        return;
+        if (preFlush.status === 'blocked') {
+          this.enqueueRetryableAction(action, preFlush.error, closingRef);
+          return;
+        }
+        try {
+          await this.executeTimelineAction(action, closingRef);
+        } catch (error) {
+          this.enqueueRetryableAction(action, error, closingRef);
+          return;
+        }
+        if (!isMemoryDaemonEnabled()) return;
+        await this.flushRetryBuffer(event.sessionId);
+      } finally {
+        const currentRefs = this.inFlightSessionActions.get(event.sessionId);
+        if (currentRefs) {
+          currentRefs.delete(closingRef);
+          if (currentRefs.size === 0) this.inFlightSessionActions.delete(event.sessionId);
+        }
       }
-
-      if (action.kind === 'noop' || !isMemoryDaemonEnabled()) return;
-      if (action.kind === 'toolEvidence') {
-        await this.executeTimelineAction(action);
-        return;
-      }
-
-      const preFlush = await this.flushRetryBuffer(event.sessionId);
-      if (!isMemoryDaemonEnabled()) return;
-      if (preFlush.status === 'blocked') {
-        this.enqueueRetryableAction(action, preFlush.error);
-        return;
-      }
-      try {
-        await this.executeTimelineAction(action);
-      } catch (error) {
-        this.enqueueRetryableAction(action, error);
-        return;
-      }
-      if (!isMemoryDaemonEnabled()) return;
-      await this.flushRetryBuffer(event.sessionId);
     });
   }
 
@@ -240,7 +260,7 @@ export class LiveContextIngestion {
     }
     this.retryBuffer.clear();
     this.sessionWork.clear();
-    this.deferredShutdownSessions.clear();
+    this.inFlightSessionActions.clear();
   }
 
   async flushDueTargets(now = Date.now()): Promise<void> {
@@ -315,128 +335,171 @@ export class LiveContextIngestion {
     }
   }
 
-  private async markExistingDirtyTargetsForSession(sessionName: string): Promise<void> {
-    const alreadyDirty = (await this.coordinator.listDirtyTargets().catch(() => []))
-      .filter((entry) => entry.target.kind === 'session' && entry.target.sessionName === sessionName)
-      .map((entry) => serializeContextTarget(entry.target));
-    if (alreadyDirty.length > 0) {
-      await getContextStoreClient().run('addPendingForceFlushTargets', [alreadyDirty]).catch(() => {});
+  private markSessionActionsClosing(sessionName?: string): void {
+    if (sessionName !== undefined) {
+      const refs = this.inFlightSessionActions.get(sessionName);
+      if (refs) {
+        for (const ref of refs) ref.closing = true;
+      }
+      const queue = this.retryBuffer.get(sessionName);
+      if (queue) {
+        for (const entry of queue) entry.closingRef.closing = true;
+      }
+      return;
     }
+    for (const refs of this.inFlightSessionActions.values()) {
+      for (const ref of refs) ref.closing = true;
+    }
+    for (const queue of this.retryBuffer.values()) {
+      for (const entry of queue) entry.closingRef.closing = true;
+    }
+  }
+
+  private async markExistingDirtyTargetsBounded(
+    deadline: number,
+    options?: { sessionName?: string; allowZeroBudgetMark?: boolean },
+  ): Promise<{ timedOut: boolean; dirtyTargets: Awaited<ReturnType<MaterializationCoordinator['listDirtyTargets']>> }> {
+    const remaining = deadline - Date.now();
+    const bypassRace = options?.allowZeroBudgetMark === true;
+    if (!bypassRace && remaining <= 0) {
+      return { timedOut: true, dirtyTargets: [] };
+    }
+    const listPromise = this.coordinator.listDirtyTargets().catch(() => []);
+    const listOutcome = bypassRace
+      ? { kind: 'done' as const, value: await listPromise }
+      : await this.raceWithDeadline(listPromise, deadline);
+    if (listOutcome.kind === 'timeout') {
+      return { timedOut: true, dirtyTargets: [] };
+    }
+    const matched = options?.sessionName
+      ? listOutcome.value.filter((entry) => entry.target.kind === 'session' && entry.target.sessionName === options.sessionName)
+      : listOutcome.value;
+    if (matched.length > 0) {
+      const keys = matched.map((entry) => serializeContextTarget(entry.target));
+      const markPromise = getContextStoreClient().run('addPendingForceFlushTargets', [keys]).catch(() => {});
+      if (bypassRace) {
+        await markPromise;
+      } else {
+        const markOutcome = await this.raceWithDeadline(markPromise, deadline);
+        if (markOutcome.kind === 'timeout') {
+          return { timedOut: true, dirtyTargets: matched };
+        }
+      }
+    }
+    return { timedOut: false, dirtyTargets: matched };
   }
 
   /**
    * Flush a single closing/archiving session target immediately, bypassing the
    * per-turn idle event/token floor and cooldown so short sessions preserve
    * their final summary. Drains queued sessionWork and retry buffers first
-   * under one unified deadline, and persists the target key into
-   * `pending_force_flush_targets_json` so any timeout/in-flight claim recovers
-   * automatically. Never starts `materializeTarget` when remaining budget <= 0.
+   * under one unified deadline, and binds deferred force-flush marking to the
+   * closing actions (never permanently poisoning future same-name sessions).
    */
   async flushSessionTargetForClose(sessionName: string, now = Date.now(), budgetMs = 3_000): Promise<boolean> {
     if (!isMemoryDaemonEnabled() || this.disposed) return false;
-    const deadline = Date.now() + Math.max(0, budgetMs);
+    const clampedBudgetMs = Math.max(0, budgetMs);
+    const deadline = Date.now() + clampedBudgetMs;
     const session = this.sessionLookup(sessionName);
     if (!session) return false;
-    this.deferredShutdownSessions.add(sessionName);
-    let fullyDrained = false;
-    try {
-      const pendingWork = this.sessionWork.get(sessionName);
-      if (pendingWork) {
-        const workOutcome = await this.raceWithDeadline(pendingWork.catch(() => {}), deadline);
-        if (workOutcome.kind === 'timeout') {
-          await this.markExistingDirtyTargetsForSession(session.name);
-          return false;
-        }
-      }
-      const retryTimer = this.retryDrainTimers.get(sessionName);
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        this.retryDrainTimers.delete(sessionName);
-      }
-      if (this.retryBuffer.has(sessionName)) {
-        if (deadline - Date.now() <= 0) {
-          await this.markExistingDirtyTargetsForSession(session.name);
-          return false;
-        }
-        await this.flushRetryBuffer(sessionName, { forceDue: true, deadline }).catch(() => {});
-        if (this.retryBuffer.has(sessionName)) {
-          await this.markExistingDirtyTargetsForSession(session.name);
-          return false;
-        }
-      }
-      fullyDrained = true;
-      if (deadline - Date.now() <= 0) {
-        await this.markExistingDirtyTargetsForSession(session.name);
-        return false;
-      }
-      const bootstrapPromise = this.getBootstrap(session, { scheduleMarkdownIngest: false });
-      const bootstrapOutcome = await this.raceWithDeadline(bootstrapPromise, deadline);
-      if (bootstrapOutcome.kind === 'timeout') {
-        await this.markExistingDirtyTargetsForSession(session.name);
-        void bootstrapPromise
-          .then(async (bootstrap) => {
-            if (this.disposed || !isMemoryDaemonEnabled()) return;
-            const lateTarget = toSessionTarget(session.name, bootstrap);
-            if (await this.hasDirtyTarget(lateTarget)) {
-              await getContextStoreClient().run('addPendingForceFlushTargets', [[serializeContextTarget(lateTarget)]]).catch(() => {});
-            }
-          })
-          .catch(() => {});
-        return false;
-      }
-      const target = toSessionTarget(session.name, bootstrapOutcome.value);
-      if (!await this.hasDirtyTarget(target)) return false;
-      const targetKey = serializeContextTarget(target);
-      await getContextStoreClient().run('addPendingForceFlushTargets', [[targetKey]]).catch(() => {});
+    const closingSessionCreatedAt = session.createdAt;
+    this.markSessionActionsClosing(sessionName);
+
+    // Snapshot & mark already-dirty targets up front so timeouts still recover them.
+    const initialMark = await this.markExistingDirtyTargetsBounded(deadline, {
+      sessionName: session.name,
+      allowZeroBudgetMark: clampedBudgetMs === 0,
+    });
+    if (clampedBudgetMs === 0 || initialMark.timedOut) return false;
+
+    const pendingWork = this.sessionWork.get(sessionName);
+    if (pendingWork) {
+      const workOutcome = await this.raceWithDeadline(pendingWork.catch(() => {}), deadline);
+      if (workOutcome.kind === 'timeout') return false;
+    }
+    const retryTimer = this.retryDrainTimers.get(sessionName);
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      this.retryDrainTimers.delete(sessionName);
+    }
+    if (this.retryBuffer.has(sessionName)) {
       if (deadline - Date.now() <= 0) return false;
-      const outcome = await this.runBoundedMaterialize(target, now, deadline);
-      return outcome.kind === 'done' ? outcome.summaryWritten : false;
-    } finally {
-      if (fullyDrained && !this.shutdownStarted && !this.retryBuffer.has(sessionName)) {
-        this.deferredShutdownSessions.delete(sessionName);
+      const retryResult = await this.flushRetryBuffer(sessionName, { forceDue: true, deadline }).catch(() => ({ status: 'blocked' as const }));
+      if (retryResult.status === 'blocked' || this.retryBuffer.has(sessionName) || deadline - Date.now() <= 0) {
+        return false;
       }
     }
+    if (deadline - Date.now() <= 0) return false;
+    const bootstrapPromise = this.getBootstrap(session, { scheduleMarkdownIngest: false });
+    const bootstrapOutcome = await this.raceWithDeadline(bootstrapPromise, deadline);
+    if (bootstrapOutcome.kind === 'timeout') {
+      void bootstrapPromise
+        .then(async (bootstrap) => {
+          if (this.disposed || !isMemoryDaemonEnabled()) return;
+          const liveSession = this.sessionLookup(session.name);
+          if (liveSession && liveSession.createdAt !== closingSessionCreatedAt) return;
+          const lateTarget = toSessionTarget(session.name, bootstrap);
+          if (await this.hasDirtyTarget(lateTarget)) {
+            await getContextStoreClient().run('addPendingForceFlushTargets', [[serializeContextTarget(lateTarget)]]).catch(() => {});
+          }
+        })
+        .catch(() => {});
+      return false;
+    }
+    const target = toSessionTarget(session.name, bootstrapOutcome.value);
+    const dirtyOutcome = await this.raceWithDeadline(this.hasDirtyTarget(target), deadline);
+    if (dirtyOutcome.kind === 'timeout' || !dirtyOutcome.value) return false;
+    const targetKey = serializeContextTarget(target);
+    const markOutcome = await this.raceWithDeadline(
+      getContextStoreClient().run('addPendingForceFlushTargets', [[targetKey]]).catch(() => {}),
+      deadline,
+    );
+    if (markOutcome.kind === 'timeout' || deadline - Date.now() <= 0) return false;
+    const outcome = await this.runBoundedMaterialize(target, now, deadline);
+    return outcome.kind === 'done' ? outcome.summaryWritten : false;
   }
 
   /**
-   * Bounded shutdown flush: freezes new intake, drains in-flight `sessionWork`
-   * and `retryBuffer` under ONE unified deadline, durably persists all dirty
-   * target keys (even when budgetMs === 0), and only starts `materializeTarget`
-   * while remaining budget > 0. Any late-completing intake persists its own
-   * force-flush marker via `deferredShutdownSessions`.
+   * Bounded shutdown flush: freezes new intake, FIRST marks already-dirty
+   * target keys (so a slow retry/sessionWork never strands other short
+   * sessions), drains `sessionWork` and `retryBuffer` strictly inside the
+   * unified deadline (racing every retry action and store call), then refreshes
+   * dirty targets and materializes only while remaining budget > 0.
    */
   async flushDirtyTargetsForShutdown(now = Date.now(), budgetMs = 3_000): Promise<number> {
     if (!isMemoryDaemonEnabled() || this.disposed) return 0;
     this.shutdownStarted = true;
-    const deadline = Date.now() + Math.max(0, budgetMs);
+    const clampedBudgetMs = Math.max(0, budgetMs);
+    const deadline = Date.now() + clampedBudgetMs;
     for (const timer of this.retryDrainTimers.values()) clearTimeout(timer);
     this.retryDrainTimers.clear();
-    for (const sessionId of this.sessionWork.keys()) this.deferredShutdownSessions.add(sessionId);
-    for (const sessionId of this.retryBuffer.keys()) this.deferredShutdownSessions.add(sessionId);
+    this.markSessionActionsClosing();
 
-    const remainingBeforeDrain = deadline - Date.now();
-    if (remainingBeforeDrain > 0) {
-      const pendingWork = [...this.sessionWork.values()];
-      if (pendingWork.length > 0) {
-        await this.raceWithDeadline(Promise.allSettled(pendingWork), deadline);
-      }
-      for (const sessionId of [...this.retryBuffer.keys()]) {
-        if (!isMemoryDaemonEnabled() || deadline - Date.now() <= 0) break;
-        await this.flushRetryBuffer(sessionId, { forceDue: true, deadline }).catch(() => {});
-      }
-      for (const timer of this.retryDrainTimers.values()) clearTimeout(timer);
-      this.retryDrainTimers.clear();
+    // Mark already-dirty targets BEFORE waiting on any slow sessionWork/retry so
+    // an expiring retry never strands other already-staged short sessions.
+    const initialMark = await this.markExistingDirtyTargetsBounded(deadline, {
+      allowZeroBudgetMark: clampedBudgetMs === 0,
+    });
+    if (clampedBudgetMs === 0 || initialMark.timedOut) return 0;
+
+    const pendingWork = [...this.sessionWork.values()];
+    if (pendingWork.length > 0) {
+      const workOutcome = await this.raceWithDeadline(Promise.allSettled(pendingWork), deadline);
+      if (workOutcome.kind === 'timeout') return 0;
     }
+    for (const sessionId of [...this.retryBuffer.keys()]) {
+      if (!isMemoryDaemonEnabled() || deadline - Date.now() <= 0) return 0;
+      const retryResult = await this.flushRetryBuffer(sessionId, { forceDue: true, deadline }).catch(() => ({ status: 'blocked' as const }));
+      if (retryResult.status === 'blocked' && deadline - Date.now() <= 0) return 0;
+    }
+    for (const timer of this.retryDrainTimers.values()) clearTimeout(timer);
+    this.retryDrainTimers.clear();
 
-    const dirtyTargets = await this.coordinator.listDirtyTargets();
-    if (dirtyTargets.length === 0) return 0;
-    const client = getContextStoreClient();
-    await client.run(
-      'addPendingForceFlushTargets',
-      [dirtyTargets.map((entry) => serializeContextTarget(entry.target))],
-    ).catch(() => {});
+    if (deadline - Date.now() <= 0) return 0;
+    const refreshed = await this.markExistingDirtyTargetsBounded(deadline);
+    if (refreshed.timedOut || refreshed.dirtyTargets.length === 0) return 0;
     let flushed = 0;
-    for (const entry of dirtyTargets) {
+    for (const entry of refreshed.dirtyTargets) {
       if (!isMemoryDaemonEnabled() || deadline - Date.now() <= 0) break;
       const outcome = await this.runBoundedMaterialize(entry.target, now, deadline);
       if (outcome.kind === 'timeout') break;
@@ -552,14 +615,14 @@ export class LiveContextIngestion {
     };
   }
 
-  private async executeTimelineAction(action: PreparedTimelineAction): Promise<void> {
+  private async executeTimelineAction(action: PreparedTimelineAction, closingRef?: ActionClosingRef): Promise<void> {
     if (!isMemoryDaemonEnabled()) return;
     switch (action.kind) {
       case 'noop':
         return;
       case 'idle': {
         const { event, target } = action;
-        if (this.shutdownStarted || (target.sessionName && this.deferredShutdownSessions.has(target.sessionName))) return;
+        if (this.shutdownStarted || closingRef?.closing) return;
       const state = typeof event.payload.state === 'string' ? event.payload.state : '';
       if (state === 'idle'
         && isLiveContextMaterializationAdmissionOpen()
@@ -584,12 +647,12 @@ export class LiveContextIngestion {
           scheduleMarkdownIngest: action.scheduleMarkdownIngest,
         });
         if (preparedAction.kind === 'prepare' || !isMemoryDaemonEnabled()) return;
-        await this.executeTimelineAction(preparedAction);
+        await this.executeTimelineAction(preparedAction, closingRef);
         return;
       }
       case 'ingest': {
     const result = await this.processPreparedTimelineIngest(action.prepared);
-    if (this.shutdownStarted || (action.prepared.target.sessionName && this.deferredShutdownSessions.has(action.prepared.target.sessionName))) {
+    if (this.shutdownStarted || closingRef?.closing) {
       await getContextStoreClient().run('addPendingForceFlushTargets', [[serializeContextTarget(action.prepared.target)]]).catch(() => {});
       return;
     }
@@ -610,6 +673,7 @@ export class LiveContextIngestion {
     event: TimelineEvent,
     error: unknown,
     options: { scheduleMarkdownIngest: boolean },
+    closingRef?: ActionClosingRef,
   ): boolean {
     if (!isRetryableContextStoreBackgroundError(error)) {
       this.onError?.(error, event);
@@ -619,32 +683,34 @@ export class LiveContextIngestion {
       kind: 'prepare',
       event,
       scheduleMarkdownIngest: options.scheduleMarkdownIngest,
-    }, error);
+    }, error, closingRef);
   }
 
   private enqueueRetryableAction(
     action: RetryableTimelineAction,
     error: unknown,
+    closingRef?: ActionClosingRef,
   ): boolean {
     if (!isRetryableContextStoreBackgroundError(error)) {
       this.onError?.(error, timelineActionEvent(action));
       return false;
     }
-    return this.enqueueRetryableEntry(action, error);
+    return this.enqueueRetryableEntry(action, error, { closingRef });
   }
 
   private enqueuePreparedRetryableEvent(
     prepared: PreparedTimelineIngest,
     error: unknown,
     _attempts = 0,
+    closingRef?: ActionClosingRef,
   ): boolean {
-    return this.enqueueRetryableEntry({ kind: 'ingest', prepared }, error);
+    return this.enqueueRetryableEntry({ kind: 'ingest', prepared }, error, { closingRef });
   }
 
   private enqueueRetryableEntry(
     action: RetryableTimelineAction,
     error: unknown,
-    options: { firstEnqueuedAt?: number; nextAttemptAt?: number; backoffMs?: number } = {},
+    options: { firstEnqueuedAt?: number; nextAttemptAt?: number; backoffMs?: number; closingRef?: ActionClosingRef } = {},
   ): boolean {
     const event = timelineActionEvent(action);
     if (!isRetryableContextStoreBackgroundError(error)) {
@@ -662,6 +728,7 @@ export class LiveContextIngestion {
     const now = Date.now();
     queue.push({
       action,
+      closingRef: options.closingRef ?? { closing: false },
       firstEnqueuedAt: options.firstEnqueuedAt ?? now,
       nextAttemptAt: options.nextAttemptAt ?? now,
       backoffMs: options.backoffMs ?? INGEST_RETRY_BACKOFF_BASE_MS,
@@ -741,8 +808,54 @@ export class LiveContextIngestion {
         this.onError?.(entry.lastError, timelineActionEvent(entry.action));
         continue;
       }
+      if (options.deadline !== undefined) {
+        const actionPromise = this.executeTimelineAction(entry.action, entry.closingRef);
+        const outcome = await this.raceWithDeadline(
+          actionPromise.then(
+            () => ({ ok: true as const }),
+            (error: unknown) => ({ ok: false as const, error }),
+          ),
+          options.deadline,
+        );
+        if (outcome.kind === 'timeout') {
+          entry.closingRef.closing = true;
+          // Do not blindly re-run the still-in-flight action (avoids duplicates);
+          // if it later rejects with a retryable error while alive, re-queue it.
+          void actionPromise.catch((error: unknown) => {
+            if (!this.disposed && isRetryableContextStoreBackgroundError(error)) {
+              this.enqueueRetryableEntry(entry.action, error, {
+                firstEnqueuedAt: entry.firstEnqueuedAt,
+                backoffMs: Math.min(entry.backoffMs * 2, INGEST_RETRY_BACKOFF_MAX_MS),
+                closingRef: entry.closingRef,
+              });
+            }
+          });
+          if (queue.length > 0) this.retryBuffer.set(sessionId, queue);
+          else this.retryBuffer.delete(sessionId);
+          return { status: 'blocked', error: new Error('retry_flush_deadline_exceeded') };
+        }
+        if (!outcome.value.ok) {
+          const error = outcome.value.error;
+          if (isRetryableContextStoreBackgroundError(error)) {
+            const nextBackoffMs = Math.min(entry.backoffMs * 2, INGEST_RETRY_BACKOFF_MAX_MS);
+            const nextAttemptAt = Date.now() + entry.backoffMs;
+            incrementCounter('mem.ingest.buffer.transient_retry');
+            queue.unshift({
+              ...entry,
+              nextAttemptAt,
+              backoffMs: nextBackoffMs,
+              lastError: error,
+            });
+            this.retryBuffer.set(sessionId, queue);
+            this.scheduleRetryDrainForSession(sessionId, entry.backoffMs);
+            return { status: 'blocked', error };
+          }
+          this.onError?.(error, timelineActionEvent(entry.action));
+        }
+        continue;
+      }
       try {
-        await this.executeTimelineAction(entry.action);
+        await this.executeTimelineAction(entry.action, entry.closingRef);
       } catch (error) {
         if (isRetryableContextStoreBackgroundError(error)) {
           const nextBackoffMs = Math.min(entry.backoffMs * 2, INGEST_RETRY_BACKOFF_MAX_MS);

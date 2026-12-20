@@ -1069,6 +1069,15 @@ export async function startup(): Promise<DaemonContext> {
   // a cold index only means a handle re-registers on its next injection.
   void (async () => {
     if (useContextStoreWorker) await getContextStoreClient().whenReady();
+    if (isMemoryDaemonEnabled()) {
+      const { DEFAULT_MATERIALIZATION_INSTANCE_ID } = await import('../context/materialization-coordinator.js');
+      const released = await getContextStoreClient()
+        .run<number>('releaseOrphanedRunningContextJobs', [[DEFAULT_MATERIALIZATION_INSTANCE_ID], Date.now()])
+        .catch(() => 0);
+      if (released > 0) {
+        logger.info({ released }, 'Released orphaned materialization job claims from prior daemon instance');
+      }
+    }
     const loaded = await loadMemoryShortRefsFromStore();
     if (loaded > 0) logger.info({ loaded }, 'Memory short-ref index warmed');
   })().catch(() => { /* non-fatal: handles are a pure function of the id */ });
