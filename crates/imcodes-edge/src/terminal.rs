@@ -3329,23 +3329,6 @@ fn should_skip_login_shell_for_first_login_wizard_at(
 }
 
 #[cfg(unix)]
-fn should_skip_login_shell_for_first_login_wizard(is_root: bool) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        should_skip_login_shell_for_first_login_wizard_at(
-            is_root,
-            Path::new("/root/.not_logged_in_yet"),
-            Path::new("/etc/profile.d"),
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = is_root;
-        false
-    }
-}
-
-#[cfg(unix)]
 fn interactive_shell_args(shell_label: &str, skip_login: bool) -> Vec<String> {
     match (shell_label, skip_login) {
         ("powershell" | "pwsh", _) => vec!["-NoLogo".to_string()],
@@ -3382,9 +3365,38 @@ fn resolve_shell_spec_for_user_with(
     target_user: Option<&UnixTargetUser>,
     effective_user: Option<&UnixCurrentUser>,
 ) -> Result<ShellSpec, (&'static str, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        resolve_shell_spec_for_user_with_wizard_paths(
+            hint,
+            target_user,
+            effective_user,
+            Some(Path::new("/root/.not_logged_in_yet")),
+            Some(Path::new("/etc/profile.d")),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        resolve_shell_spec_for_user_with_wizard_paths(hint, target_user, effective_user, None, None)
+    }
+}
+
+#[cfg(unix)]
+fn resolve_shell_spec_for_user_with_wizard_paths(
+    hint: &str,
+    target_user: Option<&UnixTargetUser>,
+    effective_user: Option<&UnixCurrentUser>,
+    marker_path: Option<&Path>,
+    profile_d_dir: Option<&Path>,
+) -> Result<ShellSpec, (&'static str, String)> {
     let is_effective_root = target_user
         .map_or_else(|| effective_user.is_some_and(|u| u.uid == 0), |u| u.uid == 0);
-    let skip_login = should_skip_login_shell_for_first_login_wizard(is_effective_root);
+    let skip_login = match (marker_path, profile_d_dir) {
+        (Some(marker), Some(profile_d)) => {
+            should_skip_login_shell_for_first_login_wizard_at(is_effective_root, marker, profile_d)
+        }
+        _ => false,
+    };
     resolve_shell_spec_for_user_with_login_policy(hint, target_user, effective_user, skip_login)
 }
 
@@ -6738,7 +6750,8 @@ mod tests {
         assert_eq!(pwsh.args, vec!["-NoLogo"]);
         assert_eq!(interactive_login_args_for_shell("tcsh"), vec!["-l"]);
 
-        // Root effective user with pw_shell=/bin/sh (or custom valid shell) never leaves args non-login.
+        // Root effective user with pw_shell=/bin/sh (or custom valid shell) never leaves args non-login
+        // when no first-login wizard hook is active.
         let eff_root = UnixCurrentUser {
             username: "root".to_string(),
             uid: 0,
@@ -6746,7 +6759,14 @@ mod tests {
             home_dir: "/root".to_string(),
             login_shell: "/bin/sh".to_string(),
         };
-        let root_spec = resolve_shell_spec_for_user_with("default", None, Some(&eff_root)).unwrap();
+        let root_spec = resolve_shell_spec_for_user_with_wizard_paths(
+            "default",
+            None,
+            Some(&eff_root),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(root_spec.args.contains(&"-l".to_string()));
         assert!(root_spec.args.contains(&"-i".to_string()));
     }
@@ -8585,13 +8605,165 @@ mod tests {
         assert_eq!(pwsh_login.args, vec!["-NoLogo"]);
         assert_eq!(interactive_login_args_for_shell("bash"), vec!["-l", "-i"]);
         assert_eq!(interactive_login_args_for_shell("tcsh"), vec!["-l"]);
+
+        // Exercise the shared production decision entrypoint (uid precedence + wizard paths)
+        // against an isolated temp marker + profile.d directory.
+        let wizard_dir =
+            std::env::temp_dir().join(format!("imcodes_wizard_policy_{}", uuid::Uuid::new_v4()));
+        let profile_d = wizard_dir.join("profile.d");
+        std::fs::create_dir_all(&profile_d).unwrap();
+        let marker = wizard_dir.join(".not_logged_in_yet");
+        std::fs::write(&marker, "").unwrap();
+        std::fs::write(profile_d.join("armbian-check-first-login.sh"), "#!/bin/sh\n").unwrap();
+
+        let root_target = UnixTargetUser {
+            username: "root".to_string(),
+            uid: 0,
+            gid: 0,
+            supplementary_gids: vec![0],
+            home_dir: "/root".to_string(),
+            login_shell: "/bin/sh".to_string(),
+        };
+        let non_root_eff = UnixCurrentUser {
+            username: "alice".to_string(),
+            uid: 1000,
+            gid: 1000,
+            home_dir: "/home/alice".to_string(),
+            login_shell: "/bin/sh".to_string(),
+        };
+
+        // Effective root with active marker + hook skips -l across default and explicit POSIX hints.
+        for hint in ["default", "bash", "sh", "zsh"] {
+            let spec = resolve_shell_spec_for_user_with_wizard_paths(
+                hint,
+                None,
+                Some(&eff_root),
+                Some(&marker),
+                Some(&profile_d),
+            )
+            .unwrap();
+            assert_eq!(spec.args, vec!["-i"], "expected [-i] for effective root hint={hint}");
+        }
+        // Explicit root target overrides non-root effective user.
+        let root_override = resolve_shell_spec_for_user_with_wizard_paths(
+            "default",
+            Some(&root_target),
+            Some(&non_root_eff),
+            Some(&marker),
+            Some(&profile_d),
+        )
+        .unwrap();
+        assert_eq!(root_override.args, vec!["-i"]);
+        // Explicit non-root target (uid 1000) overrides root effective user and keeps -l -i.
+        for hint in ["default", "bash", "sh", "zsh"] {
+            let spec = resolve_shell_spec_for_user_with_wizard_paths(
+                hint,
+                Some(&non_root_target),
+                Some(&eff_root),
+                Some(&marker),
+                Some(&profile_d),
+            )
+            .unwrap();
+            assert_eq!(
+                spec.args,
+                vec!["-l", "-i"],
+                "expected [-l, -i] for non-root target overriding root hint={hint}"
+            );
+        }
+        // Once marker is removed, effective root resumes -l -i.
+        std::fs::remove_file(&marker).unwrap();
+        let resumed = resolve_shell_spec_for_user_with_wizard_paths(
+            "default",
+            None,
+            Some(&eff_root),
+            Some(&marker),
+            Some(&profile_d),
+        )
+        .unwrap();
+        assert_eq!(resumed.args, vec!["-l", "-i"]);
+        let _ = std::fs::remove_dir_all(&wizard_dir);
+    }
+
+    #[cfg(unix)]
+    async fn run_pty_with_timeout(
+        spec: ShellSpec,
+        cwd: Option<String>,
+        input: String,
+        timeout: Duration,
+    ) -> Result<(String, ExitStatusInfo), String> {
+        use std::io::{Read, Write};
+
+        let mut spawned =
+            platform_pty::spawn_inner_with_scope(&spec, cwd.as_deref(), 120, 24, false, None)
+                .map_err(|e| format!("spawn failed: {e:?}"))?;
+        let mut reader = spawned.reader.take().unwrap();
+        let mut writer = spawned.writer.take().unwrap();
+        let mut waiter = spawned.waiter.take().unwrap();
+        let killer = spawned.killer.take().unwrap();
+        let resizer = spawned.resizer;
+
+        if !input.is_empty() {
+            let _ = writer.write_all(input.as_bytes());
+            let _ = writer.flush();
+        }
+
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        let read_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            let _ = read_tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+
+        let (wait_tx, wait_rx) = tokio::sync::oneshot::channel();
+        let wait_handle = std::thread::spawn(move || {
+            let exit = waiter.wait();
+            let _ = wait_tx.send(exit);
+        });
+
+        let done = async {
+            let output = read_rx
+                .await
+                .map_err(|_| "pty reader thread exited unexpectedly".to_string())?;
+            let exit = wait_rx
+                .await
+                .map_err(|_| "pty waiter thread exited unexpectedly".to_string())?;
+            Ok::<_, String>((output, exit))
+        };
+
+        match tokio::time::timeout(timeout, done).await {
+            Ok(res) => {
+                drop(writer);
+                drop(killer);
+                drop(resizer);
+                let _ = read_handle.join();
+                let _ = wait_handle.join();
+                res
+            }
+            Err(_) => {
+                killer.kill(&resizer);
+                drop(writer);
+                drop(resizer);
+                let join_res = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        let _ = wait_handle.join();
+                        let _ = read_handle.join();
+                    }),
+                )
+                .await;
+                let suffix = if join_res.is_err() {
+                    " (reap join exceeded 2s)"
+                } else {
+                    ""
+                };
+                Err(format!("pty timed out after {timeout:?}{suffix}"))
+            }
+        }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn real_pty_skip_login_bypasses_poisoned_login_profiles_and_keeps_baseline_env() {
-        use std::io::{Read, Write};
-
         let eff_root = UnixCurrentUser {
             username: "root".to_string(),
             uid: 0,
@@ -8647,74 +8819,68 @@ mod tests {
         std::fs::write(tmp_home.join(".profile"), poisoned).unwrap();
         std::fs::write(tmp_home.join(".bash_profile"), poisoned).unwrap();
 
-        let mut hints = vec!["sh"];
+        let mut hints = vec![("sh", ". \"$HOME/.profile\"\n")];
         if Path::new("/bin/bash").is_file() {
-            hints.push("bash");
+            hints.push(("bash", ". \"$HOME/.bash_profile\"\n"));
         }
-        for hint in hints {
-            let run_pty_case = |skip_login: bool, input: &'static str| {
-                let eff_root_clone = eff_root.clone();
-                let tmp_home_clone = tmp_home_str.clone();
-                async move {
-                    let fut = tokio::task::spawn_blocking(move || -> (String, Option<i32>) {
-                        let mut spec = resolve_shell_spec_for_user_with_login_policy(
-                            hint,
-                            None,
-                            Some(&eff_root_clone),
-                            skip_login,
-                        )
-                        .unwrap();
-                        spec.env.push(("HOME".to_string(), tmp_home_clone.clone()));
-                        let mut spawned = platform_pty::spawn_inner_with_scope(
-                            &spec,
-                            Some(&tmp_home_clone),
-                            120,
-                            24,
-                            false,
-                            None,
-                        )
-                        .unwrap_or_else(|e| {
-                            panic!("spawn {hint} skip_login={skip_login} failed: {e:?}")
-                        });
-                        let mut reader = spawned.reader.take().unwrap();
-                        let mut writer = spawned.writer.take().unwrap();
-                        let mut waiter = spawned.waiter.take().unwrap();
-                        if !input.is_empty() {
-                            writer.write_all(input.as_bytes()).unwrap();
-                            writer.flush().unwrap();
-                        }
-                        let mut buf = Vec::new();
-                        let _ = reader.read_to_end(&mut buf);
-                        let exit = waiter.wait();
-                        (String::from_utf8_lossy(&buf).into_owned(), exit.exit_code)
-                    });
-                    tokio::time::timeout(Duration::from_secs(5), fut)
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!("timed out waiting for {hint} skip_login={skip_login} PTY exit")
-                        })
-                        .unwrap()
-                }
-            };
+        for (hint, source_cmd) in hints {
+            // Confirm login argv would include -l without launching host /etc/profile.
+            let login_spec =
+                resolve_shell_spec_for_user_with_login_policy(hint, None, Some(&eff_root), false)
+                    .unwrap();
+            assert_eq!(login_spec.args, vec!["-l", "-i"], "expected login argv for {hint}");
 
-            let (login_out, login_code) = run_pty_case(false, "").await;
+            // Both PTY runs stay non-login (-i) so host global login hooks cannot hang the test.
+            let mut control_spec =
+                resolve_shell_spec_for_user_with_login_policy(hint, None, Some(&eff_root), true)
+                    .unwrap();
             assert!(
-                login_out.contains("FIRST_LOGIN_WIZARD_HIJACK"),
-                "expected login {hint} with HOME={tmp_home_str} to hit poisoned profile: {login_out:?}"
+                !control_spec.args.iter().any(|a| a == "-l"),
+                "control PTY must not pass -l for {hint}: {:?}",
+                control_spec.args
+            );
+            control_spec
+                .env
+                .push(("HOME".to_string(), tmp_home_str.clone()));
+            let (control_out, control_exit) = run_pty_with_timeout(
+                control_spec,
+                Some(tmp_home_str.clone()),
+                source_cmd.to_string(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("control PTY {hint} failed: {e}"));
+            assert!(
+                control_out.contains("FIRST_LOGIN_WIZARD_HIJACK"),
+                "expected control {hint} sourcing temp login profile to print hijack marker: {control_out:?}"
             );
             assert_eq!(
-                login_code,
+                control_exit.exit_code,
                 Some(99),
-                "expected login {hint} exit 99 from poisoned profile: {login_out:?}"
+                "expected control {hint} exit 99 from temp login profile: {control_out:?}"
             );
 
-            let (skip_out, skip_code) = run_pty_case(
-                true,
-                "printf 'ENV_CHECK=%s|%s|%s|%s|%s\\n' \"$PATH\" \"$HOME\" \"$USER\" \"$LOGNAME\" \"$SHELL\"\necho SHELL_OK\nexit 0\n",
+            let mut skip_spec =
+                resolve_shell_spec_for_user_with_login_policy(hint, None, Some(&eff_root), true)
+                    .unwrap();
+            assert!(
+                !skip_spec.args.iter().any(|a| a == "-l"),
+                "skip_login PTY must not pass -l for {hint}: {:?}",
+                skip_spec.args
+            );
+            skip_spec
+                .env
+                .push(("HOME".to_string(), tmp_home_str.clone()));
+            let (skip_out, skip_exit) = run_pty_with_timeout(
+                skip_spec,
+                Some(tmp_home_str.clone()),
+                "printf 'ENV_CHECK=%s|%s|%s|%s|%s\\n' \"$PATH\" \"$HOME\" \"$USER\" \"$LOGNAME\" \"$SHELL\"\necho SHELL_OK\nexit 0\n".to_string(),
+                Duration::from_secs(5),
             )
-            .await;
+            .await
+            .unwrap_or_else(|e| panic!("skip_login PTY {hint} failed: {e}"));
             assert_eq!(
-                skip_code,
+                skip_exit.exit_code,
                 Some(0),
                 "expected skip_login {hint} exit 0: {skip_out:?}"
             );
@@ -8747,6 +8913,33 @@ mod tests {
                 );
             }
         }
+
+        // Bounded blocking-stub proof: timeout kills child process group and reaps reader/waiter promptly.
+        let stub_spec = ShellSpec {
+            executable: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 30".to_string()],
+            label: "sh".to_string(),
+            env: Vec::new(),
+            target_user: None,
+        };
+        let started = std::time::Instant::now();
+        let timeout_err = run_pty_with_timeout(
+            stub_spec,
+            Some(tmp_home_str.clone()),
+            String::new(),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("expected blocking PTY stub to time out");
+        assert!(
+            timeout_err.contains("timed out") && !timeout_err.contains("reap join exceeded"),
+            "unexpected timeout result: {timeout_err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout kill/reap took too long: {:?}",
+            started.elapsed()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_home);
     }
