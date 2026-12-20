@@ -332,8 +332,7 @@ pub struct KvmFileConfig {
     pub video_device: Option<String>,
     pub msd_dir: Option<String>,
     pub gadget_path: Option<String>,
-    #[serde(default)]
-    pub auto_create_gadget: bool,
+    pub auto_create_gadget: Option<bool>,
     pub ui_serial_dev: Option<String>,
     pub enable_ui_serial: Option<bool>,
     pub hid_serial_device: Option<String>,
@@ -390,7 +389,7 @@ impl Default for KvmConfig {
             video_device: None,
             msd_dir: None,
             gadget_path: None,
-            auto_create_gadget: false,
+            auto_create_gadget: cfg!(target_os = "linux"),
             ui_serial_dev: None,
             enable_ui_serial: true,
             hid_serial_device: None,
@@ -547,8 +546,8 @@ impl KvmConfig {
                     {
                         cfg.gadget_path = Some(gp);
                     }
-                    if parsed.auto_create_gadget {
-                        cfg.auto_create_gadget = true;
+                    if let Some(ag) = parsed.auto_create_gadget {
+                        cfg.auto_create_gadget = ag;
                     }
                     if let Some(usd) = parsed
                         .ui_serial_dev

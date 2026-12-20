@@ -236,7 +236,7 @@ fn check_aikvm_config_file(state_dir: &Path) -> AikvmFileDecision {
     ]
     .into_iter()
     .any(|opt| opt.is_some_and(|s| !s.trim().is_empty()))
-        || parsed.auto_create_gadget
+        || parsed.auto_create_gadget == Some(true)
         || parsed.enable_ui_serial == Some(true);
     if has_explicit_target {
         AikvmFileDecision::ExplicitTarget

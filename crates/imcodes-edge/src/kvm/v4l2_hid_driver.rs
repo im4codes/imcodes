@@ -2182,6 +2182,14 @@ impl GpioLineOps for SysfsLineOps {
 }
 
 async fn pulse_atx_gpio_pin(spec_raw: &str, duration: Duration) -> Result<(), KvmError> {
+    pulse_atx_gpio_pin_with_reclaim_flag(spec_raw, duration, None).await
+}
+
+async fn pulse_atx_gpio_pin_with_reclaim_flag(
+    spec_raw: &str,
+    duration: Duration,
+    reclaimed_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), KvmError> {
     let spec = parse_atx_gpio_spec(spec_raw)?;
     match spec {
         AtxGpioSpec::Sysfs(p) => {
@@ -2199,7 +2207,15 @@ async fn pulse_atx_gpio_pin(spec_raw: &str, duration: Duration) -> Result<(), Kv
                     &device,
                     line,
                     || open_gpiochip_line_raw(&device, line, active_level, true),
-                    reclaim_competing_kvm_gpio_holders,
+                    |dev, ln| {
+                        let reclaimed = reclaim_competing_kvm_gpio_holders(dev, ln);
+                        if !reclaimed.is_empty() {
+                            if let Some(flag) = reclaimed_flag {
+                                flag.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        reclaimed
+                    },
                     tokio::time::sleep,
                 )
                 .await?;
@@ -2208,7 +2224,7 @@ async fn pulse_atx_gpio_pin(spec_raw: &str, duration: Duration) -> Result<(), Kv
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (device, line, active_level, duration);
+                let _ = (device, line, active_level, duration, reclaimed_flag);
                 Err(KvmError::new(
                     KVM_ERROR_ATX_UNAVAILABLE,
                     "Linux gpiochip ATX control is only supported on Linux",
@@ -2317,6 +2333,37 @@ pub async fn execute_direct_atx_action(cfg: &KvmConfig, action: &str) -> Result<
 // Pure-Rust Linux V4L2 + HID Gadget Driver (`v4l2_hid`)
 // ============================================================================
 
+const GADGET_REBOOTSTRAP_COOLDOWN: Duration = Duration::from_secs(2);
+
+pub(crate) fn should_rebootstrap_gadget(
+    last_attempt: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    min_interval: Duration,
+) -> bool {
+    if last_attempt.is_some_and(|prev| now.saturating_duration_since(prev) < min_interval) {
+        return false;
+    }
+    *last_attempt = Some(now);
+    true
+}
+
+pub(crate) fn is_hid_device_missing_error(err: &KvmError) -> bool {
+    if err.code != KVM_ERROR_HID_UNAVAILABLE {
+        return false;
+    }
+    let m = err.message.to_ascii_lowercase();
+    m.contains("not present")
+        || m.contains("no such file")
+        || m.contains("no such device")
+        || m.contains("enodev")
+        || m.contains("enoent")
+        || m.contains("enxio")
+        || m.contains("eshutdown")
+        || m.contains("transport endpoint is not connected")
+        || m.contains("cannot send after transport endpoint shutdown")
+        || m.contains("device not configured")
+}
+
 pub struct V4l2HidDriver {
     config: KvmConfig,
     capture: V4l2CaptureEngine,
@@ -2324,6 +2371,7 @@ pub struct V4l2HidDriver {
     discovered_hid: Arc<RwLock<DiscoveredHidDevices>>,
     chosen_capture_format: Arc<RwLock<Option<V4l2CapturePixelFormat>>>,
     gadget_bootstrapped: Arc<StdMutex<bool>>,
+    last_gadget_rebootstrap: Arc<StdMutex<Option<std::time::Instant>>>,
     http: Client,
     sysfs_hidg_root: PathBuf,
     sysfs_gadget_root: PathBuf,
@@ -2353,6 +2401,7 @@ impl V4l2HidDriver {
             discovered_hid: Arc::new(RwLock::new(DiscoveredHidDevices::default())),
             chosen_capture_format: Arc::new(RwLock::new(None)),
             gadget_bootstrapped: Arc::new(StdMutex::new(false)),
+            last_gadget_rebootstrap: Arc::new(StdMutex::new(None)),
             http,
             sysfs_hidg_root: PathBuf::from(DEFAULT_SYSFS_HIDG_ROOT),
             sysfs_gadget_root,
@@ -2384,6 +2433,24 @@ impl V4l2HidDriver {
         client.mark_active();
         if let Ok(mut h) = self.hid_state.lock() {
             h.ch9329 = Some((path, client));
+        }
+    }
+
+    fn clone_for_rebootstrap(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            capture: V4l2CaptureEngine::new(self.config.video_device.clone()),
+            hid_state: Arc::clone(&self.hid_state),
+            discovered_hid: Arc::clone(&self.discovered_hid),
+            chosen_capture_format: Arc::clone(&self.chosen_capture_format),
+            gadget_bootstrapped: Arc::clone(&self.gadget_bootstrapped),
+            last_gadget_rebootstrap: Arc::clone(&self.last_gadget_rebootstrap),
+            http: self.http.clone(),
+            sysfs_hidg_root: self.sysfs_hidg_root.clone(),
+            sysfs_gadget_root: self.sysfs_gadget_root.clone(),
+            sysfs_udc_root: self.sysfs_udc_root.clone(),
+            sysfs_usb_role_root: self.sysfs_usb_role_root.clone(),
+            dev_root: self.dev_root.clone(),
         }
     }
 
@@ -2423,6 +2490,104 @@ impl V4l2HidDriver {
                 max_ep_slots: DEFAULT_UDC_EP_SLOTS,
             },
         );
+    }
+
+    fn hid_devices_missing_on_disk(&self) -> bool {
+        let devs = discover_hid_devices_from_sysfs(
+            &self.sysfs_hidg_root,
+            Some(&self.sysfs_gadget_root),
+            &self.dev_root,
+        );
+        devs.keyboard.is_none() && devs.mouse_rel.is_none() && devs.mouse_abs.is_none()
+    }
+
+    fn rebootstrap_gadget_and_refresh_hid(&self) -> bool {
+        self.rebootstrap_gadget_and_refresh_hid_with_bootstrap(|| self.maybe_bootstrap_gadget())
+    }
+
+    fn rebootstrap_gadget_and_refresh_hid_with_bootstrap<F>(&self, bootstrap: F) -> bool
+    where
+        F: FnOnce(),
+    {
+        let mut devs = discover_hid_devices_from_sysfs(
+            &self.sysfs_hidg_root,
+            Some(&self.sysfs_gadget_root),
+            &self.dev_root,
+        );
+        if devs.keyboard.is_some() || devs.mouse_rel.is_some() || devs.mouse_abs.is_some() {
+            if let Ok(mut g) = self.discovered_hid.write() {
+                *g = devs.clone();
+            }
+            if let Ok(mut h) = self.hid_state.lock() {
+                h.sync_paths(&devs);
+            }
+            return true;
+        }
+        if !self.config.auto_create_gadget {
+            return false;
+        }
+        let allowed = self
+            .last_gadget_rebootstrap
+            .lock()
+            .map(|mut last| {
+                should_rebootstrap_gadget(
+                    &mut last,
+                    std::time::Instant::now(),
+                    GADGET_REBOOTSTRAP_COOLDOWN,
+                )
+            })
+            .unwrap_or(false);
+        if !allowed {
+            return false;
+        }
+        if let Ok(mut done) = self.gadget_bootstrapped.lock() {
+            *done = false;
+        }
+        if let Ok(mut h) = self.hid_state.lock() {
+            h.reset_handles();
+        }
+        eprintln!("imcodes-edge: kvm hid devices missing; attempting USB gadget rebootstrap");
+        bootstrap();
+        devs = discover_hid_devices_from_sysfs(
+            &self.sysfs_hidg_root,
+            Some(&self.sysfs_gadget_root),
+            &self.dev_root,
+        );
+        if let Ok(mut g) = self.discovered_hid.write() {
+            *g = devs.clone();
+        }
+        if let Ok(mut h) = self.hid_state.lock() {
+            h.sync_paths(&devs);
+        }
+        devs.keyboard.is_some() || devs.mouse_rel.is_some() || devs.mouse_abs.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_gadget_bootstrapped_for_test(&self, done: bool) {
+        if let Ok(mut g) = self.gadget_bootstrapped.lock() {
+            *g = done;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gadget_bootstrapped_for_test(&self) -> bool {
+        self.gadget_bootstrapped.lock().map(|g| *g).unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebootstrap_gadget_and_refresh_hid_for_test<F>(&self, bootstrap: F) -> bool
+    where
+        F: FnOnce(),
+    {
+        self.rebootstrap_gadget_and_refresh_hid_with_bootstrap(bootstrap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn discovered_hid_for_test(&self) -> DiscoveredHidDevices {
+        self.discovered_hid
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     fn refresh_hid_and_msd(&self) -> (DiscoveredHidDevices, Option<PathBuf>) {
@@ -2937,6 +3102,7 @@ impl KvmDriver for V4l2HidDriver {
                 })
                 .await;
             }
+            let retry_cmd = cmd.clone();
             let hid_state = Arc::clone(&self.hid_state);
             let res = tokio::task::spawn_blocking(move || {
                 let mut guard = hid_state.lock().map_err(|_| {
@@ -2951,9 +3117,39 @@ impl KvmDriver for V4l2HidDriver {
                     format!("HID task failed: {e}"),
                 )
             })?;
-            if res.is_err() {
+            if let Err(ref err) = res {
                 if let Ok(mut guard) = self.hid_state.lock() {
                     guard.reset_handles();
+                }
+                if self.config.auto_create_gadget && is_hid_device_missing_error(err) {
+                    let driver_clone = self.clone_for_rebootstrap();
+                    let recovered = tokio::task::spawn_blocking(move || {
+                        driver_clone.rebootstrap_gadget_and_refresh_hid()
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if recovered {
+                        let hid_state_retry = Arc::clone(&self.hid_state);
+                        let retry_res = tokio::task::spawn_blocking(move || {
+                            let mut guard = hid_state_retry.lock().map_err(|_| {
+                                KvmError::new(KVM_ERROR_HID_UNAVAILABLE, "HID lock poisoned")
+                            })?;
+                            guard.send_cmd(retry_cmd)
+                        })
+                        .await
+                        .map_err(|e| {
+                            KvmError::new(
+                                KVM_ERROR_HID_UNAVAILABLE,
+                                format!("HID task failed: {e}"),
+                            )
+                        })?;
+                        if retry_res.is_err() {
+                            if let Ok(mut guard) = self.hid_state.lock() {
+                                guard.reset_handles();
+                            }
+                        }
+                        return retry_res;
+                    }
                 }
             }
             res
@@ -3005,7 +3201,47 @@ impl KvmDriver for V4l2HidDriver {
     }
 
     fn atx(&self, action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
-        Box::pin(async move { execute_direct_atx_action(&self.config, &action).await })
+        Box::pin(async move {
+            let reclaimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reclaimed_pulse = Arc::clone(&reclaimed);
+            let res = execute_direct_atx_action_with(
+                &self.config,
+                &action,
+                |p| p.exists(),
+                probe_gpiochip_accessible,
+                read_gpio_bool,
+                move |spec, dur| {
+                    let flag = Arc::clone(&reclaimed_pulse);
+                    async move {
+                        pulse_atx_gpio_pin_with_reclaim_flag(&spec, dur, Some(&flag)).await
+                    }
+                },
+            )
+            .await;
+            if self.config.auto_create_gadget
+                && (reclaimed.load(std::sync::atomic::Ordering::Acquire)
+                    || action != KVM_ATX_ACTION_STATUS)
+            {
+                let driver_clone = self.clone_for_rebootstrap();
+                let did_reclaim = reclaimed.load(std::sync::atomic::Ordering::Acquire);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if did_reclaim {
+                        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+                        while std::time::Instant::now() < deadline {
+                            if driver_clone.hid_devices_missing_on_disk() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                    if driver_clone.hid_devices_missing_on_disk() {
+                        driver_clone.rebootstrap_gadget_and_refresh_hid();
+                    }
+                })
+                .await;
+            }
+            res
+        })
     }
 
     fn ui_serial_dev(&self) -> Option<PathBuf> {

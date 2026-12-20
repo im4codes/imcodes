@@ -83,6 +83,28 @@ fn checkout_nv12_buf(pool: Option<&Nv12BufferPool>, len: usize) -> Vec<u8> {
     }
 }
 
+pub(crate) const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodeErrorAction {
+    Skip { log: bool },
+    Fatal,
+}
+
+pub(crate) fn classify_decode_error(
+    consecutive_errors: &mut u32,
+    max_consecutive: u32,
+) -> DecodeErrorAction {
+    *consecutive_errors = consecutive_errors.saturating_add(1);
+    if *consecutive_errors >= max_consecutive.max(1) {
+        DecodeErrorAction::Fatal
+    } else {
+        DecodeErrorAction::Skip {
+            log: *consecutive_errors == 1 || *consecutive_errors % 5 == 0,
+        }
+    }
+}
+
 pub(crate) fn native_v4l2m2m_gop(fps: u64) -> u32 {
     (fps.min(60).max(1) * 2).clamp(2, 120) as u32
 }
@@ -1061,7 +1083,7 @@ mod linux_v4l2 {
     use std::ffi::{c_int, c_void, CString};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{FromRawFd, OwnedFd};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread::JoinHandle;
 
@@ -1986,6 +2008,7 @@ mod linux_v4l2 {
     pub struct NativeV4l2m2mEncoderProcess {
         stop_flag: Arc<AtomicBool>,
         force_idr_pending: Arc<AtomicBool>,
+        dropped_decode_frames: Arc<AtomicUsize>,
         max_width: u32,
         max_height: u32,
         decode_workers: usize,
@@ -2007,6 +2030,7 @@ mod linux_v4l2 {
             let max_bitrate_kbps = plan.max_bitrate_kbps;
             let stop_flag = Arc::new(AtomicBool::new(false));
             let force_idr_pending = Arc::new(AtomicBool::new(false));
+            let dropped_decode_frames = Arc::new(AtomicUsize::new(0));
             let (out_tx, out_rx) = mpsc::channel(32);
 
             // Verify & configure device controls synchronously in spawn so failures fail fast,
@@ -2088,6 +2112,7 @@ mod linux_v4l2 {
 
             let stop_enc = Arc::clone(&stop_flag);
             let force_idr_enc = Arc::clone(&force_idr_pending);
+            let dropped_enc = Arc::clone(&dropped_decode_frames);
             let pool_enc = Arc::clone(&buffer_pool);
             let enc_handle = std::thread::Builder::new()
                 .name("kvm-v4l2m2m-enc".to_string())
@@ -2103,6 +2128,7 @@ mod linux_v4l2 {
                         out_tx,
                         stop_enc,
                         force_idr_enc,
+                        dropped_enc,
                     );
                 })
                 .map_err(|e| format!("failed to spawn V4L2 M2M encoder thread: {e}"))?;
@@ -2111,6 +2137,7 @@ mod linux_v4l2 {
             Ok(Self {
                 stop_flag,
                 force_idr_pending,
+                dropped_decode_frames,
                 max_width: plan.max_width,
                 max_height: plan.max_height,
                 decode_workers,
@@ -2139,10 +2166,20 @@ mod linux_v4l2 {
             self.record_au_completed_with_service_time(None)
         }
 
+        fn drain_dropped_decode_frames(&mut self) {
+            let dropped = self.dropped_decode_frames.swap(0, Ordering::AcqRel);
+            for _ in 0..dropped {
+                if self.in_flight_frames.pop_front().is_none() {
+                    break;
+                }
+            }
+        }
+
         pub fn record_au_completed_with_service_time(
             &mut self,
             reported_service_dur: Option<Duration>,
         ) -> (Option<Duration>, Option<(u32, u32)>) {
+            self.drain_dropped_decode_frames();
             self.has_emitted_au = true;
             let now = Instant::now();
             let prev_au = self.last_au_completed_at.replace(now);
@@ -2164,7 +2201,9 @@ mod linux_v4l2 {
         }
 
         pub fn in_flight_count(&self) -> usize {
-            self.in_flight_frames.len()
+            self.in_flight_frames
+                .len()
+                .saturating_sub(self.dropped_decode_frames.load(Ordering::Acquire))
         }
 
         pub fn max_recommended_in_flight(&self) -> usize {
@@ -2173,23 +2212,28 @@ mod linux_v4l2 {
 
         #[allow(dead_code)]
         pub fn oldest_in_flight_elapsed(&self) -> Option<Duration> {
+            if self.in_flight_count() == 0 {
+                return None;
+            }
             self.in_flight_frames.front().map(|(t, _)| t.elapsed())
         }
 
         pub fn stall_elapsed(&self) -> Option<Duration> {
-            compute_progress_stall_elapsed(
-                self.in_flight_frames.front().map(|(t, _)| *t),
-                self.last_au_completed_at,
-                Instant::now(),
-            )
+            let oldest = if self.in_flight_count() == 0 {
+                None
+            } else {
+                self.in_flight_frames.front().map(|(t, _)| *t)
+            };
+            compute_progress_stall_elapsed(oldest, self.last_au_completed_at, Instant::now())
         }
 
         pub fn in_flight_stall_deadline(&self, stall_limit: Duration) -> Option<tokio::time::Instant> {
-            compute_progress_stall_deadline(
-                self.in_flight_frames.front().map(|(t, _)| *t),
-                self.last_au_completed_at,
-                stall_limit,
-            )
+            let oldest = if self.in_flight_count() == 0 {
+                None
+            } else {
+                self.in_flight_frames.front().map(|(t, _)| *t)
+            };
+            compute_progress_stall_deadline(oldest, self.last_au_completed_at, stall_limit)
         }
 
         pub async fn write_jpeg(
@@ -2198,6 +2242,7 @@ mod linux_v4l2 {
             raw_dims: Option<(u32, u32)>,
             timeout: Duration,
         ) -> Result<(), String> {
+            self.drain_dropped_decode_frames();
             let Some(tx) = self.job_tx.as_ref().cloned() else {
                 return Err("native V4L2 M2M encoder closed".to_string());
             };
@@ -2261,8 +2306,10 @@ mod linux_v4l2 {
         out_tx: mpsc::Sender<EncoderOutputEvent>,
         stop: Arc<AtomicBool>,
         force_idr: Arc<AtomicBool>,
+        dropped_decode_frames: Arc<AtomicUsize>,
     ) {
         let mut expected_seq = 0u64;
+        let mut consecutive_decode_errors: u32 = 0;
         let mut reorder: BTreeMap<
             u64,
             (
@@ -2417,11 +2464,36 @@ mod linux_v4l2 {
                     break;
                 }
                 let frame = match res {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = out_tx.blocking_send(EncoderOutputEvent::Failed(e.clone()));
-                        return;
+                    Ok(f) => {
+                        consecutive_decode_errors = 0;
+                        f
                     }
+                    Err(e) => match classify_decode_error(
+                        &mut consecutive_decode_errors,
+                        MAX_CONSECUTIVE_DECODE_ERRORS,
+                    ) {
+                        DecodeErrorAction::Skip { log } => {
+                            if log {
+                                eprintln!(
+                                    "imcodes-edge: kvm native_v4l2m2m skipping corrupt JPEG frame seq={} consecutive={}/{}: {}",
+                                    expected_seq,
+                                    consecutive_decode_errors,
+                                    MAX_CONSECUTIVE_DECODE_ERRORS,
+                                    e,
+                                );
+                            }
+                            reorder.remove(&expected_seq);
+                            expected_seq = expected_seq.saturating_add(1);
+                            dropped_decode_frames.fetch_add(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        DecodeErrorAction::Fatal => {
+                            let _ = out_tx.blocking_send(EncoderOutputEvent::Failed(format!(
+                                "{e} (after {consecutive_decode_errors} consecutive decode errors)"
+                            )));
+                            return;
+                        }
+                    },
                 };
                 let dims_changed = !configured_for_first_frame
                     || session.width != frame.width

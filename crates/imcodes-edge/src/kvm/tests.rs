@@ -17462,3 +17462,199 @@ fn atx_proc_scan_identifies_only_whitelisted_holders_of_target_gpiochip() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn decode_error_classifier_skips_transient_corrupt_frames_and_trips_at_threshold() {
+    use super::v4l2_m2m::{
+        classify_decode_error, DecodeErrorAction, MAX_CONSECUTIVE_DECODE_ERRORS,
+    };
+
+    assert_eq!(MAX_CONSECUTIVE_DECODE_ERRORS, 10);
+    let mut consecutive = 0u32;
+
+    // 1..=3 corrupt frames skip (logging on 1), then a good frame resets the streak.
+    assert_eq!(
+        classify_decode_error(&mut consecutive, MAX_CONSECUTIVE_DECODE_ERRORS),
+        DecodeErrorAction::Skip { log: true }
+    );
+    assert_eq!(
+        classify_decode_error(&mut consecutive, MAX_CONSECUTIVE_DECODE_ERRORS),
+        DecodeErrorAction::Skip { log: false }
+    );
+    assert_eq!(
+        classify_decode_error(&mut consecutive, MAX_CONSECUTIVE_DECODE_ERRORS),
+        DecodeErrorAction::Skip { log: false }
+    );
+    assert_eq!(consecutive, 3);
+    consecutive = 0; // Ok(frame)
+
+    // 9 consecutive corrupt frames still skip (logging on 1 and 5); 10th trips Fatal.
+    for i in 1..MAX_CONSECUTIVE_DECODE_ERRORS {
+        let action = classify_decode_error(&mut consecutive, MAX_CONSECUTIVE_DECODE_ERRORS);
+        assert_eq!(
+            action,
+            DecodeErrorAction::Skip {
+                log: i == 1 || i == 5
+            },
+            "unexpected action at consecutive error {i}"
+        );
+    }
+    assert_eq!(
+        classify_decode_error(&mut consecutive, MAX_CONSECUTIVE_DECODE_ERRORS),
+        DecodeErrorAction::Fatal
+    );
+    assert_eq!(consecutive, 10);
+}
+
+#[test]
+fn v4l2_hid_rebootstrap_recovers_missing_gadget_with_cooldown_and_config_default() {
+    use super::driver::{KvmConfig, KvmFileConfig};
+    use super::v4l2_hid_driver::{
+        is_hid_device_missing_error, should_rebootstrap_gadget, V4l2HidDriver,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Default auto_create_gadget follows platform; JSON explicit false overrides, omitted keeps None.
+    assert_eq!(KvmConfig::default().auto_create_gadget, cfg!(target_os = "linux"));
+    let parsed_default: KvmFileConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(parsed_default.auto_create_gadget, None);
+    let parsed_off: KvmFileConfig =
+        serde_json::from_str(r#"{"autoCreateGadget": false}"#).unwrap();
+    assert_eq!(parsed_off.auto_create_gadget, Some(false));
+    let parsed_on: KvmFileConfig =
+        serde_json::from_str(r#"{"autoCreateGadget": true}"#).unwrap();
+    assert_eq!(parsed_on.auto_create_gadget, Some(true));
+
+    // 2. Error classification for HID device disappearance.
+    assert!(is_hid_device_missing_error(&KvmError::new(
+        KVM_ERROR_HID_UNAVAILABLE,
+        "HID gadget device not present"
+    )));
+    assert!(is_hid_device_missing_error(&KvmError::new(
+        KVM_ERROR_HID_UNAVAILABLE,
+        "Failed to open /dev/hidg0: No such file or directory (os error 2)"
+    )));
+    assert!(is_hid_device_missing_error(&KvmError::new(
+        KVM_ERROR_HID_UNAVAILABLE,
+        "HID write failed on /dev/hidg1 (Cannot send after transport endpoint shutdown; UDC=unknown)"
+    )));
+    assert!(!is_hid_device_missing_error(&KvmError::new(
+        KVM_ERROR_HID_UNAVAILABLE,
+        "USB HID write timed out (UDC state=configured)"
+    )));
+    assert!(!is_hid_device_missing_error(&KvmError::new(
+        KVM_ERROR_ATX_UNAVAILABLE,
+        "No such file or directory"
+    )));
+
+    // 3. Cooldown helper prevents thrashing on non-OTG hosts.
+    let t0 = std::time::Instant::now();
+    let mut last = None;
+    assert!(should_rebootstrap_gadget(&mut last, t0, Duration::from_secs(2)));
+    assert!(!should_rebootstrap_gadget(
+        &mut last,
+        t0 + Duration::from_millis(500),
+        Duration::from_secs(2)
+    ));
+    assert!(should_rebootstrap_gadget(
+        &mut last,
+        t0 + Duration::from_secs(2),
+        Duration::from_secs(2)
+    ));
+
+    // 4. Rebootstrap resets gadget_bootstrapped, recreates hidg sysfs/dev, and refreshes discovered_hid.
+    let tmp = std::env::temp_dir().join(format!("imcodes-rebootstrap-{}", uuid::Uuid::new_v4()));
+    let sysfs_hidg = tmp.join("sys/class/hidg");
+    let sysfs_gadget = tmp.join("config/usb_gadget");
+    let sysfs_udc = tmp.join("sys/class/udc");
+    let sysfs_role = tmp.join("sys/class/usb_role");
+    let dev_root = tmp.join("dev");
+    for d in [&sysfs_hidg, &sysfs_gadget, &sysfs_udc, &sysfs_role, &dev_root] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let mut cfg = KvmConfig::default();
+    cfg.auto_create_gadget = true;
+    let driver = V4l2HidDriver::new(cfg).with_sysfs_roots(
+        sysfs_hidg.clone(),
+        sysfs_gadget.clone(),
+        sysfs_udc.clone(),
+        sysfs_role.clone(),
+        dev_root.clone(),
+    );
+    driver.set_gadget_bootstrapped_for_test(true);
+
+    // First call with missing hidg and bootstrap leaving it missing: triggers once, returns false.
+    let calls = AtomicUsize::new(0);
+    let ok1 = driver.rebootstrap_gadget_and_refresh_hid_for_test(|| {
+        calls.fetch_add(1, Ordering::AcqRel);
+    });
+    assert!(!ok1);
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert!(!driver.gadget_bootstrapped_for_test());
+
+    // Immediate second call while still missing is throttled by the 2s cooldown.
+    let ok2 = driver.rebootstrap_gadget_and_refresh_hid_for_test(|| {
+        calls.fetch_add(1, Ordering::AcqRel);
+    });
+    assert!(!ok2);
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    // Fresh driver simulating successful gadget recreation (keyboard hidg0 appears).
+    let driver2 = V4l2HidDriver::new({
+        let mut c = KvmConfig::default();
+        c.auto_create_gadget = true;
+        c
+    })
+    .with_sysfs_roots(
+        sysfs_hidg.clone(),
+        sysfs_gadget.clone(),
+        sysfs_udc,
+        sysfs_role,
+        dev_root.clone(),
+    );
+    driver2.set_gadget_bootstrapped_for_test(true);
+    let calls2 = AtomicUsize::new(0);
+    let ok3 = driver2.rebootstrap_gadget_and_refresh_hid_for_test(|| {
+        calls2.fetch_add(1, Ordering::AcqRel);
+        let kbd_fn = sysfs_gadget.join("imcodes-kvm/functions/hid.usb0");
+        std::fs::create_dir_all(&kbd_fn).unwrap();
+        std::fs::write(kbd_fn.join("protocol"), b"1\n").unwrap();
+        std::fs::write(kbd_fn.join("subclass"), b"1\n").unwrap();
+        std::fs::write(kbd_fn.join("report_length"), b"8\n").unwrap();
+        std::fs::write(kbd_fn.join("report_desc"), &[0x05u8, 0x01, 0x09, 0x06, 0xa1, 0x01]).unwrap();
+        std::fs::write(kbd_fn.join("dev"), b"240:0\n").unwrap();
+        std::fs::write(dev_root.join("hidg0"), b"").unwrap();
+        let hidg0_sys = sysfs_hidg.join("hidg0");
+        std::fs::create_dir_all(&hidg0_sys).unwrap();
+        std::fs::write(hidg0_sys.join("dev"), b"240:0\n").unwrap();
+    });
+    assert!(ok3);
+    assert_eq!(calls2.load(Ordering::Acquire), 1);
+    assert_eq!(
+        driver2.discovered_hid_for_test().keyboard,
+        Some(dev_root.join("hidg0"))
+    );
+
+    // auto_create_gadget=false must never reset gadget_bootstrapped or call bootstrap.
+    let mut cfg_off = KvmConfig::default();
+    cfg_off.auto_create_gadget = false;
+    let tmp_off = std::env::temp_dir().join(format!("imcodes-rebootstrap-off-{}", uuid::Uuid::new_v4()));
+    let driver_off = V4l2HidDriver::new(cfg_off).with_sysfs_roots(
+        tmp_off.join("hidg"),
+        tmp_off.join("gadget"),
+        tmp_off.join("udc"),
+        tmp_off.join("role"),
+        tmp_off.join("dev"),
+    );
+    driver_off.set_gadget_bootstrapped_for_test(true);
+    let calls_off = AtomicUsize::new(0);
+    assert!(!driver_off.rebootstrap_gadget_and_refresh_hid_for_test(|| {
+        calls_off.fetch_add(1, Ordering::AcqRel);
+    }));
+    assert_eq!(calls_off.load(Ordering::Acquire), 0);
+    assert!(driver_off.gadget_bootstrapped_for_test());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp_off);
+}
+
