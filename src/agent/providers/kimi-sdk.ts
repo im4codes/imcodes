@@ -1,4 +1,4 @@
-import { AgyForegroundOwnership } from '../agy-foreground-ownership.js';
+import { AgyForegroundOwnership, isAgyNativeMessageWakeup } from '../agy-foreground-ownership.js';
 import {
   AgyTranscriptBridge,
   agyTranscriptFile,
@@ -2338,8 +2338,10 @@ export class KimiSdkProvider implements TransportProvider {
     const isNewTranscriptRow = row.step_index > prevNativeStep;
     const isLiveTranscriptRow = isNewTranscriptRow
       && !state.agyForeground?.isBehindContinuationWatermark(cursor);
-    const claimedByForeground = state.agyForeground?.observe(row, cursor) === true;
-    const isNativeMessageWakeup = row.type === 'SYSTEM_MESSAGE' && /\[Message\].*sender=/.test(row.content ?? '');
+    const isNativeMessageWakeup = state.agyForeground
+      ? state.agyForeground.isNativeMessageWakeup(row, nativeId)
+      : isAgyNativeMessageWakeup(row);
+    const claimedByForeground = state.agyForeground?.observe(row, cursor, nativeId) === true;
     if (isNativeMessageWakeup) {
       if (isNewTranscriptRow) state.agyPendingNativeQuestion = undefined;
       if (!state.agyForeground?.hasActiveLane()) setAgyReactive(state, true);

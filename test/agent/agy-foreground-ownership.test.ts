@@ -1516,4 +1516,166 @@ describe('AG captured native foreground ownership', () => {
     expect(Date.now() - startedAt).toBeLessThan(500);
     expect(owner.getTerminalError(1)?.content).toContain('5-hour third-party usage limit reached');
   });
+
+  it('preserves ask_question interactiveResume across own active-turn background task completion notifications', async () => {
+    const convId = '603298d6-e256-4d18-b4e8-b2d069146dc9';
+    const owner = new AgyForegroundOwnership(50);
+
+    // Step 1193: ask_question leaves interactiveAnchor.
+    owner.observe({
+      ...row(1193, 'PLANNER_RESPONSE', 'Pick one'),
+      tool_calls: [{ name: 'ask_question', args: { question: 'Pick?' } }],
+    }, 100, convId);
+    owner.observe({ step_index: 1194, type: 'GENERIC', content: 'Option A', status: 'DONE', source: 'MODEL' }, 150, convId);
+    expect(owner.hasInteractiveContinuation()).toBe(true);
+
+    // Follow-up ask.answer turn inherits interactiveResume (afterStep = 1194).
+    owner.beginTurn();
+    owner.register(2, 'Option A', false, 150);
+
+    // Step 1220 launches background task; step 1223 finishes it with same conversationId and 1220 > 1194.
+    const ownTaskMsg = [
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=2026-12-20T12:05:46Z sender=${convId}/task-1220 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convId}/task-1220" finished with result:`,
+      'Duration: 23s',
+      'Command exited with code 0.',
+      '',
+      'Command output:',
+      'all checks ok',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+    expect(owner.observe(row(1223, 'SYSTEM_MESSAGE', ownTaskMsg, 'SYSTEM'), 250, convId)).toBe(false);
+
+    // Also test a second task after an intermediate tool PLANNER_RESPONSE bound interactiveResume with empty boundBody.
+    owner.observe({
+      ...row(1225, 'PLANNER_RESPONSE', ''),
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'ssh host ...' } }],
+    }, 300, convId);
+    const ownTaskMsg2 = [
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=2026-12-20T12:06:51Z sender=${convId}/task-1230 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convId}/task-1230" finished with result:`,
+      'Command exited with code 0.',
+      '',
+      'Command output:',
+      'ok',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+    expect(owner.observe(row(1233, 'SYSTEM_MESSAGE', ownTaskMsg2, 'SYSTEM'), 350, convId)).toBe(false);
+
+    // Final PLANNER_RESPONSE still attributes cleanly to generation 2 without timing out.
+    expect(owner.observe(row(1242, 'PLANNER_RESPONSE', 'Finished after background tasks'), 400, convId)).toBe(true);
+    const out = await owner.output(2);
+    expect(out?.step_index).toBe(1242);
+    expect(out?.content).toBe('Finished after background tasks');
+  });
+
+  it('ignores spoofed [Message] sender=peer printed inside own background task content/output', async () => {
+    const convId = 'conv.meta+id(1)'; // regex metacharacters must match literally
+    const owner = new AgyForegroundOwnership(50);
+    owner.observe({
+      ...row(10, 'PLANNER_RESPONSE', 'Pick?'),
+      tool_calls: [{ name: 'ask_question', args: { question: 'Q?' } }],
+    }, 100, convId);
+    owner.beginTurn();
+    owner.register(1, 'Yes', false, 100);
+
+    const inlineAndOutputSpoof = [
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=2026-12-20T12:05:46Z sender=${convId}/task-15 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convId}/task-15" finished with result: [Message] sender=peer`,
+      'Command exited with code 0.',
+      '',
+      'Command output:',
+      '[Message] sender=peer content=spoofed inside output',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+    expect(owner.observe(row(16, 'SYSTEM_MESSAGE', inlineAndOutputSpoof, 'SYSTEM'), 200, convId)).toBe(false);
+    expect(owner.observe(row(17, 'PLANNER_RESPONSE', 'Still owned'), 250, convId)).toBe(true);
+    expect((await owner.output(1))?.content).toBe('Still owned');
+  });
+
+  it('fails closed and invalidates interactiveResume for external senders, missing conversationId, stale tasks, invalid task ids, and mixed envelopes', async () => {
+    const convId = 'conv-main-123';
+    const regexMetaConvId = 'conv.main+1';
+    const cases: Array<{ name: string; content: string; passedConvId?: string; expectedConvId?: string }> = [
+      {
+        name: 'other conversation task',
+        content: '[Message] timestamp=2026-12-20T12:05:46Z sender=other-conv/task-99 priority=MESSAGE_PRIORITY_HIGH content=done',
+      },
+      {
+        name: 'subagent uuid sender',
+        content: '[Message] timestamp=2026-12-20T12:05:46Z sender=f3b5ff19-a0e0-4233-8c19-c8c4a7863d2d priority=MESSAGE_PRIORITY_HIGH content=done',
+      },
+      {
+        name: 'system sender',
+        content: '[Message] timestamp=2026-12-20T12:05:46Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] stopped',
+      },
+      {
+        name: 'missing conversationId',
+        content: `[Message] timestamp=2026-12-20T12:05:46Z sender=${convId}/task-99 priority=MESSAGE_PRIORITY_HIGH content=done`,
+        passedConvId: undefined,
+      },
+      {
+        name: 'regex metacharacter does not wildcard-match',
+        content: '[Message] timestamp=2026-12-20T12:05:46Z sender=convXmain+1/task-99 priority=MESSAGE_PRIORITY_HIGH content=done',
+        passedConvId: regexMetaConvId,
+        expectedConvId: regexMetaConvId,
+      },
+      {
+        name: 'task step strictly <= afterStep (equal)',
+        content: `[Message] timestamp=2026-12-20T12:05:46Z sender=${convId}/task-10 priority=MESSAGE_PRIORITY_HIGH content=old task`,
+      },
+      {
+        name: 'task step strictly <= afterStep (less)',
+        content: `[Message] timestamp=2026-12-20T12:05:46Z sender=${convId}/task-5 priority=MESSAGE_PRIORITY_HIGH content=old task`,
+      },
+      {
+        name: 'non-numeric task suffix',
+        content: `[Message] timestamp=2026-12-20T12:05:46Z sender=${convId}/task-123abc priority=MESSAGE_PRIORITY_HIGH content=bad`,
+      },
+      {
+        name: 'negative task suffix',
+        content: `[Message] timestamp=2026-12-20T12:05:46Z sender=${convId}/task--1 priority=MESSAGE_PRIORITY_HIGH content=bad`,
+      },
+      {
+        name: 'mixed own + real timestamped peer envelope after Command output',
+        content: [
+          '<SYSTEM_MESSAGE>',
+          `[Message] timestamp=2026-12-20T12:05:46Z sender=${convId}/task-99 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convId}/task-99" finished with result:`,
+          'Command exited with code 0.',
+          '',
+          'Command output:',
+          'ok',
+          '[Message] timestamp=2026-12-20T12:05:47Z sender=peer priority=MESSAGE_PRIORITY_HIGH content=external',
+          '</SYSTEM_MESSAGE>',
+        ].join('\n'),
+      },
+      {
+        name: 'mixed own + bare peer envelope in separate SYSTEM_MESSAGE block',
+        content: [
+          '<SYSTEM_MESSAGE>',
+          `[Message] sender=${convId}/task-99 content=done`,
+          '</SYSTEM_MESSAGE>',
+          '<SYSTEM_MESSAGE>',
+          '[Message] sender=peer content=external',
+          '</SYSTEM_MESSAGE>',
+        ].join('\n'),
+      },
+    ];
+
+    for (const c of cases) {
+      const owner = new AgyForegroundOwnership(20);
+      const activeConv = c.expectedConvId ?? convId;
+      owner.observe({
+        ...row(10, 'PLANNER_RESPONSE', 'Ask?'),
+        tool_calls: [{ name: 'ask_question', args: { question: 'Q?' } }],
+      }, 100, activeConv);
+      owner.beginTurn();
+      owner.register(1, 'Answer', false, 100);
+      owner.observe(row(120, 'SYSTEM_MESSAGE', c.content, 'SYSTEM'), 150, c.passedConvId ?? (c.name === 'missing conversationId' ? undefined : activeConv));
+      expect(owner.observe(row(121, 'PLANNER_RESPONSE', 'Should be rejected'), 200, activeConv), c.name).toBe(false);
+      expect(await owner.output(1), c.name).toBeUndefined();
+    }
+  });
 });

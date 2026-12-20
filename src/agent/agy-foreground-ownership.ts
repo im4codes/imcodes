@@ -24,6 +24,86 @@ const SLASH_COMMAND_TOKEN_RE = /(?:^|[^\p{L}\p{N}_/])(\/[a-z][a-z0-9_-]*)(?=$|[^
 const TRAILING_SLASH_TOKEN_RE = /\s*(\/[a-z][a-z0-9_-]*)$/i;
 const ONLY_SLASH_TOKENS_RE = /^(?:\s*\/[a-z][a-z0-9_-]*)+$/i;
 const MAX_SLASH_ECHO_PEEL = 16;
+const NATIVE_MESSAGE_WAKEUP_RE = /\[Message\].*sender=/;
+const MESSAGE_HEADER_LINE_RE = /^\[Message\](?=\s|$)/;
+const MESSAGE_HEADER_SENDER_RE = /(?:^|\s)sender=([^\s]+)/g;
+const MESSAGE_HEADER_TIMESTAMP_RE = /(?:^|\s)timestamp=\S+/;
+const MESSAGE_HEADER_CONTENT_RE = /(?:^|\s)content=/;
+const COMMAND_OUTPUT_LINE_RE = /^Command output:\s*$/;
+const SYSTEM_MESSAGE_CLOSE_RE = /^<\/SYSTEM_MESSAGE>\s*$/;
+const SAFE_DECIMAL_STEP_RE = /^\d+$/;
+
+function extractEnvelopeHeaderFields(line: string): string {
+  const rest = line.slice('[Message]'.length);
+  const contentMatch = MESSAGE_HEADER_CONTENT_RE.exec(rest);
+  return contentMatch ? rest.slice(0, contentMatch.index) : rest;
+}
+
+function parseOwnBackgroundTaskStep(sender: string, conversationId: string): number | undefined {
+  const prefix = `${conversationId}/task-`;
+  if (!sender.startsWith(prefix)) return undefined;
+  const rawStep = sender.slice(prefix.length);
+  if (!SAFE_DECIMAL_STEP_RE.test(rawStep)) return undefined;
+  const step = Number(rawStep);
+  return Number.isSafeInteger(step) && step >= 0 ? step : undefined;
+}
+
+/** True only when every real `[Message]` envelope in a SYSTEM_MESSAGE belongs to
+ * `<conversationId>/task-<N>` with numeric `N > afterStep`. Fails closed otherwise. */
+export function isOwnActiveTurnBackgroundTask(
+  row: AgyTranscriptRow,
+  conversationId?: string,
+  afterStep?: number,
+): boolean {
+  if (row.type !== 'SYSTEM_MESSAGE') return false;
+  if (!conversationId || conversationId.trim() !== conversationId) return false;
+  if (afterStep === undefined || !Number.isFinite(afterStep)) return false;
+  const content = row.content ?? '';
+  if (!NATIVE_MESSAGE_WAKEUP_RE.test(content)) return false;
+
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  let envelopeCount = 0;
+  let inCommandOutput = false;
+
+  for (const line of lines) {
+    if (SYSTEM_MESSAGE_CLOSE_RE.test(line)) {
+      inCommandOutput = false;
+      continue;
+    }
+    if (MESSAGE_HEADER_LINE_RE.test(line)) {
+      const headerFields = extractEnvelopeHeaderFields(line);
+      const hasTimestamp = MESSAGE_HEADER_TIMESTAMP_RE.test(headerFields);
+      // Bare `[Message] ...` lines inside a task's Command output section are stdout,
+      // whereas timestamped headers or headers outside Command output are real envelopes.
+      if (envelopeCount > 0 && inCommandOutput && !hasTimestamp) {
+        continue;
+      }
+      inCommandOutput = false;
+      const senders = [...headerFields.matchAll(MESSAGE_HEADER_SENDER_RE)].map(match => match[1]);
+      if (senders.length !== 1) return false;
+      const taskStep = parseOwnBackgroundTaskStep(senders[0]!, conversationId);
+      if (taskStep === undefined || taskStep <= afterStep) return false;
+      envelopeCount += 1;
+      continue;
+    }
+    if (envelopeCount > 0 && COMMAND_OUTPUT_LINE_RE.test(line)) {
+      inCommandOutput = true;
+    }
+  }
+
+  return envelopeCount > 0;
+}
+
+export function isAgyNativeMessageWakeup(
+  row: AgyTranscriptRow,
+  conversationId?: string,
+  afterStep?: number,
+): boolean {
+  if (row.type !== 'SYSTEM_MESSAGE' || !NATIVE_MESSAGE_WAKEUP_RE.test(row.content ?? '')) {
+    return false;
+  }
+  return !isOwnActiveTurnBackgroundTask(row, conversationId, afterStep);
+}
 
 interface PromptAlias {
   text: string;
@@ -735,6 +815,20 @@ export class AgyForegroundOwnership {
     return resume;
   }
 
+  private activeBackgroundTaskAfterStep(): number | undefined {
+    const resume = this.activeInteractiveResume();
+    if (resume) return resume.afterStep;
+    const prompt = this.activeLanePrompt();
+    if (prompt && prompt.inputStep !== undefined && !prompt.output && !prompt.timedOut) {
+      return prompt.inputStep;
+    }
+    return undefined;
+  }
+
+  isNativeMessageWakeup(row: AgyTranscriptRow, conversationId?: string): boolean {
+    return isAgyNativeMessageWakeup(row, conversationId, this.activeBackgroundTaskAfterStep());
+  }
+
   hasInteractiveContinuation(): boolean {
     return this.interactiveAnchor !== undefined;
   }
@@ -816,14 +910,14 @@ export class AgyForegroundOwnership {
     return prompt.output;
   }
 
-  observe(row: AgyTranscriptRow, cursorOrByteEnd?: AgyTranscriptCursor | number): boolean {
+  observe(row: AgyTranscriptRow, cursorOrByteEnd?: AgyTranscriptCursor | number, conversationId?: string): boolean {
     const previousObservedStep = this.lastObservedStep;
     this.lastObservedStep = Math.max(this.lastObservedStep, row.step_index);
     const cursor = normalizeTranscriptCursor(cursorOrByteEnd);
     const resume = this.activeInteractiveResume();
     const watermark = this.continuationWatermark;
     const explicitInput = row.type === 'USER_INPUT' && row.source === 'USER_EXPLICIT';
-    const peerWakeup = row.type === 'SYSTEM_MESSAGE' && /\[Message\].*sender=/.test(row.content ?? '');
+    const peerWakeup = this.isNativeMessageWakeup(row, conversationId);
     if (resume && row.step_index <= resume.afterStep) return false;
     if (resume && cursor && watermark && cursor.incarnation === watermark.incarnation && cursor.byteOffset <= watermark.byteOffset) {
       // A previously unseen input/peer boundary may have been appended between

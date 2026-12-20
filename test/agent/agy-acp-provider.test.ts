@@ -9938,4 +9938,128 @@ rl.on('line', (line) => {
     expect(done).not.toHaveBeenCalled();
     expect(deltas.mock.calls.filter(([, d]) => d.type === 'text')).toHaveLength(0);
   });
+
+  it('does not clear agyPendingNativeQuestion or mark agyReactive on own active-turn background task completion', async () => {
+    const { provider } = await setup('native-child-no-owned-output');
+    const id = await route(provider);
+    const state = (provider as any).sessions.get(id);
+    const nativeId = '603298d6-e256-4d18-b4e8-b2d069146dc9';
+    state.acpSessionId = nativeId;
+    const { AgyForegroundOwnership } = await import('../../src/agent/agy-foreground-ownership.js');
+    const owner = new AgyForegroundOwnership(50);
+    owner.authoritative = true;
+    state.agyForeground = owner;
+
+    // Bind an active foreground turn at step 100 and record an open interactive question at step 101.
+    owner.beginTurn();
+    owner.register(1, 'run deploy');
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 100,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      source: 'USER_EXPLICIT',
+      content: '<USER_REQUEST>run deploy</USER_REQUEST>',
+    });
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 101,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Confirm?',
+      tool_calls: [{ name: 'ask_question', args: { question: 'Confirm?' } }],
+    });
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 101 });
+    expect(Boolean(state.agyReactive)).toBe(false);
+
+    // Own active-turn background task completion (task-105 > 100) must NOT clear pending question or flip reactive.
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 106,
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content: [
+        '<SYSTEM_MESSAGE>',
+        `[Message] timestamp=2026-12-20T12:05:46Z sender=${nativeId}/task-105 priority=MESSAGE_PRIORITY_HIGH content=Task id "${nativeId}/task-105" finished with result:`,
+        'Command exited with code 0.',
+        '',
+        'Command output:',
+        'ok',
+        '</SYSTEM_MESSAGE>',
+      ].join('\n'),
+    });
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 101 });
+    expect(Boolean(state.agyReactive)).toBe(false);
+
+    // External peer wakeup MUST still clear agyPendingNativeQuestion and trigger reactive handling once no active lane remains.
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 107,
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content: '[Message] timestamp=2026-12-20T12:05:47Z sender=peer-uuid priority=MESSAGE_PRIORITY_HIGH content=wake',
+    });
+    expect(state.agyPendingNativeQuestion).toBeUndefined();
+    expect(Boolean(state.agyReactive)).toBe(false);
+
+    // Without an active lane, external wakeup sets agyReactive = true.
+    owner.releaseTurn();
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 108,
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content: '[Message] timestamp=2026-12-20T12:05:48Z sender=peer-uuid priority=MESSAGE_PRIORITY_HIGH content=wake-idle',
+    });
+    expect(state.agyReactive).toBe(true);
+  });
+
+  it('attributes ask_question interactiveResume output after own background task completion in handleAgyTranscriptRow', async () => {
+    const { provider } = await setup('native-child-no-owned-output');
+    const id = await route(provider);
+    const state = (provider as any).sessions.get(id);
+    const nativeId = '603298d6-e256-4d18-b4e8-b2d069146dc9';
+    state.acpSessionId = nativeId;
+    const { AgyForegroundOwnership } = await import('../../src/agent/agy-foreground-ownership.js');
+    const owner = new AgyForegroundOwnership(50);
+    owner.authoritative = true;
+    state.agyForeground = owner;
+
+    // ask_question settles step 1193 -> ask.answer resumes without USER_INPUT.
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 1193,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Pick one',
+      tool_calls: [{ name: 'ask_question', args: { question: 'Pick?' } }],
+    });
+    owner.beginTurn();
+    owner.register(2, 'Option A', false, 100);
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 1194,
+      type: 'GENERIC',
+      status: 'DONE',
+      source: 'MODEL',
+      content: 'Option A',
+    }, 150);
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 1223,
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content: [
+        '<SYSTEM_MESSAGE>',
+        `[Message] timestamp=2026-12-20T12:05:46Z sender=${nativeId}/task-1220 priority=MESSAGE_PRIORITY_HIGH content=Task id "${nativeId}/task-1220" finished with result:`,
+        'Command exited with code 0.',
+        '',
+        'Command output:',
+        'done',
+        '</SYSTEM_MESSAGE>',
+      ].join('\n'),
+    }, 200);
+    expect(Boolean(state.agyReactive)).toBe(false);
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 1242,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'RESUMED-AFTER-BG-TASK',
+    }, 250);
+    const out = await owner.output(2);
+    expect(out?.step_index).toBe(1242);
+    expect(out?.content).toBe('RESUMED-AFTER-BG-TASK');
+  });
 });
