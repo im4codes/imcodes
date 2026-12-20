@@ -1623,7 +1623,9 @@ vi.mock('../src/components/CloneSessionGroupDialog.js', () => ({
 vi.mock('../src/components/StartDiscussionDialog.js', () => ({ StartDiscussionDialog: textComponent('start-discussion-dialog') }));
 vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/components/AskQuestionDialog.js')>(),
-  resolveAskQuestionSource: (sessionName: string, sessions: any[], subSessions: any[]) => {
+  resolveAskQuestionSource: (sessionName: string, sessions: any[], subSessions: any[], serverName?: string | null) => {
+    const normalizedServerLabel = typeof serverName === 'string' ? serverName.trim() || undefined : undefined;
+    const serverField = normalizedServerLabel ? { serverLabel: normalizedServerLabel } : {};
     if (sessionName.startsWith('deck_sub_')) {
       const sub = subSessions.find((s) => s.sessionName === sessionName);
       const parent = sub?.parentSession ? sessions.find((s) => s.name === sub.parentSession) : undefined;
@@ -1631,24 +1633,27 @@ vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => ({
         kind: 'subsession' as const,
         label: sub?.label || 'Worker',
         ...(parent ? { parentLabel: parent.label || parent.project || 'Brain' } : {}),
+        ...serverField,
       };
     }
     const main = sessions.find((s) => s.name === sessionName);
     return {
       kind: 'tab' as const,
       label: main?.label || main?.project || 'Brain',
+      ...serverField,
     };
   },
-  AskQuestionDialog: ({ pending, pendingItems, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }: any) => {
+  AskQuestionDialog: ({ pending, pendingItems, sourceServerLabel, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }: any) => {
     const items = Array.isArray(pendingItems) && pendingItems.length > 0
       ? pendingItems
-      : [{ pending, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }];
+      : [{ pending, sourceServerLabel, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }];
     if (items.length === 1) {
       const item = items[0];
       return (
         <div
           data-testid="ask-question-dialog"
           data-tool-use-id={item.pending?.toolUseId ?? ''}
+          data-source-server-label={item.sourceServerLabel ?? ''}
           data-source-label={item.sourceLabel ?? ''}
           data-source-parent-label={item.sourceParentLabel ?? ''}
           data-source-kind={item.sourceKind ?? ''}
@@ -1676,6 +1681,7 @@ vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => ({
             key={item.pending?.toolUseId ?? item.pending?.sessionName}
             data-testid="ask-question-dialog"
             data-tool-use-id={item.pending?.toolUseId ?? ''}
+            data-source-server-label={item.sourceServerLabel ?? ''}
             data-source-label={item.sourceLabel ?? ''}
             data-source-parent-label={item.sourceParentLabel ?? ''}
             data-source-kind={item.sourceKind ?? ''}
@@ -10322,6 +10328,7 @@ describe('App shell', () => {
       });
 
       const dialog = await screen.findByTestId('ask-question-dialog');
+      expect(dialog.getAttribute('data-source-server-label')).toBe('Alpha Server');
       expect(dialog.getAttribute('data-source-kind')).toBe('tab');
       expect(dialog.getAttribute('data-source-label')).toBe('Beta Tab');
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
@@ -10405,6 +10412,7 @@ describe('App shell', () => {
       });
 
       const dialog = await screen.findByTestId('ask-question-dialog');
+      expect(dialog.getAttribute('data-source-server-label')).toBe('Alpha Server');
       expect(dialog.getAttribute('data-source-kind')).toBe('subsession');
       expect(dialog.getAttribute('data-source-parent-label')).toBe('Alpha Brain');
       expect(dialog.getAttribute('data-source-label')).toBe('Helper Worker');

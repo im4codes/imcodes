@@ -125,9 +125,10 @@ describe('AskQuestionDialog', () => {
   it('displays main tab source label and handles Go to chat without dismissing', () => {
     const onJumpToSession = vi.fn();
     const onDismiss = vi.fn();
-    render(
+    const { rerender } = render(
       <AskQuestionDialog
         pending={{ ...makePending(), sessionName: 'deck_beta_brain' }}
+        sourceServerLabel="k1-srv"
         sourceLabel="Beta Repo"
         sourceKind="tab"
         onJumpToSession={onJumpToSession}
@@ -137,17 +138,31 @@ describe('AskQuestionDialog', () => {
     );
 
     expect(screen.getByText('来自标签页')).toBeTruthy();
-    expect(screen.getByText('Beta Repo')).toBeTruthy();
+    const sourceEl = screen.getByText('k1-srv › Beta Repo');
+    expect(sourceEl.getAttribute('title')).toBe('k1-srv › Beta Repo');
     const jumpBtn = screen.getByRole('button', { name: '查看对话' });
     fireEvent.click(jumpBtn);
     expect(onJumpToSession).toHaveBeenCalledTimes(1);
     expect(onDismiss).not.toHaveBeenCalled();
+
+    rerender(
+      <AskQuestionDialog
+        pending={{ ...makePending(), sessionName: 'deck_beta_brain' }}
+        sourceServerLabel="   "
+        sourceLabel="Beta Repo"
+        sourceKind="tab"
+        onDismiss={onDismiss}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Beta Repo').getAttribute('title')).toBe('Beta Repo');
   });
 
   it('displays parent › sub-session source label and handles missing parent cleanly', () => {
     const { rerender } = render(
       <AskQuestionDialog
         pending={makePending()}
+        sourceServerLabel="mini"
         sourceLabel="Worker Alpha"
         sourceParentLabel="Main Tab"
         sourceKind="subsession"
@@ -157,7 +172,19 @@ describe('AskQuestionDialog', () => {
     );
 
     expect(screen.getByText('来自子会话')).toBeTruthy();
-    expect(screen.getByText('Main Tab › Worker Alpha')).toBeTruthy();
+    expect(screen.getByText('mini › Main Tab › Worker Alpha').getAttribute('title')).toBe('mini › Main Tab › Worker Alpha');
+
+    rerender(
+      <AskQuestionDialog
+        pending={makePending()}
+        sourceServerLabel="mini"
+        sourceLabel="Worker Alpha"
+        sourceKind="subsession"
+        onDismiss={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('mini › Worker Alpha').getAttribute('title')).toBe('mini › Worker Alpha');
 
     rerender(
       <AskQuestionDialog
@@ -172,7 +199,7 @@ describe('AskQuestionDialog', () => {
     expect(screen.queryByText(/undefined/)).toBeNull();
   });
 
-  it('resolveAskQuestionSource prefers readable labels/projects and falls back gracefully without undefined', () => {
+  it('resolveAskQuestionSource prefers readable labels/projects, includes trimmed serverLabel when provided, and stays backward compatible', () => {
     const sessions = [
       { name: 'deck_alpha_brain', label: 'Alpha Tab', project: 'alpha-repo' },
       { name: 'deck_beta_brain', label: null, project: 'beta-repo' },
@@ -184,6 +211,15 @@ describe('AskQuestionDialog', () => {
     ];
 
     expect(resolveAskQuestionSource('deck_alpha_brain', sessions, subSessions)).toEqual({
+      kind: 'tab',
+      label: 'Alpha Tab',
+    });
+    expect(resolveAskQuestionSource('deck_alpha_brain', sessions, subSessions, '  srv-prod  ')).toEqual({
+      kind: 'tab',
+      label: 'Alpha Tab',
+      serverLabel: 'srv-prod',
+    });
+    expect(resolveAskQuestionSource('deck_alpha_brain', sessions, subSessions, '   ')).toEqual({
       kind: 'tab',
       label: 'Alpha Tab',
     });
@@ -200,9 +236,16 @@ describe('AskQuestionDialog', () => {
       label: 'Reviewer',
       parentLabel: 'Alpha Tab',
     });
-    expect(resolveAskQuestionSource('deck_sub_2', sessions, subSessions)).toEqual({
+    expect(resolveAskQuestionSource('deck_sub_1', sessions, subSessions, 'k1-srv')).toEqual({
+      kind: 'subsession',
+      label: 'Reviewer',
+      parentLabel: 'Alpha Tab',
+      serverLabel: 'k1-srv',
+    });
+    expect(resolveAskQuestionSource('deck_sub_2', sessions, subSessions, 'k1-srv')).toEqual({
       kind: 'subsession',
       label: 'Worker',
+      serverLabel: 'k1-srv',
     });
   });
 
@@ -664,6 +707,7 @@ describe('AskQuestionDialog', () => {
       header: string,
       onSubmit: (a: string) => void,
       onDismiss: () => void,
+      sourceServerLabel?: string,
     ): AskQuestionDeckItem => ({
       pending: {
         sessionName,
@@ -675,19 +719,22 @@ describe('AskQuestionDialog', () => {
           options: [{ label: 'Option A' }, { label: 'Option B' }],
         }],
       },
+      sourceServerLabel,
       sourceLabel,
       sourceKind: sessionName.startsWith('deck_sub_') ? 'subsession' : 'tab',
       onSubmit,
       onDismiss,
     });
 
-    const item1 = makeItem('tu-card-1', 'deck_alpha_brain', 'Alpha', 'Auth', submit1, dismiss1);
-    const item2 = makeItem('tu-card-2', 'deck_sub_w1', 'Worker 1', 'DB', submit2, dismiss2);
+    const item1 = makeItem('tu-card-1', 'deck_alpha_brain', 'Alpha', 'Auth', submit1, dismiss1, 'srv-a');
+    const item2 = makeItem('tu-card-2', 'deck_sub_w1', 'Worker 1', 'DB', submit2, dismiss2, 'srv-b');
 
     const { container, rerender } = render(<AskQuestionDialogDeck items={[item1, item2]} />);
     expect(container.querySelector('.ask-dialog-overlay.has-multi-cards')).not.toBeNull();
     expect(container.querySelector('.ask-dialog-deck.is-multi-cards')).not.toBeNull();
     expect(container.querySelectorAll('.ask-dialog.in-deck').length).toBe(2);
+    expect(container.querySelector('.ask-dialog[data-tool-use-id="tu-card-1"] .ask-source-name')?.textContent).toBe('srv-a › Alpha');
+    expect(container.querySelector('.ask-dialog[data-tool-use-id="tu-card-2"] .ask-source-name')?.textContent).toBe('srv-b › Worker 1');
 
     const deckCounter = container.querySelector('.ask-deck-pager .ask-pager-counter')!;
     expect(deckCounter.textContent).toBe('1 / 2');

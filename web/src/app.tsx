@@ -26865,10 +26865,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       )}
 
       {pendingQuestions.length > 0 && wsRef.current && (() => {
+        const askSourceServerName = resolvedSelectedServerName
+          ?? (selectedServerId ? liveActivityServerNamesById[selectedServerId] ?? null : null);
         const deckItems: AskQuestionDeckItem[] = pendingQuestions.map((pq) => {
-          const source = resolveAskQuestionSource(pq.sessionName, sessions, subSessions);
+          const source = resolveAskQuestionSource(pq.sessionName, sessions, subSessions, askSourceServerName);
           return {
             pending: pq,
+            sourceServerLabel: source.serverLabel,
             sourceLabel: source.label,
             sourceParentLabel: source.parentLabel,
             sourceKind: source.kind,
@@ -26885,6 +26888,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return (
           <AskQuestionDialog
             pending={first.pending}
+            sourceServerLabel={first.sourceServerLabel}
             sourceLabel={first.sourceLabel}
             sourceParentLabel={first.sourceParentLabel}
             sourceKind={first.sourceKind}

@@ -28,6 +28,7 @@ export interface AskQuestionDeckItem {
   pending: PendingQuestion;
   onSubmit: (answer: string) => void;
   onDismiss: () => void;
+  sourceServerLabel?: string;
   sourceLabel?: string;
   sourceParentLabel?: string;
   sourceKind?: 'tab' | 'subsession';
@@ -38,6 +39,7 @@ export interface AskQuestionSourceInfo {
   kind: 'tab' | 'subsession';
   label: string;
   parentLabel?: string;
+  serverLabel?: string;
 }
 
 function readableSessionFallback(sessionName: string): string {
@@ -53,7 +55,10 @@ export function resolveAskQuestionSource(
   sessionName: string,
   sessions: ReadonlyArray<{ name: string; label?: string | null; project?: string | null }>,
   subSessions: ReadonlyArray<{ sessionName: string; label?: string | null; parentSession?: string | null }>,
+  serverName?: string | null,
 ): AskQuestionSourceInfo {
+  const normalizedServerLabel = serverName?.trim() || undefined;
+  const serverField = normalizedServerLabel ? { serverLabel: normalizedServerLabel } : {};
   if (isSubSessionName(sessionName)) {
     const sub = subSessions.find((s) => s.sessionName === sessionName);
     const label = pickReadableSessionDisplay([sub?.label], sessionName)
@@ -66,19 +71,20 @@ export function resolveAskQuestionSource(
         ?? readableSessionFallback(parent.name))
       : undefined;
     return parentLabel
-      ? { kind: 'subsession', label, parentLabel }
-      : { kind: 'subsession', label };
+      ? { kind: 'subsession', label, parentLabel, ...serverField }
+      : { kind: 'subsession', label, ...serverField };
   }
   const main = sessions.find((s) => s.name === sessionName);
   const label = pickReadableSessionDisplay([main?.label, main?.project], sessionName)
     ?? readableSessionFallback(sessionName);
-  return { kind: 'tab', label };
+  return { kind: 'tab', label, ...serverField };
 }
 
 interface Props {
   pending: PendingQuestion;
   onSubmit: (answer: string) => void;
   onDismiss: () => void;
+  sourceServerLabel?: string;
   sourceLabel?: string;
   sourceParentLabel?: string;
   sourceKind?: 'tab' | 'subsession';
@@ -477,14 +483,15 @@ function AskQuestionCard({
   item: AskQuestionDeckItem;
   isDeckMulti: boolean;
 }) {
-  const { pending, onSubmit, onDismiss, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession } = item;
+  const { pending, onSubmit, onDismiss, sourceServerLabel, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession } = item;
   const { t } = useTranslation();
   const { questions } = pending;
   const resolvedKind = sourceKind ?? (isSubSessionName(pending.sessionName) ? 'subsession' : 'tab');
+  const displayServerLabel = sourceServerLabel?.trim() || undefined;
   const displaySourceLabel = sourceLabel?.trim() || readableSessionFallback(pending.sessionName) || undefined;
   const displayParentLabel = sourceParentLabel?.trim() || undefined;
   const fullSourceName = displaySourceLabel
-    ? (displayParentLabel ? `${displayParentLabel} › ${displaySourceLabel}` : displaySourceLabel)
+    ? [displayServerLabel, displayParentLabel, displaySourceLabel].filter(Boolean).join(' › ')
     : undefined;
   const displayQuestions = useMemo(
     () => questions.map((q) => localizeAskQuestionItem(q, t)),
@@ -691,6 +698,7 @@ export function AskQuestionDialog(props: Props) {
       pending: props.pending,
       onSubmit: props.onSubmit,
       onDismiss: props.onDismiss,
+      sourceServerLabel: props.sourceServerLabel,
       sourceLabel: props.sourceLabel,
       sourceParentLabel: props.sourceParentLabel,
       sourceKind: props.sourceKind,
@@ -749,6 +757,7 @@ export function AskQuestionDialogDeck({ items }: { items: ReadonlyArray<AskQuest
       pending={first.pending}
       onSubmit={first.onSubmit}
       onDismiss={first.onDismiss}
+      sourceServerLabel={first.sourceServerLabel}
       sourceLabel={first.sourceLabel}
       sourceParentLabel={first.sourceParentLabel}
       sourceKind={first.sourceKind}
