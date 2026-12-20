@@ -148,7 +148,7 @@ describe('AtPicker', () => {
 
   it.each([
     ['ArrowDown', 'team'],
-    ['ArrowUp', '🖥️'],
+    ['ArrowUp', '🌐'],
   ])('applies the first %s pressed immediately after the picker mounts', (keyName, highlightedText) => {
     const wsClient = {
       connected: true,
@@ -707,9 +707,9 @@ describe('AtPicker', () => {
     expect(screen.queryByText('agents')).toBeNull();
   });
 
-  it('renders semantic <button type="button"> back buttons that prevent blur and return to chooser across all 6 sub-categories', async () => {
+  it('renders semantic <button type="button"> back buttons that prevent blur and return to chooser across all 7 sub-categories', async () => {
     const { container } = render(pickerWithQuery('', { serverId: 'srv1' }));
-    // chooser has 6 options: [files(0), team(1), agents(2), aliases(3), skills(4), machines(5)]
+    // chooser has 7 options: [files(0), team(1), agents(2), aliases(3), skills(4), machines(5), servers(6)]
     const categories: Array<{ idx: number; expectedBackHighlightIdx: number }> = [
       { idx: 0, expectedBackHighlightIdx: 0 }, // files
       { idx: 1, expectedBackHighlightIdx: 1 }, // team
@@ -717,11 +717,12 @@ describe('AtPicker', () => {
       { idx: 3, expectedBackHighlightIdx: 3 }, // aliases
       { idx: 4, expectedBackHighlightIdx: 4 }, // skills
       { idx: 5, expectedBackHighlightIdx: 5 }, // machines
+      { idx: 6, expectedBackHighlightIdx: 6 }, // servers
     ];
 
     for (const { idx, expectedBackHighlightIdx } of categories) {
       const chooserOptions = container.querySelectorAll('[role="listbox"] > [role="option"]');
-      expect(chooserOptions).toHaveLength(6);
+      expect(chooserOptions).toHaveLength(7);
       fireEvent.click(chooserOptions[idx] as HTMLElement);
       await flush();
 
@@ -736,7 +737,7 @@ describe('AtPicker', () => {
 
       fireEvent.click(backBtn!);
       const restoredOptions = Array.from(container.querySelectorAll('[role="listbox"] > [role="option"]'));
-      expect(restoredOptions).toHaveLength(6);
+      expect(restoredOptions).toHaveLength(7);
       expect(restoredOptions[expectedBackHighlightIdx]?.getAttribute('aria-selected')).toBe('true');
       expect(restoredOptions[expectedBackHighlightIdx]?.getAttribute('data-hl')).toBe('true');
     }
@@ -785,12 +786,12 @@ describe('AtPicker', () => {
     const chooserListbox = container.querySelector('[role="listbox"]') as HTMLElement;
     expect(chooserListbox).not.toBeNull();
     let options = Array.from(chooserListbox.querySelectorAll('[role="option"]'));
-    expect(options).toHaveLength(6);
-    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false', 'false', 'false']);
+    expect(options).toHaveLength(7);
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false', 'false', 'false', 'false']);
     fireEvent.keyDown(document, { key: 'ArrowDown' });
-    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['false', 'true', 'false', 'false', 'false', 'false']);
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['false', 'true', 'false', 'false', 'false', 'false', 'false']);
     fireEvent.keyDown(document, { key: 'ArrowUp' });
-    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false', 'false', 'false']);
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false', 'false', 'false', 'false']);
 
     // 2. Team: listbox wraps only combo options (not back button or footer hint)
     fireEvent.click(options[1] as HTMLElement);
@@ -944,7 +945,7 @@ describe('AtPicker', () => {
       expect(onLaunchTeam).not.toHaveBeenCalled();
 
       fireEvent.click(backBtn);
-      expect(container.querySelectorAll('[role="listbox"] > [role="option"]')).toHaveLength(6);
+      expect(container.querySelectorAll('[role="listbox"] > [role="option"]')).toHaveLength(7);
       if (expectedReturnCategory) {
         expect(container.querySelector('[data-hl="true"]')?.textContent).toContain(expectedReturnCategory);
       }
