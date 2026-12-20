@@ -15361,6 +15361,334 @@ c4.commit(); c4.close()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn onekvm_app_config_nested_atx_discovery_and_fallback_contracts() {
+    use super::driver::{
+        onekvm_sql_kv_projection, parse_onekvm_atx_config_json,
+        query_onekvm_atx_raw_json_from_db, read_onekvm_atx_config_from_db,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "imcodes-onekvm-app-config-atx-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let onecloud_db = dir.join("onecloud_app_config.db");
+    let atx_wins_enabled_db = dir.join("atx_wins_enabled.db");
+    let atx_wins_disabled_db = dir.join("atx_wins_disabled.db");
+    let app_config_wins_disabled_db = dir.join("app_config_wins_disabled.db");
+    let malformed_atx_falls_back_db = dir.join("malformed_atx_falls_back.db");
+    let generic_key_db = dir.join("generic_key.db");
+    let without_rowid_db = dir.join("without_rowid.db");
+    let disabled_db = dir.join("disabled.db");
+    let serial_db = dir.join("serial.db");
+    let empty_db = dir.join("empty.db");
+    let missing_atx_db = dir.join("missing_atx.db");
+    let name_val_app_config_db = dir.join("name_val_app_config.db");
+    let name_val_atx_wins_db = dir.join("name_val_atx_wins.db");
+    let name_val_generic_db = dir.join("name_val_generic.db");
+    let atx_col_non_json_db = dir.join("atx_col_non_json.db");
+    let multi_col_non_json_db = dir.join("multi_col_non_json.db");
+
+    let create_script = r#"
+import json, sqlite3, sys
+
+def pin(enabled, device, pin_num, active_level):
+    return {"enabled": enabled, "device": device, "pin": pin_num, "active_level": active_level}
+
+onecloud_app_config = {
+    "initialized": True,
+    "rustdesk": {"password": "SECRET_RUSTDESK_PASSWORD", "relay": "SECRET_RELAY_HOST"},
+    "auth": {"device_password": "SECRET_DEVICE_PASSWORD", "password": "SECRET_AUTH_PASSWORD"},
+    "mcp": {"api_key": "SECRET_MCP_API_KEY"},
+    "stream": {"token": "SECRET_STREAM_TOKEN"},
+    "padding": "X" * 20000,
+    "atx": {
+        "enabled": True,
+        "driver": "gpio",
+        "device": "",
+        "baud_rate": 9600,
+        "power": pin(True, "/dev/gpiochip1", 7, "low"),
+        "reset": pin(False, "", 1, "high"),
+        "led": pin(False, "", 0, "high"),
+        "hdd": pin(False, "", 0, "high"),
+    },
+}
+
+alt_atx_9 = {
+    "enabled": True,
+    "driver": "gpio",
+    "power": pin(True, "/dev/gpiochip1", 9, "high"),
+    "reset": pin(False, "", 1, "high"),
+    "led": pin(False, "", 0, "high"),
+    "hdd": pin(False, "", 0, "high"),
+}
+
+alt_atx_11 = {
+    "enabled": True,
+    "driver": "gpio",
+    "power": pin(True, "/dev/gpiochip1", 11, "low"),
+    "reset": pin(False, "", 1, "high"),
+    "led": pin(False, "", 0, "high"),
+    "hdd": pin(False, "", 0, "high"),
+}
+
+disabled_atx = {
+    "enabled": False,
+    "driver": "gpio",
+    "power": pin(True, "/dev/gpiochip1", 7, "low"),
+}
+
+serial_atx = {
+    "enabled": True,
+    "driver": "serial",
+    "device": "/dev/ttyUSB0",
+    "power": pin(True, "/dev/gpiochip1", 7, "low"),
+}
+
+def make_kv(path, rows, without_rowid=False):
+    c = sqlite3.connect(path)
+    suffix = " WITHOUT ROWID" if without_rowid else ""
+    c.execute(f"CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT){suffix}")
+    for k, v in rows:
+        c.execute("INSERT INTO config VALUES (?, ?, '2026-01-01T00:00:00Z')", (k, v))
+    c.commit(); c.close()
+
+def make_nv(path, rows):
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE config (name TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
+    for k, v in rows:
+        c.execute("INSERT INTO config VALUES (?, ?, '2026-01-01T00:00:00Z')", (k, v))
+    c.commit(); c.close()
+
+args = sys.argv[1:]
+# 0: Exact onecloud schema/payload with non-JSON sibling row before app_config
+make_kv(args[0], [
+    ("version", "plain-text-not-json"),
+    ("a_custom", json.dumps({"atx": alt_atx_11})),
+    ("app_config", json.dumps(onecloud_app_config)),
+])
+# 1: key='atx' (enabled pin 9) beats key='app_config' (pin 7)
+make_kv(args[1], [
+    ("version", "not-json"),
+    ("app_config", json.dumps(onecloud_app_config)),
+    ("atx", json.dumps(alt_atx_9)),
+])
+# 2: key='atx' (disabled) beats key='app_config' (enabled)
+make_kv(args[2], [
+    ("app_config", json.dumps(onecloud_app_config)),
+    ("atx", json.dumps(disabled_atx)),
+])
+# 3: key='app_config' (disabled) beats generic key='a_custom' (enabled)
+make_kv(args[3], [
+    ("a_custom", json.dumps({"atx": alt_atx_11})),
+    ("app_config", json.dumps({"initialized": True, "atx": disabled_atx})),
+])
+# 4: malformed JSON in key='atx' does not crash and falls back to app_config
+make_kv(args[4], [
+    ("atx", "{malformed-json"),
+    ("app_config", json.dumps(onecloud_app_config)),
+])
+# 5: generic $.atx rows ordered deterministically by key ASC (a_first beats z_second)
+make_kv(args[5], [
+    ("version", "plain-text"),
+    ("z_second", json.dumps({"atx": alt_atx_9})),
+    ("a_first", json.dumps({"atx": alt_atx_11})),
+])
+# 6: WITHOUT ROWID table with generic $.atx rows
+make_kv(args[6], [
+    ("version", "plain-text"),
+    ("z_second", json.dumps({"atx": alt_atx_9})),
+    ("a_first", json.dumps({"atx": alt_atx_11})),
+], without_rowid=True)
+# 7: disabled app_config.atx
+make_kv(args[7], [("app_config", json.dumps({"atx": disabled_atx}))])
+# 8: non-gpio driver
+make_kv(args[8], [("app_config", json.dumps({"atx": serial_atx}))])
+# 9: empty config table
+make_kv(args[9], [])
+# 10: app_config missing atx
+make_kv(args[10], [
+    ("version", "plain-text"),
+    ("app_config", json.dumps({"initialized": True, "rustdesk": {"password": "SECRET_RUSTDESK_PASSWORD"}})),
+])
+# 11-13: name/value variants
+make_nv(args[11], [
+    ("version", "plain-text"),
+    ("a_custom", json.dumps({"atx": alt_atx_11})),
+    ("app_config", json.dumps(onecloud_app_config)),
+])
+make_nv(args[12], [
+    ("app_config", json.dumps(onecloud_app_config)),
+    ("atx", json.dumps(alt_atx_9)),
+])
+make_nv(args[13], [
+    ("version", "plain-text"),
+    ("z_second", json.dumps({"atx": alt_atx_9})),
+    ("a_first", json.dumps({"atx": alt_atx_11})),
+])
+# 14: atx column variant with non-JSON row before valid row
+c14 = sqlite3.connect(args[14])
+c14.execute("CREATE TABLE config (atx TEXT)")
+c14.execute("INSERT INTO config VALUES ('not-json')")
+c14.execute("INSERT INTO config VALUES (?)", (json.dumps(onecloud_app_config["atx"]),))
+c14.commit(); c14.close()
+# 15: multi-column variant with non-JSON row before valid row
+c15 = sqlite3.connect(args[15])
+c15.execute("CREATE TABLE config (data TEXT, config TEXT)")
+c15.execute("INSERT INTO config VALUES ('not-json', 'still-not-json')")
+c15.execute("INSERT INTO config VALUES (?, ?)", (json.dumps(onecloud_app_config), "{}"))
+c15.commit(); c15.close()
+"#;
+    let status = std::process::Command::new("python3")
+        .args([
+            "-c",
+            create_script,
+            onecloud_db.to_str().unwrap(),
+            atx_wins_enabled_db.to_str().unwrap(),
+            atx_wins_disabled_db.to_str().unwrap(),
+            app_config_wins_disabled_db.to_str().unwrap(),
+            malformed_atx_falls_back_db.to_str().unwrap(),
+            generic_key_db.to_str().unwrap(),
+            without_rowid_db.to_str().unwrap(),
+            disabled_db.to_str().unwrap(),
+            serial_db.to_str().unwrap(),
+            empty_db.to_str().unwrap(),
+            missing_atx_db.to_str().unwrap(),
+            name_val_app_config_db.to_str().unwrap(),
+            name_val_atx_wins_db.to_str().unwrap(),
+            name_val_generic_db.to_str().unwrap(),
+            atx_col_non_json_db.to_str().unwrap(),
+            multi_col_non_json_db.to_str().unwrap(),
+        ])
+        .status()
+        .expect("python3 available to create temp sqlite fixtures");
+    assert!(status.success());
+
+    let sql_fallback_query = onekvm_sql_kv_projection();
+    let run_sqlite3_fallback = |db_path: &std::path::Path| -> Option<String> {
+        let output = std::process::Command::new("sqlite3")
+            .args(["-readonly", db_path.to_str().unwrap(), &sql_fallback_query])
+            .output()
+            .expect("sqlite3 cli available to validate fallback projection");
+        assert!(
+            output.status.success(),
+            "sqlite3 fallback failed for {}: {}",
+            db_path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let s = String::from_utf8(output.stdout).unwrap();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+
+    let forbidden_secrets = [
+        "SECRET_RUSTDESK_PASSWORD",
+        "SECRET_RELAY_HOST",
+        "SECRET_DEVICE_PASSWORD",
+        "SECRET_AUTH_PASSWORD",
+        "SECRET_MCP_API_KEY",
+        "SECRET_STREAM_TOKEN",
+        "rustdesk",
+        "device_password",
+        "api_key",
+        "password",
+        "initialized",
+        "auth",
+        "mcp",
+        "stream",
+    ];
+    let assert_no_secrets = |label: &str, raw: &str| {
+        for forbidden in forbidden_secrets {
+            assert!(
+                !raw.contains(forbidden),
+                "{label} raw projection leaked {forbidden:?}: {raw}"
+            );
+        }
+    };
+
+    // Exact onecloud app_config (with >20KB padding + secrets + non-JSON sibling row) via BOTH Python and sqlite3 fallback.
+    for (label, db_path, expected_power) in [
+        ("onecloud_app_config", &onecloud_db, Some("gpiochip:/dev/gpiochip1:7:low")),
+        ("atx_wins_enabled", &atx_wins_enabled_db, Some("gpiochip:/dev/gpiochip1:9:high")),
+        ("atx_wins_disabled", &atx_wins_disabled_db, None),
+        ("app_config_wins_disabled", &app_config_wins_disabled_db, None),
+        ("malformed_atx_falls_back", &malformed_atx_falls_back_db, Some("gpiochip:/dev/gpiochip1:7:low")),
+        ("generic_key", &generic_key_db, Some("gpiochip:/dev/gpiochip1:11:low")),
+        ("without_rowid", &without_rowid_db, Some("gpiochip:/dev/gpiochip1:11:low")),
+        ("disabled", &disabled_db, None),
+        ("serial", &serial_db, None),
+    ] {
+        let py_raw = query_onekvm_atx_raw_json_from_db(db_path)
+            .unwrap_or_else(|| panic!("{label} python query returned None"));
+        assert_no_secrets(&format!("{label}[py]"), &py_raw);
+        let py_cfg = read_onekvm_atx_config_from_db(db_path);
+        assert_eq!(
+            py_cfg.as_ref().and_then(|c| c.power.as_deref()),
+            expected_power,
+            "{label}[py] power mismatch"
+        );
+        if let Some(c) = &py_cfg {
+            assert_eq!(c.reset, None);
+            assert_eq!(c.power_led, None);
+            assert_eq!(c.hdd_led, None);
+        }
+
+        let sql_raw = run_sqlite3_fallback(db_path)
+            .unwrap_or_else(|| panic!("{label} sqlite3 fallback returned None"));
+        assert_no_secrets(&format!("{label}[sqlite3]"), &sql_raw);
+        let sql_cfg = parse_onekvm_atx_config_json(&sql_raw);
+        assert_eq!(
+            sql_cfg.as_ref().and_then(|c| c.power.as_deref()),
+            expected_power,
+            "{label}[sqlite3] power mismatch"
+        );
+        if let Some(c) = &sql_cfg {
+            assert_eq!(c.reset, None);
+            assert_eq!(c.power_led, None);
+            assert_eq!(c.hdd_led, None);
+        }
+    }
+
+    // Empty table and app_config without atx return None on both paths.
+    for (label, db_path) in [("empty", &empty_db), ("missing_atx", &missing_atx_db)] {
+        assert!(
+            query_onekvm_atx_raw_json_from_db(db_path).is_none(),
+            "{label}[py] expected None"
+        );
+        assert!(
+            run_sqlite3_fallback(db_path).is_none(),
+            "{label}[sqlite3] expected None"
+        );
+    }
+
+    // name/value, atx-column, and multi-column variants via Python path.
+    for (label, db_path, expected_power) in [
+        ("name_val_app_config", &name_val_app_config_db, "gpiochip:/dev/gpiochip1:7:low"),
+        ("name_val_atx_wins", &name_val_atx_wins_db, "gpiochip:/dev/gpiochip1:9:high"),
+        ("name_val_generic", &name_val_generic_db, "gpiochip:/dev/gpiochip1:11:low"),
+        ("atx_col_non_json", &atx_col_non_json_db, "gpiochip:/dev/gpiochip1:7:low"),
+        ("multi_col_non_json", &multi_col_non_json_db, "gpiochip:/dev/gpiochip1:7:low"),
+    ] {
+        let raw = query_onekvm_atx_raw_json_from_db(db_path)
+            .unwrap_or_else(|| panic!("{label} python query returned None"));
+        assert_no_secrets(label, &raw);
+        let cfg = read_onekvm_atx_config_from_db(db_path)
+            .unwrap_or_else(|| panic!("{label} expected parsed config"));
+        assert_eq!(cfg.power.as_deref(), Some(expected_power), "{label} power mismatch");
+        assert_eq!(cfg.reset, None);
+        assert_eq!(cfg.power_led, None);
+        assert_eq!(cfg.hdd_led, None);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn h264_auto_recovers_after_transient_failure_and_emits_fresh_idr_from_cached_frame() {

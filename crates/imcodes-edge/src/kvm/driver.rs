@@ -152,6 +152,56 @@ fn run_command_bounded_stdout(
     reader_handle.join().ok().flatten()
 }
 
+fn sql_atx_pin_projection(col: &str, base: &str, name: &str) -> String {
+    let p = format!("{base}.{name}");
+    format!(
+        "json_object(\
+            'enabled', CASE json_type({col}, '{p}.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
+            'device', CASE json_type({col}, '{p}.device') WHEN 'text' THEN json_extract({col}, '{p}.device') END,\
+            'pin', CASE json_type({col}, '{p}.pin') WHEN 'integer' THEN json_extract({col}, '{p}.pin') END,\
+            'active_level', CASE json_type({col}, '{p}.active_level') WHEN 'text' THEN json_extract({col}, '{p}.active_level') END\
+        )"
+    )
+}
+
+fn sql_atx_object_projection(col: &str, base: &str) -> String {
+    format!(
+        "json_object(\
+            'enabled', CASE json_type({col}, '{base}.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
+            'driver', CASE json_type({col}, '{base}.driver') WHEN 'text' THEN json_extract({col}, '{base}.driver') END,\
+            'power', {},\
+            'reset', {},\
+            'led', {},\
+            'hdd', {}\
+        )",
+        sql_atx_pin_projection(col, base, "power"),
+        sql_atx_pin_projection(col, base, "reset"),
+        sql_atx_pin_projection(col, base, "led"),
+        sql_atx_pin_projection(col, base, "hdd"),
+    )
+}
+
+/// Pure SQL fallback query for `config(key, value)` One-KVM SQLite tables.
+/// Keeps strict allowlist projection inside SQLite, guards `json_type` with
+/// `json_valid(value) = 1`, and applies precedence:
+/// `key = 'atx'` -> `key = 'app_config'` (`$.atx`) -> generic `$.atx`.
+pub(crate) fn onekvm_sql_kv_projection() -> String {
+    let root_proj = sql_atx_object_projection("value", "$");
+    let nested_proj = sql_atx_object_projection("value", "$.atx");
+    format!(
+        "SELECT atx_out FROM (\
+            SELECT 0 AS prio, '' AS k, {root_proj} AS atx_out \
+            FROM config WHERE key = 'atx' AND CASE WHEN json_valid(value) = 1 THEN json_type(value, '$') END = 'object' \
+            UNION ALL \
+            SELECT 1 AS prio, '' AS k, {nested_proj} AS atx_out \
+            FROM config WHERE key = 'app_config' AND CASE WHEN json_valid(value) = 1 THEN json_type(value, '$.atx') END = 'object' \
+            UNION ALL \
+            SELECT 2 AS prio, key AS k, {nested_proj} AS atx_out \
+            FROM config WHERE CASE WHEN json_valid(value) = 1 THEN json_type(value, '$.atx') END = 'object'\
+        ) ORDER BY prio ASC, k ASC LIMIT 1;"
+    )
+}
+
 /// Read-only raw ATX projection query for One-KVM SQLite databases.
 /// Uses SQLite `json_extract`/`json_object` directly inside SQL so non-ATX/auth/secret
 /// fields never enter the Python decoder or subprocess stdout.
@@ -189,6 +239,18 @@ def atx_proj(col, base):
         f"'hdd', {pin_expr(base, col, 'hdd')}"
         f")"
     )
+def valid_obj(col, path):
+    return f"CASE WHEN json_valid({col}) = 1 THEN json_type({col}, '{path}') END = 'object'"
+def query_kv(conn, key_col):
+    for sql in (
+        f"SELECT {atx_proj('value', '$')} FROM config WHERE {key_col} = 'atx' AND {valid_obj('value', '$')} LIMIT 1",
+        f"SELECT {atx_proj('value', '$.atx')} FROM config WHERE {key_col} = 'app_config' AND {valid_obj('value', '$.atx')} LIMIT 1",
+        f"SELECT {atx_proj('value', '$.atx')} FROM config WHERE {valid_obj('value', '$.atx')} ORDER BY {key_col} ASC LIMIT 1",
+    ):
+        row = conn.execute(sql).fetchone()
+        if row and row[0]:
+            return row[0]
+    return None
 uri = "file:" + urllib.parse.quote(sys.argv[1], safe="/") + "?mode=ro"
 conn = sqlite3.connect(uri, uri=True, timeout=1.0)
 try:
@@ -196,18 +258,16 @@ try:
     colset = set(cols)
     raw = None
     if "key" in colset and "value" in colset:
-        row = conn.execute(f"SELECT {atx_proj('value', '$')} FROM config WHERE key = 'atx' AND json_type(value, '$') = 'object' LIMIT 1").fetchone()
-        raw = row[0] if row else None
+        raw = query_kv(conn, "key")
     elif "name" in colset and "value" in colset:
-        row = conn.execute(f"SELECT {atx_proj('value', '$')} FROM config WHERE name = 'atx' AND json_type(value, '$') = 'object' LIMIT 1").fetchone()
-        raw = row[0] if row else None
+        raw = query_kv(conn, "name")
     elif "atx" in colset:
-        row = conn.execute(f"SELECT {atx_proj('atx', '$')} FROM config WHERE json_type(atx, '$') = 'object' LIMIT 1").fetchone()
+        row = conn.execute(f"SELECT {atx_proj('atx', '$')} FROM config WHERE {valid_obj('atx', '$')} LIMIT 1").fetchone()
         raw = row[0] if row else None
     else:
         for candidate in ("data", "config", "value"):
             if candidate in colset:
-                row = conn.execute(f"SELECT {atx_proj(candidate, '$.atx')} FROM config WHERE json_type({candidate}, '$.atx') = 'object' LIMIT 1").fetchone()
+                row = conn.execute(f"SELECT {atx_proj(candidate, '$.atx')} FROM config WHERE {valid_obj(candidate, '$.atx')} LIMIT 1").fetchone()
                 if row and row[0]:
                     raw = row[0]
                     break
@@ -227,36 +287,9 @@ finally:
             return Some(raw);
         }
     }
-    const SQL_KV_PROJECTION: &str = "SELECT json_object(\
-        'enabled', CASE json_type(value, '$.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
-        'driver', CASE json_type(value, '$.driver') WHEN 'text' THEN json_extract(value, '$.driver') END,\
-        'power', json_object(\
-            'enabled', CASE json_type(value, '$.power.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
-            'device', CASE json_type(value, '$.power.device') WHEN 'text' THEN json_extract(value, '$.power.device') END,\
-            'pin', CASE json_type(value, '$.power.pin') WHEN 'integer' THEN json_extract(value, '$.power.pin') END,\
-            'active_level', CASE json_type(value, '$.power.active_level') WHEN 'text' THEN json_extract(value, '$.power.active_level') END\
-        ),\
-        'reset', json_object(\
-            'enabled', CASE json_type(value, '$.reset.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
-            'device', CASE json_type(value, '$.reset.device') WHEN 'text' THEN json_extract(value, '$.reset.device') END,\
-            'pin', CASE json_type(value, '$.reset.pin') WHEN 'integer' THEN json_extract(value, '$.reset.pin') END,\
-            'active_level', CASE json_type(value, '$.reset.active_level') WHEN 'text' THEN json_extract(value, '$.reset.active_level') END\
-        ),\
-        'led', json_object(\
-            'enabled', CASE json_type(value, '$.led.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
-            'device', CASE json_type(value, '$.led.device') WHEN 'text' THEN json_extract(value, '$.led.device') END,\
-            'pin', CASE json_type(value, '$.led.pin') WHEN 'integer' THEN json_extract(value, '$.led.pin') END,\
-            'active_level', CASE json_type(value, '$.led.active_level') WHEN 'text' THEN json_extract(value, '$.led.active_level') END\
-        ),\
-        'hdd', json_object(\
-            'enabled', CASE json_type(value, '$.hdd.enabled') WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') END,\
-            'device', CASE json_type(value, '$.hdd.device') WHEN 'text' THEN json_extract(value, '$.hdd.device') END,\
-            'pin', CASE json_type(value, '$.hdd.pin') WHEN 'integer' THEN json_extract(value, '$.hdd.pin') END,\
-            'active_level', CASE json_type(value, '$.hdd.active_level') WHEN 'text' THEN json_extract(value, '$.hdd.active_level') END\
-        )\
-    ) FROM config WHERE key = 'atx' AND json_type(value, '$') = 'object' LIMIT 1;";
+    let sql_kv_projection = onekvm_sql_kv_projection();
     let mut sql_cmd = std::process::Command::new("sqlite3");
-    sql_cmd.args(["-readonly", db_arg, SQL_KV_PROJECTION]);
+    sql_cmd.args(["-readonly", db_arg, &sql_kv_projection]);
     let raw = run_command_bounded_stdout(sql_cmd, ONEKVM_ATX_QUERY_TIMEOUT, ONEKVM_ATX_MAX_JSON_BYTES)?;
     if raw.trim().is_empty() {
         None
