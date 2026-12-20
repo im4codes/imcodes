@@ -445,4 +445,47 @@ describe('real SQLite writer retention', () => {
     }
     expect(emitter.close).toHaveBeenCalledTimes(1);
   });
+
+  it('detects config creation and updates via stat backup when directory watch is silent without calling watchFile', async () => {
+    const home = makeHome();
+    const configPath = join(home, HISTORY_RETENTION.fileName);
+    let schedules = 0;
+    const watchFileSpy = vi.fn(watchFile);
+    const emitter = new EventEmitter() as EventEmitter & { close: () => void };
+    emitter.close = vi.fn();
+
+    const handle = startRetentionSettingsWatcher({
+      configPath,
+      retryMs: 60_000,
+      onSchedule: () => { schedules += 1; },
+      debounceMs: 10,
+      enableStatBackup: true,
+      statBackupIntervalMs: 30,
+      fsOps: {
+        mkdirSync,
+        watch: (() => emitter as any) as any,
+        watchFile: watchFileSpy,
+        unwatchFile,
+      },
+    });
+
+    try {
+      const initialSchedules = schedules;
+      config(home, 3);
+      await vi.waitFor(() => expect(schedules).toBeGreaterThan(initialSchedules), { timeout: 2000 });
+
+      const afterCreate = schedules;
+      config(home, null);
+      await vi.waitFor(() => expect(schedules).toBeGreaterThan(afterCreate), { timeout: 2000 });
+      expect(watchFileSpy).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+    }
+
+    expect(emitter.close).toHaveBeenCalledTimes(1);
+    const stoppedCount = schedules;
+    config(home, 7);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    expect(schedules).toBe(stoppedCount);
+  });
 });

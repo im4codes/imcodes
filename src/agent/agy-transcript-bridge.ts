@@ -52,6 +52,8 @@ export function agyTranscriptFile(home: string, id: string): string | undefined 
 export class AgyTranscriptBridge {
   private watcher?: FSWatcher;
   private fileWatcher?: FSWatcher;
+  private pendingFileProbe?: ReturnType<typeof setInterval>;
+  private pendingFileProbing = false;
   private timer?: ReturnType<typeof setTimeout>;
   private closed = false;
   private reading?: Promise<void>;
@@ -95,10 +97,42 @@ export class AgyTranscriptBridge {
     await this.run(!replayExisting);
   }
 
+  private stopPendingFileProbe(): void {
+    if (this.pendingFileProbe) {
+      clearInterval(this.pendingFileProbe);
+      this.pendingFileProbe = undefined;
+    }
+  }
+
+  private ensurePendingFileProbe(): void {
+    if (this.closed || this.fileWatcher || this.pendingFileProbe) return;
+    // Before this.file exists (or while waiting for a replacement after rename),
+    // directory fs.watch() relies on fseventsd on macOS, which can stall >5s under
+    // heavy CI load. Probe lightly until armFile() binds kernel kqueue EVFILT_VNODE.
+    this.pendingFileProbe = setInterval(() => {
+      if (this.closed || this.fileWatcher) {
+        this.stopPendingFileProbe();
+        return;
+      }
+      if (this.pendingFileProbing) return;
+      this.pendingFileProbing = true;
+      void stat(this.file)
+        .then((info) => {
+          if (!this.closed && !this.fileWatcher && info.isFile()) {
+            this.schedule();
+          }
+        })
+        .catch(() => { /* file not created yet */ })
+        .finally(() => { this.pendingFileProbing = false; });
+    }, 150);
+    this.pendingFileProbe.unref?.();
+  }
+
   private closeFileWatcher(): void {
     this.fileWatcher?.close();
     this.fileWatcher = undefined;
     this.fileWatched = undefined;
+    if (!this.closed) this.ensurePendingFileProbe();
   }
 
   private async armFile(): Promise<boolean> {
@@ -118,6 +152,7 @@ export class AgyTranscriptBridge {
     let ino = Number(info.ino);
     let dev = Number(info.dev);
     if (this.fileWatcher && this.fileWatched?.ino === ino && this.fileWatched.dev === dev) {
+      this.stopPendingFileProbe();
       return false;
     }
     this.closeFileWatcher();
@@ -148,6 +183,7 @@ export class AgyTranscriptBridge {
       }
       this.fileWatcher = watcher;
       this.fileWatched = { ino, dev };
+      this.stopPendingFileProbe();
       return true;
     } catch {
       this.closeFileWatcher();
@@ -299,6 +335,7 @@ export class AgyTranscriptBridge {
   }
   close(): void {
     this.closed = true;
+    this.stopPendingFileProbe();
     this.watcher?.close(); this.watcher = undefined; this.watched = undefined;
     this.closeFileWatcher();
     if (this.timer) clearTimeout(this.timer); this.timer = undefined;

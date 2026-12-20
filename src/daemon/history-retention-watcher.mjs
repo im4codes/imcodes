@@ -1,27 +1,67 @@
-import { mkdirSync, watch, watchFile, unwatchFile } from 'node:fs';
+import { mkdirSync, statSync, watch, watchFile, unwatchFile } from 'node:fs';
 import { basename, dirname } from 'node:path';
 
 /**
  * Watches the retention config directory (atomic-rename safe) and falls back to
  * stat-based `watchFile` polling when OS inotify instances are exhausted (`EMFILE`/`ENOSPC`).
+ * On macOS (`darwin`), a lightweight unref'd stat-change backup also guards against
+ * delayed/coalesced `fseventsd` directory events without invoking `fsOps.watchFile`.
  */
 export function startRetentionSettingsWatcher({
   configPath,
   retryMs,
   onSchedule,
   isStopped = () => false,
-  fsOps = { mkdirSync, watch, watchFile, unwatchFile },
+  fsOps = { mkdirSync, statSync, watch, watchFile, unwatchFile },
   debounceMs = 50,
   watchFileIntervalMs = 200,
+  enableStatBackup = process.platform === 'darwin',
+  statBackupIntervalMs = 250,
   onWarn = (err) => console.warn('SQLite history retention settings watcher failed; will retry:', err.message),
 }) {
   let watcher;
   let watchFileActive = false;
+  let statBackupTimer;
+  let lastStatSig = 'missing';
   let debounceTimer;
   let retryTimer;
   let stoppedLocally = false;
 
   const stopped = () => stoppedLocally || isStopped();
+
+  const readStatSig = () => {
+    try {
+      const fn = fsOps.statSync ?? statSync;
+      const info = fn(configPath);
+      return `${info.ino}:${info.size}:${info.mtimeMs}`;
+    } catch {
+      return 'missing';
+    }
+  };
+
+  const stopStatBackup = () => {
+    if (statBackupTimer) {
+      clearInterval(statBackupTimer);
+      statBackupTimer = undefined;
+    }
+  };
+
+  const startStatBackup = () => {
+    if (!enableStatBackup || watchFileActive || stopped() || statBackupTimer) return;
+    lastStatSig = readStatSig();
+    statBackupTimer = setInterval(() => {
+      if (stopped() || watchFileActive) {
+        stopStatBackup();
+        return;
+      }
+      const nextSig = readStatSig();
+      if (nextSig !== lastStatSig) {
+        lastStatSig = nextSig;
+        triggerDebounce();
+      }
+    }, statBackupIntervalMs);
+    statBackupTimer.unref?.();
+  };
 
   const triggerDebounce = () => {
     if (stopped()) return;
@@ -39,6 +79,7 @@ export function startRetentionSettingsWatcher({
     const code = err?.code;
     if (code === 'EMFILE' || code === 'ENOSPC') {
       // Fall back to stat-based watchFile when OS inotify instances are exhausted.
+      stopStatBackup();
       if (!watchFileActive) {
         watchFileActive = true;
         fsOps.watchFile(configPath, { persistent: false, interval: watchFileIntervalMs }, triggerDebounce);
@@ -62,6 +103,7 @@ export function startRetentionSettingsWatcher({
         triggerDebounce();
       });
       watcher.on('error', retry);
+      startStatBackup();
       if (!stopped()) onSchedule();
     } catch (err) {
       retry(err instanceof Error ? err : new Error(String(err)));
@@ -73,6 +115,7 @@ export function startRetentionSettingsWatcher({
   return {
     stop() {
       stoppedLocally = true;
+      stopStatBackup();
       clearTimeout(debounceTimer);
       clearTimeout(retryTimer);
       watcher?.close();

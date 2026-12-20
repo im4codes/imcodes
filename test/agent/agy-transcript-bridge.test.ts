@@ -177,6 +177,33 @@ describe('AG native transcript event bridge',()=>{
    expect(cb.mock.calls[7][0]).toMatchObject({step_index:7,content:'after-resume'});
  });
 
+ it('discovers a late-created transcript file and binds fileWatcher even when directory FSEvents are silent before start',async()=>{
+   const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-late-silent-'));roots.push(home);
+   const file=agyTranscriptFile(home,'fsevents-silent-before-start')!;
+   const baseFileWatches=watchGate.fileWatchCount;
+   const baseFileCloses=watchGate.fileWatcherCloses;
+
+   watchGate.dropDirectoryEvents=true;
+   const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+   await b.start();
+
+   await mkdir(path.dirname(file),{recursive:true});
+   await writeFile(file,row(0,'late-initial'));
+   await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(1),waitOpts);
+   expect(cb.mock.calls[0][0]).toMatchObject({step_index:0,content:'late-initial'});
+   expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
+
+   await appendFile(file,row(1,'late-append'));
+   await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(2),waitOpts);
+   expect(cb.mock.calls[1][0]).toMatchObject({step_index:1,content:'late-append'});
+
+   b.close();
+   expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(watchGate.fileWatchCount-baseFileWatches);
+   await appendFile(file,row(2,'after-close'));
+   await new Promise(r=>setTimeout(r,200));
+   expect(cb).toHaveBeenCalledTimes(2);
+ });
+
  it('tracks latestStepUsage across baseline and live rows and clears it on compaction checkpoints',async()=>{
    const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-usage-bridge-'));roots.push(home);
    const file=agyTranscriptFile(home,'usage-bridge')!;await mkdir(path.dirname(file),{recursive:true});
