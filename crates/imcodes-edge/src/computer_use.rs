@@ -4038,10 +4038,12 @@ impl ComputerUseManager {
                     | "drag"
             )
         {
-            match try_direct_macos_extra_input(
+            match try_direct_extra_input(
                 tool,
                 args,
                 false,
+                bound_user.as_deref(),
+                win_fast_slot,
                 macos_aidesk_slot,
                 deadline,
                 &mut cancel_rx,
@@ -4120,10 +4122,12 @@ impl ComputerUseManager {
                     effective_args.remove("element_index");
                     effective_args.insert("x".to_string(), json!(x));
                     effective_args.insert("y".to_string(), json!(y));
-                    match try_direct_macos_extra_input(
+                    match try_direct_extra_input(
                         "scroll",
                         &effective_args,
                         true,
+                        bound_user.as_deref(),
+                        win_fast_slot,
                         macos_aidesk_slot,
                         deadline,
                         &mut cancel_rx,
@@ -16786,6 +16790,334 @@ async fn run_direct_macos_extra_input(
     dispatch_macos_aidesk_input(macos_aidesk_slot, payload, deadline, cancel_rx).await
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq)]
+enum FastKeyHoldMode {
+    DurationMs(u64),
+    Down,
+    Up,
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq)]
+enum FastExtraInputOp {
+    PressKey {
+        app: Option<String>,
+        keys: Vec<String>,
+    },
+    HoldKey {
+        app: Option<String>,
+        keys: Vec<String>,
+        mode: FastKeyHoldMode,
+    },
+    Move {
+        app: Option<String>,
+        x: f64,
+        y: f64,
+        coords_are_screen: bool,
+        smooth: bool,
+    },
+    MouseButton {
+        app: Option<String>,
+        pos: Option<(f64, f64)>,
+        coords_are_screen: bool,
+        button: CoordinateClickButton,
+        is_down: bool,
+    },
+    Scroll {
+        app: Option<String>,
+        pos: Option<(f64, f64)>,
+        coords_are_screen: bool,
+        delta_x: i32,
+        delta_y: i32,
+    },
+    Drag {
+        app: Option<String>,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        coords_are_screen: bool,
+        button: CoordinateClickButton,
+        duration_ms: u64,
+    },
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+const FAST_EXTRA_INPUT_MAX_COMBO_KEYS: usize = 8;
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn parse_fast_pointer_button(args: &Map<String, Value>) -> Result<CoordinateClickButton, &'static str> {
+    let raw = args.get("mouse_button").or_else(|| args.get("button"));
+    match raw {
+        None => Ok(CoordinateClickButton::Left),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "left" | "primary" => Ok(CoordinateClickButton::Left),
+            "right" | "secondary" => Ok(CoordinateClickButton::Right),
+            "middle" => Ok(CoordinateClickButton::Middle),
+            _ => Err("invalid_button"),
+        },
+        Some(_) => Err("invalid_button"),
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn parse_fast_optional_point(
+    args: &Map<String, Value>,
+    x_key: &str,
+    y_key: &str,
+    coords_are_screen: bool,
+) -> Result<Option<(f64, f64)>, &'static str> {
+    let has_x = args.get(x_key).is_some_and(|v| !v.is_null());
+    let has_y = args.get(y_key).is_some_and(|v| !v.is_null());
+    if !has_x && !has_y {
+        return Ok(None);
+    }
+    if has_x != has_y {
+        return Err("invalid_coordinates");
+    }
+    let Some(x) = args.get(x_key).and_then(|v| v.as_f64()).filter(|n| n.is_finite()) else {
+        return Err("invalid_coordinates");
+    };
+    let Some(y) = args.get(y_key).and_then(|v| v.as_f64()).filter(|n| n.is_finite()) else {
+        return Err("invalid_coordinates");
+    };
+    if !coords_are_screen && (x < 0.0 || y < 0.0) {
+        return Err("coords_out_of_window");
+    }
+    Ok(Some((x, y)))
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn parse_fast_key_spec_list(args: &Map<String, Value>) -> Result<Vec<String>, &'static str> {
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(mods) = args.get("modifiers") {
+        let Some(arr) = mods.as_array() else {
+            return Err("invalid_modifiers");
+        };
+        for m in arr {
+            let Some(s) = m.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err("invalid_modifiers");
+            };
+            keys.push(s.to_string());
+        }
+    }
+    if let Some(arr_val) = args.get("keys") {
+        let Some(arr) = arr_val.as_array() else {
+            return Err("invalid_keys");
+        };
+        for v in arr {
+            let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err("invalid_keys");
+            };
+            keys.push(s.to_string());
+        }
+    } else if let Some(key_val) = args.get("key") {
+        let Some(raw) = key_val.as_str() else {
+            return Err("invalid_key");
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("invalid_key");
+        }
+        if trimmed.contains('+') && trimmed.len() > 1 {
+            for part in trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+                keys.push(part.to_string());
+            }
+        } else {
+            keys.push(trimmed.to_string());
+        }
+    }
+    if keys.is_empty() || keys.len() > FAST_EXTRA_INPUT_MAX_COMBO_KEYS {
+        return Err("invalid_keys");
+    }
+    Ok(keys)
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn parse_fast_scroll_deltas(args: &Map<String, Value>) -> Result<(i32, i32), &'static str> {
+    let read_delta = |k1: &str, k2: &str, k3: &str| -> Result<Option<i32>, &'static str> {
+        let v = args.get(k1).or_else(|| args.get(k2)).or_else(|| args.get(k3));
+        match v {
+            None | Some(Value::Null) => Ok(None),
+            Some(val) => {
+                let Some(n) = val.as_f64().filter(|n| n.is_finite()) else {
+                    return Err("invalid_scroll_delta");
+                };
+                Ok(Some((n.round() as i64).clamp(-100, 100) as i32))
+            }
+        }
+    };
+    let mut dx = read_delta("delta_x", "deltaX", "dx")?.unwrap_or(0);
+    let mut dy = read_delta("delta_y", "deltaY", "dy")?.unwrap_or(0);
+    if dx == 0 && dy == 0 {
+        let amt = match args.get("amount") {
+            None | Some(Value::Null) => 3i32,
+            Some(v) => {
+                let Some(n) = v.as_f64().filter(|n| n.is_finite()) else {
+                    return Err("invalid_scroll_amount");
+                };
+                (n.round() as i64).clamp(1, 30) as i32
+            }
+        };
+        let dir = args
+            .get("direction")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        match dir.as_deref() {
+            Some("up") => dy = amt,
+            Some("down") | None => dy = -amt,
+            Some("left") => dx = -amt,
+            Some("right") => dx = amt,
+            Some(_) => return Err("invalid_scroll_direction"),
+        }
+    }
+    Ok((dx, dy))
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn parse_fast_extra_input_args(
+    tool: &str,
+    args: &Map<String, Value>,
+    coords_are_screen: bool,
+) -> Result<FastExtraInputOp, &'static str> {
+    let app = optional_nonempty_str(args, "app").map(str::to_string);
+    match tool {
+        "press_key" | "key" => Ok(FastExtraInputOp::PressKey {
+            app,
+            keys: parse_fast_key_spec_list(args)?,
+        }),
+        "hold_key" => {
+            let keys = parse_fast_key_spec_list(args)?;
+            let dur_val = args
+                .get("duration_ms")
+                .or_else(|| args.get("durationMs"))
+                .or_else(|| args.get("holdMs"))
+                .or_else(|| args.get("ms"));
+            let mode = if let Some(dv) = dur_val {
+                let Some(n) = dv.as_f64().filter(|n| n.is_finite() && *n > 0.0) else {
+                    return Err("invalid_hold_duration");
+                };
+                FastKeyHoldMode::DurationMs((n.round() as u64).clamp(10, 10_000))
+            } else if let Some(st) = args.get("state").and_then(|v| v.as_str()) {
+                match st.trim().to_ascii_lowercase().as_str() {
+                    "pressed" | "down" => FastKeyHoldMode::Down,
+                    "released" | "up" => FastKeyHoldMode::Up,
+                    _ => return Err("invalid_hold_state"),
+                }
+            } else {
+                FastKeyHoldMode::DurationMs(200)
+            };
+            Ok(FastExtraInputOp::HoldKey { app, keys, mode })
+        }
+        "move" => {
+            let Some((x, y)) = parse_fast_optional_point(args, "x", "y", coords_are_screen)? else {
+                return Err("invalid_coordinates");
+            };
+            let smooth = match args.get("smooth") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err("invalid_smooth"),
+            };
+            Ok(FastExtraInputOp::Move {
+                app,
+                x,
+                y,
+                coords_are_screen,
+                smooth,
+            })
+        }
+        "mouse_down" | "mouse_up" => {
+            let button = parse_fast_pointer_button(args)?;
+            let pos = parse_fast_optional_point(args, "x", "y", coords_are_screen)?;
+            Ok(FastExtraInputOp::MouseButton {
+                app,
+                pos,
+                coords_are_screen,
+                button,
+                is_down: tool == "mouse_down",
+            })
+        }
+        "scroll" => {
+            let pos = parse_fast_optional_point(args, "x", "y", coords_are_screen)?;
+            let (delta_x, delta_y) = parse_fast_scroll_deltas(args)?;
+            Ok(FastExtraInputOp::Scroll {
+                app,
+                pos,
+                coords_are_screen,
+                delta_x,
+                delta_y,
+            })
+        }
+        "drag" => {
+            let button = parse_fast_pointer_button(args)?;
+            let fx_key = if args.contains_key("from_x") {
+                "from_x"
+            } else if args.contains_key("startX") {
+                "startX"
+            } else if args.contains_key("start_x") {
+                "start_x"
+            } else {
+                "x"
+            };
+            let fy_key = if args.contains_key("from_y") {
+                "from_y"
+            } else if args.contains_key("startY") {
+                "startY"
+            } else if args.contains_key("start_y") {
+                "start_y"
+            } else {
+                "y"
+            };
+            let tx_key = if args.contains_key("to_x") {
+                "to_x"
+            } else if args.contains_key("endX") {
+                "endX"
+            } else {
+                "end_x"
+            };
+            let ty_key = if args.contains_key("to_y") {
+                "to_y"
+            } else if args.contains_key("endY") {
+                "endY"
+            } else {
+                "end_y"
+            };
+            let Some((from_x, from_y)) = parse_fast_optional_point(args, fx_key, fy_key, coords_are_screen)? else {
+                return Err("invalid_drag_coordinates");
+            };
+            let Some((to_x, to_y)) = parse_fast_optional_point(args, tx_key, ty_key, coords_are_screen)? else {
+                return Err("invalid_drag_coordinates");
+            };
+            let duration_ms = match args.get("duration_ms").or_else(|| args.get("durationMs")) {
+                None | Some(Value::Null) => 0u64,
+                Some(v) => {
+                    let Some(n) = v.as_i64() else {
+                        return Err("invalid_drag_duration_ms");
+                    };
+                    if !(COMPUTER_USE_DRAG_DURATION_MIN_MS..=COMPUTER_USE_DRAG_DURATION_MAX_MS).contains(&n) {
+                        return Err("invalid_drag_duration_ms");
+                    }
+                    n as u64
+                }
+            };
+            Ok(FastExtraInputOp::Drag {
+                app,
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                coords_are_screen,
+                button,
+                duration_ms,
+            })
+        }
+        _ => Err("extra_input_op_unsupported"),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
 async fn try_direct_macos_extra_input(
     tool: &str,
     args: &Map<String, Value>,
@@ -16810,6 +17142,46 @@ async fn try_direct_macos_extra_input(
     {
         let _ = (tool, args, coords_are_screen, macos_aidesk_slot, deadline, cancel_rx);
         DirectInputOutcome::Fallback("macos_extra_input_unavailable".to_string())
+    }
+}
+
+async fn try_direct_extra_input(
+    tool: &str,
+    args: &Map<String, Value>,
+    coords_are_screen: bool,
+    bound_user: Option<&str>,
+    win_fast: Option<WinFastInputSlot<'_>>,
+    macos_aidesk_slot: MacosAideskCuSlot<'_>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let _ = (bound_user, win_fast);
+        return run_direct_macos_extra_input(
+            tool,
+            args,
+            coords_are_screen,
+            macos_aidesk_slot,
+            deadline,
+            cancel_rx,
+        )
+        .await;
+    }
+    #[cfg(all(windows, not(test)))]
+    {
+        let _ = (bound_user, macos_aidesk_slot);
+        return run_direct_windows_extra_input(tool, args, coords_are_screen, win_fast, deadline, cancel_rx).await;
+    }
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        let _ = (win_fast, macos_aidesk_slot);
+        return run_direct_linux_extra_input(tool, args, coords_are_screen, bound_user, deadline, cancel_rx).await;
+    }
+    #[cfg(any(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
+    {
+        let _ = (tool, args, coords_are_screen, bound_user, win_fast, macos_aidesk_slot, deadline, cancel_rx);
+        DirectInputOutcome::Fallback("extra_input_unsupported_platform".to_string())
     }
 }
 
@@ -17022,7 +17394,7 @@ async fn run_direct_macos_click(
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn build_windows_sendinput_ps_script() -> &'static str {
-    r#"$ErrorActionPreference = 'Stop'
+    r##"$ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $src = @'
@@ -17043,6 +17415,7 @@ public static class ImcodesWinFastInput {
   [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int awareness);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern IntPtr GetLastActivePopup(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
@@ -17057,6 +17430,7 @@ public static class ImcodesWinFastInput {
   const uint GA_ROOT = 2;
   const uint INPUT_MOUSE = 0;
   const uint INPUT_KEYBOARD = 1;
+  const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
   const uint KEYEVENTF_KEYUP = 0x0002;
   const uint KEYEVENTF_UNICODE = 0x0004;
   const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
@@ -17065,8 +17439,102 @@ public static class ImcodesWinFastInput {
   const uint MOUSEEVENTF_RIGHTUP = 0x0010;
   const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
   const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+  const uint MOUSEEVENTF_WHEEL = 0x0800;
+  const uint MOUSEEVENTF_HWHEEL = 0x01000;
+  const int WHEEL_DELTA = 120;
   const ushort VK_TAB = 0x09;
   const ushort VK_RETURN = 0x0D;
+  public struct KeySpec {
+    public ushort Vk;
+    public bool Extended;
+  }
+  public static IntPtr ResolveActivePopup(IntPtr mainHwnd) {
+    if (mainHwnd == IntPtr.Zero) return IntPtr.Zero;
+    IntPtr popup = GetLastActivePopup(mainHwnd);
+    if (popup != IntPtr.Zero && popup != mainHwnd && IsWindowVisible(popup) && !IsIconic(popup)) {
+      return popup;
+    }
+    return mainHwnd;
+  }
+  public static bool TryResolveVk(string rawKey, out KeySpec spec) {
+    spec = new KeySpec { Vk = 0, Extended = false };
+    if (string.IsNullOrEmpty(rawKey)) return false;
+    string t = rawKey.Trim();
+    if (t.Length == 0) return false;
+    if (t.Length == 1) {
+      char c = t[0];
+      if (c >= 'a' && c <= 'z') { spec.Vk = (ushort)(c - 'a' + 0x41); return true; }
+      if (c >= 'A' && c <= 'Z') { spec.Vk = (ushort)(c - 'A' + 0x41); return true; }
+      if (c >= '0' && c <= '9') { spec.Vk = (ushort)(c - '0' + 0x30); return true; }
+      switch (c) {
+        case ' ': spec.Vk = 0x20; return true;
+        case '-': spec.Vk = 0xBD; return true;
+        case '=': spec.Vk = 0xBB; return true;
+        case '[': spec.Vk = 0xDB; return true;
+        case ']': spec.Vk = 0xDD; return true;
+        case '\\': spec.Vk = 0xDC; return true;
+        case ';': spec.Vk = 0xBA; return true;
+        case '\'': spec.Vk = 0xDE; return true;
+        case ',': spec.Vk = 0xBC; return true;
+        case '.': spec.Vk = 0xBE; return true;
+        case '/': spec.Vk = 0xBF; return true;
+        case '`': spec.Vk = 0xC0; return true;
+        default: return false;
+      }
+    }
+    string k = t.ToLowerInvariant();
+    switch (k) {
+      case "enter": case "return": spec.Vk = 0x0D; return true;
+      case "esc": case "escape": spec.Vk = 0x1B; return true;
+      case "tab": spec.Vk = 0x09; return true;
+      case "space": case "spacebar": spec.Vk = 0x20; return true;
+      case "backspace": case "back": spec.Vk = 0x08; return true;
+      case "del": case "delete": spec.Vk = 0x2E; spec.Extended = true; return true;
+      case "ins": case "insert": spec.Vk = 0x2D; spec.Extended = true; return true;
+      case "home": spec.Vk = 0x24; spec.Extended = true; return true;
+      case "end": spec.Vk = 0x23; spec.Extended = true; return true;
+      case "pageup": case "page_up": case "pgup": case "prior": spec.Vk = 0x21; spec.Extended = true; return true;
+      case "pagedown": case "page_down": case "pgdn": case "next": spec.Vk = 0x22; spec.Extended = true; return true;
+      case "left": case "arrowleft": spec.Vk = 0x25; spec.Extended = true; return true;
+      case "up": case "arrowup": spec.Vk = 0x26; spec.Extended = true; return true;
+      case "right": case "arrowright": spec.Vk = 0x27; spec.Extended = true; return true;
+      case "down": case "arrowdown": spec.Vk = 0x28; spec.Extended = true; return true;
+      case "capslock": case "caps_lock": spec.Vk = 0x14; return true;
+      case "numlock": case "num_lock": spec.Vk = 0x90; spec.Extended = true; return true;
+      case "scrolllock": case "scroll_lock": spec.Vk = 0x91; return true;
+      case "printscreen": case "print": case "sysrq": spec.Vk = 0x2C; spec.Extended = true; return true;
+      case "pause": spec.Vk = 0x13; return true;
+      case "apps": case "menu": spec.Vk = 0x5D; spec.Extended = true; return true;
+      case "ctrl": case "control": case "lctrl": case "control_l": case "controlleft": spec.Vk = 0xA2; return true;
+      case "rctrl": case "control_r": case "controlright": spec.Vk = 0xA3; spec.Extended = true; return true;
+      case "shift": case "lshift": case "shift_l": case "shiftleft": spec.Vk = 0xA0; return true;
+      case "rshift": case "shift_r": case "shiftright": spec.Vk = 0xA1; spec.Extended = true; return true;
+      case "alt": case "lalt": case "alt_l": case "altleft": case "option": spec.Vk = 0xA4; return true;
+      case "ralt": case "alt_r": case "altright": spec.Vk = 0xA5; spec.Extended = true; return true;
+      case "win": case "lwin": case "super": case "super_l": case "meta": case "metaleft": case "cmd": case "command": spec.Vk = 0x5B; spec.Extended = true; return true;
+      case "rwin": case "super_r": case "metaright": spec.Vk = 0x5C; spec.Extended = true; return true;
+      case "minus": spec.Vk = 0xBD; return true;
+      case "equal": case "equals": case "plus": spec.Vk = 0xBB; return true;
+      case "comma": spec.Vk = 0xBC; return true;
+      case "period": spec.Vk = 0xBE; return true;
+      case "slash": spec.Vk = 0xBF; return true;
+      case "backslash": spec.Vk = 0xDC; return true;
+      case "semicolon": spec.Vk = 0xBA; return true;
+      case "apostrophe": case "quote": spec.Vk = 0xDE; return true;
+      case "bracketleft": spec.Vk = 0xDB; return true;
+      case "bracketright": spec.Vk = 0xDD; return true;
+      case "grave": spec.Vk = 0xC0; return true;
+      default: break;
+    }
+    if (k.Length >= 2 && k[0] == 'f') {
+      int fnum = 0;
+      if (int.TryParse(k.Substring(1), out fnum) && fnum >= 1 && fnum <= 24) {
+        spec.Vk = (ushort)(0x6F + fnum);
+        return true;
+      }
+    }
+    return false;
+  }
   public class FastResult {
     public bool ok;
     public string code;
@@ -17192,11 +17660,333 @@ public static class ImcodesWinFastInput {
     if (list.Count >= 128) return Flush(list, sw, timeoutMs, ref dispatchedAny);
     return null;
   }
-  static FastResult AddUnicode(List<INPUT> list, ushort unit, Stopwatch sw, int timeoutMs, ref bool dispatchedAny) {
+  static FastResult AddUnicode(List<INPUT> list, ushort unit, bool allowFlush, Stopwatch sw, int timeoutMs, ref bool dispatchedAny) {
     list.Add(new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = unit, dwFlags = KEYEVENTF_UNICODE } } });
     list.Add(new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = unit, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } });
-    if (list.Count >= 128) return Flush(list, sw, timeoutMs, ref dispatchedAny);
+    if (allowFlush && list.Count >= 128) return Flush(list, sw, timeoutMs, ref dispatchedAny);
     return null;
+  }
+  static bool SendSingleKeyEvent(KeySpec ks, bool keyUp) {
+    uint flags = (ks.Extended ? KEYEVENTF_EXTENDEDKEY : 0) | (keyUp ? KEYEVENTF_KEYUP : 0);
+    INPUT[] arr = new INPUT[1];
+    arr[0] = new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = ks.Vk, wScan = 0, dwFlags = flags } } };
+    return SendInput(1, arr, Marshal.SizeOf(typeof(INPUT))) == 1;
+  }
+  static bool SendSingleMouseButton(uint flag) {
+    INPUT[] arr = new INPUT[1];
+    arr[0] = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = flag } } };
+    return SendInput(1, arr, Marshal.SizeOf(typeof(INPUT))) == 1;
+  }
+  static void MouseFlagsForButton(string button, out uint downFlag, out uint upFlag) {
+    downFlag = MOUSEEVENTF_LEFTDOWN;
+    upFlag = MOUSEEVENTF_LEFTUP;
+    if (button == "right") { downFlag = MOUSEEVENTF_RIGHTDOWN; upFlag = MOUSEEVENTF_RIGHTUP; }
+    else if (button == "middle") { downFlag = MOUSEEVENTF_MIDDLEDOWN; upFlag = MOUSEEVENTF_MIDDLEUP; }
+  }
+  static FastResult FocusAndVerifyWindowPoint(IntPtr targetHwnd, double coordX, double coordY, bool isScreenCoords, bool checkOcclusion, Stopwatch sw, int timeoutMs, out int screenX, out int screenY) {
+    screenX = (int)Math.Round(coordX);
+    screenY = (int)Math.Round(coordY);
+    if (targetHwnd == IntPtr.Zero) {
+      return null;
+    }
+    if (!IsWindowVisible(targetHwnd) || IsIconic(targetHwnd)) {
+      return MakeErr("windows_not_dispatched:window_not_visible", false, false);
+    }
+    RECT r;
+    if (!GetWindowRect(targetHwnd, out r)) {
+      return MakeErr("windows_not_dispatched:get_window_rect_failed", false, false);
+    }
+    int width = r.Right - r.Left;
+    int height = r.Bottom - r.Top;
+    if (isScreenCoords) {
+      if (width <= 0 || height <= 0 || screenX < r.Left || screenY < r.Top || screenX > r.Right || screenY > r.Bottom) {
+        return MakeErr("windows_not_dispatched:coords_out_of_window", false, false);
+      }
+    } else {
+      if (width <= 0 || height <= 0 || coordX < 0 || coordY < 0 || coordX > width || coordY > height) {
+        return MakeErr("windows_not_dispatched:coords_out_of_window", false, false);
+      }
+      screenX = r.Left + (int)Math.Round(coordX);
+      screenY = r.Top + (int)Math.Round(coordY);
+    }
+    if (checkOcclusion) {
+      if (!SetForegroundWindow(targetHwnd)) {
+        IntPtr fg = GetForegroundWindow();
+        IntPtr fgRoot = fg != IntPtr.Zero ? GetAncestor(fg, GA_ROOT) : IntPtr.Zero;
+        if (fg != targetHwnd && fgRoot != targetHwnd) {
+          return MakeErr("windows_not_dispatched:set_foreground_failed", false, false);
+        }
+      }
+      Thread.Sleep(15);
+      FastResult b1 = CheckBudget(sw, timeoutMs, false);
+      if (b1 != null) return b1;
+      if (!VerifyHitTarget(targetHwnd, screenX, screenY)) {
+        return MakeErr("windows_not_dispatched:window_occluded", false, false);
+      }
+    }
+    return null;
+  }
+  public static FastResult PressKeys(IntPtr targetHwnd, string[] keys, int holdMs, int timeoutMs) {
+    if (keys == null || keys.Length == 0) return MakeErr("windows_not_dispatched:invalid_keys", false, false);
+    var specs = new List<KeySpec>(keys.Length);
+    for (int i = 0; i < keys.Length; i++) {
+      KeySpec ks;
+      if (!TryResolveVk(keys[i], out ks)) {
+        return MakeErr("windows_not_dispatched:unsupported_key", false, false);
+      }
+      specs.Add(ks);
+    }
+    Stopwatch sw = Stopwatch.StartNew();
+    FastResult b0 = CheckBudget(sw, timeoutMs, false);
+    if (b0 != null) return b0;
+    if (targetHwnd != IntPtr.Zero) {
+      if (!SetForegroundWindow(targetHwnd)) {
+        IntPtr fg = GetForegroundWindow();
+        IntPtr fgRoot = fg != IntPtr.Zero ? GetAncestor(fg, GA_ROOT) : IntPtr.Zero;
+        if (fg != targetHwnd && fgRoot != targetHwnd) {
+          return MakeErr("windows_not_dispatched:set_foreground_failed", false, false);
+        }
+      }
+      Thread.Sleep(10);
+      FastResult b1 = CheckBudget(sw, timeoutMs, false);
+      if (b1 != null) return b1;
+    }
+    bool dispatchedAny = false;
+    var pressed = new List<KeySpec>(specs.Count);
+    try {
+      for (int i = 0; i < specs.Count; i++) {
+        FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
+        if (bi != null) return bi;
+        if (!SendSingleKeyEvent(specs[i], false)) {
+          int err = Marshal.GetLastWin32Error();
+          return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:key_sendinput_" + err), dispatchedAny, false);
+        }
+        dispatchedAny = true;
+        pressed.Add(specs[i]);
+      }
+      if (holdMs > 0) {
+        int clamped = Math.Min(Math.Max(holdMs, 10), 10000);
+        long endMs = sw.ElapsedMilliseconds + clamped;
+        while (sw.ElapsedMilliseconds < endMs) {
+          FastResult bh = CheckBudget(sw, timeoutMs, dispatchedAny);
+          if (bh != null) return bh;
+          int rem = (int)Math.Min(25, Math.Max(1, endMs - sw.ElapsedMilliseconds));
+          Thread.Sleep(rem);
+        }
+      }
+    } finally {
+      for (int i = pressed.Count - 1; i >= 0; i--) {
+        SendSingleKeyEvent(pressed[i], true);
+      }
+    }
+    return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+  }
+  public static FastResult SetKeyState(IntPtr targetHwnd, string[] keys, bool keyDown, int timeoutMs) {
+    if (keys == null || keys.Length == 0) return MakeErr("windows_not_dispatched:invalid_keys", false, false);
+    var specs = new List<KeySpec>(keys.Length);
+    for (int i = 0; i < keys.Length; i++) {
+      KeySpec ks;
+      if (!TryResolveVk(keys[i], out ks)) {
+        return MakeErr("windows_not_dispatched:unsupported_key", false, false);
+      }
+      specs.Add(ks);
+    }
+    Stopwatch sw = Stopwatch.StartNew();
+    FastResult b0 = CheckBudget(sw, timeoutMs, false);
+    if (b0 != null) return b0;
+    if (keyDown && targetHwnd != IntPtr.Zero) {
+      if (!SetForegroundWindow(targetHwnd)) {
+        IntPtr fg = GetForegroundWindow();
+        IntPtr fgRoot = fg != IntPtr.Zero ? GetAncestor(fg, GA_ROOT) : IntPtr.Zero;
+        if (fg != targetHwnd && fgRoot != targetHwnd) {
+          return MakeErr("windows_not_dispatched:set_foreground_failed", false, false);
+        }
+      }
+      Thread.Sleep(10);
+    }
+    bool dispatchedAny = false;
+    var pressed = new List<KeySpec>(specs.Count);
+    try {
+      int start = keyDown ? 0 : specs.Count - 1;
+      int end = keyDown ? specs.Count : -1;
+      int step = keyDown ? 1 : -1;
+      for (int i = start; i != end; i += step) {
+        FastResult bi = CheckBudget(sw, timeoutMs, dispatchedAny);
+        if (bi != null) return bi;
+        if (!SendSingleKeyEvent(specs[i], !keyDown)) {
+          int err = Marshal.GetLastWin32Error();
+          return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : ("windows_not_dispatched:key_sendinput_" + err), dispatchedAny, false);
+        }
+        dispatchedAny = true;
+        if (keyDown) pressed.Add(specs[i]);
+      }
+      pressed.Clear();
+    } finally {
+      for (int i = pressed.Count - 1; i >= 0; i--) {
+        SendSingleKeyEvent(pressed[i], true);
+      }
+    }
+    return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+  }
+  public static FastResult MoveCoordinate(IntPtr targetHwnd, double coordX, double coordY, bool isScreenCoords, bool smooth, int timeoutMs) {
+    Stopwatch sw = Stopwatch.StartNew();
+    FastResult b0 = CheckBudget(sw, timeoutMs, false);
+    if (b0 != null) return b0;
+    int screenX;
+    int screenY;
+    FastResult fv = FocusAndVerifyWindowPoint(targetHwnd, coordX, coordY, isScreenCoords, false, sw, timeoutMs, out screenX, out screenY);
+    if (fv != null) return fv;
+    if (smooth) {
+      POINT cur;
+      if (GetCursorPos(out cur)) {
+        int steps = 10;
+        int availMs = timeoutMs > 0 ? Math.Max(0, timeoutMs - (int)sw.ElapsedMilliseconds - 20) : 120;
+        int totalGlideMs = Math.Min(120, availMs);
+        int stepDelay = Math.Max(1, totalGlideMs / steps);
+        if (totalGlideMs >= steps) {
+          for (int s = 1; s < steps; s++) {
+            FastResult bg = CheckBudget(sw, timeoutMs, false);
+            if (bg != null) return bg;
+            int gx = cur.X + (int)Math.Round((screenX - cur.X) * ((double)s / steps));
+            int gy = cur.Y + (int)Math.Round((screenY - cur.Y) * ((double)s / steps));
+            SetCursorPos(gx, gy);
+            Thread.Sleep(stepDelay);
+          }
+        }
+      }
+    }
+    if (!SetCursorPos(screenX, screenY)) {
+      return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
+    }
+    return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+  }
+  public static FastResult MouseButtonAction(IntPtr targetHwnd, bool hasPoint, double coordX, double coordY, bool isScreenCoords, string button, bool isDown, int timeoutMs) {
+    Stopwatch sw = Stopwatch.StartNew();
+    FastResult b0 = CheckBudget(sw, timeoutMs, false);
+    if (b0 != null) return b0;
+    if (hasPoint) {
+      int screenX;
+      int screenY;
+      FastResult fv = FocusAndVerifyWindowPoint(targetHwnd, coordX, coordY, isScreenCoords, isDown, sw, timeoutMs, out screenX, out screenY);
+      if (fv != null) return fv;
+      if (!SetCursorPos(screenX, screenY)) {
+        return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
+      }
+      if (isDown && targetHwnd != IntPtr.Zero && !VerifyHitTarget(targetHwnd, screenX, screenY)) {
+        return MakeErr("windows_not_dispatched:window_occluded", false, false);
+      }
+    }
+    uint downFlag;
+    uint upFlag;
+    MouseFlagsForButton(button, out downFlag, out upFlag);
+    if (!SendSingleMouseButton(isDown ? downFlag : upFlag)) {
+      int err = Marshal.GetLastWin32Error();
+      return MakeErr("windows_not_dispatched:mouse_sendinput_" + err, false, false);
+    }
+    return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+  }
+  public static FastResult ScrollCoordinate(IntPtr targetHwnd, bool hasPoint, double coordX, double coordY, bool isScreenCoords, int deltaX, int deltaY, int timeoutMs) {
+    Stopwatch sw = Stopwatch.StartNew();
+    FastResult b0 = CheckBudget(sw, timeoutMs, false);
+    if (b0 != null) return b0;
+    if (hasPoint) {
+      int screenX;
+      int screenY;
+      FastResult fv = FocusAndVerifyWindowPoint(targetHwnd, coordX, coordY, isScreenCoords, true, sw, timeoutMs, out screenX, out screenY);
+      if (fv != null) return fv;
+      if (!SetCursorPos(screenX, screenY)) {
+        return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
+      }
+      if (targetHwnd != IntPtr.Zero && !VerifyHitTarget(targetHwnd, screenX, screenY)) {
+        return MakeErr("windows_not_dispatched:window_occluded", false, false);
+      }
+    }
+    var list = new List<INPUT>(2);
+    if (deltaY != 0) {
+      int rawY = Math.Max(-100, Math.Min(100, deltaY)) * WHEEL_DELTA;
+      list.Add(new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { mouseData = unchecked((uint)rawY), dwFlags = MOUSEEVENTF_WHEEL } } });
+    }
+    if (deltaX != 0) {
+      int rawX = Math.Max(-100, Math.Min(100, deltaX)) * WHEEL_DELTA;
+      list.Add(new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { mouseData = unchecked((uint)rawX), dwFlags = MOUSEEVENTF_HWHEEL } } });
+    }
+    if (list.Count == 0) return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+    bool dispatchedAny = false;
+    FastResult f = Flush(list, sw, timeoutMs, ref dispatchedAny);
+    if (f != null) return f;
+    return new FastResult { ok = true, code = "", partial = false, timedOut = false };
+  }
+  public static FastResult DragCoordinate(IntPtr targetHwnd, double fromX, double fromY, double toX, double toY, bool isScreenCoords, string button, int durationMs, int timeoutMs) {
+    Stopwatch sw = Stopwatch.StartNew();
+    FastResult b0 = CheckBudget(sw, timeoutMs, false);
+    if (b0 != null) return b0;
+    int sx;
+    int sy;
+    FastResult fvStart = FocusAndVerifyWindowPoint(targetHwnd, fromX, fromY, isScreenCoords, true, sw, timeoutMs, out sx, out sy);
+    if (fvStart != null) return fvStart;
+    int ex;
+    int ey;
+    if (targetHwnd != IntPtr.Zero) {
+      RECT r;
+      if (!GetWindowRect(targetHwnd, out r)) {
+        return MakeErr("windows_not_dispatched:get_window_rect_failed", false, false);
+      }
+      int width = r.Right - r.Left;
+      int height = r.Bottom - r.Top;
+      if (isScreenCoords) {
+        ex = (int)Math.Round(toX);
+        ey = (int)Math.Round(toY);
+      } else {
+        if (width <= 0 || height <= 0 || toX < 0 || toY < 0 || toX > width || toY > height) {
+          return MakeErr("windows_not_dispatched:coords_out_of_window", false, false);
+        }
+        ex = r.Left + (int)Math.Round(toX);
+        ey = r.Top + (int)Math.Round(toY);
+      }
+    } else {
+      ex = (int)Math.Round(toX);
+      ey = (int)Math.Round(toY);
+    }
+    if (!SetCursorPos(sx, sy)) {
+      return MakeErr("windows_not_dispatched:set_cursor_pos_failed", false, false);
+    }
+    if (targetHwnd != IntPtr.Zero && !VerifyHitTarget(targetHwnd, sx, sy)) {
+      return MakeErr("windows_not_dispatched:window_occluded", false, false);
+    }
+    uint downFlag;
+    uint upFlag;
+    MouseFlagsForButton(button, out downFlag, out upFlag);
+    bool buttonDown = false;
+    try {
+      if (!SendSingleMouseButton(downFlag)) {
+        int err = Marshal.GetLastWin32Error();
+        return MakeErr("windows_not_dispatched:mouse_sendinput_" + err, false, false);
+      }
+      buttonDown = true;
+      if (durationMs > 0) {
+        int availMs = timeoutMs > 0 ? Math.Max(0, timeoutMs - (int)sw.ElapsedMilliseconds - 20) : durationMs;
+        int effDur = Math.Min(durationMs, availMs);
+        int steps = Math.Max(2, Math.Min(24, effDur / 16));
+        int stepDelay = effDur > 0 ? Math.Max(1, effDur / steps) : 0;
+        for (int s = 1; s < steps; s++) {
+          FastResult bs = CheckBudget(sw, timeoutMs, true);
+          if (bs != null) return bs;
+          int gx = sx + (int)Math.Round((ex - sx) * ((double)s / steps));
+          int gy = sy + (int)Math.Round((ey - sy) * ((double)s / steps));
+          SetCursorPos(gx, gy);
+          if (stepDelay > 0) Thread.Sleep(stepDelay);
+        }
+      }
+      FastResult bend = CheckBudget(sw, timeoutMs, true);
+      if (bend != null) return bend;
+      SetCursorPos(ex, ey);
+      Thread.Sleep(5);
+    } finally {
+      if (buttonDown) {
+        SendSingleMouseButton(upFlag);
+      }
+    }
+    return new FastResult { ok = true, code = "", partial = false, timedOut = false };
   }
   public static FastResult TypeText(string text, int timeoutMs) {
     if (string.IsNullOrEmpty(text)) return new FastResult { ok = true, code = "", partial = false, timedOut = false };
@@ -17219,7 +18009,8 @@ public static class ImcodesWinFastInput {
         stepErr = AddVk(events, VK_TAB, sw, timeoutMs, ref dispatchedAny);
         if (stepErr == null) stepErr = Flush(events, sw, timeoutMs, ref dispatchedAny);
       } else {
-        stepErr = AddUnicode(events, (ushort)ch, sw, timeoutMs, ref dispatchedAny);
+        bool isHigh = char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]);
+        stepErr = AddUnicode(events, (ushort)ch, !isHigh, sw, timeoutMs, ref dispatchedAny);
       }
       if (stepErr != null) return stepErr;
     }
@@ -17348,8 +18139,56 @@ public static class ImcodesWinUia {
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr hWnd);
   [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(WinPoint pt);
   [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+  static IntPtr ResolveActivePopupHwnd(IntPtr hwnd) {
+    if (hwnd == IntPtr.Zero) return IntPtr.Zero;
+    IntPtr popup = GetLastActivePopup(hwnd);
+    if (popup != IntPtr.Zero && popup != hwnd && IsWindowVisible(popup) && !IsIconic(popup)) {
+      return popup;
+    }
+    return hwnd;
+  }
+  static bool IsModalDialogElement(AutomationElement el, string role) {
+    try {
+      object wpObj = null;
+      if (el.TryGetCurrentPattern(WindowPattern.Pattern, out wpObj)) {
+        WindowPattern wp = wpObj as WindowPattern;
+        if (wp != null && wp.Current.IsModal) return true;
+      }
+    } catch {}
+    try {
+      string cls = el.Current.ClassName;
+      if (cls == "#32770") return true;
+    } catch {}
+    return role == "dialog";
+  }
+  static bool ShouldSkipHiddenMenuChildren(AutomationElement el, string role) {
+    if (role != "menu" && role != "menuitem" && role != "menubar") return false;
+    bool hasExpandedState = false;
+    try {
+      object epObj = null;
+      if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out epObj)) {
+        ExpandCollapsePattern ep = epObj as ExpandCollapsePattern;
+        if (ep != null) {
+          ExpandCollapseState st = ep.Current.ExpandCollapseState;
+          if (st == ExpandCollapseState.Collapsed) return true;
+          if (st == ExpandCollapseState.Expanded || st == ExpandCollapseState.PartiallyExpanded) {
+            hasExpandedState = true;
+          }
+        }
+      }
+    } catch {}
+    if (hasExpandedState) return false;
+    if (role == "menubar") return false;
+    try {
+      if (el.Current.IsOffscreen) return true;
+      Rect rc = el.Current.BoundingRectangle;
+      if (rc.IsEmpty || rc.Width <= 0 || rc.Height <= 0) return true;
+    } catch {}
+    return false;
+  }
   static bool VerifyHitTarget(IntPtr targetHwnd, int screenX, int screenY) {
     if (targetHwnd == IntPtr.Zero || !IsWindowVisible(targetHwnd) || IsIconic(targetHwnd)) return false;
     IntPtr hit = WindowFromPoint(new WinPoint { X = screenX, Y = screenY });
@@ -17408,6 +18247,7 @@ public static class ImcodesWinUia {
   }
   public static TreeResult ReadTree(IntPtr hwnd, string appName, int maxNodes, int maxDepth, int timeoutMs) {
     if (hwnd == IntPtr.Zero) return new TreeResult { ok = false, code = "window_not_found" };
+    hwnd = ResolveActivePopupHwnd(hwnd);
     Stopwatch sw = Stopwatch.StartNew();
     AutomationElement root = null;
     try { root = AutomationElement.FromHandle(hwnd); } catch { root = null; }
@@ -17417,25 +18257,28 @@ public static class ImcodesWinUia {
     string winTitle = "";
     try { winTitle = Sanitize(root.Current.Name, 160); } catch { winTitle = ""; }
     var walker = TreeWalker.ControlViewWalker;
-    var queue = new Queue<NodeItem>();
-    queue.Enqueue(new NodeItem { El = root, Depth = 0 });
+    var modalQueue = new Queue<NodeItem>();
+    var normalQueue = new Queue<NodeItem>();
+    var deferredMenuQueue = new Queue<NodeItem>();
+    normalQueue.Enqueue(new NodeItem { El = root, Depth = 0 });
     var captured = new List<AutomationElement>();
     var lines = new List<string>();
     int omitted = 0;
     int totalBytes = 0;
     int limitBytes = 256 * 1024 - 256;
     bool timedOut = false;
-    while (queue.Count > 0) {
+    while (modalQueue.Count > 0 || normalQueue.Count > 0 || deferredMenuQueue.Count > 0) {
+      int queuedCount = modalQueue.Count + normalQueue.Count + deferredMenuQueue.Count;
       if (timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs) {
         timedOut = true;
-        omitted += queue.Count;
+        omitted += queuedCount;
         break;
       }
       if (captured.Count >= maxNodes) {
-        omitted += queue.Count;
+        omitted += queuedCount;
         break;
       }
-      NodeItem item = queue.Dequeue();
+      NodeItem item = modalQueue.Count > 0 ? modalQueue.Dequeue() : (normalQueue.Count > 0 ? normalQueue.Dequeue() : deferredMenuQueue.Dequeue());
       AutomationElement el = item.El;
       string role = "element";
       string title = "";
@@ -17472,12 +18315,16 @@ public static class ImcodesWinUia {
       string line = sb.ToString();
       int lb = Encoding.UTF8.GetByteCount(line) + 1;
       if (totalBytes + lb > limitBytes) {
-        omitted += 1 + queue.Count;
+        omitted += 1 + modalQueue.Count + normalQueue.Count + deferredMenuQueue.Count;
         break;
       }
       totalBytes += lb;
       captured.Add(el);
       lines.Add(line);
+      if (ShouldSkipHiddenMenuChildren(el, role)) {
+        continue;
+      }
+      bool parentIsModal = item.Depth > 0 && IsModalDialogElement(el, role);
       try {
         AutomationElement child = walker.GetFirstChild(el);
         int childCount = 0;
@@ -17485,7 +18332,16 @@ public static class ImcodesWinUia {
           if (item.Depth >= maxDepth) {
             omitted++;
           } else {
-            queue.Enqueue(new NodeItem { El = child, Depth = item.Depth + 1 });
+            string childRole = "element";
+            try { childRole = ShortRole(child.Current.ControlType); } catch {}
+            var node = new NodeItem { El = child, Depth = item.Depth + 1 };
+            if (parentIsModal || IsModalDialogElement(child, childRole)) {
+              modalQueue.Enqueue(node);
+            } else if (childRole == "menubar" || childRole == "menu") {
+              deferredMenuQueue.Enqueue(node);
+            } else {
+              normalQueue.Enqueue(node);
+            }
           }
           childCount++;
           if (childCount >= maxNodes * 2) break;
@@ -17646,17 +18502,75 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
       [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
       continue
     }
+    $resolveTargetHwnd = {
+      param($appName)
+      if ([string]::IsNullOrWhiteSpace($appName)) { return [IntPtr]::Zero }
+      $procName = [System.IO.Path]::GetFileNameWithoutExtension($appName)
+      $wins = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
+      $match = $wins | Where-Object { $_.ProcessName -ieq $procName } | Select-Object -First 1
+      if ($null -eq $match) { $match = $wins | Where-Object { $_.MainWindowTitle -like "*$appName*" } | Select-Object -First 1 }
+      if ($null -eq $match) { return [IntPtr]::Zero }
+      return [ImcodesWinFastInput]::ResolveActivePopup($match.MainWindowHandle)
+    }
+    $act = [string]$payload.action
+    if ($act -eq 'pressKey' -or $act -eq 'holdKey') {
+      $targetHwnd = [IntPtr]::Zero
+      if ($null -ne $payload.app -and -not [string]::IsNullOrWhiteSpace([string]$payload.app)) {
+        $targetHwnd = & $resolveTargetHwnd ([string]$payload.app)
+        if ($targetHwnd -eq [IntPtr]::Zero) {
+          [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+          continue
+        }
+      }
+      $keyArr = @()
+      foreach ($kv in @($payload.keys)) { $keyArr += [string]$kv }
+      if ($act -eq 'holdKey' -and $null -ne $payload.keyState -and -not [string]::IsNullOrWhiteSpace([string]$payload.keyState)) {
+        $isDown = ([string]$payload.keyState -eq 'down')
+        $res = [ImcodesWinFastInput]::SetKeyState($targetHwnd, $keyArr, $isDown, $reqTimeoutMs)
+      } else {
+        $holdMs = if ($null -ne $payload.holdMs) { [int]$payload.holdMs } else { 0 }
+        $res = [ImcodesWinFastInput]::PressKeys($targetHwnd, $keyArr, $holdMs, $reqTimeoutMs)
+      }
+      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      continue
+    }
+    if ($act -eq 'move' -or $act -eq 'mouseDown' -or $act -eq 'mouseUp' -or $act -eq 'scroll' -or $act -eq 'drag') {
+      $targetHwnd = [IntPtr]::Zero
+      if ($null -ne $payload.app -and -not [string]::IsNullOrWhiteSpace([string]$payload.app)) {
+        $targetHwnd = & $resolveTargetHwnd ([string]$payload.app)
+        if ($targetHwnd -eq [IntPtr]::Zero) {
+          [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+          continue
+        }
+      }
+      $isScreen = [bool]($payload.screenCoords -eq $true)
+      $hasPoint = [bool]($payload.hasPoint -eq $true)
+      $px = if ($null -ne $payload.x) { [double]$payload.x } else { 0.0 }
+      $py = if ($null -ne $payload.y) { [double]$payload.y } else { 0.0 }
+      if ($act -eq 'move') {
+        $smooth = [bool]($payload.smooth -eq $true)
+        $res = [ImcodesWinFastInput]::MoveCoordinate($targetHwnd, $px, $py, $isScreen, $smooth, $reqTimeoutMs)
+      } elseif ($act -eq 'mouseDown' -or $act -eq 'mouseUp') {
+        $res = [ImcodesWinFastInput]::MouseButtonAction($targetHwnd, $hasPoint, $px, $py, $isScreen, [string]$payload.button, ($act -eq 'mouseDown'), $reqTimeoutMs)
+      } elseif ($act -eq 'scroll') {
+        $dx = if ($null -ne $payload.deltaX) { [int]$payload.deltaX } else { 0 }
+        $dy = if ($null -ne $payload.deltaY) { [int]$payload.deltaY } else { 0 }
+        $res = [ImcodesWinFastInput]::ScrollCoordinate($targetHwnd, $hasPoint, $px, $py, $isScreen, $dx, $dy, $reqTimeoutMs)
+      } else {
+        $durMs = if ($null -ne $payload.durationMs) { [int]$payload.durationMs } else { 0 }
+        $res = [ImcodesWinFastInput]::DragCoordinate($targetHwnd, [double]$payload.fromX, [double]$payload.fromY, [double]$payload.toX, [double]$payload.toY, $isScreen, [string]$payload.button, $durMs, $reqTimeoutMs)
+      }
+      [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
+      continue
+    }
     $app = [string]$payload.app
-    $processName = [System.IO.Path]::GetFileNameWithoutExtension($app)
-    $windows = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
-    $p = $windows | Where-Object { $_.ProcessName -ieq $processName } | Select-Object -First 1
-    if ($null -eq $p) { $p = $windows | Where-Object { $_.MainWindowTitle -like "*$app*" } | Select-Object -First 1 }
-    if ($null -eq $p) {
+    $hwndTarget = & $resolveTargetHwnd $app
+    if ($hwndTarget -eq [IntPtr]::Zero) {
       [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
       continue
     }
     $smooth = [bool]($payload.smooth -eq $true)
-    $res = [ImcodesWinFastInput]::ClickCoordinate($p.MainWindowHandle, [double]$payload.x, [double]$payload.y, [string]$payload.button, [int]$payload.clickCount, $smooth, $reqTimeoutMs)
+    $res = [ImcodesWinFastInput]::ClickCoordinate($hwndTarget, [double]$payload.x, [double]$payload.y, [string]$payload.button, [int]$payload.clickCount, $smooth, $reqTimeoutMs)
     [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut } | ConvertTo-Json -Compress))
   } catch {
     $ex = $_.Exception
@@ -17669,7 +18583,7 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
     [Console]::Out.WriteLine(([pscustomobject]@{ id = $outId; ok = $false; code = $code; partial = $isPartial; timedOut = $isTimedOut } | ConvertTo-Json -Compress))
   }
 }
-"#
+"##
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -18381,6 +19295,167 @@ async fn run_direct_windows_click(
     WindowsFastInputClient::request_with_slot(slot, payload, deadline, cancel_rx).await
 }
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_extra_input_payload(
+    op: &FastExtraInputOp,
+) -> Map<String, Value> {
+    let btn_str = |b: CoordinateClickButton| match b {
+        CoordinateClickButton::Left => "left",
+        CoordinateClickButton::Right => "right",
+        CoordinateClickButton::Middle => "middle",
+    };
+    let mut payload = Map::new();
+    match op {
+        FastExtraInputOp::PressKey { app, keys } => {
+            payload.insert("action".to_string(), json!("pressKey"));
+            if let Some(a) = app {
+                payload.insert("app".to_string(), json!(a));
+            }
+            payload.insert("keys".to_string(), json!(keys));
+            payload.insert("holdMs".to_string(), json!(0));
+        }
+        FastExtraInputOp::HoldKey { app, keys, mode } => {
+            payload.insert("action".to_string(), json!("holdKey"));
+            if let Some(a) = app {
+                payload.insert("app".to_string(), json!(a));
+            }
+            payload.insert("keys".to_string(), json!(keys));
+            match mode {
+                FastKeyHoldMode::DurationMs(ms) => {
+                    payload.insert("holdMs".to_string(), json!(*ms));
+                }
+                FastKeyHoldMode::Down => {
+                    payload.insert("keyState".to_string(), json!("down"));
+                }
+                FastKeyHoldMode::Up => {
+                    payload.insert("keyState".to_string(), json!("up"));
+                }
+            }
+        }
+        FastExtraInputOp::Move {
+            app,
+            x,
+            y,
+            coords_are_screen,
+            smooth,
+        } => {
+            payload.insert("action".to_string(), json!("move"));
+            if let Some(a) = app {
+                payload.insert("app".to_string(), json!(a));
+            }
+            payload.insert("hasPoint".to_string(), json!(true));
+            payload.insert("x".to_string(), json!(*x));
+            payload.insert("y".to_string(), json!(*y));
+            payload.insert("screenCoords".to_string(), json!(*coords_are_screen));
+            payload.insert("smooth".to_string(), json!(*smooth));
+        }
+        FastExtraInputOp::MouseButton {
+            app,
+            pos,
+            coords_are_screen,
+            button,
+            is_down,
+        } => {
+            payload.insert(
+                "action".to_string(),
+                json!(if *is_down { "mouseDown" } else { "mouseUp" }),
+            );
+            if let Some(a) = app {
+                payload.insert("app".to_string(), json!(a));
+            }
+            payload.insert("button".to_string(), json!(btn_str(*button)));
+            payload.insert("screenCoords".to_string(), json!(*coords_are_screen));
+            if let Some((x, y)) = pos {
+                payload.insert("hasPoint".to_string(), json!(true));
+                payload.insert("x".to_string(), json!(*x));
+                payload.insert("y".to_string(), json!(*y));
+            } else {
+                payload.insert("hasPoint".to_string(), json!(false));
+            }
+        }
+        FastExtraInputOp::Scroll {
+            app,
+            pos,
+            coords_are_screen,
+            delta_x,
+            delta_y,
+        } => {
+            payload.insert("action".to_string(), json!("scroll"));
+            if let Some(a) = app {
+                payload.insert("app".to_string(), json!(a));
+            }
+            payload.insert("screenCoords".to_string(), json!(*coords_are_screen));
+            payload.insert("deltaX".to_string(), json!(*delta_x));
+            payload.insert("deltaY".to_string(), json!(*delta_y));
+            if let Some((x, y)) = pos {
+                payload.insert("hasPoint".to_string(), json!(true));
+                payload.insert("x".to_string(), json!(*x));
+                payload.insert("y".to_string(), json!(*y));
+            } else {
+                payload.insert("hasPoint".to_string(), json!(false));
+            }
+        }
+        FastExtraInputOp::Drag {
+            app,
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            coords_are_screen,
+            button,
+            duration_ms,
+        } => {
+            payload.insert("action".to_string(), json!("drag"));
+            if let Some(a) = app {
+                payload.insert("app".to_string(), json!(a));
+            }
+            payload.insert("button".to_string(), json!(btn_str(*button)));
+            payload.insert("screenCoords".to_string(), json!(*coords_are_screen));
+            payload.insert("fromX".to_string(), json!(*from_x));
+            payload.insert("fromY".to_string(), json!(*from_y));
+            payload.insert("toX".to_string(), json!(*to_x));
+            payload.insert("toY".to_string(), json!(*to_y));
+            payload.insert("durationMs".to_string(), json!(*duration_ms));
+        }
+    }
+    payload
+}
+
+#[cfg(all(windows, not(test)))]
+async fn run_direct_windows_extra_input(
+    tool: &str,
+    args: &Map<String, Value>,
+    coords_are_screen: bool,
+    win_fast: Option<WinFastInputSlot<'_>>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if remaining_until(deadline).is_zero() {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let op = match parse_fast_extra_input_args(tool, args, coords_are_screen) {
+        Ok(op) => op,
+        Err(code) => return DirectInputOutcome::Fallback(code.to_string()),
+    };
+    let Some(slot) = win_fast else {
+        return DirectInputOutcome::Fallback("windows_fast_input_slot_missing".to_string());
+    };
+    let payload = build_windows_extra_input_payload(&op);
+    WindowsFastInputClient::request_with_slot(slot, payload, deadline, cancel_rx).await
+}
+
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LinuxKeyboardBackend {
@@ -18552,6 +19627,21 @@ trait LinuxKeyboardCommandRunner {
                 + 'a,
         >,
     >;
+
+    fn run_cleanup_cmd<'a>(
+        &'a mut self,
+        prog: PathBuf,
+        argv: Vec<String>,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(bool, String), (&'static str, bool, bool)>>
+                + Send
+                + 'a,
+        >,
+    > {
+        self.run_cmd(prog, argv, cancel_rx)
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -18871,17 +19961,312 @@ fn parse_xdotool_mouselocation_shell(text: &str) -> Option<(f64, f64)> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn xdotool_button_num(button: CoordinateClickButton) -> &'static str {
+    match button {
+        CoordinateClickButton::Left => "1",
+        CoordinateClickButton::Middle => "2",
+        CoordinateClickButton::Right => "3",
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_xdotool_batch_geometry_args(wids: &[i64]) -> Vec<String> {
+    let mut args = Vec::with_capacity(wids.len() * 3);
+    for &wid in wids {
+        args.push("getwindowgeometry".to_string());
+        args.push("--shell".to_string());
+        args.push(wid.to_string());
+    }
+    args
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xdotool_multi_window_geometry_shell(text: &str) -> HashMap<i64, WindowBoundsEntry> {
+    let mut out = HashMap::new();
+    let mut cur_wid: Option<i64> = None;
+    let mut cur_lines = String::new();
+    let flush = |wid: Option<i64>, buf: &str, map: &mut HashMap<i64, WindowBoundsEntry>| {
+        if let Some(id) = wid.filter(|&v| v > 0) {
+            if let Some(b) = parse_xdotool_window_geometry_shell(buf) {
+                map.insert(id, b);
+            }
+        }
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(raw_id) = trimmed.strip_prefix("WINDOW=") {
+            flush(cur_wid, &cur_lines, &mut out);
+            cur_wid = raw_id.trim().parse::<i64>().ok();
+            cur_lines.clear();
+        } else if !trimmed.is_empty() {
+            cur_lines.push_str(trimmed);
+            cur_lines.push('\n');
+        }
+    }
+    flush(cur_wid, &cur_lines, &mut out);
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_key_to_x11_keysym(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() == 1 {
+        let ch = trimmed.chars().next()?;
+        if ch.is_ascii_alphanumeric() {
+            return Some(ch.to_string());
+        }
+        let sym = match ch {
+            ' ' => "space",
+            '-' => "minus",
+            '=' => "equal",
+            '+' => "plus",
+            '_' => "underscore",
+            '[' => "bracketleft",
+            ']' => "bracketright",
+            '{' => "braceleft",
+            '}' => "braceright",
+            '\\' => "backslash",
+            '|' => "bar",
+            ';' => "semicolon",
+            ':' => "colon",
+            '\'' => "apostrophe",
+            '"' => "quotedbl",
+            ',' => "comma",
+            '<' => "less",
+            '.' => "period",
+            '>' => "greater",
+            '/' => "slash",
+            '?' => "question",
+            '`' => "grave",
+            '~' => "asciitilde",
+            '!' => "exclam",
+            '@' => "at",
+            '#' => "numbersign",
+            '$' => "dollar",
+            '%' => "percent",
+            '^' => "asciicircum",
+            '&' => "ampersand",
+            '*' => "asterisk",
+            '(' => "parenleft",
+            ')' => "parenright",
+            _ => return None,
+        };
+        return Some(sym.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "enter" | "return" => "Return",
+        "esc" | "escape" => "Escape",
+        "tab" => "Tab",
+        "space" | "spacebar" => "space",
+        "backspace" | "back" => "BackSpace",
+        "del" | "delete" => "Delete",
+        "ins" | "insert" => "Insert",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "page_up" | "pgup" | "prior" => "Prior",
+        "pagedown" | "page_down" | "pgdn" | "next" => "Next",
+        "left" | "arrowleft" => "Left",
+        "up" | "arrowup" => "Up",
+        "right" | "arrowright" => "Right",
+        "down" | "arrowdown" => "Down",
+        "capslock" | "caps_lock" => "Caps_Lock",
+        "numlock" | "num_lock" => "Num_Lock",
+        "scrolllock" | "scroll_lock" => "Scroll_Lock",
+        "printscreen" | "print" | "sysrq" => "Print",
+        "pause" => "Pause",
+        "menu" | "apps" => "Menu",
+        "ctrl" | "control" | "lctrl" | "control_l" | "controlleft" => "Control_L",
+        "rctrl" | "control_r" | "controlright" => "Control_R",
+        "shift" | "lshift" | "shift_l" | "shiftleft" => "Shift_L",
+        "rshift" | "shift_r" | "shiftright" => "Shift_R",
+        "alt" | "lalt" | "alt_l" | "altleft" | "option" => "Alt_L",
+        "ralt" | "alt_r" | "altright" => "Alt_R",
+        "win" | "lwin" | "super" | "super_l" | "meta" | "metaleft" | "cmd" | "command" => "Super_L",
+        "rwin" | "super_r" | "metaright" => "Super_R",
+        "minus" => "minus",
+        "equal" | "equals" => "equal",
+        "plus" => "plus",
+        "comma" => "comma",
+        "period" => "period",
+        "slash" => "slash",
+        "backslash" => "backslash",
+        "semicolon" => "semicolon",
+        "apostrophe" | "quote" => "apostrophe",
+        "bracketleft" => "bracketleft",
+        "bracketright" => "bracketright",
+        "grave" => "grave",
+        _ => {
+            if let Some(rest) = lower.strip_prefix('f') {
+                if let Ok(n) = rest.parse::<u8>() {
+                    if (1..=24).contains(&n) {
+                        return Some(format!("F{n}"));
+                    }
+                }
+            }
+            return None;
+        }
+    };
+    Some(mapped.to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_resolve_keysym_combo(keys: &[String]) -> Result<Vec<String>, &'static str> {
+    if keys.is_empty() {
+        return Err("linux_unsupported_key");
+    }
+    let mut syms = Vec::with_capacity(keys.len());
+    for k in keys {
+        let Some(sym) = linux_key_to_x11_keysym(k) else {
+            return Err("linux_unsupported_key");
+        };
+        syms.push(sym);
+    }
+    Ok(syms)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_xdotool_key_combo_args(keysyms: &[String]) -> Vec<String> {
+    vec![
+        "key".to_string(),
+        "--clearmodifiers".to_string(),
+        keysyms.join("+"),
+    ]
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_xdotool_keydown_args(keysyms: &[String]) -> Vec<String> {
+    let mut args = Vec::with_capacity(keysyms.len() * 3);
+    for (idx, sym) in keysyms.iter().enumerate() {
+        args.push("keydown".to_string());
+        if idx == 0 {
+            args.push("--clearmodifiers".to_string());
+        }
+        args.push(sym.clone());
+    }
+    args
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_xdotool_keyup_args(keysyms: &[String]) -> Vec<String> {
+    let mut args = Vec::with_capacity(keysyms.len() * 2);
+    for sym in keysyms.iter().rev() {
+        args.push("keyup".to_string());
+        args.push(sym.clone());
+    }
+    args
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_xdotool_move_args(abs_x: i64, abs_y: i64) -> Vec<String> {
+    vec![
+        "mousemove".to_string(),
+        "--sync".to_string(),
+        abs_x.to_string(),
+        abs_y.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_xdotool_mouse_button_state_args(
+    pos: Option<(i64, i64)>,
+    button: CoordinateClickButton,
+    is_down: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some((x, y)) = pos {
+        args.push("mousemove".to_string());
+        args.push("--sync".to_string());
+        args.push(x.to_string());
+        args.push(y.to_string());
+    }
+    if is_down {
+        args.push("mousedown".to_string());
+        args.push("--clearmodifiers".to_string());
+    } else {
+        args.push("mouseup".to_string());
+    }
+    args.push(xdotool_button_num(button).to_string());
+    args
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_xdotool_scroll_args(
+    pos: Option<(i64, i64)>,
+    delta_x: i32,
+    delta_y: i32,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some((x, y)) = pos {
+        args.push("mousemove".to_string());
+        args.push("--sync".to_string());
+        args.push(x.to_string());
+        args.push(y.to_string());
+    }
+    let push_wheel = |out: &mut Vec<String>, btn: &str, count: i32| {
+        if count <= 0 {
+            return;
+        }
+        out.push("click".to_string());
+        out.push("--clearmodifiers".to_string());
+        if count > 1 {
+            out.push("--repeat".to_string());
+            out.push(count.min(100).to_string());
+            out.push("--delay".to_string());
+            out.push("0".to_string());
+        }
+        out.push(btn.to_string());
+    };
+    if delta_y > 0 {
+        push_wheel(&mut args, "4", delta_y);
+    } else if delta_y < 0 {
+        push_wheel(&mut args, "5", delta_y.saturating_abs());
+    }
+    if delta_x > 0 {
+        push_wheel(&mut args, "7", delta_x);
+    } else if delta_x < 0 {
+        push_wheel(&mut args, "6", delta_x.saturating_abs());
+    }
+    args
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_xdotool_drag_args(
+    sx: i64,
+    sy: i64,
+    ex: i64,
+    ey: i64,
+    button: CoordinateClickButton,
+) -> Vec<String> {
+    let btn = xdotool_button_num(button);
+    vec![
+        "mousemove".to_string(),
+        "--sync".to_string(),
+        sx.to_string(),
+        sy.to_string(),
+        "mousedown".to_string(),
+        "--clearmodifiers".to_string(),
+        btn.to_string(),
+        "mousemove".to_string(),
+        "--sync".to_string(),
+        ex.to_string(),
+        ey.to_string(),
+        "mouseup".to_string(),
+        btn.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn linux_xdotool_click_args(
     abs_x: i64,
     abs_y: i64,
     button: CoordinateClickButton,
     clicks: u32,
 ) -> Vec<String> {
-    let btn = match button {
-        CoordinateClickButton::Left => "1",
-        CoordinateClickButton::Middle => "2",
-        CoordinateClickButton::Right => "3",
-    };
+    let btn = xdotool_button_num(button);
     let mut args = vec![
         "mousemove".to_string(),
         "--sync".to_string(),
@@ -19053,6 +20438,34 @@ impl<'a> LinuxKeyboardCommandRunner for LiveLinuxKeyboardRunner<'a> {
             .await
         })
     }
+
+    fn run_cleanup_cmd<'b>(
+        &'b mut self,
+        prog: PathBuf,
+        argv: Vec<String>,
+        cancel_rx: &'b mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(bool, String), (&'static str, bool, bool)>>
+                + Send
+                + 'b,
+        >,
+    > {
+        Box::pin(async move {
+            let cleanup_deadline = self
+                .deadline
+                .max(Instant::now() + Duration::from_secs(2));
+            run_linux_desktop_cmd_output(
+                self.ctx,
+                &prog,
+                &argv,
+                self.utf8_override,
+                cleanup_deadline,
+                cancel_rx,
+            )
+            .await
+        })
+    }
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
@@ -19103,6 +20516,230 @@ async fn run_direct_linux_type_text(
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
+async fn find_linux_x11_window_id(
+    ctx: &LinuxDesktopContext,
+    xdotool: &Path,
+    app: &str,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<String, DirectInputOutcome> {
+    let pattern = format!("^{}$", xdotool_escape_regex(app));
+    for flag in ["--classname", "--class", "--name"] {
+        let argv = vec![
+            "search".to_string(),
+            "--onlyvisible".to_string(),
+            flag.to_string(),
+            "--".to_string(),
+            pattern.clone(),
+        ];
+        match run_linux_desktop_cmd_output(ctx, xdotool, &argv, None, deadline, cancel_rx).await {
+            Ok((true, out)) => {
+                let ids: Vec<String> = out
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()))
+                    .map(ToString::to_string)
+                    .collect();
+                if ids.len() == 1 {
+                    return Ok(ids[0].clone());
+                }
+            }
+            Ok((false, _)) => {}
+            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                return Err(DirectInputOutcome::Fatal {
+                    error: code.to_string(),
+                    timed_out,
+                    cancelled,
+                });
+            }
+            Err(_) => {}
+        }
+    }
+    Err(DirectInputOutcome::Fallback(
+        "linux_window_origin_unavailable".to_string(),
+    ))
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn resolve_and_verify_linux_x11_point(
+    ctx: &LinuxDesktopContext,
+    xdotool: &Path,
+    app: &str,
+    rel_x: f64,
+    rel_y: f64,
+    coords_are_screen: bool,
+    check_occlusion: bool,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(String, WindowBoundsEntry, f64, f64), DirectInputOutcome> {
+    let win_id = find_linux_x11_window_id(ctx, xdotool, app, deadline, cancel_rx).await?;
+    let target_num = win_id.parse::<i64>().unwrap_or(0);
+    let path_var = ctx.env.get("PATH").map(|s| s.as_str());
+
+    // Fetch stacking order first so target + all above windows can be queried in ONE batched xdotool call.
+    let mut stacking: Vec<i64> = Vec::new();
+    let mut target_pos: Option<usize> = None;
+    if check_occlusion && target_num > 0 {
+        if let Some(xprop) = find_in_path_env(path_var, "xprop") {
+            let xprop_argv = vec!["-root".to_string(), "_NET_CLIENT_LIST_STACKING".to_string()];
+            match run_linux_desktop_cmd_output(ctx, &xprop, &xprop_argv, None, deadline, cancel_rx).await {
+                Ok((true, stack_out)) => {
+                    stacking = parse_x11_client_list_stacking(&stack_out);
+                    target_pos = stacking.iter().position(|&id| id == target_num);
+                }
+                Ok((false, _)) => {}
+                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                    return Err(DirectInputOutcome::Fatal {
+                        error: code.to_string(),
+                        timed_out,
+                        cancelled,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    let mut bounds_map: HashMap<i64, WindowBoundsEntry> = HashMap::new();
+    let mut batch_ok = false;
+    if let Some(pos) = target_pos {
+        let mut query_wids = Vec::with_capacity(1 + stacking.len().saturating_sub(pos + 1));
+        query_wids.push(target_num);
+        query_wids.extend_from_slice(&stacking[pos + 1..]);
+        let batch_argv = build_xdotool_batch_geometry_args(&query_wids);
+        match run_linux_desktop_cmd_output(ctx, xdotool, &batch_argv, None, deadline, cancel_rx).await {
+            Ok((true, batch_out)) => {
+                bounds_map = parse_xdotool_multi_window_geometry_shell(&batch_out);
+                batch_ok = bounds_map.contains_key(&target_num);
+            }
+            Ok((false, _)) => {}
+            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                return Err(DirectInputOutcome::Fatal {
+                    error: code.to_string(),
+                    timed_out,
+                    cancelled,
+                });
+            }
+            Err(_) => {}
+        }
+    }
+
+    let bounds = if let Some(b) = bounds_map.get(&target_num).cloned() {
+        b
+    } else {
+        let geom_argv = vec![
+            "getwindowgeometry".to_string(),
+            "--shell".to_string(),
+            win_id.clone(),
+        ];
+        let (ok, geom_out) =
+            match run_linux_desktop_cmd_output(ctx, xdotool, &geom_argv, None, deadline, cancel_rx).await {
+                Ok(v) => v,
+                Err((code, timed_out, cancelled)) => {
+                    return Err(if timed_out || cancelled {
+                        DirectInputOutcome::Fatal {
+                            error: code.to_string(),
+                            timed_out,
+                            cancelled,
+                        }
+                    } else {
+                        DirectInputOutcome::Fallback(code.to_string())
+                    });
+                }
+            };
+        if !ok {
+            return Err(DirectInputOutcome::Fallback(
+                "linux_window_geometry_failed".to_string(),
+            ));
+        }
+        let Some(b) = parse_xdotool_window_geometry_shell(&geom_out) else {
+            return Err(DirectInputOutcome::Fallback(
+                "linux_window_geometry_unparseable".to_string(),
+            ));
+        };
+        bounds_map.insert(target_num, b.clone());
+        b
+    };
+
+    let (abs_x, abs_y) = if coords_are_screen {
+        if rel_x < bounds.x
+            || rel_y < bounds.y
+            || rel_x > bounds.x + bounds.width
+            || rel_y > bounds.y + bounds.height
+        {
+            return Err(DirectInputOutcome::Fallback(
+                "coords_out_of_window".to_string(),
+            ));
+        }
+        (rel_x, rel_y)
+    } else {
+        match resolve_target_window_screen_point(&[bounds.clone()], "", rel_x, rel_y, Some(0)) {
+            Ok(pt) => pt,
+            Err(e) => return Err(DirectInputOutcome::Fallback(e.to_string())),
+        }
+    };
+
+    if check_occlusion {
+        let mut occlusion_verified = false;
+        if let Some(pos) = target_pos {
+            if !batch_ok {
+                for &above_id in &stacking[pos + 1..] {
+                    if bounds_map.contains_key(&above_id) {
+                        continue;
+                    }
+                    let ab_argv = vec![
+                        "getwindowgeometry".to_string(),
+                        "--shell".to_string(),
+                        above_id.to_string(),
+                    ];
+                    match run_linux_desktop_cmd_output(ctx, xdotool, &ab_argv, None, deadline, cancel_rx).await {
+                        Ok((true, ab_out)) => {
+                            if let Some(ab) = parse_xdotool_window_geometry_shell(&ab_out) {
+                                bounds_map.insert(above_id, ab);
+                            }
+                        }
+                        Ok((false, _)) => {}
+                        Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                            return Err(DirectInputOutcome::Fatal {
+                                error: code.to_string(),
+                                timed_out,
+                                cancelled,
+                            });
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            if let Err(e) = check_x11_window_occlusion(&stacking, target_num, &bounds_map, abs_x, abs_y) {
+                return Err(DirectInputOutcome::Fallback(e.to_string()));
+            }
+            occlusion_verified = true;
+        }
+        if !occlusion_verified {
+            let active_argv = vec!["getactivewindow".to_string()];
+            match run_linux_desktop_cmd_output(ctx, xdotool, &active_argv, None, deadline, cancel_rx).await {
+                Ok((true, active_out)) if active_out.trim() == win_id => {}
+                Ok(_) => {
+                    return Err(DirectInputOutcome::Fallback(
+                        "linux_occlusion_unverified".to_string(),
+                    ))
+                }
+                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
+                    return Err(DirectInputOutcome::Fatal {
+                        error: code.to_string(),
+                        timed_out,
+                        cancelled,
+                    });
+                }
+                Err(e) => return Err(DirectInputOutcome::Fallback(e.0.to_string())),
+            }
+        }
+    }
+
+    Ok((win_id, bounds, abs_x, abs_y))
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
 async fn run_direct_linux_click(
     args: &CoordinateClickArgs,
     bound_user: Option<&str>,
@@ -19120,131 +20757,22 @@ async fn run_direct_linux_click(
     let Some(xdotool) = find_in_path_env(path_var, "xdotool") else {
         return DirectInputOutcome::Fallback("linux_xdotool_unavailable".to_string());
     };
-    let pattern = format!("^{}$", xdotool_escape_regex(&args.app));
-    let mut matched_win_id: Option<String> = None;
-    for flag in ["--classname", "--class", "--name"] {
-        let argv = vec![
-            "search".to_string(),
-            "--onlyvisible".to_string(),
-            flag.to_string(),
-            "--".to_string(),
-            pattern.clone(),
-        ];
-        match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
-            Ok((true, out)) => {
-                let ids: Vec<String> = out
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()))
-                    .map(ToString::to_string)
-                    .collect();
-                if ids.len() == 1 {
-                    matched_win_id = ids.into_iter().next();
-                    break;
-                }
-            }
-            Ok((false, _)) => {}
-            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                return DirectInputOutcome::Fatal {
-                    error: code.to_string(),
-                    timed_out,
-                    cancelled,
-                };
-            }
-            Err(_) => {}
-        }
-    }
-    let Some(win_id) = matched_win_id else {
-        return DirectInputOutcome::Fallback("linux_window_origin_unavailable".to_string());
-    };
-    let geom_argv = vec![
-        "getwindowgeometry".to_string(),
-        "--shell".to_string(),
-        win_id.clone(),
-    ];
-    let (ok, geom_out) = match run_linux_desktop_cmd_output(&ctx, &xdotool, &geom_argv, None, deadline, cancel_rx).await {
-        Ok(v) => v,
-        Err((code, timed_out, cancelled)) => {
-            return if timed_out || cancelled {
-                DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
-            } else {
-                DirectInputOutcome::Fallback(code.to_string())
-            };
-        }
-    };
-    if !ok {
-        return DirectInputOutcome::Fallback("linux_window_geometry_failed".to_string());
-    }
-    let Some(bounds) = parse_xdotool_window_geometry_shell(&geom_out) else {
-        return DirectInputOutcome::Fallback("linux_window_geometry_unparseable".to_string());
-    };
-    let (abs_x, abs_y) = match resolve_target_window_screen_point(
-        &[bounds.clone()],
-        "",
+    let (_win_id, _bounds, abs_x, abs_y) = match resolve_and_verify_linux_x11_point(
+        &ctx,
+        &xdotool,
+        &args.app,
         args.x,
         args.y,
-        Some(0),
-    ) {
-        Ok(pt) => pt,
-        Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+        false,
+        true,
+        deadline,
+        cancel_rx,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(outcome) => return outcome,
     };
-
-    // Occlusion / Z-order check via _NET_CLIENT_LIST_STACKING before moving or clicking.
-    let target_num = win_id.parse::<i64>().unwrap_or(0);
-    let mut occlusion_verified = false;
-    if target_num > 0 {
-        if let Some(xprop) = find_in_path_env(path_var, "xprop") {
-            let xprop_argv = vec!["-root".to_string(), "_NET_CLIENT_LIST_STACKING".to_string()];
-            match run_linux_desktop_cmd_output(&ctx, &xprop, &xprop_argv, None, deadline, cancel_rx).await {
-                Ok((true, stack_out)) => {
-                    let stacking = parse_x11_client_list_stacking(&stack_out);
-                    if let Some(pos) = stacking.iter().position(|&id| id == target_num) {
-                        let mut bounds_map = HashMap::new();
-                        bounds_map.insert(target_num, bounds);
-                        for &above_id in &stacking[pos + 1..] {
-                            let ab_argv = vec!["getwindowgeometry".to_string(), "--shell".to_string(), above_id.to_string()];
-                            match run_linux_desktop_cmd_output(&ctx, &xdotool, &ab_argv, None, deadline, cancel_rx).await {
-                                Ok((true, ab_out)) => {
-                                    if let Some(ab) = parse_xdotool_window_geometry_shell(&ab_out) {
-                                        bounds_map.insert(above_id, ab);
-                                    }
-                                }
-                                Ok((false, _)) => {}
-                                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                                    return DirectInputOutcome::Fatal {
-                                        error: code.to_string(),
-                                        timed_out,
-                                        cancelled,
-                                    };
-                                }
-                                Err(_) => {}
-                            }
-                        }
-                        if let Err(e) = check_x11_window_occlusion(&stacking, target_num, &bounds_map, abs_x, abs_y) {
-                            return DirectInputOutcome::Fallback(e.to_string());
-                        }
-                        occlusion_verified = true;
-                    }
-                }
-                Ok((false, _)) => {}
-                Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                    return DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled };
-                }
-                Err(_) => {}
-            }
-        }
-    }
-    if !occlusion_verified {
-        let active_argv = vec!["getactivewindow".to_string()];
-        match run_linux_desktop_cmd_output(&ctx, &xdotool, &active_argv, None, deadline, cancel_rx).await {
-            Ok((true, active_out)) if active_out.trim() == win_id => {}
-            Ok(_) => return DirectInputOutcome::Fallback("linux_occlusion_unverified".to_string()),
-            Err((code, timed_out, cancelled)) if timed_out || cancelled => {
-                return DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled };
-            }
-            Err(e) => return DirectInputOutcome::Fallback(e.0.to_string()),
-        }
-    }
 
     if args.smooth {
         let loc_argv = vec!["getmouselocation".to_string(), "--shell".to_string()];
@@ -19337,6 +20865,579 @@ async fn run_direct_linux_click(
             } else {
                 DirectInputOutcome::Fallback(code.to_string())
             }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn execute_linux_hold_key_with<R>(
+    xdotool: &Path,
+    keysyms: &[String],
+    hold_ms: u64,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    runner: &mut R,
+) -> DirectInputOutcome
+where
+    R: LinuxKeyboardCommandRunner + Send,
+{
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if remaining_until(deadline).is_zero() {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let down_argv = linux_xdotool_keydown_args(keysyms);
+    let up_argv = linux_xdotool_keyup_args(keysyms);
+    let (_uncancel_tx, mut uncancel_rx) = watch::channel(0u64);
+    match runner.run_cmd(xdotool.to_path_buf(), down_argv, cancel_rx).await {
+        Ok((true, _)) => {}
+        Ok((false, _)) => {
+            if keysyms.len() > 1 {
+                let _ = runner.run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx).await;
+                return DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                };
+            }
+            return DirectInputOutcome::Fallback("linux_xdotool_keydown_failed".to_string());
+        }
+        Err((code, timed_out, cancelled)) => {
+            let _ = runner.run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx).await;
+            return if timed_out || cancelled {
+                DirectInputOutcome::Fatal {
+                    error: if keysyms.len() > 1 {
+                        DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string()
+                    } else {
+                        code.to_string()
+                    },
+                    timed_out,
+                    cancelled,
+                }
+            } else {
+                DirectInputOutcome::Fallback(code.to_string())
+            };
+        }
+    }
+
+    let hold_until = Instant::now() + Duration::from_millis(hold_ms.clamp(10, 10_000));
+    let mut interrupted: Option<(bool, bool)> = None;
+    loop {
+        if cancel_rx.has_changed().unwrap_or(false) {
+            interrupted = Some((false, true));
+            break;
+        }
+        if remaining_until(deadline).is_zero() {
+            interrupted = Some((true, false));
+            break;
+        }
+        let now = Instant::now();
+        if now >= hold_until {
+            break;
+        }
+        let step = hold_until
+            .saturating_duration_since(now)
+            .min(remaining_until(deadline))
+            .min(Duration::from_millis(25));
+        tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => {
+                interrupted = Some((false, true));
+                break;
+            }
+            _ = tokio::time::sleep(step) => {}
+        }
+    }
+
+    let up_res = runner.run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx).await;
+    if let Some((timed_out, cancelled)) = interrupted {
+        return DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out,
+            cancelled,
+        };
+    }
+    match up_res {
+        Ok((true, _)) => DirectInputOutcome::Completed,
+        Ok((false, _)) => DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out: false,
+            cancelled: false,
+        },
+        Err((_code, timed_out, cancelled)) => DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out,
+            cancelled,
+        },
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn execute_linux_drag_with<R>(
+    xdotool: &Path,
+    sx: i64,
+    sy: i64,
+    ex: i64,
+    ey: i64,
+    button: CoordinateClickButton,
+    duration_ms: u64,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    runner: &mut R,
+) -> DirectInputOutcome
+where
+    R: LinuxKeyboardCommandRunner + Send,
+{
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if remaining_until(deadline).is_zero() {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    if duration_ms == 0 {
+        let argv = linux_xdotool_drag_args(sx, sy, ex, ey, button);
+        return match runner.run_cmd(xdotool.to_path_buf(), argv, cancel_rx).await {
+            Ok((true, _)) => DirectInputOutcome::Completed,
+            Ok((false, _)) => DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: false,
+            },
+            Err((_code, timed_out, cancelled)) => DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out,
+                cancelled,
+            },
+        };
+    }
+
+    let down_argv = linux_xdotool_mouse_button_state_args(Some((sx, sy)), button, true);
+    let up_argv = linux_xdotool_mouse_button_state_args(None, button, false);
+    let (_uncancel_tx, mut uncancel_rx) = watch::channel(0u64);
+    match runner.run_cmd(xdotool.to_path_buf(), down_argv, cancel_rx).await {
+        Ok((true, _)) => {}
+        Ok((false, _)) => {
+            return DirectInputOutcome::Fallback("linux_xdotool_mousedown_failed".to_string());
+        }
+        Err((code, timed_out, cancelled)) => {
+            if timed_out || cancelled {
+                let _ = runner.run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx).await;
+                return DirectInputOutcome::Fatal {
+                    error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                    timed_out,
+                    cancelled,
+                };
+            }
+            return DirectInputOutcome::Fallback(code.to_string());
+        }
+    }
+
+    let steps = (duration_ms / 16).clamp(2, 24) as usize;
+    let step_delay_ms = (duration_ms / (steps as u64)).max(1);
+    let mut step_err: Option<(bool, bool)> = None;
+    for (mx, my) in build_linux_smooth_mousemove_steps(sx as f64, sy as f64, ex as f64, ey as f64, steps) {
+        if cancel_rx.has_changed().unwrap_or(false) {
+            step_err = Some((false, true));
+            break;
+        }
+        if remaining_until(deadline).is_zero() {
+            step_err = Some((true, false));
+            break;
+        }
+        let mv_argv = linux_xdotool_move_args(mx, my);
+        match runner.run_cmd(xdotool.to_path_buf(), mv_argv, cancel_rx).await {
+            Ok((true, _)) => {}
+            Ok((false, _)) => {
+                step_err = Some((false, false));
+                break;
+            }
+            Err((_code, timed_out, cancelled)) => {
+                step_err = Some((timed_out, cancelled));
+                break;
+            }
+        }
+        let sleep_dur = Duration::from_millis(step_delay_ms).min(remaining_until(deadline));
+        if !sleep_dur.is_zero() {
+            tokio::select! {
+                _ = wait_cancel_changed(cancel_rx) => {
+                    step_err = Some((false, true));
+                    break;
+                }
+                _ = tokio::time::sleep(sleep_dur) => {}
+            }
+        }
+    }
+
+    let up_res = runner.run_cleanup_cmd(xdotool.to_path_buf(), up_argv, &mut uncancel_rx).await;
+    if let Some((timed_out, cancelled)) = step_err {
+        return DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out,
+            cancelled,
+        };
+    }
+    match up_res {
+        Ok((true, _)) => DirectInputOutcome::Completed,
+        Ok((false, _)) => DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out: false,
+            cancelled: false,
+        },
+        Err((_code, timed_out, cancelled)) => DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out,
+            cancelled,
+        },
+    }
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+async fn run_direct_linux_extra_input(
+    tool: &str,
+    args: &Map<String, Value>,
+    coords_are_screen: bool,
+    bound_user: Option<&str>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return DirectInputOutcome::Fatal {
+            error: "authority_revoked".to_string(),
+            timed_out: false,
+            cancelled: true,
+        };
+    }
+    if remaining_until(deadline).is_zero() {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let op = match parse_fast_extra_input_args(tool, args, coords_are_screen) {
+        Ok(op) => op,
+        Err(code) => return DirectInputOutcome::Fallback(code.to_string()),
+    };
+    let ctx = match resolve_linux_desktop_context(true, false, bound_user).await {
+        Ok(c) => c,
+        Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+    };
+    if resolve_linux_desktop_protocol(&ctx.env) != LinuxDesktopProtocol::X11 {
+        return DirectInputOutcome::Fallback("linux_x11_display_required".to_string());
+    }
+    let path_var = ctx.env.get("PATH").map(|s| s.as_str());
+    let Some(xdotool) = find_in_path_env(path_var, "xdotool") else {
+        return DirectInputOutcome::Fallback("linux_xdotool_unavailable".to_string());
+    };
+
+    match op {
+        FastExtraInputOp::PressKey { app, keys } => {
+            let keysyms = match linux_resolve_keysym_combo(&keys) {
+                Ok(s) => s,
+                Err(code) => return DirectInputOutcome::Fallback(code.to_string()),
+            };
+            if let Some(app_name) = app.as_deref() {
+                let wid = match find_linux_x11_window_id(&ctx, &xdotool, app_name, deadline, cancel_rx).await {
+                    Ok(w) => w,
+                    Err(o) => return o,
+                };
+                let act_argv = vec!["windowactivate".to_string(), "--sync".to_string(), wid];
+                match run_linux_desktop_cmd_output(&ctx, &xdotool, &act_argv, None, deadline, cancel_rx).await {
+                    Ok((true, _)) => {}
+                    Ok((false, _)) => return DirectInputOutcome::Fallback("linux_window_activate_failed".to_string()),
+                    Err((code, timed_out, cancelled)) => {
+                        return if timed_out || cancelled {
+                            DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+                        } else {
+                            DirectInputOutcome::Fallback(code.to_string())
+                        };
+                    }
+                }
+            }
+            let argv = linux_xdotool_key_combo_args(&keysyms);
+            match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
+                Ok((true, _)) => DirectInputOutcome::Completed,
+                Ok((false, _)) => DirectInputOutcome::Fallback("linux_xdotool_key_failed".to_string()),
+                Err((code, timed_out, cancelled)) => {
+                    if timed_out || cancelled {
+                        DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+                    } else {
+                        DirectInputOutcome::Fallback(code.to_string())
+                    }
+                }
+            }
+        }
+        FastExtraInputOp::HoldKey { app, keys, mode } => {
+            let keysyms = match linux_resolve_keysym_combo(&keys) {
+                Ok(s) => s,
+                Err(code) => return DirectInputOutcome::Fallback(code.to_string()),
+            };
+            if let Some(app_name) = app.as_deref() {
+                if !matches!(mode, FastKeyHoldMode::Up) {
+                    let wid = match find_linux_x11_window_id(&ctx, &xdotool, app_name, deadline, cancel_rx).await {
+                        Ok(w) => w,
+                        Err(o) => return o,
+                    };
+                    let act_argv = vec!["windowactivate".to_string(), "--sync".to_string(), wid];
+                    match run_linux_desktop_cmd_output(&ctx, &xdotool, &act_argv, None, deadline, cancel_rx).await {
+                        Ok((true, _)) => {}
+                        Ok((false, _)) => return DirectInputOutcome::Fallback("linux_window_activate_failed".to_string()),
+                        Err((code, timed_out, cancelled)) => {
+                            return if timed_out || cancelled {
+                                DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+                            } else {
+                                DirectInputOutcome::Fallback(code.to_string())
+                            };
+                        }
+                    }
+                }
+            }
+            match mode {
+                FastKeyHoldMode::DurationMs(ms) => {
+                    let mut runner = LiveLinuxKeyboardRunner {
+                        ctx: &ctx,
+                        utf8_override: None,
+                        deadline,
+                    };
+                    execute_linux_hold_key_with(&xdotool, &keysyms, ms, deadline, cancel_rx, &mut runner).await
+                }
+                FastKeyHoldMode::Down => {
+                    let argv = linux_xdotool_keydown_args(&keysyms);
+                    match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
+                        Ok((true, _)) => DirectInputOutcome::Completed,
+                        Ok((false, _)) => DirectInputOutcome::Fallback("linux_xdotool_keydown_failed".to_string()),
+                        Err((code, timed_out, cancelled)) => {
+                            if timed_out || cancelled {
+                                DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+                            } else {
+                                DirectInputOutcome::Fallback(code.to_string())
+                            }
+                        }
+                    }
+                }
+                FastKeyHoldMode::Up => {
+                    let argv = linux_xdotool_keyup_args(&keysyms);
+                    match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
+                        Ok((true, _)) => DirectInputOutcome::Completed,
+                        Ok((false, _)) => DirectInputOutcome::Fallback("linux_xdotool_keyup_failed".to_string()),
+                        Err((code, timed_out, cancelled)) => {
+                            if timed_out || cancelled {
+                                DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+                            } else {
+                                DirectInputOutcome::Fallback(code.to_string())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        FastExtraInputOp::Move {
+            app,
+            x,
+            y,
+            coords_are_screen,
+            smooth,
+        } => {
+            let (abs_x, abs_y) = if let Some(app_name) = app.as_deref() {
+                match resolve_and_verify_linux_x11_point(
+                    &ctx, &xdotool, app_name, x, y, coords_are_screen, false, deadline, cancel_rx,
+                )
+                .await
+                {
+                    Ok((_w, _b, ax, ay)) => (ax, ay),
+                    Err(o) => return o,
+                }
+            } else {
+                (x, y)
+            };
+            if smooth {
+                let loc_argv = vec!["getmouselocation".to_string(), "--shell".to_string()];
+                if let Ok((true, loc_out)) =
+                    run_linux_desktop_cmd_output(&ctx, &xdotool, &loc_argv, None, deadline, cancel_rx).await
+                {
+                    if let Some((cur_x, cur_y)) = parse_xdotool_mouselocation_shell(&loc_out) {
+                        for (sx, sy) in build_linux_smooth_mousemove_steps(cur_x, cur_y, abs_x, abs_y, 8) {
+                            if cancel_rx.has_changed().unwrap_or(false) {
+                                return DirectInputOutcome::Fatal { error: "authority_revoked".to_string(), timed_out: false, cancelled: true };
+                            }
+                            if remaining_until(deadline).is_zero() {
+                                return DirectInputOutcome::Fatal { error: "deadline_exceeded".to_string(), timed_out: true, cancelled: false };
+                            }
+                            let mv_argv = linux_xdotool_move_args(sx, sy);
+                            match run_linux_desktop_cmd_output(&ctx, &xdotool, &mv_argv, None, deadline, cancel_rx).await {
+                                Ok((true, _)) => {}
+                                Ok((false, _)) => return DirectInputOutcome::Fallback("linux_xdotool_move_failed".to_string()),
+                                Err((code, timed_out, cancelled)) => {
+                                    return if timed_out || cancelled {
+                                        DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+                                    } else {
+                                        DirectInputOutcome::Fallback(code.to_string())
+                                    };
+                                }
+                            }
+                            tokio::select! {
+                                _ = wait_cancel_changed(cancel_rx) => {
+                                    return DirectInputOutcome::Fatal { error: "authority_revoked".to_string(), timed_out: false, cancelled: true };
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(12)) => {}
+                            }
+                        }
+                    }
+                }
+            }
+            let mv_argv = linux_xdotool_move_args(abs_x.round() as i64, abs_y.round() as i64);
+            match run_linux_desktop_cmd_output(&ctx, &xdotool, &mv_argv, None, deadline, cancel_rx).await {
+                Ok((true, _)) => DirectInputOutcome::Completed,
+                Ok((false, _)) => DirectInputOutcome::Fallback("linux_xdotool_move_failed".to_string()),
+                Err((code, timed_out, cancelled)) => {
+                    if timed_out || cancelled {
+                        DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+                    } else {
+                        DirectInputOutcome::Fallback(code.to_string())
+                    }
+                }
+            }
+        }
+        FastExtraInputOp::MouseButton {
+            app,
+            pos,
+            coords_are_screen,
+            button,
+            is_down,
+        } => {
+            let abs_pos = match (app.as_deref(), pos) {
+                (Some(app_name), Some((x, y))) => {
+                    match resolve_and_verify_linux_x11_point(
+                        &ctx, &xdotool, app_name, x, y, coords_are_screen, is_down, deadline, cancel_rx,
+                    )
+                    .await
+                    {
+                        Ok((_w, _b, ax, ay)) => Some((ax.round() as i64, ay.round() as i64)),
+                        Err(o) => return o,
+                    }
+                }
+                (None, Some((x, y))) => Some((x.round() as i64, y.round() as i64)),
+                (_, None) => None,
+            };
+            let argv = linux_xdotool_mouse_button_state_args(abs_pos, button, is_down);
+            match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
+                Ok((true, _)) => DirectInputOutcome::Completed,
+                Ok((false, _)) => DirectInputOutcome::Fallback(if is_down {
+                    "linux_xdotool_mousedown_failed".to_string()
+                } else {
+                    "linux_xdotool_mouseup_failed".to_string()
+                }),
+                Err((code, timed_out, cancelled)) => {
+                    if timed_out || cancelled {
+                        DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+                    } else {
+                        DirectInputOutcome::Fallback(code.to_string())
+                    }
+                }
+            }
+        }
+        FastExtraInputOp::Scroll {
+            app,
+            pos,
+            coords_are_screen,
+            delta_x,
+            delta_y,
+        } => {
+            if delta_x == 0 && delta_y == 0 {
+                return DirectInputOutcome::Completed;
+            }
+            let abs_pos = match (app.as_deref(), pos) {
+                (Some(app_name), Some((x, y))) => {
+                    match resolve_and_verify_linux_x11_point(
+                        &ctx, &xdotool, app_name, x, y, coords_are_screen, true, deadline, cancel_rx,
+                    )
+                    .await
+                    {
+                        Ok((_w, _b, ax, ay)) => Some((ax.round() as i64, ay.round() as i64)),
+                        Err(o) => return o,
+                    }
+                }
+                (None, Some((x, y))) => Some((x.round() as i64, y.round() as i64)),
+                (_, None) => None,
+            };
+            let argv = linux_xdotool_scroll_args(abs_pos, delta_x, delta_y);
+            match run_linux_desktop_cmd_output(&ctx, &xdotool, &argv, None, deadline, cancel_rx).await {
+                Ok((true, _)) => DirectInputOutcome::Completed,
+                Ok((false, _)) => DirectInputOutcome::Fallback("linux_xdotool_scroll_failed".to_string()),
+                Err((code, timed_out, cancelled)) => {
+                    if timed_out || cancelled {
+                        DirectInputOutcome::Fatal { error: code.to_string(), timed_out, cancelled }
+                    } else {
+                        DirectInputOutcome::Fallback(code.to_string())
+                    }
+                }
+            }
+        }
+        FastExtraInputOp::Drag {
+            app,
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            coords_are_screen,
+            button,
+            duration_ms,
+        } => {
+            let (sx, sy, ex, ey) = if let Some(app_name) = app.as_deref() {
+                let (_w, bounds, ax, ay) = match resolve_and_verify_linux_x11_point(
+                    &ctx, &xdotool, app_name, from_x, from_y, coords_are_screen, true, deadline, cancel_rx,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let (bx, by) = if coords_are_screen {
+                    (to_x, to_y)
+                } else {
+                    match resolve_target_window_screen_point(&[bounds], "", to_x, to_y, Some(0)) {
+                        Ok(pt) => pt,
+                        Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+                    }
+                };
+                (ax, ay, bx, by)
+            } else {
+                (from_x, from_y, to_x, to_y)
+            };
+            let mut runner = LiveLinuxKeyboardRunner {
+                ctx: &ctx,
+                utf8_override: None,
+                deadline,
+            };
+            execute_linux_drag_with(
+                &xdotool,
+                sx.round() as i64,
+                sy.round() as i64,
+                ex.round() as i64,
+                ey.round() as i64,
+                button,
+                duration_ms,
+                deadline,
+                cancel_rx,
+                &mut runner,
+            )
+            .await
         }
     }
 }
@@ -19671,9 +21772,6 @@ async fn try_direct_coordinate_click(
         .unwrap_or(cfg!(target_os = "macos"));
     #[cfg(not(test))]
     let effective_is_macos = cfg!(target_os = "macos");
-    if !effective_is_macos && tool != "click" {
-        return DirectInputOutcome::Fallback("non_macos_extra_click_uses_ocu".to_string());
-    }
     let Some(parsed) = parse_fast_coordinate_click_args(tool, args) else {
         return DirectInputOutcome::Fallback("direct_click_not_eligible".to_string());
     };
@@ -19723,9 +21821,7 @@ async fn try_direct_keyboard_type_text(
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> DirectInputOutcome {
-    if !cfg!(target_os = "macos") && tool != "type_text" {
-        return DirectInputOutcome::Fallback("non_macos_type_uses_ocu".to_string());
-    }
+    let _ = tool;
     if cancel_rx.has_changed().unwrap_or(false) {
         return DirectInputOutcome::Fatal {
             error: "authority_revoked".to_string(),
@@ -23668,10 +25764,12 @@ async fn run_ocu_action_batch_with_user(
                                 )
                             {
                                 Some(
-                                    try_direct_macos_extra_input(
+                                    try_direct_extra_input(
                                         step_tool,
                                         &batch_effective_step_args,
                                         batch_coords_are_screen,
+                                        bound_user,
+                                        win_fast,
                                         macos_batch_slot,
                                         deadline,
                                         &mut kb_cancel,
@@ -40920,5 +43018,365 @@ done
                 false
             )
         );
+    }
+
+    #[tokio::test]
+    async fn win_linux_fast_input_parity_parsers_scripts_batch_geom_and_no_replay() {
+        // 1. Click variants parse across platforms
+        let mut click_args = Map::new();
+        click_args.insert("app".to_string(), json!("Calc"));
+        click_args.insert("x".to_string(), json!(100.0));
+        click_args.insert("y".to_string(), json!(200.0));
+        assert_eq!(
+            parse_fast_coordinate_click_args("right_click", &click_args).unwrap().button,
+            CoordinateClickButton::Right
+        );
+        assert_eq!(
+            parse_fast_coordinate_click_args("double_click", &click_args).unwrap().clicks,
+            2
+        );
+        assert_eq!(
+            parse_fast_coordinate_click_args("triple_click", &click_args).unwrap().clicks,
+            3
+        );
+        assert_eq!(
+            parse_fast_coordinate_click_args("middle_click", &click_args).unwrap().button,
+            CoordinateClickButton::Middle
+        );
+
+        // 2. Shared extra-input parser: keys, hold_key, move, mouse_down/up, scroll, drag, invalid inputs
+        let mut pk = Map::new();
+        pk.insert("key".to_string(), json!("ctrl+shift+s"));
+        assert_eq!(
+            parse_fast_extra_input_args("press_key", &pk, false),
+            Ok(FastExtraInputOp::PressKey {
+                app: None,
+                keys: vec!["ctrl".into(), "shift".into(), "s".into()],
+            })
+        );
+        let mut pk_mods = Map::new();
+        pk_mods.insert("modifiers".to_string(), json!(["alt"]));
+        pk_mods.insert("key".to_string(), json!("F4"));
+        assert_eq!(
+            parse_fast_extra_input_args("key", &pk_mods, false),
+            Ok(FastExtraInputOp::PressKey {
+                app: None,
+                keys: vec!["alt".into(), "F4".into()],
+            })
+        );
+        let mut hk = Map::new();
+        hk.insert("key".to_string(), json!("Shift"));
+        hk.insert("duration_ms".to_string(), json!(150));
+        assert_eq!(
+            parse_fast_extra_input_args("hold_key", &hk, false),
+            Ok(FastExtraInputOp::HoldKey {
+                app: None,
+                keys: vec!["Shift".into()],
+                mode: FastKeyHoldMode::DurationMs(150),
+            })
+        );
+        let mut hk_state = Map::new();
+        hk_state.insert("key".to_string(), json!("ctrl"));
+        hk_state.insert("state".to_string(), json!("released"));
+        assert_eq!(
+            parse_fast_extra_input_args("hold_key", &hk_state, false),
+            Ok(FastExtraInputOp::HoldKey {
+                app: None,
+                keys: vec!["ctrl".into()],
+                mode: FastKeyHoldMode::Up,
+            })
+        );
+        // Invalid negative non-screen coords & NaN/unpaired coords fail cleanly before dispatch
+        let mut bad_mv = Map::new();
+        bad_mv.insert("x".to_string(), json!(-5.0));
+        bad_mv.insert("y".to_string(), json!(10.0));
+        assert_eq!(
+            parse_fast_extra_input_args("move", &bad_mv, false),
+            Err("coords_out_of_window")
+        );
+        let mut screen_mv = bad_mv.clone();
+        assert_eq!(
+            parse_fast_extra_input_args("move", &screen_mv, true),
+            Ok(FastExtraInputOp::Move {
+                app: None,
+                x: -5.0,
+                y: 10.0,
+                coords_are_screen: true,
+                smooth: false,
+            })
+        );
+        screen_mv.remove("y");
+        assert_eq!(
+            parse_fast_extra_input_args("move", &screen_mv, true),
+            Err("invalid_coordinates")
+        );
+        let mut sc = Map::new();
+        sc.insert("direction".to_string(), json!("up"));
+        sc.insert("amount".to_string(), json!(4));
+        assert_eq!(
+            parse_fast_extra_input_args("scroll", &sc, false),
+            Ok(FastExtraInputOp::Scroll {
+                app: None,
+                pos: None,
+                coords_are_screen: false,
+                delta_x: 0,
+                delta_y: 4,
+            })
+        );
+        let mut dr = Map::new();
+        dr.insert("app".to_string(), json!("Notepad"));
+        dr.insert("startX".to_string(), json!(10.0));
+        dr.insert("startY".to_string(), json!(20.0));
+        dr.insert("endX".to_string(), json!(90.0));
+        dr.insert("endY".to_string(), json!(120.0));
+        dr.insert("duration_ms".to_string(), json!(200));
+        let drag_op = parse_fast_extra_input_args("drag", &dr, false).unwrap();
+        assert_eq!(
+            drag_op,
+            FastExtraInputOp::Drag {
+                app: Some("Notepad".into()),
+                from_x: 10.0,
+                from_y: 20.0,
+                to_x: 90.0,
+                to_y: 120.0,
+                coords_are_screen: false,
+                button: CoordinateClickButton::Left,
+                duration_ms: 200,
+            }
+        );
+
+        // 3. Windows payload & PS/C# script invariants (C# 5 safe + self-contained ImcodesWinUia)
+        let wp = build_windows_extra_input_payload(&drag_op);
+        assert_eq!(wp.get("action").and_then(|v| v.as_str()), Some("drag"));
+        assert_eq!(wp.get("durationMs").and_then(|v| v.as_u64()), Some(200));
+        assert_eq!(wp.get("fromX").and_then(|v| v.as_f64()), Some(10.0));
+        assert_eq!(wp.get("toY").and_then(|v| v.as_f64()), Some(120.0));
+
+        assert_eq!(
+            parse_windows_fast_input_response(
+                r#"{"id":3,"ok":false,"code":"windows_not_dispatched:unsupported_key","partial":false,"timedOut":false}"#,
+                3
+            ),
+            Some(DirectInputOutcome::Fallback("windows_not_dispatched:unsupported_key".to_string()))
+        );
+        assert_eq!(
+            parse_windows_fast_input_response(
+                r#"{"id":4,"ok":false,"code":"direct_input_partial_delivery","partial":true,"timedOut":true}"#,
+                4
+            ),
+            Some(DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: true,
+                cancelled: false,
+            })
+        );
+
+        let script = build_windows_sendinput_ps_script();
+        for needle in [
+            "KEYEVENTF_EXTENDEDKEY",
+            "MOUSEEVENTF_WHEEL",
+            "MOUSEEVENTF_HWHEEL",
+            "GetLastActivePopup",
+            "ResolveActivePopup",
+            "TryResolveVk",
+            "PressKeys",
+            "SetKeyState",
+            "MoveCoordinate",
+            "MouseButtonAction",
+            "ScrollCoordinate",
+            "DragCoordinate",
+            "windows_not_dispatched:unsupported_key",
+            "IsHighSurrogate",
+            "pressKey",
+            "holdKey",
+            "mouseDown",
+            "mouseUp",
+            "ResolveActivePopupHwnd",
+            "IsModalDialogElement",
+            "ShouldSkipHiddenMenuChildren",
+            "ExpandCollapseState.Collapsed",
+            "modalQueue",
+            "deferredMenuQueue",
+        ] {
+            assert!(script.contains(needle), "Windows PS script missing {needle}");
+        }
+        assert!(!script.contains("$\""));
+        assert!(!script.contains("?."));
+        let uia_start = script.find("public static class ImcodesWinUia").unwrap();
+        let uia_end = script[uia_start..].find("\n'@").map(|o| uia_start + o).unwrap();
+        assert!(!script[uia_start..uia_end].contains("ImcodesWinFastInput"));
+
+        // 4. Linux batched stacking geometry parser & argv builders
+        assert_eq!(
+            build_xdotool_batch_geometry_args(&[100, 200]),
+            vec![
+                "getwindowgeometry", "--shell", "100",
+                "getwindowgeometry", "--shell", "200",
+            ]
+        );
+        let multi = "\
+WINDOW=100
+X=10
+Y=20
+WIDTH=800
+HEIGHT=600
+SCREEN=0
+WINDOW=200
+X=50
+Y=60
+WIDTH=300
+HEIGHT=200
+SCREEN=0
+";
+        let geom_map = parse_xdotool_multi_window_geometry_shell(multi);
+        assert_eq!(geom_map.len(), 2);
+        assert_eq!(geom_map[&100].x, 10.0);
+        assert_eq!(geom_map[&100].width, 800.0);
+        assert_eq!(geom_map[&200].y, 60.0);
+        assert_eq!(geom_map[&200].height, 200.0);
+
+        // 5. Linux keysym mapping & argv construction
+        assert_eq!(
+            linux_resolve_keysym_combo(&["ctrl".into(), "shift".into(), "Return".into()]),
+            Ok(vec!["Control_L".into(), "Shift_L".into(), "Return".into()])
+        );
+        assert_eq!(
+            linux_resolve_keysym_combo(&["win".into(), "r".into()]),
+            Ok(vec!["Super_L".into(), "r".into()])
+        );
+        assert_eq!(
+            linux_resolve_keysym_combo(&["ctrl".into(), "unknown_key_xyz".into()]),
+            Err("linux_unsupported_key")
+        );
+        assert_eq!(
+            linux_xdotool_key_combo_args(&["Control_L".into(), "c".into()]),
+            vec!["key", "--clearmodifiers", "Control_L+c"]
+        );
+        assert_eq!(
+            linux_xdotool_keydown_args(&["Control_L".into(), "a".into()]),
+            vec!["keydown", "--clearmodifiers", "Control_L", "keydown", "a"]
+        );
+        assert_eq!(
+            linux_xdotool_keyup_args(&["Control_L".into(), "a".into()]),
+            vec!["keyup", "a", "keyup", "Control_L"]
+        );
+        assert_eq!(
+            linux_xdotool_scroll_args(Some((40, 50)), -2, 3),
+            vec![
+                "mousemove", "--sync", "40", "50",
+                "click", "--clearmodifiers", "--repeat", "3", "--delay", "0", "4",
+                "click", "--clearmodifiers", "--repeat", "2", "--delay", "0", "6",
+            ]
+        );
+        assert_eq!(
+            linux_xdotool_drag_args(10, 20, 300, 400, CoordinateClickButton::Left),
+            vec![
+                "mousemove", "--sync", "10", "20",
+                "mousedown", "--clearmodifiers", "1",
+                "mousemove", "--sync", "300", "400",
+                "mouseup", "1",
+            ]
+        );
+
+        // 6. Linux hold_key & drag no-replay + guaranteed release on error/cancel
+        struct MockLinuxRunner {
+            calls: Vec<Vec<String>>,
+            fail_on_call: Option<usize>,
+        }
+        impl LinuxKeyboardCommandRunner for MockLinuxRunner {
+            fn run_cmd<'a>(
+                &'a mut self,
+                _prog: PathBuf,
+                argv: Vec<String>,
+                _cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<(bool, String), (&'static str, bool, bool)>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                let idx = self.calls.len();
+                self.calls.push(argv);
+                let should_fail = self.fail_on_call == Some(idx);
+                Box::pin(async move {
+                    if should_fail {
+                        Ok((false, String::new()))
+                    } else {
+                        Ok((true, String::new()))
+                    }
+                })
+            }
+        }
+
+        let (_tx, mut rx) = watch::channel(0u64);
+        let mut hold_runner = MockLinuxRunner { calls: Vec::new(), fail_on_call: None };
+        let res = execute_linux_hold_key_with(
+            Path::new("/usr/bin/xdotool"),
+            &["Shift_L".into()],
+            15,
+            Instant::now() + Duration::from_secs(5),
+            &mut rx,
+            &mut hold_runner,
+        )
+        .await;
+        assert_eq!(res, DirectInputOutcome::Completed);
+        assert_eq!(hold_runner.calls.len(), 2);
+        assert_eq!(hold_runner.calls[0], vec!["keydown", "--clearmodifiers", "Shift_L"]);
+        assert_eq!(hold_runner.calls[1], vec!["keyup", "Shift_L"]);
+
+        // Hold key deadline expires mid-hold -> MUST still issue keyup and return partial_delivery!
+        let mut hold_exp_runner = MockLinuxRunner { calls: Vec::new(), fail_on_call: None };
+        let hold_exp_res = execute_linux_hold_key_with(
+            Path::new("/usr/bin/xdotool"),
+            &["Control_L".into(), "Alt_L".into()],
+            500,
+            Instant::now() + Duration::from_millis(25),
+            &mut rx,
+            &mut hold_exp_runner,
+        )
+        .await;
+        assert_eq!(
+            hold_exp_res,
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: true,
+                cancelled: false,
+            }
+        );
+        assert_eq!(
+            hold_exp_runner.calls,
+            vec![
+                vec!["keydown", "--clearmodifiers", "Control_L", "keydown", "Alt_L"],
+                vec!["keyup", "Alt_L", "keyup", "Control_L"],
+            ]
+        );
+
+        // Stepped drag fails mid-move -> MUST still issue mouseup and return partial_delivery!
+        let mut drag_runner = MockLinuxRunner { calls: Vec::new(), fail_on_call: Some(1) };
+        let drag_res = execute_linux_drag_with(
+            Path::new("/usr/bin/xdotool"),
+            0,
+            0,
+            100,
+            100,
+            CoordinateClickButton::Left,
+            80,
+            Instant::now() + Duration::from_secs(5),
+            &mut rx,
+            &mut drag_runner,
+        )
+        .await;
+        assert_eq!(
+            drag_res,
+            DirectInputOutcome::Fatal {
+                error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+                timed_out: false,
+                cancelled: false,
+            }
+        );
+        assert_eq!(drag_runner.calls.first().unwrap()[4], "mousedown");
+        assert_eq!(drag_runner.calls.last().unwrap(), &vec!["mouseup", "1"]);
     }
 }
