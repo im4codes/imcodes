@@ -1,3 +1,4 @@
+import { KVM_TARGET_OS, type KvmTargetOs } from '@shared/kvm.js';
 import { formatRemoteDesktopBytes, addTrafficBytes } from '@shared/remote-desktop-traffic.js';
 import { isPlausibleServerId } from '@shared/controlled-node-host-link.js';
 import { buildRemoteDesktopAppUrl } from '@shared/remote-desktop-app.js';
@@ -131,6 +132,11 @@ import { remoteDesktopDisplayName } from '../remote-desktop-display-name.js';
 import { isAikvmOnlyMachine, resolveAikvmCapabilities } from '../remote-desktop-profile.js';
 import { KvmAtxPopover, KvmMsdDrawer, useKvmDeviceControls } from './KvmDeviceControls.js';
 import { KvmRemoteDesktopView } from './KvmRemoteDesktopView.js';
+import {
+  loadKvmTargetOsPreference,
+  saveKvmTargetOsPreference,
+  type KvmTargetOsPreference,
+} from '../kvm-remote-desktop-client.js';
 import {
   INITIAL_REMOTE_DESKTOP_VIEWPORT,
   clampRemoteDesktopViewport,
@@ -590,11 +596,20 @@ function WebRtcRemoteDesktopPanel({
     [machine.capabilities],
   );
   const isKvmCapture = sessionProfile?.capture === 'kvm' || aikvmCaps.aikvm;
+  const [kvmTargetOsPref, setKvmTargetOsPref] = useState<KvmTargetOsPreference>(
+    () => loadKvmTargetOsPreference(machine.serverId),
+  );
+  const [kvmTargetOsPromptDismissed, setKvmTargetOsPromptDismissed] = useState(false);
+  useEffect(() => {
+    setKvmTargetOsPref(loadKvmTargetOsPreference(machine.serverId));
+    setKvmTargetOsPromptDismissed(false);
+  }, [machine.serverId]);
+  const kvmSessionConnected = snapshot.state === REMOTE_DESKTOP_STATE.DIRECT
+    || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED;
   const kvmSurfaceOperable = Boolean(
     isSurfaceVisible
     && inputActive
-    && (snapshot.state === REMOTE_DESKTOP_STATE.DIRECT
-      || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED),
+    && kvmSessionConnected,
   );
   const [kvmToastText, setKvmToastText] = useState<string | null>(null);
   useEffect(() => {
@@ -1117,9 +1132,31 @@ function WebRtcRemoteDesktopPanel({
   // capability-resolved platform the readiness/profile resolver already
   // uses to decide what the session can do, now also used to decide what an
   // Apple controller's Command key means on the wire for THIS target.
-  const targetPlatform = useMemo(
-    () => resolveRemoteDesktopSessionProfile(machine.capabilities)?.platform ?? null,
-    [machine.capabilities],
+  const targetPlatform = useMemo(() => {
+    if (!isKvmCapture) {
+      return resolveRemoteDesktopSessionProfile(machine.capabilities)?.platform ?? null;
+    }
+    if (kvmTargetOsPref !== 'auto') return kvmTargetOsPref;
+    return snapshot.kvmTargetOs ?? KVM_TARGET_OS.WINDOWS;
+  }, [isKvmCapture, kvmTargetOsPref, machine.capabilities, snapshot.kvmTargetOs]);
+  const selectKvmTargetOsPreference = (next: KvmTargetOsPreference) => {
+    setKvmTargetOsPref(next);
+    saveKvmTargetOsPreference(machine.serverId, next);
+    if (next !== 'auto') {
+      setKvmTargetOsPromptDismissed(true);
+    }
+    releaseInputState();
+  };
+  const kvmTargetOsLabel = (os: KvmTargetOs) => t(`kvm.target_os_${os}`);
+  const kvmTargetOsAutoLabel = snapshot.kvmTargetOs
+    ? t('kvm.target_os_auto_detected', { os: kvmTargetOsLabel(snapshot.kvmTargetOs) })
+    : t('kvm.target_os_auto');
+  const showKvmTargetOsPrompt = Boolean(
+    isKvmCapture
+    && kvmSessionConnected
+    && !snapshot.kvmTargetOs
+    && kvmTargetOsPref === 'auto'
+    && !kvmTargetOsPromptDismissed,
   );
   const commandBridge = useMemo(
     () => remoteDesktopCommandBridge(readControllerPlatform(), targetPlatform),
@@ -4657,6 +4694,23 @@ function WebRtcRemoteDesktopPanel({
                   kvmControls.toggleAtxMenu();
                 }}
               >{t('kvm.atx_title')}</button>
+              <select
+                class="remote-desktop-files-trigger kvm-target-os-select"
+                data-testid="kvm-target-os-selector"
+                aria-label={t('kvm.target_os_label')}
+                value={kvmTargetOsPref}
+                onChange={(event) => {
+                  const raw = (event.currentTarget as HTMLSelectElement).value;
+                  if (raw === 'auto' || raw === KVM_TARGET_OS.WINDOWS || raw === KVM_TARGET_OS.MACOS || raw === KVM_TARGET_OS.LINUX) {
+                    selectKvmTargetOsPreference(raw);
+                  }
+                }}
+              >
+                <option value="auto">{kvmTargetOsAutoLabel}</option>
+                <option value={KVM_TARGET_OS.WINDOWS}>{kvmTargetOsLabel(KVM_TARGET_OS.WINDOWS)}</option>
+                <option value={KVM_TARGET_OS.MACOS}>{kvmTargetOsLabel(KVM_TARGET_OS.MACOS)}</option>
+                <option value={KVM_TARGET_OS.LINUX}>{kvmTargetOsLabel(KVM_TARGET_OS.LINUX)}</option>
+              </select>
             </>
           )}
           </div>
@@ -4960,6 +5014,7 @@ function WebRtcRemoteDesktopPanel({
         <div
           ref={stageRef}
           class={`remote-desktop-stage is-${viewScale} ${snapshot.inputEnabled ? 'is-controlling' : 'is-viewing'}${keyboardFitSize && viewScale === 'fit' ? ' is-keyboard-locked' : ''}`}
+          data-target-platform={targetPlatform ?? undefined}
           aria-busy={mediaRecovering || undefined}
           tabIndex={snapshot.inputEnabled ? 0 : -1}
           onPointerMove={onStagePointerMove}
@@ -5218,6 +5273,60 @@ function WebRtcRemoteDesktopPanel({
               openMobileKeyboard();
             }}
           ><span aria-hidden="true">⌨</span></button>
+          {showKvmTargetOsPrompt && (
+            <div
+              class={REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}
+              data-testid="kvm-target-os-prompt"
+              role="region"
+              aria-label={t('kvm.target_os_prompt_label')}
+              style={{
+                position: 'absolute',
+                top: '8px',
+                left: '50%',
+                transform: 'translateX(-50%)',
+                zIndex: 36,
+                display: 'flex',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '6px',
+                maxWidth: 'calc(100% - 16px)',
+                padding: '5px 8px',
+                borderRadius: '8px',
+                border: '1px solid rgb(148 163 184 / 28%)',
+                background: 'rgb(9 15 26 / 92%)',
+                color: '#e2e8f0',
+                fontSize: '12px',
+                boxShadow: '0 6px 18px rgb(0 0 0 / 48%)',
+              }}
+              onPointerDown={(event) => event.stopPropagation()}
+              onPointerMove={(event) => event.stopPropagation()}
+              onPointerUp={(event) => event.stopPropagation()}
+              onKeyDown={(event) => event.stopPropagation()}
+              onKeyUp={(event) => event.stopPropagation()}
+              onWheel={(event) => event.stopPropagation()}
+            >
+              <span>{t('kvm.target_os_prompt_title')}</span>
+              <div class="remote-desktop-quality-switch" role="group" aria-label={t('kvm.target_os_label')}>
+                <button
+                  type="button"
+                  onClick={() => selectKvmTargetOsPreference(KVM_TARGET_OS.WINDOWS)}
+                >{kvmTargetOsLabel(KVM_TARGET_OS.WINDOWS)}</button>
+                <button
+                  type="button"
+                  onClick={() => selectKvmTargetOsPreference(KVM_TARGET_OS.MACOS)}
+                >{kvmTargetOsLabel(KVM_TARGET_OS.MACOS)}</button>
+                <button
+                  type="button"
+                  onClick={() => selectKvmTargetOsPreference(KVM_TARGET_OS.LINUX)}
+                >{kvmTargetOsLabel(KVM_TARGET_OS.LINUX)}</button>
+              </div>
+              <button
+                type="button"
+                class="remote-desktop-files-trigger"
+                onClick={() => setKvmTargetOsPromptDismissed(true)}
+              >{t('kvm.target_os_prompt_later')}</button>
+            </div>
+          )}
           {!currentStreamPresented && !mediaPresented && !hasCachedFrame && (
             <div class="remote-desktop-stage-placeholder" role="status">
               {snapshot.state === REMOTE_DESKTOP_STATE.FAILED ? (

@@ -4,6 +4,10 @@ import {
   type DirectFileTransferIceServerConfig,
 } from './direct-file-transfer.js';
 import {
+  isKvmTargetOs,
+  type KvmTargetOs,
+} from './kvm.js';
+import {
   hasExactRemoteDesktopKeys,
   isBoundedRemoteDesktopString,
   isRemoteDesktopId,
@@ -862,6 +866,8 @@ export interface RemoteDesktopStatus {
   autoUnlockSucceeded?: true;
   /** Present only while input is off, naming what it is waiting on. */
   inputBlocked?: RemoteDesktopInputBlocked;
+  /** Target OS detected via AIKVM USB bridge, if available. */
+  kvmTargetOs?: KvmTargetOs;
 }
 
 export interface RemoteDesktopTerminal {
@@ -1371,7 +1377,7 @@ export function validateRemoteDesktopDaemonMessage(value: unknown): RemoteDeskto
       : invalid();
   }
   if (value.type === REMOTE_DESKTOP_MSG.STATUS) {
-    if (!hasExactKeys(value, ['type', 'requestId', 'sessionId', 'capability', 'mode', 'inputEpoch', 'state', 'inputEnabled'], ['route', 'selectedDisplayId', 'layoutRevision', 'viewerCount', 'controllerCount', 'signInScreen', 'unlockAvailable', 'autoUnlockSucceeded', 'inputBlocked', 'atomicButtonClick', 'qualityPreference', 'qualityUltra', 'qualityFpsUncapped', 'peerConnected', 'dataChannelsReady', 'mediaStarted', 'firstFramePresented'])
+    if (!hasExactKeys(value, ['type', 'requestId', 'sessionId', 'capability', 'mode', 'inputEpoch', 'state', 'inputEnabled'], ['route', 'selectedDisplayId', 'layoutRevision', 'viewerCount', 'controllerCount', 'signInScreen', 'unlockAvailable', 'autoUnlockSucceeded', 'inputBlocked', 'atomicButtonClick', 'qualityPreference', 'qualityUltra', 'qualityFpsUncapped', 'peerConnected', 'dataChannelsReady', 'mediaStarted', 'firstFramePresented', 'kvmTargetOs'])
       || (value.signInScreen !== undefined && typeof value.signInScreen !== 'boolean')
       || (value.autoUnlockSucceeded !== undefined && value.autoUnlockSucceeded !== true)
       || (value.unlockAvailable !== undefined && typeof value.unlockAvailable !== 'boolean')
@@ -1383,6 +1389,7 @@ export function validateRemoteDesktopDaemonMessage(value: unknown): RemoteDeskto
       || (value.dataChannelsReady !== undefined && typeof value.dataChannelsReady !== 'boolean')
       || (value.mediaStarted !== undefined && typeof value.mediaStarted !== 'boolean')
       || (value.firstFramePresented !== undefined && typeof value.firstFramePresented !== 'boolean')
+      || (value.kvmTargetOs !== undefined && !isKvmTargetOs(value.kvmTargetOs))
       || (value.inputBlocked !== undefined
         && !(Object.values(REMOTE_DESKTOP_INPUT_BLOCKED) as string[]).includes(value.inputBlocked as string))
       || (value.inputBlocked !== undefined && value.inputEnabled === true)

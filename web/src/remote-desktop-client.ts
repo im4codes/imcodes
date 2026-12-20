@@ -1,3 +1,4 @@
+import { isKvmTargetOs, type KvmTargetOs } from '@shared/kvm.js';
 import { RemoteDesktopTrafficCounter, isTrafficCounter, type RemoteDesktopTraffic } from '@shared/remote-desktop-traffic.js';
 import type { RemoteDesktopEncoderSummary } from './remote-desktop-encoder-label.js';
 import {
@@ -208,6 +209,8 @@ export interface RemoteDesktopSnapshot {
   unlockAvailable?: boolean;
   /** Present only while input is off, naming what the node is waiting on. */
   inputBlocked?: RemoteDesktopInputBlocked;
+  /** Target OS detected via AIKVM USB bridge, if available. */
+  kvmTargetOs?: KvmTargetOs | null;
   /**
    * Pointer moves this client has actually put on the wire. A remote cursor
    * that only jumps on click is either a browser that never produced the
@@ -2209,6 +2212,7 @@ export class RemoteDesktopClient {
         signInScreen: message.signInScreen === true,
         unlockAvailable: message.unlockAvailable === true,
         inputBlocked: message.inputBlocked,
+        ...(isKvmTargetOs(message.kvmTargetOs) ? { kvmTargetOs: message.kvmTargetOs } : {}),
       });
       if (previousRoute !== message.route) {
         this.resetLatencyGuard();
@@ -3713,6 +3717,7 @@ export class RemoteDesktopClient {
       signInScreen: false,
       unlockAvailable: false,
       inputBlocked: undefined,
+      kvmTargetOs: undefined,
     });
   }
 
