@@ -1526,6 +1526,30 @@ struct WindowCandidateRect {
   uint32_t window_id = 0;
 };
 
+enum class FocusedMatchTier {
+  kNone = 0,
+  kBoundsOnly = 1,
+  kExactTitle = 2,
+};
+
+FocusedMatchTier ClassifyFocusedWindowCandidate(
+    const WindowCandidateRect& c,
+    pid_t targetPid,
+    CGRect focusedFrame,
+    NSString* focusedTitle,
+    uint32_t expectedWindowId) {
+  if (targetPid > 0 && c.pid != targetPid) return FocusedMatchTier::kNone;
+  if (expectedWindowId > 0 && c.window_id != expectedWindowId) return FocusedMatchTier::kNone;
+  if (!BoundsMatchFocusedWindow(c.bounds, focusedFrame)) return FocusedMatchTier::kNone;
+  if (focusedTitle.length > 0 && c.title.length > 0) {
+    // Both titles are known: exact match takes priority; conflicting titles are rejected.
+    return [c.title isEqualToString:focusedTitle]
+               ? FocusedMatchTier::kExactTitle
+               : FocusedMatchTier::kNone;
+  }
+  return FocusedMatchTier::kBoundsOnly;
+}
+
 NSUInteger SelectTargetWindowCandidateIndex(
     const std::vector<WindowCandidateRect>& candidates,
     pid_t targetPid,
@@ -1537,23 +1561,17 @@ NSUInteger SelectTargetWindowCandidateIndex(
   if (!hasFocusedHint) {
     return 0;
   }
-  NSUInteger bestIdx = NSNotFound;
+  NSUInteger firstBoundsIdx = NSNotFound;
   for (NSUInteger i = 0; i < candidates.size(); ++i) {
-    if (targetPid > 0 && candidates[i].pid != targetPid) continue;
-    if (expectedWindowId > 0 && candidates[i].window_id != expectedWindowId) continue;
-    if (!BoundsMatchFocusedWindow(candidates[i].bounds, focusedFrame)) continue;
-    NSString* cgTitle = candidates[i].title;
-    if (focusedTitle.length > 0 && cgTitle.length > 0) {
-      if ([cgTitle isEqualToString:focusedTitle]) {
-        return i;
-      }
-      // Both titles are known and conflict: never treat a different window as the focused one.
-      continue;
+    FocusedMatchTier tier = ClassifyFocusedWindowCandidate(
+        candidates[i], targetPid, focusedFrame, focusedTitle, expectedWindowId);
+    if (tier == FocusedMatchTier::kExactTitle) return i;
+    if (tier == FocusedMatchTier::kBoundsOnly && firstBoundsIdx == NSNotFound) {
+      firstBoundsIdx = i;
     }
-    if (bestIdx == NSNotFound) bestIdx = i;
   }
   // When AX confirmed a focused window, fail closed (NSNotFound) if that identity/geometry is gone.
-  return bestIdx;
+  return firstBoundsIdx;
 }
 
 uint32_t FindUniqueFocusedWindowId(
@@ -1561,22 +1579,26 @@ uint32_t FindUniqueFocusedWindowId(
     pid_t targetPid,
     CGRect focusedFrame,
     NSString* focusedTitle) {
-  uint32_t matchedWid = 0;
-  int matchCount = 0;
+  uint32_t exactWid = 0;
+  int exactCount = 0;
+  uint32_t boundsWid = 0;
+  int boundsCount = 0;
   for (const auto& c : candidates) {
-    if (targetPid > 0 && c.pid != targetPid) continue;
-    if (!BoundsMatchFocusedWindow(c.bounds, focusedFrame)) continue;
-    if (focusedTitle.length > 0 && c.title.length > 0 &&
-        ![c.title isEqualToString:focusedTitle]) {
-      continue;
+    FocusedMatchTier tier =
+        ClassifyFocusedWindowCandidate(c, targetPid, focusedFrame, focusedTitle, 0);
+    if (tier == FocusedMatchTier::kExactTitle) {
+      if (c.window_id > 0) exactWid = c.window_id;
+      exactCount++;
+    } else if (tier == FocusedMatchTier::kBoundsOnly) {
+      if (c.window_id > 0) boundsWid = c.window_id;
+      boundsCount++;
     }
-    if (c.window_id > 0) {
-      matchedWid = c.window_id;
-    }
-    matchCount++;
-    if (matchCount > 1) return 0;
   }
-  return matchCount == 1 ? matchedWid : 0;
+  // Exact title matches strictly outrank untitled/bounds-only candidates (matches selection order).
+  if (exactCount > 0) {
+    return exactCount == 1 ? exactWid : 0;
+  }
+  return boundsCount == 1 ? boundsWid : 0;
 }
 
 bool CollectTargetWindowCandidates(
