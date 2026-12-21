@@ -2928,14 +2928,14 @@ done
         arguments: {
           app: 'Notes',
           stopOnWindowChange: true,
-          stepDelayMs: 90,
+          stepDelayMs: 400,
           returnStateAfter: 'none',
           steps: [
             { tool: 'click', arguments: { x: 1, y: 1 } },
             { tool: 'click', arguments: { x: 2, y: 2 }, delayBeforeMs: 0 },
             { tool: 'sleep', arguments: { ms: 20 } },
             { tool: 'click', arguments: { x: 3, y: 3 } },
-            { tool: 'click', arguments: { x: 4, y: 4 }, delayBeforeMs: 80 },
+            { tool: 'click', arguments: { x: 4, y: 4 }, delayBeforeMs: 250 },
           ],
         },
         timeoutMs: 5_000,
@@ -2953,12 +2953,12 @@ done
       const listEvents = events.filter((e) => e.tool === 'list_apps');
       expect(clickEvents).toHaveLength(4);
       expect(listEvents).toHaveLength(5);
-      // Step 4 had delayBeforeMs=80 BEFORE its list_apps foreground probe!
+      // Step 4 had delayBeforeMs=250 BEFORE its list_apps foreground probe!
       const step3ClickTs = clickEvents[2]!.ts;
       const step4ProbeTs = listEvents[4]!.ts;
-      expect(step4ProbeTs - step3ClickTs).toBeGreaterThanOrEqual(65);
-      // Step 1 had delayBeforeMs=0 overriding stepDelayMs=90 -> ran promptly after step 0
-      expect(listEvents[1]!.ts - clickEvents[0]!.ts).toBeLessThan(65);
+      expect(step4ProbeTs - step3ClickTs).toBeGreaterThanOrEqual(200);
+      // Step 1 had delayBeforeMs=0 overriding stepDelayMs=400 -> ran promptly after step 0
+      expect(listEvents[1]!.ts - clickEvents[0]!.ts).toBeLessThan(300);
 
       // Randomized stepDelayMs + deadline exhaustion during delay
       writeFileSync(logFile, '');
@@ -3070,13 +3070,13 @@ done
         tool: 'browser_batch',
         arguments: {
           returnSnapshotAfter: false,
-          stepDelayMs: 90,
+          stepDelayMs: 400,
           steps: [
             { tool: 'browser_click', arguments: { selector: '#s0' } },
             { tool: 'browser_click', arguments: { selector: '#s1' }, delayBeforeMs: 0 },
             { tool: 'sleep', arguments: { ms: 20 } },
             { tool: 'browser_click', arguments: { selector: '#s3' } },
-            { tool: 'browser_click', arguments: { selector: '#s4' }, delayBeforeMs: 80 },
+            { tool: 'browser_click', arguments: { selector: '#s4' }, delayBeforeMs: 250 },
           ],
         },
         timeoutMs: 5_000,
@@ -3084,8 +3084,8 @@ done
       expect(bbRes.ok).toBe(true);
       expect(cdpTimes.filter((e) => e.method === 'Runtime.evaluate')).toHaveLength(4);
       const evals = cdpTimes.filter((e) => e.method === 'Runtime.evaluate');
-      expect(evals[1]!.ts - evals[0]!.ts).toBeLessThan(65);
-      expect(evals[3]!.ts - evals[2]!.ts).toBeGreaterThanOrEqual(65);
+      expect(evals[1]!.ts - evals[0]!.ts).toBeLessThan(300);
+      expect(evals[3]!.ts - evals[2]!.ts).toBeGreaterThanOrEqual(200);
 
       const bbTimeout = await runComputerUseTool({
         correlationId: 'corr_bb_delay_timeout',

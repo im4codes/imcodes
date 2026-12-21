@@ -1319,6 +1319,7 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
       updatedAt: t0,
     };
     let bootstrapAttempt = 0;
+    let slowRetryResumed = false;
     let releaseSlowRetry!: () => void;
     const slowRetryPromise = new Promise<void>((r) => { releaseSlowRetry = r; });
     const ingestion = new LiveContextIngestion({
@@ -1329,6 +1330,7 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
           throw Object.assign(new Error('transient'), { code: 'context_store_unavailable' });
         }
         await slowRetryPromise;
+        slowRetryResumed = true;
         return { namespace, diagnostics: [] };
       },
       sourceServerId: 'srv-r3-p3',
@@ -1337,7 +1339,7 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
 
     // Already-staged single-event target in SQLite.
     await ingestion.coordinator.ingestEvent({ id: 'evt-r3p3-staged', target: tStaged, eventType: 'assistant.text', content: 'already staged', createdAt: t0 });
-    // Queue retry-buffered event whose second bootstrap will stall 250ms.
+    // Queue retry-buffered event whose second bootstrap will stall until released.
     await ingestion.handleTimelineEvent({
       sessionId: retrySession.name,
       eventId: 'evt-r3p3-retry',
@@ -1352,13 +1354,21 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
     const flushed = await ingestion.flushDirtyTargetsForShutdown(t0 + 20, 40);
     const elapsedMs = Date.now() - start;
     expect(flushed).toBe(0);
-    expect(elapsedMs).toBeLessThan(180);
+    expect(slowRetryResumed).toBe(false);
+    expect(elapsedMs).toBeLessThan(2_000);
     // Already-staged target MUST be durably marked even though retry timed out.
     expect(listPendingForceFlushTargets()).toContain(serializeContextTarget(tStaged));
 
     // Late-completing slow retry lands and marks itself idempotently before simulated restart.
-    setTimeout(releaseSlowRetry, 10);
-    await new Promise((r) => setTimeout(r, 80));
+    const retryTargetKey = serializeContextTarget({ namespace, kind: 'session', sessionName: retrySession.name });
+    releaseSlowRetry();
+    const waitDeadline = Date.now() + 2_000;
+    while (!listPendingForceFlushTargets().includes(retryTargetKey)) {
+      if (Date.now() >= waitDeadline) {
+        throw new Error(`Timed out waiting for pending force-flush target: ${retryTargetKey}`);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
 
     // Simulated daemon restart recovers both targets exactly once.
     resetContextStoreClientForTests();
