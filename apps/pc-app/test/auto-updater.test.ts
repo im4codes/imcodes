@@ -775,8 +775,18 @@ describe('PC App shell-only auto-updater', () => {
     const statusPopoverWin = makeWin('statusPopover', false);
     const winPillWin = makeWin('winStatusPill', false);
     const globalVoiceOverlayWin = makeWin('globalVoiceOverlay', false);
+    const cloudDocWin = makeWin('cloudDoc', true);
+    const machineTerminalWin = makeWin('machineTerminal', true);
     const auxClosablePromptWin = makeWin('prompt', true);
-    const liveWindows = [mainWin, statusPopoverWin, winPillWin, globalVoiceOverlayWin, auxClosablePromptWin];
+    const liveWindows = [
+      mainWin,
+      statusPopoverWin,
+      winPillWin,
+      globalVoiceOverlayWin,
+      cloudDocWin,
+      machineTerminalWin,
+      auxClosablePromptWin,
+    ];
 
     let controllerDisposed = false;
     const teardown = () => {
@@ -801,14 +811,21 @@ describe('PC App shell-only auto-updater', () => {
 
     const unsubscribe = wireAutoUpdaterBeforeQuitForUpdate(nativeUpdater, teardown);
 
-    // First before-quit-for-update (e.g., immediate call)
+    // First before-quit-for-update destroys non-closable auxiliary windows while leaving
+    // closable business child windows (docs, terminal, prompt) and main window untouched
     nativeUpdater.emit('before-quit-for-update');
     expect(controllerDisposed).toBe(false);
     expect(mainWin.destroyed).toBe(false);
+    expect(mainWin.hidden).toBe(false);
+    expect(cloudDocWin.destroyed).toBe(false);
+    expect(cloudDocWin.hidden).toBe(false);
+    expect(machineTerminalWin.destroyed).toBe(false);
+    expect(machineTerminalWin.hidden).toBe(false);
+    expect(auxClosablePromptWin.destroyed).toBe(false);
+    expect(auxClosablePromptWin.hidden).toBe(false);
     expect(statusPopoverWin.destroyed).toBe(true);
     expect(winPillWin.destroyed).toBe(true);
     expect(globalVoiceOverlayWin.destroyed).toBe(true);
-    expect(auxClosablePromptWin.destroyed).toBe(true);
 
     // Delayed second before-quit-for-update after Squirrel unzip with a newly reopened closable:false popover
     const reopenedPopover = makeWin('reopenedPopover', false);
@@ -816,6 +833,8 @@ describe('PC App shell-only auto-updater', () => {
     nativeUpdater.emit('before-quit-for-update');
     expect(reopenedPopover.destroyed).toBe(true);
     expect(mainWin.destroyed).toBe(false);
+    expect(cloudDocWin.destroyed).toBe(false);
+    expect(machineTerminalWin.destroyed).toBe(false);
 
     // Subsequent before-quit teardown is completely idempotent and disposes autoUpdaterController
     unsubscribe();
@@ -829,15 +848,17 @@ describe('PC App shell-only auto-updater', () => {
     nativeUpdater.emit('before-quit-for-update');
     expect(lateWin.destroyed).toBe(false);
 
-    // Non-closable mainWindow is also destroyed as a last-resort guard
+    // Main window is never force-destroyed by the auxiliary sweep (even if marked non-closable)
     const lockedMain = makeWin('lockedMain', false);
     expect(prepareAuxiliaryWindowsForUpdateQuit({
       getAllWindows: () => [lockedMain],
       getMainWindow: () => lockedMain,
-    })).toBe(1);
-    expect(lockedMain.destroyed).toBe(true);
+    })).toBe(0);
+    expect(lockedMain.destroyed).toBe(false);
+    expect(lockedMain.hidden).toBe(false);
 
-    // main.ts wires native before-quit-for-update & onBeforeQuitForUpdate without disposing autoUpdaterController early
+    // main.ts wires native before-quit-for-update & onBeforeQuitForUpdate without disposing autoUpdaterController early,
+    // and keeps normal before-quit limited to controller disposal (no forced window sweep on Cmd+Q)
     const mainSrc = readFileSync(join(import.meta.dirname, '..', 'src', 'main.ts'), 'utf8');
     expect(mainSrc).toContain('wireAutoUpdaterBeforeQuitForUpdate');
     expect(mainSrc).toContain('onBeforeQuitForUpdate: teardownAuxiliaryWindowsForQuit');
@@ -846,7 +867,10 @@ describe('PC App shell-only auto-updater', () => {
       mainSrc.indexOf('const unwireBeforeQuitForUpdate'),
     );
     expect(teardownBlock).not.toContain('autoUpdaterController.dispose()');
-    expect(mainSrc.slice(mainSrc.indexOf("app.on('before-quit'"))).toContain('autoUpdaterController.dispose()');
+    const beforeQuitBlock = mainSrc.slice(mainSrc.indexOf("app.on('before-quit'"), mainSrc.indexOf("app.on('activate'"));
+    expect(beforeQuitBlock).toContain('disposeAuxiliaryControllers()');
+    expect(beforeQuitBlock).toContain('autoUpdaterController.dispose()');
+    expect(beforeQuitBlock).not.toContain('teardownAuxiliaryWindowsForQuit()');
   });
 
   it('recovers from stalled quitAndInstall via unref-ed watchdog timer preserving downloadedVersion for retry and checkForUpdates recovery', async () => {
@@ -911,8 +935,10 @@ describe('PC App shell-only auto-updater', () => {
     });
     expect(unrefCount).toBe(2);
 
-    // Error event clears the pending watchdog timer
+    // Error event clears the pending watchdog timer immediately
+    const timersBeforeError = vi.getTimerCount();
     updater.emit('error', new Error('Squirrel failed'));
+    expect(vi.getTimerCount()).toBe(timersBeforeError - 1);
     expect(controller.getStatus()).toMatchObject({
       state: PC_APP_AUTO_UPDATE_STATE.ERROR,
       downloadedVersion: null,
@@ -942,12 +968,129 @@ describe('PC App shell-only auto-updater', () => {
       error: null,
     });
 
-    // dispose() clears pending watchdog timer so no late error fires
+    // dispose() clears pending watchdog timer immediately so no timer leaks or late error fires
     updater.emit('update-downloaded', { version: '0.1.87' });
+    const timersBeforeInstall = vi.getTimerCount();
     expect(controller.quitAndInstall()).toBe(true);
+    expect(vi.getTimerCount()).toBe(timersBeforeInstall + 1);
     const statesBeforeDispose = seenStates.length;
     controller.dispose();
+    expect(vi.getTimerCount()).toBe(timersBeforeInstall - 1);
     await vi.advanceTimersByTimeAsync(15_000);
     expect(seenStates.length).toBe(statesBeforeDispose);
+  });
+
+  it('keeps timeout ERROR + downloadedVersion intact across scheduled checks and unsolicited checking-for-update events', async () => {
+    vi.useFakeTimers();
+    const updater = new MockUpdater();
+    updater.checkImpl = async () => {
+      updater.emit('checking-for-update');
+      updater.emit('update-not-available', { version: '0.1.85' });
+    };
+    const controller = createPcAppAutoUpdater({
+      isPackaged: true,
+      platform: 'darwin',
+      currentVersion: '0.1.79',
+      updater,
+      startupDelayMs: 50,
+      checkIntervalMs: 1_000,
+      installDelayMs: 0,
+      installTimeoutMs: 100,
+      getLocale: () => 'en',
+      showMessageBox: async () => ({ response: 1 }),
+    });
+
+    controller.start();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(updater.checkCalls).toBe(1);
+
+    updater.emit('update-downloaded', { version: '0.1.85' });
+    expect(controller.quitAndInstall()).toBe(true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(controller.getStatus()).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.ERROR,
+      downloadedVersion: '0.1.85',
+    });
+
+    // Scheduled interval tick must NOT clobber ERROR into CHECKING or invoke checkForUpdates
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(updater.checkCalls).toBe(1);
+    expect(controller.getStatus()).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.ERROR,
+      downloadedVersion: '0.1.85',
+    });
+
+    // Even an unsolicited checking-for-update event while downloadedVersion is preserved is ignored
+    updater.emit('checking-for-update');
+    expect(controller.getStatus()).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.ERROR,
+      downloadedVersion: '0.1.85',
+    });
+
+    // Explicit checkForUpdates() still recovers cleanly and sends check #2
+    const recovered = await controller.checkForUpdates();
+    expect(updater.checkCalls).toBe(2);
+    expect(recovered).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.UP_TO_DATE,
+      downloadedVersion: null,
+      error: null,
+    });
+    controller.dispose();
+  });
+
+  it('does not arm a watchdog timer when updater.quitAndInstall synchronously emits error or triggers dispose', async () => {
+    vi.useFakeTimers();
+
+    // Case 1: synchronous error event inside quitAndInstall (matches Windows BaseUpdater.install dispatchError)
+    const errUpdater = new MockUpdater();
+    errUpdater.quitAndInstall = () => {
+      errUpdater.emit('error', new Error('No update filepath provided'));
+    };
+    const errController = createPcAppAutoUpdater({
+      isPackaged: true,
+      platform: 'win32',
+      currentVersion: '0.1.79',
+      updater: errUpdater,
+      installDelayMs: 0,
+      installTimeoutMs: 5_000,
+      getLocale: () => 'en',
+      showMessageBox: async () => ({ response: 1 }),
+    });
+    errController.start();
+    await vi.advanceTimersByTimeAsync(DEFAULT_STARTUP_CHECK_DELAY_MS);
+    errUpdater.emit('update-downloaded', { version: '0.1.85' });
+    const timersBeforeSyncErr = vi.getTimerCount();
+    expect(errController.quitAndInstall()).toBe(false);
+    expect(vi.getTimerCount()).toBe(timersBeforeSyncErr);
+    expect(errController.getStatus()).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.ERROR,
+      downloadedVersion: null,
+      error: 'No update filepath provided',
+    });
+    errController.dispose();
+
+    // Case 2: synchronous dispose() inside quitAndInstall
+    const disposeUpdater = new MockUpdater();
+    let disposeController!: ReturnType<typeof createPcAppAutoUpdater>;
+    disposeUpdater.quitAndInstall = () => {
+      disposeController.dispose();
+    };
+    disposeController = createPcAppAutoUpdater({
+      isPackaged: true,
+      platform: 'darwin',
+      currentVersion: '0.1.79',
+      updater: disposeUpdater,
+      installDelayMs: 0,
+      installTimeoutMs: 5_000,
+      getLocale: () => 'en',
+      showMessageBox: async () => ({ response: 1 }),
+    });
+    disposeController.start();
+    await vi.advanceTimersByTimeAsync(DEFAULT_STARTUP_CHECK_DELAY_MS);
+    disposeUpdater.emit('update-downloaded', { version: '0.1.85' });
+    const timersBeforeSyncDispose = vi.getTimerCount();
+    expect(disposeController.quitAndInstall()).toBe(false);
+    // dispose() clears the 1 interval timer and must NOT add a watchdog timer
+    expect(vi.getTimerCount()).toBe(timersBeforeSyncDispose - 1);
   });
 });

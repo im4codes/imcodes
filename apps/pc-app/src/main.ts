@@ -150,6 +150,12 @@ export async function startPcApp(): Promise<void> {
       return win && !win.isDestroyed() ? win.webContents : null;
     },
   });
+  const disposeAuxiliaryControllers = (): void => {
+    detachDisplayGeometryListeners?.();
+    statusTicker?.dispose();
+    void globalVoice?.dispose();
+    voiceHud.dispose();
+  };
   const teardownAuxiliaryWindowsForQuit = (): void => {
     prepareAuxiliaryWindowsForUpdateQuit({
       disposeControllers: [
@@ -535,7 +541,7 @@ export async function startPcApp(): Promise<void> {
 
   app.on('before-quit', () => {
     unwireBeforeQuitForUpdate();
-    teardownAuxiliaryWindowsForQuit();
+    disposeAuxiliaryControllers();
     autoUpdaterController.dispose();
     void pcShell.dispose();
   });

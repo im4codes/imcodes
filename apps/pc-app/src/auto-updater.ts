@@ -80,8 +80,10 @@ export interface PrepareAuxiliaryWindowsForUpdateQuitDeps {
 
 /**
  * Synchronously and idempotently tear down auxiliary controllers and destroy
- * any non-main or non-closable (`closable: false`) auxiliary windows so
+ * any remaining non-main, non-closable (`closable: false`) auxiliary windows so
  * `autoUpdater.quitAndInstall()` is never blocked before `app.on('before-quit')`.
+ * Closable business child windows (e.g., docs/terminal/prompt windows) and the
+ * main window are left to Electron's normal close lifecycle.
  */
 export function prepareAuxiliaryWindowsForUpdateQuit(
   deps: PrepareAuxiliaryWindowsForUpdateQuitDeps,
@@ -117,8 +119,8 @@ export function prepareAuxiliaryWindowsForUpdateQuit(
     try {
       if (win.isDestroyed?.()) continue;
       const isMain = mainWindow !== null && win === mainWindow;
-      const isClosable = win.isClosable ? win.isClosable() : true;
-      if (isMain && isClosable !== false) continue;
+      const isClosable = typeof win.isClosable === 'function' ? win.isClosable() : true;
+      if (isMain || isClosable !== false) continue;
       win.hide?.();
       if (typeof win.destroy === 'function') {
         win.destroy();
@@ -396,7 +398,7 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
 
   const startInstallTimeoutTimer = (): void => {
     clearInstallTimeoutTimer();
-    if (installTimeoutMs <= 0) return;
+    if (disposed || !installing || !downloadedVersion || installTimeoutMs <= 0) return;
     installTimeoutTimer = setTimeoutFn(() => {
       installTimeoutTimer = null;
       timeoutInstall();
@@ -431,11 +433,16 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
     } catch (err) {
       logger.warn?.('[pc-app auto-updater] onBeforeQuitForUpdate failed:', err);
     }
-    if (disposed) {
+    if (disposed || !installing || !downloadedVersion) {
+      clearInstallTimeoutTimer();
       return false;
     }
     try {
       updater.quitAndInstall(platform === 'win32' ? winSilentInstall : false, true);
+      if (disposed || !installing || !downloadedVersion) {
+        clearInstallTimeoutTimer();
+        return false;
+      }
       startInstallTimeoutTimer();
       return true;
     } catch (err) {
@@ -548,7 +555,7 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
       updater.setFeedURL({ provider: 'generic', url: feedUrl });
 
       updater.on('checking-for-update', () => {
-        if (disposed || installing || (downloadedVersion && status.state !== PC_APP_AUTO_UPDATE_STATE.ERROR)) return;
+        if (disposed || downloadedVersion || installing) return;
         if (status.state !== PC_APP_AUTO_UPDATE_STATE.CHECKING || status.error !== null) {
           setStatus({ state: PC_APP_AUTO_UPDATE_STATE.CHECKING, error: null });
         }
@@ -641,6 +648,7 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
   };
 
   const runCheck = async (manual: boolean): Promise<void> => {
+    if (disposed || installing || downloadedVersion) return;
     const activeUpdater = ensureConfigured();
     if (!activeUpdater) return;
     if (manual) {
@@ -718,11 +726,13 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
       started = true;
       startupTimer = setTimeoutFn(() => {
         startupTimer = null;
+        if (disposed || installing || downloadedVersion) return;
         void runCheck(false);
       }, startupDelayMs);
       unrefTimer(startupTimer);
 
       intervalTimer = setIntervalFn(() => {
+        if (disposed || installing || downloadedVersion) return;
         void runCheck(false);
       }, checkIntervalMs);
       unrefTimer(intervalTimer);
@@ -747,6 +757,10 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
     async checkForUpdates(): Promise<PcAppAutoUpdateStatus> {
       if (disposed || !enabled) return snapshotStatus();
       if (installing) return snapshotStatus();
+      if (activeCheck) {
+        await activeCheck;
+        return snapshotStatus();
+      }
       if (downloadedVersion && status.state !== PC_APP_AUTO_UPDATE_STATE.ERROR) {
         return snapshotStatus();
       }
