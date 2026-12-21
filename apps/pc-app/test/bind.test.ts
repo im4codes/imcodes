@@ -5548,4 +5548,293 @@ describe('PC App same-origin binding ownership detection', () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it('scopes same-origin mismatch suppression per (origin, account, serverId) on the same coordinator instance', async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'imcodes-own-same-inst-'));
+    const keptPath = path.join(home, 'kept-bindings.json');
+    try {
+      const prompts: BindMessageBoxOptions[] = [];
+      let nextResponse = 0;
+      const coord = new BindCoordinator(makeBaseDeps({
+        imcodesHome: home,
+        keptBindingStorePath: keptPath,
+        showMessageBox: async (msg) => {
+          prompts.push(msg);
+          return { response: nextResponse };
+        },
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = new URL(String(input));
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (url.pathname === '/api/server' && method === 'GET') {
+            return Response.json({ servers: [] });
+          }
+          if (url.pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE && method === 'POST') {
+            return Response.json({ token: 'eph-tok-2', id: 'key-2', expiresAt: Date.now() + 300_000 });
+          }
+          throw new Error(`Unexpected ${method} ${url.pathname}`);
+        }) as typeof globalThis.fetch,
+      }));
+      const cookies = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: makeJwt('user-b'), domain: 'srv.example.com', path: '/', secure: true },
+          { name: COOKIE_CSRF, value: 'csrf-b', domain: 'srv.example.com', path: '/', secure: true },
+        ],
+      });
+
+      writeLocalServerJson(home, { serverId: 'first' });
+      expect((await coord.maybeBind(origin, cookies)).status).toBe('kept_existing');
+      expect((await coord.maybeBind(origin, cookies)).status).toBe('already_asked');
+      expect(prompts).toHaveLength(1);
+
+      // Different serverId with the same login MUST prompt again.
+      writeLocalServerJson(home, { serverId: 'second' });
+      expect((await coord.maybeBind(origin, cookies)).status).toBe('kept_existing');
+      expect(prompts).toHaveLength(2);
+
+      // Accepting Replace clears suppression so a later deleted device prompts again.
+      nextResponse = 1;
+      writeLocalServerJson(home, { serverId: 'second' });
+      expect((await coord.maybeBind(origin, cookies)).status).toBe('already_asked');
+      writeLocalServerJson(home, { serverId: 'third' });
+      expect((await coord.maybeBind(origin, cookies)).status).toBe('bound');
+      expect(prompts).toHaveLength(3);
+      nextResponse = 0;
+      expect((await coord.maybeBind(origin, cookies)).status).toBe('kept_existing');
+      expect(prompts).toHaveLength(4);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('waits for pending session verification on mid-probe account switch (no stale B dialog; reruns C cleanly)', async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'imcodes-own-switch-probe-'));
+    try {
+      writeLocalServerJson(home, { serverId: 'srv-local-1' });
+      const prompts: BindMessageBoxOptions[] = [];
+      let resolveBProbe!: (r: Response) => void;
+      let markBEntered!: () => void;
+      const bEntered = new Promise<void>((resolve) => { markBEntered = resolve; });
+      let resolveCProbeDone!: () => void;
+      const cProbeDone = new Promise<void>((resolve) => { resolveCProbeDone = resolve; });
+      let fetchCount = 0;
+
+      const cookies = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: makeJwt('user-b'), domain: 'srv.example.com', path: '/', secure: true },
+          { name: COOKIE_CSRF, value: 'csrf-b', domain: 'srv.example.com', path: '/', secure: true },
+        ],
+      });
+      const origGet = cookies.get.bind(cookies);
+      let pauseNextSessionGet = false;
+      let releaseVerify!: () => void;
+      let markVerifyStarted!: () => void;
+      const verifyStarted = new Promise<void>((resolve) => { markVerifyStarted = resolve; });
+      cookies.get = async (filter) => {
+        if (pauseNextSessionGet && filter.name === COOKIE_SESSION) {
+          pauseNextSessionGet = false;
+          markVerifyStarted();
+          await new Promise<void>((resolve) => { releaseVerify = resolve; });
+        }
+        return origGet(filter);
+      };
+
+      const coord = new BindCoordinator(makeBaseDeps({
+        imcodesHome: home,
+        showMessageBox: async (msg) => {
+          prompts.push(msg);
+          return { response: 0 };
+        },
+        fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+          fetchCount += 1;
+          const cookieHeader = String((init?.headers as Record<string, string>)?.cookie ?? '');
+          if (cookieHeader.includes(makeJwt('user-b'))) {
+            markBEntered();
+            return new Promise<Response>((resolve) => { resolveBProbe = resolve; });
+          }
+          const res = Response.json({
+            servers: [{ id: 'srv-local-1', name: 'My Mac', isOwner: true }],
+          });
+          resolveCProbeDone();
+          return res;
+        }) as typeof globalThis.fetch,
+      }));
+      coord.attachCookies(cookies);
+
+      const pendingB = coord.maybeBind(origin, cookies);
+      await bEntered;
+
+      // Switch cookie to User C while B's probe is still in-flight, pausing verification read.
+      pauseNextSessionGet = true;
+      cookies.setCookies(origin, [
+        { name: COOKIE_SESSION, value: makeJwt('user-c'), domain: 'srv.example.com', path: '/', secure: true },
+        { name: COOKIE_CSRF, value: 'csrf-c', domain: 'srv.example.com', path: '/', secure: true },
+      ]);
+      cookies.emitChanged({ name: COOKIE_SESSION, value: makeJwt('user-c'), domain: 'srv.example.com', path: '/', secure: true }, false, 'explicit');
+      await verifyStarted;
+
+      // Resolve B's empty list BEFORE verification completes -> must wait for verify, never show B's dialog.
+      resolveBProbe(Response.json({ servers: [] }));
+      releaseVerify();
+      expect((await pendingB).status).toBe('failed');
+      await cProbeDone;
+      await vi.waitFor(() => expect(coord.isInFlight(origin)).toBe(false));
+      expect(fetchCount).toBe(2);
+      expect(prompts).toHaveLength(0);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('reruns C after explicit logout + new C login during B probe, prompting only C', async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'imcodes-own-logout-c-probe-'));
+    try {
+      writeLocalServerJson(home, { serverId: 'srv-local-1' });
+      const prompts: BindMessageBoxOptions[] = [];
+      let resolveBProbe!: (r: Response) => void;
+      let markBEntered!: () => void;
+      const bEntered = new Promise<void>((resolve) => { markBEntered = resolve; });
+      let resolveCPrompted!: () => void;
+      const cPrompted = new Promise<void>((resolve) => { resolveCPrompted = resolve; });
+      let fetchCount = 0;
+
+      const cookies = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: makeJwt('user-b'), domain: 'srv.example.com', path: '/', secure: true },
+          { name: COOKIE_CSRF, value: 'csrf-b', domain: 'srv.example.com', path: '/', secure: true },
+        ],
+      });
+      const coord = new BindCoordinator(makeBaseDeps({
+        imcodesHome: home,
+        showMessageBox: async (msg) => {
+          prompts.push(msg);
+          resolveCPrompted();
+          return { response: 0 };
+        },
+        fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+          fetchCount += 1;
+          const cookieHeader = String((init?.headers as Record<string, string>)?.cookie ?? '');
+          if (cookieHeader.includes(makeJwt('user-b'))) {
+            markBEntered();
+            return new Promise<Response>((resolve) => { resolveBProbe = resolve; });
+          }
+          return Response.json({ servers: [] });
+        }) as typeof globalThis.fetch,
+      }));
+      coord.attachCookies(cookies);
+
+      const pendingB = coord.maybeBind(origin, cookies);
+      await bEntered;
+
+      // Explicit logout removes B, then C's session + CSRF arrive while B is still in-flight.
+      cookies.setCookies(origin, []);
+      cookies.emitChanged({ name: COOKIE_SESSION, domain: 'srv.example.com', path: '/', secure: true }, true, 'explicit');
+      cookies.setCookies(origin, [
+        { name: COOKIE_SESSION, value: makeJwt('user-c'), domain: 'srv.example.com', path: '/', secure: true },
+        { name: COOKIE_CSRF, value: 'csrf-c', domain: 'srv.example.com', path: '/', secure: true },
+      ]);
+      cookies.emitChanged({ name: COOKIE_SESSION, value: makeJwt('user-c'), domain: 'srv.example.com', path: '/', secure: true }, false, 'explicit');
+      cookies.emitChanged({ name: COOKIE_CSRF, value: 'csrf-c', domain: 'srv.example.com', path: '/', secure: true }, false, 'explicit');
+
+      resolveBProbe(Response.json({ servers: [] }));
+      expect((await pendingB).status).toBe('failed');
+      await cPrompted;
+      await vi.waitFor(() => expect(coord.isInFlight(origin)).toBe(false));
+      expect(fetchCount).toBe(2);
+      expect(prompts).toHaveLength(1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('does not rerun on same-account overwrite renewal or pure logout during an in-flight probe', async () => {
+    // Same-account overwrite renewal.
+    const homeRenew = mkdtempSync(path.join(os.tmpdir(), 'imcodes-own-renew-probe-'));
+    try {
+      writeLocalServerJson(homeRenew, { serverId: 'srv-local-1' });
+      let resolveProbe!: (r: Response) => void;
+      let markEntered!: () => void;
+      const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+      let fetchCount = 0;
+      const prompts: BindMessageBoxOptions[] = [];
+      const jwtB1 = makeJwt('user-b');
+      const jwtB2 = `${jwtB1.slice(0, -3)}sig2`;
+      const cookies = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: jwtB1, domain: 'srv.example.com', path: '/', secure: true },
+          { name: COOKIE_CSRF, value: 'csrf-b', domain: 'srv.example.com', path: '/', secure: true },
+        ],
+      });
+      const coord = new BindCoordinator(makeBaseDeps({
+        imcodesHome: homeRenew,
+        showMessageBox: async (msg) => {
+          prompts.push(msg);
+          return { response: 0 };
+        },
+        fetch: (async () => {
+          fetchCount += 1;
+          markEntered();
+          return new Promise<Response>((resolve) => { resolveProbe = resolve; });
+        }) as typeof globalThis.fetch,
+      }));
+      coord.attachCookies(cookies);
+
+      const pending = coord.maybeBind(origin, cookies);
+      await entered;
+      cookies.emitChanged({ name: COOKIE_SESSION, domain: 'srv.example.com', path: '/', secure: true }, true, 'overwrite');
+      cookies.setCookies(origin, [
+        { name: COOKIE_SESSION, value: jwtB2, domain: 'srv.example.com', path: '/', secure: true },
+        { name: COOKIE_CSRF, value: 'csrf-b', domain: 'srv.example.com', path: '/', secure: true },
+      ]);
+      cookies.emitChanged({ name: COOKIE_SESSION, value: jwtB2, domain: 'srv.example.com', path: '/', secure: true }, false, 'explicit');
+      resolveProbe(Response.json({ servers: [{ id: 'srv-local-1', name: 'My Mac', isOwner: true }] }));
+      expect((await pending).status).toBe('kept_existing');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(fetchCount).toBe(1);
+      expect(prompts).toHaveLength(0);
+    } finally {
+      rmSync(homeRenew, { recursive: true, force: true });
+    }
+
+    // Pure logout during in-flight probe.
+    const homeLogout = mkdtempSync(path.join(os.tmpdir(), 'imcodes-own-pure-logout-'));
+    try {
+      writeLocalServerJson(homeLogout, { serverId: 'srv-local-1' });
+      let resolveProbe!: (r: Response) => void;
+      let markEntered!: () => void;
+      const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+      let fetchCount = 0;
+      const prompts: BindMessageBoxOptions[] = [];
+      const cookies = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: makeJwt('user-b'), domain: 'srv.example.com', path: '/', secure: true },
+          { name: COOKIE_CSRF, value: 'csrf-b', domain: 'srv.example.com', path: '/', secure: true },
+        ],
+      });
+      const coord = new BindCoordinator(makeBaseDeps({
+        imcodesHome: homeLogout,
+        showMessageBox: async (msg) => {
+          prompts.push(msg);
+          return { response: 0 };
+        },
+        fetch: (async () => {
+          fetchCount += 1;
+          markEntered();
+          return new Promise<Response>((resolve) => { resolveProbe = resolve; });
+        }) as typeof globalThis.fetch,
+      }));
+      coord.attachCookies(cookies);
+
+      const pending = coord.maybeBind(origin, cookies);
+      await entered;
+      cookies.setCookies(origin, []);
+      cookies.emitChanged({ name: COOKIE_SESSION, domain: 'srv.example.com', path: '/', secure: true }, true, 'explicit');
+      resolveProbe(Response.json({ servers: [] }));
+      expect((await pending).status).toBe('failed');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(fetchCount).toBe(1);
+      expect(prompts).toHaveLength(0);
+    } finally {
+      rmSync(homeLogout, { recursive: true, force: true });
+    }
+  });
 });

@@ -935,11 +935,13 @@ export class BindCoordinator {
   private readonly inFlight = new Set<string>();
   private readonly pendingAuthRecheck = new Map<string, CookiesChangeEventLike>();
   private readonly pendingAccountSwitchRecheck = new Set<string>();
+  private readonly clearedWhileInFlight = new Set<string>();
   private readonly activeSessionCookies = new Map<string, string>();
   private readonly lastSessionCookies = new Map<string, string>();
   private readonly pendingSessionVerify = new Map<string, { seq: number; promise: Promise<boolean> }>();
   private sessionVerifySeq = 0;
   private readonly askedThisLogin = new Set<string>();
+  private readonly askedSameOriginMismatchThisLogin = new Map<string, Set<string>>();
   private readonly clearEpochs = new Map<string, number>();
   private readonly activeFailurePromptCancels = new Map<string, Set<() => void>>();
   private readonly pendingRevokeControllers = new Set<AbortController>();
@@ -1076,8 +1078,12 @@ export class BindCoordinator {
     this.pendingSessionVerify.delete(origin);
     this.activeSessionCookies.delete(origin);
     this.lastSessionCookies.delete(origin);
+    if (this.inFlight.has(origin)) {
+      this.clearedWhileInFlight.add(origin);
+    }
     this.clearEpochs.set(origin, (this.clearEpochs.get(origin) ?? 0) + 1);
     this.askedThisLogin.delete(origin);
+    this.askedSameOriginMismatchThisLogin.delete(origin);
     const cancels = this.activeFailurePromptCancels.get(origin);
     if (cancels) {
       this.activeFailurePromptCancels.delete(origin);
@@ -1093,9 +1099,11 @@ export class BindCoordinator {
     this.disposed = true;
     this.pendingAuthRecheck.clear();
     this.pendingAccountSwitchRecheck.clear();
+    this.clearedWhileInFlight.clear();
     this.pendingSessionVerify.clear();
     this.activeSessionCookies.clear();
     this.lastSessionCookies.clear();
+    this.askedSameOriginMismatchThisLogin.clear();
     for (const cancels of this.activeFailurePromptCancels.values()) {
       for (const cancel of cancels) {
         cancel();
@@ -1218,7 +1226,11 @@ export class BindCoordinator {
         }
         // Coalesce auth cookie updates arriving mid-flight (e.g. rcc_csrf committing
         // while rcc_session triggered an active read or dialog wait) so the check reruns
-        // once if the active run exits only due to missing auth cookies.
+        // once if the active run exits only due to missing auth cookies — or if a new
+        // login session arrived after an explicit mid-flight logout.
+        if (isSession && activeSession === undefined && this.clearedWhileInFlight.has(origin)) {
+          this.pendingAccountSwitchRecheck.add(origin);
+        }
         this.pendingAuthRecheck.set(origin, cookies);
         return;
       }
@@ -1341,6 +1353,7 @@ export class BindCoordinator {
           const priorSession = boundAttemptSessionValue ?? this.lastSessionCookies.get(origin) ?? null;
           if (priorSession !== null && !isSameAccountSession(priorSession, authoritative.value)) {
             this.askedThisLogin.delete(origin);
+            this.askedSameOriginMismatchThisLogin.delete(origin);
             this.clearPersistedKeptBinding(targetOrigin);
             if (boundAttemptSessionValue !== null) {
               await revokeOwnedReusableKey(reusableKey);
@@ -1399,7 +1412,7 @@ export class BindCoordinator {
                 authoritativeCsrf.value,
                 existing.serverId,
               );
-              if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+              if (!(await this.waitForActiveSession(origin, epochAtAttempt))) {
                 await revokeOwnedReusableKey(reusableKey);
                 reusableKey = null;
                 outcome = { status: 'failed' };
@@ -1417,10 +1430,13 @@ export class BindCoordinator {
             const existingKey = sameOriginMismatch
               ? `${existingOrigin}#${existing.serverId.trim() || 'missing'}#${accountKey}`
               : (existingOrigin ?? existing.workerUrl);
+            const alreadyAskedForTarget = sameOriginMismatch
+              ? Boolean(this.askedSameOriginMismatchThisLogin.get(origin)?.has(existingKey))
+              : this.askedThisLogin.has(origin);
             if (
               !manualFlow &&
               !retrying &&
-              (this.askedThisLogin.has(origin) || this.hasPersistedKeptBinding(existingKey, targetOrigin))
+              (alreadyAskedForTarget || this.hasPersistedKeptBinding(existingKey, targetOrigin))
             ) {
               await revokeOwnedReusableKey(reusableKey);
               reusableKey = null;
@@ -1431,9 +1447,21 @@ export class BindCoordinator {
             const replace = await this.askReplaceBinding(existing, origin, { sameOriginMismatch });
             // Only record asked state if a logout (`removed: true`, non-overwrite) did not clear this login meanwhile.
             if ((this.clearEpochs.get(origin) ?? 0) === clearEpochAtPrompt) {
-              this.askedThisLogin.add(origin);
-              if (!replace) {
-                this.recordPersistedKeptBinding(existingKey, targetOrigin);
+              if (sameOriginMismatch) {
+                if (!replace) {
+                  let set = this.askedSameOriginMismatchThisLogin.get(origin);
+                  if (!set) {
+                    set = new Set();
+                    this.askedSameOriginMismatchThisLogin.set(origin, set);
+                  }
+                  set.add(existingKey);
+                  this.recordPersistedKeptBinding(existingKey, targetOrigin);
+                }
+              } else {
+                this.askedThisLogin.add(origin);
+                if (!replace) {
+                  this.recordPersistedKeptBinding(existingKey, targetOrigin);
+                }
               }
             }
             if (!replace) {
@@ -1499,6 +1527,7 @@ export class BindCoordinator {
             reusableKey = nextReusable;
             throw bindResult.error;
           }
+          this.askedSameOriginMismatchThisLogin.delete(origin);
           this.clearPersistedKeptBinding(targetOrigin);
           outcome = { status: 'bound' };
           return outcome;
@@ -1538,6 +1567,7 @@ export class BindCoordinator {
       }
     } finally {
       this.inFlight.delete(origin);
+      this.clearedWhileInFlight.delete(origin);
       this.activeSessionCookies.delete(origin);
       this.pendingSessionVerify.delete(origin);
       const pendingCookies = this.pendingAuthRecheck.get(origin);
