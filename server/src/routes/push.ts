@@ -1916,13 +1916,14 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
     nextState: LiveActivityContentState,
     nextAlert?: LiveActivityApnsPayload['aps']['alert'],
     includeAttributes = true,
+    includeOptionalDates = true,
   ): LiveActivityApnsPayload => ({
     aps: {
       timestamp,
       event: rawAps.event,
       'content-state': nextState,
-      ...(staleDate !== undefined ? { 'stale-date': staleDate } : {}),
-      ...(dismissalDate !== undefined ? { 'dismissal-date': dismissalDate } : {}),
+      ...(includeOptionalDates && staleDate !== undefined ? { 'stale-date': staleDate } : {}),
+      ...(includeOptionalDates && dismissalDate !== undefined ? { 'dismissal-date': dismissalDate } : {}),
       ...(includeAttributes && rawAps.event === 'start'
         ? {
             'attributes-type': rawAps['attributes-type'] || LIVE_ACTIVITY_ATTRIBUTES_TYPE,
@@ -2073,36 +2074,82 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
         workingAlert.title,
         APNS_MAX_PAYLOAD_BYTES,
       );
-      candidate = assemble(workingState, workingAlert);
-      if (fits(candidate)) return candidate;
+      if (rawAps.event !== 'start' || workingAlert.title.trim().length > 0) {
+        candidate = assemble(workingState, workingAlert);
+        if (fits(candidate)) return candidate;
+      }
     }
   }
 
   // Step 6: Minimal guaranteed-budget fallback.
-  // Push-to-Start requires attributes-type, attributes, AND alert; keep all three intact.
-  const minimalState: LiveActivityContentState = {
+  // Shed optional counters (completedCount, then totalCount) and optional dates before ever
+  // touching required fields. Push-to-Start requires attributes-type, attributes, non-empty
+  // alert.title, base counts/updatedAt, and suppressCompletionAlert when true.
+  const baseState: LiveActivityContentState = {
     runningCount: workingState.runningCount,
     waitingCount: workingState.waitingCount,
-    ...(workingState.totalCount !== undefined ? { totalCount: workingState.totalCount } : {}),
-    ...(workingState.completedCount !== undefined ? { completedCount: workingState.completedCount } : {}),
     ...(workingState.suppressCompletionAlert === true ? { suppressCompletionAlert: true } : {}),
     updatedAt: workingState.updatedAt,
   };
-  const minimalWithAlert = assemble(minimalState, workingAlert, true);
-  if (fits(minimalWithAlert)) return minimalWithAlert;
-  if (rawAps.event === 'start') {
-    const fallbackAlert = {
-      title: fitStringFieldToApnsBudget(
-        (t) => assemble(minimalState, { title: t || 'IM.codes', body: '' }, true) as unknown as Record<string, unknown>,
-        workingAlert?.title || 'IM.codes',
-        APNS_MAX_PAYLOAD_BYTES,
-      ) || 'IM.codes',
-      body: '',
-    };
-    const fittedStart = assemble(minimalState, fallbackAlert, true);
-    if (fits(fittedStart)) return fittedStart;
+  const stateVariants: LiveActivityContentState[] = [
+    {
+      ...baseState,
+      ...(workingState.totalCount !== undefined ? { totalCount: workingState.totalCount } : {}),
+      ...(workingState.completedCount !== undefined ? { completedCount: workingState.completedCount } : {}),
+    },
+    ...(workingState.totalCount !== undefined
+      ? [{ ...baseState, totalCount: workingState.totalCount }]
+      : []),
+    ...(workingState.completedCount !== undefined
+      ? [{ ...baseState, completedCount: workingState.completedCount }]
+      : []),
+    baseState,
+  ];
+  const alertVariants: Array<LiveActivityApnsPayload['aps']['alert'] | undefined> = [];
+  if (workingAlert) {
+    alertVariants.push(workingAlert);
+    if (workingAlert.sound) {
+      alertVariants.push({ title: workingAlert.title, body: workingAlert.body });
+    }
+    if (workingAlert.body) {
+      alertVariants.push({ title: workingAlert.title || 'IM.codes', body: '' });
+    }
   }
-  return assemble(minimalState, undefined, rawAps.event === 'start');
+  if (rawAps.event === 'start') {
+    const trimmedTitle = workingAlert?.title?.trim() || 'IM.codes';
+    alertVariants.push({ title: trimmedTitle, body: '' });
+    alertVariants.push({ title: 'IM.codes', body: '' });
+  } else {
+    alertVariants.push(undefined);
+  }
+
+  for (const includeOptionalDates of [true, false]) {
+    for (const st of stateVariants) {
+      for (const al of alertVariants) {
+        if (rawAps.event === 'start' && (!al || !al.title.trim())) continue;
+        const nextCand = assemble(st, al, true, includeOptionalDates);
+        if (fits(nextCand)) return nextCand;
+      }
+      if (rawAps.event === 'start') {
+        const fittedTitle = fitStringFieldToApnsBudget(
+          (t) => assemble(st, { title: t, body: '' }, true, includeOptionalDates) as unknown as Record<string, unknown>,
+          workingAlert?.title?.trim() || 'IM.codes',
+          APNS_MAX_PAYLOAD_BYTES,
+        );
+        if (fittedTitle.trim()) {
+          const nextCand = assemble(st, { title: fittedTitle, body: '' }, true, includeOptionalDates);
+          if (fits(nextCand)) return nextCand;
+        }
+      }
+    }
+  }
+
+  throw new PushError(
+    rawAps.event === 'start'
+      ? 'APNs Live Activity start payload exceeds 4096-byte budget with required attributes and alert'
+      : 'APNs Live Activity payload exceeds 4096-byte budget',
+    false,
+  );
 }
 
 const DEFAULT_APNS_HTTP2_TIMEOUT_MS = 10_000;

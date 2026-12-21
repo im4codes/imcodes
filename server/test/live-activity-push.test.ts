@@ -8526,13 +8526,15 @@ describe('Live Activity remote push & registration', () => {
     });
     expect('suppressCompletionAlert' in withFalse.aps['content-state']).toBe(false);
 
-    // 2. Oversized 4KB payload truncation (incl. Step 6 minimalState) preserves suppressCompletionAlert: true
-    const extremePayload = buildLiveActivityApnsPayload({
+    // 2. Oversized 4KB payload truncation (incl. Step 6 minimal fallback) preserves suppressCompletionAlert: true
+    //    AND a valid non-empty start alert <= 4096 bytes; unsendable start payloads fail loudly instead of
+    //    dropping alert or exceeding 4096 bytes.
+    const makeStartPayload = (blobLen: number, suppress: boolean) => buildLiveActivityApnsPayload({
       aps: {
         timestamp: 1_700_000_000,
         event: 'start',
         'attributes-type': LIVE_ACTIVITY_ATTRIBUTES_TYPE,
-        attributes: { blob: 'a'.repeat(3750) },
+        attributes: { blob: 'a'.repeat(blobLen) },
         alert: { title: 'Very long title '.repeat(20), body: 'Very long body '.repeat(20) },
         'content-state': {
           runningCount: 1,
@@ -8541,7 +8543,7 @@ describe('Live Activity remote push & registration', () => {
           completedCount: 5,
           activeLabel: 'L'.repeat(200),
           urgentPrompt: 'P'.repeat(200),
-          suppressCompletionAlert: true,
+          ...(suppress ? { suppressCompletionAlert: true } : {}),
           activeItems: [
             { label: 'Item 1', state: 'waiting', stage: 'waiting', detail: 'D'.repeat(500), serverName: 'ServerLongName' },
           ],
@@ -8549,8 +8551,32 @@ describe('Live Activity remote push & registration', () => {
         },
       },
     });
-    expect(Buffer.byteLength(JSON.stringify(extremePayload), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
-    expect(extremePayload.aps['content-state'].suppressCompletionAlert).toBe(true);
+
+    for (const blobLen of [3750, 3810]) {
+      for (const suppress of [false, true]) {
+        const built = makeStartPayload(blobLen, suppress);
+        expect(Buffer.byteLength(JSON.stringify(built), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+        expect(built.aps.alert).toBeTruthy();
+        expect(built.aps.alert!.title.trim().length).toBeGreaterThan(0);
+        expect(built.aps['attributes-type']).toBe(LIVE_ACTIVITY_ATTRIBUTES_TYPE);
+        expect((built.aps.attributes as { blob: string }).blob).toHaveLength(blobLen);
+        if (suppress) {
+          expect(built.aps['content-state'].suppressCompletionAlert).toBe(true);
+        } else {
+          expect('suppressCompletionAlert' in built.aps['content-state']).toBe(false);
+        }
+      }
+    }
+
+    // 3810 with suppressCompletionAlert: true sheds optional counters to fit BOTH suppressCompletionAlert and alert
+    const critical3810 = makeStartPayload(3810, true);
+    expect(critical3810.aps['content-state'].activeItems).toBeUndefined();
+    expect(critical3810.aps['content-state'].completedCount).toBeUndefined();
+
+    // 3840 and 3900 with suppressCompletionAlert: true cannot fit required attributes + alert + flag -> reject cleanly
+    expect(() => makeStartPayload(3840, true)).toThrow(/4096-byte budget/i);
+    expect(() => makeStartPayload(3900, true)).toThrow(/4096-byte budget/i);
+    expect(() => makeStartPayload(3900, false)).toThrow(/4096-byte budget/i);
 
     // 3. dispatchLiveActivityForUser sets suppressCompletionAlert based on effective push preferences
     //    without suppressing high-priority waiting_input alerts
