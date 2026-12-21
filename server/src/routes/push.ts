@@ -1934,15 +1934,23 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
     },
   });
 
+  const hasVisibleStartAlert = (cand: LiveActivityApnsPayload): boolean => {
+    if (cand.aps.event !== 'start') return true;
+    const al = cand.aps.alert;
+    return Boolean(al && (al.title.trim().length > 0 || al.body.trim().length > 0));
+  };
   const fits = (cand: LiveActivityApnsPayload) => apnsPayloadSize(cand as unknown as Record<string, unknown>) <= APNS_MAX_PAYLOAD_BYTES;
+  const isSendable = (cand: LiveActivityApnsPayload) => fits(cand) && hasVisibleStartAlert(cand);
 
+  const originalAlertTitle = alert?.title.trim() ?? '';
+  const originalAlertBody = alert?.body.trim() ?? '';
   let workingState: LiveActivityContentState = {
     ...state,
     ...(state.activeItems ? { activeItems: state.activeItems.map((item) => ({ ...item })) } : {}),
   };
   let workingAlert = alert ? { ...alert } : undefined;
   let candidate = assemble(workingState, workingAlert);
-  if (fits(candidate)) return candidate;
+  if (isSendable(candidate)) return candidate;
 
   // Step 1: Drop or shrink detail strings across activeItems (tail first).
   if (workingState.activeItems) {
@@ -1964,7 +1972,7 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
           delete item.detail;
         }
         candidate = assemble(workingState, workingAlert);
-        if (fits(candidate)) return candidate;
+        if (isSendable(candidate)) return candidate;
       }
     }
   }
@@ -1986,7 +1994,7 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
       delete workingState.urgentPrompt;
     }
     candidate = assemble(workingState, workingAlert);
-    if (fits(candidate)) return candidate;
+    if (isSendable(candidate)) return candidate;
   }
 
   // Step 3: Truncate serverName strings across activeItems (tail first) without ever deleting them;
@@ -2013,11 +2021,11 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
         if (fittedServerName && Array.from(fittedServerName).length >= minChars) {
           item.serverName = fittedServerName;
           candidate = assemble(workingState, workingAlert);
-          if (fits(candidate)) return candidate;
+          if (isSendable(candidate)) return candidate;
         } else {
           item.serverName = minServerName;
           candidate = assemble(workingState, workingAlert);
-          if (fits(candidate)) return candidate;
+          if (isSendable(candidate)) return candidate;
         }
       }
     }
@@ -2035,7 +2043,7 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
       workingState.featuredIndex = workingState.featuredIndex % workingState.activeItems.length;
     }
     candidate = assemble(workingState, workingAlert);
-    if (fits(candidate)) return candidate;
+    if (isSendable(candidate)) return candidate;
   }
 
   // Step 5: Shrink activeLabel, then alert.body, then alert.title.
@@ -2055,7 +2063,7 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
       delete workingState.activeLabel;
     }
     candidate = assemble(workingState, workingAlert);
-    if (fits(candidate)) return candidate;
+    if (isSendable(candidate)) return candidate;
   }
 
   if (workingAlert) {
@@ -2066,7 +2074,7 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
         APNS_MAX_PAYLOAD_BYTES,
       );
       candidate = assemble(workingState, workingAlert);
-      if (fits(candidate)) return candidate;
+      if (isSendable(candidate)) return candidate;
     }
     if (workingAlert.title) {
       workingAlert.title = fitStringFieldToApnsBudget(
@@ -2074,17 +2082,15 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
         workingAlert.title,
         APNS_MAX_PAYLOAD_BYTES,
       );
-      if (rawAps.event !== 'start' || workingAlert.title.trim().length > 0) {
-        candidate = assemble(workingState, workingAlert);
-        if (fits(candidate)) return candidate;
-      }
+      candidate = assemble(workingState, workingAlert);
+      if (isSendable(candidate)) return candidate;
     }
   }
 
   // Step 6: Minimal guaranteed-budget fallback.
   // Shed optional counters (completedCount, then totalCount) and optional dates before ever
-  // touching required fields. Push-to-Start requires attributes-type, attributes, non-empty
-  // alert.title, base counts/updatedAt, and suppressCompletionAlert when true.
+  // touching required fields. Push-to-Start requires attributes-type, attributes, visible
+  // alert text (non-empty title or body), base counts/updatedAt, and suppressCompletionAlert when true.
   const baseState: LiveActivityContentState = {
     runningCount: workingState.runningCount,
     waitingCount: workingState.waitingCount,
@@ -2116,8 +2122,10 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
     }
   }
   if (rawAps.event === 'start') {
-    const trimmedTitle = workingAlert?.title?.trim() || 'IM.codes';
-    alertVariants.push({ title: trimmedTitle, body: '' });
+    if (originalAlertBody && !originalAlertTitle) {
+      alertVariants.push({ title: '', body: originalAlertBody });
+    }
+    alertVariants.push({ title: originalAlertTitle || 'IM.codes', body: '' });
     alertVariants.push({ title: 'IM.codes', body: '' });
   } else {
     alertVariants.push(undefined);
@@ -2126,20 +2134,26 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
   for (const includeOptionalDates of [true, false]) {
     for (const st of stateVariants) {
       for (const al of alertVariants) {
-        if (rawAps.event === 'start' && (!al || !al.title.trim())) continue;
         const nextCand = assemble(st, al, true, includeOptionalDates);
-        if (fits(nextCand)) return nextCand;
+        if (isSendable(nextCand)) return nextCand;
       }
       if (rawAps.event === 'start') {
+        if (originalAlertBody && !originalAlertTitle) {
+          const fittedBody = fitStringFieldToApnsBudget(
+            (b) => assemble(st, { title: '', body: b }, true, includeOptionalDates) as unknown as Record<string, unknown>,
+            originalAlertBody,
+            APNS_MAX_PAYLOAD_BYTES,
+          );
+          const nextCand = assemble(st, { title: '', body: fittedBody }, true, includeOptionalDates);
+          if (isSendable(nextCand)) return nextCand;
+        }
         const fittedTitle = fitStringFieldToApnsBudget(
           (t) => assemble(st, { title: t, body: '' }, true, includeOptionalDates) as unknown as Record<string, unknown>,
-          workingAlert?.title?.trim() || 'IM.codes',
+          originalAlertTitle || 'IM.codes',
           APNS_MAX_PAYLOAD_BYTES,
         );
-        if (fittedTitle.trim()) {
-          const nextCand = assemble(st, { title: fittedTitle, body: '' }, true, includeOptionalDates);
-          if (fits(nextCand)) return nextCand;
-        }
+        const nextCand = assemble(st, { title: fittedTitle, body: '' }, true, includeOptionalDates);
+        if (isSendable(nextCand)) return nextCand;
       }
     }
   }

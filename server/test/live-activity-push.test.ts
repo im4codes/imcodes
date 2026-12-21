@@ -8578,6 +8578,47 @@ describe('Live Activity remote push & registration', () => {
     expect(() => makeStartPayload(3900, true)).toThrow(/4096-byte budget/i);
     expect(() => makeStartPayload(3900, false)).toThrow(/4096-byte budget/i);
 
+    // Body-only start alert (title: '', body: 'Please confirm permission') at critical sizes
+    // around 3804 must never be trimmed to both-empty { title: '', body: '' }.
+    const makeBodyOnlyStartPayload = (blobLen: number, suppress: boolean) => buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'start',
+        'attributes-type': LIVE_ACTIVITY_ATTRIBUTES_TYPE,
+        attributes: { blob: 'a'.repeat(blobLen) },
+        alert: { title: '', body: 'Please confirm permission' },
+        'content-state': {
+          runningCount: 1,
+          waitingCount: 1,
+          totalCount: 2,
+          completedCount: 5,
+          activeLabel: 'L'.repeat(200),
+          urgentPrompt: 'P'.repeat(200),
+          ...(suppress ? { suppressCompletionAlert: true } : {}),
+          activeItems: [
+            { label: 'Item 1', state: 'waiting', stage: 'waiting', detail: 'D'.repeat(500), serverName: 'ServerLongName' },
+          ],
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    for (const blobLen of [3800, 3804, 3808, 3810]) {
+      for (const suppress of [false, true]) {
+        const built = makeBodyOnlyStartPayload(blobLen, suppress);
+        expect(Buffer.byteLength(JSON.stringify(built), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+        expect(built.aps.alert).toBeTruthy();
+        const hasVisibleText = built.aps.alert!.title.trim().length > 0 || built.aps.alert!.body.trim().length > 0;
+        expect(hasVisibleText).toBe(true);
+        if (suppress) {
+          expect(built.aps['content-state'].suppressCompletionAlert).toBe(true);
+        } else {
+          expect('suppressCompletionAlert' in built.aps['content-state']).toBe(false);
+        }
+      }
+    }
+    expect(makeBodyOnlyStartPayload(3804, false).aps.alert!.body).toBe('Please confirm permission');
+    expect(() => makeBodyOnlyStartPayload(3840, true)).toThrow(/4096-byte budget/i);
+
     // 3. dispatchLiveActivityForUser sets suppressCompletionAlert based on effective push preferences
     //    without suppressing high-priority waiting_input alerts
     const sentPayloads: LiveActivityApnsPayload[] = [];
