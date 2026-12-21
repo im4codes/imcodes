@@ -17,6 +17,10 @@ import {
 export const COOKIE_SESSION = 'rcc_session';
 export const COOKIE_CSRF = 'rcc_csrf';
 export const HEADER_CSRF = 'X-CSRF-Token';
+const SERVER_LIST_ROUTE = '/api/server';
+const OWNERSHIP_PROBE_TIMEOUT_MS = 10_000;
+
+type ServerBindingOwnership = 'owned' | 'unowned' | 'indeterminate';
 
 export interface ServerCredentials {
   serverId: string;
@@ -1387,13 +1391,32 @@ export class BindCoordinator {
 
           if (existing && !confirmedReplace) {
             const existingOrigin = tryNormalizeServerOrigin(existing.workerUrl);
+            let sameOriginMismatch = false;
             if (!manualFlow && !retrying && existingOrigin !== null && existingOrigin === targetOrigin) {
-              await revokeOwnedReusableKey(reusableKey);
-              reusableKey = null;
-              outcome = { status: 'kept_existing' };
-              return outcome;
+              const ownership = await this.probeServerBindingOwnership(
+                origin,
+                authoritative.value,
+                authoritativeCsrf.value,
+                existing.serverId,
+              );
+              if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+                await revokeOwnedReusableKey(reusableKey);
+                reusableKey = null;
+                outcome = { status: 'failed' };
+                return outcome;
+              }
+              if (ownership !== 'unowned') {
+                await revokeOwnedReusableKey(reusableKey);
+                reusableKey = null;
+                outcome = { status: 'kept_existing' };
+                return outcome;
+              }
+              sameOriginMismatch = true;
             }
-            const existingKey = existingOrigin ?? existing.workerUrl;
+            const accountKey = extractJwtAccountSubject(authoritative.value) ?? 'unknown';
+            const existingKey = sameOriginMismatch
+              ? `${existingOrigin}#${existing.serverId.trim() || 'missing'}#${accountKey}`
+              : (existingOrigin ?? existing.workerUrl);
             if (
               !manualFlow &&
               !retrying &&
@@ -1405,7 +1428,7 @@ export class BindCoordinator {
               return outcome;
             }
             const clearEpochAtPrompt = this.clearEpochs.get(origin) ?? 0;
-            const replace = await this.askReplaceBinding(existing, origin);
+            const replace = await this.askReplaceBinding(existing, origin, { sameOriginMismatch });
             // Only record asked state if a logout (`removed: true`, non-overwrite) did not clear this login meanwhile.
             if ((this.clearEpochs.get(origin) ?? 0) === clearEpochAtPrompt) {
               this.askedThisLogin.add(origin);
@@ -1537,16 +1560,65 @@ export class BindCoordinator {
     }
   }
 
-  private async askReplaceBinding(existing: ServerCredentials, targetOrigin: string): Promise<boolean> {
+  private async probeServerBindingOwnership(
+    origin: string,
+    sessionValue: string,
+    csrfValue: string,
+    serverId: string,
+  ): Promise<ServerBindingOwnership> {
+    const trimmedId = serverId.trim();
+    if (!trimmedId) return 'unowned';
+
+    const { requestOrigin, headers } = buildAuthenticatedCsrfHeaders(origin, sessionValue, csrfValue);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), OWNERSHIP_PROBE_TIMEOUT_MS);
+    try {
+      const res = await this.fetchImpl(`${requestOrigin}${SERVER_LIST_ROUTE}`, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      if (res.status !== 200) {
+        return 'indeterminate';
+      }
+      const body = (await res.json()) as { servers?: unknown } | null;
+      if (!body || typeof body !== 'object' || !Array.isArray(body.servers)) {
+        return 'indeterminate';
+      }
+      const owned = body.servers.some((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const candidate = entry as { id?: unknown; isOwner?: unknown };
+        return typeof candidate.id === 'string'
+          && candidate.id.trim() === trimmedId
+          && candidate.isOwner !== false;
+      });
+      return owned ? 'owned' : 'unowned';
+    } catch {
+      return 'indeterminate';
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async askReplaceBinding(
+    existing: ServerCredentials,
+    targetOrigin: string,
+    options?: { sameOriginMismatch?: boolean },
+  ): Promise<boolean> {
+    const sameOriginMismatch = options?.sameOriginMismatch === true;
     const { response } = await this.deps.showMessageBox({
       type: 'question',
-      title: tPcApp(this.locale, 'bind.replace.title'),
-      message: tPcApp(this.locale, 'bind.replace.message'),
-      detail: tPcApp(this.locale, 'bind.replace.detail', {
-        serverName: existing.serverName,
-        workerUrl: existing.workerUrl,
-        targetOrigin,
-      }),
+      title: tPcApp(this.locale, sameOriginMismatch ? 'bind.replace.accountMismatch.title' : 'bind.replace.title'),
+      message: tPcApp(this.locale, sameOriginMismatch ? 'bind.replace.accountMismatch.message' : 'bind.replace.message'),
+      detail: tPcApp(
+        this.locale,
+        sameOriginMismatch ? 'bind.replace.accountMismatch.detail' : 'bind.replace.detail',
+        {
+          serverName: existing.serverName,
+          workerUrl: existing.workerUrl,
+          targetOrigin,
+        },
+      ),
       buttons: [
         tPcApp(this.locale, 'bind.replace.keep'),
         tPcApp(this.locale, 'bind.replace.replace'),

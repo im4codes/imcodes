@@ -301,6 +301,11 @@ const EN_MESSAGES = {
   'bind.replace.message': 'This machine is already bound to an IM.codes server.',
   'bind.replace.detail':
     'Currently bound to:\n  {{serverName}} · {{workerUrl}}\n\nSigned in to:\n  {{targetOrigin}}\n\nKeep existing does nothing. Choose Replace to bind this machine to the current server.',
+  'bind.replace.accountMismatch.title': 'Re-bind This Machine to Current Account?',
+  'bind.replace.accountMismatch.message':
+    'This machine is bound to a different account or a removed device on this server.',
+  'bind.replace.accountMismatch.detail':
+    'Local binding:\n  {{serverName}} · {{workerUrl}}\n\nSigned in to:\n  {{targetOrigin}}\n\nKeep existing does nothing. Choose Replace to re-bind this machine to your current account.',
   'bind.replace.keep': 'Keep Existing',
   'bind.replace.replace': 'Replace',
   'bind.success.title': 'IM.codes Machine Bound',
@@ -569,6 +574,10 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.replace.message': '此设备已绑定到一个 IM.codes 服务器。',
     'bind.replace.detail':
       '当前已绑定到：\n  {{serverName}} · {{workerUrl}}\n\n当前登录的服务器：\n  {{targetOrigin}}\n\n选择“保留现有”将不做更改；选择“替换”会将此设备绑定到当前服务器。',
+    'bind.replace.accountMismatch.title': '将此设备重新绑定到当前账号？',
+    'bind.replace.accountMismatch.message': '此设备当前绑定在该服务器的另一个账号下，或原设备已被删除。',
+    'bind.replace.accountMismatch.detail':
+      '本地绑定：\n  {{serverName}} · {{workerUrl}}\n\n当前登录：\n  {{targetOrigin}}\n\n选择“保留现有”将不做更改；选择“替换”会将此设备重新绑定到当前账号。',
     'bind.replace.keep': '保留现有',
     'bind.replace.replace': '替换',
     'bind.success.title': 'IM.codes 本机已绑定',
@@ -827,6 +836,10 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.replace.message': '此裝置已綁定到 IM.codes 伺服器。',
     'bind.replace.detail':
       '目前綁定於：\n  {{serverName}} · {{workerUrl}}\n\n目前登入的伺服器：\n  {{targetOrigin}}\n\n選擇「保留現有」將不作變更；選擇「取代」會將此裝置綁定至目前伺服器。',
+    'bind.replace.accountMismatch.title': '將此裝置重新綁定至目前帳號？',
+    'bind.replace.accountMismatch.message': '此裝置目前綁定於該伺服器的另一個帳號下，或原裝置已被刪除。',
+    'bind.replace.accountMismatch.detail':
+      '本機綁定：\n  {{serverName}} · {{workerUrl}}\n\n目前登入：\n  {{targetOrigin}}\n\n選擇「保留現有」將不作變更；選擇「取代」會將此裝置重新綁定至目前帳號。',
     'bind.replace.keep': '保留現有',
     'bind.replace.replace': '取代',
     'bind.success.title': 'IM.codes 本機已綁定',
@@ -1085,6 +1098,11 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.replace.message': 'Este equipo ya está vinculado a un servidor de IM.codes.',
     'bind.replace.detail':
       'Vinculado actualmente a:\n  {{serverName}} · {{workerUrl}}\n\nSesión iniciada en:\n  {{targetOrigin}}\n\nMantener actual no realiza cambios. Elige Reemplazar para vincular este equipo al servidor actual.',
+    'bind.replace.accountMismatch.title': '¿Volver a vincular este equipo a la cuenta actual?',
+    'bind.replace.accountMismatch.message':
+      'Este equipo está vinculado a otra cuenta o a un dispositivo eliminado en este servidor.',
+    'bind.replace.accountMismatch.detail':
+      'Vinculación local:\n  {{serverName}} · {{workerUrl}}\n\nSesión iniciada en:\n  {{targetOrigin}}\n\nMantener actual no realiza cambios. Elige Reemplazar para volver a vincular este equipo a tu cuenta actual.',
     'bind.replace.keep': 'Mantener actual',
     'bind.replace.replace': 'Reemplazar',
     'bind.success.title': 'Equipo vinculado a IM.codes',
@@ -1347,6 +1365,11 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.replace.message': 'Это устройство уже привязано к серверу IM.codes.',
     'bind.replace.detail':
       'Сейчас привязано к:\n  {{serverName}} · {{workerUrl}}\n\nВыполнен вход в:\n  {{targetOrigin}}\n\n«Оставить текущую» ничего не изменит. Выберите «Заменить», чтобы привязать устройство к текущему серверу.',
+    'bind.replace.accountMismatch.title': 'Перепривязать это устройство к текущему аккаунту?',
+    'bind.replace.accountMismatch.message':
+      'Это устройство привязано к другому аккаунту или удалённому устройству на этом сервере.',
+    'bind.replace.accountMismatch.detail':
+      'Локальная привязка:\n  {{serverName}} · {{workerUrl}}\n\nВыполнен вход в:\n  {{targetOrigin}}\n\n«Оставить текущую» ничего не изменит. Выберите «Заменить», чтобы перепривязать устройство к текущему аккаунту.',
     'bind.replace.keep': 'Оставить текущую',
     'bind.replace.replace': 'Заменить',
     'bind.success.title': 'Устройство привязано к IM.codes',
@@ -1609,6 +1632,11 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.replace.message': 'このマシンはすでに別の IM.codes サーバーにバインドされています。',
     'bind.replace.detail':
       '現在のバインド先:\n  {{serverName}} · {{workerUrl}}\n\nサインイン中のサーバー:\n  {{targetOrigin}}\n\n「既存を維持」では変更されません。「置き換える」を選択すると現在のサーバーにバインドされます。',
+    'bind.replace.accountMismatch.title': 'このマシンを現在のアカウントに再バインドしますか？',
+    'bind.replace.accountMismatch.message':
+      'このマシンはこのサーバー上の別アカウントまたは削除済みデバイスにバインドされています。',
+    'bind.replace.accountMismatch.detail':
+      'ローカルのバインド:\n  {{serverName}} · {{workerUrl}}\n\nサインイン中のサーバー:\n  {{targetOrigin}}\n\n「既存を維持」では変更されません。「置き換える」を選択すると現在のアカウントに再バインドされます。',
     'bind.replace.keep': '既存を維持',
     'bind.replace.replace': '置き換える',
     'bind.success.title': 'IM.codes マシンをバインドしました',
@@ -1871,6 +1899,11 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.replace.message': '이 기기는 이미 다른 IM.codes 서버에 바인딩되어 있습니다.',
     'bind.replace.detail':
       '현재 바인딩 대상:\n  {{serverName}} · {{workerUrl}}\n\n로그인된 서버:\n  {{targetOrigin}}\n\n기존 유지를 선택하면 변경되지 않습니다. 현재 서버에 바인딩하려면 교체를 선택하세요.',
+    'bind.replace.accountMismatch.title': '이 기기를 현재 계정에 다시 바인딩하시겠습니까?',
+    'bind.replace.accountMismatch.message':
+      '이 기기는 이 서버의 다른 계정 또는 삭제된 기기에 바인딩되어 있습니다.',
+    'bind.replace.accountMismatch.detail':
+      '로컬 바인딩:\n  {{serverName}} · {{workerUrl}}\n\n로그인된 서버:\n  {{targetOrigin}}\n\n기존 유지를 선택하면 변경되지 않습니다. 현재 계정에 다시 바인딩하려면 교체를 선택하세요.',
     'bind.replace.keep': '기존 유지',
     'bind.replace.replace': '교체',
     'bind.success.title': 'IM.codes 기기 바인딩 완료',

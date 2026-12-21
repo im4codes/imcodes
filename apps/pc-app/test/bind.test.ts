@@ -1282,7 +1282,12 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     const autoOutcome = await shell.bind.maybeBind('https://deck.example.com');
     expect(autoOutcome.status).toBe('kept_existing');
     expect(prompts).toHaveLength(0);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    // Same-origin auto-bind may run a read-only GET /api/server ownership probe,
+    // and must never call mint/API-key endpoints.
+    for (const [input, init] of fetchSpy.mock.calls) {
+      expect(new URL(String(input)).pathname).toBe('/api/server');
+      expect((init?.method ?? 'GET').toUpperCase()).toBe('GET');
+    }
 
     // Even if server.json has default :443 port and trailing slash variants, same-origin check stays silent.
     writeFileSync(
@@ -1326,7 +1331,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     const manualOutcome = await shell.bind.triggerManualBind();
     expect(manualOutcome.status).toBe('bound');
     expect(prompts).toHaveLength(2);
-    expect(fetchSpy).toHaveBeenCalledTimes(4);
+    const nonProbeCalls = fetchSpy.mock.calls.filter(([input, init]) => (
+      !(new URL(String(input)).pathname === '/api/server' && (init?.method ?? 'GET').toUpperCase() === 'GET')
+    ));
+    expect(nonProbeCalls).toHaveLength(4);
   });
 
   it('preserves Keep Existing across Set-Cookie overwrite renewals and app restarts, and degrades gracefully on bad store', async () => {
@@ -5250,6 +5258,294 @@ setInterval(() => {}, 1000);
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('PC App same-origin binding ownership detection', () => {
+  const origin = 'https://srv.example.com';
+
+  function makeJwt(sub: string): string {
+    const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+    const payload = Buffer.from(JSON.stringify({ sub })).toString('base64url');
+    return `${header}.${payload}.sig`;
+  }
+
+  function writeLocalServerJson(imcodesHome: string, overrides?: Partial<{ serverId: string; workerUrl: string; serverName: string }>) {
+    mkdirSync(imcodesHome, { recursive: true });
+    writeFileSync(
+      path.join(imcodesHome, 'server.json'),
+      JSON.stringify({
+        serverId: 'srv-local-1',
+        token: 'tok-old',
+        workerUrl: origin,
+        serverName: 'My Mac',
+        boundAt: 1000,
+        ...overrides,
+      }),
+      'utf8',
+    );
+  }
+
+  function makeBaseDeps(opts: {
+    imcodesHome: string;
+    keptBindingStorePath?: string;
+    fetch: typeof globalThis.fetch;
+    showMessageBox?: (opts: BindMessageBoxOptions) => Promise<{ response: number }>;
+    runCli?: (command: string, args: string[], options: unknown) => Promise<CliRunResult>;
+  }) {
+    return {
+      platform: 'darwin' as const,
+      imcodesHome: opts.imcodesHome,
+      keptBindingStorePath: opts.keptBindingStorePath,
+      plistPath: path.join(opts.imcodesHome, 'missing.plist'),
+      getCurrentTrustedOrigin: () => origin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      fetch: opts.fetch,
+      showMessageBox: opts.showMessageBox ?? (async () => ({ response: 0 })),
+      showNotification: () => {},
+      runCli: (opts.runCli ?? (async () => ({ status: 0, signal: null, timedOut: false, spawned: true, stdout: '', stderr: '' }))) as any,
+      imcodesBinPath: '/usr/local/bin/imcodes',
+      probeSystemTmux: () => true,
+    };
+  }
+
+  it('silently keeps existing binding when GET /api/server confirms ownership (isOwner !== false)', async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'imcodes-own-ok-'));
+    try {
+      writeLocalServerJson(home);
+      const showMessageBox = vi.fn(async () => ({ response: 1 }));
+      const fetchCalls: string[] = [];
+      const coord = new BindCoordinator(makeBaseDeps({
+        imcodesHome: home,
+        showMessageBox,
+        fetch: (async (input: string | URL | Request) => {
+          fetchCalls.push(String(input));
+          return Response.json({
+            servers: [{ id: 'srv-local-1', name: 'My Mac', isOwner: true }],
+          });
+        }) as typeof globalThis.fetch,
+      }));
+      const cookies = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: makeJwt('user-a'), domain: 'srv.example.com', path: '/', secure: true },
+          { name: COOKIE_CSRF, value: 'csrf-a', domain: 'srv.example.com', path: '/', secure: true },
+        ],
+      });
+      const out = await coord.maybeBind(origin, cookies);
+      expect(out.status).toBe('kept_existing');
+      expect(fetchCalls).toEqual([`${origin}/api/server`]);
+      expect(showMessageBox).not.toHaveBeenCalled();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('prompts with accountMismatch dialog when device is deleted (empty list) or non-owner (isOwner: false), and re-binds on Replace', async () => {
+    for (const [label, servers] of [
+      ['deleted', []],
+      ['shared_non_owner', [{ id: 'srv-local-1', name: 'My Mac', isOwner: false }]],
+    ] as const) {
+      const home = mkdtempSync(path.join(os.tmpdir(), `imcodes-own-${label}-`));
+      try {
+        writeLocalServerJson(home);
+        const prompts: BindMessageBoxOptions[] = [];
+        const runCli = vi.fn(async () => ({ status: 0, signal: null, timedOut: false, spawned: true, stdout: '', stderr: '' }));
+        const coord = new BindCoordinator(makeBaseDeps({
+          imcodesHome: home,
+          showMessageBox: async (msg) => {
+            prompts.push(msg);
+            return { response: 1 };
+          },
+          runCli,
+          fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(String(input));
+            const method = (init?.method ?? 'GET').toUpperCase();
+            if (url.pathname === '/api/server' && method === 'GET') {
+              return Response.json({ servers });
+            }
+            if (url.pathname === SHARED_EPHEMERAL_BIND_TOKEN_ROUTE && method === 'POST') {
+              return Response.json({ token: 'eph-tok-1', id: 'key-1', expiresAt: Date.now() + 300_000 });
+            }
+            throw new Error(`Unexpected ${method} ${url.pathname}`);
+          }) as typeof globalThis.fetch,
+        }));
+        const cookies = createFakeCookies({
+          [origin]: [
+            { name: COOKIE_SESSION, value: makeJwt('user-b'), domain: 'srv.example.com', path: '/', secure: true },
+            { name: COOKIE_CSRF, value: 'csrf-b', domain: 'srv.example.com', path: '/', secure: true },
+          ],
+        });
+        const out = await coord.maybeBind(origin, cookies);
+        expect(out.status, label).toBe('bound');
+        expect(prompts, label).toHaveLength(1);
+        expect(prompts[0]!.title, label).toBe('Re-bind This Machine to Current Account?');
+        expect(prompts[0]!.message, label).toContain('different account or a removed device');
+        expect(prompts[0]!.detail, label).toContain(origin);
+        expect(runCli, label).toHaveBeenCalledTimes(1);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('persists Keep Existing per-account/per-serverId and still prompts a different account after restart', async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'imcodes-own-persist-'));
+    const keptPath = path.join(home, 'kept-bindings.json');
+    try {
+      writeLocalServerJson(home, { serverId: 'srv-old-owner' });
+      const fetchServers = (async () => Response.json({ servers: [] })) as typeof globalThis.fetch;
+      const promptsB: BindMessageBoxOptions[] = [];
+      const coordB = new BindCoordinator(makeBaseDeps({
+        imcodesHome: home,
+        keptBindingStorePath: keptPath,
+        fetch: fetchServers,
+        showMessageBox: async (msg) => {
+          promptsB.push(msg);
+          return { response: 0 };
+        },
+      }));
+      const cookiesB = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: makeJwt('user-b'), domain: 'srv.example.com', path: '/', secure: true },
+          { name: COOKIE_CSRF, value: 'csrf-b', domain: 'srv.example.com', path: '/', secure: true },
+        ],
+      });
+      expect((await coordB.maybeBind(origin, cookiesB)).status).toBe('kept_existing');
+      expect(promptsB).toHaveLength(1);
+
+      // Restart with same User B -> suppressed by persisted kept binding.
+      const promptsB2: BindMessageBoxOptions[] = [];
+      const coordB2 = new BindCoordinator(makeBaseDeps({
+        imcodesHome: home,
+        keptBindingStorePath: keptPath,
+        fetch: fetchServers,
+        showMessageBox: async (msg) => {
+          promptsB2.push(msg);
+          return { response: 0 };
+        },
+      }));
+      expect((await coordB2.maybeBind(origin, cookiesB)).status).toBe('already_asked');
+      expect(promptsB2).toHaveLength(0);
+
+      // Restart with different User C -> MUST still prompt User C.
+      const promptsC: BindMessageBoxOptions[] = [];
+      const coordC = new BindCoordinator(makeBaseDeps({
+        imcodesHome: home,
+        keptBindingStorePath: keptPath,
+        fetch: fetchServers,
+        showMessageBox: async (msg) => {
+          promptsC.push(msg);
+          return { response: 0 };
+        },
+      }));
+      const cookiesC = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: makeJwt('user-c'), domain: 'srv.example.com', path: '/', secure: true },
+          { name: COOKIE_CSRF, value: 'csrf-c', domain: 'srv.example.com', path: '/', secure: true },
+        ],
+      });
+      expect((await coordC.maybeBind(origin, cookiesC)).status).toBe('kept_existing');
+      expect(promptsC).toHaveLength(1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('fails safe to kept_existing on indeterminate /api/server responses (network error, 500, 404, 401, malformed JSON)', async () => {
+    const cases: Array<[string, () => Promise<Response>]> = [
+      ['network_error', async () => { throw new Error('ECONNREFUSED'); }],
+      ['http_500', async () => new Response('boom', { status: 500 })],
+      ['http_404', async () => new Response('not found', { status: 404 })],
+      ['http_401', async () => new Response('unauthorized', { status: 401 })],
+      ['malformed_json', async () => new Response('not-json', { status: 200, headers: { 'content-type': 'application/json' } })],
+      ['missing_servers_array', async () => Response.json({ ok: true })],
+    ];
+    for (const [label, respond] of cases) {
+      const home = mkdtempSync(path.join(os.tmpdir(), `imcodes-own-indet-${label}-`));
+      try {
+        writeLocalServerJson(home);
+        const showMessageBox = vi.fn(async () => ({ response: 1 }));
+        const coord = new BindCoordinator(makeBaseDeps({
+          imcodesHome: home,
+          showMessageBox,
+          fetch: respond as unknown as typeof globalThis.fetch,
+        }));
+        const cookies = createFakeCookies({
+          [origin]: [
+            { name: COOKIE_SESSION, value: makeJwt('user-a'), domain: 'srv.example.com', path: '/', secure: true },
+            { name: COOKIE_CSRF, value: 'csrf-a', domain: 'srv.example.com', path: '/', secure: true },
+          ],
+        });
+        expect((await coord.maybeBind(origin, cookies)).status, label).toBe('kept_existing');
+        expect(showMessageBox, label).not.toHaveBeenCalled();
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('treats missing/empty serverId in local server.json as unowned and prompts without calling /api/server', async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'imcodes-own-missing-id-'));
+    try {
+      writeLocalServerJson(home, { serverId: '   ' });
+      const fetchSpy = vi.fn(async () => Response.json({ servers: [] }));
+      const showMessageBox = vi.fn(async () => ({ response: 0 }));
+      const coord = new BindCoordinator(makeBaseDeps({
+        imcodesHome: home,
+        showMessageBox,
+        fetch: fetchSpy as unknown as typeof globalThis.fetch,
+      }));
+      const cookies = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: makeJwt('user-a'), domain: 'srv.example.com', path: '/', secure: true },
+          { name: COOKIE_CSRF, value: 'csrf-a', domain: 'srv.example.com', path: '/', secure: true },
+        ],
+      });
+      expect((await coord.maybeBind(origin, cookies)).status).toBe('kept_existing');
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(showMessageBox).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts cleanly with zero stale dialog when user logs out or switches origin during in-flight ownership probe', async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'imcodes-own-race-'));
+    try {
+      writeLocalServerJson(home);
+      let resolveProbe!: (r: Response) => void;
+      let markEntered!: () => void;
+      const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+      const showMessageBox = vi.fn(async () => ({ response: 1 }));
+      let currentOrigin = origin;
+      const coord = new BindCoordinator({
+        ...makeBaseDeps({
+          imcodesHome: home,
+          showMessageBox,
+          fetch: (() => {
+            markEntered();
+            return new Promise<Response>((resolve) => { resolveProbe = resolve; });
+          }) as typeof globalThis.fetch,
+        }),
+        getCurrentTrustedOrigin: () => currentOrigin,
+      });
+      const cookies = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: makeJwt('user-b'), domain: 'srv.example.com', path: '/', secure: true },
+          { name: COOKIE_CSRF, value: 'csrf-b', domain: 'srv.example.com', path: '/', secure: true },
+        ],
+      });
+      const pending = coord.maybeBind(origin, cookies);
+      await entered;
+      currentOrigin = 'https://other.example.com';
+      coord.clearAskedState(origin);
+      resolveProbe(Response.json({ servers: [] }));
+      const out = await pending;
+      expect(out.status).toBe('failed');
+      expect(showMessageBox).not.toHaveBeenCalled();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });
