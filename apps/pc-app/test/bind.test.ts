@@ -5674,7 +5674,14 @@ describe('PC App same-origin binding ownership detection', () => {
 
       // Resolve B's empty list BEFORE verification completes -> must wait for verify, never show B's dialog.
       resolveBProbe(Response.json({ servers: [] }));
-      releaseVerify();
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(prompts).toHaveLength(0);
+        expect(coord.isInFlight(origin)).toBe(true);
+        expect(fetchCount).toBe(1);
+      } finally {
+        releaseVerify();
+      }
       expect((await pendingB).status).toBe('failed');
       await cProbeDone;
       await vi.waitFor(() => expect(coord.isInFlight(origin)).toBe(false));
