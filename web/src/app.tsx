@@ -749,7 +749,7 @@ import {
   findFirstNonQueuedLiveActivityItem,
   mergeCrossServerActiveBrains,
   normalizeLiveActivityCount,
-  shouldSuppressLiveActivityCompletionAlert,
+  shouldSuppressLiveActivityCompletionForPreferences,
   type LiveActivitySwitchTrackerSnapshot,
 } from '@shared/live-activity.js';
 import {
@@ -23040,10 +23040,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       waitingCount,
       activeItems,
     };
-    const suppressCompletionAlert = shouldSuppressLiveActivityCompletionAlert(
-      lastNativeProLiveActivityStateRef.current,
-      nextTrackerState,
-    );
+    const suppressCompletionAlert = shouldSuppressLiveActivityCompletionForPreferences({
+      prev: lastNativeProLiveActivityStateRef.current,
+      next: nextTrackerState,
+      allowedNotificationTypes: pushPreferences,
+    });
     const waitingAttentionKey = JSON.stringify([
       waitingCount,
       urgentPrompt ?? '',
@@ -23058,7 +23059,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           stage: item.stage ?? '',
         })),
     ]);
-    const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, completedCount ?? null, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', focusedServerId ?? '', focusedSessionName ?? '', activeItems]);
+    const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, completedCount ?? null, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', focusedServerId ?? '', focusedSessionName ?? '', suppressCompletionAlert, activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) {
       cancelPendingNativeProLiveActivity();
       // Sync the confirmed hydrated server scope even when the deduplicated

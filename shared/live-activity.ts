@@ -14,10 +14,13 @@ import {
   LIVE_ACTIVITY_STAGE_BLOCKED,
   LIVE_ACTIVITY_STAGE_WAITING,
   LIVE_ACTIVITY_STAGE_QUEUED,
+  PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+  PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
   VALID_LIVE_ACTIVITY_STAGES,
   type LiveActivityStage,
   type LiveActivityItem,
   type LiveActivityContentState,
+  type PushNotificationType,
 } from './push-notifications.js';
 import { isWorkingSessionState } from './session-activity-types.js';
 
@@ -1191,7 +1194,14 @@ export interface LiveActivitySwitchTrackerSnapshot {
   serverId: string | null;
   runningCount: number;
   waitingCount: number;
-  activeItems: ReadonlyArray<Pick<LiveActivityItem, 'serverId'>>;
+  activeItems: ReadonlyArray<Pick<LiveActivityItem, 'serverId' | 'taskId' | 'stage'>>;
+}
+
+export interface LiveActivityCompletionPreferenceParams {
+  prev: LiveActivitySwitchTrackerSnapshot | null | undefined;
+  next: LiveActivitySwitchTrackerSnapshot;
+  allowedNotificationTypes: readonly string[];
+  pushEventType?: PushNotificationType | string | null;
 }
 
 /**
@@ -1270,7 +1280,10 @@ export function shouldSuppressLiveActivityCompletionAlert(
   const nextServerId = next.serverId?.trim() || null;
   if (!prevServerId || prevServerId === nextServerId) return false;
 
-  const nextIsIdle = next.runningCount <= 0 && next.waitingCount <= 0 && next.activeItems.length === 0;
+  const nextIsIdle =
+    next.runningCount <= 0
+    && next.waitingCount <= 0
+    && next.activeItems.every((item) => item.stage === LIVE_ACTIVITY_STAGE_QUEUED);
   if (!nextIsIdle) return false;
 
   const prevHasActive = prev.runningCount > 0 || prev.waitingCount > 0 || prev.activeItems.length > 0;
@@ -1280,6 +1293,41 @@ export function shouldSuppressLiveActivityCompletionAlert(
     return prev.activeItems.some((item) => (item.serverId?.trim() || prevServerId) === prevServerId);
   }
   return true;
+}
+
+/**
+ * Determine whether a Live Activity `.completed` alert banner/sound should be suppressed
+ * based on server-switch context and the user's push notification preferences.
+ * Never suppresses waiting/blocked/permission/remote_desktop alerts.
+ */
+export function shouldSuppressLiveActivityCompletionForPreferences(
+  params: LiveActivityCompletionPreferenceParams,
+): boolean {
+  const { prev, next, allowedNotificationTypes, pushEventType } = params;
+  if (shouldSuppressLiveActivityCompletionAlert(prev, next)) {
+    return true;
+  }
+  const allowSessionIdle = allowedNotificationTypes.includes(PUSH_NOTIFICATION_TYPE_TASK_COMPLETE);
+  const allowTaskPairDone = allowedNotificationTypes.includes(PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE);
+  if (!allowSessionIdle && !allowTaskPairDone) {
+    return true;
+  }
+  if (!allowSessionIdle && allowTaskPairDone) {
+    if (pushEventType === PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE) {
+      return false;
+    }
+    if (pushEventType === PUSH_NOTIFICATION_TYPE_TASK_COMPLETE) {
+      return true;
+    }
+    const hasActiveTaskPair = (prev?.activeItems ?? []).some(
+      (item) =>
+        item.stage !== LIVE_ACTIVITY_STAGE_QUEUED
+        && typeof item.taskId === 'string'
+        && item.taskId.trim().length > 0,
+    );
+    return !hasActiveTaskPair;
+  }
+  return false;
 }
 
 /**

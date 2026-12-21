@@ -8,10 +8,12 @@ import {
   normalizeLiveActivityCount,
   sanitizeLiveActivityItem,
   shouldSuppressLiveActivityCompletionAlert,
+  shouldSuppressLiveActivityCompletionForPreferences,
   type LiveActivityActiveBrainLike,
   type LiveActivityActiveMainSessionLike,
   type LiveActivityActiveSubSessionLike,
   type LiveActivityActiveTaskLike,
+  type LiveActivityCompletionPreferenceParams,
   type LiveActivityContentState,
   type LiveActivityItem,
   type LiveActivityPendingQuestionLike,
@@ -80,6 +82,8 @@ export const buildNativeProActiveItems = buildLiveActivityActiveItems;
 export {
   mergeCrossServerActiveBrains,
   shouldSuppressLiveActivityCompletionAlert,
+  shouldSuppressLiveActivityCompletionForPreferences,
+  type LiveActivityCompletionPreferenceParams,
   type LiveActivitySwitchTrackerSnapshot,
 };
 

@@ -1878,6 +1878,7 @@ function sanitizeLiveActivityContentState(state: LiveActivityContentState): Live
     ...(locale ? { locale } : {}),
     ...(featuredIndex !== undefined ? { featuredIndex } : {}),
     ...(activeItems ? { activeItems } : {}),
+    ...(state.suppressCompletionAlert === true ? { suppressCompletionAlert: true } : {}),
     updatedAt,
   };
 }
@@ -2084,6 +2085,7 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
     waitingCount: workingState.waitingCount,
     ...(workingState.totalCount !== undefined ? { totalCount: workingState.totalCount } : {}),
     ...(workingState.completedCount !== undefined ? { completedCount: workingState.completedCount } : {}),
+    ...(workingState.suppressCompletionAlert === true ? { suppressCompletionAlert: true } : {}),
     updatedAt: workingState.updatedAt,
   };
   const minimalWithAlert = assemble(minimalState, workingAlert, true);

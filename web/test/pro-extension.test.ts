@@ -3545,4 +3545,112 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(internalOnly.urgentPrompt).toBeUndefined();
     expect(internalOnly.attentionItem).toBeUndefined();
   });
+
+  it('suppresses Live Activity completion banners per push preferences and queued-only server switches', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const {
+      shouldSuppressLiveActivityCompletionAlert,
+      shouldSuppressLiveActivityCompletionForPreferences,
+    } = await import('../src/pro-extension.js');
+    const {
+      DEFAULT_PUSH_NOTIFICATION_TYPES,
+      LIVE_ACTIVITY_STAGE_QUEUED,
+      LIVE_ACTIVITY_STAGE_WORKING,
+      PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+    } = await import('../../shared/push-notifications.js');
+
+    // 1. Server-switch helper treats next.activeItems containing only queued items as idle
+    expect(shouldSuppressLiveActivityCompletionAlert(
+      { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+      { serverId: 'srv-b', runningCount: 0, waitingCount: 0, activeItems: [{ serverId: 'srv-b', stage: LIVE_ACTIVITY_STAGE_QUEUED }] },
+    )).toBe(true);
+    expect(shouldSuppressLiveActivityCompletionAlert(
+      { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+      { serverId: 'srv-b', runningCount: 0, waitingCount: 0, activeItems: [{ serverId: 'srv-b', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+    )).toBe(false);
+
+    // 2. Default quiet preferences suppress completion unconditionally (incl. prev === null, session idle, task pair, queued)
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: null,
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: DEFAULT_PUSH_NOTIFICATION_TYPES,
+    })).toBe(true);
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: DEFAULT_PUSH_NOTIFICATION_TYPES,
+    })).toBe(true);
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a', taskId: 'tsk_1', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [{ serverId: 'srv-a', stage: LIVE_ACTIVITY_STAGE_QUEUED }] },
+      allowedNotificationTypes: DEFAULT_PUSH_NOTIFICATION_TYPES,
+    })).toBe(true);
+
+    // 3. Only task_pair_done enabled: session idle still suppressed, active task pair allowed
+    const taskPairOnly = [PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE];
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: null,
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: taskPairOnly,
+    })).toBe(true);
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: taskPairOnly,
+    })).toBe(true);
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [{ serverId: 'srv-a', taskId: 'tsk_1', stage: LIVE_ACTIVITY_STAGE_QUEUED }] },
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: taskPairOnly,
+    })).toBe(true);
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a', taskId: '   ', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: taskPairOnly,
+    })).toBe(true);
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a', taskId: 'tsk_1', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: taskPairOnly,
+    })).toBe(false);
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: null,
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: taskPairOnly,
+      pushEventType: PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+    })).toBe(false);
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: null,
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: taskPairOnly,
+      pushEventType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+    })).toBe(true);
+    // Server switch remains suppressed even when task_pair_done is enabled
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a', taskId: 'tsk_1', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+      next: { serverId: 'srv-b', runningCount: 0, waitingCount: 0, activeItems: [{ serverId: 'srv-b', stage: LIVE_ACTIVITY_STAGE_QUEUED }] },
+      allowedNotificationTypes: taskPairOnly,
+    })).toBe(true);
+
+    // 4. Explicit task_complete opt-in allows same-server completion, still suppresses server switch
+    const sessionCompleteAllowed = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_COMPLETE];
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+      next: { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: sessionCompleteAllowed,
+    })).toBe(false);
+    expect(shouldSuppressLiveActivityCompletionForPreferences({
+      prev: { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a', stage: LIVE_ACTIVITY_STAGE_WORKING }] },
+      next: { serverId: 'srv-b', runningCount: 0, waitingCount: 0, activeItems: [] },
+      allowedNotificationTypes: sessionCompleteAllowed,
+    })).toBe(true);
+
+    // 5. web/src/app.tsx wires shouldSuppressLiveActivityCompletionForPreferences and includes suppressCompletionAlert in snapshotKey
+    const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'src', 'app.tsx'), 'utf8');
+    expect(appSrc).toContain('shouldSuppressLiveActivityCompletionForPreferences({');
+    expect(appSrc).toContain('allowedNotificationTypes: pushPreferences');
+    expect(appSrc).toMatch(/snapshotKey\s*=\s*JSON\.stringify\([\s\S]*?suppressCompletionAlert[\s\S]*?activeItems\]\)/);
+  });
 });

@@ -5,6 +5,7 @@ import {
   MAX_LIVE_ACTIVITY_LABEL_LENGTH,
   MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH,
   normalizeLiveActivityCount,
+  shouldSuppressLiveActivityCompletionForPreferences,
   type LiveActivityActiveMainSessionLike,
   type LiveActivityActiveSubSessionLike,
   type LiveActivityActiveTaskLike,
@@ -30,6 +31,7 @@ import {
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   resolveEffectivePushEnabledServerIds,
+  resolveEffectiveUserPushTypes,
   shouldBypassServerPushMute,
   type LiveActivityApnsPayload,
   type LiveActivityTokenKind,
@@ -892,6 +894,22 @@ async function buildContentStateForUser(
     ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(projection.urgentPrompt))
     : cleanUrgentPrompt(projection.urgentPrompt);
 
+  const effectivePushTypes = resolveEffectiveUserPushTypes(
+    userNotificationTypes,
+    tokenNotificationTypeLists[0],
+  );
+  const suppressCompletionAlert = shouldSuppressLiveActivityCompletionForPreferences({
+    prev: null,
+    next: {
+      serverId: null,
+      runningCount,
+      waitingCount,
+      activeItems: projection.activeItems,
+    },
+    allowedNotificationTypes: effectivePushTypes,
+    pushEventType: pushEvent?.type,
+  });
+
   return {
     contentState: {
       runningCount,
@@ -901,6 +919,7 @@ async function buildContentStateForUser(
       ...(activeLabel ? { activeLabel } : {}),
       ...(urgentPrompt ? { urgentPrompt } : {}),
       ...(locale ? { locale } : {}),
+      ...(suppressCompletionAlert ? { suppressCompletionAlert: true } : {}),
       activeItems: projection.activeItems,
       updatedAt: nowMs,
     },

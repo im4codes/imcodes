@@ -1736,8 +1736,14 @@ describe('Live Activity remote push & registration', () => {
         data: { serverId: 'srv-1', session: 'deck_sub_worker1' },
       },
     });
-    expect(subOptInRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'unchanged' });
-    expect(calls).toHaveLength(1);
+    expect(subOptInRes).toEqual({ dispatched: 1, alertDelivered: false });
+    expect(calls).toHaveLength(2);
+    const optInAps = calls[1]!.body.aps as Record<string, unknown>;
+    expect(optInAps.event).toBe('update');
+    expect(optInAps.alert).toBeUndefined();
+    expect(calls[1]!.headers['apns-priority']).toBe('5');
+    expect((optInAps['content-state'] as Record<string, unknown>).suppressCompletionAlert).toBeUndefined();
+    expect((silentAps['content-state'] as Record<string, unknown>).suppressCompletionAlert).toBe(true);
   });
 
   it('suppresses state-only/debounce push-to-start for muted deck_sub_* across default/null prefs, handles mixed snapshots beyond truncated activeItems, keeps update tokens silent, and skips auto-created pair/clone waits', async () => {
@@ -8488,5 +8494,186 @@ describe('Live Activity remote push & registration', () => {
     });
     expect(ptsOnlyAudit).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'push_to_start_disabled' });
     expect(sentPayloads.length).toBe(scenarios.length);
+  });
+
+  it('preserves suppressCompletionAlert across sanitization/4KB truncation and sets it per effective push preferences', async () => {
+    // 1. buildLiveActivityApnsPayload preserves true and omits false/undefined
+    const withSuppress = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': {
+          runningCount: 0,
+          waitingCount: 0,
+          suppressCompletionAlert: true,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(withSuppress.aps['content-state'].suppressCompletionAlert).toBe(true);
+
+    const withFalse = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': {
+          runningCount: 0,
+          waitingCount: 0,
+          suppressCompletionAlert: false,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect('suppressCompletionAlert' in withFalse.aps['content-state']).toBe(false);
+
+    // 2. Oversized 4KB payload truncation (incl. Step 6 minimalState) preserves suppressCompletionAlert: true
+    const extremePayload = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'start',
+        'attributes-type': LIVE_ACTIVITY_ATTRIBUTES_TYPE,
+        attributes: { blob: 'a'.repeat(3750) },
+        alert: { title: 'Very long title '.repeat(20), body: 'Very long body '.repeat(20) },
+        'content-state': {
+          runningCount: 1,
+          waitingCount: 1,
+          totalCount: 2,
+          completedCount: 5,
+          activeLabel: 'L'.repeat(200),
+          urgentPrompt: 'P'.repeat(200),
+          suppressCompletionAlert: true,
+          activeItems: [
+            { label: 'Item 1', state: 'waiting', stage: 'waiting', detail: 'D'.repeat(500), serverName: 'ServerLongName' },
+          ],
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(extremePayload), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    expect(extremePayload.aps['content-state'].suppressCompletionAlert).toBe(true);
+
+    // 3. dispatchLiveActivityForUser sets suppressCompletionAlert based on effective push preferences
+    //    without suppressing high-priority waiting_input alerts
+    const sentPayloads: LiveActivityApnsPayload[] = [];
+    const transport = {
+      sendApnsLiveActivity: async (_tok: string, _bundle: string, payload: LiveActivityApnsPayload) => {
+        sentPayloads.push(payload);
+      },
+      relayLiveActivityPush: async (_url: string, _tok: string, _bundle: string, payload: LiveActivityApnsPayload) => {
+        sentPayloads.push(payload);
+      },
+    };
+    const env = {
+      APNS_KEY: 'test-key',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_BUNDLE_ID: 'com.im.codes',
+    } as unknown as Env;
+    const idleSnapshot = { servers: [{ id: 'srv-1', name: 'mini' }], tasks: [], brains: [], stats: { h24: { completedCount: 1 } } };
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-1', name: 'mini', status: 'online' }, role: 'owner', allowedSessionNames: null }],
+      lookupFailed: false,
+    });
+
+    const cases: Array<{
+      id: string;
+      userTypes: string[] | null;
+      tokenTypes: string[];
+      pushEventType?: typeof PUSH_NOTIFICATION_TYPE_TASK_COMPLETE | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE | typeof PUSH_NOTIFICATION_TYPE_WAITING_INPUT;
+      expectSuppressed: boolean;
+      expectWaiting?: number;
+    }> = [
+      {
+        id: 'u-quiet-default',
+        userTypes: [...DEFAULT_PUSH_NOTIFICATION_TYPES],
+        tokenTypes: [...DEFAULT_PUSH_NOTIFICATION_TYPES],
+        expectSuppressed: true,
+      },
+      {
+        id: 'u-legacy-default-fallback',
+        userTypes: null,
+        tokenTypes: [...LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES],
+        expectSuppressed: true,
+      },
+      {
+        id: 'u-waiting-input-still-delivered',
+        userTypes: [...DEFAULT_PUSH_NOTIFICATION_TYPES],
+        tokenTypes: [...DEFAULT_PUSH_NOTIFICATION_TYPES],
+        pushEventType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        expectSuppressed: true,
+        expectWaiting: 1,
+      },
+      {
+        id: 'u-pair-only-session-idle-suppressed',
+        userTypes: [PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE],
+        tokenTypes: [PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE],
+        pushEventType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        expectSuppressed: true,
+      },
+      {
+        id: 'u-pair-only-pair-done-allowed',
+        userTypes: [PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE],
+        tokenTypes: [PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE],
+        pushEventType: PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+        expectSuppressed: false,
+      },
+      {
+        id: 'u-task-complete-opt-in',
+        userTypes: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_COMPLETE],
+        tokenTypes: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_COMPLETE],
+        pushEventType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        expectSuppressed: false,
+      },
+    ];
+
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{ serverId: 'srv-1', mainSessions: [], subSessions: [], pendingQuestions: [] }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const tc = cases[i]!;
+      listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(idleSnapshot);
+      mockDb.query.mockResolvedValueOnce([
+        {
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: tc.userTypes,
+          push_token_notification_type_lists: [tc.tokenTypes],
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'zh-CN',
+        },
+      ]);
+      const res = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+        userId: tc.id,
+        nowMs: 1_700_100_000_000 + i * 10_000,
+        transport,
+        ...(tc.pushEventType
+          ? {
+              pushEvent: {
+                userId: tc.id,
+                serverId: 'srv-1',
+                type: tc.pushEventType,
+                title: 'Test',
+                body: 'Prompt body',
+                data: { session: 'deck_mini_cd' },
+              },
+            }
+          : {}),
+      });
+      expect(res.dispatched).toBe(1);
+      const state = sentPayloads[sentPayloads.length - 1]!.aps['content-state'];
+      if (tc.expectSuppressed) {
+        expect(state.suppressCompletionAlert).toBe(true);
+      } else {
+        expect('suppressCompletionAlert' in state).toBe(false);
+      }
+      if (tc.expectWaiting !== undefined) {
+        expect(state.waitingCount).toBe(tc.expectWaiting);
+        expect(state.urgentPrompt).toBe('Prompt body');
+      }
+    }
   });
 });
