@@ -211,6 +211,7 @@ describe('a queued pair starts only through admission', () => {
   it('CAUSAL: while workspace preparation is suspended the pair stays queued with zero dispatch, and cancelling registers and sweeps the created worktree', async () => {
     await queuedBehindCapacity();
     const realPrepare = taskPairService.prepareWorkspace.bind(taskPairService);
+    let prepareResult: Awaited<ReturnType<typeof realPrepare>> | undefined;
     let preparedPath = '';
     let releasePrep!: () => void;
     let enteredPrep!: () => void;
@@ -219,6 +220,7 @@ describe('a queued pair starts only through admission', () => {
     const spy = vi.spyOn(taskPairService, 'prepareWorkspace').mockImplementation(async (project, taskId, overrides) => {
       if (taskId === 'D2') {
         const result = await realPrepare(project, taskId, overrides);
+        prepareResult = result;
         if (result.ok && result.workspace) preparedPath = result.workspace.path;
         enteredPrep();
         await gate;
@@ -229,6 +231,7 @@ describe('a queued pair starts only through admission', () => {
     try {
       marker(BRAIN, '<!-- IMCODES_TASK DONE D1 force=true -->');
       await entered;
+      expect(prepareResult).toMatchObject({ ok: true });
       expect(preparedPath).toBeTruthy();
       expect(existsSync(preparedPath)).toBe(true);
       expect(pair('D2').status).toBe('queued');
@@ -255,6 +258,7 @@ describe('a queued pair starts only through admission', () => {
   it('CAUSAL: pausing/changing revision while workspace preparation is suspended adopts the worktree as active and reuses it on resume', async () => {
     await queuedBehindCapacity();
     const realPrepare = taskPairService.prepareWorkspace.bind(taskPairService);
+    let prepareResult: Awaited<ReturnType<typeof realPrepare>> | undefined;
     let preparedPath = '';
     let prepareCalls = 0;
     let releasePrep!: () => void;
@@ -265,6 +269,7 @@ describe('a queued pair starts only through admission', () => {
       if (taskId === 'D2') {
         prepareCalls += 1;
         const result = await realPrepare(project, taskId, overrides);
+        prepareResult = result;
         if (result.ok && result.workspace) preparedPath = result.workspace.path;
         enteredPrep();
         await gate;
@@ -275,6 +280,7 @@ describe('a queued pair starts only through admission', () => {
     try {
       marker(BRAIN, '<!-- IMCODES_TASK DONE D1 force=true -->');
       await entered;
+      expect(prepareResult).toMatchObject({ ok: true });
       expect(preparedPath).toBeTruthy();
 
       // Bump revision by pausing D2 while prepareWorkspace is suspended.

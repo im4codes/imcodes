@@ -143,6 +143,7 @@ function compileSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): Compi
       target: ts.ScriptTarget.ES2022,
       rootDir: sharedDir,
       outDir: tempDir,
+      resolveJsonModule: true,
       declaration: true,
       esModuleInterop: true,
       skipLibCheck: true,
@@ -152,6 +153,16 @@ function compileSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): Compi
     const compiledDts = path.join(tempDir, `${baseName}.d.ts`);
     if (emitResult.emitSkipped || !existsSync(compiledEntry) || !existsSync(compiledDts)) {
       throw new Error(`Failed to compile ${sourcePath}`);
+    }
+    for (const sourceFile of program.getSourceFiles()) {
+      if (!sourceFile.fileName.endsWith('.json')) continue;
+      const rel = path.relative(sharedDir, sourceFile.fileName);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      const destPath = path.join(tempDir, rel);
+      if (!existsSync(destPath)) {
+        mkdirSync(path.dirname(destPath), { recursive: true });
+        writeFileSync(destPath, readFileSync(sourceFile.fileName));
+      }
     }
     writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ type: 'commonjs' }), 'utf8');
     const loaded = createRequire(path.join(tempDir, 'package.json'))(`./${path.basename(compiledEntry)}`) as RawSharedPcAppUpdaterPayload;

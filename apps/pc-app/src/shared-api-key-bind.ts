@@ -93,6 +93,7 @@ export function loadSharedApiKeyBindFromSharedTs(sharedSourcePath?: string): Sha
       target: ts.ScriptTarget.ES2022,
       rootDir: sharedDir,
       outDir: tempDir,
+      resolveJsonModule: true,
       esModuleInterop: true,
       skipLibCheck: true,
     });
@@ -100,6 +101,16 @@ export function loadSharedApiKeyBindFromSharedTs(sharedSourcePath?: string): Sha
     const compiledEntry = path.join(tempDir, `${path.basename(sourcePath, '.ts')}.js`);
     if (emitResult.emitSkipped || !existsSync(compiledEntry)) {
       throw new Error(`Failed to compile ${sourcePath}`);
+    }
+    for (const sourceFile of program.getSourceFiles()) {
+      if (!sourceFile.fileName.endsWith('.json')) continue;
+      const rel = path.relative(sharedDir, sourceFile.fileName);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      const destPath = path.join(tempDir, rel);
+      if (!existsSync(destPath)) {
+        mkdirSync(path.dirname(destPath), { recursive: true });
+        writeFileSync(destPath, readFileSync(sourceFile.fileName));
+      }
     }
     const tempPkgPath = path.join(tempDir, 'package.json');
     writeFileSync(tempPkgPath, JSON.stringify({ type: 'commonjs' }), 'utf8');

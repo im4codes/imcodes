@@ -41,6 +41,7 @@ import {
   getApiKeyScopeBindOnly,
   getEphemeralBindTokenRoute,
   getUserApiKeysRoute,
+  loadSharedApiKeyBindFromSharedTs,
   resetSharedApiKeyBindCacheForTests,
 } from '../src/shared-api-key-bind.js';
 import {
@@ -5210,6 +5211,45 @@ setInterval(() => {}, 1000);
         { method: 'GET', url: SHARED_USER_API_KEYS_ROUTE },
         { method: 'GET', url: `${SHARED_USER_API_KEYS_ROUTE}/k-shared-retry/bind-credential` },
       ]);
+    }
+  });
+
+  it('loads shared/api-key-bind.ts cleanly when it transitively imports a JSON module', () => {
+    const resolved = loadSharedApiKeyBindFromSharedTs();
+    expect(resolved).toEqual({
+      API_KEY_SCOPE_BIND_ONLY: SHARED_API_KEY_SCOPE_BIND_ONLY,
+      EPHEMERAL_BIND_TOKEN_ROUTE: SHARED_EPHEMERAL_BIND_TOKEN_ROUTE,
+      USER_API_KEYS_ROUTE: SHARED_USER_API_KEYS_ROUTE,
+    });
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-app-json-import-'));
+    try {
+      const jsonPath = path.join(dir, 'endpoints.json');
+      const helperPath = path.join(dir, 'helper.ts');
+      const entryPath = path.join(dir, 'api-key-bind.ts');
+      writeFileSync(jsonPath, JSON.stringify({ scope: 'bind_only_test' }), 'utf8');
+      writeFileSync(
+        helperPath,
+        "import data from './endpoints.json' with { type: 'json' };\nexport const SCOPE = data.scope;\n",
+        'utf8',
+      );
+      writeFileSync(
+        entryPath,
+        [
+          "import { SCOPE } from './helper.js';",
+          'export const API_KEY_SCOPE_BIND_ONLY = SCOPE;',
+          "export const EPHEMERAL_BIND_TOKEN_ROUTE = '/api/bind-token';",
+          "export const USER_API_KEYS_ROUTE = '/api/user/api-keys';",
+        ].join('\n'),
+        'utf8',
+      );
+      expect(loadSharedApiKeyBindFromSharedTs(entryPath)).toEqual({
+        API_KEY_SCOPE_BIND_ONLY: 'bind_only_test',
+        EPHEMERAL_BIND_TOKEN_ROUTE: '/api/bind-token',
+        USER_API_KEYS_ROUTE: '/api/user/api-keys',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
