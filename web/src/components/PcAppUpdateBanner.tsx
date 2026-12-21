@@ -76,6 +76,17 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
 
   const liveStatus = updater && status && status.enabled && status.state !== PC_APP_AUTO_UPDATE_STATE.UNAVAILABLE ? status : null;
 
+  const handleRestartAndInstall = () => {
+    if (!updater || restarting) return;
+    setDismissedErrorText(null);
+    setRestarting(true);
+    void Promise.resolve(updater.quitAndInstall?.()).then((startedInstall) => {
+      if (startedInstall === false) setRestarting(false);
+    }).catch(() => {
+      setRestarting(false);
+    });
+  };
+
   if (liveStatus) {
     if (liveStatus.state === PC_APP_AUTO_UPDATE_STATE.INSTALLING) {
       const version = liveStatus.downloadedVersion ?? liveStatus.availableVersion ?? 'latest';
@@ -131,15 +142,7 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
               class="btn btn-primary pc-app-update-primary"
               data-testid="pc-app-update-restart"
               disabled={restarting}
-              onClick={() => {
-                if (restarting) return;
-                setRestarting(true);
-                void Promise.resolve(updater.quitAndInstall?.()).then((startedInstall) => {
-                  if (startedInstall === false) setRestarting(false);
-                }).catch(() => {
-                  setRestarting(false);
-                });
-              }}
+              onClick={handleRestartAndInstall}
             >
               {restarting ? t('pc_app_update.restarting') : t('pc_app_update.restart_and_update')}
             </button>
@@ -218,6 +221,7 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
     if (liveStatus.state === PC_APP_AUTO_UPDATE_STATE.ERROR) {
       const errorText = liveStatus.error?.trim() || 'unknown';
       if (dismissedErrorText === errorText) return null;
+      const canRetryInstall = Boolean(liveStatus.downloadedVersion && canRestartAndInstall);
       return (
         <aside
           class="pc-app-update-banner is-error"
@@ -230,7 +234,17 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
             <div class="pc-app-update-body">{t('pc_app_update.error_body', { error: errorText })}</div>
           </div>
           <div class="pc-app-update-actions">
-            {canRetryCheck && (
+            {canRetryInstall ? (
+              <button
+                type="button"
+                class="btn btn-primary pc-app-update-primary"
+                data-testid="pc-app-update-restart"
+                disabled={restarting}
+                onClick={handleRestartAndInstall}
+              >
+                {restarting ? t('pc_app_update.restarting') : t('pc_app_update.restart_and_update')}
+              </button>
+            ) : canRetryCheck ? (
               <button
                 type="button"
                 class="btn btn-primary pc-app-update-primary"
@@ -242,7 +256,7 @@ export function PcAppUpdateBanner({ onOpenDownloads }: Props) {
               >
                 {t('pc_app_update.retry')}
               </button>
-            )}
+            ) : null}
             <button
               type="button"
               class="btn pc-app-update-secondary"

@@ -7,16 +7,20 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createPcAppAutoUpdater,
   DEFAULT_CHECK_INTERVAL_MS,
+  DEFAULT_INSTALL_TIMEOUT_MS,
   DEFAULT_PC_APP_UPDATE_URL,
   DEFAULT_STARTUP_CHECK_DELAY_MS,
   PC_APP_AUTO_UPDATE_STATE,
   PC_APP_INSTALLING_RENDER_DELAY_MS,
   PC_APP_PROGRESS_BAR_CLEAR,
   PC_APP_PROGRESS_BAR_INDETERMINATE,
+  prepareAuxiliaryWindowsForUpdateQuit,
   readBundledAutoUpdateFeedUrl,
   resolveAutoUpdateFeedUrl,
+  wireAutoUpdaterBeforeQuitForUpdate,
   type AutoUpdateMessageBoxOptions,
   type AutoUpdaterLike,
+  type UpdateQuitWindowLike,
 } from '../src/auto-updater.js';
 import {
   PC_APP_AUTO_UPDATE_STATE as SHARED_UPDATE_STATE,
@@ -685,5 +689,265 @@ describe('PC App shell-only auto-updater', () => {
     } finally {
       rmSync(workRoot, { recursive: true, force: true });
     }
+  });
+
+  it('calls onBeforeQuitForUpdate synchronously before updater.quitAndInstall and handles throwing hooks', async () => {
+    vi.useFakeTimers();
+    const updater = new MockUpdater();
+    const callOrder: string[] = [];
+    const origQuit = updater.quitAndInstall.bind(updater);
+    updater.quitAndInstall = (isSilent, isForceRunAfter) => {
+      callOrder.push('updater.quitAndInstall');
+      origQuit(isSilent, isForceRunAfter);
+    };
+
+    const controller = createPcAppAutoUpdater({
+      isPackaged: true,
+      platform: 'darwin',
+      currentVersion: '0.1.79',
+      updater,
+      installDelayMs: 0,
+      onBeforeQuitForUpdate: () => {
+        callOrder.push('onBeforeQuitForUpdate');
+      },
+      getLocale: () => 'en',
+      showMessageBox: async () => ({ response: 1 }),
+    });
+
+    controller.start();
+    await vi.advanceTimersByTimeAsync(DEFAULT_STARTUP_CHECK_DELAY_MS);
+    updater.emit('update-downloaded', { version: '0.1.85' });
+    expect(controller.quitAndInstall()).toBe(true);
+    expect(callOrder).toEqual(['onBeforeQuitForUpdate', 'updater.quitAndInstall']);
+    controller.dispose();
+
+    // Hook error must not block updater.quitAndInstall()
+    const updater2 = new MockUpdater();
+    const warn = vi.fn();
+    const controller2 = createPcAppAutoUpdater({
+      isPackaged: true,
+      platform: 'win32',
+      currentVersion: '0.1.79',
+      updater: updater2,
+      installDelayMs: 0,
+      logger: { warn },
+      onBeforeQuitForUpdate: () => {
+        throw new Error('hook boom');
+      },
+      getLocale: () => 'en',
+      showMessageBox: async () => ({ response: 1 }),
+    });
+    controller2.start();
+    await vi.advanceTimersByTimeAsync(DEFAULT_STARTUP_CHECK_DELAY_MS);
+    updater2.emit('update-downloaded', { version: '0.1.85' });
+    expect(controller2.quitAndInstall()).toBe(true);
+    expect(updater2.quitAndInstallCalls).toHaveLength(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    controller2.dispose();
+  });
+
+  it('destroys non-closable and auxiliary windows idempotently on before-quit-for-update without disposing autoUpdater prematurely', () => {
+    const nativeUpdater = new EventEmitter();
+    const events: string[] = [];
+
+    const makeWin = (id: string, closable: boolean): UpdateQuitWindowLike & { destroyed: boolean; hidden: boolean } => {
+      const win = {
+        destroyed: false,
+        hidden: false,
+        isDestroyed: () => win.destroyed,
+        isClosable: () => closable,
+        hide: () => {
+          win.hidden = true;
+          events.push(`hide:${id}`);
+        },
+        destroy: () => {
+          win.destroyed = true;
+          events.push(`destroy:${id}`);
+        },
+        close: () => {
+          events.push(`close:${id}`);
+        },
+      };
+      return win;
+    };
+
+    const mainWin = makeWin('main', true);
+    const statusPopoverWin = makeWin('statusPopover', false);
+    const winPillWin = makeWin('winStatusPill', false);
+    const globalVoiceOverlayWin = makeWin('globalVoiceOverlay', false);
+    const auxClosablePromptWin = makeWin('prompt', true);
+    const liveWindows = [mainWin, statusPopoverWin, winPillWin, globalVoiceOverlayWin, auxClosablePromptWin];
+
+    let controllerDisposed = false;
+    const teardown = () => {
+      prepareAuxiliaryWindowsForUpdateQuit({
+        disposeControllers: [
+          () => {
+            events.push('dispose:statusTicker');
+            statusPopoverWin.destroy();
+          },
+          () => {
+            throw new Error('non-fatal controller error');
+          },
+          () => {
+            events.push('dispose:voiceHud');
+          },
+        ],
+        getAllWindows: () => liveWindows,
+        getMainWindow: () => mainWin,
+        logger: { warn: () => {} },
+      });
+    };
+
+    const unsubscribe = wireAutoUpdaterBeforeQuitForUpdate(nativeUpdater, teardown);
+
+    // First before-quit-for-update (e.g., immediate call)
+    nativeUpdater.emit('before-quit-for-update');
+    expect(controllerDisposed).toBe(false);
+    expect(mainWin.destroyed).toBe(false);
+    expect(statusPopoverWin.destroyed).toBe(true);
+    expect(winPillWin.destroyed).toBe(true);
+    expect(globalVoiceOverlayWin.destroyed).toBe(true);
+    expect(auxClosablePromptWin.destroyed).toBe(true);
+
+    // Delayed second before-quit-for-update after Squirrel unzip with a newly reopened closable:false popover
+    const reopenedPopover = makeWin('reopenedPopover', false);
+    liveWindows.push(reopenedPopover);
+    nativeUpdater.emit('before-quit-for-update');
+    expect(reopenedPopover.destroyed).toBe(true);
+    expect(mainWin.destroyed).toBe(false);
+
+    // Subsequent before-quit teardown is completely idempotent and disposes autoUpdaterController
+    unsubscribe();
+    teardown();
+    controllerDisposed = true;
+    expect(controllerDisposed).toBe(true);
+
+    // Unsubscribed listener no longer fires
+    const lateWin = makeWin('late', false);
+    liveWindows.push(lateWin);
+    nativeUpdater.emit('before-quit-for-update');
+    expect(lateWin.destroyed).toBe(false);
+
+    // Non-closable mainWindow is also destroyed as a last-resort guard
+    const lockedMain = makeWin('lockedMain', false);
+    expect(prepareAuxiliaryWindowsForUpdateQuit({
+      getAllWindows: () => [lockedMain],
+      getMainWindow: () => lockedMain,
+    })).toBe(1);
+    expect(lockedMain.destroyed).toBe(true);
+
+    // main.ts wires native before-quit-for-update & onBeforeQuitForUpdate without disposing autoUpdaterController early
+    const mainSrc = readFileSync(join(import.meta.dirname, '..', 'src', 'main.ts'), 'utf8');
+    expect(mainSrc).toContain('wireAutoUpdaterBeforeQuitForUpdate');
+    expect(mainSrc).toContain('onBeforeQuitForUpdate: teardownAuxiliaryWindowsForQuit');
+    const teardownBlock = mainSrc.slice(
+      mainSrc.indexOf('const teardownAuxiliaryWindowsForQuit'),
+      mainSrc.indexOf('const unwireBeforeQuitForUpdate'),
+    );
+    expect(teardownBlock).not.toContain('autoUpdaterController.dispose()');
+    expect(mainSrc.slice(mainSrc.indexOf("app.on('before-quit'"))).toContain('autoUpdaterController.dispose()');
+  });
+
+  it('recovers from stalled quitAndInstall via unref-ed watchdog timer preserving downloadedVersion for retry and checkForUpdates recovery', async () => {
+    vi.useFakeTimers();
+    expect(DEFAULT_INSTALL_TIMEOUT_MS).toBe(90_000);
+
+    const updater = new MockUpdater();
+    const bars: number[] = [];
+    const seenStates: string[] = [];
+    let unrefCount = 0;
+
+    const controller = createPcAppAutoUpdater({
+      isPackaged: true,
+      platform: 'darwin',
+      currentVersion: '0.1.79',
+      updater,
+      installDelayMs: 0,
+      installTimeoutMs: 7_500,
+      setTimeoutFn: ((fn: (...args: unknown[]) => void, ms?: number) => {
+        const handle = setTimeout(fn, ms);
+        const origUnref = handle.unref?.bind(handle);
+        handle.unref = () => {
+          if (ms === 7_500) unrefCount += 1;
+          return origUnref ? origUnref() : handle;
+        };
+        return handle;
+      }) as typeof setTimeout,
+      setProgressBar: (progress) => bars.push(progress),
+      getLocale: () => 'en',
+      showMessageBox: async () => ({ response: 1 }),
+    });
+    controller.subscribe((next) => seenStates.push(next.state));
+
+    controller.start();
+    await vi.advanceTimersByTimeAsync(DEFAULT_STARTUP_CHECK_DELAY_MS);
+    updater.emit('update-downloaded', { version: '0.1.85' });
+
+    expect(controller.quitAndInstall()).toBe(true);
+    expect(controller.getStatus()).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.INSTALLING,
+      downloadedVersion: '0.1.85',
+    });
+    expect(unrefCount).toBe(1);
+    expect(bars.at(-1)).toBe(PC_APP_PROGRESS_BAR_INDETERMINATE);
+
+    // Timeout elapses with process still alive -> resets installing, clears bar, preserves downloadedVersion
+    await vi.advanceTimersByTimeAsync(7_500);
+    expect(controller.getStatus()).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.ERROR,
+      downloadedVersion: '0.1.85',
+      progress: null,
+    });
+    expect(controller.getStatus().error).toMatch(/timed out/i);
+    expect(bars.at(-1)).toBe(PC_APP_PROGRESS_BAR_CLEAR);
+
+    // Direct retry works immediately without re-downloading
+    expect(controller.quitAndInstall()).toBe(true);
+    expect(updater.quitAndInstallCalls).toHaveLength(2);
+    expect(controller.getStatus()).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.INSTALLING,
+      downloadedVersion: '0.1.85',
+    });
+    expect(unrefCount).toBe(2);
+
+    // Error event clears the pending watchdog timer
+    updater.emit('error', new Error('Squirrel failed'));
+    expect(controller.getStatus()).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.ERROR,
+      downloadedVersion: null,
+      error: 'Squirrel failed',
+    });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(controller.getStatus().error).toBe('Squirrel failed');
+
+    // Recovery via checkForUpdates() when state === ERROR && downloadedVersion !== null
+    updater.emit('update-downloaded', { version: '0.1.86' });
+    expect(controller.quitAndInstall()).toBe(true);
+    await vi.advanceTimersByTimeAsync(7_500);
+    expect(controller.getStatus()).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.ERROR,
+      downloadedVersion: '0.1.86',
+    });
+    const prevChecks = updater.checkCalls;
+    updater.checkImpl = async () => {
+      updater.emit('checking-for-update');
+      updater.emit('update-not-available', { version: '0.1.86' });
+    };
+    const recovered = await controller.checkForUpdates();
+    expect(updater.checkCalls).toBe(prevChecks + 1);
+    expect(recovered).toMatchObject({
+      state: PC_APP_AUTO_UPDATE_STATE.UP_TO_DATE,
+      downloadedVersion: null,
+      error: null,
+    });
+
+    // dispose() clears pending watchdog timer so no late error fires
+    updater.emit('update-downloaded', { version: '0.1.87' });
+    expect(controller.quitAndInstall()).toBe(true);
+    const statesBeforeDispose = seenStates.length;
+    controller.dispose();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(seenStates.length).toBe(statesBeforeDispose);
   });
 });

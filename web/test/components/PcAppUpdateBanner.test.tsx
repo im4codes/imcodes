@@ -470,4 +470,79 @@ describe('PcAppUpdateBanner', () => {
       expect(container.querySelector('[data-testid="pc-app-update-banner"]')).toBeNull();
     });
   });
+
+  it('offers Restart & Update retry on error when downloadedVersion is preserved, and keeps Retry check when absent', async () => {
+    let listener: ((status: PcAppAutoUpdateStatus) => void) | null = null;
+    const quitAndInstall = vi.fn(async () => true);
+    const checkForUpdates = vi.fn(async () => ({
+      enabled: true,
+      currentVersion: '0.1.79',
+      state: 'checking' as const,
+      availableVersion: null,
+      downloadedVersion: null,
+      progress: null,
+      error: null,
+    }));
+    const onOpenDownloads = vi.fn();
+
+    win.__IMCODES_PC_APP__ = {
+      isElectron: true,
+      platform: 'darwin',
+      downloads: { revealFile: async () => true },
+      updater: {
+        getStatus: async () => ({
+          enabled: true,
+          currentVersion: '0.1.79',
+          state: 'error',
+          availableVersion: '0.1.85',
+          downloadedVersion: '0.1.85',
+          progress: null,
+          error: 'Timed out waiting for the app to quit and install after 90s.',
+        }),
+        checkForUpdates,
+        quitAndInstall,
+        subscribe: (cb) => {
+          listener = cb;
+          return () => {
+            listener = null;
+          };
+        },
+      },
+    };
+
+    const { container, getByTestId } = render(<PcAppUpdateBanner onOpenDownloads={onOpenDownloads} />);
+    await waitFor(() => {
+      expect(getByTestId('pc-app-update-banner').getAttribute('data-update-state')).toBe('error');
+    });
+
+    // Preserved downloadedVersion shows Restart & Update primary action instead of check Retry
+    const restartBtn = getByTestId('pc-app-update-restart') as HTMLButtonElement;
+    expect(restartBtn.textContent).toBe('pc_app_update.restart_and_update');
+    expect(container.querySelector('[data-testid="pc-app-update-retry"]')).toBeNull();
+    expect(getByTestId('pc-app-update-reinstall')).not.toBeNull();
+    expect(getByTestId('pc-app-update-dismiss')).not.toBeNull();
+
+    fireEvent.click(restartBtn);
+    await waitFor(() => {
+      expect(quitAndInstall).toHaveBeenCalledTimes(1);
+    });
+    expect(checkForUpdates).not.toHaveBeenCalled();
+
+    // Returning error without downloadedVersion falls back to checkForUpdates Retry button
+    listener!({
+      enabled: true,
+      currentVersion: '0.1.79',
+      state: 'error',
+      availableVersion: null,
+      downloadedVersion: null,
+      progress: null,
+      error: 'Network error',
+    });
+    await waitFor(() => {
+      expect(getByTestId('pc-app-update-retry')).not.toBeNull();
+    });
+    expect(container.querySelector('[data-testid="pc-app-update-restart"]')).toBeNull();
+    fireEvent.click(getByTestId('pc-app-update-retry'));
+    expect(checkForUpdates).toHaveBeenCalledTimes(1);
+  });
 });

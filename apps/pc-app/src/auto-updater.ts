@@ -18,6 +18,7 @@ export const DEFAULT_STARTUP_CHECK_DELAY_MS = 5_000;
 export const DEFAULT_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
 export const DEFAULT_PROGRESS_THROTTLE_MS = 250;
 export const DEFAULT_PROGRESS_MIN_DELTA_PCT = 2;
+export const DEFAULT_INSTALL_TIMEOUT_MS = 90_000;
 
 export {
   PC_APP_AUTO_UPDATE_STATE,
@@ -56,6 +57,110 @@ export interface AutoUpdaterLike {
   on(event: 'error', listener: (error: Error, message?: string) => void): unknown;
 }
 
+export interface NativeAutoUpdaterEventSourceLike {
+  on(event: 'before-quit-for-update', listener: () => void): unknown;
+  off?(event: 'before-quit-for-update', listener: () => void): unknown;
+  removeListener?(event: 'before-quit-for-update', listener: () => void): unknown;
+}
+
+export interface UpdateQuitWindowLike {
+  isDestroyed?(): boolean;
+  isClosable?(): boolean;
+  hide?(): void;
+  destroy?(): void;
+  close?(): void;
+}
+
+export interface PrepareAuxiliaryWindowsForUpdateQuitDeps {
+  disposeControllers?: ReadonlyArray<(() => void) | null | undefined>;
+  getAllWindows?: () => ReadonlyArray<UpdateQuitWindowLike>;
+  getMainWindow?: () => UpdateQuitWindowLike | null | undefined;
+  logger?: AutoUpdateLoggerLike;
+}
+
+/**
+ * Synchronously and idempotently tear down auxiliary controllers and destroy
+ * any non-main or non-closable (`closable: false`) auxiliary windows so
+ * `autoUpdater.quitAndInstall()` is never blocked before `app.on('before-quit')`.
+ */
+export function prepareAuxiliaryWindowsForUpdateQuit(
+  deps: PrepareAuxiliaryWindowsForUpdateQuitDeps,
+): number {
+  const logger = deps.logger ?? console;
+  for (const disposeFn of deps.disposeControllers ?? []) {
+    if (typeof disposeFn !== 'function') continue;
+    try {
+      disposeFn();
+    } catch (err) {
+      logger.warn?.('[pc-app auto-updater] Auxiliary teardown callback failed:', err);
+    }
+  }
+
+  let destroyedCount = 0;
+  let windows: ReadonlyArray<UpdateQuitWindowLike> = [];
+  try {
+    windows = deps.getAllWindows?.() ?? [];
+  } catch (err) {
+    logger.warn?.('[pc-app auto-updater] getAllWindows failed during update quit:', err);
+    return destroyedCount;
+  }
+
+  let mainWindow: UpdateQuitWindowLike | null = null;
+  try {
+    mainWindow = deps.getMainWindow?.() ?? null;
+  } catch {
+    mainWindow = null;
+  }
+
+  for (const win of windows) {
+    if (!win) continue;
+    try {
+      if (win.isDestroyed?.()) continue;
+      const isMain = mainWindow !== null && win === mainWindow;
+      const isClosable = win.isClosable ? win.isClosable() : true;
+      if (isMain && isClosable !== false) continue;
+      win.hide?.();
+      if (typeof win.destroy === 'function') {
+        win.destroy();
+      } else {
+        win.close?.();
+      }
+      destroyedCount += 1;
+    } catch (err) {
+      logger.warn?.('[pc-app auto-updater] Failed to destroy auxiliary window for update quit:', err);
+    }
+  }
+  return destroyedCount;
+}
+
+/**
+ * Subscribe idempotently to Electron's native `before-quit-for-update` event
+ * and return an unsubscribe callback. Uses `.on` (not `.once`) so delayed or
+ * retried update quits still tear down any newly created auxiliary windows.
+ */
+export function wireAutoUpdaterBeforeQuitForUpdate(
+  nativeAutoUpdater: NativeAutoUpdaterEventSourceLike | null | undefined,
+  onBeforeQuitForUpdate: () => void,
+): () => void {
+  if (!nativeAutoUpdater || typeof nativeAutoUpdater.on !== 'function') {
+    return () => {};
+  }
+  const listener = (): void => {
+    onBeforeQuitForUpdate();
+  };
+  nativeAutoUpdater.on('before-quit-for-update', listener);
+  let unsubscribed = false;
+  return () => {
+    if (unsubscribed) return;
+    unsubscribed = true;
+    if (typeof nativeAutoUpdater.off === 'function') {
+      nativeAutoUpdater.off('before-quit-for-update', listener);
+    } else if (typeof nativeAutoUpdater.removeListener === 'function') {
+      nativeAutoUpdater.removeListener('before-quit-for-update', listener);
+    }
+  };
+}
+
 export interface AutoUpdateMessageBoxOptions {
   type: 'info' | 'question' | 'warning' | 'error';
   title: string;
@@ -88,6 +193,8 @@ export interface PcAppAutoUpdaterDeps {
   checkIntervalMs?: number;
   progressThrottleMs?: number;
   installDelayMs?: number;
+  installTimeoutMs?: number;
+  onBeforeQuitForUpdate?: () => void;
   winSilentInstall?: boolean;
   now?: () => number;
   setTimeoutFn?: typeof setTimeout;
@@ -171,6 +278,8 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
   const checkIntervalMs = deps.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS;
   const progressThrottleMs = deps.progressThrottleMs ?? DEFAULT_PROGRESS_THROTTLE_MS;
   const installDelayMs = Math.max(0, deps.installDelayMs ?? PC_APP_INSTALLING_RENDER_DELAY_MS);
+  const rawInstallTimeoutMs = deps.installTimeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS;
+  const installTimeoutMs = Number.isFinite(rawInstallTimeoutMs) && rawInstallTimeoutMs > 0 ? rawInstallTimeoutMs : 0;
   const winSilentInstall = deps.winSilentInstall ?? false;
 
   const optedOut = env.IMCODES_PC_APP_DISABLE_AUTO_UPDATE === '1';
@@ -201,6 +310,7 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
   let startupTimer: ReturnType<typeof setTimeout> | null = null;
   let intervalTimer: ReturnType<typeof setInterval> | null = null;
   let installDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  let installTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   let registeredIpc: PcAppIpcMainLike | null = null;
   const listeners = new Set<(status: PcAppAutoUpdateStatus) => void>();
 
@@ -261,8 +371,42 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
     }
   };
 
+  const clearInstallTimeoutTimer = (): void => {
+    if (installTimeoutTimer !== null) {
+      clearTimeoutFn(installTimeoutTimer);
+      installTimeoutTimer = null;
+    }
+  };
+
+  const timeoutInstall = (): void => {
+    if (disposed || !installing) return;
+    installing = false;
+    updateProgressBar(PC_APP_PROGRESS_BAR_CLEAR);
+    const timeoutLabel = installTimeoutMs >= 1000
+      ? `${Math.round(installTimeoutMs / 1000)}s`
+      : `${installTimeoutMs}ms`;
+    const message = `Timed out waiting for the app to quit and install after ${timeoutLabel}. Retry or quit the app manually to complete the update.`;
+    logger.warn?.('[pc-app auto-updater]', message);
+    setStatus({
+      state: PC_APP_AUTO_UPDATE_STATE.ERROR,
+      progress: null,
+      error: message,
+    });
+  };
+
+  const startInstallTimeoutTimer = (): void => {
+    clearInstallTimeoutTimer();
+    if (installTimeoutMs <= 0) return;
+    installTimeoutTimer = setTimeoutFn(() => {
+      installTimeoutTimer = null;
+      timeoutInstall();
+    }, installTimeoutMs);
+    unrefTimer(installTimeoutTimer);
+  };
+
   const failUpdate = (err: unknown): string => {
     clearInstallDelayTimer();
+    clearInstallTimeoutTimer();
     installing = false;
     downloadedVersion = null;
     lastProgressEmitAt = 0;
@@ -283,7 +427,16 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
       return false;
     }
     try {
+      deps.onBeforeQuitForUpdate?.();
+    } catch (err) {
+      logger.warn?.('[pc-app auto-updater] onBeforeQuitForUpdate failed:', err);
+    }
+    if (disposed) {
+      return false;
+    }
+    try {
       updater.quitAndInstall(platform === 'win32' ? winSilentInstall : false, true);
+      startInstallTimeoutTimer();
       return true;
     } catch (err) {
       logger.error?.('[pc-app auto-updater] quitAndInstall failed:', err);
@@ -395,7 +548,7 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
       updater.setFeedURL({ provider: 'generic', url: feedUrl });
 
       updater.on('checking-for-update', () => {
-        if (disposed || downloadedVersion || installing) return;
+        if (disposed || installing || (downloadedVersion && status.state !== PC_APP_AUTO_UPDATE_STATE.ERROR)) return;
         if (status.state !== PC_APP_AUTO_UPDATE_STATE.CHECKING || status.error !== null) {
           setStatus({ state: PC_APP_AUTO_UPDATE_STATE.CHECKING, error: null });
         }
@@ -593,7 +746,14 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
     },
     async checkForUpdates(): Promise<PcAppAutoUpdateStatus> {
       if (disposed || !enabled) return snapshotStatus();
-      if (downloadedVersion || installing) return snapshotStatus();
+      if (installing) return snapshotStatus();
+      if (downloadedVersion && status.state !== PC_APP_AUTO_UPDATE_STATE.ERROR) {
+        return snapshotStatus();
+      }
+      if (status.state === PC_APP_AUTO_UPDATE_STATE.ERROR && downloadedVersion) {
+        downloadedVersion = null;
+        setStatus({ downloadedVersion: null, error: null }, false);
+      }
       await runCheck(false);
       return snapshotStatus();
     },
@@ -659,6 +819,7 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
     dispose(): void {
       if (disposed) return;
       clearInstallDelayTimer();
+      clearInstallTimeoutTimer();
       installing = false;
       updateProgressBar(PC_APP_PROGRESS_BAR_CLEAR);
       disposed = true;

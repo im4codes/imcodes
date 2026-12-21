@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   app,
+  autoUpdater as nativeAutoUpdater,
   BrowserWindow,
   clipboard,
   dialog,
@@ -19,7 +20,11 @@ import {
   type WebContents,
 } from 'electron';
 import electronUpdater from 'electron-updater';
-import { createPcAppAutoUpdater } from './auto-updater.js';
+import {
+  createPcAppAutoUpdater,
+  prepareAuxiliaryWindowsForUpdateQuit,
+  wireAutoUpdaterBeforeQuitForUpdate,
+} from './auto-updater.js';
 import {
   registerPcAppProtocolClient,
   replayPreReadyDeepLinkEvents,
@@ -136,6 +141,7 @@ export async function startPcApp(): Promise<void> {
   let statusTicker: (PcAppMacosMenuBarTickerController | PcAppWinStatusPillController) | null = null;
   let macosTicker: PcAppMacosMenuBarTickerController | null = null;
   let winStatusPill: PcAppWinStatusPillController | null = null;
+  let detachDisplayGeometryListeners: (() => void) | null = null;
   const statusTickerStore = new PcAppStatusTickerStore(app.getPath('userData'));
   const voiceHud = createPcAppVoiceHud({
     getLocale: () => shellInstance?.getLocale() ?? app.getLocale(),
@@ -144,11 +150,30 @@ export async function startPcApp(): Promise<void> {
       return win && !win.isDestroyed() ? win.webContents : null;
     },
   });
+  const teardownAuxiliaryWindowsForQuit = (): void => {
+    prepareAuxiliaryWindowsForUpdateQuit({
+      disposeControllers: [
+        () => detachDisplayGeometryListeners?.(),
+        () => statusTicker?.dispose(),
+        () => {
+          void globalVoice?.dispose();
+        },
+        () => voiceHud.dispose(),
+      ],
+      getAllWindows: () => BrowserWindow.getAllWindows(),
+      getMainWindow: () => shellInstance?.getMainWindow() as unknown as BrowserWindow | null,
+    });
+  };
+  const unwireBeforeQuitForUpdate = wireAutoUpdaterBeforeQuitForUpdate(
+    nativeAutoUpdater,
+    teardownAuxiliaryWindowsForQuit,
+  );
   const autoUpdaterController = createPcAppAutoUpdater({
     isPackaged: app.isPackaged,
     platform: process.platform,
     currentVersion: appVersion,
     updater: app.isPackaged ? electronUpdater.autoUpdater : undefined,
+    onBeforeQuitForUpdate: teardownAuxiliaryWindowsForQuit,
     getLocale: () => shellInstance?.getLocale() ?? app.getLocale(),
     showMessageBox: async (options) => {
       const win = shellInstance?.getMainWindow() as unknown as BrowserWindow | null;
@@ -384,6 +409,14 @@ export async function startPcApp(): Promise<void> {
     screen.on('display-metrics-changed', handleDisplayGeometryChanged);
     screen.on('display-added', handleDisplayGeometryChanged);
     screen.on('display-removed', handleDisplayGeometryChanged);
+    let detached = false;
+    detachDisplayGeometryListeners = () => {
+      if (detached) return;
+      detached = true;
+      screen.off('display-metrics-changed', handleDisplayGeometryChanged);
+      screen.off('display-added', handleDisplayGeometryChanged);
+      screen.off('display-removed', handleDisplayGeometryChanged);
+    };
   }
 
   const ACCESSIBILITY_SETTINGS_URL =
@@ -501,15 +534,9 @@ export async function startPcApp(): Promise<void> {
   autoUpdaterController.start();
 
   app.on('before-quit', () => {
-    if (macosTicker || winStatusPill) {
-      screen.off('display-metrics-changed', handleDisplayGeometryChanged);
-      screen.off('display-added', handleDisplayGeometryChanged);
-      screen.off('display-removed', handleDisplayGeometryChanged);
-    }
-    statusTicker?.dispose();
+    unwireBeforeQuitForUpdate();
+    teardownAuxiliaryWindowsForQuit();
     autoUpdaterController.dispose();
-    void globalVoice?.dispose();
-    voiceHud.dispose();
     void pcShell.dispose();
   });
 
