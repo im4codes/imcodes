@@ -143,6 +143,7 @@ const KEYBOARD_DISMISS_EXEMPT_SELECTOR = [
   '.controls-slash-picker',
   '.controls-alias-picker',
   '.controls-machine-picker',
+  '.controls-server-picker',
   '.controls-task-pair-picker',
   '.controls-cloud-doc-picker',
   '.at-picker',

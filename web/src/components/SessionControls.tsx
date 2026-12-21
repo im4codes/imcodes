@@ -112,8 +112,9 @@ import { useAliases } from '../hooks/useAliases.js';
 import { insertAliasMarkerAtCaret } from '../util/alias-insert.js';
 import { buildAliasSendExtra } from '../util/alias-send.js';
 import { filterMachines, useMachines } from '../hooks/useMachines.js';
-import { useCollabServers } from '../hooks/useCollabServers.js';
+import { filterCollabServers, useCollabServers, type CollabServerOption } from '../hooks/useCollabServers.js';
 import { buildServerComposerReference } from '@shared/server-reference.js';
+import { matchInlineServerTrigger, stripInlineServerTrigger } from '../util/server-trigger.js';
 import { buildServerSendExtra } from '../util/server-send.js';
 import {
   formatOtherGroupBadge,
@@ -2173,7 +2174,7 @@ function dataTransferHasFiles(dataTransfer: DataTransfer | null | undefined): bo
   }
 }
 
-type InlinePickerOwner = 'at' | 'alias' | 'machine' | 'cloud_doc' | 'task_pair' | 'quick';
+type InlinePickerOwner = 'at' | 'alias' | 'machine' | 'server' | 'cloud_doc' | 'task_pair' | 'quick';
 type QuickTriggerButtonKind = 'at' | 'phrase' | 'cloud_doc' | 'task_pair' | 'command';
 
 const QUICK_TRIGGER_SYMBOLS: Record<QuickTriggerButtonKind, string> = {
@@ -2263,7 +2264,7 @@ interface ActiveButtonTrigger {
   modelBorrow?: ModelSeparatorBorrow;
 }
 
-type InlineTriggerRangeKind = QuickTriggerButtonKind | 'model' | 'alias' | 'machine' | 'skill';
+type InlineTriggerRangeKind = QuickTriggerButtonKind | 'model' | 'alias' | 'machine' | 'server' | 'skill';
 
 interface RecordedInlineTriggerRange {
   owner: InlinePickerOwner;
@@ -4481,6 +4482,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // Set for the input event immediately following a paste so pasted text ending
   // in `;name` never opens the inline alias picker (paste must not trigger).
   const aliasPasteSuppressRef = useRef(false);
+  // Inline `:` / `：` server autocomplete — mirrors the inline `;` alias trigger,
+  // inserting canonical `::(<serverId>)-(<name>) ` cross-server references.
+  const [serverPickerOpen, setServerPickerOpen] = useState(false);
+  const [serverQuery, setServerQuery] = useState('');
+  const [serverHighlightIdx, setServerHighlightIdx] = useState(0);
+  const serverJustClosedRef = useRef(false);
+  const serverPasteSuppressRef = useRef(false);
   // Inline `^` machine autocomplete — mirrors the inline `;` alias trigger, but
   // for a `^^(name)` machine target marker. Connectivity is informational;
   // offline nodes remain selectable so a request can target their stable ref.
@@ -5030,6 +5038,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const composerRef = useRef<HTMLDivElement>(null);
   const aliasPickerRef = useRef<HTMLDivElement>(null);
   const machinePickerRef = useRef<HTMLDivElement>(null);
+  const serverPickerRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const modelRef = useRef<HTMLDivElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement | null>(null);
@@ -5318,7 +5327,52 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     loaded: machineLoaded,
     refetch: refetchMachines,
   } = useMachines();
-  const { servers: collabServers } = useCollabServers();
+  const { servers: collabServers, refetch: refetchServers } = useCollabServers();
+  const serverFiltered = useMemo(
+    () => filterCollabServers(collabServers, serverQuery),
+    [collabServers, serverQuery],
+  );
+  const {
+    activeIndex: activeServerIndex,
+    handleNavigationKey: handleServerNavigationKey,
+  } = useListboxNavigation({
+    activeIndex: serverHighlightIdx,
+    containerRef: serverPickerRef,
+    itemCount: serverFiltered.length,
+    open: serverPickerOpen,
+    setActiveIndex: setServerHighlightIdx,
+  });
+  const inlineServerPickerVisible = serverPickerOpen && Boolean(activeSession);
+  useEffect(() => {
+    if (!inlineServerPickerVisible) return;
+    void refetchServers().catch(() => undefined);
+  }, [inlineServerPickerVisible, refetchServers]);
+  useEffect(() => {
+    clearInlineTriggerRange('server');
+    clearButtonPickerSelection('server');
+    setServerPickerOpen(false);
+    setServerQuery('');
+  }, [serverId, activeSession?.name, clearButtonPickerSelection, clearInlineTriggerRange]);
+  useEffect(() => {
+    if (!serverPickerOpen) return;
+    const handleOutside = (target: EventTarget | null) => {
+      const node = target instanceof Node ? target : null;
+      if (!node) return;
+      if (serverPickerRef.current?.contains(node) || divRef.current?.contains(node)) return;
+      clearInlineTriggerRange('server');
+      clearButtonPickerSelection('server');
+      setServerPickerOpen(false);
+      setServerQuery('');
+    };
+    const onPointerDown = (e: PointerEvent) => handleOutside(e.target);
+    const onMouseDown = (e: MouseEvent) => handleOutside(e.target);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('mousedown', onMouseDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('mousedown', onMouseDown, true);
+    };
+  }, [clearButtonPickerSelection, clearInlineTriggerRange, serverPickerOpen]);
   const refreshLocalNodeStatus = useCallback(() => {
     if (!pcAppLocalNodeBridge?.getStatus) return;
     void pcAppLocalNodeBridge.getStatus()
@@ -8381,6 +8435,69 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     syncMobileComposerMetrics();
   }, [applyButtonPickerInsertion, focusComposerForTyping, invalidateInlineMachineIntent, publishComposerText, replaceComposerRange, syncMobileComposerMetrics]);
 
+  const insertServerMarker = useCallback((
+    server: Pick<CollabServerOption, 'serverId' | 'name'>,
+    options?: {
+      owner?: 'at' | 'server';
+      savedButtonSelection?: SavedPickerSelection | null;
+      activeTrigger?: ActiveButtonTrigger | null;
+      recordedRange?: RecordedInlineTriggerRange | null;
+    },
+  ): string | null => {
+    const owner = options?.owner ?? 'server';
+    const marker = buildServerComposerReference(server.serverId, server.name);
+    if (owner === 'at') {
+      const range = resolveTriggerReplaceRange('at', options?.activeTrigger ?? null, {
+        recorded: options?.recordedRange ?? null,
+      });
+      if (range?.stale) return null;
+      if (range) {
+        return replaceComposerRange(range.start, range.end, marker, {
+          trailingSpace: true,
+          leadingSpaceIfNeeded: false,
+        });
+      }
+    } else if (options?.recordedRange) {
+      const el = divRef.current;
+      const current = el ? readComposerElementText(el, { preserveEditingLines: true }) : '';
+      if (current !== options.recordedRange.textSnapshot) return null;
+      const sym = current[options.recordedRange.symbolStart];
+      if (
+        options.recordedRange.symbolStart >= 0
+        && options.recordedRange.symbolStart < current.length
+        && options.recordedRange.end <= current.length
+        && (sym === ':' || sym === '\uFF1A')
+      ) {
+        return replaceComposerRange(options.recordedRange.symbolStart, options.recordedRange.end, marker, {
+          trailingSpace: true,
+          leadingSpaceIfNeeded: false,
+        });
+      }
+      return null;
+    }
+    if (options?.savedButtonSelection) {
+      return applyButtonPickerInsertion(marker, options.savedButtonSelection);
+    }
+    const el = divRef.current;
+    const text = el ? readComposerElementText(el) : '';
+    const before = owner === 'at'
+      ? text.replace(TRAILING_AT_TRIGGER_RE, '')
+      : stripInlineServerTrigger(text);
+    const nextText = `${before}${before && !/\s$/u.test(before) ? ' ' : ''}${marker} `;
+    if (el) writeComposerManualText(el, nextText);
+    setHasText(true);
+    publishComposerText(nextText);
+    try {
+      const sel = window.getSelection();
+      const selRange = document.createRange();
+      selRange.selectNodeContents(el!);
+      selRange.collapse(false);
+      sel?.removeAllRanges();
+      sel?.addRange(selRange);
+    } catch { /* jsdom lacks Selection API */ }
+    return nextText;
+  }, [applyButtonPickerInsertion, publishComposerText, replaceComposerRange, resolveTriggerReplaceRange]);
+
   const insertTaskPairReference = useCallback((
     title: string,
     savedButtonSelection?: SavedPickerSelection | null,
@@ -9922,6 +10039,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const escapeKeyboardOwnerOpen = atPickerOpen
     || aliasPickerOpen
     || machinePickerOpen
+    || serverPickerOpen
     || targetMachineOpen
     || taskPairPickerOpen
     || cloudDocPickerOpen
@@ -10112,6 +10230,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       atSelectionSnapshotRef.current = '';
       setAliasPickerOpen(false);
       setAliasQuery('');
+      setServerPickerOpen(false);
+      setServerQuery('');
+      clearInlineTriggerRange('server');
       dismissInlineMachinePicker();
       setQuickSuggestionKind(null);
       setQuickSuggestionQuery('');
@@ -13350,6 +13471,35 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     }
 
+    // When the inline `:` / `：` server picker is open, it owns Enter/Tab/Arrow/Escape.
+    if (serverPickerOpen) {
+      if (handleServerNavigationKey(e)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        clearInlineTriggerRange('server');
+        clearButtonPickerSelection('server');
+        setServerPickerOpen(false);
+        setServerQuery('');
+        return;
+      }
+      if ((e.key === 'Tab' || e.key === 'Enter') && serverFiltered.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        const chosen = serverFiltered[activeServerIndex];
+        const savedButtonSelection = consumeButtonPickerSelection('server');
+        const recordedRange = consumeInlineTriggerRange('server', ['server']);
+        setServerPickerOpen(false);
+        setServerQuery('');
+        serverJustClosedRef.current = true;
+        setTimeout(() => { serverJustClosedRef.current = false; }, 150);
+        if (chosen) {
+          insertServerMarker(chosen, { owner: 'server', savedButtonSelection, recordedRange });
+        }
+        return;
+      }
+    }
+
     // When the inline `^` machine picker is open, it owns Enter/Tab/Arrow/Escape,
     // mirroring the alias picker. Online state never changes selectability.
     if (machinePickerOpen) {
@@ -13485,6 +13635,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (e.key === 'Enter' && aliasJustClosedRef.current) {
       e.preventDefault();
       aliasJustClosedRef.current = false;
+      return;
+    }
+    if (e.key === 'Enter' && serverJustClosedRef.current) {
+      e.preventDefault();
+      serverJustClosedRef.current = false;
       return;
     }
     if (e.key === 'Enter' && taskPairJustClosedRef.current) {
@@ -14487,6 +14642,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       machinePasteSuppressRef.current = false;
     }
     aliasPasteSuppressRef.current = true;
+    serverPasteSuppressRef.current = true;
     cloudDocPasteSuppressRef.current = true;
     quickPhraseInputSuppressRef.current = true;
     let inserted = false;
@@ -14561,6 +14717,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     queueMicrotask(() => {
       quickPhraseInputSuppressRef.current = false;
       aliasPasteSuppressRef.current = false;
+      serverPasteSuppressRef.current = false;
       machinePasteSuppressRef.current = false;
       cloudDocPasteSuppressRef.current = false;
     });
@@ -15392,6 +15549,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && !atPickerOpen
     && !aliasPickerOpen
     && !machinePickerOpen
+    && !serverPickerOpen
     && !p2pOpen
     && !quickOpen;
   const voiceHoldReady = (isMobileLayout || isTouchMobileDevice) && !inlineDesktopVoice && hasSession && connected && !inputDisabled && VoiceInput.isAvailable();
@@ -15586,6 +15744,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const hasAnyInlinePickerOpen = atPickerOpen
     || aliasPickerOpen
     || machinePickerOpen
+    || serverPickerOpen
     || cloudDocPickerOpen
     || taskPairPickerOpen
     || quickSuggestionKind !== null;
@@ -15610,6 +15769,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     if (except !== 'machine') {
       dismissInlineMachinePicker();
+    }
+    if (except !== 'server') {
+      clearInlineTriggerRange('server');
+      clearButtonPickerSelection('server');
+      setServerPickerOpen(false);
+      setServerQuery('');
     }
     if (except !== 'cloud_doc') {
       closeCloudDocPicker(true);
@@ -18140,36 +18305,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const savedButtonSelection = consumeButtonPickerSelection('at');
               const activeTrigger = consumeActiveButtonTrigger('at');
               const recordedRange = consumeInlineTriggerRange('at', ['at']);
-              const range = resolveTriggerReplaceRange('at', activeTrigger, { recorded: recordedRange });
-              if (range?.stale) {
+              const nextText = insertServerMarker(server, {
+                owner: 'at',
+                savedButtonSelection,
+                activeTrigger,
+                recordedRange,
+              });
+              if (nextText === null) {
                 setAtPickerOpen(false);
                 setAtPickerStage('choose');
                 return;
-              }
-              const marker = buildServerComposerReference(server.serverId, server.name);
-              let nextText: string;
-              if (range) {
-                nextText = replaceComposerRange(range.start, range.end, marker, {
-                  trailingSpace: true,
-                  leadingSpaceIfNeeded: false,
-                });
-              } else if (savedButtonSelection) {
-                nextText = applyButtonPickerInsertion(marker, savedButtonSelection);
-              } else {
-                const text = divRef.current ? readComposerElementText(divRef.current) : '';
-                const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
-                nextText = `${before}${before && !before.endsWith(' ') ? ' ' : ''}${marker} `;
-                if (divRef.current) writeComposerManualText(divRef.current, nextText);
-                setHasText(true);
-                publishComposerText(nextText);
-                try {
-                  const sel = window.getSelection();
-                  const selRange = document.createRange();
-                  selRange.selectNodeContents(divRef.current!);
-                  selRange.collapse(false);
-                  sel?.removeAllRanges();
-                  sel?.addRange(selRange);
-                } catch { /* jsdom lacks Selection API */ }
               }
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
@@ -18311,6 +18456,75 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
         {/* Inline `;` alias autocomplete dropdown. Mirrors the @ picker's
             positioning; owns Enter/Tab/Arrow/Escape via handleKeyDown while open. */}
+        {serverPickerOpen && activeSession && (
+          <div ref={serverPickerRef} class="controls-server-picker" role="listbox" aria-label={t('server_ref.category')} style={aliasPickerContainerStyle}>
+            <div style={aliasPickerGroupLabelStyle}>
+              {t('server_ref.category')} {serverQuery ? `— "${serverQuery}"` : ''}
+            </div>
+            {serverFiltered.length === 0 && (
+              <div style={aliasPickerEmptyStyle}>
+                {serverQuery || collabServers.length > 0 ? t('server_ref.no_results') : t('server_ref.empty')}
+              </div>
+            )}
+            {serverFiltered.map((s, idx) => {
+              const hl = idx === activeServerIndex;
+              const isCurrent = Boolean(serverId && s.serverId === serverId);
+              return (
+                <div
+                  key={s.serverId}
+                  role="option"
+                  aria-selected={hl ? 'true' : 'false'}
+                  data-server-id={s.serverId}
+                  data-hl={hl ? 'true' : undefined}
+                  style={hl ? aliasPickerItemHighlightStyle : aliasPickerItemStyle}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    const savedButtonSelection = consumeButtonPickerSelection('server');
+                    const recordedRange = consumeInlineTriggerRange('server', ['server']);
+                    setServerPickerOpen(false);
+                    setServerQuery('');
+                    insertServerMarker(s, { owner: 'server', savedButtonSelection, recordedRange });
+                  }}
+                  onMouseEnter={() => setServerHighlightIdx(idx)}
+                >
+                  <span aria-hidden="true">🌐</span>
+                  <span
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: '50%',
+                      flexShrink: 0,
+                      background: s.online ? 'var(--light-success, #22c55e)' : 'var(--light-text-muted, #64748b)',
+                    }}
+                    title={s.online ? undefined : t('server_ref.offline_hint')}
+                  />
+                  <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.name}</span>
+                      <span style={aliasPickerDimStyle}>{s.serverId}</span>
+                      {isCurrent && (
+                        <span class="controlled-node-other-group-badge">
+                          {t('server_ref.current_badge')}
+                        </span>
+                      )}
+                      {!s.online && <span style={aliasPickerDimStyle}>{t('server_ref.offline_hint')}</span>}
+                    </span>
+                    {s.remark && (
+                      <span
+                        class="server-remark-subtitle"
+                        title={s.remark}
+                        style={{ fontSize: 10.5, color: 'var(--light-text-muted, #94a3b8)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
+                      >
+                        {s.remark}
+                      </span>
+                    )}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         {aliasPickerOpen && activeSession && (
           <div ref={aliasPickerRef} class="controls-alias-picker" role="listbox" aria-label={t('alias.category')} style={aliasPickerContainerStyle}>
             <div style={aliasPickerGroupLabelStyle}>
@@ -18872,6 +19086,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               quickPhraseInputSuppressRef.current = false;
               const pasteSuppressed = aliasPasteSuppressRef.current;
               aliasPasteSuppressRef.current = false;
+              const serverPasteSuppressed = serverPasteSuppressRef.current;
+              serverPasteSuppressRef.current = false;
               const machinePasteSuppressed = machinePasteSuppressRef.current;
               machinePasteSuppressRef.current = false;
               const cloudDocPasteSuppressed = cloudDocPasteSuppressRef.current;
@@ -18888,6 +19104,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 setAtQuery('');
                 setAliasPickerOpen(false);
                 setAliasQuery('');
+                setServerPickerOpen(false);
+                setServerQuery('');
                 dismissInlineMachinePicker();
                 setTaskPairPickerOpen(false);
                 setTaskPairQuery('');
@@ -18967,6 +19185,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   setAtQuery('');
                   setAliasPickerOpen(false);
                   setAliasQuery('');
+                  setServerPickerOpen(false);
+                  setServerQuery('');
                   dismissInlineMachinePicker();
                   setQuickSuggestionKind(null);
                   setQuickSuggestionQuery('');
@@ -18980,6 +19200,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   setAtQuery('');
                   setAliasPickerOpen(false);
                   setAliasQuery('');
+                  setServerPickerOpen(false);
+                  setServerQuery('');
                   dismissInlineMachinePicker();
                   setTaskPairPickerOpen(false);
                   setTaskPairQuery('');
@@ -18990,6 +19212,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   if (cloudDocPickerOpen) closeCloudDocPicker();
                   setAliasPickerOpen(false);
                   setAliasQuery('');
+                  setServerPickerOpen(false);
+                  setServerQuery('');
                   dismissInlineMachinePicker();
                   setTaskPairPickerOpen(false);
                   setTaskPairQuery('');
@@ -19205,6 +19429,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   clearInlineTriggerRange('alias');
                   setAliasPickerOpen(false);
                   setAliasQuery('');
+                }
+
+                // Inline `:` / `：` server autocomplete. Independent of `@`/`;`/`^`.
+                // Suppressed during IME composition and on the input event
+                // immediately following a paste.
+                const serverTrigger = (inputIsComposing || serverPasteSuppressed)
+                  ? null
+                  : matchInlineServerTrigger(text);
+                if (serverTrigger !== null) {
+                  const symbolStart = Math.max(0, caretOffset - serverTrigger.length - 1);
+                  setInlineTriggerRange({
+                    owner: 'server',
+                    kind: 'server',
+                    start: symbolStart,
+                    symbolStart,
+                    end: caretOffset,
+                    textSnapshot: editingText,
+                  });
+                  setServerQuery(serverTrigger);
+                  setServerHighlightIdx(0);
+                  setServerPickerOpen(true);
+                } else if (serverPickerOpen) {
+                  clearInlineTriggerRange('server');
+                  setServerPickerOpen(false);
+                  setServerQuery('');
                 }
 
                 // Inline `^` machine autocomplete. Independent of the `@`/`;`

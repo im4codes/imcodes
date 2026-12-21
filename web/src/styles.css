@@ -4363,6 +4363,7 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     .controls-slash-picker,
     .controls-alias-picker,
     .controls-machine-picker,
+    .controls-server-picker,
     .controls-task-pair-picker,
     .controls-cloud-doc-picker
   ) {
