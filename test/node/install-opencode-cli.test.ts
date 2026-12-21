@@ -358,7 +358,7 @@ describe('install-opencode-cli', () => {
       'https://env.example/npm',
       'https://custom-json.example/npm',
       'https://registry.npmjs.org',
-      'https://registry.npmmirror.com',
+      'https://mirrors.cloud.tencent.com/npm',
     ]);
 
     const isoList = resolveCandidateRegistries({

@@ -192,6 +192,7 @@ async function transpileStrippedRuntime(targetDir: string): Promise<{
       join(process.cwd(), 'src', 'util', 'windows-daemon-lock.ts'),
       join(process.cwd(), 'src', 'util', 'suppress-sqlite-warning.ts'),
       join(process.cwd(), 'shared', 'imcodes-home-env.ts'),
+      join(process.cwd(), 'shared', 'installer-contract.ts'),
       join(process.cwd(), 'shared', 'agent-install-progress.ts'),
       join(process.cwd(), 'shared', 'opencode-cli.ts'),
     ],
@@ -201,6 +202,10 @@ async function transpileStrippedRuntime(targetDir: string): Promise<{
     platform: 'node',
     format: 'esm',
   });
+  writeFileSync(
+    join(targetDir, 'shared', 'installer-endpoints.json'),
+    readFileSync(join(process.cwd(), 'shared', 'installer-endpoints.json')),
+  );
   writeFileSync(
     join(targetDir, 'src', 'util', 'windows-daemon-watchdog.mjs'),
     readFileSync(join(process.cwd(), 'src', 'util', 'windows-daemon-watchdog.mjs')),
@@ -434,7 +439,7 @@ describe('install-default-agent-clis', () => {
     }
   });
 
-  it('installs claude via npmmirror streaming extraction without touching claude.ai and supports large binaries', async () => {
+  it('installs claude via Tencent mirror streaming extraction without touching claude.ai and supports large binaries', async () => {
     const root = makeTempDir();
     const home = join(root, 'home');
     // Build a multi-MB zero-padded binary payload with valid shell wrapper prefix to prove streaming across chunk boundaries

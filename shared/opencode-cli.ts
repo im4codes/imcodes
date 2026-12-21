@@ -1,9 +1,13 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import process from 'node:process';
 import { gunzipSync } from 'node:zlib';
+// Imported via JSON attribute (not ./installer-contract.js) so Node 24 .mjs scripts
+// (build-daemon-runtime, build-pc-app, daemon-runtime-artifacts) can load this .ts
+// module directly without ERR_MODULE_NOT_FOUND while keeping a single source of truth.
+import installerEndpoints from './installer-endpoints.json' with { type: 'json' };
 
 export const OPENCODE_OFFICIAL_REGISTRY = 'https://registry.npmjs.org';
-export const OPENCODE_MIRROR_REGISTRY = 'https://registry.npmmirror.com';
+export const OPENCODE_MIRROR_REGISTRY = installerEndpoints.mirrorNpmRegistry.replace(/\/+$/, '');
 
 export const OPENCODE_MAX_TAR_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
 export const OPENCODE_MAX_TARBALL_BYTES = 200 * 1024 * 1024;

@@ -25,6 +25,7 @@ import { promisify } from 'node:util';
 import tls from 'node:tls';
 import { createGunzip } from 'node:zlib';
 import type { AgentInstallStage } from '../../shared/agent-install-progress.js';
+import { INSTALLER_MIRROR_NPM_REGISTRY } from '../../shared/installer-contract.js';
 import { imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 
@@ -47,7 +48,7 @@ export function resolveCopilotRuntimePlatform(
 }
 
 export const NPM_OFFICIAL_REGISTRY = 'https://registry.npmjs.org';
-export const NPM_MIRROR_REGISTRY = 'https://registry.npmmirror.com';
+export const NPM_MIRROR_REGISTRY = INSTALLER_MIRROR_NPM_REGISTRY.replace(/\/+$/, '');
 export const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 
 const MAX_REDIRECT_HOPS = 5;

@@ -6,13 +6,15 @@
 // vitest golden tests DO import it, so the parse/registry semantics have exactly
 // one authoritative implementation that the scripts are validated against.
 
+import installerEndpoints from './installer-endpoints.json' with { type: 'json' };
+
 // ── Source endpoints (keep in sync with landing/install.{sh,ps1}) ─────────────
 export const INSTALLER_OFFICIAL_NODE_DIST = 'https://nodejs.org/dist';
 export const INSTALLER_OFFICIAL_NPM_REGISTRY = 'https://registry.npmjs.org/';
 // Mirror vendor: a pass-through proxy used in restricted-network regions. Keeping
 // the value here (not a region label) preserves the neutral wording requirement.
 export const INSTALLER_MIRROR_NODE_BASE = 'https://mirrors.cloud.tencent.com/nodejs-release';
-export const INSTALLER_MIRROR_NPM_REGISTRY = 'https://mirrors.cloud.tencent.com/npm/';
+export const INSTALLER_MIRROR_NPM_REGISTRY = installerEndpoints.mirrorNpmRegistry;
 
 // ── Node version policy (keep in sync with package.json engines.node) ─────────
 export const INSTALLER_NODE_MIN_MAJOR = 22;

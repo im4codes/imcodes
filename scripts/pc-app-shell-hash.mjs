@@ -49,6 +49,7 @@ export const PC_APP_SHELL_FILES = Object.freeze([
   'shared/controlled-node-macos-app.json',
   'shared/controlled-node-release-manifest.ts',
   'shared/daemon-r2-package.ts',
+  'shared/installer-endpoints.json',
   'shared/locale-default-servers.ts',
   'shared/opencode-cli.ts',
 ]);
