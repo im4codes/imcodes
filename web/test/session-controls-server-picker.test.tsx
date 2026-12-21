@@ -251,4 +251,89 @@ describe('SessionControls inline : / ： server picker', () => {
     typeText(input, ':mi');
     expect(container.querySelector('.controls-server-picker')).toBeNull();
   });
+
+  it('stays mutually exclusive with @ in both input orders and preserves @ trigger ownership and range', async () => {
+    const { container, input } = renderControls();
+
+    // Order 1: `:` opens server picker, then `@` yields exclusively to `.at-picker`
+    typeText(input, ':');
+    await waitFor(() => {
+      expect(container.querySelector('.controls-server-picker')).not.toBeNull();
+    });
+    typeText(input, ':@');
+    await waitFor(() => {
+      expect(container.querySelector('.at-picker')).not.toBeNull();
+      expect(container.querySelector('.controls-server-picker')).toBeNull();
+    });
+    // Backspacing back to `:` re-opens `.controls-server-picker` cleanly
+    typeText(input, ':');
+    await waitFor(() => {
+      expect(container.querySelector('.controls-server-picker')).not.toBeNull();
+      expect(container.querySelector('.at-picker')).toBeNull();
+    });
+
+    // Order 2: `@` -> enter Servers stage -> type ` :` keeps ONLY `.at-picker` open with its query intact
+    typeText(input, '@');
+    await waitFor(() => {
+      expect(container.querySelector('.at-picker')).not.toBeNull();
+      expect(container.querySelector('.controls-server-picker')).toBeNull();
+    });
+    const serversCategory = container.querySelector('.at-picker [data-testid="at-picker-category-servers"]')
+      ?? Array.from(container.querySelectorAll('.at-picker [role="option"]')).find((el) => el.textContent?.includes('server_ref.category'));
+    expect(serversCategory).not.toBeNull();
+    fireEvent.click(serversCategory!);
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="at-picker-server-srv-mini"]')).not.toBeNull();
+    });
+    typeText(input, '@ :');
+    await waitFor(() => {
+      expect(container.querySelector('.at-picker')).not.toBeNull();
+      expect(container.querySelector('.controls-server-picker')).toBeNull();
+    });
+    expect(container.querySelector('.at-picker')?.textContent).toContain(' :');
+
+    // Also verify selecting a server inside `@` still replaces the `@` range cleanly and preserves leading text
+    typeText(input, '@mini');
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="at-picker-server-srv-mini"]')).not.toBeNull();
+      expect(container.querySelector('.controls-server-picker')).toBeNull();
+    });
+    fireEvent.click(container.querySelector('[data-testid="at-picker-server-srv-mini"]')!);
+    await waitFor(() => {
+      expect(container.querySelector('.at-picker')).toBeNull();
+    });
+    expect(input.textContent).toBe('::(srv-mini)-(mini) ');
+  });
+
+  it('closes an open server picker on manual paste fallback (execCommand=false, no input event) so subsequent Enter sends normally', async () => {
+    const { container, input, onSend } = renderControls();
+
+    // Open server picker first via `:mi`
+    typeText(input, ':mi');
+    await waitFor(() => {
+      expect(container.querySelector('.controls-server-picker')).not.toBeNull();
+    });
+
+    // Simulate manual paste fallback (execCommand returns false, NO subsequent input event)
+    const origExec = (document as { execCommand?: unknown }).execCommand;
+    Object.defineProperty(document, 'execCommand', { value: () => false, writable: true, configurable: true });
+    try {
+      fireEvent.paste(input, {
+        clipboardData: { getData: () => ' unrelated text', files: [], types: ['text/plain'] },
+      });
+    } finally {
+      Object.defineProperty(document, 'execCommand', { value: origExec, writable: true, configurable: true });
+    }
+
+    await waitFor(() => {
+      expect(container.querySelector('.controls-server-picker')).toBeNull();
+    });
+    expect(input.textContent).toBe(':mi unrelated text');
+
+    // Next Enter must send immediately rather than being swallowed by a stale server range
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => {
+      expect(onSend).toHaveBeenCalledTimes(1);
+    });
+  });
 });

@@ -4563,6 +4563,7 @@ describe('styles.css regression contracts', () => {
       '.controls-slash-picker',
       '.controls-alias-picker',
       '.controls-machine-picker',
+      '.controls-server-picker',
       '.controls-task-pair-picker',
       '.controls-cloud-doc-picker',
     ]) {
@@ -4571,7 +4572,7 @@ describe('styles.css regression contracts', () => {
     expect(body).toMatch(/position:\s*fixed\s*!important/);
     expect(body).toMatch(/top:\s*calc\(var\(--vvh,\s*var\(--imcodes-ui-dvh\)\)\s*-\s*54px\)\s*!important/);
     expect(body).toMatch(/transform:\s*translateY\(-100%\)\s*!important/);
-    expect(body).toMatch(/max-height:\s*min\(280px,[^;]*var\(--vvh,\s*var\(--imcodes-ui-dvh\)\)[^;]*var\(--sat,\s*0px\)[^;]*\)\s*!important/);
+    expect(body).toMatch(/max-height:\s*min\(360px,[^;]*var\(--vvh,\s*var\(--imcodes-ui-dvh\)\)[^;]*var\(--sat,\s*0px\)[^;]*\)\s*!important/);
     expect(body).toMatch(/overflow-y:\s*auto\s*!important/);
     expect(body).toMatch(/z-index:\s*calc\(var\(--mobile-fullscreen-window-z\)\s*\+\s*10\)\s*!important/);
   });

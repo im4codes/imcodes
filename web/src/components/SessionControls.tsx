@@ -14642,6 +14642,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       machinePasteSuppressRef.current = false;
     }
     aliasPasteSuppressRef.current = true;
+    clearInlineTriggerRange('server');
+    clearButtonPickerSelection('server');
+    setServerPickerOpen(false);
+    setServerQuery('');
     serverPasteSuppressRef.current = true;
     cloudDocPasteSuppressRef.current = true;
     quickPhraseInputSuppressRef.current = true;
@@ -19339,6 +19343,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 // through the caret without relaxing normal `@`/email rules.
                 const serverStageTrackedAt = resolveAtServerStageQuery(text, caretOffset);
                 const singleAt = serverStageTrackedAt ? null : text.match(/[@\uFF20]([^\s@\uFF20]*)$/);
+                let atOwnsInput = false;
                 if (serverStageTrackedAt || singleAt) {
                   const query = serverStageTrackedAt ? serverStageTrackedAt.query : singleAt![1];
                   const atIndex = serverStageTrackedAt
@@ -19353,6 +19358,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     setAtQuery('');
                   } else if (!atPickerOpen) {
                     if (query.length === 0) {
+                      atOwnsInput = true;
                       setInlineTriggerRange({
                         owner: 'at',
                         kind: 'at',
@@ -19369,6 +19375,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                       setAtPickerOpen(false);
                     }
                   } else if (atPickerStage === 'choose') {
+                    atOwnsInput = true;
                     setInlineTriggerRange({
                       owner: 'at',
                       kind: 'at',
@@ -19388,6 +19395,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                       setAtQuery(query);
                     }
                   } else {
+                    atOwnsInput = true;
                     setInlineTriggerRange({
                       owner: 'at',
                       kind: 'at',
@@ -19431,10 +19439,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   setAliasQuery('');
                 }
 
-                // Inline `:` / `：` server autocomplete. Independent of `@`/`;`/`^`.
+                // Inline `:` / `：` server autocomplete. Independent of `;`/`^`,
+                // but yields cleanly whenever `@` owns the current input event.
                 // Suppressed during IME composition and on the input event
                 // immediately following a paste.
-                const serverTrigger = (inputIsComposing || serverPasteSuppressed)
+                const serverTrigger = (inputIsComposing || serverPasteSuppressed || atOwnsInput)
                   ? null
                   : matchInlineServerTrigger(text);
                 if (serverTrigger !== null) {
@@ -19450,7 +19459,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   setServerQuery(serverTrigger);
                   setServerHighlightIdx(0);
                   setServerPickerOpen(true);
-                } else if (serverPickerOpen) {
+                } else if (serverPickerOpen || atOwnsInput) {
                   clearInlineTriggerRange('server');
                   setServerPickerOpen(false);
                   setServerQuery('');
