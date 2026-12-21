@@ -998,4 +998,14 @@ describe('AtPicker', () => {
     expect(screen.getByText('app.tsx')).toBeDefined();
     assertFocusedBackPreservesKeys('files');
   });
+
+  it('uses a viewport-clamped 360px maxHeight so all 7 categories fit without scrolling', () => {
+    const { container } = renderPicker();
+    const picker = container.querySelector('.at-picker') as HTMLElement | null;
+    expect(picker).not.toBeNull();
+    expect(picker!.getAttribute('style') ?? '').toContain('min(360px, max(96px, calc(var(--vvh, var(--imcodes-ui-dvh, 100vh)) - var(--sat, 0px) - 120px)))');
+    expect(picker!.getAttribute('style') ?? '').not.toContain('280');
+    expect(picker!.style.overflowY).toBe('auto');
+    expect(picker!.querySelectorAll('[role="option"]')).toHaveLength(7);
+  });
 });

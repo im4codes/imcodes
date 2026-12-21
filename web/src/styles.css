@@ -4374,7 +4374,7 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     width: auto !important;
     box-sizing: border-box !important;
     transform: translateY(-100%) !important;
-    max-height: min(280px, max(96px, calc(var(--vvh, var(--imcodes-ui-dvh)) - var(--sat, 0px) - 106px))) !important;
+    max-height: min(360px, max(96px, calc(var(--vvh, var(--imcodes-ui-dvh)) - var(--sat, 0px) - 106px))) !important;
     overflow-y: auto !important;
     z-index: calc(var(--mobile-fullscreen-window-z) + 10) !important;
   }

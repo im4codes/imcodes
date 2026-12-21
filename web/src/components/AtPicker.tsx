@@ -101,7 +101,7 @@ const containerStyle: Record<string, string | number> = {
   bottom: '100%',
   left: 0,
   right: 0,
-  maxHeight: 280,
+  maxHeight: 'min(360px, max(96px, calc(var(--vvh, var(--imcodes-ui-dvh, 100vh)) - var(--sat, 0px) - 120px)))',
   overflowY: 'auto',
   background: 'var(--light-bg-elevated, #14181f)',
   border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
