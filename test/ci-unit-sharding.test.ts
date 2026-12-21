@@ -708,7 +708,7 @@ function evalPrSafeMacRunsOn(
     const mobileMacJobs = Object.values(mobileSpeech.jobs).filter((job) => isArm64MacRunner(job['runs-on']));
     expect(mobileMacJobs).toHaveLength(1);
     const mobileMacJob = mobileMacJobs[0]!;
-    assertForkPrMacFallback(mobileMacJob['runs-on']);
+    expect(mobileMacJob['runs-on']).toBe('macos-26');
     const selectXcodeIdx = mobileMacJob.steps.findIndex((s) => (s.name ?? '').includes('Select Xcode 26'));
     const recordToolchainIdx = mobileMacJob.steps.findIndex((s) => s.name === 'Record Capacitor 8 toolchain');
     const metalIdx = mobileMacJob.steps.findIndex((s) => (s.run ?? '').includes('MetalToolchain'));
@@ -897,7 +897,7 @@ function evalPrSafeMacRunsOn(
     });
 
     // Zero macos-15-intel jobs remain across .github/workflows/; macos-15 may ONLY appear inside the
-    // fork-PR fallback runs-on expression on pull_request-capable workflows; macos-26 only in build-pc-app manual fallback.
+    // fork-PR fallback runs-on expression on pull_request-capable workflows; macos-26 only in build-pc-app manual fallback and mobile-speech ios-simulator.
     for (const wfPath of globSync('.github/workflows/*.{yml,yaml}', { cwd: REPO_ROOT })) {
       const raw = readFileSync(join(REPO_ROOT, wfPath), 'utf8');
       expect(raw, `${wfPath} must not reference macos-15-intel`).not.toContain('macos-15-intel');
@@ -905,7 +905,7 @@ function evalPrSafeMacRunsOn(
         .replaceAll(FORK_PR_FALLBACK_RUNS_ON_EXPR, '__FORK_PR_FALLBACK__')
         .replaceAll(MATRIX_FORK_PR_FALLBACK_RUNS_ON_EXPR, '__MATRIX_FORK_PR_FALLBACK__');
       expect(strippedFallback, `${wfPath} must only reference macos-15 in fork-PR fallback`).not.toContain('macos-15');
-      if (wfPath !== '.github/workflows/build-pc-app.yml') {
+      if (wfPath !== '.github/workflows/build-pc-app.yml' && wfPath !== '.github/workflows/mobile-speech.yml') {
         expect(raw, `${wfPath} must not reference macos-26`).not.toContain('macos-26');
       }
     }
