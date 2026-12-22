@@ -9251,8 +9251,13 @@ html[data-theme="light"] .single-agent-dialog-checkbox {
 
 html[data-theme="light"] .session-settings-pool-model-select {
   color: var(--light-text);
+  opacity: 1;
   background: #ffffff;
-  border-color: var(--light-border);
+  border-color: var(--light-border-strong);
+}
+
+html[data-theme="light"] .session-settings-pool-model-select:disabled {
+  cursor: default;
 }
 
 html[data-theme="light"] .session-settings-pool-quick-feedback.is-success {
@@ -11202,7 +11207,7 @@ html[data-theme="light"] .session-settings-pool-add:disabled,
 html[data-theme="light"] .session-agent-refresh-btn:disabled,
 html[data-theme="light"] .session-agent-card:disabled,
 html[data-theme="light"] .session-agent-card.is-unavailable,
-html[data-theme="light"] .session-settings-pool-option.is-configured-only,
+html[data-theme="light"] .session-settings-pool-option.is-configured-only .session-settings-pool-option-label,
 html[data-theme="light"] .shared-entry-row:disabled,
 html[data-theme="light"] .shared-entries-refresh:disabled,
 html[data-theme="light"] .share-revoke-btn:disabled,

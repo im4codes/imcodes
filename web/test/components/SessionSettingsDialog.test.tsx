@@ -51,6 +51,26 @@ vi.mock('../../src/api.js', () => ({
   fetchSessionSupervisorDefaults: (...args: unknown[]) => fetchSupervisorDefaultsMock(...args),
   fetchSessionSupervisorExecutionPoolCatalog: (...args: unknown[]) => fetchExecutionPoolCatalogMock(...args),
   saveSessionSupervisorDefaults: (_serverId: string, _sessionName: string, value: unknown) => saveSupervisorDefaultsMock(value),
+  saveSessionSupervisorDefaultsState: async (
+    _serverId: string,
+    _sessionName: string,
+    value: unknown,
+    options?: { deviceOverrideEnabled?: boolean },
+  ) => {
+    const res = await saveSupervisorDefaultsMock(value);
+    if (res && typeof res === 'object' && ('accountUpdateFailed' in res || 'effectiveScope' in res)) {
+      return res;
+    }
+    const deviceOverrideEnabled = options?.deviceOverrideEnabled === true;
+    return {
+      defaults: res,
+      accountDefaults: deviceOverrideEnabled ? null : res,
+      deviceDefaults: deviceOverrideEnabled ? res : null,
+      deviceOverrideEnabled,
+      effectiveScope: deviceOverrideEnabled ? 'device' : 'account',
+      canEditAccountDefaults: true,
+    };
+  },
   saveSupervisorDefaults: (...args: unknown[]) => saveSupervisorDefaultsMock(...args),
   switchExecutionPoolModels: (...args: unknown[]) => switchExecutionPoolModelsMock(...args),
   getUserPref: (key?: string) => (
@@ -2771,15 +2791,30 @@ describe('SessionSettingsDialog supervision', () => {
     const targetEconomyModel = [...economySelect.options].map((opt) => opt.value).find((id) => id.includes('haiku'));
     expect(targetEconomyModel).toBeTruthy();
 
-    // Unchecked live card does NOT render an inline model dropdown.
-    expect(screen.queryByTestId(`supervision-execution-pool-model-primary-${uncheckedLiveCap}`)).toBeNull();
-    expect(screen.queryByTestId(`supervision-execution-pool-model-economy-${uncheckedLiveCap}`)).toBeNull();
+    // Unchecked live cards ALSO render enabled inline model dropdowns (primary & economy).
+    const uncheckedPrimarySelect = screen.getByTestId(
+      `supervision-execution-pool-model-primary-${uncheckedLiveCap}`,
+    ) as HTMLSelectElement;
+    const uncheckedEconomySelect = screen.getByTestId(
+      `supervision-execution-pool-model-economy-${uncheckedLiveCap}`,
+    ) as HTMLSelectElement;
+    expect(uncheckedPrimarySelect.disabled).toBe(false);
+    expect(uncheckedEconomySelect.disabled).toBe(false);
+
+    // Clicking card title or session list text does NOT toggle the checkbox; clicking checkbox itself DOES.
+    const primaryCheckbox = screen.getByLabelText('primary:configured:claude-code-sdk:custom-claude-9') as HTMLInputElement;
+    const economyCheckbox = screen.getByLabelText('economy:deck_sub_eco_1') as HTMLInputElement;
+    const economySection = screen.getByTestId('supervision-execution-pool-economy');
+    fireEvent.click(within(economySection).getByText('Eco CC'));
+    fireEvent.click(within(economySection).getByText('deck_sub_eco_1 · ×1'));
+    expect(economyCheckbox.checked).toBe(true);
+    fireEvent.click(screen.getByText('configuredPoolModel'));
+    expect(primaryCheckbox.checked).toBe(true);
 
     // Batch switch panel remains intact below.
     expect(screen.getByTestId('execution-pool-batch-switch-toggle')).toBeTruthy();
 
     // Clicking & switching inline dropdown must not toggle checkbox and calls switchExecutionPoolModels.
-    const primaryCheckbox = screen.getByLabelText('primary:configured:claude-code-sdk:custom-claude-9') as HTMLInputElement;
     const loadsBefore = fetchSupervisorDefaultsMock.mock.calls.length;
     expect(primarySelect.disabled).toBe(false);
     fireEvent.click(primarySelect);
@@ -2825,10 +2860,224 @@ describe('SessionSettingsDialog supervision', () => {
     expect(ecoFeedback.textContent).toContain('quick_switch_failed');
     expect((screen.getByLabelText('economy:deck_sub_eco_1') as HTMLInputElement).checked).toBe(true);
 
-    // Unsaved draft disables inline dropdowns and sets hint title.
+    // Toggling a live checkbox off keeps inline dropdowns enabled, and toggling it back on clears unsaved draft state.
+    const liveEcoToggle = screen.getByLabelText('economy:deck_sub_eco_1') as HTMLInputElement;
+    fireEvent.click(liveEcoToggle);
+    expect(liveEcoToggle.checked).toBe(false);
+    const ecoSelectWithDraft = screen.getByTestId(`supervision-execution-pool-model-economy-${economyLiveCap}`) as HTMLSelectElement;
+    expect(ecoSelectWithDraft.disabled).toBe(false);
+    expect(ecoSelectWithDraft.title).toBe('');
+    fireEvent.click(liveEcoToggle);
+    expect(liveEcoToggle.checked).toBe(true);
+    await waitFor(() => {
+      expect(screen.queryByTestId('execution-pool-batch-switch-unsaved')).toBeNull();
+    });
+
+    // Unchecking the sole primary entry leaves an invalid draft, yet inline dropdowns stay enabled;
+    // switching a checked economy card surfaces inline validation error instead of saving.
     fireEvent.click(screen.getByLabelText('primary:configured:claude-code-sdk:custom-claude-9'));
-    expect((screen.getByTestId(`supervision-execution-pool-model-economy-${economyLiveCap}`) as HTMLSelectElement).disabled).toBe(true);
-    expect((screen.getByTestId(`supervision-execution-pool-model-economy-${economyLiveCap}`) as HTMLSelectElement).title)
-      .toContain('quickSwitchUnsavedHint');
+    const ecoSelectInvalidDraft = screen.getByTestId(`supervision-execution-pool-model-economy-${economyLiveCap}`) as HTMLSelectElement;
+    expect(ecoSelectInvalidDraft.disabled).toBe(false);
+    expect(ecoSelectInvalidDraft.title).toBe('');
+    act(() => {
+      ecoSelectInvalidDraft.value = targetEconomyModel!;
+      ecoSelectInvalidDraft.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('execution-pool-quick-switch-feedback-economy').textContent).toContain('modelRequired');
+    });
+    expect(saveSupervisorDefaultsMock).not.toHaveBeenCalled();
+  });
+
+  it('supports unchecked sessionsOnly quick switching while preserving drafts, auto-saving valid checked drafts with downgrade, and fallback catalogs', async () => {
+    const primaryLiveCap = 'supervision-exec-v1:transport:claude-code-sdk:anthropic:claude-sonnet-4-5';
+    const cursorLiveCap = 'supervision-exec-v1:transport:cursor-headless:cursor:auto';
+    const agyLiveCap = `supervision-exec-v1:transport:${AGY_SDK_PROVIDER_ID}:google:${AGY_DEFAULT_MODEL_ID}`;
+
+    const initialDefaults = {
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [{
+            capabilityId: primaryLiveCap,
+            runtimeType: 'transport',
+            agentType: 'claude-code-sdk',
+            providerFamily: 'anthropic',
+            model: 'claude-sonnet-4-5',
+            role: 'executor',
+          }],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+        economyTaskPool: {
+          configs: [],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+      },
+    };
+    fetchSupervisorDefaultsMock.mockResolvedValue(initialDefaults);
+    fetchExecutionPoolCatalogMock.mockResolvedValue([
+      {
+        sessionName: 'deck_sub_cc_1', parentSession: 'deck_proj_brain', type: 'claude-code-sdk', runtimeType: 'transport',
+        label: 'Live CC', activeModel: 'claude-sonnet-4-5', providerId: 'anthropic', ccPresetId: null,
+        capabilityId: primaryLiveCap, ownerCatalog: true,
+      },
+      {
+        sessionName: 'deck_sub_cursor_1', parentSession: 'deck_proj_brain', type: 'cursor-headless', runtimeType: 'transport',
+        label: 'Live Cursor', activeModel: 'auto', providerId: 'cursor', ccPresetId: null,
+        capabilityId: cursorLiveCap, ownerCatalog: true,
+      },
+      {
+        sessionName: 'deck_sub_agy_1', parentSession: 'deck_proj_brain', type: AGY_SDK_PROVIDER_ID, runtimeType: 'transport',
+        label: 'Live AGY', activeModel: AGY_DEFAULT_MODEL_ID, providerId: 'google', ccPresetId: null,
+        capabilityId: agyLiveCap, ownerCatalog: true,
+      },
+    ]);
+    // Seed a degraded single-model live catalog for agy-sdk to verify static fallback stays available.
+    window.sessionStorage.setItem(
+      `imcodes:transport-models:${AGY_SDK_PROVIDER_ID}\0\0deck_proj_brain`,
+      JSON.stringify({
+        models: [{ id: AGY_DEFAULT_MODEL_ID }],
+        defaultModel: AGY_DEFAULT_MODEL_ID,
+        hasLiveCatalog: true,
+      }),
+    );
+
+    switchExecutionPoolModelsMock.mockResolvedValue({
+      ok: true,
+      dryRun: false,
+      configUpdated: false,
+      changed: false,
+      updatedEntries: [],
+      unchangedEntries: [],
+      matchedEntries: [],
+      sessionResults: [{
+        sessionName: 'deck_sub_cursor_1',
+        pool: 'primary',
+        fromProvider: 'cursor-headless',
+        toProvider: 'cursor-headless',
+        fromModel: 'auto',
+        toModel: 'composer-2.5',
+        status: 'switched',
+      }],
+    });
+    saveSupervisorDefaultsMock.mockResolvedValue({
+      ok: true,
+      accountUpdateFailed: true,
+      accountUpdateFailureReason: 'shared_participant_account_defaults_forbidden',
+      defaults: initialDefaults,
+      accountDefaults: initialDefaults,
+      deviceDefaults: initialDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+    });
+
+    render(
+      <SessionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    // cursor-headless renders a multi-option dropdown with CURSOR_HEADLESS_MODEL_IDS.
+    const cursorSelect = await screen.findByTestId(
+      `supervision-execution-pool-model-primary-${cursorLiveCap}`,
+    ) as HTMLSelectElement;
+    expect([...cursorSelect.options].map((o) => o.value)).toEqual(
+      expect.arrayContaining(['auto', 'composer-2.5-fast', 'composer-2.5']),
+    );
+
+    // Degraded single-model agy-sdk live catalog still falls back to static AGY_MODEL_IDS (>1 options).
+    const agySelect = screen.getByTestId(
+      `supervision-execution-pool-model-primary-${agyLiveCap}`,
+    ) as HTMLSelectElement;
+    expect(agySelect.options.length).toBeGreaterThan(1);
+
+    // Create an unsaved draft by checking cursor into economy.
+    const cursorEcoCheckbox = screen.getByLabelText('economy:deck_sub_cursor_1') as HTMLInputElement;
+    fireEvent.click(cursorEcoCheckbox);
+    expect(cursorEcoCheckbox.checked).toBe(true);
+
+    // Unchecked primary cursor quick-switch sends sessionsOnly: true with sessionNames and preserves unsaved draft!
+    act(() => {
+      cursorSelect.value = 'composer-2.5';
+      cursorSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1);
+    });
+    expect(switchExecutionPoolModelsMock.mock.calls[0]?.[2]).toEqual({
+      switches: [{
+        pool: 'primary',
+        provider: 'cursor-headless',
+        fromModel: 'auto',
+        toModel: 'composer-2.5',
+      }],
+      sessionNames: ['deck_sub_cursor_1'],
+      sessionsOnly: true,
+      switchSessions: true,
+      skipBusySessions: true,
+      dryRun: false,
+      scope: 'device',
+    });
+    await waitFor(() => {
+      expect((screen.getByTestId(`supervision-execution-pool-model-primary-${cursorLiveCap}`) as HTMLSelectElement).disabled).toBe(false);
+    });
+    expect((screen.getByLabelText('economy:deck_sub_cursor_1') as HTMLInputElement).checked).toBe(true);
+
+    // Unchecked primary CC card allows excluded dev model (haiku); checked primary CC card filters it out.
+    const checkedPrimaryCcSelect = screen.getByTestId(
+      `supervision-execution-pool-model-primary-${primaryLiveCap}`,
+    ) as HTMLSelectElement;
+    expect([...checkedPrimaryCcSelect.options].some((o) => o.value.includes('haiku'))).toBe(false);
+    // Temporarily check cursor into primary and uncheck CC in primary so CC becomes an unchecked primary card.
+    const cursorPrimaryCheckbox = screen.getByLabelText('primary:deck_sub_cursor_1') as HTMLInputElement;
+    const ccPrimaryCheckbox = screen.getByLabelText('primary:deck_sub_cc_1') as HTMLInputElement;
+    fireEvent.click(cursorPrimaryCheckbox);
+    fireEvent.click(ccPrimaryCheckbox);
+    const uncheckedPrimaryCcSelect = screen.getByTestId(
+      `supervision-execution-pool-model-primary-${primaryLiveCap}`,
+    ) as HTMLSelectElement;
+    expect([...uncheckedPrimaryCcSelect.options].some((o) => o.value.includes('haiku'))).toBe(true);
+    // Restore CC checked in primary and cursor unchecked in primary.
+    fireEvent.click(ccPrimaryCheckbox);
+    fireEvent.click(cursorPrimaryCheckbox);
+
+    // Checked card quick-switch with valid unsaved draft auto-saves draft first;
+    // when saveState downgrades account -> device, switchExecutionPoolModels runs with scope: 'device'.
+    const accountToggle = screen.getByTestId('edit-account-defaults-toggle') as HTMLInputElement;
+    fireEvent.click(accountToggle);
+    fireEvent.click(screen.getByLabelText('economy:deck_sub_cursor_1'));
+    const targetPrimaryModel = [...checkedPrimaryCcSelect.options].map((o) => o.value).find((id) => id.includes('opus'))!;
+    act(() => {
+      checkedPrimaryCcSelect.value = targetPrimaryModel;
+      checkedPrimaryCcSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(saveSupervisorDefaultsMock).toHaveBeenCalledTimes(1);
+      expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2);
+    });
+    expect(switchExecutionPoolModelsMock.mock.calls[1]?.[2]).toMatchObject({
+      switches: [{
+        pool: 'primary',
+        provider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: targetPrimaryModel,
+      }],
+      switchSessions: true,
+      skipBusySessions: true,
+      dryRun: false,
+      scope: 'device',
+    });
   });
 });

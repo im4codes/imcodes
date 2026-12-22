@@ -75,7 +75,7 @@ import {
 import {
   type SessionSettingsOpenIntent,
 } from '../session-settings-open-intent.js';
-import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, DEFAULT_CLAUDE_CODE_MODEL_ID, mergeModelSuggestions } from '../../../src/shared/models/options.js';
+import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, CURSOR_HEADLESS_MODEL_IDS, DEFAULT_CLAUDE_CODE_MODEL_ID, mergeModelSuggestions } from '../../../src/shared/models/options.js';
 import { getKnownQwenModelOptions } from '@shared/qwen-models.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
 import { dispatchSessionModelSwitch } from '../session-model-switch.js';
@@ -393,6 +393,9 @@ function resolveStaticModelOptionsForAgentType(agentType: string): string[] {
   if (agentType === 'codex' || agentType === 'codex-sdk') {
     return [...CODEX_MODEL_IDS];
   }
+  if (agentType === 'cursor-headless') {
+    return [...CURSOR_HEADLESS_MODEL_IDS];
+  }
   if (agentType === 'qwen') {
     return getKnownQwenModelOptions().map((entry) => entry.id);
   }
@@ -461,9 +464,10 @@ function PoolEntryModelSelect({
   sessionName,
   pool,
   config,
+  isChecked,
+  sessionNames,
   disabled,
   switching,
-  hasUnsavedDraft,
   onQuickSwitch,
 }: {
   t: (key: string, params?: Record<string, unknown>) => string;
@@ -471,10 +475,16 @@ function PoolEntryModelSelect({
   sessionName: string;
   pool: SupervisionExecutionPoolKind;
   config: SupervisionExecutionConfig;
+  isChecked: boolean;
+  sessionNames?: readonly string[];
   disabled: boolean;
   switching: boolean;
-  hasUnsavedDraft: boolean;
-  onQuickSwitch: (pool: SupervisionExecutionPoolKind, config: SupervisionExecutionConfig, toModel: string) => void;
+  onQuickSwitch: (
+    pool: SupervisionExecutionPoolKind,
+    config: SupervisionExecutionConfig,
+    toModel: string,
+    context: { isChecked: boolean; sessionNames?: readonly string[] },
+  ) => void;
 }) {
   const dynamicModels = useTransportModels(
     ws ?? null,
@@ -487,7 +497,9 @@ function PoolEntryModelSelect({
     [dynamicModels.models],
   );
   const options = useMemo(() => {
-    const merged = config.agentType === AGY_SDK_PROVIDER_ID && dynamicModels.models.length > 0
+    const merged = config.agentType === AGY_SDK_PROVIDER_ID
+      && dynamicModels.hasLiveCatalog
+      && dynamicModels.models.length > 1
       ? mergeModelSuggestions(
           [config.model],
           dynamicModels.models.map((entry) => entry.id),
@@ -497,11 +509,11 @@ function PoolEntryModelSelect({
             .filter((value): value is string => !!value),
           dynamicModels.models.map((entry) => entry.id),
         );
-    const filtered = pool === 'primary'
+    const filtered = pool === 'primary' && isChecked
       ? merged.filter((modelId) => modelId === config.model || !isExcludedDevelopmentModel(modelId))
       : merged;
     return filtered.includes(config.model) ? filtered : [config.model, ...filtered];
-  }, [config.agentType, config.model, dynamicModels.defaultModel, dynamicModels.models, pool]);
+  }, [config.agentType, config.model, dynamicModels.defaultModel, dynamicModels.hasLiveCatalog, dynamicModels.models, isChecked, pool]);
 
   if (options.length <= 1) {
     return <span>{labelForPoolAgentType(t, config.agentType)} · {config.model}</span>;
@@ -520,15 +532,14 @@ function PoolEntryModelSelect({
           model: config.model,
         })}
         value={config.model}
-        disabled={disabled || switching || hasUnsavedDraft}
-        title={hasUnsavedDraft ? t('session.supervision.quickSwitchUnsavedHint') : undefined}
+        disabled={disabled || switching}
         onClick={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
         onChange={(e) => {
           e.stopPropagation();
           const nextModel = (e.target as HTMLSelectElement).value;
-          if (!nextModel || nextModel === config.model || hasUnsavedDraft) return;
-          onQuickSwitch(pool, config, nextModel);
+          if (!nextModel || nextModel === config.model) return;
+          onQuickSwitch(pool, config, nextModel, { isChecked, sessionNames });
         }}
       >
         {options.map((modelId) => (
@@ -548,7 +559,6 @@ function SupervisionExecutionPoolsEditor({
   saving,
   quickSwitchDisabled,
   quickSwitching,
-  hasUnsavedDraft,
   quickSwitchFeedback,
   pools,
   candidates,
@@ -562,12 +572,16 @@ function SupervisionExecutionPoolsEditor({
   saving: boolean;
   quickSwitchDisabled?: boolean;
   quickSwitching?: boolean;
-  hasUnsavedDraft?: boolean;
   quickSwitchFeedback?: Partial<Record<SupervisionExecutionPoolKind, QuickSwitchFeedbackState | null>>;
   pools: SupervisionExecutionPoolsConfig;
   candidates: readonly SupervisionExecutionPoolCandidate[];
   onAddPoolSession?: (pool: SupervisionExecutionPoolKind) => void;
-  onQuickSwitchModel?: (pool: SupervisionExecutionPoolKind, config: SupervisionExecutionConfig, toModel: string) => void;
+  onQuickSwitchModel?: (
+    pool: SupervisionExecutionPoolKind,
+    config: SupervisionExecutionConfig,
+    toModel: string,
+    context: { isChecked: boolean; sessionNames?: readonly string[] },
+  ) => void;
   onChange: (pools: SupervisionExecutionPoolsConfig) => void;
 }) {
   const selected = (pool: SupervisionExecutionPoolKind, capabilityId: string): boolean => (
@@ -663,20 +677,21 @@ function SupervisionExecutionPoolsEditor({
                   disabled={saving}
                 />
                 <div class="session-settings-pool-option-copy">
-                  <label class="session-settings-pool-option-label" htmlFor={checkboxId}>
+                  <div class="session-settings-pool-option-label">
                     <strong>{candidate.label}</strong>
                     <span>{candidate.sessionNames.join(', ')} · ×{candidate.matchingSessionCount}</span>
-                  </label>
-                  {isChecked && onQuickSwitchModel && !quickSwitchDisabled ? (
+                  </div>
+                  {onQuickSwitchModel && !quickSwitchDisabled ? (
                     <PoolEntryModelSelect
                       t={t}
                       ws={ws}
                       sessionName={sessionName ?? ''}
                       pool={pool}
                       config={activeConfig}
+                      isChecked={isChecked}
+                      sessionNames={candidate.sessionNames}
                       disabled={saving}
                       switching={Boolean(quickSwitching)}
-                      hasUnsavedDraft={Boolean(hasUnsavedDraft)}
                       onQuickSwitch={onQuickSwitchModel}
                     />
                   ) : (
@@ -700,10 +715,10 @@ function SupervisionExecutionPoolsEditor({
                   disabled={saving}
                 />
                 <div class="session-settings-pool-option-copy">
-                  <label class="session-settings-pool-option-label" htmlFor={checkboxId}>
+                  <div class="session-settings-pool-option-label">
                     <strong>{t('session.supervision.configuredPoolModel')}</strong>
                     <span>{t('session.supervision.configuredPoolModelUnavailable')}</span>
-                  </label>
+                  </div>
                   {onQuickSwitchModel && !quickSwitchDisabled ? (
                     <PoolEntryModelSelect
                       t={t}
@@ -711,9 +726,9 @@ function SupervisionExecutionPoolsEditor({
                       sessionName={sessionName ?? ''}
                       pool={pool}
                       config={config}
+                      isChecked
                       disabled={saving}
                       switching={Boolean(quickSwitching)}
-                      hasUnsavedDraft={Boolean(hasUnsavedDraft)}
                       onQuickSwitch={onQuickSwitchModel}
                     />
                   ) : (
@@ -1667,12 +1682,14 @@ export function SessionSettingsDialog({
     setEditedAccountScope((current) => (current?.scopeKey === submittedScopeKey ? null : current));
   };
 
-  const executionPoolHasUnsavedDraft = activeEditedExecutionPools !== null || deviceOverrideChanged;
+  const executionPoolHasUnsavedDraft = supervisorDefaultsLoadedOk
+    && (deviceOverrideChanged || (activeEditedExecutionPools !== null && hasGlobalDefaultsChanges));
 
   const handleQuickSwitchPoolModel = async (
     pool: SupervisionExecutionPoolKind,
     config: SupervisionExecutionConfig,
     toModel: string,
+    context: { isChecked: boolean; sessionNames?: readonly string[] },
   ): Promise<void> => {
     if (
       !canControlAutomaticSupervision
@@ -1681,29 +1698,119 @@ export function SessionSettingsDialog({
       || batchSwitching
       || supervisorDefaultsPending
       || !supervisorDefaultsLoadedOk
-      || executionPoolHasUnsavedDraft
       || !toModel
       || toModel === config.model
     ) {
       return;
     }
+    const requestedScope: SupervisorDefaultsWritableScope = explicitAccountScope
+      ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+      : SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+    const switchRule = {
+      pool,
+      provider: config.agentType,
+      fromModel: config.model,
+      ...(config.ccPresetId ? { ccPresetId: config.ccPresetId } : {}),
+      toModel,
+    };
+
+    if (!context.isChecked) {
+      const targetSessions = [...new Set((context.sessionNames ?? []).map((name) => name.trim()).filter(Boolean))];
+      if (targetSessions.length === 0) return;
+      setBatchSwitching(true);
+      setQuickSwitchFeedback((prev) => ({
+        ...prev,
+        [pool]: { status: 'switching', fromModel: config.model, toModel },
+      }));
+      try {
+        const result = await switchExecutionPoolModels(serverId, sessionName, {
+          switches: [switchRule],
+          sessionNames: targetSessions,
+          sessionsOnly: true,
+          switchSessions: true,
+          skipBusySessions: true,
+          dryRun: false,
+          scope: requestedScope,
+        });
+        setQuickSwitchFeedback((prev) => ({
+          ...prev,
+          [pool]: { status: 'success', result, toModel },
+        }));
+        if (result.accountUpdateFailed) {
+          setDowngradeNotice(formatAccountDowngradeNotice(result));
+        }
+        await supervisorDefaultsPref.reload().catch(() => undefined);
+      } catch (err) {
+        setQuickSwitchFeedback((prev) => ({
+          ...prev,
+          [pool]: { status: 'error', message: err instanceof Error ? err.message : String(err) },
+        }));
+      } finally {
+        setBatchSwitching(false);
+      }
+      return;
+    }
+
+    if (executionPoolHasUnsavedDraft) {
+      if (globalDefaultsSaveBlocked || (!disablingOverrideWithoutAccountEdit && !draftSupervisorDefaults)) {
+        setQuickSwitchFeedback((prev) => ({
+          ...prev,
+          [pool]: { status: 'error', message: t('session.supervision.defaultsLoadFailed') },
+        }));
+        return;
+      }
+      if (!globalDefaultsValid) {
+        setQuickSwitchFeedback((prev) => ({
+          ...prev,
+          [pool]: { status: 'error', message: t('session.supervision.validation.modelRequired') },
+        }));
+        return;
+      }
+    }
+
+    const submittedScopeKey = defaultsScopeKey;
     setBatchSwitching(true);
     setQuickSwitchFeedback((prev) => ({
       ...prev,
       [pool]: { status: 'switching', fromModel: config.model, toModel },
     }));
     try {
+      let effectiveScope: SupervisorDefaultsWritableScope = requestedScope;
+      if (executionPoolHasUnsavedDraft) {
+        let savedDefaultsState: SessionSupervisorDefaultsState | null = null;
+        if (disablingOverrideWithoutAccountEdit) {
+          savedDefaultsState = await supervisorDefaultsPref.saveState(null, {
+            deviceOverrideEnabled: false,
+            ...(canEditAccountDefaults ? { scope: 'account' } : {}),
+          });
+          effectiveScope = canEditAccountDefaults
+            ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+            : SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+        } else if (explicitAccountScope) {
+          savedDefaultsState = await supervisorDefaultsPref.saveState(draftSupervisorDefaults!, {
+            scope: 'account',
+            ...(deviceOverrideChanged && !activeDeviceOverrideEnabled ? { deviceOverrideEnabled: false } : {}),
+          });
+        } else {
+          savedDefaultsState = await supervisorDefaultsPref.saveState(draftSupervisorDefaults!, {
+            deviceOverrideEnabled: true,
+            scope: 'device',
+          });
+        }
+        if (savedDefaultsState?.accountUpdateFailed === true) {
+          setDowngradeNotice(formatAccountDowngradeNotice(savedDefaultsState));
+          effectiveScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+        }
+        setEditedExecutionPools((current) => (current?.scopeKey === submittedScopeKey ? null : current));
+        setEditedDeviceOverride((current) => (current?.scopeKey === submittedScopeKey ? null : current));
+        setEditedAccountScope((current) => (current?.scopeKey === submittedScopeKey ? null : current));
+      }
       const result = await switchExecutionPoolModels(serverId, sessionName, {
-        switches: [{
-          pool,
-          provider: config.agentType,
-          fromModel: config.model,
-          toModel,
-        }],
+        switches: [switchRule],
         switchSessions: true,
         skipBusySessions: true,
         dryRun: false,
-        scope: explicitAccountScope ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+        scope: effectiveScope,
       });
       setQuickSwitchFeedback((prev) => ({
         ...prev,
@@ -1918,7 +2025,6 @@ export function SessionSettingsDialog({
           saving={saving || batchSwitching || !canControlAutomaticSupervision || accountDefaultsReadOnly}
           quickSwitchDisabled={!canControlAutomaticSupervision || accountDefaultsReadOnly || !supervisorDefaultsLoadedOk}
           quickSwitching={batchSwitching || supervisorDefaultsPending}
-          hasUnsavedDraft={executionPoolHasUnsavedDraft}
           quickSwitchFeedback={quickSwitchFeedback}
           pools={supervisorDefaultsExecutionPools}
           candidates={executionPoolCandidates}
