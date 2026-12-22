@@ -89,20 +89,23 @@ async function encodePcmToOpusPackets(pcm: Buffer, sampleRate = REMOTE_VOICE_SAM
   });
   try {
     const preSkip48k = Math.round(encoder.getLookahead() * (48_000 / sampleRate));
+    const lookaheadInput = Math.round(encoder.getLookahead());
     const totalSamples = Math.floor(pcm.length / 2);
+    const totalPaddedSamples = totalSamples + lookaheadInput;
     const int16 = new Int16Array(totalSamples);
     for (let i = 0; i < totalSamples; i += 1) int16[i] = pcm.readInt16LE(i * 2);
 
     const packets: Uint8Array[] = [];
     const padded = new Int16Array(REMOTE_VOICE_OPUS_FRAME_SAMPLES);
     const t0 = performance.now();
-    for (let off = 0; off < totalSamples; off += REMOTE_VOICE_OPUS_FRAME_SAMPLES) {
-      const rem = totalSamples - off;
-      if (rem >= REMOTE_VOICE_OPUS_FRAME_SAMPLES) {
+    for (let off = 0; off < totalPaddedSamples; off += REMOTE_VOICE_OPUS_FRAME_SAMPLES) {
+      if (off + REMOTE_VOICE_OPUS_FRAME_SAMPLES <= totalSamples) {
         packets.push(new Uint8Array(encoder.encode(int16.subarray(off, off + REMOTE_VOICE_OPUS_FRAME_SAMPLES))));
       } else {
         padded.fill(0);
-        padded.set(int16.subarray(off, totalSamples), 0);
+        if (off < totalSamples) {
+          padded.set(int16.subarray(off, totalSamples), 0);
+        }
         packets.push(new Uint8Array(encoder.encode(padded)));
       }
     }
@@ -149,6 +152,7 @@ describe('Remote Voice Opus end-to-end compression, negotiation & fallback', () 
       channels: 1,
       preSkip: preSkip48k,
       frameDurationMs: REMOTE_VOICE_OPUS_FRAME_MS,
+      totalSamples48k: Math.round((pcm.length / 2) * 3),
     });
     const muxMs = performance.now() - tMux0;
     const ratio = wav.byteLength / ogg.byteLength;
@@ -291,7 +295,7 @@ describe('Remote Voice Opus end-to-end compression, negotiation & fallback', () 
     const newClientReady = newClientWs.sent.find((f) => f.sessionId === 's-opus' && f.type === 'voice.session.ready');
     expect(newClientReady?.codec).toBe('opus');
 
-    const rawPktB64 = Buffer.alloc(48, 0x55).toString('base64');
+    const rawPktB64 = Buffer.alloc(48, 0x48).toString('base64');
     newClientWs.emitInbound({
       type: 'voice.session.audio',
       sessionId: 's-opus',
@@ -427,6 +431,38 @@ describe('Remote Voice Opus end-to-end compression, negotiation & fallback', () 
     expect(uploads[0]!.type).toBe('audio/ogg');
     expect(String.fromCharCode(...uploads[0]!.bytes.subarray(0, 4))).toBe('OggS');
 
+    // Rejects mismatched sequential batches and spoofed 20ms headers carrying non-20ms raw packets atomically
+    const fakeWs = new MockSocket();
+    hub.handleConnection(fakeWs as unknown as WebSocket, 'u-dur-mismatch');
+    fakeWs.emitInbound({
+      type: 'voice.session.start',
+      sessionId: 's-dur',
+      targetDeviceId: TEST_SERVICE.id,
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      supportedCodecs: ['opus'],
+    });
+    await flushAsync();
+    const pkt20ms = Buffer.alloc(40, 0x48).toString('base64');
+    const pkt40ms = Buffer.alloc(40, 0x50).toString('base64');
+    fakeWs.emitInbound({
+      type: 'voice.session.audio',
+      sessionId: 's-dur',
+      codec: 'opus',
+      opusPacketsBase64: [pkt20ms],
+      frameDurationMs: 40,
+    });
+    fakeWs.emitInbound({
+      type: 'voice.session.audio',
+      sessionId: 's-dur',
+      codec: 'opus',
+      opusPacketsBase64: [pkt20ms, pkt40ms],
+      frameDurationMs: 20,
+    });
+    expect(fakeWs.sent.filter((f) => f.type === 'voice.session.error' && f.code === 'invalid_frame')).toHaveLength(2);
+    const durSession = (hub as unknown as { sessions: Map<string, { pendingOpusDurationMs: number; totalAudioBytes: number }> }).sessions.get('s-dur')!;
+    expect(durSession.pendingOpusDurationMs).toBe(0);
+    expect(durSession.totalAudioBytes).toBe(0);
+
     // Enforce max audio byte cap for Opus http_asr sessions
     const hugeWs = new MockSocket();
     hub.handleConnection(hugeWs as unknown as WebSocket, 'u-asr-cap');
@@ -444,7 +480,7 @@ describe('Remote Voice Opus end-to-end compression, negotiation & fallback', () 
       type: 'voice.session.audio',
       sessionId: 's-huge',
       codec: 'opus',
-      opusPacketsBase64: [Buffer.alloc(32, 0x77).toString('base64')],
+      opusPacketsBase64: [Buffer.alloc(32, 0x48).toString('base64')],
     });
     expect(hugeWs.sent.some((f) => f.type === 'voice.session.error' && f.code === 'chunk_too_large')).toBe(true);
 
@@ -504,9 +540,43 @@ describe('Remote Voice Opus end-to-end compression, negotiation & fallback', () 
       expect(isHttpAsrServiceOggUnsupported(service.id)).toBe(false);
     }
 
-    // Also verify encodePcm16MonoToOggOpus helper directly produces valid OggS bytes
-    const directOgg = await encodePcm16MonoToOggOpus(pcm, REMOTE_VOICE_SAMPLE_RATE);
-    expect(directOgg).not.toBeNull();
-    expect(String.fromCharCode(...directOgg!.subarray(0, 4))).toBe('OggS');
+    // Also verify encodePcm16MonoToOggOpus helper preserves exact trailing valid signal for BOTH aligned and short-tail inputs
+    for (const sampleCount of [16_000 * 2, 16_000 * 2 + 137]) {
+      const tailTone = Buffer.alloc(sampleCount * 2);
+      // Put a strong 1kHz tone in the final 20ms (320 samples) so lookahead truncation would zero it out.
+      for (let i = 0; i < sampleCount; i += 1) {
+        const amp = i >= sampleCount - 320 ? 20_000 : 8_000;
+        tailTone.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 1000 * i) / 16_000) * amp), i * 2);
+      }
+      const directOgg = await encodePcm16MonoToOggOpus(tailTone, REMOTE_VOICE_SAMPLE_RATE);
+      expect(directOgg).not.toBeNull();
+      expect(String.fromCharCode(...directOgg!.subarray(0, 4))).toBe('OggS');
+
+      if (existsSync('/usr/bin/ffmpeg')) {
+        const dir = mkdtempSync(join(tmpdir(), 'imcodes-opus-tail-'));
+        try {
+          const oggPath = join(dir, 'tail.ogg');
+          const pcmPath = join(dir, 'tail.pcm');
+          writeFileSync(oggPath, directOgg!);
+          execFileSync('/usr/bin/ffmpeg', [
+            '-v', 'error', '-y', '-i', oggPath, '-ar', '16000', '-ac', '1', '-f', 's16le', pcmPath,
+          ]);
+          const out = readFileSync(pcmPath);
+          const outSamples = out.length / 2;
+          expect(Math.abs(outSamples - sampleCount)).toBeLessThanOrEqual(4);
+          // Final 6.5ms (104 samples = encoder lookahead) MUST retain strong energy.
+          let tailEnergy = 0;
+          const tailStart = Math.max(0, outSamples - 104);
+          for (let i = tailStart; i < outSamples; i += 1) {
+            const s = out.readInt16LE(i * 2);
+            tailEnergy += s * s;
+          }
+          const tailRms = Math.sqrt(tailEnergy / (outSamples - tailStart));
+          expect(tailRms).toBeGreaterThan(5_000);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    }
   });
 });

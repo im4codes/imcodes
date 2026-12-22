@@ -9,11 +9,17 @@ export interface RemoteVoiceOpusEncoder {
   readonly sampleRate: number;
   readonly frameSamples: number;
   readonly frameDurationMs: number;
+  readonly lookaheadInputSamples: number;
   readonly lookahead48k: number;
   /** Encode a complete 20ms mono Int16 frame (320 samples at 16 kHz) to a raw Opus packet. */
   encodeFrame(frame: Int16Array): Uint8Array;
   /** Zero-pad a short trailing frame (<320 samples) to 20ms and encode it. */
   encodePaddedTail(tail: Int16Array): Uint8Array;
+  /**
+   * Flush trailing samples plus encoder lookahead as zero-padded 20ms packets so
+   * even frame-aligned inputs preserve 100% of their final valid samples.
+   */
+  flushWithLookahead(tail: Int16Array): Uint8Array[];
   free(): void;
 }
 
@@ -87,15 +93,16 @@ export async function createRemoteVoiceOpusEncoder(options?: {
   }
 
   let freed = false;
-  let lookahead48k = 312;
+  let lookaheadInputSamples = Math.round((312 * sampleRate) / 48_000);
   try {
     const la = handle.getLookahead();
     if (Number.isFinite(la) && la >= 0) {
-      lookahead48k = Math.round(la * (48_000 / sampleRate));
+      lookaheadInputSamples = Math.round(la);
     }
   } catch {
     // Keep default RFC 7845 pre-skip fallback.
   }
+  const lookahead48k = Math.round(lookaheadInputSamples * (48_000 / sampleRate));
 
   const reusableTail = new Int16Array(frameSamples);
 
@@ -103,6 +110,7 @@ export async function createRemoteVoiceOpusEncoder(options?: {
     sampleRate,
     frameSamples,
     frameDurationMs: REMOTE_VOICE_OPUS_FRAME_MS,
+    lookaheadInputSamples,
     lookahead48k,
     encodeFrame(frame: Int16Array): Uint8Array {
       if (freed) {
@@ -126,6 +134,28 @@ export async function createRemoteVoiceOpusEncoder(options?: {
       }
       const encoded = handle.encode(reusableTail, { frameSize: frameSamples });
       return new Uint8Array(encoded);
+    },
+    flushWithLookahead(tail: Int16Array): Uint8Array[] {
+      if (freed) {
+        throw new Error('opus_encoder_freed');
+      }
+      const out: Uint8Array[] = [];
+      const totalPadded = tail.length + lookaheadInputSamples;
+      if (totalPadded <= 0) return out;
+      const numFrames = Math.ceil(totalPadded / frameSamples);
+      for (let f = 0; f < numFrames; f += 1) {
+        const start = f * frameSamples;
+        reusableTail.fill(0);
+        if (start < tail.length) {
+          const copyLen = Math.min(frameSamples, tail.length - start);
+          for (let i = 0; i < copyLen; i += 1) {
+            reusableTail[i] = tail[start + i]!;
+          }
+        }
+        const encoded = handle.encode(reusableTail, { frameSize: frameSamples });
+        out.push(new Uint8Array(encoded));
+      }
+      return out;
     },
     free(): void {
       if (freed) return;

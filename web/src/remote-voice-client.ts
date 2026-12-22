@@ -1230,6 +1230,7 @@ export interface StartRemoteVoiceSessionOptions {
   getWsBaseUrl?: () => string;
   createSocket?: (url: string) => WebSocket;
   createOpusEncoder?: () => Promise<RemoteVoiceOpusEncoder | null>;
+  opusInitTimeoutMs?: number;
   preferredCodecs?: readonly RemoteVoiceAudioCodec[];
 }
 
@@ -2490,6 +2491,7 @@ export async function startRemoteVoiceSession(
   let negotiatedCodec: RemoteVoiceAudioCodec = REMOTE_VOICE_AUDIO_CODEC_PCM16;
   let opusEncoder: RemoteVoiceOpusEncoder | null = null;
   let opusEncoderSettled = !wantsOpus;
+  let opusStartSent = false;
   const opusPendingPackets: string[] = [];
   const releaseOpusEncoder = () => {
     const enc = opusEncoder;
@@ -2508,7 +2510,7 @@ export async function startRemoteVoiceSession(
       .then((enc) => {
         opusEncoderSettled = true;
         if (!enc) return null;
-        if (cancelled || terminated || endReceived) {
+        if (cancelled || terminated || endReceived || opusStartSent) {
           enc.free();
           return null;
         }
@@ -2836,23 +2838,28 @@ export async function startRemoteVoiceSession(
             if (!checkWsSendBackpressure(Date.now())) return;
           }
         }
-        if (forceRemainder && pcmQueue.length > 0) {
-          const tail = Int16Array.from(pcmQueue.splice(0, pcmQueue.length));
-          const packet = opusEncoder.encodePaddedTail(tail);
-          if (packet.byteLength > 0) {
-            opusPendingPackets.push(encodeBytesToBase64(packet));
+        if (forceRemainder) {
+          const tail = pcmQueue.length > 0 ? Int16Array.from(pcmQueue.splice(0, pcmQueue.length)) : new Int16Array(0);
+          const flushedPackets = typeof opusEncoder.flushWithLookahead === 'function'
+            ? opusEncoder.flushWithLookahead(tail)
+            : (tail.length > 0 ? [opusEncoder.encodePaddedTail(tail)] : []);
+          for (let i = 0; i < flushedPackets.length; i += 1) {
+            const pkt = flushedPackets[i]!;
+            if (pkt.byteLength > 0) {
+              opusPendingPackets.push(encodeBytesToBase64(pkt));
+            }
           }
-        }
-        if (forceRemainder && opusPendingPackets.length > 0) {
-          const batch = opusPendingPackets.splice(0, opusPendingPackets.length);
-          ws.send(JSON.stringify({
-            type: 'voice.session.audio',
-            sessionId,
-            codec: REMOTE_VOICE_AUDIO_CODEC_OPUS,
-            opusPacketsBase64: batch,
-            frameDurationMs,
-          }));
-          if (!checkWsSendBackpressure(Date.now())) return;
+          while (opusPendingPackets.length > 0) {
+            const batch = opusPendingPackets.splice(0, REMOTE_VOICE_OPUS_BATCH_PACKETS);
+            ws.send(JSON.stringify({
+              type: 'voice.session.audio',
+              sessionId,
+              codec: REMOTE_VOICE_AUDIO_CODEC_OPUS,
+              opusPacketsBase64: batch,
+              frameDurationMs,
+            }));
+            if (!checkWsSendBackpressure(Date.now())) return;
+          }
         }
       } catch {
         failActiveTransport('ws_send_failed');
@@ -3568,8 +3575,26 @@ export async function startRemoteVoiceSession(
       return { ok: false, cancelled: true, reason: 'auth_scope_changed' };
     }
 
-    if (opts.createOpusEncoder && opusEncoderInitPromise && !opusEncoderSettled) {
-      await opusEncoderInitPromise;
+    // Both production default loader and injected test factories share the exact same
+    // cancellable, bounded readiness wait before opening the session start handshake.
+    if (opusEncoderInitPromise && !opusEncoderSettled) {
+      const initBudgetMs = Math.max(10, Math.min(opts.opusInitTimeoutMs ?? 400, readyTimeoutMs));
+      let initTimer: ReturnType<typeof setTimeout> | null = null;
+      const initTimeoutP = new Promise<void>((res) => {
+        initTimer = setTimeout(res, initBudgetMs);
+      });
+      try {
+        await Promise.race([
+          opusEncoderInitPromise.then(() => undefined),
+          readyPromise.then(() => undefined),
+          initTimeoutP,
+        ]);
+      } finally {
+        if (initTimer !== null) {
+          clearTimeout(initTimer);
+          initTimer = null;
+        }
+      }
       if (cancelled || terminated) {
         opts.signal?.removeEventListener('abort', onAbortSignal);
         const drainP = drainOrAbortAudio(cancelled);
@@ -3613,6 +3638,7 @@ export async function startRemoteVoiceSession(
         opusEncoder !== null
           ? [REMOTE_VOICE_AUDIO_CODEC_OPUS, REMOTE_VOICE_AUDIO_CODEC_PCM16]
           : [REMOTE_VOICE_AUDIO_CODEC_PCM16];
+      opusStartSent = true;
       try {
         ws.send(JSON.stringify({
           type: 'voice.session.start',

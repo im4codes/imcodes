@@ -243,7 +243,17 @@ export function muxOpusPacketsToOgg(
     let headerType = 0;
     if (pageStartsWithContinuation) headerType |= OGG_HEADER_TYPE_CONTINUATION;
     if (isEos) headerType |= OGG_HEADER_TYPE_EOS;
-    const granule = pageHasCompletedPacket ? (preSkip + pageGranule) : -1;
+    // RFC 7845 Section 4: granule position MUST NOT exceed the actual decoded 48 kHz samples
+    // carried by packets completed up to this page.
+    let granule: number;
+    if (!pageHasCompletedPacket) {
+      granule = -1;
+    } else if (isEos && options.totalSamples48k !== undefined) {
+      const requested = preSkip + Math.max(0, Math.trunc(options.totalSamples48k));
+      granule = Math.min(cumulativeSamples48k, requested);
+    } else {
+      granule = pageGranule;
+    }
     pages.push(
       buildOggPage(
         segs,
@@ -264,10 +274,7 @@ export function muxOpusPacketsToOgg(
   for (let p = 0; p < validPackets.length; p += 1) {
     const packet = validPackets[p]!;
     const isLastPacket = p === validPackets.length - 1;
-    const nextGranule = isLastPacket && options.totalSamples48k !== undefined
-      ? Math.max(cumulativeSamples48k, Math.trunc(options.totalSamples48k))
-      : cumulativeSamples48k + granulePerPacket;
-    cumulativeSamples48k = nextGranule;
+    cumulativeSamples48k += granulePerPacket;
 
     let offset = 0;
     let firstSliceOfPacket = true;

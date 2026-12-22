@@ -9,6 +9,7 @@ import {
   REMOTE_VOICE_ERROR_CODES,
   REMOTE_VOICE_OPUS_MAX_PACKET_BYTES,
   REMOTE_VOICE_OPUS_MAX_PACKETS_PER_FRAME,
+  inspectOpusPacketDurationMs,
   negotiateRemoteVoiceCodec,
   parseRemoteVoiceInboundFrame,
   sanitizeRemoteVoiceSupportedCodecs,
@@ -125,16 +126,40 @@ describe('shared/ogg-opus RFC 7845 / RFC 3533 muxer', () => {
     expect(new TextDecoder().decode(pages[1]!.body.subarray(0, 8))).toBe('OpusTags');
 
     expect(pages[2]!.headerType).toBe(0x04); // EOS
-    expect(pages[2]!.granulePos).toBe(BigInt(312 + 3 * 960));
+    // Stream has 3 x 960 = 2880 decoded 48kHz samples; granule must NOT exceed capacity.
+    expect(pages[2]!.granulePos).toBe(BigInt(3 * 960));
     expect(pages[2]!.pageSeq).toBe(2);
     expect(pages[2]!.storedCrc).toBe(pages[2]!.computedCrc);
     expect(pages[2]!.segments).toEqual([60, 62, 58]);
+
+    // When caller provides totalSamples48k + lookahead flush packet, EOS trims cleanly to preSkip + totalSamples48k <= capacity.
+    const flushedOgg = muxOpusPacketsToOgg(packets, {
+      inputSampleRate: 16_000,
+      channels: 1,
+      preSkip: 312,
+      frameDurationMs: 20,
+      totalSamples48k: 2000,
+    });
+    const flushedPages = parseOggPages(flushedOgg);
+    expect(flushedPages[2]!.granulePos).toBe(BigInt(312 + 2000));
+
+    // When caller claims more samples than encoded packets hold, EOS is clamped to actual capacity.
+    const clampedOgg = muxOpusPacketsToOgg(packets, {
+      inputSampleRate: 16_000,
+      channels: 1,
+      preSkip: 312,
+      frameDurationMs: 20,
+      totalSamples48k: 3 * 960,
+    });
+    const clampedPages = parseOggPages(clampedOgg);
+    expect(clampedPages[2]!.granulePos).toBe(BigInt(3 * 960));
   });
 
   it('splits >255 lacing segments (13.5s = 675 packets) across multiple pages cleanly', () => {
     const packets = Array.from({ length: 675 }, (_, i) => {
       const p = new Uint8Array(60);
-      p[0] = i & 0xff;
+      p[0] = 0x48; // 20ms SILK WB mono
+      p[1] = i & 0xff;
       return p;
     });
     const start = performance.now();
@@ -148,25 +173,31 @@ describe('shared/ogg-opus RFC 7845 / RFC 3533 muxer', () => {
 
     const pages = parseOggPages(ogg);
     expect(pages.length).toBeGreaterThanOrEqual(5); // OpusHead + OpusTags + 3 audio pages
+    let prevGranule = 0n;
     for (let i = 0; i < pages.length; i += 1) {
       const p = pages[i]!;
       expect(p.pageSeq).toBe(i);
       expect(p.segments.length).toBeLessThanOrEqual(255);
       expect(p.storedCrc).toBe(p.computedCrc);
+      if (i >= 2) {
+        expect(p.granulePos).toBeGreaterThan(prevGranule);
+        expect(p.granulePos).toBeLessThanOrEqual(BigInt(675 * 960));
+        prevGranule = p.granulePos;
+      }
       if (i === pages.length - 1) {
         expect((p.headerType & 0x04) !== 0).toBe(true);
       } else {
         expect((p.headerType & 0x04) !== 0).toBe(false);
       }
     }
-    expect(pages[pages.length - 1]!.granulePos).toBe(BigInt(312 + 675 * 960));
+    expect(pages[pages.length - 1]!.granulePos).toBe(BigInt(675 * 960));
     expect(elapsedMs).toBeLessThan(20);
   });
 
   it('handles exact 255-byte packets and packets spanning page boundaries with continuation flag', () => {
-    const exact255 = new Uint8Array(255).fill(0xaa);
+    const exact255 = new Uint8Array(255).fill(0x48);
     // Span >2 full pages so page 3 carries only middle slices of `huge` (no packet completes -> granule -1).
-    const huge = new Uint8Array(255 * 520 + 17).fill(0xbb);
+    const huge = new Uint8Array(255 * 520 + 17).fill(0x48);
     const ogg = muxOpusPacketsToOgg([exact255, huge], {
       inputSampleRate: 16_000,
       channels: 1,
@@ -176,11 +207,11 @@ describe('shared/ogg-opus RFC 7845 / RFC 3533 muxer', () => {
     const pages = parseOggPages(ogg);
     expect(pages.length).toBeGreaterThanOrEqual(5);
     expect(pages[2]!.segments.slice(0, 2)).toEqual([255, 0]);
-    expect(pages[2]!.granulePos).toBe(BigInt(312 + 960)); // exact255 completed on page 2
+    expect(pages[2]!.granulePos).toBe(BigInt(960)); // exact255 completed on page 2
     expect((pages[3]!.headerType & 0x01) !== 0).toBe(true); // continuation of huge packet
     expect(pages[3]!.granulePos).toBe(-1n); // no packet ended on page 3
     expect((pages[4]!.headerType & 0x01) !== 0).toBe(true); // continuation of huge packet
-    expect(pages[pages.length - 1]!.granulePos).toBe(BigInt(312 + 2 * 960));
+    expect(pages[pages.length - 1]!.granulePos).toBe(BigInt(2 * 960));
     for (const p of pages) {
       expect(p.storedCrc).toBe(p.computedCrc);
     }
@@ -239,8 +270,22 @@ describe('shared/remote-voice codec negotiation and frame parsing', () => {
     }
   });
 
-  it('validates opus voice.session.audio frames and rejects malformed/oversized inputs', () => {
-    const validPkt = Buffer.alloc(60, 0x11).toString('base64');
+  it('validates opus voice.session.audio frames strictly at 20ms using raw TOC bytes and rejects malformed/oversized inputs', () => {
+    // Valid 20ms TOC bytes (RFC 6716 Section 3.1)
+    expect(inspectOpusPacketDurationMs(new Uint8Array([0x48, 0x00]))).toBe(20); // SILK WB 20ms, 1 frame
+    expect(inspectOpusPacketDurationMs(new Uint8Array([0x08, 0x00]))).toBe(20); // SILK NB 20ms, 1 frame
+    expect(inspectOpusPacketDurationMs(new Uint8Array([0x78, 0x00]))).toBe(20); // Hybrid FB 20ms, 1 frame
+    expect(inspectOpusPacketDurationMs(new Uint8Array([0xf8, 0x00]))).toBe(20); // CELT FB 20ms, 1 frame
+    expect(inspectOpusPacketDurationMs(new Uint8Array([0x40, 0x00]))).toBe(10); // SILK WB 10ms
+    expect(inspectOpusPacketDurationMs(new Uint8Array([0x50, 0x00]))).toBe(40); // SILK WB 40ms
+    expect(inspectOpusPacketDurationMs(new Uint8Array([0x55, 0x00]))).toBe(80); // SILK 40ms x 2
+    expect(inspectOpusPacketDurationMs(new Uint8Array([0x4b, 0x02]))).toBe(40); // code=3, 2 x 20ms
+    expect(inspectOpusPacketDurationMs(new Uint8Array([0x4b]))).toBeNull(); // truncated code=3
+
+    const validPkt = Buffer.alloc(60, 0x48).toString('base64');
+    const pkt10ms = Buffer.alloc(30, 0x40).toString('base64');
+    const pkt40ms = Buffer.alloc(60, 0x50).toString('base64');
+    const pkt80ms = Buffer.alloc(60, 0x55).toString('base64');
     const ok = parseRemoteVoiceInboundFrame({
       type: 'voice.session.audio',
       sessionId: 's-1',
@@ -275,7 +320,7 @@ describe('shared/remote-voice codec negotiation and frame parsing', () => {
     if (!tooMany.ok) expect(tooMany.code).toBe(REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE);
 
     // Single oversized packet
-    const oversizedPkt = Buffer.alloc(REMOTE_VOICE_OPUS_MAX_PACKET_BYTES + 1, 0x22).toString('base64');
+    const oversizedPkt = Buffer.alloc(REMOTE_VOICE_OPUS_MAX_PACKET_BYTES + 1, 0x48).toString('base64');
     const tooBig = parseRemoteVoiceInboundFrame({
       type: 'voice.session.audio',
       sessionId: 's-1',
@@ -286,7 +331,7 @@ describe('shared/remote-voice codec negotiation and frame parsing', () => {
     if (!tooBig.ok) expect(tooBig.code).toBe(REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE);
 
     // Total bytes > 64KB
-    const nearMaxPkt = Buffer.alloc(3_500, 0x33).toString('base64');
+    const nearMaxPkt = Buffer.alloc(3_500, 0x48).toString('base64');
     const totalTooBig = parseRemoteVoiceInboundFrame({
       type: 'voice.session.audio',
       sessionId: 's-1',
@@ -306,16 +351,31 @@ describe('shared/remote-voice codec negotiation and frame parsing', () => {
     expect(badB64.ok).toBe(false);
     if (!badB64.ok) expect(badB64.code).toBe(REMOTE_VOICE_ERROR_CODES.INVALID_FRAME);
 
-    // Invalid frameDurationMs
-    const badDur = parseRemoteVoiceInboundFrame({
-      type: 'voice.session.audio',
-      sessionId: 's-1',
-      codec: 'opus',
-      opusPacketsBase64: [validPkt],
-      frameDurationMs: 17,
-    });
-    expect(badDur.ok).toBe(false);
-    if (!badDur.ok) expect(badDur.code).toBe(REMOTE_VOICE_ERROR_CODES.INVALID_FRAME);
+    // Non-20ms declared frameDurationMs (even standard Opus durations 10/40/60) rejected
+    for (const dur of [2.5, 5, 10, 17, 40, 60]) {
+      const badDur = parseRemoteVoiceInboundFrame({
+        type: 'voice.session.audio',
+        sessionId: 's-1',
+        codec: 'opus',
+        opusPacketsBase64: [validPkt],
+        frameDurationMs: dur,
+      });
+      expect(badDur.ok).toBe(false);
+      if (!badDur.ok) expect(badDur.code).toBe(REMOTE_VOICE_ERROR_CODES.INVALID_FRAME);
+    }
+
+    // Packets claiming frameDurationMs=20 whose actual RFC 6716 TOC is 10/40/80ms rejected atomically
+    for (const mismatched of [[pkt10ms], [pkt40ms], [pkt80ms], [validPkt, pkt40ms]]) {
+      const spoofed = parseRemoteVoiceInboundFrame({
+        type: 'voice.session.audio',
+        sessionId: 's-1',
+        codec: 'opus',
+        opusPacketsBase64: mismatched,
+        frameDurationMs: 20,
+      });
+      expect(spoofed.ok).toBe(false);
+      if (!spoofed.ok) expect(spoofed.code).toBe(REMOTE_VOICE_ERROR_CODES.INVALID_FRAME);
+    }
 
     // Unsupported codec
     const badCodec = parseRemoteVoiceInboundFrame({

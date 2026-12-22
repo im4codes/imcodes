@@ -76,26 +76,31 @@ export async function encodePcm16MonoToOggOpus(
       bitrate: bitrateBps,
     });
 
-    let preSkip = 312;
+    let lookaheadSamples = Math.round((312 * rate) / 48_000);
     try {
       const la = encoder.getLookahead();
       if (Number.isFinite(la) && la >= 0) {
-        preSkip = Math.round(la * (48_000 / rate));
+        lookaheadSamples = Math.round(la);
       }
     } catch {
-      // Keep default pre-skip.
+      // Keep default pre-skip equivalent.
     }
+    const preSkip = Math.round(lookaheadSamples * (48_000 / rate));
 
+    // Append trailing silence covering encoder lookahead so the final valid input
+    // samples are actually emitted (never truncated when input is frame-aligned).
+    const totalPaddedSamples = totalSamples + lookaheadSamples;
     const packets: Uint8Array[] = [];
     const padded = new Int16Array(frameSamples);
-    for (let offset = 0; offset < totalSamples; offset += frameSamples) {
-      const remaining = totalSamples - offset;
-      if (remaining >= frameSamples) {
+    for (let offset = 0; offset < totalPaddedSamples; offset += frameSamples) {
+      if (offset + frameSamples <= totalSamples) {
         const frame = pcm.subarray(offset, offset + frameSamples);
         packets.push(new Uint8Array(encoder.encode(frame, { frameSize: frameSamples })));
       } else {
         padded.fill(0);
-        padded.set(pcm.subarray(offset, totalSamples), 0);
+        if (offset < totalSamples) {
+          padded.set(pcm.subarray(offset, totalSamples), 0);
+        }
         packets.push(new Uint8Array(encoder.encode(padded, { frameSize: frameSamples })));
       }
     }

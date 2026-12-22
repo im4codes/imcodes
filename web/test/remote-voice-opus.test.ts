@@ -4,6 +4,7 @@ import {
   createRemoteVoiceOpusEncoder,
   decodeBase64ToBytes,
   encodeBytesToBase64,
+  resetOpusLoaderCacheForTesting,
 } from '../src/remote-voice-opus.js';
 import {
   startRemoteVoiceSession,
@@ -94,8 +95,8 @@ class FakeAudioContext {
   }
 }
 
-async function flush(): Promise<void> {
-  for (let i = 0; i < 6; i += 1) {
+async function flush(ticks = 6): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) {
     await Promise.resolve();
     await new Promise((r) => setTimeout(r, 5));
   }
@@ -211,7 +212,7 @@ describe('web/src/remote-voice Opus codec, client, and PC App provider', () => {
       expect(audioFrames1[0].opusPacketsBase64).toHaveLength(5);
       expect(audioFrames1[0].frameDurationMs).toBe(20);
 
-      // Stop flushes the zero-padded 137-sample tail packet and frees encoder
+      // Stop flushes the zero-padded 137-sample tail + lookahead compensation packet(s) and frees encoder
       const stopP = capturedHandle!.stop(false);
       await flush();
       ws.emitMessage({ type: 'voice.session.end', sessionId: startFrame.sessionId });
@@ -219,8 +220,51 @@ describe('web/src/remote-voice Opus codec, client, and PC App provider', () => {
 
       const audioFramesAfter = ws.sent.map((s) => JSON.parse(s)).filter((f) => f.type === 'voice.session.audio');
       expect(audioFramesAfter).toHaveLength(2);
-      expect(audioFramesAfter[1].opusPacketsBase64).toHaveLength(1);
+      expect(audioFramesAfter[1].opusPacketsBase64.length).toBeGreaterThanOrEqual(1);
       expect(freeCount).toBe(encCount);
+
+      // 1b. Cold-cache DEFAULT production path (no createOpusEncoder injected) still waits and negotiates opus!
+      FakeSocket.instances.length = 0;
+      resetOpusLoaderCacheForTesting();
+      const defaultColdP = startRemoteVoiceSession({
+        targetDeviceId: 'dev-cold-default',
+        onResult: () => {},
+        fetchTicket: async () => ({ ticket: 't-cold' }),
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
+      });
+      await flush(12);
+      const wsCold = FakeSocket.instances[0]!;
+      wsCold.emitOpen();
+      const startCold = JSON.parse(wsCold.sent[0]!) as Record<string, unknown>;
+      expect(startCold.supportedCodecs).toEqual(['opus', 'pcm16']);
+      wsCold.emitMessage({ type: 'voice.session.error', sessionId: startCold.sessionId, code: 'provider_offline' });
+      await defaultColdP;
+
+      // 1c. Encoder resolves AFTER bounded timeout -> already sent pcm16, late encoder is freed without leak
+      FakeSocket.instances.length = 0;
+      let lateFreeCount = 0;
+      let resolveLateEnc: ((enc: Awaited<ReturnType<typeof createRemoteVoiceOpusEncoder>>) => void) | null = null;
+      const timeoutP = startRemoteVoiceSession({
+        targetDeviceId: 'dev-slow-wasm',
+        onResult: () => {},
+        opusInitTimeoutMs: 25,
+        fetchTicket: async () => ({ ticket: 't-slow' }),
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
+        createOpusEncoder: () => new Promise((resolve) => { resolveLateEnc = resolve; }),
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      const wsSlow = FakeSocket.instances[0]!;
+      wsSlow.emitOpen();
+      const startSlow = JSON.parse(wsSlow.sent[0]!) as Record<string, unknown>;
+      expect(startSlow.supportedCodecs).toEqual(['pcm16']);
+      const realEnc = (await createRemoteVoiceOpusEncoder())!;
+      resolveLateEnc!({ ...realEnc, free() { lateFreeCount += 1; realEnc.free(); } });
+      await flush();
+      expect(lateFreeCount).toBe(1);
+      wsSlow.emitMessage({ type: 'voice.session.error', sessionId: startSlow.sessionId, code: 'provider_offline' });
+      await timeoutP;
 
       // 2. Old server skew (ready without codec) -> frees encoder and sends pcmBase64
       FakeSocket.instances.length = 0;

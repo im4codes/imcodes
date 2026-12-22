@@ -19,6 +19,7 @@ import {
   REMOTE_VOICE_SESSION_IDLE_TIMEOUT_MS,
   REMOTE_VOICE_SESSION_READY_TIMEOUT_MS,
   formatDefaultRemoteVoiceNickname,
+  inspectOpusPacketDurationMs,
   isValidRemoteVoiceModelRegistration,
   joinRemoteVoiceTranscriptSegments,
   negotiateRemoteVoiceCodec,
@@ -1335,15 +1336,33 @@ export class RemoteVoiceHub {
           });
           return;
         }
-        const frameDurationMs = frame.frameDurationMs ?? session.opusFrameDurationMs ?? REMOTE_VOICE_OPUS_FRAME_MS;
-        session.opusFrameDurationMs = frameDurationMs;
+        if (frame.frameDurationMs !== undefined && frame.frameDurationMs !== REMOTE_VOICE_OPUS_FRAME_MS) {
+          safeSendWs(clientWs, {
+            type: 'voice.session.error',
+            sessionId,
+            code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME,
+            message: `Opus frameDurationMs must be ${REMOTE_VOICE_OPUS_FRAME_MS}`,
+          });
+          return;
+        }
+        // Protocol locks Opus packets strictly to 20ms; reject the entire batch atomically on any mismatch.
+        const frameDurationMs = REMOTE_VOICE_OPUS_FRAME_MS;
         let addedBytes = 0;
         const decodedPackets: Uint8Array[] = [];
         for (let i = 0; i < frame.opusPacketsBase64.length; i += 1) {
           const buf = Buffer.from(frame.opusPacketsBase64[i]!, 'base64');
-          if (buf.length === 0) continue;
+          const pktView = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          if (buf.length === 0 || inspectOpusPacketDurationMs(pktView) !== frameDurationMs) {
+            safeSendWs(clientWs, {
+              type: 'voice.session.error',
+              sessionId,
+              code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME,
+              message: `Opus packet duration must be ${frameDurationMs}ms`,
+            });
+            return;
+          }
           addedBytes += buf.length;
-          decodedPackets.push(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+          decodedPackets.push(pktView);
         }
         if (decodedPackets.length === 0) return;
         const nextBytes = (session.totalAudioBytes ?? 0) + addedBytes;
@@ -1352,6 +1371,7 @@ export class RemoteVoiceHub {
           this.failSession(sessionId, REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE, 'Audio buffer exceeds max size');
           return;
         }
+        session.opusFrameDurationMs = frameDurationMs;
         session.totalAudioBytes = nextBytes;
         session.pendingOpusPackets ??= [];
         for (let i = 0; i < decodedPackets.length; i += 1) {

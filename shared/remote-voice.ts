@@ -48,7 +48,81 @@ export const REMOTE_VOICE_OPUS_BITRATE_BPS = 24_000;
 export const REMOTE_VOICE_OPUS_BATCH_PACKETS = 5;
 export const REMOTE_VOICE_OPUS_MAX_PACKETS_PER_FRAME = 50;
 export const REMOTE_VOICE_OPUS_MAX_PACKET_BYTES = 4_000;
-export const REMOTE_VOICE_OPUS_VALID_FRAME_DURATIONS_MS = new Set<number>([2.5, 5, 10, 20, 40, 60]);
+
+const OPUS_BASE64_LOOKUP = new Int8Array(128).fill(-1);
+for (let i = 0; i < 26; i += 1) {
+  OPUS_BASE64_LOOKUP[65 + i] = i; // A-Z
+  OPUS_BASE64_LOOKUP[97 + i] = 26 + i; // a-z
+}
+for (let i = 0; i < 10; i += 1) {
+  OPUS_BASE64_LOOKUP[48 + i] = 52 + i; // 0-9
+}
+OPUS_BASE64_LOOKUP[43] = 62; // +
+OPUS_BASE64_LOOKUP[47] = 63; // /
+
+const SILK_FRAME_DURATIONS_MS = [10, 20, 40, 60] as const;
+const HYBRID_FRAME_DURATIONS_MS = [10, 20] as const;
+const CELT_FRAME_DURATIONS_MS = [2.5, 5, 10, 20] as const;
+
+/**
+ * Inspect the RFC 6716 Section 3.1/3.2.5 TOC byte(s) of a raw Opus packet and
+ * return its total audio duration in milliseconds, or `null` if malformed.
+ */
+export function inspectOpusPacketDurationMs(packet: Uint8Array): number | null {
+  if (!packet || packet.byteLength < 1) return null;
+  const toc = packet[0]!;
+  const config = (toc >>> 3) & 0x1f;
+  const code = toc & 0x03;
+
+  let frameMs: number;
+  if (config < 12) {
+    frameMs = SILK_FRAME_DURATIONS_MS[config & 0x03]!;
+  } else if (config < 16) {
+    frameMs = HYBRID_FRAME_DURATIONS_MS[config & 0x01]!;
+  } else {
+    frameMs = CELT_FRAME_DURATIONS_MS[config & 0x03]!;
+  }
+
+  let frameCount: number;
+  if (code === 0) {
+    frameCount = 1;
+  } else if (code === 1 || code === 2) {
+    if (packet.byteLength < 2) return null;
+    frameCount = 2;
+  } else {
+    if (packet.byteLength < 2) return null;
+    frameCount = packet[1]! & 0x3f;
+    if (frameCount <= 0 || frameCount > 48) return null;
+  }
+
+  const totalMs = frameCount * frameMs;
+  if (totalMs > 120) return null;
+  return totalMs;
+}
+
+/**
+ * Decode just the first 2 bytes of a validated base64 string (pure JS, no Buffer/atob dependency)
+ * so RFC 6716 TOC duration checks run uniformly in Node, browsers, and workers.
+ */
+function peekOpusTocBytesFromBase64(trimmedBase64: string): Uint8Array | null {
+  if (trimmedBase64.length < 4) return null;
+  const c0 = trimmedBase64.charCodeAt(0);
+  const c1 = trimmedBase64.charCodeAt(1);
+  const c2 = trimmedBase64.charCodeAt(2);
+  const c3 = trimmedBase64.charCodeAt(3);
+  if (c0 >= 128 || c1 >= 128 || c2 >= 128 || c3 >= 128) return null;
+  const v0 = OPUS_BASE64_LOOKUP[c0]!;
+  const v1 = OPUS_BASE64_LOOKUP[c1]!;
+  if (v0 < 0 || v1 < 0) return null;
+  const b0 = (v0 << 2) | (v1 >>> 4);
+  if (c2 === 61 /* = */) {
+    return new Uint8Array([b0]);
+  }
+  const v2 = OPUS_BASE64_LOOKUP[c2]!;
+  if (v2 < 0) return null;
+  const b1 = ((v1 & 0x0f) << 4) | (v2 >>> 2);
+  return new Uint8Array([b0, b1]);
+}
 
 export const REMOTE_VOICE_OGG_MIME_TYPE = 'audio/ogg';
 export const REMOTE_VOICE_WAV_MIME_TYPE = 'audio/wav';
@@ -688,12 +762,8 @@ export function parseRemoteVoiceInboundFrame(
         if (rec.opusPacketsBase64.length > REMOTE_VOICE_OPUS_MAX_PACKETS_PER_FRAME) {
           return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE, message: 'Opus packet count exceeds max limit' };
         }
-        let frameDurationMs: number | undefined;
-        if (rec.frameDurationMs !== undefined) {
-          if (typeof rec.frameDurationMs !== 'number' || !REMOTE_VOICE_OPUS_VALID_FRAME_DURATIONS_MS.has(rec.frameDurationMs)) {
-            return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: 'Invalid Opus frameDurationMs' };
-          }
-          frameDurationMs = rec.frameDurationMs;
+        if (rec.frameDurationMs !== undefined && rec.frameDurationMs !== REMOTE_VOICE_OPUS_FRAME_MS) {
+          return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: `Opus frameDurationMs must be ${REMOTE_VOICE_OPUS_FRAME_MS}` };
         }
         const packets: string[] = [];
         let totalBytes = 0;
@@ -706,11 +776,16 @@ export function parseRemoteVoiceInboundFrame(
           if (pktBytes > REMOTE_VOICE_OPUS_MAX_PACKET_BYTES) {
             return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE, message: 'Opus packet exceeds max size' };
           }
+          const trimmedPkt = (rawPkt as string).trim();
+          const tocPrefix = peekOpusTocBytesFromBase64(trimmedPkt);
+          if (!tocPrefix || inspectOpusPacketDurationMs(tocPrefix) !== REMOTE_VOICE_OPUS_FRAME_MS) {
+            return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: `Opus packet duration must be ${REMOTE_VOICE_OPUS_FRAME_MS}ms` };
+          }
           totalBytes += pktBytes;
           if (totalBytes > REMOTE_VOICE_MAX_PCM_CHUNK_BYTES) {
             return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE, message: 'Opus audio frame exceeds max size' };
           }
-          packets.push((rawPkt as string).trim());
+          packets.push(trimmedPkt);
         }
         return {
           ok: true,
@@ -719,7 +794,7 @@ export function parseRemoteVoiceInboundFrame(
             sessionId,
             codec: REMOTE_VOICE_AUDIO_CODEC_OPUS,
             opusPacketsBase64: packets,
-            ...(frameDurationMs !== undefined ? { frameDurationMs } : {}),
+            frameDurationMs: REMOTE_VOICE_OPUS_FRAME_MS,
           },
         };
       }
