@@ -444,7 +444,8 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       targetDeviceId: 'dev-mac-1',
       sampleRate: 16_000,
     });
-    expect(Object.keys(startFrame).sort()).toEqual(['locale', 'sampleRate', 'sessionId', 'targetDeviceId', 'type']);
+    expect(Object.keys(startFrame).sort()).toEqual(['locale', 'sampleRate', 'sessionId', 'supportedCodecs', 'targetDeviceId', 'type']);
+    expect(startFrame.supportedCodecs).toEqual(['opus', 'pcm16']);
 
     clientWs.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
     expect(await startPromise).toBe(true);

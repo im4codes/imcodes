@@ -1,6 +1,9 @@
 import { WebSocket } from 'ws';
 import { deriveDisplayName } from '../../../shared/machine-reference.js';
 import {
+  REMOTE_VOICE_AUDIO_CODEC_OPUS,
+  REMOTE_VOICE_AUDIO_CODEC_PCM16,
+  REMOTE_VOICE_AUDIO_CODECS,
   REMOTE_VOICE_ERROR_CODES,
   REMOTE_VOICE_HTTP_ASR_INITIAL_STRIDE_MS,
   REMOTE_VOICE_HTTP_ASR_MAX_AUDIO_BYTES,
@@ -9,6 +12,7 @@ import {
   REMOTE_VOICE_HTTP_ASR_TIMEOUT_MS,
   REMOTE_VOICE_MAX_SESSION_DURATION_MS,
   REMOTE_VOICE_MODEL_LABELS,
+  REMOTE_VOICE_OPUS_FRAME_MS,
   REMOTE_VOICE_PROVIDER_NICKNAMES_PREF_KEY,
   REMOTE_VOICE_SAMPLE_RATE,
   REMOTE_VOICE_SERVER_SHARED_SETTING_KEY,
@@ -17,6 +21,7 @@ import {
   formatDefaultRemoteVoiceNickname,
   isValidRemoteVoiceModelRegistration,
   joinRemoteVoiceTranscriptSegments,
+  negotiateRemoteVoiceCodec,
   parseProviderNicknamesPref,
   parseRemoteVoiceInboundFrame,
   parseServerSharedProvidersSetting,
@@ -26,6 +31,7 @@ import {
   sanitizeRemoteVoiceNickname,
   sanitizeRemoteVoiceProviderErrorCode,
   sanitizeVoiceTranscriptWithHotwords,
+  type RemoteVoiceAudioCodec,
   type RemoteVoiceErrorCode,
   type RemoteVoiceModelId,
   type RemoteVoiceModelLabel,
@@ -33,6 +39,7 @@ import {
   type RemoteVoiceProviderRegisterFrame,
   type RemoteVoiceServerFrame,
   type RemoteVoiceServerSharedEntry,
+  type RemoteVoiceSessionAudioFrame,
 } from '../../../shared/remote-voice.js';
 import { hasPcm16SpeechEnergy, stripVoiceHotwordHallucination } from '../../../shared/voice-hotwords.js';
 import type { Database } from '../db/client.js';
@@ -77,6 +84,7 @@ interface ProviderConnection {
     ready: boolean;
   };
   reportedBusy: boolean;
+  supportedCodecs?: RemoteVoiceAudioCodec[];
   activeSessionId: string | null;
   lastAppSeenAt: number;
   lastTransportSeenAt: number;
@@ -200,6 +208,7 @@ interface ActiveVoiceSession {
   locale?: string;
   sampleRate?: number;
   hotwords?: string[];
+  codec?: RemoteVoiceAudioCodec;
   totalAudioBytes?: number;
   activeSegmentChunks?: Buffer[];
   activeSegmentBytes?: number;
@@ -207,6 +216,14 @@ interface ActiveVoiceSession {
   lastAttemptedSegmentBytes?: number;
   pendingAudioChunks?: Buffer[];
   pendingAudioBytes?: number;
+  opusPackets?: Uint8Array[];
+  opusFrameDurationMs?: number;
+  opusActiveDurationMs?: number;
+  opusLastDecodedDurationMs?: number;
+  opusLastAttemptedDurationMs?: number;
+  opusInFlightDecodedDurationMs?: number;
+  pendingOpusPackets?: Uint8Array[];
+  pendingOpusDurationMs?: number;
   committedText?: string;
   activeText?: string;
   lastEmittedText?: string;
@@ -296,6 +313,32 @@ function fillActiveSegmentFromPending(session: ActiveVoiceSession, maxSegmentByt
   }
   session.activeSegmentBytes = activeBytes;
   session.pendingAudioBytes = Math.max(0, pendingBytes);
+}
+
+function fillActiveOpusSegmentFromPending(
+  session: ActiveVoiceSession,
+  maxSegmentMs: number,
+  frameDurationMs: number,
+): void {
+  const pending = session.pendingOpusPackets;
+  if (!pending || pending.length === 0) return;
+  let activeMs = session.opusActiveDurationMs ?? 0;
+  let pendingMs = session.pendingOpusDurationMs ?? 0;
+  const maxPacketsSpace = Math.max(0, Math.floor((maxSegmentMs - activeMs + 1e-6) / frameDurationMs));
+  // Always admit at least one packet if the active segment is empty (handles frameDurationMs > maxSegmentMs edge case).
+  const limit = activeMs === 0 && maxPacketsSpace === 0 ? 1 : maxPacketsSpace;
+  if (limit <= 0) return;
+
+  session.opusPackets ??= [];
+  const take = Math.min(limit, pending.length);
+  for (let i = 0; i < take; i += 1) {
+    session.opusPackets.push(pending[i]!);
+  }
+  pending.splice(0, take);
+  activeMs += take * frameDurationMs;
+  pendingMs = Math.max(0, pendingMs - take * frameDurationMs);
+  session.opusActiveDurationMs = activeMs;
+  session.pendingOpusDurationMs = pendingMs;
 }
 
 function abortHttpAsrSession(session: ActiveVoiceSession): void {
@@ -929,14 +972,14 @@ export class RemoteVoiceHub {
         await this.startSession(ws, userId, frame);
         return;
       case 'voice.session.audio':
-        this.forwardAudio(ws, userId, frame.sessionId, frame.pcmBase64);
+        this.forwardAudio(ws, userId, frame);
         return;
       case 'voice.session.stop':
       case 'voice.session.abort':
         this.forwardClientControl(ws, userId, frame.sessionId, frame.type);
         return;
       case 'voice.session.ready':
-        this.handleProviderReady(ws, userId, frame.sessionId);
+        this.handleProviderReady(ws, userId, frame.sessionId, frame.codec);
         return;
       case 'voice.session.result':
         this.handleProviderResult(ws, userId, frame.sessionId, frame.text, frame.isFinal);
@@ -1022,6 +1065,7 @@ export class RemoteVoiceHub {
         ready: frame.ready,
       },
       reportedBusy: frame.busy === true,
+      ...(frame.supportedCodecs !== undefined ? { supportedCodecs: [...frame.supportedCodecs] } : {}),
       activeSessionId,
       lastAppSeenAt: now,
       lastTransportSeenAt: now,
@@ -1083,7 +1127,15 @@ export class RemoteVoiceHub {
   private async startSession(
     clientWs: WebSocket,
     clientUserId: string,
-    frame: { sessionId: string; targetDeviceId: string; locale?: string; sampleRate: number; hotwords?: string[]; allowSharedHotwords?: boolean },
+    frame: {
+      sessionId: string;
+      targetDeviceId: string;
+      locale?: string;
+      sampleRate: number;
+      hotwords?: string[];
+      allowSharedHotwords?: boolean;
+      supportedCodecs?: RemoteVoiceAudioCodec[];
+    },
   ): Promise<void> {
     if (this.sessions.has(frame.sessionId)) {
       safeSendWs(clientWs, {
@@ -1107,6 +1159,7 @@ export class RemoteVoiceHub {
 
     if (resolved.kind === 'http_asr') {
       const svc = resolved.service;
+      const negotiatedCodec = negotiateRemoteVoiceCodec(frame.supportedCodecs, REMOTE_VOICE_AUDIO_CODECS);
       const session: ActiveVoiceSession = {
         sessionId: frame.sessionId,
         kind: 'http_asr',
@@ -1122,6 +1175,7 @@ export class RemoteVoiceHub {
         durationTimer: null,
         locale: frame.locale,
         sampleRate: frame.sampleRate,
+        codec: negotiatedCodec,
         ...(frame.hotwords && frame.hotwords.length > 0 ? { hotwords: [...frame.hotwords] } : {}),
         totalAudioBytes: 0,
         activeSegmentChunks: [],
@@ -1130,6 +1184,13 @@ export class RemoteVoiceHub {
         lastAttemptedSegmentBytes: 0,
         pendingAudioChunks: [],
         pendingAudioBytes: 0,
+        opusPackets: [],
+        opusFrameDurationMs: REMOTE_VOICE_OPUS_FRAME_MS,
+        opusActiveDurationMs: 0,
+        opusLastDecodedDurationMs: 0,
+        opusLastAttemptedDurationMs: 0,
+        pendingOpusPackets: [],
+        pendingOpusDurationMs: 0,
         committedText: '',
         activeText: '',
         lastEmittedText: '',
@@ -1146,7 +1207,11 @@ export class RemoteVoiceHub {
         this.failSession(frame.sessionId, REMOTE_VOICE_ERROR_CODES.SESSION_TIMEOUT, 'Session exceeded maximum duration');
       }, this.maxSessionDurationMs));
 
-      safeSendWs(clientWs, { type: 'voice.session.ready', sessionId: frame.sessionId });
+      safeSendWs(clientWs, {
+        type: 'voice.session.ready',
+        sessionId: frame.sessionId,
+        ...(negotiatedCodec === REMOTE_VOICE_AUDIO_CODEC_OPUS ? { codec: REMOTE_VOICE_AUDIO_CODEC_OPUS } : {}),
+      });
       return;
     }
 
@@ -1182,6 +1247,7 @@ export class RemoteVoiceHub {
       ? [...frame.hotwords]
       : undefined;
 
+    const negotiatedCodec = negotiateRemoteVoiceCodec(frame.supportedCodecs, provider.supportedCodecs);
     const session: ActiveVoiceSession = {
       sessionId: frame.sessionId,
       kind: 'pc_app',
@@ -1195,6 +1261,7 @@ export class RemoteVoiceHub {
       readyTimer: null,
       idleTimer: null,
       durationTimer: null,
+      codec: negotiatedCodec,
       ...(effectiveHotwords ? { hotwords: effectiveHotwords } : {}),
     };
     provider.activeSessionId = frame.sessionId;
@@ -1226,6 +1293,7 @@ export class RemoteVoiceHub {
       ...(frame.locale ? { locale: frame.locale } : {}),
       sampleRate: frame.sampleRate,
       ...(effectiveHotwords ? { hotwords: effectiveHotwords } : {}),
+      ...(negotiatedCodec === REMOTE_VOICE_AUDIO_CODEC_OPUS ? { codec: REMOTE_VOICE_AUDIO_CODEC_OPUS } : {}),
     });
   }
 
@@ -1243,7 +1311,8 @@ export class RemoteVoiceHub {
     }, this.idleTimeoutMs));
   }
 
-  private forwardAudio(clientWs: WebSocket, clientUserId: string, sessionId: string, pcmBase64: string): void {
+  private forwardAudio(clientWs: WebSocket, clientUserId: string, frame: RemoteVoiceSessionAudioFrame): void {
+    const sessionId = frame.sessionId;
     const session = this.sessions.get(sessionId);
     if (!session || session.clientUserId !== clientUserId || session.clientWs !== clientWs) {
       safeSendWs(clientWs, {
@@ -1256,7 +1325,55 @@ export class RemoteVoiceHub {
 
     if (session.kind === 'http_asr') {
       if (session.stopping) return;
-      const chunk = Buffer.from(pcmBase64, 'base64');
+      if (frame.codec === REMOTE_VOICE_AUDIO_CODEC_OPUS) {
+        if (session.codec !== REMOTE_VOICE_AUDIO_CODEC_OPUS) {
+          safeSendWs(clientWs, {
+            type: 'voice.session.error',
+            sessionId,
+            code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME,
+            message: 'Session did not negotiate opus codec',
+          });
+          return;
+        }
+        const frameDurationMs = frame.frameDurationMs ?? session.opusFrameDurationMs ?? REMOTE_VOICE_OPUS_FRAME_MS;
+        session.opusFrameDurationMs = frameDurationMs;
+        let addedBytes = 0;
+        const decodedPackets: Uint8Array[] = [];
+        for (let i = 0; i < frame.opusPacketsBase64.length; i += 1) {
+          const buf = Buffer.from(frame.opusPacketsBase64[i]!, 'base64');
+          if (buf.length === 0) continue;
+          addedBytes += buf.length;
+          decodedPackets.push(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+        }
+        if (decodedPackets.length === 0) return;
+        const nextBytes = (session.totalAudioBytes ?? 0) + addedBytes;
+        if (nextBytes > REMOTE_VOICE_HTTP_ASR_MAX_AUDIO_BYTES) {
+          abortHttpAsrSession(session);
+          this.failSession(sessionId, REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE, 'Audio buffer exceeds max size');
+          return;
+        }
+        session.totalAudioBytes = nextBytes;
+        session.pendingOpusPackets ??= [];
+        for (let i = 0; i < decodedPackets.length; i += 1) {
+          session.pendingOpusPackets.push(decodedPackets[i]!);
+        }
+        session.pendingOpusDurationMs = (session.pendingOpusDurationMs ?? 0) + decodedPackets.length * frameDurationMs;
+
+        fillActiveOpusSegmentFromPending(session, this.httpAsrMaxSegmentMs, frameDurationMs);
+        this.resetIdleTimer(session);
+
+        const lastAttemptedMs = session.opusLastAttemptedDurationMs ?? 0;
+        const activeMs = session.opusActiveDurationMs ?? 0;
+        const newAttemptedMs = activeMs - lastAttemptedMs;
+        const neededMs = lastAttemptedMs === 0 ? this.httpAsrInitialStrideMs : this.httpAsrStrideMs;
+        const segmentReadyToCommit = activeMs >= this.httpAsrMaxSegmentMs && (session.pendingOpusDurationMs ?? 0) > 0;
+        if (!session.decodeInFlight && (newAttemptedMs >= neededMs || segmentReadyToCommit)) {
+          void this.drainHttpAsrOpusLoop(session);
+        }
+        return;
+      }
+
+      const chunk = Buffer.from(frame.pcmBase64, 'base64');
       const nextBytes = (session.totalAudioBytes ?? 0) + chunk.length;
       if (nextBytes > REMOTE_VOICE_HTTP_ASR_MAX_AUDIO_BYTES) {
         abortHttpAsrSession(session);
@@ -1287,13 +1404,20 @@ export class RemoteVoiceHub {
       return;
     }
 
+    if (frame.codec === REMOTE_VOICE_AUDIO_CODEC_OPUS && session.codec !== REMOTE_VOICE_AUDIO_CODEC_OPUS) {
+      safeSendWs(clientWs, {
+        type: 'voice.session.error',
+        sessionId,
+        code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME,
+        message: 'Session did not negotiate opus codec',
+      });
+      return;
+    }
+
     this.resetIdleTimer(session);
     if (session.providerWs) {
-      safeSendWs(session.providerWs, {
-        type: 'voice.session.audio',
-        sessionId,
-        pcmBase64,
-      });
+      // Zero-transcode pass-through for both Opus and legacy PCM16 frames.
+      safeSendWs(session.providerWs, frame);
     }
   }
 
@@ -1326,16 +1450,19 @@ export class RemoteVoiceHub {
         this.failSession(sessionId, REMOTE_VOICE_ERROR_CODES.PROVIDER_OFFLINE, 'Speech service unavailable');
         return;
       }
+      const isOpus = session.codec === REMOTE_VOICE_AUDIO_CODEC_OPUS;
       if (session.decodeInFlight) {
-        const hasNewAudioSinceInFlight =
-          (session.activeSegmentBytes ?? 0) > (session.inFlightDecodedBytes ?? 0)
-          || (session.pendingAudioBytes ?? 0) > 0;
+        const hasNewAudioSinceInFlight = isOpus
+          ? (session.opusActiveDurationMs ?? 0) > (session.opusInFlightDecodedDurationMs ?? 0)
+            || (session.pendingOpusDurationMs ?? 0) > 0
+          : (session.activeSegmentBytes ?? 0) > (session.inFlightDecodedBytes ?? 0)
+            || (session.pendingAudioBytes ?? 0) > 0;
         if (hasNewAudioSinceInFlight && session.partialAbortController) {
           session.partialAbortController.abort();
         }
         return;
       }
-      void this.drainHttpAsrLoop(session);
+      void (isOpus ? this.drainHttpAsrOpusLoop(session) : this.drainHttpAsrLoop(session));
       return;
     }
 
@@ -1625,16 +1752,259 @@ export class RemoteVoiceHub {
     }
   }
 
-  private handleProviderReady(providerWs: WebSocket, providerUserId: string, sessionId: string): void {
+  private async drainHttpAsrOpusLoop(session: ActiveVoiceSession): Promise<void> {
+    if (session.decodeInFlight) return;
+    session.decodeInFlight = true;
+
+    const sampleRate = session.sampleRate ?? REMOTE_VOICE_SAMPLE_RATE;
+
+    try {
+      while (
+        this.sessions.get(session.sessionId) === session
+        && !session.abortController?.signal.aborted
+      ) {
+        const frameDurationMs = session.opusFrameDurationMs ?? REMOTE_VOICE_OPUS_FRAME_MS;
+        fillActiveOpusSegmentFromPending(session, this.httpAsrMaxSegmentMs, frameDurationMs);
+
+        const svc = this.serverAsrServices.get(session.providerDeviceId);
+        if (!svc || !svc.enabled) {
+          this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.PROVIDER_OFFLINE, 'Speech service unavailable');
+          return;
+        }
+
+        const activePackets = session.opusPackets ?? [];
+        const activeMs = session.opusActiveDurationMs ?? 0;
+        const lastDecodedMs = session.opusLastDecodedDurationMs ?? 0;
+        const lastAttemptedMs = session.opusLastAttemptedDurationMs ?? 0;
+        const pendingMs = session.pendingOpusDurationMs ?? 0;
+        const newMs = activeMs - lastDecodedMs;
+        const newAttemptedMs = activeMs - lastAttemptedMs;
+        const isFullWithPending = activeMs >= this.httpAsrMaxSegmentMs && pendingMs > 0;
+        const neededMs = lastAttemptedMs === 0 ? this.httpAsrInitialStrideMs : this.httpAsrStrideMs;
+
+        // 1. Segment rollover when the active segment reached httpAsrMaxSegmentMs and more packets are queued.
+        if (isFullWithPending) {
+          let segmentText = session.activeText ?? '';
+          if (newMs > 0 && activePackets.length > 0) {
+            const snapshot = activePackets.slice();
+            session.opusInFlightDecodedDurationMs = activeMs;
+            const res = await requestHttpAsrTranscription({
+              fetchFn: this.fetchFn,
+              service: svc,
+              opusPackets: snapshot,
+              opusFrameDurationMs: frameDurationMs,
+              sampleRate,
+              locale: session.locale,
+              hotwords: session.hotwords,
+              timeoutMs: this.httpAsrTimeoutMs,
+              signals: [session.abortController?.signal],
+            });
+            if (this.sessions.get(session.sessionId) !== session || session.abortController?.signal.aborted) {
+              return;
+            }
+            if (!res.ok) {
+              if (res.reason === 'aborted') return;
+              if (segmentText.length === 0) {
+                const message = res.reason === 'timeout'
+                  ? 'Speech recognition upstream timeout'
+                  : 'Speech recognition upstream error';
+                this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+                return;
+              }
+              logger.warn(
+                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
+                'HTTP ASR Opus segment commit failed; keeping best partial text',
+              );
+            } else {
+              const sanitized = sanitizeVoiceTranscriptWithHotwords(res.text, session.hotwords);
+              const trusted = session.hotwords && session.hotwords.length > 0
+                ? stripVoiceHotwordHallucination(sanitized, session.hotwords, { silentAudio: true })
+                : sanitized;
+              if (trusted.length > 0) {
+                segmentText = trusted;
+              }
+            }
+          }
+
+          if (segmentText.length > 0) {
+            session.committedText = joinRemoteVoiceTranscriptSegments(session.committedText ?? '', segmentText);
+          }
+          session.opusPackets = [];
+          session.opusActiveDurationMs = 0;
+          session.opusLastDecodedDurationMs = 0;
+          session.opusLastAttemptedDurationMs = 0;
+          session.activeText = '';
+          session.opusInFlightDecodedDurationMs = undefined;
+          fillActiveOpusSegmentFromPending(session, this.httpAsrMaxSegmentMs, frameDurationMs);
+
+          if (!session.stopping && session.committedText && session.committedText !== session.lastEmittedText) {
+            session.lastEmittedText = session.committedText;
+            safeSendWs(session.clientWs, {
+              type: 'voice.session.result',
+              sessionId: session.sessionId,
+              text: session.committedText,
+              isFinal: false,
+            });
+          }
+          continue;
+        }
+
+        // 2. Finalize on client stop (no pending rollover packets left).
+        if (session.stopping) {
+          const committed = session.committedText ?? '';
+          const activeText = session.activeText ?? '';
+          if (newMs === 0 || activePackets.length === 0) {
+            const finalCombined = joinRemoteVoiceTranscriptSegments(committed, activeText);
+            this.emitHttpAsrFinalAndCleanup(session, finalCombined);
+            return;
+          }
+
+          const snapshot = activePackets.slice();
+          session.opusInFlightDecodedDurationMs = activeMs;
+          const res = await requestHttpAsrTranscription({
+            fetchFn: this.fetchFn,
+            service: svc,
+            opusPackets: snapshot,
+            opusFrameDurationMs: frameDurationMs,
+            sampleRate,
+            locale: session.locale,
+            hotwords: session.hotwords,
+            timeoutMs: this.httpAsrTimeoutMs,
+            signals: [session.abortController?.signal],
+          });
+          if (this.sessions.get(session.sessionId) !== session || session.abortController?.signal.aborted) {
+            return;
+          }
+          if (!res.ok) {
+            if (res.reason === 'aborted') return;
+            const fallback = joinRemoteVoiceTranscriptSegments(committed, activeText);
+            if (fallback.length > 0) {
+              logger.warn(
+                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
+                'HTTP ASR Opus final decode failed; emitting preserved streaming text',
+              );
+              this.emitHttpAsrFinalAndCleanup(session, fallback);
+              return;
+            }
+            const message = res.reason === 'timeout'
+              ? 'Speech recognition upstream timeout'
+              : 'Speech recognition upstream error';
+            this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+            return;
+          }
+
+          const resolved = resolveSessionTranscriptResult(res.text, true, activeText, session.hotwords);
+          const finalCombined = joinRemoteVoiceTranscriptSegments(committed, resolved.text);
+          this.emitHttpAsrFinalAndCleanup(session, finalCombined);
+          return;
+        }
+
+        // 3. Streaming partial decode when enough new audio duration has accumulated.
+        if (newAttemptedMs < neededMs || activePackets.length === 0) {
+          break;
+        }
+
+        const partialAbort = new AbortController();
+        session.partialAbortController = partialAbort;
+        session.opusInFlightDecodedDurationMs = activeMs;
+        const snapshot = activePackets.slice();
+        const res = await requestHttpAsrTranscription({
+          fetchFn: this.fetchFn,
+          service: svc,
+          opusPackets: snapshot,
+          opusFrameDurationMs: frameDurationMs,
+          sampleRate,
+          locale: session.locale,
+          hotwords: session.hotwords,
+          timeoutMs: this.httpAsrTimeoutMs,
+          signals: [session.abortController?.signal, partialAbort.signal],
+        });
+        if (session.partialAbortController === partialAbort) {
+          session.partialAbortController = undefined;
+        }
+        if (this.sessions.get(session.sessionId) !== session || session.abortController?.signal.aborted) {
+          return;
+        }
+
+        if (!res.ok) {
+          if (res.reason === 'aborted') {
+            continue;
+          }
+          session.opusLastAttemptedDurationMs = activeMs;
+          const noMoreAudio = (session.opusActiveDurationMs ?? 0) === activeMs && (session.pendingOpusDurationMs ?? 0) === 0;
+          if (session.stopping && noMoreAudio) {
+            const fallback = joinRemoteVoiceTranscriptSegments(session.committedText ?? '', session.activeText ?? '');
+            if (fallback.length > 0) {
+              logger.warn(
+                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
+                'HTTP ASR Opus final partial failed during stop; emitting preserved streaming text',
+              );
+              this.emitHttpAsrFinalAndCleanup(session, fallback);
+              return;
+            }
+            const message = res.reason === 'timeout'
+              ? 'Speech recognition upstream timeout'
+              : 'Speech recognition upstream error';
+            this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+            return;
+          }
+          logger.warn(
+            { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
+            'HTTP ASR Opus partial decode failed; keeping session alive',
+          );
+          continue;
+        }
+
+        session.opusLastDecodedDurationMs = activeMs;
+        session.opusLastAttemptedDurationMs = activeMs;
+        const resolved = resolveSessionTranscriptResult(
+          res.text,
+          false,
+          session.activeText ?? '',
+          session.hotwords,
+        );
+        session.activeText = resolved.nextLastNonEmptyText;
+        const combined = joinRemoteVoiceTranscriptSegments(session.committedText ?? '', session.activeText);
+        if (!session.stopping && resolved.emit && combined.length > 0 && combined !== session.lastEmittedText) {
+          session.lastEmittedText = combined;
+          safeSendWs(session.clientWs, {
+            type: 'voice.session.result',
+            sessionId: session.sessionId,
+            text: combined,
+            isFinal: false,
+          });
+        }
+      }
+    } finally {
+      session.decodeInFlight = false;
+      session.partialAbortController = undefined;
+      session.opusInFlightDecodedDurationMs = undefined;
+    }
+  }
+
+  private handleProviderReady(
+    providerWs: WebSocket,
+    providerUserId: string,
+    sessionId: string,
+    providerCodec?: RemoteVoiceAudioCodec,
+  ): void {
     const session = this.sessions.get(sessionId);
     if (!session || session.providerUserId !== providerUserId || session.providerWs !== providerWs) return;
+    if (providerCodec === REMOTE_VOICE_AUDIO_CODEC_PCM16 && session.codec === REMOTE_VOICE_AUDIO_CODEC_OPUS) {
+      // Provider downgraded to pcm16 (e.g. decoder failed to initialize for this session).
+      session.codec = REMOTE_VOICE_AUDIO_CODEC_PCM16;
+    }
     session.ready = true;
     if (session.readyTimer) {
       clearTimeout(session.readyTimer);
       session.readyTimer = null;
     }
     this.resetIdleTimer(session);
-    safeSendWs(session.clientWs, { type: 'voice.session.ready', sessionId });
+    safeSendWs(session.clientWs, {
+      type: 'voice.session.ready',
+      sessionId,
+      ...(session.codec === REMOTE_VOICE_AUDIO_CODEC_OPUS ? { codec: REMOTE_VOICE_AUDIO_CODEC_OPUS } : {}),
+    });
   }
 
   private handleProviderResult(
@@ -1713,6 +2083,13 @@ export class RemoteVoiceHub {
     session.lastAttemptedSegmentBytes = 0;
     session.pendingAudioChunks = [];
     session.pendingAudioBytes = 0;
+    session.opusPackets = [];
+    session.opusActiveDurationMs = 0;
+    session.opusLastDecodedDurationMs = 0;
+    session.opusLastAttemptedDurationMs = 0;
+    session.opusInFlightDecodedDurationMs = undefined;
+    session.pendingOpusPackets = [];
+    session.pendingOpusDurationMs = 0;
     session.committedText = '';
     session.activeText = '';
     session.lastEmittedText = '';

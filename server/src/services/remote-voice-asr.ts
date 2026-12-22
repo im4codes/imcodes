@@ -1,9 +1,16 @@
 import {
   REMOTE_VOICE_ENV_ASR_DEVICE_ID,
   REMOTE_VOICE_HTTP_ASR_MAX_RESPONSE_BYTES,
+  REMOTE_VOICE_HTTP_ASR_OGG_UNSUPPORTED_STATUSES,
+  REMOTE_VOICE_HTTP_ASR_OGG_UNSUPPORTED_TTL_MS,
   REMOTE_VOICE_MAX_SERVER_ASR_SERVICES,
+  REMOTE_VOICE_OGG_FILENAME,
+  REMOTE_VOICE_OGG_MIME_TYPE,
+  REMOTE_VOICE_OPUS_FRAME_MS,
   REMOTE_VOICE_SAMPLE_RATE,
   REMOTE_VOICE_SERVER_ASR_SERVICES_SETTING_KEY,
+  REMOTE_VOICE_WAV_FILENAME,
+  REMOTE_VOICE_WAV_MIME_TYPE,
   formatVoiceHotwordsContext,
   isValidRemoteVoiceId,
   maskRemoteVoiceApiKey,
@@ -12,9 +19,11 @@ import {
   validateRemoteVoiceAsrBaseUrl,
   type RemoteVoiceServerAsrServicePublic,
 } from '../../../shared/remote-voice.js';
+import { muxOpusPacketsToOgg } from '../../../shared/ogg-opus.js';
 import type { Database } from '../db/client.js';
 import { getSetting } from '../db/queries.js';
 import { decryptBotConfig, encryptBotConfig } from '../security/crypto.js';
+import { decodeOpusPacketsToPcm16Mono, encodePcm16MonoToOggOpus } from './remote-voice-opus.js';
 
 export const DEFAULT_SERVER_ASR_NAME = 'Server ASR';
 export const DEFAULT_SERVER_ASR_MODEL = 'whisper-1';
@@ -326,42 +335,57 @@ export async function readAsrResponseTextBounded(
   return Buffer.concat(chunks, total).toString('utf8');
 }
 
+const oggUnsupportedUntilByServiceId = new Map<string, number>();
+
+export function isHttpAsrServiceOggUnsupported(serviceId: string, now = Date.now()): boolean {
+  const until = oggUnsupportedUntilByServiceId.get(serviceId);
+  if (until === undefined) return false;
+  if (now >= until) {
+    oggUnsupportedUntilByServiceId.delete(serviceId);
+    return false;
+  }
+  return true;
+}
+
+export function markHttpAsrServiceOggUnsupported(
+  serviceId: string,
+  ttlMs: number = REMOTE_VOICE_HTTP_ASR_OGG_UNSUPPORTED_TTL_MS,
+  now = Date.now(),
+): void {
+  if (!serviceId) return;
+  oggUnsupportedUntilByServiceId.set(serviceId, now + ttlMs);
+}
+
+export function clearHttpAsrOggUnsupportedCacheForTesting(): void {
+  oggUnsupportedUntilByServiceId.clear();
+}
+
 export type HttpAsrRequestResult =
   | { ok: true; text: string }
   | {
     ok: false;
     reason: 'aborted' | 'timeout' | 'invalid_endpoint' | 'http_error' | 'invalid_response' | 'network_error';
+    status?: number;
   };
 
-/**
- * Execute a single OpenAI-compatible `/v1/audio/transcriptions` request for mono PCM16 audio
- * with bounded response reading, timeout handling, and leak-free AbortSignal cascading.
- */
-export async function requestHttpAsrTranscription(params: {
+async function postHttpAsrAudio(params: {
   fetchFn: typeof fetch;
+  endpoint: string;
   service: RuntimeServerAsrService;
-  pcmBuffer: Buffer;
-  sampleRate: number;
+  audioBuffer: Buffer;
+  mimeType: string;
+  filename: string;
   locale?: string;
   hotwords?: string[];
   timeoutMs: number;
-  signals?: readonly (AbortSignal | undefined)[];
+  activeSignals: readonly AbortSignal[];
 }): Promise<HttpAsrRequestResult> {
-  const activeSignals = (params.signals ?? []).filter((s): s is AbortSignal => Boolean(s));
-  if (activeSignals.some((s) => s.aborted)) {
+  if (params.activeSignals.some((s) => s.aborted)) {
     return { ok: false, reason: 'aborted' };
   }
 
-  let endpoint: string;
-  try {
-    endpoint = resolveOpenAiTranscriptionEndpoint(params.service.baseUrl);
-  } catch {
-    return { ok: false, reason: 'invalid_endpoint' };
-  }
-
-  const wavBuffer = encodePcm16MonoToWav(params.pcmBuffer, params.sampleRate);
   const formData = new FormData();
-  formData.append('file', new Blob([new Uint8Array(wavBuffer)], { type: 'audio/wav' }), 'audio.wav');
+  formData.append('file', new Blob([new Uint8Array(params.audioBuffer)], { type: params.mimeType }), params.filename);
   formData.append('model', params.service.model);
   formData.append('response_format', 'json');
   const lang = normalizeAsrLanguage(params.locale);
@@ -380,7 +404,7 @@ export async function requestHttpAsrTranscription(params: {
   const onExternalAbort = (): void => {
     combined.abort();
   };
-  for (const sig of activeSignals) {
+  for (const sig of params.activeSignals) {
     sig.addEventListener('abort', onExternalAbort, { once: true });
   }
   const timeoutHandle = setTimeout(() => {
@@ -396,7 +420,7 @@ export async function requestHttpAsrTranscription(params: {
     if (params.service.apiKey) {
       headers.Authorization = `Bearer ${params.service.apiKey}`;
     }
-    const res = await params.fetchFn(endpoint, {
+    const res = await params.fetchFn(params.endpoint, {
       method: 'POST',
       headers,
       body: formData,
@@ -406,17 +430,18 @@ export async function requestHttpAsrTranscription(params: {
 
     if (combined.signal.aborted) {
       await cancelResponseBody(res);
-      return { ok: false, reason: timedOut && !activeSignals.some((s) => s.aborted) ? 'timeout' : 'aborted' };
+      return { ok: false, reason: timedOut && !params.activeSignals.some((s) => s.aborted) ? 'timeout' : 'aborted' };
     }
     if (!res.ok) {
+      const status = typeof res.status === 'number' ? res.status : undefined;
       await cancelResponseBody(res);
-      return { ok: false, reason: 'http_error' };
+      return { ok: false, reason: 'http_error', ...(status !== undefined ? { status } : {}) };
     }
 
     const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
     const rawText = await readAsrResponseTextBounded(res, REMOTE_VOICE_HTTP_ASR_MAX_RESPONSE_BYTES, combined.signal);
     if (combined.signal.aborted) {
-      return { ok: false, reason: timedOut && !activeSignals.some((s) => s.aborted) ? 'timeout' : 'aborted' };
+      return { ok: false, reason: timedOut && !params.activeSignals.some((s) => s.aborted) ? 'timeout' : 'aborted' };
     }
 
     let transcript: string | null = null;
@@ -441,7 +466,7 @@ export async function requestHttpAsrTranscription(params: {
     }
     return { ok: true, text: transcript };
   } catch {
-    if (activeSignals.some((s) => s.aborted)) {
+    if (params.activeSignals.some((s) => s.aborted)) {
       return { ok: false, reason: 'aborted' };
     }
     if (timedOut) {
@@ -450,8 +475,134 @@ export async function requestHttpAsrTranscription(params: {
     return { ok: false, reason: 'network_error' };
   } finally {
     clearTimeout(timeoutHandle);
-    for (const sig of activeSignals) {
+    for (const sig of params.activeSignals) {
       sig.removeEventListener('abort', onExternalAbort);
     }
   }
+}
+
+function isOggRejectedResult(res: HttpAsrRequestResult): boolean {
+  return !res.ok
+    && res.reason === 'http_error'
+    && res.status !== undefined
+    && REMOTE_VOICE_HTTP_ASR_OGG_UNSUPPORTED_STATUSES.has(res.status);
+}
+
+/**
+ * Execute a single OpenAI-compatible `/v1/audio/transcriptions` request.
+ *
+ * - When `opusPackets` are provided, zero-transcode muxes them to RFC 7845 OGG/Opus (`audio/ogg`).
+ * - When only legacy `pcmBuffer` is provided, encodes to OGG/Opus first when available.
+ * - If the upstream rejects `audio/ogg` with HTTP 400/415/422, marks `service.id` as OGG-unsupported
+ *   for a bounded TTL and transparently retries once with PCM16 WAV (`audio/wav`).
+ */
+export async function requestHttpAsrTranscription(params: {
+  fetchFn: typeof fetch;
+  service: RuntimeServerAsrService;
+  pcmBuffer?: Buffer;
+  opusPackets?: readonly Uint8Array[];
+  opusFrameDurationMs?: number;
+  sampleRate: number;
+  locale?: string;
+  hotwords?: string[];
+  timeoutMs: number;
+  signals?: readonly (AbortSignal | undefined)[];
+  preferOggOpus?: boolean;
+}): Promise<HttpAsrRequestResult> {
+  const activeSignals = (params.signals ?? []).filter((s): s is AbortSignal => Boolean(s));
+  if (activeSignals.some((s) => s.aborted)) {
+    return { ok: false, reason: 'aborted' };
+  }
+
+  let endpoint: string;
+  try {
+    endpoint = resolveOpenAiTranscriptionEndpoint(params.service.baseUrl);
+  } catch {
+    return { ok: false, reason: 'invalid_endpoint' };
+  }
+
+  const basePost = {
+    fetchFn: params.fetchFn,
+    endpoint,
+    service: params.service,
+    locale: params.locale,
+    hotwords: params.hotwords,
+    timeoutMs: params.timeoutMs,
+    activeSignals,
+  };
+
+  const allowOgg = params.preferOggOpus !== false && !isHttpAsrServiceOggUnsupported(params.service.id);
+
+  // Path 1: Zero-transcode Opus packet stream -> OGG/Opus (with WAV fallback on 400/415/422 or cached capability)
+  if (params.opusPackets && params.opusPackets.length > 0) {
+    if (allowOgg) {
+      const ogg = muxOpusPacketsToOgg(params.opusPackets, {
+        inputSampleRate: params.sampleRate,
+        channels: 1,
+        frameDurationMs: params.opusFrameDurationMs ?? REMOTE_VOICE_OPUS_FRAME_MS,
+      });
+      if (ogg.byteLength > 0) {
+        const oggRes = await postHttpAsrAudio({
+          ...basePost,
+          audioBuffer: Buffer.from(ogg.buffer, ogg.byteOffset, ogg.byteLength),
+          mimeType: REMOTE_VOICE_OGG_MIME_TYPE,
+          filename: REMOTE_VOICE_OGG_FILENAME,
+        });
+        if (!isOggRejectedResult(oggRes)) {
+          return oggRes;
+        }
+        markHttpAsrServiceOggUnsupported(params.service.id);
+        const fallbackPcm = params.pcmBuffer
+          ?? await decodeOpusPacketsToPcm16Mono(params.opusPackets, params.sampleRate);
+        if (!fallbackPcm || fallbackPcm.length === 0) {
+          return oggRes;
+        }
+        const wavBuffer = encodePcm16MonoToWav(fallbackPcm, params.sampleRate);
+        return postHttpAsrAudio({
+          ...basePost,
+          audioBuffer: wavBuffer,
+          mimeType: REMOTE_VOICE_WAV_MIME_TYPE,
+          filename: REMOTE_VOICE_WAV_FILENAME,
+        });
+      }
+    }
+
+    const pcm = params.pcmBuffer
+      ?? await decodeOpusPacketsToPcm16Mono(params.opusPackets, params.sampleRate);
+    if (!pcm || pcm.length === 0) {
+      return { ok: false, reason: 'http_error' };
+    }
+    return postHttpAsrAudio({
+      ...basePost,
+      audioBuffer: encodePcm16MonoToWav(pcm, params.sampleRate),
+      mimeType: REMOTE_VOICE_WAV_MIME_TYPE,
+      filename: REMOTE_VOICE_WAV_FILENAME,
+    });
+  }
+
+  // Path 2: Legacy PCM16 client -> compress to OGG/Opus before uploading (with WAV fallback)
+  const pcmBuffer = params.pcmBuffer ?? Buffer.alloc(0);
+  if (allowOgg && pcmBuffer.length >= 2) {
+    const oggBuffer = await encodePcm16MonoToOggOpus(pcmBuffer, params.sampleRate);
+    if (oggBuffer && oggBuffer.byteLength > 0) {
+      const oggRes = await postHttpAsrAudio({
+        ...basePost,
+        audioBuffer: oggBuffer,
+        mimeType: REMOTE_VOICE_OGG_MIME_TYPE,
+        filename: REMOTE_VOICE_OGG_FILENAME,
+      });
+      if (!isOggRejectedResult(oggRes)) {
+        return oggRes;
+      }
+      markHttpAsrServiceOggUnsupported(params.service.id);
+    }
+  }
+
+  const wavBuffer = encodePcm16MonoToWav(pcmBuffer, params.sampleRate);
+  return postHttpAsrAudio({
+    ...basePost,
+    audioBuffer: wavBuffer,
+    mimeType: REMOTE_VOICE_WAV_MIME_TYPE,
+    filename: REMOTE_VOICE_WAV_FILENAME,
+  });
 }

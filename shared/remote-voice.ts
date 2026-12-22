@@ -25,12 +25,36 @@ export const REMOTE_VOICE_HTTP_ASR_MAX_RESPONSE_BYTES = 1024 * 1024;
 export const REMOTE_VOICE_HTTP_ASR_INITIAL_STRIDE_MS = 800;
 export const REMOTE_VOICE_HTTP_ASR_STRIDE_MS = 1_000;
 export const REMOTE_VOICE_HTTP_ASR_MAX_SEGMENT_MS = 13_500;
+export const REMOTE_VOICE_HTTP_ASR_OGG_UNSUPPORTED_TTL_MS = 10 * 60 * 1000;
 export const REMOTE_VOICE_MAX_SERVER_ASR_SERVICES = 16;
 export const REMOTE_VOICE_MAX_NICKNAME_CHARS = 64;
 export const REMOTE_VOICE_MAX_SESSION_DURATION_MS = 10 * 60 * 1000;
 export const REMOTE_VOICE_SESSION_READY_TIMEOUT_MS = 3_000;
 export const REMOTE_VOICE_SESSION_IDLE_TIMEOUT_MS = 15_000;
 export const REMOTE_VOICE_SAMPLE_RATE = 16_000;
+
+export const REMOTE_VOICE_AUDIO_CODEC_PCM16 = 'pcm16' as const;
+export const REMOTE_VOICE_AUDIO_CODEC_OPUS = 'opus' as const;
+export const REMOTE_VOICE_AUDIO_CODECS = [
+  REMOTE_VOICE_AUDIO_CODEC_PCM16,
+  REMOTE_VOICE_AUDIO_CODEC_OPUS,
+] as const;
+export type RemoteVoiceAudioCodec = (typeof REMOTE_VOICE_AUDIO_CODECS)[number];
+const REMOTE_VOICE_ALLOWED_AUDIO_CODECS = new Set<string>(REMOTE_VOICE_AUDIO_CODECS);
+
+export const REMOTE_VOICE_OPUS_FRAME_MS = 20;
+export const REMOTE_VOICE_OPUS_FRAME_SAMPLES = (REMOTE_VOICE_SAMPLE_RATE * REMOTE_VOICE_OPUS_FRAME_MS) / 1000;
+export const REMOTE_VOICE_OPUS_BITRATE_BPS = 24_000;
+export const REMOTE_VOICE_OPUS_BATCH_PACKETS = 5;
+export const REMOTE_VOICE_OPUS_MAX_PACKETS_PER_FRAME = 50;
+export const REMOTE_VOICE_OPUS_MAX_PACKET_BYTES = 4_000;
+export const REMOTE_VOICE_OPUS_VALID_FRAME_DURATIONS_MS = new Set<number>([2.5, 5, 10, 20, 40, 60]);
+
+export const REMOTE_VOICE_OGG_MIME_TYPE = 'audio/ogg';
+export const REMOTE_VOICE_WAV_MIME_TYPE = 'audio/wav';
+export const REMOTE_VOICE_OGG_FILENAME = 'audio.ogg';
+export const REMOTE_VOICE_WAV_FILENAME = 'audio.wav';
+export const REMOTE_VOICE_HTTP_ASR_OGG_UNSUPPORTED_STATUSES = new Set<number>([400, 415, 422]);
 
 export const REMOTE_VOICE_SAFE_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 
@@ -126,11 +150,13 @@ export type RemoteVoiceProviderRegisterFrame = {
   modelLabel: RemoteVoiceModelLabel;
   ready: boolean;
   busy?: boolean;
+  supportedCodecs?: RemoteVoiceAudioCodec[];
 };
 
 export type RemoteVoiceSessionReadyFrame = {
   type: 'voice.session.ready';
   sessionId: string;
+  codec?: RemoteVoiceAudioCodec;
 };
 
 export type RemoteVoiceSessionResultFrame = {
@@ -160,13 +186,27 @@ export type RemoteVoiceSessionStartFrame = {
   sampleRate: number;
   hotwords?: string[];
   allowSharedHotwords?: boolean;
+  supportedCodecs?: RemoteVoiceAudioCodec[];
 };
 
-export type RemoteVoiceSessionAudioFrame = {
+export type RemoteVoiceSessionPcmAudioFrame = {
   type: 'voice.session.audio';
   sessionId: string;
+  codec?: typeof REMOTE_VOICE_AUDIO_CODEC_PCM16;
   pcmBase64: string;
 };
+
+export type RemoteVoiceSessionOpusAudioFrame = {
+  type: 'voice.session.audio';
+  sessionId: string;
+  codec: typeof REMOTE_VOICE_AUDIO_CODEC_OPUS;
+  opusPacketsBase64: string[];
+  frameDurationMs?: number;
+};
+
+export type RemoteVoiceSessionAudioFrame =
+  | RemoteVoiceSessionPcmAudioFrame
+  | RemoteVoiceSessionOpusAudioFrame;
 
 export type RemoteVoiceSessionStopFrame = {
   type: 'voice.session.stop';
@@ -202,7 +242,14 @@ export type RemoteVoiceInboundFrame =
   | RemoteVoicePingFrame;
 
 export type RemoteVoiceForwardedToProviderFrame =
-  | { type: 'voice.session.start'; sessionId: string; locale?: string; sampleRate: number; hotwords?: string[] }
+  | {
+    type: 'voice.session.start';
+    sessionId: string;
+    locale?: string;
+    sampleRate: number;
+    hotwords?: string[];
+    codec?: RemoteVoiceAudioCodec;
+  }
   | RemoteVoiceSessionAudioFrame
   | RemoteVoiceSessionStopFrame
   | RemoteVoiceSessionAbortFrame;
@@ -320,7 +367,46 @@ export function isValidRemoteVoiceId(value: unknown): value is string {
 
 const BASE64_BODY_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
-export function decodeBase64PcmByteLength(raw: unknown): number | null {
+export function isValidRemoteVoiceAudioCodec(value: unknown): value is RemoteVoiceAudioCodec {
+  return typeof value === 'string' && REMOTE_VOICE_ALLOWED_AUDIO_CODECS.has(value);
+}
+
+/**
+ * Normalize an optional `supportedCodecs` capability list while staying tolerant
+ * of unknown future codecs (version skew) and malformed optional values.
+ */
+export function sanitizeRemoteVoiceSupportedCodecs(raw: unknown): RemoteVoiceAudioCodec[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: RemoteVoiceAudioCodec[] = [];
+  const seen = new Set<RemoteVoiceAudioCodec>();
+  const limit = Math.min(raw.length, 8);
+  for (let i = 0; i < limit; i += 1) {
+    const item = raw[i];
+    if (!isValidRemoteVoiceAudioCodec(item) || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Negotiate the session codec between a client and target provider.
+ * Uses `'opus'` only when both sides advertise it; otherwise falls back to `'pcm16'`.
+ */
+export function negotiateRemoteVoiceCodec(
+  clientSupported?: readonly RemoteVoiceAudioCodec[] | null,
+  targetSupported?: readonly RemoteVoiceAudioCodec[] | null,
+): RemoteVoiceAudioCodec {
+  if (
+    clientSupported?.includes(REMOTE_VOICE_AUDIO_CODEC_OPUS)
+    && targetSupported?.includes(REMOTE_VOICE_AUDIO_CODEC_OPUS)
+  ) {
+    return REMOTE_VOICE_AUDIO_CODEC_OPUS;
+  }
+  return REMOTE_VOICE_AUDIO_CODEC_PCM16;
+}
+
+export function decodeBase64ByteLength(raw: unknown): number | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length % 4 !== 0 || !BASE64_BODY_RE.test(trimmed)) {
@@ -328,7 +414,15 @@ export function decodeBase64PcmByteLength(raw: unknown): number | null {
   }
   const padding = trimmed.endsWith('==') ? 2 : trimmed.endsWith('=') ? 1 : 0;
   const decodedBytes = (trimmed.length / 4) * 3 - padding;
-  if (decodedBytes <= 0 || decodedBytes % 2 !== 0) {
+  if (decodedBytes <= 0) {
+    return null;
+  }
+  return decodedBytes;
+}
+
+export function decodeBase64PcmByteLength(raw: unknown): number | null {
+  const decodedBytes = decodeBase64ByteLength(raw);
+  if (decodedBytes === null || decodedBytes % 2 !== 0) {
     return null;
   }
   return decodedBytes;
@@ -521,6 +615,7 @@ export function parseRemoteVoiceInboundFrame(
       const deviceName = sanitizeRemoteVoiceDeviceName(rec.deviceName);
       const hostname = sanitizeRemoteVoiceDeviceName(rec.hostname);
       const localServerId = isValidRemoteVoiceId(rec.localServerId) ? rec.localServerId : undefined;
+      const supportedCodecs = sanitizeRemoteVoiceSupportedCodecs(rec.supportedCodecs);
       return {
         ok: true,
         frame: {
@@ -533,6 +628,7 @@ export function parseRemoteVoiceInboundFrame(
           modelLabel,
           ready: rec.ready,
           ...(rec.busy !== undefined ? { busy: rec.busy } : {}),
+          ...(supportedCodecs !== undefined ? { supportedCodecs } : {}),
         },
       };
     }
@@ -564,6 +660,7 @@ export function parseRemoteVoiceInboundFrame(
       if (rec.allowSharedHotwords !== undefined && typeof rec.allowSharedHotwords !== 'boolean') {
         return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: 'Invalid allowSharedHotwords' };
       }
+      const supportedCodecs = sanitizeRemoteVoiceSupportedCodecs(rec.supportedCodecs);
       return {
         ok: true,
         frame: {
@@ -574,6 +671,7 @@ export function parseRemoteVoiceInboundFrame(
           sampleRate: REMOTE_VOICE_SAMPLE_RATE,
           ...(parsedHotwords.hotwords ? { hotwords: parsedHotwords.hotwords } : {}),
           ...(rec.allowSharedHotwords === true ? { allowSharedHotwords: true } : {}),
+          ...(supportedCodecs !== undefined ? { supportedCodecs } : {}),
         },
       };
     }
@@ -582,6 +680,51 @@ export function parseRemoteVoiceInboundFrame(
       const sessionId = rec.sessionId;
       if (!isValidRemoteVoiceId(sessionId)) {
         return { ok: false, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: 'Invalid sessionId' };
+      }
+      if (rec.codec === REMOTE_VOICE_AUDIO_CODEC_OPUS) {
+        if (!Array.isArray(rec.opusPacketsBase64) || rec.opusPacketsBase64.length === 0) {
+          return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: 'Malformed opusPacketsBase64 payload' };
+        }
+        if (rec.opusPacketsBase64.length > REMOTE_VOICE_OPUS_MAX_PACKETS_PER_FRAME) {
+          return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE, message: 'Opus packet count exceeds max limit' };
+        }
+        let frameDurationMs: number | undefined;
+        if (rec.frameDurationMs !== undefined) {
+          if (typeof rec.frameDurationMs !== 'number' || !REMOTE_VOICE_OPUS_VALID_FRAME_DURATIONS_MS.has(rec.frameDurationMs)) {
+            return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: 'Invalid Opus frameDurationMs' };
+          }
+          frameDurationMs = rec.frameDurationMs;
+        }
+        const packets: string[] = [];
+        let totalBytes = 0;
+        for (let i = 0; i < rec.opusPacketsBase64.length; i += 1) {
+          const rawPkt = rec.opusPacketsBase64[i];
+          const pktBytes = decodeBase64ByteLength(rawPkt);
+          if (pktBytes === null) {
+            return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: 'Malformed Opus packet base64' };
+          }
+          if (pktBytes > REMOTE_VOICE_OPUS_MAX_PACKET_BYTES) {
+            return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE, message: 'Opus packet exceeds max size' };
+          }
+          totalBytes += pktBytes;
+          if (totalBytes > REMOTE_VOICE_MAX_PCM_CHUNK_BYTES) {
+            return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE, message: 'Opus audio frame exceeds max size' };
+          }
+          packets.push((rawPkt as string).trim());
+        }
+        return {
+          ok: true,
+          frame: {
+            type: 'voice.session.audio',
+            sessionId,
+            codec: REMOTE_VOICE_AUDIO_CODEC_OPUS,
+            opusPacketsBase64: packets,
+            ...(frameDurationMs !== undefined ? { frameDurationMs } : {}),
+          },
+        };
+      }
+      if (rec.codec !== undefined && rec.codec !== REMOTE_VOICE_AUDIO_CODEC_PCM16) {
+        return { ok: false, sessionId, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: 'Unsupported audio codec' };
       }
       const byteLength = decodeBase64PcmByteLength(rec.pcmBase64);
       if (byteLength === null) {
@@ -595,14 +738,29 @@ export function parseRemoteVoiceInboundFrame(
         frame: {
           type: 'voice.session.audio',
           sessionId,
+          ...(rec.codec === REMOTE_VOICE_AUDIO_CODEC_PCM16 ? { codec: REMOTE_VOICE_AUDIO_CODEC_PCM16 } : {}),
           pcmBase64: (rec.pcmBase64 as string).trim(),
+        },
+      };
+    }
+
+    case 'voice.session.ready': {
+      if (!isValidRemoteVoiceId(rec.sessionId)) {
+        return { ok: false, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: 'Invalid sessionId' };
+      }
+      const codec = isValidRemoteVoiceAudioCodec(rec.codec) ? rec.codec : undefined;
+      return {
+        ok: true,
+        frame: {
+          type,
+          sessionId: rec.sessionId,
+          ...(codec ? { codec } : {}),
         },
       };
     }
 
     case 'voice.session.stop':
     case 'voice.session.abort':
-    case 'voice.session.ready':
     case 'voice.session.end': {
       if (!isValidRemoteVoiceId(rec.sessionId)) {
         return { ok: false, code: REMOTE_VOICE_ERROR_CODES.INVALID_FRAME, message: 'Invalid sessionId' };

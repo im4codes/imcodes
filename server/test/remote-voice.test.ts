@@ -39,7 +39,12 @@ import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { buildApp, setupWebSocketUpgrade } from '../src/index.js';
 import { sha256Hex, signJwt } from '../src/security/crypto.js';
-import { encodePcm16MonoToWav, normalizeAsrLanguage } from '../src/services/remote-voice-asr.js';
+import {
+  clearHttpAsrOggUnsupportedCacheForTesting,
+  encodePcm16MonoToWav,
+  markHttpAsrServiceOggUnsupported,
+  normalizeAsrLanguage,
+} from '../src/services/remote-voice-asr.js';
 import {
   RemoteVoiceHub,
   remoteVoiceHub,
@@ -1291,8 +1296,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     expect(fetchCalls[0]!.url).toBe('https://secret-asr.internal/v1/audio/transcriptions');
     expect(fetchCalls[0]!.headers.Authorization).toBe('Bearer sk-asr-secret-token');
     expect(fetchCalls[0]!.redirect).toBe('error');
-    expect(fetchCalls[0]!.wavMagic).toBe('RIFF');
-    expect(fetchCalls[0]!.wavDataBytes).toBe(640);
+    expect(fetchCalls[0]!.wavMagic).toBe('OggS');
     expect(fetchCalls[0]!.language).toBe('zh');
     expect(fetchCalls[1]!.language).toBe('en');
     expect(sentA).toContainEqual({ type: 'voice.session.result', sessionId: 'http-a', text: 'Concurrent ASR OK', isFinal: true });
@@ -3108,6 +3112,10 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
 });
 
 describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () => {
+  afterEach(() => {
+    clearHttpAsrOggUnsupportedCacheForTesting();
+  });
+
   function makeAudiblePcm(sampleCount: number, amplitude = 2400): Buffer {
     const buf = Buffer.alloc(sampleCount * 2);
     for (let i = 0; i < sampleCount; i += 1) {
@@ -3168,6 +3176,8 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       httpAsrTimeoutMs: 1_000,
       fetchFn: mockFetch as unknown as typeof fetch,
     });
+    // Mark mock service as WAV-only so exact PCM byte-stride assertions remain verifiable.
+    markHttpAsrServiceOggUnsupported('asr_stream');
     hub.setServerAsrServices([
       { id: 'asr_stream', name: 'Stream ASR', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
     ], false);
@@ -3262,6 +3272,7 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       httpAsrStrideMs: 200,
       fetchFn: mockFetch as unknown as typeof fetch,
     });
+    markHttpAsrServiceOggUnsupported('asr_sf');
     hub.setServerAsrServices([
       { id: 'asr_sf', name: 'SF', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
     ], false);
@@ -3334,6 +3345,7 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       httpAsrMaxSegmentMs: 400, // 400ms @ 16kHz = 6,400 samples = 12,800 bytes
       fetchFn: mockFetch as unknown as typeof fetch,
     });
+    markHttpAsrServiceOggUnsupported('asr_roll');
     hub.setServerAsrServices([
       { id: 'asr_roll', name: 'Roll', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
     ], false);
@@ -3527,6 +3539,8 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       httpAsrStrideMs: 500,
       fetchFn: mockFetch as unknown as typeof fetch,
     });
+    markHttpAsrServiceOggUnsupported('asr_a');
+    markHttpAsrServiceOggUnsupported('asr_b');
     hub.setServerAsrServices([
       { id: 'asr_hang', name: 'Hang', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'hang-model', enabled: true, source: 'admin' },
       { id: 'asr_hw', name: 'HW', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'hotword-model', enabled: true, source: 'admin' },

@@ -2112,7 +2112,11 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
               args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-overlay-stub', namespace: 'stub' } : null,
             );
             build.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'i18n-stub', namespace: 'stub' }));
+            build.onResolve({ filter: /^node:module$/ }, () => ({ path: 'node-module-stub', namespace: 'stub' }));
             build.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
+              if (args.path === 'node-module-stub') {
+                return { contents: 'export const createRequire = () => () => ({});', loader: 'js' };
+              }
               if (args.path === 'voice-input-stub') {
                 return {
                   contents: 'export const isAvailable=()=>true;export const prewarm=(o)=>window.__voiceMock.prewarm(o);export const primeVoiceGesture=(o)=>window.__voiceMock.primeVoiceGesture?.(o)??window.__voiceMock.primeWebGesture?.(o)??false;export const cancelVoiceGesturePrime=()=>(window.__voiceMock.cancelVoiceGesturePrime??window.__voiceMock.cancelWebGesturePrime)?.();export const triggerHapticFeedback=(m,s)=>window.__voiceMock.triggerHapticFeedback?.(m,s)??Promise.resolve();export const primeWebGesture=(o)=>window.__voiceMock.primeWebGesture?.(o)??false;export const cancelWebGesturePrime=()=>window.__voiceMock.cancelWebGesturePrime?.();export const startListening=(...a)=>window.__voiceMock.startListening(...a);export const stopListening=(o)=>window.__voiceMock.stopListening(o);export const onAudioLevel=(cb)=>window.__voiceMock.onAudioLevel(cb);',
@@ -5574,7 +5578,11 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
               args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-overlay-stub', namespace: 'stub' } : null,
             );
             build.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'i18n-stub', namespace: 'stub' }));
+            build.onResolve({ filter: /^node:module$/ }, () => ({ path: 'node-module-stub', namespace: 'stub' }));
             build.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
+              if (args.path === 'node-module-stub') {
+                return { contents: 'export const createRequire = () => () => ({});', loader: 'js' };
+              }
               if (args.path === 'voice-input-stub') {
                 return {
                   contents: 'export const isAvailable=()=>true;export const prewarm=()=>{};export const primeVoiceGesture=()=>false;export const cancelVoiceGesturePrime=()=>{};export const triggerHapticFeedback=()=>Promise.resolve();export const primeWebGesture=()=>false;export const cancelWebGesturePrime=()=>{};export const startListening=()=>Promise.resolve(true);export const stopListening=()=>Promise.resolve();export const onAudioLevel=()=>()=>{};export const onModelLoading=()=>()=>{};',
@@ -5719,7 +5727,11 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
               args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-overlay-stub', namespace: 'stub' } : null,
             );
             build.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'i18n-stub', namespace: 'stub' }));
+            build.onResolve({ filter: /^node:module$/ }, () => ({ path: 'node-module-stub', namespace: 'stub' }));
             build.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
+              if (args.path === 'node-module-stub') {
+                return { contents: 'export const createRequire = () => () => ({});', loader: 'js' };
+              }
               if (args.path === 'voice-input-stub') {
                 return {
                   contents: 'export const isAvailable=()=>true;export const prewarm=()=>{};export const primeVoiceGesture=()=>false;export const cancelVoiceGesturePrime=()=>{};export const triggerHapticFeedback=()=>Promise.resolve();export const primeWebGesture=()=>false;export const cancelWebGesturePrime=()=>{};export const startListening=async(onResult,onListeningChange)=>{window.__mobileSendVoice={onResult,onListeningChange};onListeningChange?.(true);return true;};export const stopListening=async()=>{window.__mobileSendVoice?.onListeningChange?.(false);};export const onAudioLevel=()=>()=>{};export const onModelLoading=()=>()=>{};',
@@ -6002,7 +6014,11 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
               args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-overlay-stub', namespace: 'stub' } : null,
             );
             build.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'i18n-stub', namespace: 'stub' }));
+            build.onResolve({ filter: /^node:module$/ }, () => ({ path: 'node-module-stub', namespace: 'stub' }));
             build.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
+              if (args.path === 'node-module-stub') {
+                return { contents: 'export const createRequire = () => () => ({});', loader: 'js' };
+              }
               if (args.path === 'voice-input-stub') {
                 return {
                   contents: 'export const isAvailable=()=>true;export const prewarm=()=>{};export const primeVoiceGesture=()=>false;export const cancelVoiceGesturePrime=()=>{};export const triggerHapticFeedback=()=>Promise.resolve();export const primeWebGesture=()=>false;export const cancelWebGesturePrime=()=>{};export const startListening=async()=>true;export const stopListening=async()=>{};export const onAudioLevel=()=>()=>{};export const onModelLoading=()=>()=>{};',

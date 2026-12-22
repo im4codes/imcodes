@@ -27,7 +27,7 @@ describe('app Content-Security-Policy', () => {
     }
     expect([...policy].filter(([, sources]) => sources.includes('data:')).map(([name]) => name)).toEqual(['img-src']);
     expect(policy.get('default-src')).toEqual(["'self'"]);
-    expect(policy.get('script-src')).toEqual(["'self'", "'unsafe-inline'"]);
+    expect(policy.get('script-src')).toEqual(["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"]);
     expect(policy.get('frame-ancestors')).toEqual(["'none'"]);
     expect(policy.get('connect-src')).toEqual(["'self'", 'wss:', 'ws:', 'https://api.github.com', 'https://dl.im.codes', 'blob:']);
   });

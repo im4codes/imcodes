@@ -1,9 +1,15 @@
 import {
+  REMOTE_VOICE_AUDIO_CODEC_OPUS,
+  REMOTE_VOICE_AUDIO_CODEC_PCM16,
   REMOTE_VOICE_ERROR_CODES,
   REMOTE_VOICE_MAX_PCM_CHUNK_BYTES,
+  REMOTE_VOICE_OPUS_BATCH_PACKETS,
+  REMOTE_VOICE_OPUS_FRAME_MS,
+  REMOTE_VOICE_OPUS_FRAME_SAMPLES,
   REMOTE_VOICE_SAMPLE_RATE,
   REMOTE_VOICE_WS_PATH,
   resolveSessionTranscriptResult,
+  type RemoteVoiceAudioCodec,
   type RemoteVoiceProviderInfo,
   type RemoteVoiceProvidersSnapshot,
   type RemoteVoiceServerFrame,
@@ -15,6 +21,11 @@ import {
   type StreamingSpeechRawPcmEvent,
 } from '@shared/voice-recognition.js';
 import * as apiModule from './api.js';
+import {
+  createRemoteVoiceOpusEncoder,
+  encodeBytesToBase64,
+  type RemoteVoiceOpusEncoder,
+} from './remote-voice-opus.js';
 import { getLocalPcAppRemoteDeviceId } from './remote-voice-provider.js';
 import {
   getNativeRawPcmCapture,
@@ -1218,6 +1229,8 @@ export interface StartRemoteVoiceSessionOptions {
   fetchTicket?: (options?: { signal?: AbortSignal }) => Promise<{ ticket: string }>;
   getWsBaseUrl?: () => string;
   createSocket?: (url: string) => WebSocket;
+  createOpusEncoder?: () => Promise<RemoteVoiceOpusEncoder | null>;
+  preferredCodecs?: readonly RemoteVoiceAudioCodec[];
 }
 
 function makeSessionId(): string {
@@ -2473,6 +2486,36 @@ export async function startRemoteVoiceSession(
   const ticketAbortCtrl = new AbortController();
   const pcmQueue: number[] = [];
   const fallbackPcmQueue: number[] = [];
+  const wantsOpus = !opts.preferredCodecs || opts.preferredCodecs.includes(REMOTE_VOICE_AUDIO_CODEC_OPUS);
+  let negotiatedCodec: RemoteVoiceAudioCodec = REMOTE_VOICE_AUDIO_CODEC_PCM16;
+  let opusEncoder: RemoteVoiceOpusEncoder | null = null;
+  let opusEncoderSettled = !wantsOpus;
+  const opusPendingPackets: string[] = [];
+  const releaseOpusEncoder = () => {
+    const enc = opusEncoder;
+    opusEncoder = null;
+    opusPendingPackets.length = 0;
+    if (enc) {
+      enc.free();
+    }
+  };
+  let opusEncoderInitPromise: Promise<RemoteVoiceOpusEncoder | null> | null = null;
+  if (wantsOpus) {
+    const factory = opts.createOpusEncoder ?? createRemoteVoiceOpusEncoder;
+    opusEncoderInitPromise = Promise.resolve()
+      .then(() => factory())
+      .catch(() => null)
+      .then((enc) => {
+        opusEncoderSettled = true;
+        if (!enc) return null;
+        if (cancelled || terminated || endReceived) {
+          enc.free();
+          return null;
+        }
+        opusEncoder = enc;
+        return enc;
+      });
+  }
 
   const enqueueSamples = (samples: Int16Array) => {
     if (samples.length === 0) return;
@@ -2699,6 +2742,7 @@ export async function startRemoteVoiceSession(
 
   const cleanupWs = () => {
     clearBusyRetryTimer();
+    releaseOpusEncoder();
     if (!ticketAbortCtrl.signal.aborted) {
       ticketAbortCtrl.abort();
     }
@@ -2769,6 +2813,52 @@ export async function startRemoteVoiceSession(
   const flushPcmChunks = (forceRemainder: boolean) => {
     if (!ws || ws.readyState !== WebSocket.OPEN || !readyReceived || terminated || cancelled) return;
     if (!checkWsSendBackpressure(Date.now())) return;
+    if (negotiatedCodec === REMOTE_VOICE_AUDIO_CODEC_OPUS && opusEncoder) {
+      const frameSamples = opusEncoder.frameSamples || REMOTE_VOICE_OPUS_FRAME_SAMPLES;
+      const frameDurationMs = opusEncoder.frameDurationMs || REMOTE_VOICE_OPUS_FRAME_MS;
+      try {
+        while (pcmQueue.length >= frameSamples) {
+          const rawSlice = pcmQueue.splice(0, frameSamples);
+          const frame = Int16Array.from(rawSlice);
+          const packet = opusEncoder.encodeFrame(frame);
+          if (packet.byteLength > 0) {
+            opusPendingPackets.push(encodeBytesToBase64(packet));
+          }
+          if (opusPendingPackets.length >= REMOTE_VOICE_OPUS_BATCH_PACKETS) {
+            const batch = opusPendingPackets.splice(0, REMOTE_VOICE_OPUS_BATCH_PACKETS);
+            ws.send(JSON.stringify({
+              type: 'voice.session.audio',
+              sessionId,
+              codec: REMOTE_VOICE_AUDIO_CODEC_OPUS,
+              opusPacketsBase64: batch,
+              frameDurationMs,
+            }));
+            if (!checkWsSendBackpressure(Date.now())) return;
+          }
+        }
+        if (forceRemainder && pcmQueue.length > 0) {
+          const tail = Int16Array.from(pcmQueue.splice(0, pcmQueue.length));
+          const packet = opusEncoder.encodePaddedTail(tail);
+          if (packet.byteLength > 0) {
+            opusPendingPackets.push(encodeBytesToBase64(packet));
+          }
+        }
+        if (forceRemainder && opusPendingPackets.length > 0) {
+          const batch = opusPendingPackets.splice(0, opusPendingPackets.length);
+          ws.send(JSON.stringify({
+            type: 'voice.session.audio',
+            sessionId,
+            codec: REMOTE_VOICE_AUDIO_CODEC_OPUS,
+            opusPacketsBase64: batch,
+            frameDurationMs,
+          }));
+          if (!checkWsSendBackpressure(Date.now())) return;
+        }
+      } catch {
+        failActiveTransport('ws_send_failed');
+      }
+      return;
+    }
     const maxSamples = Math.floor(REMOTE_VOICE_MAX_PCM_CHUNK_BYTES / 2);
     while (pcmQueue.length >= PCM_TARGET_CHUNK_SAMPLES || (forceRemainder && pcmQueue.length > 0)) {
       const take = Math.min(maxSamples, forceRemainder ? pcmQueue.length : PCM_TARGET_CHUNK_SAMPLES);
@@ -3478,6 +3568,23 @@ export async function startRemoteVoiceSession(
       return { ok: false, cancelled: true, reason: 'auth_scope_changed' };
     }
 
+    if (opts.createOpusEncoder && opusEncoderInitPromise && !opusEncoderSettled) {
+      await opusEncoderInitPromise;
+      if (cancelled || terminated) {
+        opts.signal?.removeEventListener('abort', onAbortSignal);
+        const drainP = drainOrAbortAudio(cancelled);
+        if (drainP) await drainP;
+        cleanupWs();
+        const bufferedPcm = cancelled ? undefined : consumeFallbackPcm();
+        return {
+          ok: false,
+          cancelled,
+          reason: cancelled ? 'cancelled' : (terminalReason || 'remote_start_failed'),
+          ...(bufferedPcm && bufferedPcm.length > 0 ? { bufferedPcm } : {}),
+        };
+      }
+    }
+
     connectPhase = 'ws_open';
     const wsBase = opts.getWsBaseUrl ? opts.getWsBaseUrl() : getApiBaseUrlSafe();
     const wsUrl = `${wsBase.replace(/^http/, 'ws').replace(/\/$/, '')}${REMOTE_VOICE_WS_PATH}?ticket=${encodeURIComponent(ticketRes.ticket)}`;
@@ -3502,6 +3609,10 @@ export async function startRemoteVoiceSession(
       const startHotwords = livePayload ? livePayload.hotwords : opts.hotwords;
       const startAllowSharedHotwords = livePayload ? livePayload.allowSharedHotwords : opts.allowSharedHotwords;
       sessionFilterHotwords = opts.postProcessHotwords ?? startHotwords;
+      const advertisedCodecs: RemoteVoiceAudioCodec[] =
+        opusEncoder !== null
+          ? [REMOTE_VOICE_AUDIO_CODEC_OPUS, REMOTE_VOICE_AUDIO_CODEC_PCM16]
+          : [REMOTE_VOICE_AUDIO_CODEC_PCM16];
       try {
         ws.send(JSON.stringify({
           type: 'voice.session.start',
@@ -3511,6 +3622,7 @@ export async function startRemoteVoiceSession(
           ...(startHotwords && startHotwords.length > 0 ? { hotwords: startHotwords } : {}),
           ...(startAllowSharedHotwords === true ? { allowSharedHotwords: true } : {}),
           sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+          supportedCodecs: advertisedCodecs,
         }));
       } catch {
         if (beginTermination('ws_send_failed')) {
@@ -3544,9 +3656,15 @@ export async function startRemoteVoiceSession(
       }
       if (frame.type === 'voice.session.ready') {
         if (readySettled || terminated || cancelled) return;
+        if (frame.codec === REMOTE_VOICE_AUDIO_CODEC_OPUS && opusEncoder !== null) {
+          negotiatedCodec = REMOTE_VOICE_AUDIO_CODEC_OPUS;
+        } else {
+          negotiatedCodec = REMOTE_VOICE_AUDIO_CODEC_PCM16;
+          releaseOpusEncoder();
+        }
         readyReceived = true;
         clearProviderOfflineCooldown(opts.targetDeviceId);
-        flushPcmChunks(true);
+        flushPcmChunks(negotiatedCodec === REMOTE_VOICE_AUDIO_CODEC_OPUS ? stoppedByCaller : true);
         if (terminated || cancelled) return;
         settleReady({ ok: true });
         startPostReadyLiveness();
