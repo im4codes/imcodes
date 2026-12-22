@@ -9268,6 +9268,15 @@ html[data-theme="light"] .session-settings-pool-quick-feedback.is-error {
   color: #b91c1c;
 }
 
+html[data-theme="light"] .session-settings-pool-option.is-switching {
+  border-color: #38bdf8;
+  background: #f0f9ff;
+}
+
+html[data-theme="light"] .session-settings-pool-switching-badge {
+  color: #0369a1;
+}
+
 html[data-theme="light"] .session-identity-tab-list button.active {
   background: #e0f2fe;
   border-color: rgba(2, 132, 199, 0.42);

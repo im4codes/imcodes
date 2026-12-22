@@ -13879,6 +13879,15 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   border-radius: 10px;
 }
 .session-settings-pool-option.is-configured-only .session-settings-pool-option-label { opacity: 0.76; }
+.session-settings-pool-option.is-switching {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.08);
+}
+.session-settings-pool-switching-badge {
+  color: #7dd3fc;
+  font-size: 10px;
+  white-space: nowrap;
+}
 .session-settings-pool-option input { margin-top: 3px; cursor: pointer; flex-shrink: 0; }
 .session-settings-pool-option-copy {
   display: flex;

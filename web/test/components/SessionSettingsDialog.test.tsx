@@ -12,6 +12,7 @@ import {
 } from '../../../src/shared/models/options.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
 import { __clearTransportModelCacheForTests } from '../../src/hooks/useTransportModels.js';
+import { resetExecutionPoolQuickSwitchStoreForTests } from '../../src/execution-pool-quick-switch-store.js';
 import {
   DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS,
   buildSupervisionExecutionCapabilityId,
@@ -185,6 +186,7 @@ describe('SessionSettingsDialog supervision', () => {
 
   afterEach(() => {
     cleanup();
+    resetExecutionPoolQuickSwitchStoreForTests();
   });
 
   it.each([
@@ -3575,6 +3577,381 @@ describe('SessionSettingsDialog supervision', () => {
         fromModel: 'claude-sonnet-4-5',
         toModel: targetModel,
       }],
+    });
+  });
+
+  it('isolates single-card quick switching, supports parallel switches, keeps dialog/buttons enabled, and resumes across unmount/reopen', async () => {
+    const capA = buildSupervisionExecutionCapabilityId({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      runtimeType: 'transport',
+      model: 'claude-sonnet-4-5',
+    });
+    const capB = buildSupervisionExecutionCapabilityId({
+      agentType: 'codex-sdk',
+      providerFamily: 'openai',
+      runtimeType: 'transport',
+      model: 'gpt-5.6',
+    });
+    const capEco = buildSupervisionExecutionCapabilityId({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      runtimeType: 'transport',
+      model: 'claude-haiku-4-5',
+    });
+
+    let serverDefaults = {
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [
+            { capabilityId: capA, agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-sonnet-4-5', role: 'executor' },
+            { capabilityId: capB, agentType: 'codex-sdk', providerFamily: 'openai', runtimeType: 'transport', model: 'gpt-5.6', role: 'auditor' },
+          ],
+        },
+        economyTaskPool: {
+          configs: [
+            { capabilityId: capEco, agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-haiku-4-5' },
+          ],
+        },
+      },
+    };
+    fetchSupervisorDefaultsMock.mockImplementation(async () => JSON.parse(JSON.stringify(serverDefaults)));
+    fetchExecutionPoolCatalogMock.mockResolvedValue([
+      { sessionName: 'deck_sub_a', parentSession: 'deck_proj_brain', type: 'claude-code-sdk', runtimeType: 'transport', label: 'SubA', state: 'idle', activeModel: 'claude-sonnet-4-5', requestedModel: 'claude-sonnet-4-5', providerId: 'anthropic' },
+      { sessionName: 'deck_sub_b', parentSession: 'deck_proj_brain', type: 'codex-sdk', runtimeType: 'transport', label: 'SubB', state: 'idle', activeModel: 'gpt-5.6', requestedModel: 'gpt-5.6', providerId: 'openai' },
+      { sessionName: 'deck_sub_eco', parentSession: 'deck_proj_brain', type: 'claude-code-sdk', runtimeType: 'transport', label: 'SubEco', state: 'idle', activeModel: 'claude-haiku-4-5', requestedModel: 'claude-haiku-4-5', providerId: 'anthropic' },
+    ]);
+
+    let resolveA!: (v: unknown) => void;
+    let resolveB!: (v: unknown) => void;
+    switchExecutionPoolModelsMock
+      .mockImplementationOnce(() => new Promise((r) => { resolveA = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveB = r; }));
+
+    const onClose = vi.fn();
+    const view = render(
+      <SessionSettingsDialog
+        serverId="srv-bg"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={onClose}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const selA = await screen.findByTestId(`supervision-execution-pool-model-primary-${capA}`) as HTMLSelectElement;
+    const selB = screen.getByTestId(`supervision-execution-pool-model-primary-${capB}`) as HTMLSelectElement;
+    const selEco = screen.getByTestId(`supervision-execution-pool-model-economy-${capEco}`) as HTMLSelectElement;
+    const targetA = [...selA.options].map((o) => o.value).find((m) => m.includes('opus'))!;
+    const targetB = [...selB.options].map((o) => o.value).find((m) => m !== 'gpt-5.6')!;
+
+    // Switch Card A — ONLY Card A disables; Card B, Eco, toggles, Cancel, X stay enabled!
+    act(() => {
+      selA.value = targetA;
+      selA.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1);
+    });
+    expect(selA.disabled).toBe(true);
+    expect(selA.value).toBe(targetA);
+    expect(screen.getByTestId(`supervision-execution-pool-switching-primary-${capA}`)).toBeTruthy();
+    expect((screen.getByLabelText('primary:deck_sub_a') as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByTestId(`supervision-execution-pool-role-${capA}`) as HTMLSelectElement).disabled).toBe(true);
+
+    // Other cards, scope toggles, and dialog footer/close buttons MUST stay enabled!
+    expect(selB.disabled).toBe(false);
+    expect(selEco.disabled).toBe(false);
+    expect((screen.getByLabelText('primary:deck_sub_b') as HTMLInputElement).disabled).toBe(false);
+    expect((screen.getByTestId(`supervision-execution-pool-role-${capB}`) as HTMLSelectElement).disabled).toBe(false);
+    expect((screen.getByTestId('device-override-toggle') as HTMLInputElement).disabled).toBe(false);
+    expect((screen.getByText('cancel') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByLabelText('close') as HTMLButtonElement).disabled).toBe(false);
+
+    // Immediately switch Card B in parallel while Card A is still in flight!
+    act(() => {
+      selB.value = targetB;
+      selB.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2);
+    });
+    expect(selB.disabled).toBe(true);
+
+    // Close/unmount dialog while both requests are still in flight -> Cancel works and does NOT abort.
+    fireEvent.click(screen.getByText('cancel'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    view.unmount();
+
+    // Card B completes while closed!
+    const nextCapB = buildSupervisionExecutionCapabilityId({
+      agentType: 'codex-sdk',
+      providerFamily: 'openai',
+      runtimeType: 'transport',
+      model: targetB,
+    });
+    serverDefaults = {
+      ...serverDefaults,
+      executionPools: {
+        ...serverDefaults.executionPools,
+        primaryDevelopmentPool: {
+          configs: [
+            serverDefaults.executionPools.primaryDevelopmentPool.configs[0]!,
+            { capabilityId: nextCapB, agentType: 'codex-sdk', providerFamily: 'openai', runtimeType: 'transport', model: targetB, role: 'auditor' },
+          ],
+        },
+      },
+    };
+    await act(async () => {
+      resolveB({ ok: true, dryRun: false, configUpdated: true, changed: true, updatedEntries: [], unchangedEntries: [], matchedEntries: [], sessionResults: [] });
+      await Promise.resolve();
+    });
+
+    // Reopen dialog before Card A finishes: Card A is STILL switching, Card B shows new model & enabled!
+    const reopened = render(
+      <SessionSettingsDialog
+        serverId="srv-bg"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const selAReopened = await screen.findByTestId(`supervision-execution-pool-model-primary-${capA}`) as HTMLSelectElement;
+    expect(selAReopened.disabled).toBe(true);
+    expect(selAReopened.value).toBe(targetA);
+    const selBReopened = screen.getByTestId(`supervision-execution-pool-model-primary-${nextCapB}`) as HTMLSelectElement;
+    expect(selBReopened.disabled).toBe(false);
+    expect(selBReopened.value).toBe(targetB);
+
+    // User edits Card Eco (unchecks it) while Card A is still in flight; then Card A finishes -> silent reload preserves Eco edit!
+    const ecoCheckbox = screen.getByLabelText('economy:deck_sub_eco') as HTMLInputElement;
+    fireEvent.click(ecoCheckbox);
+    expect(ecoCheckbox.checked).toBe(false);
+
+    const nextCapA = buildSupervisionExecutionCapabilityId({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      runtimeType: 'transport',
+      model: targetA,
+    });
+    serverDefaults = {
+      ...serverDefaults,
+      executionPools: {
+        ...serverDefaults.executionPools,
+        primaryDevelopmentPool: {
+          configs: [
+            { capabilityId: nextCapA, agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: targetA, role: 'executor' },
+            serverDefaults.executionPools.primaryDevelopmentPool.configs[1]!,
+          ],
+        },
+      },
+    };
+    await act(async () => {
+      resolveA({
+        ok: true,
+        dryRun: false,
+        configUpdated: true,
+        changed: true,
+        updatedEntries: [{
+          pool: 'primary',
+          before: { capabilityId: capA, agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-sonnet-4-5', role: 'executor' },
+          after: { capabilityId: nextCapA, agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: targetA, role: 'executor' },
+        }],
+        unchangedEntries: [],
+        matchedEntries: [],
+        sessionResults: [],
+      });
+    });
+
+    await waitFor(() => {
+      const updatedA = screen.getByTestId(`supervision-execution-pool-model-primary-${nextCapA}`) as HTMLSelectElement;
+      expect(updatedA.disabled).toBe(false);
+      expect(updatedA.value).toBe(targetA);
+    });
+    // Unsaved edit on Card Eco MUST survive the silent reload!
+    expect((screen.getByLabelText('economy:deck_sub_eco') as HTMLInputElement).checked).toBe(false);
+    reopened.unmount();
+  });
+
+  it('preserves an in-flight checked background switch when saving unrelated edits on another card', async () => {
+    const capA = buildSupervisionExecutionCapabilityId({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      runtimeType: 'transport',
+      model: 'claude-sonnet-4-5',
+    });
+    const capB = buildSupervisionExecutionCapabilityId({
+      agentType: 'codex-sdk',
+      providerFamily: 'openai',
+      runtimeType: 'transport',
+      model: 'gpt-5.6',
+    });
+    fetchSupervisorDefaultsMock.mockResolvedValue({
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [
+            { capabilityId: capA, agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-sonnet-4-5', role: 'executor' },
+            { capabilityId: capB, agentType: 'codex-sdk', providerFamily: 'openai', runtimeType: 'transport', model: 'gpt-5.6', role: 'auditor' },
+          ],
+        },
+        economyTaskPool: { configs: [] },
+      },
+    });
+    fetchExecutionPoolCatalogMock.mockResolvedValue([
+      { sessionName: 'deck_sub_a', parentSession: 'deck_proj_brain', type: 'claude-code-sdk', runtimeType: 'transport', label: 'SubA', state: 'idle', activeModel: 'claude-sonnet-4-5', requestedModel: 'claude-sonnet-4-5', providerId: 'anthropic' },
+      { sessionName: 'deck_sub_b', parentSession: 'deck_proj_brain', type: 'codex-sdk', runtimeType: 'transport', label: 'SubB', state: 'idle', activeModel: 'gpt-5.6', requestedModel: 'gpt-5.6', providerId: 'openai' },
+    ]);
+
+    let resolveA!: (v: unknown) => void;
+    switchExecutionPoolModelsMock.mockImplementationOnce(() => new Promise((r) => { resolveA = r; }));
+    saveSupervisorDefaultsMock.mockImplementation(async (val: unknown) => val);
+
+    render(
+      <SessionSettingsDialog
+        serverId="srv-save-race"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const selA = await screen.findByTestId(`supervision-execution-pool-model-primary-${capA}`) as HTMLSelectElement;
+    const targetA = [...selA.options].map((o) => o.value).find((m) => m.includes('opus'))!;
+    act(() => {
+      selA.value = targetA;
+      selA.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1));
+
+    // Change Card B's role and click Save while Card A is still switching in the background.
+    const roleB = screen.getByTestId(`supervision-execution-pool-role-${capB}`) as HTMLSelectElement;
+    act(() => {
+      roleB.value = 'both';
+      roleB.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const saveBtn = screen.getByText('save') as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(false);
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(saveSupervisorDefaultsMock).toHaveBeenCalledTimes(1));
+    const savedArg = saveSupervisorDefaultsMock.mock.calls[0]?.[0] as {
+      executionPools: { primaryDevelopmentPool: { configs: Array<{ model: string; role?: string }> } };
+    };
+    const savedA = savedArg.executionPools.primaryDevelopmentPool.configs[0];
+    const savedB = savedArg.executionPools.primaryDevelopmentPool.configs[1];
+    expect(savedA?.model).toBe(targetA);
+    expect(savedB?.role).toBeUndefined(); // 'both' normalizes canonically to undefined
+
+    await act(async () => {
+      resolveA({ ok: true, dryRun: false, configUpdated: true, changed: true, updatedEntries: [], unchangedEntries: [], matchedEntries: [], sessionResults: [] });
+    });
+  });
+
+  it('prevents duplicate cross-pool switching on an unchecked card and isolates state across sessions', async () => {
+    const capUnchecked = buildSupervisionExecutionCapabilityId({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      runtimeType: 'transport',
+      model: 'claude-sonnet-4-5',
+    });
+    const capPrimary = buildSupervisionExecutionCapabilityId({
+      agentType: 'codex-sdk',
+      providerFamily: 'openai',
+      runtimeType: 'transport',
+      model: 'gpt-5.6',
+    });
+    fetchSupervisorDefaultsMock.mockResolvedValue({
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [{ capabilityId: capPrimary, agentType: 'codex-sdk', providerFamily: 'openai', runtimeType: 'transport', model: 'gpt-5.6', role: 'both' }],
+        },
+        economyTaskPool: { configs: [] },
+      },
+    });
+    fetchExecutionPoolCatalogMock.mockResolvedValue([
+      { sessionName: 'deck_sub_p', parentSession: 'deck_proj_brain', type: 'codex-sdk', runtimeType: 'transport', label: 'Primary', state: 'idle', activeModel: 'gpt-5.6', requestedModel: 'gpt-5.6', providerId: 'openai' },
+      { sessionName: 'deck_sub_shared', parentSession: 'deck_proj_brain', type: 'claude-code-sdk', runtimeType: 'transport', label: 'SharedUnchecked', state: 'idle', activeModel: 'claude-sonnet-4-5', requestedModel: 'claude-sonnet-4-5', providerId: 'anthropic' },
+    ]);
+
+    let resolveUnchecked!: (v: unknown) => void;
+    switchExecutionPoolModelsMock.mockImplementationOnce(() => new Promise((r) => { resolveUnchecked = r; }));
+
+    const first = render(
+      <SessionSettingsDialog
+        serverId="srv-iso-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const primaryRow = await screen.findByTestId(`supervision-execution-pool-model-primary-${capUnchecked}`) as HTMLSelectElement;
+    const economyRow = screen.getByTestId(`supervision-execution-pool-model-economy-${capUnchecked}`) as HTMLSelectElement;
+    const targetModel = [...primaryRow.options].map((o) => o.value).find((m) => m.includes('opus'))!;
+    act(() => {
+      primaryRow.value = targetModel;
+      primaryRow.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1));
+    // Both rows sharing the unchecked capabilityId are disabled; checked primary card remains enabled!
+    expect(primaryRow.disabled).toBe(true);
+    expect(economyRow.disabled).toBe(true);
+    expect((screen.getByTestId(`supervision-execution-pool-model-primary-${capPrimary}`) as HTMLSelectElement).disabled).toBe(false);
+    first.unmount();
+
+    // Opening a DIFFERENT server/session shows NO leaked switching state!
+    const other = render(
+      <SessionSettingsDialog
+        serverId="srv-iso-2"
+        sessionName="deck_other_brain"
+        label="OtherBrain"
+        description="desc"
+        cwd="/tmp/other"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const otherPrimaryRow = await screen.findByTestId(`supervision-execution-pool-model-primary-${capUnchecked}`) as HTMLSelectElement;
+    expect(otherPrimaryRow.disabled).toBe(false);
+    other.unmount();
+
+    await act(async () => {
+      resolveUnchecked({ ok: true, dryRun: false, configUpdated: true, changed: true, updatedEntries: [], unchangedEntries: [], matchedEntries: [], sessionResults: [] });
     });
   });
 });

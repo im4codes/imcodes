@@ -16,7 +16,12 @@ import {
 import * as supervisorApi from '../api.js';
 import { usePref, type UsePrefResult } from './usePref.js';
 
-export interface UseSupervisorDefaultsResult extends Omit<UsePrefResult<SupervisorDefaultConfig>, 'save' | 'set'> {
+export interface SupervisorDefaultsReloadOptions {
+  /** Keep existing loaded data visible while refreshing in the background. */
+  silent?: boolean;
+}
+
+export interface UseSupervisorDefaultsResult extends Omit<UsePrefResult<SupervisorDefaultConfig>, 'save' | 'set' | 'reload'> {
   executionPoolSessions: readonly SessionSupervisorExecutionPoolCatalogSession[];
   accountDefaults: SupervisorDefaultConfig | null;
   deviceDefaults: SupervisorDefaultConfig | null;
@@ -32,6 +37,7 @@ export interface UseSupervisorDefaultsResult extends Omit<UsePrefResult<Supervis
     options?: SaveSessionSupervisorDefaultsOptions,
   ) => Promise<SessionSupervisorDefaultsState>;
   set: (config: Partial<SupervisorDefaultConfig> | null | undefined) => void;
+  reload: (options?: SupervisorDefaultsReloadOptions) => Promise<SupervisorDefaultConfig | null>;
 }
 
 async function fetchDefaultsState(
@@ -124,29 +130,40 @@ export function useSupervisorDefaults(
   const sessionName = scope?.sessionName.trim() ?? '';
   const scopeKey = `${serverId}\0${sessionName}`;
 
+  const scopedStateRef = useRef(scopedState);
+  scopedStateRef.current = scopedState;
+
   // One authority token for reads and writes. A late load/save from this or a
   // previous covered session must not replace the newest local result.
   const authority = useRef({ scopeKey, enabled, version: 0 });
   if (authority.current.scopeKey !== scopeKey || authority.current.enabled !== enabled) {
     authority.current = { scopeKey, enabled, version: authority.current.version + 1 };
   }
-  const reloadScoped = useCallback(async (): Promise<SupervisorDefaultConfig | null> => {
+  const reloadScoped = useCallback(async (options?: SupervisorDefaultsReloadOptions): Promise<SupervisorDefaultConfig | null> => {
     if (!enabled || !serverId || !sessionName) return null;
     const version = ++authority.current.version;
     const current = () => authority.current.version === version && authority.current.scopeKey === scopeKey;
-    setScopedState({
-      scopeKey,
-      value: null,
-      accountDefaults: null,
-      deviceDefaults: null,
-      deviceOverrideEnabled: false,
-      effectiveScope: 'none',
-      canEditAccountDefaults: true,
-      loaded: false,
-      loading: true,
-      error: null,
-      executionPoolSessions: [],
-    });
+    const currentState = scopedStateRef.current;
+    const keepVisible = options?.silent === true
+      && currentState.scopeKey === scopeKey
+      && currentState.loaded
+      && !currentState.loading
+      && currentState.error == null;
+    if (!keepVisible) {
+      setScopedState({
+        scopeKey,
+        value: null,
+        accountDefaults: null,
+        deviceDefaults: null,
+        deviceOverrideEnabled: false,
+        effectiveScope: 'none',
+        canEditAccountDefaults: true,
+        loaded: false,
+        loading: true,
+        error: null,
+        executionPoolSessions: [],
+      });
+    }
     try {
       const [defaultsState, executionPoolSessions] = await Promise.all([
         fetchDefaultsState(serverId, sessionName),
@@ -169,7 +186,7 @@ export function useSupervisorDefaults(
       }
       return defaultsState.defaults;
     } catch (error) {
-      if (current()) {
+      if (current() && !keepVisible) {
         setScopedState({
           scopeKey,
           value: null,
