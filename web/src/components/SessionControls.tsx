@@ -10,6 +10,7 @@ import { getNavigableHistory } from './QuickInputPanel.js';
 import type { UseQuickDataResult, QuickInputTab } from './QuickInputPanel.js';
 import {
   getModelCommandSuggestions,
+  getQuickCommandDescriptionKey,
   getQuickPhraseSuggestions,
   getSlashCommandSuggestions,
   matchModelCommandTrigger,
@@ -18438,6 +18439,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               );
             }) : quickSuggestions.map((suggestion, idx) => {
               const highlighted = idx === activeQuickSuggestionIndex;
+              const descKey = quickSuggestionKind === 'command' ? getQuickCommandDescriptionKey(suggestion) : null;
+              const desc = descKey ? t(descKey) : '';
               return (
                 <div
                   key={suggestion}
@@ -18450,8 +18453,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   style={highlighted ? aliasPickerItemHighlightStyle : aliasPickerItemStyle}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => selectQuickSuggestion(suggestion)}
+                  title={desc || undefined}
                 >
-                  {quickSuggestionKind === 'phrase' ? <span>{suggestion}</span> : <code>{suggestion}</code>}
+                  {quickSuggestionKind === 'phrase'
+                    ? <span>{suggestion}</span>
+                    : <code style={quickSuggestionKind === 'command' ? { flexShrink: 0 } : undefined}>{suggestion}</code>}
+                  {desc ? <span class="controls-slash-command-desc" style={aliasPickerDimStyle}>{desc}</span> : null}
                 </div>
               );
             })}

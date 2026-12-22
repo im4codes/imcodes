@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
+  BUILTIN_QUICK_COMMAND_DESCRIPTION_KEYS,
+  getAllBuiltinQuickCommands,
   getDefaultQuickCommands,
   getModelCommandSuggestions,
+  getQuickCommandDescriptionKey,
   getQuickPhraseSuggestions,
   getSlashCommandSuggestions,
   matchModelCommandTrigger,
@@ -92,6 +97,34 @@ describe('slash command suggestions', () => {
       'openclaw',
     ]) {
       expect(getDefaultQuickCommands(provider)).toContain('/handoff');
+    }
+  });
+
+  it('maps every built-in quick command to a valid i18n description key in all 7 locales', () => {
+    const allBuiltins = getAllBuiltinQuickCommands();
+    expect(allBuiltins.length).toBe(18);
+    expect(Object.keys(BUILTIN_QUICK_COMMAND_DESCRIPTION_KEYS).sort()).toEqual([...allBuiltins].sort());
+
+    for (const cmd of allBuiltins) {
+      const key = getQuickCommandDescriptionKey(cmd);
+      expect(key).toBeTruthy();
+      expect(getQuickCommandDescriptionKey(`  ${cmd.toUpperCase()}  `)).toBe(key);
+    }
+    expect(getQuickCommandDescriptionKey('/my-custom')).toBeNull();
+    expect(getQuickCommandDescriptionKey('')).toBeNull();
+    expect(getQuickCommandDescriptionKey('   ')).toBeNull();
+
+    const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
+    for (const locale of locales) {
+      const raw = readFileSync(resolve(__dirname, `../src/i18n/locales/${locale}.json`), 'utf8');
+      const parsed = JSON.parse(raw) as { quick_input?: { command_desc?: Record<string, string> } };
+      const descMap = parsed.quick_input?.command_desc;
+      expect(descMap, `${locale} missing quick_input.command_desc`).toBeTruthy();
+      for (const key of Object.values(BUILTIN_QUICK_COMMAND_DESCRIPTION_KEYS)) {
+        const leaf = key.split('.').at(-1)!;
+        expect(typeof descMap?.[leaf], `${locale} missing ${key}`).toBe('string');
+        expect(descMap![leaf]!.trim().length, `${locale} empty ${key}`).toBeGreaterThan(0);
+      }
     }
   });
 });

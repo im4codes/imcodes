@@ -74,6 +74,42 @@ function uniqueCommands(commands: readonly string[]): string[] {
   });
 }
 
+export const BUILTIN_QUICK_COMMAND_DESCRIPTION_KEYS: Readonly<Record<string, string>> = {
+  [SESSION_STOP_COMMAND]: 'quick_input.command_desc.stop',
+  [SESSION_COMPACT_COMMAND]: 'quick_input.command_desc.compact',
+  [SESSION_CLEAR_COMMAND]: 'quick_input.command_desc.clear',
+  [SESSION_HANDOFF_COMMAND]: 'quick_input.command_desc.handoff',
+  [SESSION_MODEL_COMMAND]: 'quick_input.command_desc.model',
+  '/thinking': 'quick_input.command_desc.thinking',
+  [CODEX_FAST_ON_COMMAND]: 'quick_input.command_desc.fast_on',
+  [CODEX_FAST_OFF_COMMAND]: 'quick_input.command_desc.fast_off',
+  [CODEX_FAST_STATUS_COMMAND]: 'quick_input.command_desc.fast_status',
+  '/usage': 'quick_input.command_desc.usage',
+  '/cost': 'quick_input.command_desc.cost',
+  '/status': 'quick_input.command_desc.status',
+  '/help': 'quick_input.command_desc.help',
+  '/approval': 'quick_input.command_desc.approval',
+  '/steer': 'quick_input.command_desc.steer',
+  '/queue': 'quick_input.command_desc.queue',
+  '/tools': 'quick_input.command_desc.tools',
+  '/context': 'quick_input.command_desc.context',
+};
+
+export function getAllBuiltinQuickCommands(): string[] {
+  return uniqueCommands([
+    SESSION_STOP_COMMAND,
+    ...Object.values(DEFAULT_QUICK_COMMANDS).flat(),
+  ]);
+}
+
+export function getQuickCommandDescriptionKey(command: string): string | null {
+  const normalized = command.trim().toLocaleLowerCase();
+  if (!normalized) return null;
+  return Object.prototype.hasOwnProperty.call(BUILTIN_QUICK_COMMAND_DESCRIPTION_KEYS, normalized)
+    ? BUILTIN_QUICK_COMMAND_DESCRIPTION_KEYS[normalized]
+    : null;
+}
+
 export function getDefaultQuickCommands(agentType: string): string[] {
   const providerCommands = DEFAULT_QUICK_COMMANDS[agentType] ?? DEFAULT_QUICK_COMMANDS['claude-code'] ?? [];
   return uniqueCommands([SESSION_STOP_COMMAND, ...providerCommands]);

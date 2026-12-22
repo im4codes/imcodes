@@ -33,7 +33,7 @@ import {
 import type { WsClient } from '../ws-client.js';
 import type { MachineListItem } from '../api/machines.js';
 import type { JSX, RefObject } from 'preact';
-import { DEFAULT_QUICK_PHRASES, getDefaultQuickCommands } from '../quick-commands.js';
+import { DEFAULT_QUICK_PHRASES, getDefaultQuickCommands, getQuickCommandDescriptionKey } from '../quick-commands.js';
 import { copyToClipboard } from '../util/clipboard.js';
 import { tryBuildAliasDirectLink } from '../util/direct-link.js';
 import {
@@ -3586,16 +3586,21 @@ export function QuickInputPanel({
             </div>
             {!builtinCollapsed && (
               <div class="qp-builtin-chips">
-                {builtinItems.map((item) => (
-                  <button
-                    key={item}
-                    type="button"
-                    class={`qp-chip-default${isCommand ? ' is-command' : ''}`}
-                    onClick={() => handleSend(item)}
-                  >
-                    {item}
-                  </button>
-                ))}
+                {builtinItems.map((item) => {
+                  const descKey = isCommand ? getQuickCommandDescriptionKey(item) : null;
+                  const desc = descKey ? t(descKey) : '';
+                  return (
+                    <button
+                      key={item}
+                      type="button"
+                      class={`qp-chip-default${isCommand ? ' is-command' : ''}`}
+                      title={desc || undefined}
+                      onClick={() => handleSend(item)}
+                    >
+                      {item}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
