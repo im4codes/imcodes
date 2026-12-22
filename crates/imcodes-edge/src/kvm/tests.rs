@@ -14869,44 +14869,50 @@ async fn ffmpeg_slow_aus_at_16_in_flight_defer_instead_of_tripping_then_trip_whe
     std::fs::create_dir_all(&dir).unwrap();
     let stop_au_flag = dir.join("stop_au");
     let feed_log = dir.join("feeds.log");
+    let au0_ready = dir.join("au0_ready");
     let mock_ffmpeg = dir.join("mock-ffmpeg-bp");
     let script = format!(
         r#"#!/usr/bin/env python3
 import os, sys, threading, time
 stop_flag = {sf:?}
 feed_log = {fl:?}
+au0_ready = {ar:?}
 def flv_tag(body):
     sz = len(body)
     return bytes([9, (sz >> 16) & 0xff, (sz >> 8) & 0xff, sz & 0xff, 0, 0, 0, 0, 0, 0, 0]) + body + (11 + sz).to_bytes(4, "big")
 flv_hdr = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
 seq0 = bytes([0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0xC0, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x1F, 0x01, 0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80])
 idr = bytes([0x17, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 3, 0x65, 0x88, 0x84])
+first_frame = threading.Event()
 def reader():
     buf = b""
     cnt = 0
-    while True:
-        chunk = sys.stdin.buffer.read1(65536)
-        if not chunk:
-            break
-        buf += chunk
+    with open(feed_log, "a", buffering=1) as f:
         while True:
-            idx = buf.find(b"--ffmpegframe\r\n")
-            if idx < 0:
+            chunk = sys.stdin.buffer.read1(65536)
+            if not chunk:
                 break
-            hdr_end = buf.find(b"\r\n\r\n", idx)
-            if hdr_end < 0:
-                break
-            cnt += 1
-            with open(feed_log, "a") as f:
+            buf += chunk
+            while True:
+                idx = buf.find(b"--ffmpegframe\r\n")
+                if idx < 0:
+                    break
+                hdr_end = buf.find(b"\r\n\r\n", idx)
+                if hdr_end < 0:
+                    break
+                cnt += 1
                 f.write(f"{{cnt}}\n")
-            buf = buf[hdr_end + 4:]
+                if cnt == 1:
+                    first_frame.set()
+                buf = buf[hdr_end + 4:]
 t = threading.Thread(target=reader, daemon=True)
 t.start()
-# Emit AU #0 quickly once the first frame arrives so has_emitted_au becomes true.
-while not os.path.exists(feed_log):
-    time.sleep(0.01)
+# Emit AU #0 immediately once frame #1 arrives and signal readiness before the 33ms burst.
+first_frame.wait()
 sys.stdout.buffer.write(flv_hdr + flv_tag(seq0) + flv_tag(idr))
 sys.stdout.buffer.flush()
+with open(au0_ready, "w") as rf:
+    rf.write("1\n")
 # Then emit 1 AU every 350ms while input keeps flowing at 30fps (reaches 16 in-flight in ~0.55s).
 while not os.path.exists(stop_flag):
     time.sleep(0.35)
@@ -14920,6 +14926,7 @@ while True:
 "#,
         sf = stop_au_flag.to_string_lossy().to_string(),
         fl = feed_log.to_string_lossy().to_string(),
+        ar = au0_ready.to_string_lossy().to_string(),
     );
     std::fs::write(&mock_ffmpeg, script).unwrap();
     std::fs::set_permissions(&mock_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -14934,13 +14941,18 @@ while True:
         .collect();
     let (_auth_tx, auth_rx) = tokio::sync::watch::channel(true);
     let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
-        Arc::new(SequenceMockDriver {
-            frames,
-            latest_raw: f1,
-            frame_interval: Duration::from_millis(33),
-            repeat_tail: true,
-            fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        Arc::new(GatedSequenceMockDriver {
+            inner: SequenceMockDriver {
+                frames,
+                latest_raw: f1,
+                frame_interval: Duration::from_millis(33),
+                repeat_tail: true,
+                fail_stream: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hid_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+            feed_log: au0_ready.clone(),
+            gate_at_count: 1,
+            gate_timeout: Duration::from_secs(5),
         }),
         KvmEncoderOptions {
             ffmpeg_path: Some(mock_ffmpeg.to_string_lossy().to_string()),
@@ -14971,6 +14983,22 @@ while True:
     );
     let init = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
     assert_eq!(init["codec"], json!(KVM_VIDEO_CODEC_H264));
+
+    // Wait for mock FFmpeg cold start + AU #0 flush before starting the 1,150ms backpressure hold.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !au0_ready.exists() {
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "mock FFmpeg did not emit AU #0 within 5s"
+        );
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(25), out_rx.recv()).await {
+            assert_ne!(
+                ev.get("codec").and_then(|v| v.as_str()),
+                Some(KVM_VIDEO_CODEC_MJPEG),
+                "unexpected MJPEG fallback before AU #0 ready: {ev}"
+            );
+        }
+    }
 
     // Wait long enough for 30fps input to fill 16 in-flight frames while slow AUs keep flowing.
     let hold_until = tokio::time::Instant::now() + Duration::from_millis(1_150);
