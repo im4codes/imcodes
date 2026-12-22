@@ -86,6 +86,7 @@ import {
   isPrimaryRemoteProviderPendingRecovery,
   REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS,
   REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS,
+  REMOTE_VOICE_FRESHNESS_TIMEOUT_MS,
   REMOTE_VOICE_OFFLINE_COOLDOWN_MS,
   REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS,
   acquireRemoteMicStream,
@@ -1307,12 +1308,13 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(freshDecision).toMatchObject({ route: 'remote', targetDeviceId: 'dev-mac-1' });
     expect(apiMocks.fetchRemoteVoiceProviders).not.toHaveBeenCalled();
 
-    // Stale (> 5s) cached ready provider triggers bounded 400ms verification check and degrades on timeout
+    // Stale (> 15s) cached ready provider whose refresh takes 900ms (cellular/proxy RTT + preflight)
+    // succeeds instead of aborting at the old 400ms cap, while hanging past 1500ms still degrades cleanly
     vi.useFakeTimers();
     try {
-      resetRemoteVoiceClientForTesting({
+      const readySnap: RemoteVoiceProvidersSnapshot = {
         primaryDeviceId: 'dev-mac-1',
-        fetchedAt: Date.now() - 60_000,
+        canManageServerSharing: false,
         providers: [
           {
             deviceId: 'dev-mac-1',
@@ -1325,6 +1327,32 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
             isOwnDevice: true,
           },
         ],
+      };
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-1',
+        fetchedAt: Date.now() - 60_000,
+        providers: readySnap.providers,
+      });
+      apiMocks.fetchRemoteVoiceProviders.mockImplementationOnce(
+        (opts?: { signal?: AbortSignal }) => new Promise<RemoteVoiceProvidersSnapshot>((resolve, reject) => {
+          const t = setTimeout(() => resolve(readySnap), 900);
+          opts?.signal?.addEventListener('abort', () => {
+            clearTimeout(t);
+            reject(new Error('aborted'));
+          }, { once: true });
+        }),
+      );
+      const slowButOnlineP = resolveRemoteVoiceRoute();
+      await vi.advanceTimersByTimeAsync(900);
+      await expect(slowButOnlineP).resolves.toMatchObject({ route: 'remote', targetDeviceId: 'dev-mac-1' });
+      expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(1);
+
+      apiMocks.fetchRemoteVoiceProviders.mockClear();
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-1',
+        fetchedAt: Date.now() - 60_000,
+        providers: readySnap.providers,
       });
       apiMocks.fetchRemoteVoiceProviders.mockImplementation(() => new Promise<RemoteVoiceProvidersSnapshot>(() => {}));
       const staleTimeoutP = resolveRemoteVoiceRoute();
@@ -1334,6 +1362,31 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     } finally {
       vi.useRealTimers();
     }
+
+    expect(REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS).toBe(1_500);
+    expect(REMOTE_VOICE_FRESHNESS_TIMEOUT_MS).toBe(2_000);
+
+    // 10s-old cache stays within the 15s freshness window (zero blocking fetch)
+    apiMocks.fetchRemoteVoiceProviders.mockClear();
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: 'dev-mac-1',
+      fetchedAt: Date.now() - 10_000,
+      providers: [
+        {
+          deviceId: 'dev-mac-1',
+          displayName: 'Mac Studio',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          isOwnDevice: true,
+        },
+      ],
+    });
+    const withinFreshWindowDecision = await resolveRemoteVoiceRoute();
+    expect(withinFreshWindowDecision).toMatchObject({ route: 'remote', targetDeviceId: 'dev-mac-1' });
+    expect(apiMocks.fetchRemoteVoiceProviders).not.toHaveBeenCalled();
 
     // When cached primary is busy or not ready, resolveRemoteVoiceRoute MUST await bounded refresh to detect recovery
     resetRemoteVoiceClientForTesting({

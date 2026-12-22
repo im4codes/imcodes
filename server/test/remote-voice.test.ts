@@ -3073,4 +3073,31 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     expect(hub.getActiveSessionCount()).toBe(0);
     hub.stop();
   });
+
+  it('caches CORS preflight responses for whitelisted native origins on /api/voice/providers and /health while rejecting untrusted origins', async () => {
+    for (const path of ['/api/voice/providers', '/health']) {
+      const allowedRes = await fetch(`${baseUrl}${path}`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'capacitor://localhost',
+          'Access-Control-Request-Method': 'GET',
+          'Access-Control-Request-Headers': 'Authorization,Content-Type',
+        },
+      });
+      expect(allowedRes.status).toBe(204);
+      expect(allowedRes.headers.get('access-control-allow-origin')).toBe('capacitor://localhost');
+      expect(allowedRes.headers.get('access-control-max-age')).toBe('86400');
+      expect(allowedRes.headers.get('access-control-allow-credentials')).toBe('true');
+    }
+
+    const evilRes = await fetch(`${baseUrl}/api/voice/providers`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://evil.example',
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'Authorization,Content-Type',
+      },
+    });
+    expect(evilRes.headers.get('access-control-allow-origin')).toBeNull();
+  });
 });
