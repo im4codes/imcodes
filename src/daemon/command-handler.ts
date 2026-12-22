@@ -11649,6 +11649,12 @@ async function deliverAskAnswer(
   );
   try {
     await sendKey(sessionName, 'Escape');
+    // Escape has physically interrupted the terminal dialog; clear the live
+    // process binding immediately so a later sendKeys failure cannot allow a
+    // duplicate Escape on a subsequent cancel.
+    if (ledgerQuestionId) {
+      askAnswerLedger.clearProcessInterruptibleQuestion(sessionName, ledgerQuestionId);
+    }
     await new Promise<void>((r) => setTimeout(r, 150));
     await sendKeys(sessionName, answer, resolveProcessSendOptions(sessionName, record.agentType));
     processBinding.typed();

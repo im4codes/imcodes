@@ -2750,6 +2750,92 @@ describe('handleWebCommand transport queue behavior', () => {
         status: 'accepted',
         [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
       })]);
+
+      // 3f. Rejected ask.answer BEFORE first Escape (EAGAIN): claim releases and question stays cancellable once.
+      vi.mocked(sendKey).mockClear();
+      vi.mocked(sendKeys).mockClear();
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_eagain',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_eagain', questions: [{ question: 'Retry cancel after EAGAIN?' }] },
+        });
+      }
+      vi.mocked(sendKey).mockRejectedValueOnce(new Error('EAGAIN'));
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_eagain',
+        eventId: 'evt_proc_eagain',
+        answer: 'Option A',
+        commandId: 'cmd-ans-proc-eagain',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-ans-proc-eagain')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      })]);
+
+      // Same session, same turn, same question -> ask.cancel MUST still succeed and send Escape once.
+      vi.mocked(sendKey).mockClear();
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_eagain',
+        eventId: 'evt_proc_eagain',
+        commandId: 'cmd-cancel-proc-after-eagain',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).toHaveBeenCalledExactlyOnceWith('deck_proc_cancel', 'Escape');
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-after-eagain')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+
+      // 3g. ask.answer AFTER Escape succeeded but sendKeys failed: must NOT send a duplicate Escape on subsequent ask.cancel.
+      vi.mocked(sendKey).mockClear();
+      vi.mocked(sendKeys).mockClear();
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_post_esc_fail',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_post_esc_fail', questions: [{ question: 'Post-Escape sendKeys fail?' }] },
+        });
+      }
+      vi.mocked(sendKeys).mockRejectedValueOnce(new Error('pane exited'));
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_post_esc_fail',
+        eventId: 'evt_proc_post_esc_fail',
+        answer: 'Option B',
+        commandId: 'cmd-ans-proc-post-esc-fail',
+      }, serverLink as any);
+      await vi.waitFor(() => expect(ackCalls('cmd-ans-proc-post-esc-fail')).toHaveLength(1), { timeout: 2000 });
+      expect(sendKey).toHaveBeenCalledExactlyOnceWith('deck_proc_cancel', 'Escape');
+      expect(ackCalls('cmd-ans-proc-post-esc-fail')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      })]);
+
+      vi.mocked(sendKey).mockClear();
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_post_esc_fail',
+        eventId: 'evt_proc_post_esc_fail',
+        commandId: 'cmd-cancel-proc-after-post-esc-fail',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-after-post-esc-fail')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
     });
 
     it('keeps the legacy fire-and-forget behaviour (no ack) for a browser that sends no commandId', async () => {

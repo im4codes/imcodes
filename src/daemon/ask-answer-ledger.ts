@@ -147,7 +147,6 @@ export class AskAnswerLedger {
     }
     this.answered.set(key, commandId);
     evictOldest(this.answered);
-    this.clearProcessInterruptibleQuestion(sessionName, toolUseId);
     return 'claimed';
   }
 
@@ -209,6 +208,7 @@ export class AskAnswerLedger {
     if (outcome.status === 'accepted' && toolUseId) {
       const question = this.asyncQuestions.get(AskAnswerLedger.questionKey(sessionName, toolUseId));
       if (question) question.answered = true;
+      this.clearProcessInterruptibleQuestion(sessionName, toolUseId);
     }
     if (!preserveClaim && toolUseId) {
       this.releaseQuestionClaim(sessionName, toolUseId, commandId);
