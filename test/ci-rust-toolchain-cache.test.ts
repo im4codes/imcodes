@@ -749,9 +749,16 @@ chmod +x "$out"
     mkdirSync(join(cargoHome, 'bin'), { recursive: true });
     writeFileSync(curlAttemptsFile, '0');
 
-    // Simulate Swatinem/rust-cache cleanBin deleting cargo/bin/rustup while leaving dangling symlinks.
+    // Simulate Swatinem/rust-cache cleanBin deleting cargo/bin/rustup while leaving dangling symlinks,
+    // plus an unrelated dangling symlink pointing into ~/.rustup/toolchains that must NEVER be deleted.
     symlinkSync(join(cargoHome, 'bin', 'rustup'), join(cargoHome, 'bin', 'cargo'));
     symlinkSync(join(cargoHome, 'bin', 'rustup'), join(cargoHome, 'bin', 'rustc'));
+    const unrelatedLink = join(cargoHome, 'bin', 'cargo-special');
+    const unrelatedTarget = join(rustupHome, 'toolchains', 'nightly', 'bin', 'cargo-special');
+    symlinkSync(unrelatedTarget, unrelatedLink);
+    const customWrapperLink = join(cargoHome, 'bin', 'rustfmt');
+    const customWrapperTarget = join(root, 'custom-wrapper-rustup');
+    symlinkSync(customWrapperTarget, customWrapperLink);
 
     // Secondary rustup later on PATH (e.g. /usr/local/bin/rustup).
     writeFileSync(join(systemBin, 'rustup'), '#!/usr/bin/env sh\necho "rustup 1.28.2"\n');
@@ -799,7 +806,53 @@ chmod +x "$out"
     expect(readFileSync(curlAttemptsFile, 'utf8').trim()).toBe('1');
     expect(existsSync(join(cargoHome, 'bin', 'rustup'))).toBe(true);
     expect(existsSync(join(cargoHome, 'bin', 'cargo'))).toBe(true);
+    expect(execFileSync('readlink', [unrelatedLink], { encoding: 'utf8' }).trim()).toBe(unrelatedTarget);
+    expect(execFileSync('readlink', [customWrapperLink], { encoding: 'utf8' }).trim()).toBe(customWrapperTarget);
     expect(readFileSync(githubOutput, 'utf8')).toContain(`toolchain_cache_path=${rustupHome}/toolchains/1.100.1-*\n`);
+  });
+
+  it('preserves unrelated dangling symlinks in CARGO_HOME/bin when curl bootstrap fails', () => {
+    const root = makeTempDir('imcodes-rust-preserve-links-fail-');
+    const posixDir = buildIsolatedPosixBin(root);
+    const curlDir = join(root, 'curl-bin');
+    const rustupHome = join(root, 'rustup');
+    const cargoHome = join(root, 'cargo');
+    const curlAttemptsFile = join(root, 'curl-attempts.txt');
+
+    mkdirSync(curlDir, { recursive: true });
+    mkdirSync(join(cargoHome, 'bin'), { recursive: true });
+    writeFileSync(curlAttemptsFile, '0');
+
+    const cargoProxy = join(cargoHome, 'bin', 'cargo');
+    symlinkSync('rustup', cargoProxy);
+    const unrelatedLink = join(cargoHome, 'bin', 'cargo-special');
+    const unrelatedTarget = join(rustupHome, 'toolchains', 'nightly', 'bin', 'cargo-special');
+    symlinkSync(unrelatedTarget, unrelatedLink);
+
+    writeFileSync(
+      join(curlDir, 'curl'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+n="$(cat ${JSON.stringify(curlAttemptsFile)})"
+echo $(( n + 1 )) > ${JSON.stringify(curlAttemptsFile)}
+exit 22
+`,
+    );
+    chmodSync(join(curlDir, 'curl'), 0o755);
+
+    const res = runActionScript('meta', {
+      HOME: root,
+      RUSTUP_HOME: rustupHome,
+      CARGO_HOME: cargoHome,
+      IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
+      IMCODES_RUSTUP_MAX_ATTEMPTS: '2',
+      PATH: `${curlDir}:${posixDir}`,
+    });
+
+    expect(res.status).toBe(22);
+    expect(readFileSync(curlAttemptsFile, 'utf8').trim()).toBe('2');
+    expect(execFileSync('readlink', [cargoProxy], { encoding: 'utf8' }).trim()).toBe('rustup');
+    expect(execFileSync('readlink', [unrelatedLink], { encoding: 'utf8' }).trim()).toBe(unrelatedTarget);
   });
 
   it('rejects Rosetta x86_64-only rustup on Darwin arm64, bootstraps native arm64, and accepts native/universal binaries', () => {
@@ -857,21 +910,39 @@ exit 1
       );
       chmodSync(join(darwinDir, 'arch'), 0o755);
 
-      // Mock file -L returning architecture description by path.
+      // Mock file honoring -b (brief) and -L (dereference), matching macOS/GNU file.
       writeFileSync(
         join(darwinDir, 'file'),
         `#!/usr/bin/env bash
 echo "file $*" >> ${JSON.stringify(fileLog)}
-flag="\${1:-}"
-target="\${2:-}"
-if [ "$flag" != "-L" ]; then
-  echo "$target: symbolic link"
+brief=0
+deref=0
+target=""
+for arg in "$@"; do
+  case "$arg" in
+    -b) brief=1 ;;
+    -L) deref=1 ;;
+    -bL|-Lb) brief=1; deref=1 ;;
+    *) target="$arg" ;;
+  esac
+done
+if [ "$deref" -ne 1 ]; then
+  if [ "$brief" -eq 1 ]; then
+    echo "symbolic link"
+  else
+    echo "$target: symbolic link"
+  fi
   exit 0
 fi
 if [ "$target" = "${join(cargoHome, 'bin', 'rustup')}" ]; then
-  echo "$target: ${opts.installedArchDesc}"
+  desc="${opts.installedArchDesc}"
 else
-  echo "$target: ${opts.existingArchDesc}"
+  desc="${opts.existingArchDesc}"
+fi
+if [ "$brief" -eq 1 ]; then
+  echo "$desc"
+else
+  echo "$target: $desc"
 fi
 `,
       );
@@ -936,12 +1007,12 @@ chmod +x "$out"
     const okRes = runActionScript('meta', ok.env);
     expect(okRes.status, okRes.stderr).toBe(0);
     expect(readFileSync(ok.curlAttemptsFile, 'utf8').trim()).toBe('1');
-    expect(readFileSync(ok.fileLog, 'utf8')).toContain('file -L');
+    expect(readFileSync(ok.fileLog, 'utf8')).toContain('file -b -L');
     expect(readFileSync(ok.archLog, 'utf8')).toContain('arch -arm64 sh ');
     expect(existsSync(join(ok.cargoHome, 'bin', 'rustup'))).toBe(true);
 
-    // Case 2: bootstrap still produces x86_64-only binary -> fails closed after retries with no GITHUB_OUTPUT.
-    const badRoot = makeTempDir('imcodes-rust-rosetta-fail-');
+    // Case 2: bootstrap still produces x86_64-only binary even under a path containing "arm64" -> fails closed.
+    const badRoot = makeTempDir('imcodes-rust-runner-arm64-rosetta-fail-');
     const bad = setupDarwinArm64Mocks(badRoot, {
       existingArchDesc: 'Mach-O 64-bit executable x86_64',
       installedArchDesc: 'Mach-O 64-bit executable x86_64',
@@ -950,6 +1021,26 @@ chmod +x "$out"
     expect(badRes.status).not.toBe(0);
     expect(readFileSync(bad.curlAttemptsFile, 'utf8').trim()).toBe('3');
     expect(existsSync(bad.githubOutput)).toBe(false);
+
+    // Case 2b: even if a custom `file` implementation ignores -b and prints "<path>: <desc>" with "arm64" in path,
+    // stripping the path prefix must still reject x86_64-only rustup.
+    const verboseRoot = makeTempDir('imcodes-rust-runner-arm64-verbose-file-');
+    const verbose = setupDarwinArm64Mocks(verboseRoot, {
+      existingArchDesc: 'Mach-O 64-bit executable x86_64',
+      installedArchDesc: 'Mach-O 64-bit executable x86_64',
+    });
+    writeFileSync(
+      join(verboseRoot, 'darwin-bin', 'file'),
+      `#!/usr/bin/env bash
+target="\${@: -1}"
+echo "$target: Mach-O 64-bit executable x86_64"
+`,
+    );
+    chmodSync(join(verboseRoot, 'darwin-bin', 'file'), 0o755);
+    const verboseRes = runActionScript('meta', verbose.env);
+    expect(verboseRes.status).not.toBe(0);
+    expect(readFileSync(verbose.curlAttemptsFile, 'utf8').trim()).toBe('3');
+    expect(existsSync(verbose.githubOutput)).toBe(false);
 
     // Case 3: universal binary (x86_64 + arm64) -> accepted without re-bootstrapping.
     const uniRoot = makeTempDir('imcodes-rust-universal-');

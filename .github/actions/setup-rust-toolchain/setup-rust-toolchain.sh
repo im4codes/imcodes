@@ -46,7 +46,9 @@ is_native_rustup_binary() {
     return 0
   fi
   local file_out
-  file_out="$(file -L "$rustup_bin" 2>/dev/null || true)"
+  file_out="$(file -b -L "$rustup_bin" 2>/dev/null || true)"
+  # Defensively strip a leading "<path>: " prefix in case a `file` implementation ignores -b.
+  file_out="${file_out#"$rustup_bin": }"
   case "$file_out" in
     *x86_64*)
       case "$file_out" in
@@ -76,22 +78,19 @@ is_usable_rustup() {
 
 clean_broken_rustup_proxies() {
   [ -d "$CARGO_BIN_POSIX" ] || return 0
-  local entry target
+  command -v readlink >/dev/null 2>&1 || return 0
+  local entry name target
   for entry in "${CARGO_BIN_POSIX}"/*; do
-    if [ -L "$entry" ] && [ ! -e "$entry" ]; then
-      if command -v readlink >/dev/null 2>&1; then
+    [ -L "$entry" ] && [ ! -e "$entry" ] || continue
+    name="${entry##*/}"
+    case "$name" in
+      cargo|rustc|rustdoc|rustfmt|clippy-driver|cargo-clippy|cargo-fmt|cargo-miri|rls|rust-analyzer|rust-gdb|rust-gdbgui|rust-lldb)
         target="$(readlink "$entry" 2>/dev/null || true)"
-        case "$target" in
-          *rustup*) rm -f "$entry" || true ;;
-        esac
-      else
-        case "${entry##*/}" in
-          cargo|rustc|rustdoc|rustfmt|clippy-driver|cargo-clippy|cargo-fmt|cargo-miri|rls|rust-analyzer|rust-gdb|rust-gdbgui|rust-lldb)
-            rm -f "$entry" || true
-            ;;
-        esac
-      fi
-    fi
+        if [ "$target" = "rustup" ] || [ "$target" = "./rustup" ] || [ "$target" = "${CARGO_BIN_POSIX}/rustup" ]; then
+          rm -f "$entry" || true
+        fi
+        ;;
+    esac
   done
 }
 
@@ -260,7 +259,6 @@ install_rustup_with_retry() {
   while true; do
     rm -rf "$tmp_dir"
     mkdir -p "$tmp_dir"
-    clean_broken_rustup_proxies
     echo "usable rustup not found on PATH; bootstrapping rustup (attempt ${attempt}/${max_attempts})" >&2
     status=0
     if is_windows_shell; then
@@ -280,6 +278,7 @@ install_rustup_with_retry() {
       local init_sh="${tmp_dir}/rustup-init-$$-${attempt}.sh"
       if run_with_optional_timeout curl --proto '=https' --tlsv1.2 -fsSL -o "$init_sh" https://sh.rustup.rs; then
         if [ -s "$init_sh" ]; then
+          clean_broken_rustup_proxies
           if is_macos_arm64_host && command -v arch >/dev/null 2>&1 && arch -arm64 true >/dev/null 2>&1; then
             RUSTUP_INIT_SKIP_PATH_CHECK=yes run_with_optional_timeout arch -arm64 sh "$init_sh" -y --no-modify-path --profile minimal --default-toolchain none || status=$?
           else
