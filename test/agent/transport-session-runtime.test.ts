@@ -2420,4 +2420,104 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
       await runtime.kill();
     }
   });
+
+  it('prevents stale q1 duplicate complete or failed empty q2 error from cancelling turn 2, while enforcing same-turn q2 supersession', async () => {
+    const baseProvider = makeProvider();
+    let emitTool!: (sid: string, tool: any) => void;
+    let emitComplete!: (sid: string, msg: any) => void;
+    const cancelAndWait = vi.fn(async () => {});
+    const provider: TransportProvider = {
+      ...baseProvider,
+      id: 'agy-sdk',
+      onToolCall: vi.fn((cb) => { emitTool = cb; return () => {}; }),
+      onComplete: vi.fn((cb) => { emitComplete = cb; return () => {}; }),
+      send: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+      cancelAndWait,
+    };
+
+    const runtime = new TransportSessionRuntime(provider, 'deck_stale_q1_two_turns');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_stale_q1_two_turns',
+        sessionName: 'deck_stale_q1_two_turns',
+        cwd: '/tmp/deck_stale_q1_two_turns',
+      });
+      const providerSid = runtime.providerSessionId!;
+
+      // Turn 1 surfaces q1/e1 and completes cleanly.
+      expect(runtime.send('turn 1', 'cmd-t1')).toBe('sent');
+      await waitForProviderSend(provider);
+      emitTool(providerSid, {
+        id: 'q1',
+        name: 'AskUserQuestion',
+        status: 'complete',
+        input: { questions: [{ question: 'First?' }] },
+      });
+      emitComplete(providerSid, { id: 'm1', role: 'assistant', content: 'done 1', timestamp: Date.now() });
+
+      // Turn 2 starts (no question surfaced in Turn 2).
+      expect(runtime.send('turn 2', 'cmd-t2')).toBe('sent');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(2));
+      const staleLatest = { key: 'q1', toolUseId: 'q1', eventId: 'e1' };
+
+      // (a) Late duplicate q1 complete arriving in Turn 2 must NOT authorize cancelling Turn 2.
+      emitTool(providerSid, {
+        id: 'q1',
+        name: 'AskUserQuestion',
+        status: 'complete',
+        input: { questions: [{ question: 'First?' }] },
+      });
+      expect(await runtime.cancelPendingAskQuestion({
+        toolUseId: 'q1',
+        eventId: 'e1',
+        latestQuestion: staleLatest,
+      })).toBe(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      expect(cancelAndWait).not.toHaveBeenCalled();
+
+      // (b) Failed/empty q2 error in Turn 2 must NOT authorize cancelling Turn 2 with stale q1 latest.
+      emitTool(providerSid, {
+        id: 'q2-err',
+        name: 'AskUserQuestion',
+        status: 'error',
+        input: {},
+      });
+      expect(await runtime.cancelPendingAskQuestion({
+        toolUseId: 'q1',
+        eventId: 'e1',
+        latestQuestion: staleLatest,
+      })).toBe(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      expect(cancelAndWait).not.toHaveBeenCalled();
+
+      // (c) Same-turn new question q2 supersedes q1: cancelling q1 fails MISMATCH, cancelling q2 succeeds.
+      emitTool(providerSid, {
+        id: 'q2',
+        name: 'AskUserQuestion',
+        status: 'complete',
+        input: { questions: [{ question: 'Second?' }] },
+      });
+      emitTool(providerSid, {
+        id: 'q3',
+        name: 'AskUserQuestion',
+        status: 'complete',
+        input: { questions: [{ question: 'Third?' }] },
+      });
+      const latestQ3 = { key: 'q3', toolUseId: 'q3', eventId: 'e3' };
+      expect(await runtime.cancelPendingAskQuestion({
+        toolUseId: 'q2',
+        eventId: 'e2',
+        latestQuestion: latestQ3,
+      })).toBe(ASK_CANCEL_OUTCOMES.MISMATCH);
+      expect(cancelAndWait).not.toHaveBeenCalled();
+
+      expect(await runtime.cancelPendingAskQuestion({
+        toolUseId: 'q3',
+        eventId: 'e3',
+        latestQuestion: latestQ3,
+      })).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
+      expect(cancelAndWait).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.kill();
+    }
+  });
 });

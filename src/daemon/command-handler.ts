@@ -10910,15 +10910,15 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     }
 
     if (ledgerQuestionId) {
+      if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
+        fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+        return;
+      }
       if (!toolUseId || !isCodexAsyncQuestionId(toolUseId)) {
         const record = getSession(sessionName);
         const isTransportSession = record?.runtimeType === 'transport'
           || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
         let asyncPrompt = askAnswerLedger.getAsyncQuestion(sessionName, ledgerQuestionId);
-        if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
-          fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
-          return;
-        }
         if (
           asyncPrompt === undefined
           && (askAnswerLedger.isFailedFallbackToolResult(sessionName, ledgerQuestionId)
@@ -10930,6 +10930,10 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
         const hasLiveQuestion = askAnswerLedger.hasQuestion(sessionName, ledgerQuestionId);
         if (asyncPrompt === undefined && !hasLiveQuestion && isTransportSession) {
           const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId ?? '', RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS, eventId);
+          if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
+            fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+            return;
+          }
           if (recovered.status === 'answered' || recovered.status === 'failed') {
             fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
             return;
@@ -10946,8 +10950,21 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
           }
         }
       }
+      if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
+        fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+        return;
+      }
       if (commandId) {
-        const claimStatus = askAnswerLedger.claimQuestionStatus(sessionName, ledgerQuestionId, commandId);
+        const claimStatus = askAnswerLedger.claimQuestionStatus(
+          sessionName,
+          ledgerQuestionId,
+          commandId,
+          { toolUseId, eventId },
+        );
+        if (claimStatus === 'cancelled') {
+          fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+          return;
+        }
         if (claimStatus === 'in_flight') {
           fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED, {
             extras: { [ASK_ANSWER_IN_PROGRESS_FIELD]: true },
@@ -11135,7 +11152,7 @@ async function recoverPersistedAsyncQuestion(
     ? normalizeAskQuestionsPayload(askQuestionEvent.payload?.questions)
     : extractAskQuestionsFromToolCallPayload(fallbackToolCallEvent!.payload);
   const prompt = questions.map(q => q.question).join('\n');
-  askAnswerLedger.recordAsyncQuestion(
+  askAnswerLedger.cacheRecoveredAsyncQuestion(
     sessionName,
     ledgerKey,
     prompt,
@@ -11173,6 +11190,9 @@ async function deliverAskAnswer(
     || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
   const isCodexAsync = isCodexAsyncQuestionId(toolUseId);
   const ledgerQuestionId = AskAnswerLedger.resolveQuestionKey(toolUseId, eventId);
+  if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
+    return 'question_mismatch';
+  }
   if (ledgerQuestionId && askAnswerLedger.isToolResultAnswered(sessionName, ledgerQuestionId)) {
     return 'question_mismatch';
   }
@@ -11188,6 +11208,9 @@ async function deliverAskAnswer(
       const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId ?? '', RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS, eventId);
       if (recovered.status !== 'ok') return 'question_mismatch';
       prompt = recovered.prompt;
+    }
+    if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
+      return 'question_mismatch';
     }
     const providerText = `Answer to your earlier question(s):\n${prompt}\n\n${answer}`;
     const runtime = getTransportRuntime(sessionName);

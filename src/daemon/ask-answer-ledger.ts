@@ -114,8 +114,19 @@ export class AskAnswerLedger {
    * Claim the question for this command, distinguishing an active/unconfirmed
    * in-flight holder from an already authoritatively answered question.
    */
-  claimQuestionStatus(sessionName: string, toolUseId: string, commandId: string): 'claimed' | 'in_flight' | 'already_answered' {
+  claimQuestionStatus(
+    sessionName: string,
+    toolUseId: string,
+    commandId: string,
+    binding?: { toolUseId?: string; eventId?: string },
+  ): 'claimed' | 'in_flight' | 'already_answered' | 'cancelled' {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (
+      this.cancelledQuestions.has(key)
+      || this.isQuestionCancelledForTarget(sessionName, binding?.toolUseId ?? toolUseId, binding?.eventId)
+    ) {
+      return 'cancelled';
+    }
     if (this.asyncQuestions.get(key)?.answered || this.answeredByToolResult.has(key)) return 'already_answered';
     const holder = this.answered.get(key);
     if (holder !== undefined && holder !== commandId) {
@@ -356,6 +367,31 @@ export class AskAnswerLedger {
       if (trimmedSession && trimmedId) {
         this.recordLatestQuestionBinding(trimmedSession, trimmedId, binding);
       }
+    }
+  }
+
+  /**
+   * Populate the recoverable async prompt cache from persisted timeline history
+   * without mutating `latestQuestionBySession`, `latestQuestionBindingBySession`,
+   * or live blocking question state so an active newer question stays cancellable.
+   */
+  cacheRecoveredAsyncQuestion(
+    sessionName: string,
+    toolUseId: string,
+    prompt: string,
+    source: 'ask_question' | 'tool_call' = 'ask_question',
+  ): void {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (source === 'tool_call' && this.failedFallbackToolResults.has(key)) return;
+    const existing = this.asyncQuestions.get(key);
+    if (!existing) {
+      this.asyncQuestions.set(key, { prompt, source });
+      evictOldest(this.asyncQuestions);
+      return;
+    }
+    if (source === 'ask_question') {
+      existing.prompt = prompt;
+      existing.source = 'ask_question';
     }
   }
 

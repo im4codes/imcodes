@@ -2150,6 +2150,309 @@ describe('handleWebCommand transport queue behavior', () => {
       })]);
     });
 
+    it('preserves live q2/e2 latestQuestion binding when recovering older persisted q1 for ask.answer', async () => {
+      const sendSpy = vi.fn(() => 'sent');
+      const cancelPendingAskQuestion = vi.fn(async () => ASK_CANCEL_OUTCOMES.CANCELLED);
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: sendSpy,
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion,
+      });
+
+      // Live newer question q2/e2 is surfaced first.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'e2_live',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'q2_live',
+            nonBlocking: true,
+            questions: [{ question: 'Current Q2?' }],
+          },
+        });
+      }
+
+      // Persisted history contains older async q1 that the user answers after restart.
+      vi.mocked(timelineStore.readByTypesPreferred).mockResolvedValueOnce([
+        {
+          eventId: 'e1_old',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'q1_old',
+            nonBlocking: true,
+            questions: [{ question: 'Older Q1?' }],
+          },
+        } as any,
+      ]);
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q1_old',
+        eventId: 'e1_old',
+        answer: 'old answer',
+        commandId: 'cmd-answer-old-q1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+
+      // Now cancel live q2/e2 -> latestQuestion MUST still be q2_live/e2_live, NOT clobbered to q1_old!
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q2_live',
+        eventId: 'e2_live',
+        commandId: 'cmd-cancel-live-q2',
+      }, serverLink as any);
+      await flushAsync();
+      expect(cancelPendingAskQuestion).toHaveBeenCalledWith(expect.objectContaining({
+        toolUseId: 'q2_live',
+        eventId: 'e2_live',
+        latestQuestion: { key: 'q2_live', toolUseId: 'q2_live', eventId: 'e2_live' },
+      }));
+      expect(ackCalls('cmd-cancel-live-q2')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+    });
+
+    it('blocks cancelled codex-async, post-recovery async, and no-commandId answers once ask.cancel wins', async () => {
+      const sendSpy = vi.fn(() => 'sent');
+      const cancelPendingAskQuestion = vi.fn(async (target: { onClaimed?: (k: string) => void; toolUseId?: string }) => {
+        target.onClaimed?.(target.toolUseId ?? 'unknown');
+        return ASK_CANCEL_OUTCOMES.CANCELLED;
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: sendSpy,
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion,
+      });
+
+      // 1. Codex async question cancelled first -> subsequent ask.answer fails QUESTION_MISMATCH and never calls send.
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        agentType: 'codex-sdk',
+        runtimeType: 'transport',
+      });
+      const codexTid = 'codex-async-question:item_1';
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_codex_1',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: codexTid,
+            nonBlocking: true,
+            questions: [{ question: 'Codex async?' }],
+          },
+        });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: codexTid,
+        eventId: 'evt_codex_1',
+        commandId: 'cmd-cancel-codex-1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-cancel-codex-1')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: codexTid,
+        eventId: 'evt_codex_1',
+        answer: 'late codex answer',
+        commandId: 'cmd-answer-codex-1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-answer-codex-1')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+
+      // 2. Non-Codex async question cancelled WHILE recoverPersistedAsyncQuestion is awaiting history -> answer rejected!
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        agentType: 'agy-sdk',
+        runtimeType: 'transport',
+      });
+      let resolveHistory!: (rows: any[]) => void;
+      vi.mocked(timelineStore.readByTypesPreferred).mockImplementationOnce(() => new Promise((resolve) => {
+        resolveHistory = resolve;
+      }));
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_race_1',
+        eventId: 'e_race_1',
+        answer: 'racing answer',
+        commandId: 'cmd-answer-race-1',
+      }, serverLink as any);
+      await flushAsync();
+
+      // Cancel wins before history read resolves.
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_race_1',
+        eventId: 'e_race_1',
+        commandId: 'cmd-cancel-race-1',
+      }, serverLink as any);
+      await flushAsync();
+
+      resolveHistory([{
+        eventId: 'e_race_1',
+        type: 'ask.question',
+        sessionId: 'deck_transport_brain',
+        payload: {
+          toolUseId: 'q_race_1',
+          nonBlocking: true,
+          questions: [{ question: 'Race?' }],
+        },
+      }]);
+      await flushAsync();
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-answer-race-1')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+
+      // 3. No-commandId legacy answer after cancellation is also blocked without sending.
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_race_1',
+        eventId: 'e_race_1',
+        answer: 'legacy no-commandId answer',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      // 4. Delayed-stop race: cancel claims before async stop resolves; concurrent answer fails and duplicate cancel returns no_pending.
+      let resolveStop!: (outcome: string) => void;
+      let cancelInFlight = false;
+      const delayedStopCancel = vi.fn(async (target: { onClaimed?: (k: string) => void; toolUseId?: string }) => {
+        if (cancelInFlight) return ASK_CANCEL_OUTCOMES.NO_PENDING;
+        cancelInFlight = true;
+        target.onClaimed?.(target.toolUseId ?? 'unknown');
+        try {
+          return await new Promise<string>((resolve) => {
+            resolveStop = resolve;
+          });
+        } finally {
+          cancelInFlight = false;
+        }
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: sendSpy,
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion: delayedStopCancel,
+      });
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'e_delay_1',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'q_delay_1',
+            nonBlocking: true,
+            questions: [{ question: 'Delayed stop?' }],
+          },
+        });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_delay_1',
+        eventId: 'e_delay_1',
+        commandId: 'cmd-cancel-delay-1',
+      }, serverLink as any);
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_delay_1',
+        eventId: 'e_delay_1',
+        commandId: 'cmd-cancel-delay-dup',
+      }, serverLink as any);
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_delay_1',
+        eventId: 'e_delay_1',
+        answer: 'answer during delayed stop',
+        commandId: 'cmd-answer-during-stop',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-answer-during-stop')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+      expect(ackCalls('cmd-cancel-delay-dup')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+      resolveStop(ASK_CANCEL_OUTCOMES.CANCELLED);
+      await flushAsync();
+      expect(ackCalls('cmd-cancel-delay-1')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+
+      // 5. Answer-first race: once ask.answer claims an async question, ask.cancel returns no_pending without calling runtime cancel.
+      const answerFirstCancelSpy = vi.fn(async () => ASK_CANCEL_OUTCOMES.CANCELLED);
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: sendSpy,
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion: answerFirstCancelSpy,
+      });
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'e_ans_first',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'q_ans_first',
+            nonBlocking: true,
+            questions: [{ question: 'Answer first?' }],
+          },
+        });
+      }
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_ans_first',
+        eventId: 'e_ans_first',
+        answer: 'normal async answer',
+        commandId: 'cmd-answer-first-1',
+      }, serverLink as any);
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_ans_first',
+        eventId: 'e_ans_first',
+        commandId: 'cmd-cancel-after-answer',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(answerFirstCancelSpy).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-after-answer')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+    });
+
     it('keeps the legacy fire-and-forget behaviour (no ack) for a browser that sends no commandId', async () => {
       const answerPendingQuestion = vi.fn(() => true);
       getProviderMock.mockReturnValue({ id: 'mock-provider', answerPendingQuestion });
