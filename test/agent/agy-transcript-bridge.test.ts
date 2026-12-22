@@ -336,6 +336,7 @@ describe('AG native transcript event bridge',()=>{
  });
 
  it('ignores spurious same-inode rename events (macOS kqueue NOTE_ATTRIB) while still flushing appends/truncation and rebinding on real rotation or unlink',async()=>{
+   watchGate.emulateHealthyWatcherOnHostEnospc=true;
    const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-spurious-rename-'));roots.push(home);
    const file=agyTranscriptFile(home,'same-inode-rename')!;
    await mkdir(path.dirname(file),{recursive:true});
@@ -343,12 +344,14 @@ describe('AG native transcript event bridge',()=>{
 
    const baseFileWatches=watchGate.fileWatchCount;
    const baseFileCloses=watchGate.fileWatcherCloses;
+   const baseWatchFile=watchGate.watchFileCount;
    watchGate.dropDirectoryEvents=true;
 
    const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
    await b.start(false);
    expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
    expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(0);
+   expect(watchGate.watchFileCount-baseWatchFile).toBe(0);
    expect(typeof watchGate.lastFileWatchCb).toBe('function');
 
    // 1. Spurious 'rename' on the exact same (dev, ino) must NOT close or rebind fileWatcher,
@@ -359,6 +362,7 @@ describe('AG native transcript event bridge',()=>{
    expect(cb.mock.calls[0][0]).toMatchObject({step_index:1,content:'after-spurious-rename'});
    expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(0);
    expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
+   expect(watchGate.watchFileCount-baseWatchFile).toBe(0);
 
    // 2. In-place truncation on the same inode + spurious 'rename' keeps the watcher attached and flushes.
    await writeFile(file,row(2,'after-truncate'));
