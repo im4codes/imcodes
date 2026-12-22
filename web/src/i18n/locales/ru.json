@@ -351,6 +351,7 @@
     "fromSubSession": "Из подсессии",
     "goToSession": "Перейти к чату",
     "timelineFallback": "Задан вопрос",
+    "cancelled": "Отменено",
     "retained": "Модель уже продолжила работу. Вы еще можете прервать ее в течение {{seconds}} с.",
     "customPlaceholder": "Дополнение / свой ответ (необязательно)",
     "answerPlaceholder": "Ваш ответ",

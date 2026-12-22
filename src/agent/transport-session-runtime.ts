@@ -5564,6 +5564,20 @@ export class TransportSessionRuntime implements SessionRuntime {
     return false;
   }
 
+  /**
+   * True when the runtime is genuinely idle with no unconfirmed stop, active
+   * turn, or pending question, so cancelling a settled async question can mark
+   * it cancelled in the ledger without interrupting any newer work.
+   */
+  isIdleForAskCancel(): boolean {
+    return !this._unconfirmedProviderStop
+      && !this._cancellingAskQuestion
+      && !this._sending
+      && !this._activeTurn
+      && !this.hasActiveTurnWork()
+      && !this.hasPendingAskQuestion();
+  }
+
   /** Drain queued messages only if an in-place ask.answer cleared a pending question and the turn is already idle. */
   resumeDeferredAppendsAfterAskAnswer(): void {
     if (this.hasPendingAskQuestion()) return;

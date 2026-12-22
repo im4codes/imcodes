@@ -1644,10 +1644,10 @@ vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => ({
       ...serverField,
     };
   },
-  AskQuestionDialog: ({ pending, pendingItems, sourceServerLabel, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }: any) => {
+  AskQuestionDialog: ({ pending, pendingItems, sourceServerLabel, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onExpire, onSubmit }: any) => {
     const items = Array.isArray(pendingItems) && pendingItems.length > 0
       ? pendingItems
-      : [{ pending, sourceServerLabel, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }];
+      : [{ pending, sourceServerLabel, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onExpire, onSubmit }];
     if (items.length === 1) {
       const item = items[0];
       return (
@@ -1672,6 +1672,7 @@ vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => ({
           {item.onJumpToSession && <button onClick={item.onJumpToSession}>ask-jump</button>}
           <button onClick={() => item.onSubmit?.('answer')}>ask-submit</button>
           <button onClick={item.onDismiss}>ask-dismiss</button>
+          {item.onExpire && <button onClick={item.onExpire}>ask-expire</button>}
         </div>
       );
     }
@@ -1700,6 +1701,7 @@ vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => ({
             {item.onJumpToSession && <button onClick={item.onJumpToSession}>ask-jump</button>}
             <button onClick={() => item.onSubmit?.('answer')}>ask-submit</button>
             <button onClick={item.onDismiss}>ask-dismiss</button>
+            {item.onExpire && <button onClick={item.onExpire}>ask-expire</button>}
           </div>
         ))}
       </div>
@@ -8829,6 +8831,9 @@ describe('App shell', () => {
         .find(card => card.getAttribute('data-tool-use-id') === 'codex-async-question:first')!;
       fireEvent.click(within(firstCard).getByText('ask-dismiss'));
       expect(ws.askAnswer).not.toHaveBeenCalled();
+      expect(ws.sendAskCancel).toHaveBeenCalledExactlyOnceWith('deck_alpha_brain', {
+        toolUseId: 'codex-async-question:first',
+      });
       expect(screen.queryByText('First optional question?')).toBeNull();
       expect(screen.getByText('Second optional question?')).toBeTruthy();
       await act(async () => ws.emit(first));
@@ -10934,7 +10939,7 @@ describe('App shell', () => {
       expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
     }, 20_000);
 
-    it('keeps inline ChatView ask card interactive and upgrades persisted "d" to "a" after AskQuestionDialog Cancel + reconcile', async () => {
+    it('keeps inline ChatView ask card interactive and upgrades persisted "d" to "a" after AskQuestionDialog auto-expiry (onExpire) + reconcile', async () => {
       inlineAskChatView = (await import('../src/components/ChatView.js')).ChatView;
       apiFetchMock.mockImplementation(async (path: string) => {
         if (path === '/api/auth/user/me') return { id: 'user-1' };
@@ -10968,9 +10973,10 @@ describe('App shell', () => {
       });
       expect(await screen.findByTestId('ask-question-dialog')).toBeTruthy();
 
-      // Dismiss popup dialog -> closes dialog and persists 'd', never re-popping on reconcile
-      fireEvent.click(screen.getByText('ask-dismiss'));
+      // Auto-expiry (onExpire) closes popup dialog and persists 'd', never sends ask.cancel, never re-pops on reconcile
+      fireEvent.click(screen.getByText('ask-expire'));
       await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+      expect(ws.sendAskCancel).not.toHaveBeenCalled();
       expect(localStorage.getItem('imcodes_ask_question_closed_v1')).toContain('"d"');
 
       mockReconcileHistoryEvents = [{

@@ -351,6 +351,7 @@
     "fromSubSession": "Desde la subsesión",
     "goToSession": "Ir al chat",
     "timelineFallback": "Pregunta enviada",
+    "cancelled": "Cancelada",
     "retained": "El modelo ya continuó. Aún puedes interrumpirlo durante {{seconds}}s.",
     "customPlaceholder": "Personalizado / extra (opcional)",
     "answerPlaceholder": "Tu respuesta",

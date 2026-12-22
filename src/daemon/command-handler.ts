@@ -245,6 +245,7 @@ import {
   AskAnswerLedger,
   computeAskAnswerFingerprint,
   type AskAnswerOutcome,
+  type LatestQuestionBinding,
 } from './ask-answer-ledger.js';
 import {
   AGENT_DELEGATION_ERROR_CODES,
@@ -11016,6 +11017,22 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   }
 }
 
+function matchesLatestQuestionBinding(
+  latest: LatestQuestionBinding | undefined,
+  toolUseId?: string,
+  eventId?: string,
+): 'match' | 'mismatch' | 'missing' {
+  if (!toolUseId && !eventId) return 'mismatch';
+  if (!latest) return 'missing';
+  if (toolUseId && latest.toolUseId && toolUseId !== latest.toolUseId) return 'mismatch';
+  if (eventId && latest.eventId && eventId !== latest.eventId) return 'mismatch';
+  if (toolUseId && !latest.toolUseId && latest.eventId && latest.key !== toolUseId) return 'mismatch';
+  if (!toolUseId && eventId && latest.toolUseId && latest.eventId !== eventId) return 'mismatch';
+  const tidMatch = Boolean(toolUseId && (latest.toolUseId === toolUseId || (!latest.toolUseId && latest.key === toolUseId)));
+  const eidMatch = Boolean(eventId && latest.eventId === eventId);
+  return tidMatch || eidMatch ? 'match' : 'mismatch';
+}
+
 async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const sessionName = resolveSessionCommandName(cmd);
   const commandId = typeof cmd.commandId === 'string' && cmd.commandId.trim() ? cmd.commandId.trim() : undefined;
@@ -11038,21 +11055,78 @@ async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerL
     });
   };
 
+  if (
+    askAnswerLedger.hasAnswerClaimForTarget(sessionName, toolUseId, eventId)
+    || askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)
+  ) {
+    ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+    return;
+  }
+
+  const ledgerKey = askAnswerLedger.resolveCanonicalQuestionKey(sessionName, toolUseId, eventId);
+  const latestQuestion = askAnswerLedger.getLatestQuestionBinding(sessionName);
   const runtime = getTransportRuntime(sessionName);
   if (!runtime) {
-    ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+    const record = getSession(sessionName);
+    const isTransportSession = !record
+      || record.runtimeType === 'transport'
+      || (typeof record.agentType === 'string' && isTransportAgent(record.agentType));
+    if (isTransportSession) {
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
+    const matchState = matchesLatestQuestionBinding(latestQuestion, toolUseId, eventId);
+    if (matchState === 'mismatch') {
+      ackOutcome(ASK_CANCEL_OUTCOMES.MISMATCH);
+      return;
+    }
+    if (matchState === 'missing') {
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
+    if (
+      ledgerKey
+      && (
+        askAnswerLedger.isToolResultAnswered(sessionName, ledgerKey)
+        || askAnswerLedger.isFailedFallbackToolResult(sessionName, ledgerKey)
+      )
+    ) {
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
+    let claimed = false;
+    try {
+      askAnswerLedger.markQuestionCancelledForTarget(sessionName, toolUseId, eventId, latestQuestion!.key);
+      transportRelay.markBlockingAskQuestionCancelled?.(sessionName, {
+        toolUseId,
+        eventId,
+        claimedKey: latestQuestion!.key,
+      });
+      claimed = true;
+      await sendKey(sessionName, 'Escape');
+      logger.info({ sessionName, commandId, toolUseId, eventId, outcome: ASK_CANCEL_OUTCOMES.CANCELLED, mode: 'process' }, 'ask.cancel handled');
+      ackOutcome(ASK_CANCEL_OUTCOMES.CANCELLED);
+    } catch (err) {
+      logger.warn({ err, sessionName, commandId, toolUseId, eventId, claimed }, 'ask.cancel: process cancel failed');
+      if (commandId) {
+        emitCommandAckReliable(serverLink, {
+          commandId,
+          sessionName,
+          status: 'error',
+          error: claimed ? ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED : ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+          [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.FAILED,
+          ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+          ...(eventId ? { askQuestionEventId: eventId } : {}),
+        });
+      }
+    }
     return;
   }
 
   let claimed = false;
   try {
-    const latestQuestion = askAnswerLedger.getLatestQuestionBinding(sessionName);
-    if (askAnswerLedger.hasAnswerClaimForTarget(sessionName, toolUseId, eventId)) {
-      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
-      return;
-    }
     let claimedKeyRef: string | undefined;
-    const outcome = await runtime.cancelPendingAskQuestion({
+    let outcome = await runtime.cancelPendingAskQuestion({
       ...(toolUseId ? { toolUseId } : {}),
       ...(eventId ? { eventId } : {}),
       ...(latestQuestion ? { latestQuestion } : {}),
@@ -11063,6 +11137,24 @@ async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerL
         transportRelay.markBlockingAskQuestionCancelled?.(sessionName, { toolUseId, eventId, claimedKey });
       },
     });
+    if (
+      outcome === ASK_CANCEL_OUTCOMES.NO_PENDING
+      && !claimed
+      && (toolUseId || eventId)
+      && matchesLatestQuestionBinding(latestQuestion, toolUseId, eventId) === 'match'
+      && !askAnswerLedger.hasAnswerClaimForTarget(sessionName, toolUseId, eventId)
+      && !askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)
+      && !(ledgerKey && (
+        askAnswerLedger.isToolResultAnswered(sessionName, ledgerKey)
+        || askAnswerLedger.isFailedFallbackToolResult(sessionName, ledgerKey)
+      ))
+      && runtime.isIdleForAskCancel?.() === true
+    ) {
+      claimed = true;
+      claimedKeyRef = latestQuestion!.key;
+      askAnswerLedger.markQuestionCancelledForTarget(sessionName, toolUseId, eventId, claimedKeyRef);
+      outcome = ASK_CANCEL_OUTCOMES.CANCELLED;
+    }
     if (outcome === ASK_CANCEL_OUTCOMES.CANCELLED) {
       transportRelay.markBlockingAskQuestionCancelled?.(sessionName, { toolUseId, eventId, claimedKey: claimedKeyRef });
     }

@@ -2448,7 +2448,9 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
         const providerSid = runtime.providerSessionId!;
 
         // Turn 1 surfaces q1/e1 (running -> complete) and finishes cleanly.
+        expect(runtime.isIdleForAskCancel()).toBe(true);
         expect(runtime.send('turn 1', 'cmd-t1')).toBe('sent');
+        expect(runtime.isIdleForAskCancel()).toBe(false);
         await waitForProviderSend(provider);
         emitTool(providerSid, {
           id: 'q1',
@@ -2456,6 +2458,7 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
           status: 'running',
           input: { questions: [{ question: 'First?' }] },
         });
+        expect(runtime.isIdleForAskCancel()).toBe(false);
         emitTool(providerSid, {
           id: 'q1',
           name: 'AskUserQuestion',
@@ -2463,6 +2466,7 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
           input: { questions: [{ question: 'First?' }] },
         });
         emitComplete(providerSid, { id: 'm1', role: 'assistant', content: 'done 1', timestamp: Date.now() });
+        expect(runtime.isIdleForAskCancel()).toBe(true);
 
         // Turn 2 starts (no question surfaced in Turn 2).
         expect(runtime.send('turn 2', 'cmd-t2')).toBe('sent');

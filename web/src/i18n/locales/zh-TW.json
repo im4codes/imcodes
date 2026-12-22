@@ -351,6 +351,7 @@
     "fromSubSession": "來自子工作階段",
     "goToSession": "查看對話",
     "timelineFallback": "已發起提問",
+    "cancelled": "已取消",
     "retained": "模型已經繼續執行；你仍可在 {{seconds}} 秒內用這個回答打斷它。",
     "customPlaceholder": "自訂/補充（可選）",
     "answerPlaceholder": "輸入你的回答",

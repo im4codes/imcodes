@@ -12232,7 +12232,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const trimmedToolUseId = toolUseId.trim();
     const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
     const activeServerId = selectedServerIdRef.current;
-    if (disposition === 'answered') {
+    if (disposition === 'answered' || disposition === 'inline_dismissed') {
       if (options?.skipNativeNotificationCleanup) {
         if (activeServerId && sessionName && hasPendingQuestionIdentity(trimmedToolUseId, trimmedEventId || undefined)) {
           const pendingKey = JSON.stringify([activeServerId, sessionName, getPendingQuestionKey(sessionName, trimmedToolUseId, trimmedEventId || undefined)]);
@@ -12307,6 +12307,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return changed ? next : prev;
     });
   }, [recordQuestionClosures]);
+
+  const cancelPendingQuestion = useCallback((
+    sessionName: string,
+    toolUseId: string,
+    eventId?: string,
+    options?: { guardServerId?: string },
+  ) => {
+    if (options?.guardServerId && selectedServerIdRef.current !== options.guardServerId) return;
+    const trimmedToolUseId = toolUseId.trim();
+    const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+    if (hasPendingQuestionIdentity(trimmedToolUseId, trimmedEventId || undefined)) {
+      wsRef.current?.sendAskCancel(sessionName, {
+        ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
+        ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
+      });
+    }
+    dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'inline_dismissed');
+  }, [dismissPendingQuestionCard]);
 
   const submitAskQuestionAnswer = useCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string): boolean => {
     const ws = wsRef.current;
@@ -13118,19 +13136,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     },
     dismissInline: (sessionName: string, toolUseId: string, eventId: string) => {
-      if (selectedServerIdRef.current === selectedServerId) {
-        const trimmedToolUseId = toolUseId.trim();
-        const trimmedEventId = eventId.trim();
-        if (hasPendingQuestionIdentity(trimmedToolUseId, trimmedEventId || undefined)) {
-          wsRef.current?.sendAskCancel(sessionName, {
-            ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
-            ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
-          });
-        }
-        dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'inline_dismissed');
-      }
+      cancelPendingQuestion(sessionName, toolUseId, eventId, { guardServerId: selectedServerId });
     },
-  } : null, [selectedServerId, closedQuestions, submittedAnswers, authoritativeQuestions, dismissPendingQuestionCard]);
+  } : null, [selectedServerId, closedQuestions, submittedAnswers, authoritativeQuestions, dismissPendingQuestionCard, cancelPendingQuestion]);
 
   const selectedCompanionInvalidated = Boolean(
     selectedServerId
@@ -13249,7 +13257,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         resolvedSessionName,
         resolvedToolUseId,
         resolvedEventId || undefined,
-        disposition,
+        disposition === 'dismissed' ? 'inline_dismissed' : disposition,
       );
     };
 
@@ -26883,7 +26891,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               submitAskQuestionAnswer(pq.sessionName, pq.toolUseId, answer, pq.eventId);
             },
             onDismiss: () => {
-              dismissPendingQuestionCard(pq.sessionName, pq.toolUseId, pq.eventId);
+              cancelPendingQuestion(pq.sessionName, pq.toolUseId, pq.eventId);
+            },
+            onExpire: () => {
+              dismissPendingQuestionCard(pq.sessionName, pq.toolUseId, pq.eventId, 'dismissed');
             },
           };
         });
@@ -26898,6 +26909,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onJumpToSession={first.onJumpToSession}
             onSubmit={first.onSubmit}
             onDismiss={first.onDismiss}
+            onExpire={first.onExpire}
             pendingItems={deckItems}
           />
         );

@@ -351,6 +351,7 @@
     "fromSubSession": "From sub-session",
     "goToSession": "Go to chat",
     "timelineFallback": "Question asked",
+    "cancelled": "Cancelled",
     "retained": "The model already continued. You can still interrupt it for {{seconds}}s.",
     "customPlaceholder": "Custom / extra (optional)",
     "answerPlaceholder": "Your answer",

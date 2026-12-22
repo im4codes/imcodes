@@ -28,6 +28,8 @@ export interface AskQuestionDeckItem {
   pending: PendingQuestion;
   onSubmit: (answer: string) => void;
   onDismiss: () => void;
+  /** Called only when the countdown retention timer auto-expires (local hide, never sends ask.cancel). */
+  onExpire?: () => void;
   sourceServerLabel?: string;
   sourceLabel?: string;
   sourceParentLabel?: string;
@@ -84,6 +86,8 @@ interface Props {
   pending: PendingQuestion;
   onSubmit: (answer: string) => void;
   onDismiss: () => void;
+  /** Called only when the countdown retention timer auto-expires (local hide, never sends ask.cancel). */
+  onExpire?: () => void;
   sourceServerLabel?: string;
   sourceLabel?: string;
   sourceParentLabel?: string;
@@ -483,7 +487,7 @@ function AskQuestionCard({
   item: AskQuestionDeckItem;
   isDeckMulti: boolean;
 }) {
-  const { pending, onSubmit, onDismiss, sourceServerLabel, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession } = item;
+  const { pending, onSubmit, onDismiss, onExpire, sourceServerLabel, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession } = item;
   const { t } = useTranslation();
   const { questions } = pending;
   const resolvedKind = sourceKind ?? (isSubSessionName(pending.sessionName) ? 'subsession' : 'tab');
@@ -532,7 +536,7 @@ function AskQuestionCard({
   const elapsed = now - startedAtRef.current;
   const expired = !pending.nonBlocking && elapsed >= totalMs;
   useEffect(() => {
-    if (expired) onDismiss();
+    if (expired) (onExpire ?? onDismiss)();
   }, [expired]); // eslint-disable-line react-hooks/exhaustive-deps
   const inWaitPhase = elapsed < waitMs;
   const waitRemainSec = Math.max(0, Math.ceil((waitMs - elapsed) / 1000));
@@ -698,6 +702,7 @@ export function AskQuestionDialog(props: Props) {
       pending: props.pending,
       onSubmit: props.onSubmit,
       onDismiss: props.onDismiss,
+      onExpire: props.onExpire,
       sourceServerLabel: props.sourceServerLabel,
       sourceLabel: props.sourceLabel,
       sourceParentLabel: props.sourceParentLabel,
@@ -757,6 +762,7 @@ export function AskQuestionDialogDeck({ items }: { items: ReadonlyArray<AskQuest
       pending={first.pending}
       onSubmit={first.onSubmit}
       onDismiss={first.onDismiss}
+      onExpire={first.onExpire}
       sourceServerLabel={first.sourceServerLabel}
       sourceLabel={first.sourceLabel}
       sourceParentLabel={first.sourceParentLabel}

@@ -351,6 +351,7 @@
     "fromSubSession": "サブセッションから",
     "goToSession": "チャットを開く",
     "timelineFallback": "質問が送信されました",
+    "cancelled": "キャンセル済み",
     "retained": "モデルはすでに続行しました。あと {{seconds}} 秒はこの回答で割り込めます。",
     "customPlaceholder": "カスタム / 補足（任意）",
     "answerPlaceholder": "回答を入力",
