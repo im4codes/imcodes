@@ -4281,4 +4281,152 @@ describe('SessionSettingsDialog supervision', () => {
     await waitFor(() => expect(economyReopened.disabled).toBe(false));
     reopened.unmount();
   });
+
+  it('Round 4 P0 regression: serializes draft PUTs across parallel quick-switches and replays completed switches on queued Save', async () => {
+    const capA = buildSupervisionExecutionCapabilityId({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      runtimeType: 'transport',
+      model: 'claude-sonnet-4-5',
+    });
+    const capB = buildSupervisionExecutionCapabilityId({
+      agentType: 'codex-sdk',
+      providerFamily: 'openai',
+      runtimeType: 'transport',
+      model: 'gpt-5.6',
+    });
+    let dbPools = {
+      state: 'configured' as const,
+      primaryDevelopmentPool: {
+        configs: [
+          { capabilityId: capA, agentType: 'claude-code-sdk' as const, providerFamily: 'anthropic', runtimeType: 'transport' as const, model: 'claude-sonnet-4-5', role: 'executor' as const },
+          { capabilityId: capB, agentType: 'codex-sdk' as const, providerFamily: 'openai', runtimeType: 'transport' as const, model: 'gpt-5.6', role: 'auditor' as const },
+        ],
+      },
+      economyTaskPool: { configs: [] },
+    };
+    fetchSupervisorDefaultsMock.mockImplementation(async () => ({
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: structuredClone(dbPools),
+    }));
+    fetchExecutionPoolCatalogMock.mockResolvedValue([
+      { sessionName: 'deck_sub_a', parentSession: 'deck_proj_brain', type: 'claude-code-sdk', runtimeType: 'transport', label: 'SubA', state: 'idle', activeModel: 'claude-sonnet-4-5', requestedModel: 'claude-sonnet-4-5', providerId: 'anthropic' },
+      { sessionName: 'deck_sub_b', parentSession: 'deck_proj_brain', type: 'codex-sdk', runtimeType: 'transport', label: 'SubB', state: 'idle', activeModel: 'gpt-5.6', requestedModel: 'gpt-5.6', providerId: 'openai' },
+    ]);
+
+    const putDeferreds: Array<{ payload: { executionPools: typeof dbPools }; resolve: () => void }> = [];
+    saveSupervisorDefaultsMock.mockImplementation(async (cfg: { executionPools: typeof dbPools }) => {
+      await new Promise<void>((resolve) => {
+        putDeferreds.push({ payload: structuredClone(cfg), resolve });
+      });
+      dbPools = structuredClone(cfg.executionPools);
+      return {
+        defaults: cfg,
+        accountDefaults: cfg,
+        deviceDefaults: cfg,
+        deviceOverrideEnabled: true,
+        effectiveScope: 'device',
+        canEditAccountDefaults: true,
+      };
+    });
+
+    switchExecutionPoolModelsMock.mockImplementation(async (_srv, _sess, req: {
+      switches: Array<{ pool?: 'primary' | 'economy' | 'all'; capabilityId?: string; provider?: string; fromModel?: string; toModel: string }>;
+      sessionsOnly?: boolean;
+      sessionNames?: string[];
+    }) => {
+      if (req.sessionsOnly) {
+        return {
+          ok: true, dryRun: false, configUpdated: false, changed: false,
+          updatedEntries: [], unchangedEntries: [], matchedEntries: [],
+          sessionResults: (req.sessionNames ?? []).map((sessionName) => ({ sessionName, pool: 'primary', status: 'switched' })),
+        };
+      }
+      const nextConfigs = dbPools.primaryDevelopmentPool.configs.map((entry) => {
+        const rule = req.switches.find((r) => r.capabilityId === entry.capabilityId && r.fromModel === entry.model);
+        if (!rule) return entry;
+        const base = { ...entry, model: rule.toModel };
+        return { ...base, capabilityId: buildSupervisionExecutionCapabilityId(base) };
+      });
+      dbPools = { ...dbPools, primaryDevelopmentPool: { configs: nextConfigs } };
+      return {
+        ok: true, dryRun: false, configUpdated: true, changed: true,
+        updatedEntries: [], unchangedEntries: [], matchedEntries: [],
+        sessionResults: [{ sessionName: 'switched', pool: 'primary', status: 'switched' }],
+      };
+    });
+
+    render(
+      <SessionSettingsDialog
+        serverId="srv-r4-fifo"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const roleB = await screen.findByTestId(`supervision-execution-pool-role-${capB}`) as HTMLSelectElement;
+    act(() => {
+      roleB.value = 'both';
+      roleB.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const selA = screen.getByTestId(`supervision-execution-pool-model-primary-${capA}`) as HTMLSelectElement;
+    const selB = screen.getByTestId(`supervision-execution-pool-model-primary-${capB}`) as HTMLSelectElement;
+    const targetA = [...selA.options].map((o) => o.value).find((m) => m.includes('opus'))!;
+    const targetB = [...selB.options].map((o) => o.value).find((m) => m !== 'gpt-5.6')!;
+
+    // Trigger Card A switch -> PUT #1 fires and stays pending.
+    act(() => {
+      selA.value = targetA;
+      selA.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => expect(saveSupervisorDefaultsMock).toHaveBeenCalledTimes(1));
+
+    // Trigger Card B switch while PUT #1 is still in flight!
+    // PUT #2 MUST stay queued until PUT #1 finishes (no out-of-order PUT!).
+    act(() => {
+      selB.value = targetB;
+      selB.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(saveSupervisorDefaultsMock).toHaveBeenCalledTimes(1);
+
+    // Release PUT #1 (A) -> now PUT #2 (B) fires with { new A, old B, roleB=undefined (canonical 'both') }!
+    await act(async () => {
+      putDeferreds[0]!.resolve();
+    });
+    await waitFor(() => expect(saveSupervisorDefaultsMock).toHaveBeenCalledTimes(2));
+    const put2Configs = putDeferreds[1]!.payload.executionPools.primaryDevelopmentPool.configs;
+    expect(put2Configs[0]!.model).toBe(targetA);
+    expect(put2Configs[1]!.model).toBe('gpt-5.6');
+    expect(put2Configs[1]!.role).toBeUndefined(); // 'both' normalized
+
+    // Release PUT #2 (B) -> both switches finish with DB holding { targetA, targetB, roleB='both' }!
+    await act(async () => {
+      putDeferreds[1]!.resolve();
+    });
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => {
+      expect(dbPools.primaryDevelopmentPool.configs[0]!.model).toBe(targetA);
+      expect(dbPools.primaryDevelopmentPool.configs[1]!.model).toBe(targetB);
+      expect(dbPools.primaryDevelopmentPool.configs[1]!.role).toBeUndefined();
+    });
+    const aCall = switchExecutionPoolModelsMock.mock.calls.find((c) => c[2]?.switches?.[0]?.toModel === targetA);
+    const bCall = switchExecutionPoolModelsMock.mock.calls.find((c) => c[2]?.switches?.[0]?.toModel === targetB);
+    expect(aCall).toBeDefined();
+    expect(bCall).toBeDefined();
+    expect(aCall?.[2]).not.toHaveProperty('sessionsOnly');
+    expect(bCall?.[2]).not.toHaveProperty('sessionsOnly');
+    // PUT #1 (A) kept old A and draft roleB='both'; PUT #2 (B) serialized AFTER PUT #1 preserved targetA and normalized roleB ('both' -> undefined)!
+    expect(putDeferreds[0]!.payload.executionPools.primaryDevelopmentPool.configs[0]!.model).toBe('claude-sonnet-4-5');
+    expect(putDeferreds[0]!.payload.executionPools.primaryDevelopmentPool.configs[1]!.role).toBe('both');
+  });
 });

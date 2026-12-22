@@ -1,14 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  applyCompletedQuickSwitchesSince,
   applyCompletedQuickSwitchToPools,
   buildExecutionPoolQuickSwitchScopeKey,
   buildQuickSwitchTaskKey,
+  enqueueScopedDefaultsSave,
   findInFlightQuickSwitch,
   getExecutionPoolQuickSwitchSnapshot,
   projectInFlightQuickSwitchesOntoPools,
   registerPendingConcurrentSave,
   resetExecutionPoolQuickSwitchStoreForTests,
   startExecutionPoolQuickSwitch,
+  updateInFlightQuickSwitchScope,
 } from '../src/execution-pool-quick-switch-store.js';
 import { applyExecutionPoolModelSwitches, validateExecutionPoolBatchSwitchRequest } from '@shared/execution-pool-mcp.js';
 import {
@@ -371,5 +374,192 @@ describe('execution-pool-quick-switch-store', () => {
     });
     expect(synced.primaryDevelopmentPool.configs[0]!.model).toBe('claude-opus-4-6');
     expect(synced.primaryDevelopmentPool.configs[1]!.role).toBe('executor');
+  });
+
+  it('Round 4 P0 counterexample: out-of-order full-defaults PUT invalidates stale pre-commit so DB keeps both new A and new B', async () => {
+    const scopeKey = buildExecutionPoolQuickSwitchScopeKey('srv-ooo', 'deck_proj_brain');
+    let dbPools = makePools();
+    const cfgA = dbPools.primaryDevelopmentPool.configs[0]!;
+    const cfgB = dbPools.primaryDevelopmentPool.configs[1]!;
+
+    const putA = deferred<void>();
+    const putB = deferred<void>();
+    const snapshotA = structuredClone(dbPools); // { old A, old B }
+    const snapshotBProjected = applyExecutionPoolModelSwitches(dbPools, [{
+      pool: 'primary',
+      capabilityId: cfgA.capabilityId,
+      provider: cfgA.agentType,
+      fromModel: cfgA.model,
+      toModel: 'claude-opus-4-6',
+    }]);
+    expect(snapshotBProjected.ok).toBe(true);
+    if (!snapshotBProjected.ok) throw new Error(snapshotBProjected.error);
+    const snapshotB = snapshotBProjected.nextPools; // { new A, old B }
+
+    // Wire mock POST to real shared applyExecutionPoolModelSwitches against mutable dbPools.
+    switchExecutionPoolModelsMock.mockImplementation(async (_srv, _sess, req: {
+      switches: Array<{ pool?: 'primary' | 'economy' | 'all'; capabilityId?: string; provider?: string; fromModel?: string; toModel: string }>;
+      sessionsOnly?: boolean;
+      sessionNames?: string[];
+    }) => {
+      if (req.sessionsOnly) {
+        return okResult({
+          configUpdated: false,
+          changed: false,
+          matchedEntries: [],
+          sessionResults: (req.sessionNames ?? []).map((sessionName) => ({ sessionName, pool: 'primary', status: 'switched' })),
+        });
+      }
+      const applied = applyExecutionPoolModelSwitches(dbPools, req.switches);
+      if (!applied.ok) throw new Error(applied.error);
+      dbPools = applied.nextPools;
+      return okResult({
+        configUpdated: applied.changed,
+        changed: applied.changed,
+        updatedEntries: applied.updatedEntries,
+        unchangedEntries: applied.unchangedEntries,
+        matchedEntries: applied.matchedEntries,
+        sessionResults: [{ sessionName: 'switched', pool: 'primary', status: 'switched' }],
+      });
+    });
+
+    const rA = startExecutionPoolQuickSwitch({
+      serverId: 'srv-ooo',
+      sessionName: 'deck_proj_brain',
+      pool: 'primary',
+      config: cfgA,
+      toModel: 'claude-opus-4-6',
+      isChecked: true,
+      sessionNames: ['deck_sub_a'],
+      scope: 'device',
+      saveDraft: async () => {
+        await putA.promise;
+        return { effectiveScope: 'device' };
+      },
+    });
+    const rB = startExecutionPoolQuickSwitch({
+      serverId: 'srv-ooo',
+      sessionName: 'deck_proj_brain',
+      pool: 'primary',
+      config: cfgB,
+      toModel: 'gpt-5.7',
+      isChecked: true,
+      sessionNames: ['deck_sub_b'],
+      scope: 'device',
+      saveDraft: async () => {
+        await putB.promise;
+        return { effectiveScope: 'device' };
+      },
+    });
+
+    // Register two independent full-defaults PUTs: A projected nothing; B projected A.
+    const pendingA = registerPendingConcurrentSave(scopeKey, []);
+    const pendingB = registerPendingConcurrentSave(scopeKey, [rA.taskKey!]);
+
+    // Out-of-order commit: B commits { new A, old B } FIRST...
+    dbPools = structuredClone(snapshotB);
+    pendingB.resolveCommitted('device');
+    putB.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // ...then stale A overwrites DB with { old A, old B } BEFORE either task proceeds past barrier!
+    dbPools = structuredClone(snapshotA);
+    pendingA.resolveCommitted('device');
+    putA.resolve();
+    await Promise.all([rA.promise, rB.promise]);
+
+    // Because pendingA invalidated A's stale pre-commit, A ran a real config POST (not sessionsOnly)!
+    expect(dbPools.primaryDevelopmentPool.configs[0]!.model).toBe('claude-opus-4-6');
+    expect(dbPools.primaryDevelopmentPool.configs[1]!.model).toBe('gpt-5.7');
+    const aCalls = switchExecutionPoolModelsMock.mock.calls.filter((call) => call[2]?.switches?.[0]?.toModel === 'claude-opus-4-6');
+    expect(aCalls).toHaveLength(1);
+    expect(aCalls[0]?.[2]).not.toHaveProperty('sessionsOnly');
+
+    // Configured-only normal path (no unprojected overwrite): still finishes cleanly with zero invalid POSTs.
+    switchExecutionPoolModelsMock.mockClear();
+    const scopeCfg = buildExecutionPoolQuickSwitchScopeKey('srv-ooo-cfg', 'deck_proj_brain');
+    const rCfg = startExecutionPoolQuickSwitch({
+      serverId: 'srv-ooo-cfg',
+      sessionName: 'deck_proj_brain',
+      pool: 'primary',
+      config: cfgA,
+      toModel: 'claude-opus-4-6',
+      isChecked: true,
+      scope: 'device',
+      saveDraft: async () => ({ effectiveScope: 'device' }),
+    });
+    const pendingCfg = registerPendingConcurrentSave(scopeCfg, [rCfg.taskKey!]);
+    pendingCfg.resolveCommitted('device');
+    await rCfg.promise;
+    expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(0);
+    expect(getExecutionPoolQuickSwitchSnapshot(scopeCfg).completedEvents[0]).toMatchObject({
+      ok: true,
+      result: { configUpdated: true, changed: true, sessionResults: [] },
+    });
+  });
+
+  it('serializes scoped defaults saves in FIFO order, isolates rejections, updates scope immediately, and replays completed switches since capture', async () => {
+    const scopeA = buildExecutionPoolQuickSwitchScopeKey('srv-q', 'brain-a');
+    const scopeB = buildExecutionPoolQuickSwitchScopeKey('srv-q', 'brain-b');
+    const order: string[] = [];
+    const gate1 = deferred<void>();
+    const gateOther = deferred<void>();
+
+    const p1 = enqueueScopedDefaultsSave(scopeA, async () => {
+      order.push('a1-start');
+      await gate1.promise;
+      order.push('a1-fail');
+      throw new Error('put_a1_failed');
+    });
+    const p2 = enqueueScopedDefaultsSave(scopeA, async () => {
+      order.push('a2-start');
+      return 'ok-a2';
+    });
+    // Different scope runs immediately without waiting on scopeA.
+    const pOther = enqueueScopedDefaultsSave(scopeB, async () => {
+      order.push('b1-start');
+      await gateOther.promise;
+      return 'ok-b1';
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(order).toEqual(['a1-start', 'b1-start']);
+
+    gate1.resolve();
+    await expect(p1).rejects.toThrow('put_a1_failed');
+    await expect(p2).resolves.toBe('ok-a2');
+    expect(order).toEqual(['a1-start', 'b1-start', 'a1-fail', 'a2-start']);
+    gateOther.resolve();
+    await expect(pOther).resolves.toBe('ok-b1');
+
+    // updateInFlightQuickSwitchScope mutates in-flight scope synchronously for the next queued PUT.
+    const pools = makePools();
+    const cfgA = pools.primaryDevelopmentPool.configs[0]!;
+    const dPost = deferred<ReturnType<typeof okResult>>();
+    switchExecutionPoolModelsMock.mockReturnValueOnce(dPost.promise);
+    const sw = startExecutionPoolQuickSwitch({
+      serverId: 'srv-q',
+      sessionName: 'brain-a',
+      pool: 'primary',
+      config: cfgA,
+      toModel: 'claude-opus-4-6',
+      isChecked: true,
+      scope: 'account',
+    });
+    updateInFlightQuickSwitchScope(scopeA, sw.taskKey!, 'device');
+    expect(getExecutionPoolQuickSwitchSnapshot(scopeA).inFlightByKey[sw.taskKey!]?.scope).toBe('device');
+    dPost.resolve(okResult());
+    await sw.promise;
+
+    // applyCompletedQuickSwitchesSince replays only matching ok checked config-updating events after sinceVersion.
+    const completed = getExecutionPoolQuickSwitchSnapshot(scopeA).completedEvents;
+    const replayed = applyCompletedQuickSwitchesSince(pools, completed, 0, 'device');
+    expect(replayed.primaryDevelopmentPool.configs[0]!.model).toBe('claude-opus-4-6');
+    const wrongScope = applyCompletedQuickSwitchesSince(pools, completed, 0, 'account');
+    expect(wrongScope.primaryDevelopmentPool.configs[0]!.model).toBe('claude-sonnet-4-5');
+    const tooOld = applyCompletedQuickSwitchesSince(pools, completed, completed[0]!.version, 'device');
+    expect(tooOld.primaryDevelopmentPool.configs[0]!.model).toBe('claude-sonnet-4-5');
   });
 });

@@ -102,6 +102,9 @@ const scopeListeners = new Map<string, Set<() => void>>();
 // Tracks in-flight concurrent PUT promises per (scopeKey, taskKey) so a projected
 // switch waits for actual DB commit/failure before deciding whether to use sessionsOnly.
 const pendingPreCommits = new Map<string, Map<string, Set<Promise<void>>>>();
+// Serializes full-defaults PUT writes per scopeKey in FIFO order so an older snapshot
+// cannot commit after a newer snapshot and roll back already-confirmed switches.
+const scopeSaveQueues = new Map<string, Promise<void>>();
 
 export function buildExecutionPoolQuickSwitchScopeKey(serverId: string, sessionName: string): string {
   const s = serverId.trim();
@@ -268,10 +271,81 @@ export function projectInFlightQuickSwitchesOntoPools(
 }
 
 /**
- * Register a pending concurrent Save PUT that projected `taskKeys`.
- * Projected switches wait ONLY on this PUT's actual outcome:
- * - On `resolveCommitted(actualWrittenScope)`: marks ONLY entries whose `scope === actualWrittenScope`.
- * - On `resolveAborted()`: leaves entries un-committed so they run their normal config POST.
+ * Serialize full-defaults PUT writes for the same scopeKey in FIFO order so an
+ * older snapshot can never commit after a newer snapshot and roll back models.
+ */
+export function enqueueScopedDefaultsSave<T>(
+  scopeKey: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!scopeKey) return run();
+  const prev = scopeSaveQueues.get(scopeKey) ?? Promise.resolve();
+  const resultPromise = prev.then(run, run);
+  const tail = resultPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  scopeSaveQueues.set(scopeKey, tail);
+  void tail.finally(() => {
+    if (scopeSaveQueues.get(scopeKey) === tail) {
+      scopeSaveQueues.delete(scopeKey);
+    }
+  });
+  return resultPromise;
+}
+
+/**
+ * Update an in-flight quick-switch task's scope immediately (for example, when its
+ * pre-flight draft PUT downgraded from 'account' to 'device') before releasing a
+ * queued save slot so subsequent queued PUTs project onto the actual written scope.
+ */
+export function updateInFlightQuickSwitchScope(
+  scopeKey: string,
+  taskKey: string,
+  scope: SupervisorDefaultsWritableScope,
+): void {
+  if (!scopeKey || !taskKey) return;
+  updateSnapshot(scopeKey, (prev) => {
+    const live = prev.inFlightByKey[taskKey];
+    if (!live || live.scope === scope) return prev;
+    return {
+      ...prev,
+      inFlightByKey: {
+        ...prev.inFlightByKey,
+        [taskKey]: { ...live, scope },
+      },
+    };
+  });
+}
+
+/**
+ * Apply completed successful checked quick-switches recorded for `targetScope`
+ * after `sinceVersion` onto a pools snapshot captured before a queued PUT waited.
+ */
+export function applyCompletedQuickSwitchesSince(
+  pools: SupervisionExecutionPoolsConfig,
+  completedEvents: readonly CompletedQuickSwitchEvent[],
+  sinceVersion: number,
+  targetScope: SupervisorDefaultsWritableScope,
+): SupervisionExecutionPoolsConfig {
+  let next = pools;
+  for (const event of completedEvents) {
+    if (event.version <= sinceVersion) continue;
+    if (!event.isChecked || !event.ok || event.scope !== targetScope) continue;
+    if (event.result && !event.result.configUpdated && !event.result.changed) continue;
+    next = applyCompletedQuickSwitchToPools(next, event);
+  }
+  return next;
+}
+
+/**
+ * Register a pending concurrent full-defaults Save PUT that projected `taskKeys`.
+ * Projected switches wait on this PUT's actual outcome:
+ * - On `resolveCommitted(actualWrittenScope)`: marks entries in `taskKeys` whose
+ *   `scope === actualWrittenScope` as committed, AND invalidates any previously
+ *   committed checked entry on `actualWrittenScope` that was NOT in `taskKeys`
+ *   (because an unprojected full-defaults PUT may have overwritten it).
+ * - On `resolveAborted()`: releases barriers without altering committed flags.
  */
 export function registerPendingConcurrentSave(
   scopeKey: string,
@@ -280,7 +354,15 @@ export function registerPendingConcurrentSave(
   resolveCommitted: (actualWrittenScope: SupervisorDefaultsWritableScope) => void;
   resolveAborted: () => void;
 } {
-  if (!scopeKey || taskKeys.length === 0) {
+  if (!scopeKey) {
+    return { resolveCommitted: () => undefined, resolveAborted: () => undefined };
+  }
+  const projectedKeys = new Set(taskKeys);
+  const currentInFlightCheckedKeys = Object.values(getSnapshot(scopeKey).inFlightByKey)
+    .filter((entry) => entry.isChecked)
+    .map((entry) => entry.taskKey);
+  const barrierKeys = [...new Set([...projectedKeys, ...currentInFlightCheckedKeys])];
+  if (barrierKeys.length === 0) {
     return { resolveCommitted: () => undefined, resolveAborted: () => undefined };
   }
   let settled = false;
@@ -292,8 +374,7 @@ export function registerPendingConcurrentSave(
     scopeMap = new Map();
     pendingPreCommits.set(scopeKey, scopeMap);
   }
-  const uniqueKeys = [...new Set(taskKeys)];
-  for (const key of uniqueKeys) {
+  for (const key of barrierKeys) {
     let set = scopeMap.get(key);
     if (!set) {
       set = new Set();
@@ -305,7 +386,7 @@ export function registerPendingConcurrentSave(
   const cleanupBarriers = () => {
     const curScopeMap = pendingPreCommits.get(scopeKey);
     if (curScopeMap) {
-      for (const key of uniqueKeys) {
+      for (const key of barrierKeys) {
         const set = curScopeMap.get(key);
         if (!set) continue;
         set.delete(barrier);
@@ -323,12 +404,16 @@ export function registerPendingConcurrentSave(
       updateSnapshot(scopeKey, (prev) => {
         let changed = false;
         const nextInFlight = { ...prev.inFlightByKey };
-        for (const key of uniqueKeys) {
-          const entry = nextInFlight[key];
-          if (!entry || entry.scope !== actualWrittenScope) continue;
-          if (entry.committedByConcurrentSaveScope === actualWrittenScope) continue;
-          nextInFlight[key] = { ...entry, committedByConcurrentSaveScope: actualWrittenScope };
-          changed = true;
+        for (const [key, entry] of Object.entries(nextInFlight)) {
+          if (!entry.isChecked || entry.scope !== actualWrittenScope) continue;
+          if (projectedKeys.has(key)) {
+            if (entry.committedByConcurrentSaveScope === actualWrittenScope) continue;
+            nextInFlight[key] = { ...entry, committedByConcurrentSaveScope: actualWrittenScope };
+            changed = true;
+          } else if (entry.committedByConcurrentSaveScope === actualWrittenScope) {
+            nextInFlight[key] = { ...entry, committedByConcurrentSaveScope: null };
+            changed = true;
+          }
         }
         return changed ? { ...prev, inFlightByKey: nextInFlight } : prev;
       });
@@ -577,6 +662,10 @@ export function startExecutionPoolQuickSwitch(
         }
       }
 
+      const liveScopeBeforeComplete = getSnapshot(scopeKey).inFlightByKey[taskKey]?.scope;
+      if (liveScopeBeforeComplete) {
+        effectiveScope = liveScopeBeforeComplete;
+      }
       if (result.accountUpdateFailed) {
         effectiveScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
         downgradeReason = result.accountUpdateFailureReason ?? downgradeReason ?? 'account_update_downgraded';
@@ -653,4 +742,5 @@ export function resetExecutionPoolQuickSwitchStoreForTests(): void {
   scopeSnapshots.clear();
   scopeListeners.clear();
   pendingPreCommits.clear();
+  scopeSaveQueues.clear();
 }

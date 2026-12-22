@@ -14,13 +14,16 @@ import {
   type SessionSupervisorDefaultsState,
 } from '../api.js';
 import {
+  applyCompletedQuickSwitchesSince,
   applyCompletedQuickSwitchToPools,
   buildQuickSwitchTaskKey,
+  enqueueScopedDefaultsSave,
   findInFlightQuickSwitch,
   getExecutionPoolQuickSwitchSnapshot,
   projectInFlightQuickSwitchesOntoPools,
   registerPendingConcurrentSave,
   startExecutionPoolQuickSwitch,
+  updateInFlightQuickSwitchScope,
   useExecutionPoolQuickSwitchState,
   type InFlightQuickSwitch,
   type QuickSwitchFeedbackState,
@@ -1999,6 +2002,7 @@ export function SessionSettingsDialog({
     const capturedDeviceOverrideChanged = deviceOverrideChanged;
     const capturedActiveDeviceOverride = activeDeviceOverrideEnabled;
     const capturedDraftDefaults = draftSupervisorDefaults;
+    const capturedAtCompletedVersion = getExecutionPoolQuickSwitchSnapshot(submittedScopeKey).completedVersion;
     const capturedCanEditAccount = canEditAccountDefaults;
     const capturedPoolsVersion = editedExecutionPools?.scopeKey === submittedScopeKey
       ? editedExecutionPools.version
@@ -2020,23 +2024,35 @@ export function SessionSettingsDialog({
       ...(context.sessionNames ? { sessionNames: context.sessionNames } : {}),
       scope: requestedScope,
       ...(shouldSaveDraft ? {
-        saveDraft: async () => {
+        saveDraft: () => enqueueScopedDefaultsSave(submittedScopeKey, async () => {
           let effectiveScope: SupervisorDefaultsWritableScope = requestedScope;
           let savedDefaultsState: SessionSupervisorDefaultsState | null = null;
-          const liveInFlight = getExecutionPoolQuickSwitchSnapshot(submittedScopeKey).inFlightByKey;
+          const latestSnapshot = getExecutionPoolQuickSwitchSnapshot(submittedScopeKey);
+          const selfTaskKey = buildQuickSwitchTaskKey(pool, config.capabilityId, true);
           const targetScope: SupervisorDefaultsWritableScope = capturedDisableWithoutEdit
             ? (capturedCanEditAccount ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE)
             : (capturedExplicitAccount ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE);
-          const selfTaskKey = buildQuickSwitchTaskKey(pool, config.capabilityId, true);
-          // Exclude THIS task so its source model/capabilityId remain in DB for the subsequent POST.
-          const projectedResult = capturedDraftDefaults?.executionPools
-            ? projectInFlightQuickSwitchesOntoPools(
+          const selfAlreadyCommittedToTarget =
+            latestSnapshot.inFlightByKey[selfTaskKey]?.committedByConcurrentSaveScope === targetScope;
+          // Recompute pools right before issuing the PUT (FIFO queue): apply any completed
+          // switches recorded since capture, then project live in-flight switches. Exclude
+          // THIS task only when it has not yet been pre-committed to targetScope.
+          const poolsWithCompleted = capturedDraftDefaults?.executionPools
+            ? applyCompletedQuickSwitchesSince(
                 capturedDraftDefaults.executionPools,
-                liveInFlight,
+                latestSnapshot.completedEvents,
+                capturedAtCompletedVersion,
                 targetScope,
-                { excludeTaskKey: selfTaskKey },
               )
-            : { nextPools: capturedDraftDefaults?.executionPools, projectedTaskKeys: [] as string[] };
+            : capturedDraftDefaults?.executionPools;
+          const projectedResult = poolsWithCompleted
+            ? projectInFlightQuickSwitchesOntoPools(
+                poolsWithCompleted,
+                latestSnapshot.inFlightByKey,
+                targetScope,
+                selfAlreadyCommittedToTarget ? undefined : { excludeTaskKey: selfTaskKey },
+              )
+            : { nextPools: poolsWithCompleted, projectedTaskKeys: [] as string[] };
           const projectedDraftDefaults = capturedDraftDefaults
             ? {
                 ...capturedDraftDefaults,
@@ -2045,7 +2061,7 @@ export function SessionSettingsDialog({
             : null;
           const preCommit = registerPendingConcurrentSave(
             submittedScopeKey,
-            projectedResult.projectedTaskKeys,
+            capturedDisableWithoutEdit ? [] : projectedResult.projectedTaskKeys,
           );
           try {
             if (capturedDisableWithoutEdit) {
@@ -2072,7 +2088,8 @@ export function SessionSettingsDialog({
           if (savedDefaultsState?.accountUpdateFailed === true) {
             effectiveScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
           }
-          preCommit.resolveCommitted(effectiveScope);
+          updateInFlightQuickSwitchScope(submittedScopeKey, selfTaskKey, effectiveScope);
+          preCommit.resolveCommitted(capturedDisableWithoutEdit ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : effectiveScope);
           // Clear ONLY draft slices that have NOT been edited since this saveDraft started.
           if (mountedRef.current && defaultsScopeKeyRef.current === submittedScopeKey) {
             if (capturedPoolsVersion !== null) {
@@ -2102,7 +2119,7 @@ export function SessionSettingsDialog({
             accountUpdateFailed: savedDefaultsState?.accountUpdateFailed,
             accountUpdateFailureReason: savedDefaultsState?.accountUpdateFailureReason,
           };
-        },
+        }),
       } : {}),
     });
     if (started.started) {
@@ -2123,42 +2140,68 @@ export function SessionSettingsDialog({
     try {
       let savedDefaultsState: SessionSupervisorDefaultsState | null = null;
       if (!nonDeveloperMode && canControlAutomaticSupervision && effectiveSurface !== 'session' && hasGlobalDefaultsChanges) {
-        if (disablingOverrideWithoutAccountEdit) {
-          savedDefaultsState = await supervisorDefaultsPref.saveState(null, {
-            deviceOverrideEnabled: false,
-            ...(canEditAccountDefaults ? { scope: 'account' } : {}),
-          });
-        } else {
-          if (!draftSupervisorDefaults) {
-            throw new Error(t('session.supervision.defaultsLoadFailed'));
+        const capturedAtCompletedVersion = getExecutionPoolQuickSwitchSnapshot(defaultsScopeKey).completedVersion;
+        const capturedSaveScopeKey = defaultsScopeKey;
+        const capturedDisable = disablingOverrideWithoutAccountEdit;
+        const capturedCanEdit = canEditAccountDefaults;
+        const capturedSaveDraftDefaults = draftSupervisorDefaults;
+        const capturedSaveExplicitAccount = explicitAccountScope;
+        const capturedSaveDeviceOverrideChanged = deviceOverrideChanged;
+        const capturedSaveActiveDeviceOverride = activeDeviceOverrideEnabled;
+        if (!capturedDisable && !capturedSaveDraftDefaults) {
+          throw new Error(t('session.supervision.defaultsLoadFailed'));
+        }
+        savedDefaultsState = await enqueueScopedDefaultsSave(capturedSaveScopeKey, async () => {
+          if (capturedDisable) {
+            const preCommit = registerPendingConcurrentSave(capturedSaveScopeKey, []);
+            try {
+              const result = await supervisorDefaultsPref.saveState(null, {
+                deviceOverrideEnabled: false,
+                ...(capturedCanEdit ? { scope: 'account' } : {}),
+              });
+              preCommit.resolveCommitted(SUPERVISION_DEFAULTS_SCOPE.DEVICE);
+              return result;
+            } catch (err) {
+              preCommit.resolveAborted();
+              throw err;
+            }
           }
-          const saveScope: SupervisorDefaultsWritableScope = explicitAccountScope
+          const saveScope: SupervisorDefaultsWritableScope = capturedSaveExplicitAccount
             ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
             : SUPERVISION_DEFAULTS_SCOPE.DEVICE;
-          const liveInFlight = getExecutionPoolQuickSwitchSnapshot(defaultsScopeKey).inFlightByKey;
-          const projectedResult = draftSupervisorDefaults.executionPools
-            ? projectInFlightQuickSwitchesOntoPools(
-                draftSupervisorDefaults.executionPools,
-                liveInFlight,
+          const latestSnapshot = getExecutionPoolQuickSwitchSnapshot(capturedSaveScopeKey);
+          const poolsWithCompleted = capturedSaveDraftDefaults!.executionPools
+            ? applyCompletedQuickSwitchesSince(
+                capturedSaveDraftDefaults!.executionPools,
+                latestSnapshot.completedEvents,
+                capturedAtCompletedVersion,
                 saveScope,
               )
-            : { nextPools: draftSupervisorDefaults.executionPools, projectedTaskKeys: [] as string[] };
+            : capturedSaveDraftDefaults!.executionPools;
+          const projectedResult = poolsWithCompleted
+            ? projectInFlightQuickSwitchesOntoPools(
+                poolsWithCompleted,
+                latestSnapshot.inFlightByKey,
+                saveScope,
+              )
+            : { nextPools: poolsWithCompleted, projectedTaskKeys: [] as string[] };
           const defaultsToSave = {
-            ...draftSupervisorDefaults,
+            ...capturedSaveDraftDefaults!,
             ...(projectedResult.nextPools ? { executionPools: projectedResult.nextPools } : {}),
           };
           const preCommit = registerPendingConcurrentSave(
-            defaultsScopeKey,
+            capturedSaveScopeKey,
             projectedResult.projectedTaskKeys,
           );
+          let result: SessionSupervisorDefaultsState;
           try {
-            if (explicitAccountScope) {
-              savedDefaultsState = await supervisorDefaultsPref.saveState(defaultsToSave, {
+            if (capturedSaveExplicitAccount) {
+              result = await supervisorDefaultsPref.saveState(defaultsToSave, {
                 scope: 'account',
-                ...(deviceOverrideChanged && !activeDeviceOverrideEnabled ? { deviceOverrideEnabled: false } : {}),
+                ...(capturedSaveDeviceOverrideChanged && !capturedSaveActiveDeviceOverride ? { deviceOverrideEnabled: false } : {}),
               });
             } else {
-              savedDefaultsState = await supervisorDefaultsPref.saveState(defaultsToSave, {
+              result = await supervisorDefaultsPref.saveState(defaultsToSave, {
                 deviceOverrideEnabled: true,
                 scope: 'device',
               });
@@ -2167,11 +2210,12 @@ export function SessionSettingsDialog({
             preCommit.resolveAborted();
             throw err;
           }
-          const actualSavedScope: SupervisorDefaultsWritableScope = savedDefaultsState?.accountUpdateFailed === true
+          const actualSavedScope: SupervisorDefaultsWritableScope = result?.accountUpdateFailed === true
             ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
             : saveScope;
           preCommit.resolveCommitted(actualSavedScope);
-        }
+          return result;
+        });
       }
       const accountUpdateDowngraded = savedDefaultsState?.accountUpdateFailed === true;
       if (accountUpdateDowngraded) {
