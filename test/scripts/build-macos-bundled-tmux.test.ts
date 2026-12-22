@@ -5,18 +5,21 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 // @ts-expect-error ESM script module
 import {
   BUNDLED_TMUX_REQUIRED_ARCHS,
   BUNDLED_TMUX_REQUIRED_TERMS,
   BUNDLED_TMUX_SOURCES,
   downloadWithPinnedSha256,
+  hasProxyEnvWithoutNodeFlag,
   parseBuildBundledTmuxArgs,
   runTerminfoSessionGate,
   validateBundledTmuxLayout,
@@ -59,6 +62,7 @@ function createValidStagedFixture(root: string, options: { hexTerminfo?: boolean
 }
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
@@ -385,5 +389,235 @@ describe('build-macos-bundled-tmux manifest and verification gates', () => {
     const out = await downloadWithPinnedSha256(source, cacheDir, { fetchFn });
     expect(out).toBe(cachedPath);
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('detects proxy env vars without NODE_USE_ENV_PROXY=1 accurately', () => {
+    expect(hasProxyEnvWithoutNodeFlag({})).toBe(false);
+    expect(hasProxyEnvWithoutNodeFlag({ HTTPS_PROXY: '   ', http_proxy: '' })).toBe(false);
+    expect(hasProxyEnvWithoutNodeFlag({ HTTPS_PROXY: 'http://127.0.0.1:7890' })).toBe(true);
+    expect(hasProxyEnvWithoutNodeFlag({ http_proxy: 'http://127.0.0.1:7890' })).toBe(true);
+    expect(hasProxyEnvWithoutNodeFlag({ ALL_PROXY: 'socks5://127.0.0.1:7890' })).toBe(true);
+    expect(hasProxyEnvWithoutNodeFlag({ all_proxy: 'http://127.0.0.1:7890' })).toBe(true);
+    expect(
+      hasProxyEnvWithoutNodeFlag({
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        NODE_USE_ENV_PROXY: '0',
+      }),
+    ).toBe(true);
+    expect(
+      hasProxyEnvWithoutNodeFlag({
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        NODE_USE_ENV_PROXY: '1',
+      }),
+    ).toBe(false);
+    expect(
+      hasProxyEnvWithoutNodeFlag({
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        NODE_USE_ENV_PROXY: ' 1 ',
+      }),
+    ).toBe(false);
+  });
+
+  it('downloads via curl when proxy env is set without NODE_USE_ENV_PROXY=1 and no fetchFn is passed', async () => {
+    const cacheDir = makeTempDir();
+    const payload = Buffer.from('proxy-curl-good-tarball');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const source = {
+      filename: 'pkg-proxy.tar.gz',
+      sha256,
+      urls: ['https://mirror-a.example/pkg-proxy.tar.gz'],
+    };
+    const env = { HTTPS_PROXY: 'http://172.16.253.240:7890' };
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const curlExecFn = vi.fn((bin: string, args: string[], opts: { env?: NodeJS.ProcessEnv; stdio?: string }) => {
+      const expectedBin = process.platform === 'darwin' ? '/usr/bin/curl' : 'curl';
+      expect(bin).toBe(expectedBin);
+      expect(args.slice(0, 7)).toEqual([
+        '-fsSL',
+        '--proto',
+        '=https,http',
+        '--connect-timeout',
+        '1',
+        '--max-time',
+        '1',
+      ]);
+      expect(args[7]).toBe('-o');
+      expect(args[9]).toBe(source.urls[0]);
+      expect(opts).toEqual({ env, stdio: 'pipe' });
+      writeFileSync(args[8]!, payload);
+    });
+
+    const out = await downloadWithPinnedSha256(source, cacheDir, {
+      curlExecFn,
+      env,
+      timeoutMs: 500,
+      maxAttemptsPerUrl: 2,
+      retryDelayMs: 0,
+    });
+    expect(out).toBe(join(cacheDir, 'pkg-proxy.tar.gz'));
+    expect(curlExecFn).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(readdirSync(cacheDir)).toEqual(['pkg-proxy.tar.gz']);
+  });
+
+  it('retries transient curl failures, cleans up tmp files, preserves stderr, and switches mirror immediately on SHA-256 mismatch', async () => {
+    const cacheDir = makeTempDir();
+    const goodPayload = Buffer.from('proxy-curl-mirror-b');
+    const sha256 = createHash('sha256').update(goodPayload).digest('hex');
+    const source = {
+      filename: 'pkg-proxy-retry.tar.gz',
+      sha256,
+      urls: [
+        'https://bad-sha.example/pkg-proxy-retry.tar.gz',
+        'https://flaky-good.example/pkg-proxy-retry.tar.gz',
+      ],
+    };
+    const env = { HTTP_PROXY: 'http://172.16.253.240:7890' };
+    const seenUrls: string[] = [];
+    let flakyAttempts = 0;
+    const curlExecFn = vi.fn((_bin: string, args: string[]) => {
+      const tmpPath = args[8]!;
+      const url = args[9]!;
+      seenUrls.push(url);
+      if (url.includes('bad-sha')) {
+        writeFileSync(tmpPath, Buffer.from('corrupt-mirror-a'));
+        return;
+      }
+      flakyAttempts += 1;
+      if (flakyAttempts === 1) {
+        writeFileSync(tmpPath, Buffer.from('partial-tmp'));
+        const err = new Error('Command failed: curl') as Error & { stderr?: Buffer };
+        err.stderr = Buffer.from('curl: (28) Operation timed out');
+        throw err;
+      }
+      writeFileSync(tmpPath, goodPayload);
+    });
+
+    const out = await downloadWithPinnedSha256(source, cacheDir, {
+      curlExecFn,
+      env,
+      maxAttemptsPerUrl: 3,
+      retryDelayMs: 0,
+    });
+    expect(out).toBe(join(cacheDir, 'pkg-proxy-retry.tar.gz'));
+    expect(seenUrls).toEqual([
+      'https://bad-sha.example/pkg-proxy-retry.tar.gz',
+      'https://flaky-good.example/pkg-proxy-retry.tar.gz',
+      'https://flaky-good.example/pkg-proxy-retry.tar.gz',
+    ]);
+    expect(readdirSync(cacheDir)).toEqual(['pkg-proxy-retry.tar.gz']);
+
+    const failCacheDir = makeTempDir();
+    const failSource = {
+      filename: 'pkg-proxy-fail.tar.gz',
+      sha256: 'b'.repeat(64),
+      urls: ['https://broken.example/pkg-proxy-fail.tar.gz'],
+    };
+    const alwaysFailCurl = vi.fn((_bin: string, args: string[]) => {
+      writeFileSync(args[8]!, Buffer.from('partial'));
+      const err = new Error('Command failed: curl') as Error & { stderr?: Buffer };
+      err.stderr = Buffer.from('curl: (7) Failed to connect to proxy');
+      throw err;
+    });
+    await expect(
+      downloadWithPinnedSha256(failSource, failCacheDir, {
+        curlExecFn: alwaysFailCurl,
+        env,
+        maxAttemptsPerUrl: 2,
+        retryDelayMs: 0,
+      }),
+    ).rejects.toThrow(/curl: \(7\) Failed to connect to proxy/);
+    expect(readdirSync(failCacheDir)).toEqual([]);
+  });
+
+  it('prefers explicit fetchFn over proxy curl and bypasses curl when NODE_USE_ENV_PROXY=1', async () => {
+    const payload = Buffer.from('fetch-path-payload');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const source = {
+      filename: 'pkg-precedence.tar.gz',
+      sha256,
+      urls: ['https://mirror.example/pkg-precedence.tar.gz'],
+    };
+
+    const cacheA = makeTempDir();
+    const curlA = vi.fn();
+    const fetchFn = vi.fn(async () => new Response(payload, { status: 200 }));
+    await downloadWithPinnedSha256(source, cacheA, {
+      fetchFn,
+      curlExecFn: curlA,
+      env: { HTTPS_PROXY: 'http://172.16.253.240:7890' },
+      retryDelayMs: 0,
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(curlA).not.toHaveBeenCalled();
+
+    const cacheB = makeTempDir();
+    const curlB = vi.fn();
+    const globalFetch = vi.fn(async () => new Response(payload, { status: 200 }));
+    vi.stubGlobal('fetch', globalFetch);
+    await downloadWithPinnedSha256(source, cacheB, {
+      curlExecFn: curlB,
+      env: {
+        HTTPS_PROXY: 'http://172.16.253.240:7890',
+        NODE_USE_ENV_PROXY: '1',
+      },
+      retryDelayMs: 0,
+    });
+    expect(globalFetch).toHaveBeenCalledTimes(1);
+    expect(curlB).not.toHaveBeenCalled();
+  });
+
+  it('sets NODE_USE_ENV_PROXY=1 surgically on targeted CI Node download steps and not on unit tests', () => {
+    type WorkflowStep = { name?: string; id?: string; run?: string; env?: Record<string, string> };
+    type WorkflowDoc = { env?: Record<string, string>; jobs: Record<string, { steps: WorkflowStep[] }> };
+
+    const pcApp = parseYaml(
+      readFileSync(join(process.cwd(), '.github/workflows/build-pc-app.yml'), 'utf8'),
+    ) as WorkflowDoc;
+    expect(pcApp.env?.NODE_USE_ENV_PROXY).toBeUndefined();
+    const macSteps = pcApp.jobs['build-macos']!.steps;
+    for (const id of ['fetch_edge', 'fetch_runtime']) {
+      const step = macSteps.find((s) => s.id === id);
+      expect(step?.env?.NODE_USE_ENV_PROXY, `build-pc-app.yml step id=${id}`).toBe('1');
+    }
+    const tmuxStep = macSteps.find((s) => s.name === 'Build and verify universal bundled tmux');
+    expect(tmuxStep?.env?.NODE_USE_ENV_PROXY).toBe('1');
+
+    const ci = parseYaml(
+      readFileSync(join(process.cwd(), '.github/workflows/ci.yml'), 'utf8'),
+    ) as WorkflowDoc;
+    expect(ci.env?.NODE_USE_ENV_PROXY).toBeUndefined();
+
+    const macUnitSteps = ci.jobs['macos-unit-tests']!.steps;
+    expect(macUnitSteps.find((s) => s.name === 'Install tmux')?.env?.NODE_USE_ENV_PROXY).toBe('1');
+    for (const step of macUnitSteps) {
+      if ((step.run ?? '').includes('test:unit')) {
+        expect(step.env?.NODE_USE_ENV_PROXY).toBeUndefined();
+      }
+    }
+
+    const rdCompSteps = ci.jobs['macos-remote-desktop-components']!.steps;
+    expect(
+      rdCompSteps.find((s) => s.name === 'Install the pinned Chromium LLVM Intel host toolchain')?.env
+        ?.NODE_USE_ENV_PROXY,
+    ).toBe('1');
+
+    const rdUnitSteps = ci.jobs['macos-remote-desktop-tests']!.steps;
+    for (const step of rdUnitSteps) {
+      if ((step.run ?? '').includes('test:unit')) {
+        expect(step.env?.NODE_USE_ENV_PROXY).toBeUndefined();
+      }
+    }
+
+    const edgeSteps = ci.jobs['controlled-node-executables']!.steps;
+    for (const name of [
+      'Build controlled-node executable',
+      'Install the pinned Chromium LLVM Intel host toolchain',
+      'Build, verify and smoke-test POSIX daemon-runtime bundle',
+    ]) {
+      const step = edgeSteps.find((s) => s.name === name);
+      expect(step?.env?.NODE_USE_ENV_PROXY, `ci.yml controlled-node-executables step "${name}"`).toBe('1');
+    }
   });
 });

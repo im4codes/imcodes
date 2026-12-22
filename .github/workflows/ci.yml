@@ -208,6 +208,8 @@ jobs:
           key: macos-bundled-tmux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-macos-bundled-tmux.mjs') }}-v1
       - name: Install tmux
         timeout-minutes: 15
+        env:
+          NODE_USE_ENV_PROXY: '1'
         run: |
           if command -v tmux >/dev/null 2>&1; then
             tmux -V
@@ -282,6 +284,8 @@ jobs:
           key: imcodes-chromium-llvm-host-${{ hashFiles('native/macos-remote-desktop/llvm-host-toolchain-x64.lock.json') }}-v1
       - name: Install the pinned Chromium LLVM Intel host toolchain
         if: runner.arch == 'X64'
+        env:
+          NODE_USE_ENV_PROXY: '1'
         run: >-
           node scripts/install-chromium-llvm-host-toolchain.mjs
           --dest "$RUNNER_TEMP/chromium-llvm-host"
@@ -1616,6 +1620,8 @@ jobs:
           echo "IMCODES_MACOS_LEGACY_OCU_BINARY=$LEGACY_BIN" >> "$GITHUB_ENV"
           echo "IMCODES_REQUIRE_MACOS_LEGACY_OCU=1" >> "$GITHUB_ENV"
       - name: Build controlled-node executable
+        env:
+          NODE_USE_ENV_PROXY: '1'
         run: npm run build:node-exe
       - name: Prove the signed macOS executable still runs
         if: runner.os == 'macOS'
@@ -1700,6 +1706,8 @@ jobs:
           key: imcodes-chromium-llvm-host-${{ hashFiles('native/macos-remote-desktop/llvm-host-toolchain-x64.lock.json') }}-v1
       - name: Install the pinned Chromium LLVM Intel host toolchain
         if: runner.os == 'macOS' && runner.arch == 'X64'
+        env:
+          NODE_USE_ENV_PROXY: '1'
         run: >-
           node scripts/install-chromium-llvm-host-toolchain.mjs
           --dest "$RUNNER_TEMP/chromium-llvm-host"
@@ -1957,6 +1965,8 @@ jobs:
       - name: Build, verify and smoke-test POSIX daemon-runtime bundle
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          NODE_USE_ENV_PROXY: '1'
         run: |
           set -euo pipefail
           npm run build
