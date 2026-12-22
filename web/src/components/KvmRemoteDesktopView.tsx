@@ -69,6 +69,7 @@ import {
 import { getPcAppBridge } from '../native-platform.js';
 import { FloatingPanel } from './FloatingPanel.js';
 import { RemoteDesktopVirtualMouseBar, type VirtualMouseBarButton } from './RemoteDesktopVirtualMouseBar.js';
+import { RemoteDesktopMacSpaceSwitcher } from './RemoteDesktopMacSpaceSwitcher.js';
 import {
   MobileComputerKeyboard,
   modifierFlagsForKeys,
@@ -81,9 +82,11 @@ import {
   mapRemoteDesktopKeyboardEvent,
   readControllerPlatform,
   remoteDesktopCommandBridge,
+  remoteDesktopMacosSpaceSwitchChord,
   remoteDesktopModifierKind,
   translateRemoteDesktopShortcut,
   type RemoteDesktopChordKey,
+  type RemoteDesktopMacosSpaceDirection,
   type RemoteDesktopTargetPlatform,
 } from '../remote-desktop-keyboard.js';
 
@@ -1550,6 +1553,18 @@ export function KvmRemoteDesktopView({
               onLostPointerCapture={(e) => handleTouchRingUp(e, true)}
             />
           </>
+        )}
+
+        {effectiveTargetPlatform === KVM_TARGET_OS.MACOS && snapshot.firstFramePresented && inputEnabled && !mobileTextOpen && (
+          <RemoteDesktopMacSpaceSwitcher
+            inputEnabled={inputEnabled}
+            elevated={mobileInputMode === 'mouse'}
+            onSwitchSpace={(direction: RemoteDesktopMacosSpaceDirection) => {
+              const client = clientRef.current;
+              if (!client || !inputEnabled) return;
+              client.tapChords([remoteDesktopMacosSpaceSwitchChord(direction)]);
+            }}
+          />
         )}
 
         <button

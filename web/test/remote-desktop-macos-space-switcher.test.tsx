@@ -1,0 +1,199 @@
+/** @vitest-environment jsdom */
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { act, cleanup, fireEvent, render } from '@testing-library/preact';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { REMOTE_DESKTOP_MACOS_SPACE_DIRECTION } from '../src/remote-desktop-keyboard.js';
+import {
+  isPointOverRemoteDesktopOverlay,
+  REMOTE_DESKTOP_POINTER_OVERLAY_CLASS,
+} from '../src/remote-desktop-pointer-overlay.js';
+import { RemoteDesktopMacSpaceSwitcher } from '../src/components/RemoteDesktopMacSpaceSwitcher.js';
+import { MOBILE_KEY_TAP_FLASH_MS } from '../src/components/key-tap-flash.js';
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({ t: (key: string) => key }),
+}));
+
+const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const LOCALES = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'] as const;
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe('RemoteDesktopMacSpaceSwitcher', () => {
+  it('renders overlay-guarded pill buttons, dispatches prev/next directions, and flashes .is-key-pressed', () => {
+    vi.useFakeTimers();
+    const onSwitchSpace = vi.fn();
+    const { getByTestId, rerender } = render(
+      <RemoteDesktopMacSpaceSwitcher
+        inputEnabled={true}
+        onSwitchSpace={onSwitchSpace}
+      />,
+    );
+
+    const group = getByTestId('remote-desktop-macos-space-switcher');
+    expect(group.getAttribute('role')).toBe('group');
+    expect(group.getAttribute('aria-label')).toBe('remote_desktop.macos_space_switcher_label');
+    expect(group.classList.contains('remote-desktop-macos-space-switcher')).toBe(true);
+    expect(group.classList.contains(REMOTE_DESKTOP_POINTER_OVERLAY_CLASS)).toBe(true);
+    expect(group.classList.contains('is-elevated')).toBe(false);
+
+    const prevBtn = group.querySelector('[data-space-direction="prev"]') as HTMLButtonElement;
+    const nextBtn = group.querySelector('[data-space-direction="next"]') as HTMLButtonElement;
+    expect(prevBtn.type).toBe('button');
+    expect(nextBtn.type).toBe('button');
+    expect(prevBtn.getAttribute('aria-label')).toBe('remote_desktop.macos_space_prev');
+    expect(prevBtn.getAttribute('title')).toBe('remote_desktop.macos_space_prev');
+    expect(nextBtn.getAttribute('aria-label')).toBe('remote_desktop.macos_space_next');
+    expect(nextBtn.getAttribute('title')).toBe('remote_desktop.macos_space_next');
+    expect(prevBtn.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
+    expect(nextBtn.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
+    expect(group.querySelector('.remote-desktop-macos-space-divider')?.getAttribute('aria-hidden')).toBe('true');
+
+    // Window-level pointer hit-testing recognizes the capsule and its buttons as overlay UI.
+    expect(isPointOverRemoteDesktopOverlay(10, 10, () => group)).toBe(true);
+    expect(isPointOverRemoteDesktopOverlay(10, 10, () => prevBtn)).toBe(true);
+    expect(isPointOverRemoteDesktopOverlay(10, 10, () => nextBtn)).toBe(true);
+
+    // Press flash uses .is-key-pressed and clears automatically after MOBILE_KEY_TAP_FLASH_MS.
+    fireEvent.pointerDown(prevBtn);
+    expect(prevBtn.classList.contains('is-key-pressed')).toBe(true);
+    fireEvent.click(prevBtn);
+    expect(onSwitchSpace).toHaveBeenLastCalledWith(REMOTE_DESKTOP_MACOS_SPACE_DIRECTION.PREV);
+
+    act(() => {
+      vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS + 10);
+    });
+    expect(prevBtn.classList.contains('is-key-pressed')).toBe(false);
+
+    // Elevated state toggles cleanly for virtual-mouse mode.
+    rerender(
+      <RemoteDesktopMacSpaceSwitcher
+        inputEnabled={true}
+        elevated={true}
+        onSwitchSpace={onSwitchSpace}
+      />,
+    );
+    expect(group.classList.contains('is-elevated')).toBe(true);
+
+    fireEvent.pointerDown(nextBtn);
+    expect(nextBtn.classList.contains('is-key-pressed')).toBe(true);
+    fireEvent.click(nextBtn);
+    expect(onSwitchSpace).toHaveBeenLastCalledWith(REMOTE_DESKTOP_MACOS_SPACE_DIRECTION.NEXT);
+    expect(onSwitchSpace).toHaveBeenCalledTimes(2);
+
+    // Disabling input clears active flash and ignores clicks.
+    rerender(
+      <RemoteDesktopMacSpaceSwitcher
+        inputEnabled={false}
+        onSwitchSpace={onSwitchSpace}
+      />,
+    );
+    expect(prevBtn.disabled).toBe(true);
+    expect(nextBtn.disabled).toBe(true);
+    expect(nextBtn.classList.contains('is-key-pressed')).toBe(false);
+    fireEvent.click(prevBtn);
+    fireEvent.click(nextBtn);
+    expect(onSwitchSpace).toHaveBeenCalledTimes(2);
+  });
+
+  it('isolates pointer, mouse, wheel, keyboard, and context-menu events and prevents mousedown focus steal', () => {
+    const onSwitchSpace = vi.fn();
+    const stagePointer = vi.fn();
+    const stageMouse = vi.fn();
+    const stageWheel = vi.fn();
+    const stageKey = vi.fn();
+    const stageContext = vi.fn();
+    const stageClick = vi.fn();
+
+    const { getByTestId } = render(
+      <div
+        onPointerDown={stagePointer}
+        onPointerMove={stagePointer}
+        onPointerUp={stagePointer}
+        onPointerCancel={stagePointer}
+        onMouseDown={stageMouse}
+        onMouseMove={stageMouse}
+        onMouseUp={stageMouse}
+        onWheel={stageWheel}
+        onKeyDown={stageKey}
+        onKeyUp={stageKey}
+        onContextMenu={stageContext}
+        onClick={stageClick}
+      >
+        <RemoteDesktopMacSpaceSwitcher
+          inputEnabled={true}
+          onSwitchSpace={onSwitchSpace}
+        />
+      </div>,
+    );
+
+    const group = getByTestId('remote-desktop-macos-space-switcher');
+    const prevBtn = group.querySelector('[data-space-direction="prev"]') as HTMLButtonElement;
+
+    for (const target of [group, prevBtn]) {
+      const mousedown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      target.dispatchEvent(mousedown);
+      expect(mousedown.defaultPrevented).toBe(true);
+
+      const contextMenu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      target.dispatchEvent(contextMenu);
+      expect(contextMenu.defaultPrevented).toBe(true);
+
+      fireEvent.pointerDown(target);
+      fireEvent.pointerMove(target);
+      fireEvent.pointerUp(target);
+      fireEvent.pointerCancel(target);
+      fireEvent.mouseMove(target);
+      fireEvent.mouseUp(target);
+      fireEvent.wheel(target);
+      const enterEvent = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      target.dispatchEvent(enterEvent);
+      expect(enterEvent.defaultPrevented).toBe(false);
+      fireEvent.keyUp(target, { key: 'Enter' });
+    }
+
+    fireEvent.click(prevBtn);
+    expect(onSwitchSpace).toHaveBeenCalledTimes(1);
+    expect(stagePointer).not.toHaveBeenCalled();
+    expect(stageMouse).not.toHaveBeenCalled();
+    expect(stageWheel).not.toHaveBeenCalled();
+    expect(stageKey).not.toHaveBeenCalled();
+    expect(stageContext).not.toHaveBeenCalled();
+    expect(stageClick).not.toHaveBeenCalled();
+  });
+
+  it('keeps dark/light glass CSS contracts, non-overlapping virtual-mouse clearance, and 7-locale i18n keys', () => {
+    const darkCss = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const lightCss = readFileSync(resolve(WEB_ROOT, 'src/styles-light.css'), 'utf8');
+
+    expect(darkCss).toMatch(/\.remote-desktop-macos-space-switcher\s*\{[^}]*backdrop-filter:\s*blur\(14px\)/);
+    expect(darkCss).toMatch(/\.remote-desktop-macos-space-switcher\.is-elevated\s*\{[^}]*bottom:\s*(\d+)px/);
+    const elevatedBottom = Number(
+      darkCss.match(/\.remote-desktop-macos-space-switcher\.is-elevated\s*\{[^}]*bottom:\s*(\d+)px/)![1],
+    );
+    // .remote-desktop-virtual-mouse top = 12 (bottom) + 48 + 58 (rows) + 8 (gap) + 16 (pad) + 2 (border) = 144px
+    expect(elevatedBottom).toBeGreaterThanOrEqual(152);
+    expect(darkCss).toContain('.remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled)');
+    expect(darkCss).toMatch(/@media \(pointer: coarse\)\s*\{[\s\S]*\.remote-desktop-macos-space-switcher\s*\{/);
+    expect(darkCss).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*\.remote-desktop-macos-space-switcher/);
+    expect(darkCss).toContain(':is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-macos-space-switcher');
+    expect(darkCss).toContain('html[data-native-platform="ios"] .remote-desktop-macos-space-switcher');
+
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-macos-space-switcher');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled)');
+
+    for (const locale of LOCALES) {
+      const json = JSON.parse(readFileSync(resolve(WEB_ROOT, `src/i18n/locales/${locale}.json`), 'utf8')) as {
+        remote_desktop?: Record<string, string>;
+      };
+      for (const key of ['macos_space_switcher_label', 'macos_space_prev', 'macos_space_next'] as const) {
+        expect(json.remote_desktop?.[key], `${locale} missing remote_desktop.${key}`).toBeTruthy();
+      }
+    }
+  });
+});

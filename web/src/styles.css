@@ -23186,6 +23186,123 @@ button.quick-agent-delegation-preset.active {
   cursor: grabbing;
 }
 
+/* macOS Space (fullscreen desktop) floating left/right quick switcher.
+   Sits compactly at bottom-center with low resting opacity so it never
+   obstructs the remote desktop. Elevated height clears .remote-desktop-virtual-mouse
+   top (12 + 48 + 58 + 8 + 16 + 2 = 144px) with 8px gap. */
+.remote-desktop-macos-space-switcher {
+  position: absolute;
+  z-index: 8;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 3px 4px;
+  border-radius: 999px;
+  color: #cdeeff;
+  background: linear-gradient(180deg, rgb(10 22 36 / 54%), rgb(4 12 22 / 68%));
+  backdrop-filter: blur(14px) saturate(165%);
+  -webkit-backdrop-filter: blur(14px) saturate(165%);
+  border: 1px solid rgb(105 220 255 / 26%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 14%),
+    0 6px 20px rgb(0 0 0 / 34%),
+    0 0 14px rgb(56 189 248 / 10%);
+  opacity: 0.56;
+  transition:
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.remote-desktop-macos-space-switcher.is-elevated {
+  bottom: 152px;
+}
+
+.remote-desktop-macos-space-switcher:hover,
+.remote-desktop-macos-space-switcher:focus-within,
+.remote-desktop-macos-space-switcher:active {
+  opacity: 0.96;
+  border-color: rgb(115 228 255 / 62%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 22%),
+    0 8px 24px rgb(0 0 0 / 44%),
+    0 0 18px rgb(56 189 248 / 24%);
+}
+
+.remote-desktop-macos-space-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #cdeeff;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    background 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.remote-desktop-macos-space-btn:hover:not(:disabled) {
+  background: rgb(86 208 255 / 18%);
+  color: #f0fbff;
+}
+
+.remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled) {
+  background: rgb(118 220 255 / 32%);
+  color: #ffffff;
+  transform: scale(0.94);
+}
+
+.remote-desktop-macos-space-btn:focus-visible {
+  outline: 1.5px solid rgb(118 220 255 / 80%);
+  outline-offset: -1px;
+}
+
+.remote-desktop-macos-space-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.remote-desktop-macos-space-divider {
+  width: 1px;
+  height: 12px;
+  background: linear-gradient(180deg, transparent, rgb(105 220 255 / 44%), transparent);
+  pointer-events: none;
+  flex-shrink: 0;
+}
+
+@media (pointer: coarse) {
+  .remote-desktop-macos-space-switcher {
+    height: 36px;
+    padding: 3px 5px;
+    opacity: 0.72;
+  }
+
+  .remote-desktop-macos-space-btn {
+    width: 44px;
+    height: 28px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-desktop-macos-space-switcher,
+  .remote-desktop-macos-space-btn,
+  .remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled) {
+    transform: none;
+    transition: none;
+  }
+}
+
 /* Touch mode's draggable cursor: a fingertip-sized ring sitting exactly
    where the remote cursor is. Idle (not touched) it stays transparent so it
    never hides the content underneath; while actually pressed it fills a
@@ -32981,6 +33098,7 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
 :is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu-language,
 :is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-file-drawer.is-mobile,
 :is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-mobile-queue-sheet,
+:is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-macos-space-switcher,
 html[data-native-platform="ios"] .queue-append-success-toast,
 html[data-native-platform="ios"] .session-file-drop-overlay,
 html[data-native-platform="ios"] .agent-todos,
@@ -33031,7 +33149,8 @@ html[data-native-platform="ios"] .cloud-docs-context-menu,
 html[data-native-platform="ios"] .layout .mobile-server-menu,
 html[data-native-platform="ios"] .layout .mobile-server-menu-language,
 html[data-native-platform="ios"] .remote-desktop-file-drawer.is-mobile,
-html[data-native-platform="ios"] .remote-desktop-mobile-queue-sheet {
+html[data-native-platform="ios"] .remote-desktop-mobile-queue-sheet,
+html[data-native-platform="ios"] .remote-desktop-macos-space-switcher {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }

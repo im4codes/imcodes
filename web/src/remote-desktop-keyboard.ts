@@ -1059,6 +1059,36 @@ export function resolveRemoteDesktopTargetPlatform(
   return null;
 }
 
+export const REMOTE_DESKTOP_MACOS_SPACE_DIRECTION = {
+  PREV: 'prev',
+  NEXT: 'next',
+} as const;
+
+export type RemoteDesktopMacosSpaceDirection =
+  (typeof REMOTE_DESKTOP_MACOS_SPACE_DIRECTION)[keyof typeof REMOTE_DESKTOP_MACOS_SPACE_DIRECTION];
+
+const MACOS_SPACE_PREV_CHORD: readonly RemoteDesktopChordKey[] = Object.freeze([
+  Object.freeze({ code: 'ControlLeft', key: 'Control' }),
+  Object.freeze({ code: 'ArrowLeft', key: 'ArrowLeft' }),
+]);
+
+const MACOS_SPACE_NEXT_CHORD: readonly RemoteDesktopChordKey[] = Object.freeze([
+  Object.freeze({ code: 'ControlLeft', key: 'Control' }),
+  Object.freeze({ code: 'ArrowRight', key: 'ArrowRight' }),
+]);
+
+/**
+ * Returns the native macOS Space-switch chord (`Control+ArrowLeft` / `Control+ArrowRight`)
+ * bound to `com.apple.symbolichotkeys` IDs 79 and 81.
+ */
+export function remoteDesktopMacosSpaceSwitchChord(
+  direction: RemoteDesktopMacosSpaceDirection,
+): readonly RemoteDesktopChordKey[] {
+  return direction === REMOTE_DESKTOP_MACOS_SPACE_DIRECTION.PREV
+    ? MACOS_SPACE_PREV_CHORD
+    : MACOS_SPACE_NEXT_CHORD;
+}
+
 export const COMPACT_MOBILE_KEYBOARD_CONTAINER_HEIGHT_PX = 240;
 
 /**
