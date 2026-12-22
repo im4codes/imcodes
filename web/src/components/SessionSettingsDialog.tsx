@@ -15,7 +15,9 @@ import {
 } from '../api.js';
 import {
   applyCompletedQuickSwitchToPools,
+  findInFlightQuickSwitch,
   getExecutionPoolQuickSwitchSnapshot,
+  markInFlightQuickSwitchesPreCommitted,
   projectInFlightQuickSwitchesOntoPools,
   startExecutionPoolQuickSwitch,
   useExecutionPoolQuickSwitchState,
@@ -764,7 +766,14 @@ function SupervisionExecutionPoolsEditor({
             const activeConfig = isChecked
               ? (configuredByCapability.get(candidate.config.capabilityId) ?? candidate.config)
               : candidate.config;
-            const inFlight = inFlightQuickSwitches?.[activeConfig.capabilityId] ?? null;
+            const inFlight = inFlightQuickSwitches
+              ? findInFlightQuickSwitch(inFlightQuickSwitches, {
+                  pool,
+                  capabilityId: activeConfig.capabilityId,
+                  isChecked,
+                  sessionNames: candidate.sessionNames,
+                })
+              : null;
             const cardSwitching = Boolean(inFlight);
             const checkboxId = makeCheckboxId(pool, candidate.config.capabilityId);
             return (
@@ -805,7 +814,13 @@ function SupervisionExecutionPoolsEditor({
             );
           })}
           {configuredOnly.map((config) => {
-            const inFlight = inFlightQuickSwitches?.[config.capabilityId] ?? null;
+            const inFlight = inFlightQuickSwitches
+              ? findInFlightQuickSwitch(inFlightQuickSwitches, {
+                  pool,
+                  capabilityId: config.capabilityId,
+                  isChecked: true,
+                })
+              : null;
             const cardSwitching = Boolean(inFlight);
             const checkboxId = makeCheckboxId(pool, `configured-${config.capabilityId}`);
             return (
@@ -1444,16 +1459,22 @@ export function SessionSettingsDialog({
 
   const [editedExecutionPools, setEditedExecutionPools] = useState<{
     scopeKey: string;
+    targetScope: SupervisorDefaultsWritableScope;
     pools: SupervisionExecutionPoolsConfig;
+    version: number;
   } | null>(null);
   const [editedDeviceOverride, setEditedDeviceOverride] = useState<{
     scopeKey: string;
     enabled: boolean;
+    version: number;
   } | null>(null);
   const [editedAccountScope, setEditedAccountScope] = useState<{
     scopeKey: string;
     enabled: boolean;
+    version: number;
   } | null>(null);
+  const editVersionRef = useRef(0);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
   const [downgradeNotice, setDowngradeNotice] = useState('');
   const [copyGlobalNotice, setCopyGlobalNotice] = useState('');
   const [batchSwitchAppliedScope, setBatchSwitchAppliedScope] = useState('');
@@ -1474,6 +1495,21 @@ export function SessionSettingsDialog({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (nonDeveloperMode && surface === 'supervision') return;
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (poolSessionDialogOpen) return;
+      const overlays = document.querySelectorAll('.dialog-overlay');
+      if (overlays.length > 0 && overlays[overlays.length - 1] !== overlayRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [nonDeveloperMode, onClose, poolSessionDialogOpen, surface]);
 
   useEffect(() => {
     setEditedExecutionPools((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
@@ -1499,6 +1535,9 @@ export function SessionSettingsDialog({
   const explicitAccountScope = canEditAccountDefaults
     && editedAccountScope?.scopeKey === defaultsScopeKey
     && editedAccountScope.enabled;
+  const activeTargetScope: SupervisorDefaultsWritableScope = explicitAccountScope
+    ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+    : SUPERVISION_DEFAULTS_SCOPE.DEVICE;
   const accountDefaultsReadOnly = !activeDeviceOverrideEnabled && !canEditAccountDefaults;
 
   const authoritativeScopeDefaults = useMemo<SupervisionRuntimeDraft | null>(() => {
@@ -1521,7 +1560,12 @@ export function SessionSettingsDialog({
   const updateExecutionPoolsFromUser = (executionPools: SupervisionExecutionPoolsConfig): void => {
     if (!canControlAutomaticSupervision || accountDefaultsReadOnly || batchSwitching) return;
     setCopyGlobalNotice('');
-    setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: executionPools });
+    setEditedExecutionPools({
+      scopeKey: defaultsScopeKey,
+      targetScope: activeTargetScope,
+      pools: executionPools,
+      version: ++editVersionRef.current,
+    });
   };
 
   const supervisionAuditBlockingSeverities = resolveSupervisionAuditBlockingSeverities(supervision);
@@ -1567,7 +1611,7 @@ export function SessionSettingsDialog({
   const handleToggleDeviceOverride = (nextEnabled: boolean): void => {
     if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || saving || batchSwitching) return;
     setCopyGlobalNotice('');
-    setEditedDeviceOverride({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
+    setEditedDeviceOverride({ scopeKey: defaultsScopeKey, enabled: nextEnabled, version: ++editVersionRef.current });
     setEditedAccountScope(null);
     if (nextEnabled) {
       if (nextEnabled === serverDeviceOverrideEnabled) {
@@ -1575,7 +1619,12 @@ export function SessionSettingsDialog({
       } else {
         const nextPools = supervisorDefaultsPref.deviceDefaults?.executionPools
           ?? supervisorDefaultsExecutionPools;
-        setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: nextPools });
+        setEditedExecutionPools({
+          scopeKey: defaultsScopeKey,
+          targetScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+          pools: nextPools,
+          version: ++editVersionRef.current,
+        });
       }
     } else {
       setEditedExecutionPools(null);
@@ -1585,7 +1634,7 @@ export function SessionSettingsDialog({
   const handleToggleExplicitAccountScope = (nextEnabled: boolean): void => {
     if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || !canEditAccountDefaults || saving || batchSwitching) return;
     setCopyGlobalNotice('');
-    setEditedAccountScope({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
+    setEditedAccountScope({ scopeKey: defaultsScopeKey, enabled: nextEnabled, version: ++editVersionRef.current });
     setEditedExecutionPools(null);
   };
 
@@ -1756,8 +1805,10 @@ export function SessionSettingsDialog({
         : t('session.supervision.accountUpdateDowngradedSharedHost')
   );
 
-  // React to background single-card quick-switch completions belonging to the active scope
-  // using a silent reload so the panel never flashes or discards unrelated unsaved edits.
+  // React to EVERY unprocessed background single-card quick-switch completion in the active
+  // scope (even when multiple complete within the same render tick). Merge each completed
+  // checked card only into a draft matching its actual written scope, and trigger one silent
+  // reload if ANY event in the batch succeeded or saved a draft.
   useEffect(() => {
     if (lastHandledCompletedRef.current.scopeKey !== defaultsScopeKey) {
       lastHandledCompletedRef.current = {
@@ -1769,41 +1820,60 @@ export function SessionSettingsDialog({
     if (quickSwitchState.completedVersion <= lastHandledCompletedRef.current.version) {
       return;
     }
+    const prevHandledVersion = lastHandledCompletedRef.current.version;
     lastHandledCompletedRef.current = {
       scopeKey: defaultsScopeKey,
       version: quickSwitchState.completedVersion,
     };
-    const completed = quickSwitchState.lastCompleted;
-    if (!completed) return;
+    const pendingEvents = quickSwitchState.completedEvents
+      .filter((event) => event.version > prevHandledVersion)
+      .sort((a, b) => a.version - b.version);
+    if (pendingEvents.length === 0) return;
+
     const submittedScopeKey = defaultsScopeKey;
-    if (completed.accountUpdateFailureReason) {
+    const downgradeEvent = [...pendingEvents].reverse().find((event) => Boolean(event.accountUpdateFailureReason));
+    if (downgradeEvent?.accountUpdateFailureReason) {
       setDowngradeNotice(formatAccountDowngradeNotice({
-        accountUpdateFailureReason: completed.accountUpdateFailureReason,
+        accountUpdateFailureReason: downgradeEvent.accountUpdateFailureReason,
       }));
     }
-    if (!completed.ok && !completed.draftSaved) return;
-    if (completed.ok && completed.isChecked) {
+
+    const successfulChecked = pendingEvents.filter((event) => event.ok && event.isChecked);
+    if (successfulChecked.length > 0) {
       setEditedExecutionPools((current) => {
         if (!current || current.scopeKey !== submittedScopeKey) return current;
-        return {
-          scopeKey: submittedScopeKey,
-          pools: applyCompletedQuickSwitchToPools(current.pools, completed),
-        };
+        let nextPools = current.pools;
+        let modified = false;
+        for (const event of successfulChecked) {
+          if (event.scope !== current.targetScope) continue;
+          const updated = applyCompletedQuickSwitchToPools(nextPools, event);
+          if (updated !== nextPools) {
+            nextPools = updated;
+            modified = true;
+          }
+        }
+        return modified ? { ...current, pools: nextPools } : current;
       });
     }
+
+    const needsSilentReload = pendingEvents.some((event) => event.ok || event.draftSaved);
+    if (!needsSilentReload) return;
+
     void supervisorDefaultsPref.reload({ silent: true })
       .then((reloaded) => {
         if (!mountedRef.current || defaultsScopeKeyRef.current !== submittedScopeKey) return;
-        if (!completed.ok || !completed.isChecked || !reloaded?.executionPools) return;
+        if (successfulChecked.length === 0 || !reloaded?.executionPools) return;
         const reloadedCanonical = JSON.stringify(normalizeSupervisionExecutionPools(reloaded.executionPools));
         setEditedExecutionPools((current) => {
           if (!current || current.scopeKey !== submittedScopeKey) return current;
+          // Clear only when the draft matches the authoritative config for that exact targetScope.
+          if (!successfulChecked.some((event) => event.scope === current.targetScope)) return current;
           const draftCanonical = JSON.stringify(normalizeSupervisionExecutionPools(current.pools));
           return draftCanonical === reloadedCanonical ? null : current;
         });
       })
       .catch(() => undefined);
-  }, [defaultsScopeKey, quickSwitchState.completedVersion, quickSwitchState.lastCompleted]);
+  }, [defaultsScopeKey, quickSwitchState.completedEvents, quickSwitchState.completedVersion]);
 
   const handleCopyDeviceToAccount = async (): Promise<void> => {
     if (!canEditAccountDefaults || globalDefaultsSaveBlocked || batchSwitching || !supervisorDefaultsLoadedOk || !copyDeviceDefaultsSource || !copyDeviceDefaultsValid) {
@@ -1885,11 +1955,8 @@ export function SessionSettingsDialog({
         serverId,
         sessionName,
         pool,
-        capabilityId: config.capabilityId,
-        agentType: config.agentType,
-        fromModel: config.model,
+        config,
         toModel,
-        ...(config.ccPresetId ? { ccPresetId: config.ccPresetId } : {}),
         isChecked: false,
         sessionNames: targetSessions,
         scope: requestedScope,
@@ -1925,17 +1992,24 @@ export function SessionSettingsDialog({
     const capturedActiveDeviceOverride = activeDeviceOverrideEnabled;
     const capturedDraftDefaults = draftSupervisorDefaults;
     const capturedCanEditAccount = canEditAccountDefaults;
+    const capturedPoolsVersion = editedExecutionPools?.scopeKey === submittedScopeKey
+      ? editedExecutionPools.version
+      : null;
+    const capturedDeviceOverrideVersion = editedDeviceOverride?.scopeKey === submittedScopeKey
+      ? editedDeviceOverride.version
+      : null;
+    const capturedAccountScopeVersion = editedAccountScope?.scopeKey === submittedScopeKey
+      ? editedAccountScope.version
+      : null;
 
     const started = startExecutionPoolQuickSwitch({
       serverId,
       sessionName,
       pool,
-      capabilityId: config.capabilityId,
-      agentType: config.agentType,
-      fromModel: config.model,
+      config,
       toModel,
-      ...(config.ccPresetId ? { ccPresetId: config.ccPresetId } : {}),
       isChecked: true,
+      ...(context.sessionNames ? { sessionNames: context.sessionNames } : {}),
       scope: requestedScope,
       ...(shouldSaveDraft ? {
         saveDraft: async () => {
@@ -1945,44 +2019,73 @@ export function SessionSettingsDialog({
           const targetScope: SupervisorDefaultsWritableScope = capturedDisableWithoutEdit
             ? (capturedCanEditAccount ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE)
             : (capturedExplicitAccount ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE);
+          // Exclude THIS card so its source model/capabilityId remain in DB for the subsequent POST.
+          const projectedResult = capturedDraftDefaults?.executionPools
+            ? projectInFlightQuickSwitchesOntoPools(
+                capturedDraftDefaults.executionPools,
+                liveInFlight,
+                targetScope,
+                { excludeCapabilityId: config.capabilityId },
+              )
+            : { nextPools: capturedDraftDefaults?.executionPools, projectedCapabilityIds: [] as string[] };
           const projectedDraftDefaults = capturedDraftDefaults
             ? {
                 ...capturedDraftDefaults,
-                ...(capturedDraftDefaults.executionPools
-                  ? {
-                      executionPools: projectInFlightQuickSwitchesOntoPools(
-                        capturedDraftDefaults.executionPools,
-                        liveInFlight,
-                        targetScope,
-                      ),
-                    }
-                  : {}),
+                ...(projectedResult.nextPools ? { executionPools: projectedResult.nextPools } : {}),
               }
             : null;
-          if (capturedDisableWithoutEdit) {
-            savedDefaultsState = await supervisorDefaultsPref.saveState(null, {
-              deviceOverrideEnabled: false,
-              ...(capturedCanEditAccount ? { scope: 'account' } : {}),
-            });
-            effectiveScope = targetScope;
-          } else if (capturedExplicitAccount) {
-            savedDefaultsState = await supervisorDefaultsPref.saveState(projectedDraftDefaults!, {
-              scope: 'account',
-              ...(capturedDeviceOverrideChanged && !capturedActiveDeviceOverride ? { deviceOverrideEnabled: false } : {}),
-            });
-          } else {
-            savedDefaultsState = await supervisorDefaultsPref.saveState(projectedDraftDefaults!, {
-              deviceOverrideEnabled: true,
-              scope: 'device',
-            });
+          const undoPreCommit = markInFlightQuickSwitchesPreCommitted(
+            submittedScopeKey,
+            projectedResult.projectedCapabilityIds,
+          );
+          try {
+            if (capturedDisableWithoutEdit) {
+              savedDefaultsState = await supervisorDefaultsPref.saveState(null, {
+                deviceOverrideEnabled: false,
+                ...(capturedCanEditAccount ? { scope: 'account' } : {}),
+              });
+              effectiveScope = targetScope;
+            } else if (capturedExplicitAccount) {
+              savedDefaultsState = await supervisorDefaultsPref.saveState(projectedDraftDefaults!, {
+                scope: 'account',
+                ...(capturedDeviceOverrideChanged && !capturedActiveDeviceOverride ? { deviceOverrideEnabled: false } : {}),
+              });
+            } else {
+              savedDefaultsState = await supervisorDefaultsPref.saveState(projectedDraftDefaults!, {
+                deviceOverrideEnabled: true,
+                scope: 'device',
+              });
+            }
+          } catch (err) {
+            undoPreCommit();
+            throw err;
           }
           if (savedDefaultsState?.accountUpdateFailed === true) {
             effectiveScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
           }
+          // Clear ONLY draft slices that have NOT been edited since this saveDraft started.
           if (mountedRef.current && defaultsScopeKeyRef.current === submittedScopeKey) {
-            setEditedExecutionPools((current) => (current?.scopeKey === submittedScopeKey ? null : current));
-            setEditedDeviceOverride((current) => (current?.scopeKey === submittedScopeKey ? null : current));
-            setEditedAccountScope((current) => (current?.scopeKey === submittedScopeKey ? null : current));
+            if (capturedPoolsVersion !== null) {
+              setEditedExecutionPools((current) => (
+                current?.scopeKey === submittedScopeKey && current.version === capturedPoolsVersion
+                  ? null
+                  : current
+              ));
+            }
+            if (capturedDeviceOverrideVersion !== null) {
+              setEditedDeviceOverride((current) => (
+                current?.scopeKey === submittedScopeKey && current.version === capturedDeviceOverrideVersion
+                  ? null
+                  : current
+              ));
+            }
+            if (capturedAccountScopeVersion !== null) {
+              setEditedAccountScope((current) => (
+                current?.scopeKey === submittedScopeKey && current.version === capturedAccountScopeVersion
+                  ? null
+                  : current
+              ));
+            }
           }
           return {
             effectiveScope,
@@ -2023,28 +2126,36 @@ export function SessionSettingsDialog({
             ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
             : SUPERVISION_DEFAULTS_SCOPE.DEVICE;
           const liveInFlight = getExecutionPoolQuickSwitchSnapshot(defaultsScopeKey).inFlightByCapability;
+          const projectedResult = draftSupervisorDefaults.executionPools
+            ? projectInFlightQuickSwitchesOntoPools(
+                draftSupervisorDefaults.executionPools,
+                liveInFlight,
+                saveScope,
+              )
+            : { nextPools: draftSupervisorDefaults.executionPools, projectedCapabilityIds: [] as string[] };
           const defaultsToSave = {
             ...draftSupervisorDefaults,
-            ...(draftSupervisorDefaults.executionPools
-              ? {
-                  executionPools: projectInFlightQuickSwitchesOntoPools(
-                    draftSupervisorDefaults.executionPools,
-                    liveInFlight,
-                    saveScope,
-                  ),
-                }
-              : {}),
+            ...(projectedResult.nextPools ? { executionPools: projectedResult.nextPools } : {}),
           };
-          if (explicitAccountScope) {
-            savedDefaultsState = await supervisorDefaultsPref.saveState(defaultsToSave, {
-              scope: 'account',
-              ...(deviceOverrideChanged && !activeDeviceOverrideEnabled ? { deviceOverrideEnabled: false } : {}),
-            });
-          } else {
-            savedDefaultsState = await supervisorDefaultsPref.saveState(defaultsToSave, {
-              deviceOverrideEnabled: true,
-              scope: 'device',
-            });
+          const undoPreCommit = markInFlightQuickSwitchesPreCommitted(
+            defaultsScopeKey,
+            projectedResult.projectedCapabilityIds,
+          );
+          try {
+            if (explicitAccountScope) {
+              savedDefaultsState = await supervisorDefaultsPref.saveState(defaultsToSave, {
+                scope: 'account',
+                ...(deviceOverrideChanged && !activeDeviceOverrideEnabled ? { deviceOverrideEnabled: false } : {}),
+              });
+            } else {
+              savedDefaultsState = await supervisorDefaultsPref.saveState(defaultsToSave, {
+                deviceOverrideEnabled: true,
+                scope: 'device',
+              });
+            }
+          } catch (err) {
+            undoPreCommit();
+            throw err;
           }
         }
       }
@@ -2358,7 +2469,7 @@ export function SessionSettingsDialog({
   }, [globalDefaultsValid, isSupportedTransport]);
 
   const dialog = (
-    <div class={`dialog-overlay session-settings-overlay${poolSessionDialogOpen ? ' has-child-dialog' : ''}`} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div ref={overlayRef} class={`dialog-overlay session-settings-overlay${poolSessionDialogOpen ? ' has-child-dialog' : ''}`} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="dialog session-settings-dialog">
         <div class="dialog-header session-settings-header">
           <span class="session-settings-title">
