@@ -68,6 +68,9 @@ export function RemoteDesktopMacSpaceSwitcher({
         onPointerMove={stopOverlayEvent}
         onPointerUp={stopOverlayEvent}
         onPointerCancel={stopOverlayEvent}
+        onGotPointerCapture={stopOverlayEvent}
+        onLostPointerCapture={stopOverlayEvent}
+        onTouchEnd={stopOverlayEvent}
         onMouseDown={preventFocusStealAndStop}
         onMouseMove={stopOverlayEvent}
         onMouseUp={stopOverlayEvent}
@@ -114,12 +117,16 @@ export function RemoteDesktopMacSpaceSwitcher({
       onPointerMove={stopOverlayEvent}
       onPointerUp={stopOverlayEvent}
       onPointerCancel={stopOverlayEvent}
+      onGotPointerCapture={stopOverlayEvent}
+      onLostPointerCapture={stopOverlayEvent}
+      onTouchEnd={stopOverlayEvent}
       onMouseDown={preventFocusStealAndStop}
       onMouseMove={stopOverlayEvent}
       onMouseUp={stopOverlayEvent}
       onWheel={stopOverlayEvent}
       onKeyDown={stopOverlayEvent}
       onKeyUp={stopOverlayEvent}
+      onClick={stopOverlayEvent}
       onContextMenu={(event) => {
         event.preventDefault();
         event.stopPropagation();

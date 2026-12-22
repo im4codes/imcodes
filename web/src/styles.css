@@ -23296,10 +23296,12 @@ button.quick-agent-delegation-preset.active {
 
 @media (prefers-reduced-motion: reduce) {
   .remote-desktop-macos-space-switcher,
-  .remote-desktop-macos-space-btn,
+  .remote-desktop-macos-space-btn {
+    transition: none;
+  }
+
   .remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled) {
     transform: none;
-    transition: none;
   }
 }
 

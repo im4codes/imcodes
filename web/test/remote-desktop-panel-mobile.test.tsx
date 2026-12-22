@@ -8976,17 +8976,24 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         tapChords.mockClear();
         pointerMove.mockClear();
         pointerButton.mockClear();
+        releasePointerButtons.mockClear();
         wheel.mockClear();
         key.mockClear();
 
         const prevBtn = switcher.querySelector('[data-space-direction="prev"]') as HTMLButtonElement;
         const nextBtn = switcher.querySelector('[data-space-direction="next"]') as HTMLButtonElement;
-        fireEvent.pointerDown(prevBtn);
-        fireEvent.pointerMove(prevBtn);
-        fireEvent.pointerUp(prevBtn);
+        mousePointer(prevBtn, 'pointerdown', { pointerId: 11, clientX: 200, clientY: 280 });
+        mousePointer(prevBtn, 'pointermove', { pointerId: 11, clientX: 200, clientY: 280 });
+        mousePointer(prevBtn, 'pointerup', { pointerId: 11, clientX: 200, clientY: 280 });
+        mousePointer(prevBtn, 'lostpointercapture', { pointerId: 11, clientX: 200, clientY: 280 });
+        mousePointer(switcher, 'lostpointercapture', { pointerId: 12, clientX: 200, clientY: 280 });
+        prevBtn.dispatchEvent(new Event('touchend', { bubbles: true }));
         fireEvent.wheel(prevBtn);
         fireEvent.keyDown(prevBtn, { key: 'Enter', code: 'Enter' });
+        fireEvent.click(switcher);
+        expect(tapChords).not.toHaveBeenCalled();
         fireEvent.click(prevBtn);
+        expect(tapChords).toHaveBeenCalledTimes(1);
         expect(tapChords).toHaveBeenLastCalledWith([[
           { code: 'ControlLeft', key: 'Control' },
           { code: 'ArrowLeft', key: 'ArrowLeft' },
@@ -8999,6 +9006,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         ]]);
         expect(pointerMove).not.toHaveBeenCalled();
         expect(pointerButton).not.toHaveBeenCalled();
+        expect(releasePointerButtons).not.toHaveBeenCalled();
         expect(wheel).not.toHaveBeenCalled();
         expect(key).not.toHaveBeenCalled();
 

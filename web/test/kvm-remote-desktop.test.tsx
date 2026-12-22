@@ -4120,8 +4120,18 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
 
       const prevBtn = switcher.querySelector('[data-space-direction="prev"]') as HTMLButtonElement;
       const nextBtn = switcher.querySelector('[data-space-direction="next"]') as HTMLButtonElement;
+      const lostCaptureName = 'onlostpointercapture' in prevBtn ? 'lostpointercapture' : 'LostPointerCapture';
+      tapChords.mockClear();
+      sendKey.mockClear();
+      (mockClient.sendMouseButton as ReturnType<typeof vi.fn>).mockClear();
+      (mockClient.sendReleaseAll as ReturnType<typeof vi.fn>).mockClear();
       fireEvent.pointerDown(prevBtn);
+      prevBtn.dispatchEvent(new Event(lostCaptureName, { bubbles: true }));
+      switcher.dispatchEvent(new Event(lostCaptureName, { bubbles: true }));
+      fireEvent.click(switcher);
+      expect(tapChords).not.toHaveBeenCalled();
       fireEvent.click(prevBtn);
+      expect(tapChords).toHaveBeenCalledTimes(1);
       expect(tapChords).toHaveBeenLastCalledWith([[
         { code: 'ControlLeft', key: 'Control' },
         { code: 'ArrowLeft', key: 'ArrowLeft' },
@@ -4132,6 +4142,8 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
         { code: 'ArrowRight', key: 'ArrowRight' },
       ]]);
       expect(sendKey).not.toHaveBeenCalled();
+      expect(mockClient.sendMouseButton).not.toHaveBeenCalled();
+      expect(mockClient.sendReleaseAll).not.toHaveBeenCalled();
 
       // Virtual mouse mode elevates the switcher above RemoteDesktopVirtualMouseBar
       fireEvent.click(rendered.getByRole('button', { name: 'remote_desktop.mouse_mode' }));

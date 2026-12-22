@@ -104,6 +104,9 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
   it('isolates pointer, mouse, wheel, keyboard, and context-menu events and prevents mousedown focus steal', () => {
     const onSwitchSpace = vi.fn();
     const stagePointer = vi.fn();
+    const stageLostCapture = vi.fn();
+    const stageGotCapture = vi.fn();
+    const stageTouchEnd = vi.fn();
     const stageMouse = vi.fn();
     const stageWheel = vi.fn();
     const stageKey = vi.fn();
@@ -116,6 +119,9 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
         onPointerMove={stagePointer}
         onPointerUp={stagePointer}
         onPointerCancel={stagePointer}
+        onGotPointerCapture={stageGotCapture}
+        onLostPointerCapture={stageLostCapture}
+        onTouchEnd={stageTouchEnd}
         onMouseDown={stageMouse}
         onMouseMove={stageMouse}
         onMouseUp={stageMouse}
@@ -148,6 +154,12 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
       fireEvent.pointerMove(target);
       fireEvent.pointerUp(target);
       fireEvent.pointerCancel(target);
+      // Preact binds camelCase event names in jsdom when the IDL prop is absent.
+      const gotCaptureName = 'ongotpointercapture' in target ? 'gotpointercapture' : 'GotPointerCapture';
+      const lostCaptureName = 'onlostpointercapture' in target ? 'lostpointercapture' : 'LostPointerCapture';
+      target.dispatchEvent(new Event(gotCaptureName, { bubbles: true }));
+      target.dispatchEvent(new Event(lostCaptureName, { bubbles: true }));
+      target.dispatchEvent(new Event('touchend', { bubbles: true }));
       fireEvent.mouseMove(target);
       fireEvent.mouseUp(target);
       fireEvent.wheel(target);
@@ -157,9 +169,16 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
       fireEvent.keyUp(target, { key: 'Enter' });
     }
 
+    // Clicking the container gap must neither trigger onSwitchSpace nor bubble to the stage.
+    fireEvent.click(group);
+    expect(onSwitchSpace).not.toHaveBeenCalled();
+
     fireEvent.click(prevBtn);
     expect(onSwitchSpace).toHaveBeenCalledTimes(1);
     expect(stagePointer).not.toHaveBeenCalled();
+    expect(stageGotCapture).not.toHaveBeenCalled();
+    expect(stageLostCapture).not.toHaveBeenCalled();
+    expect(stageTouchEnd).not.toHaveBeenCalled();
     expect(stageMouse).not.toHaveBeenCalled();
     expect(stageWheel).not.toHaveBeenCalled();
     expect(stageKey).not.toHaveBeenCalled();
@@ -180,7 +199,14 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
     expect(elevatedBottom).toBeGreaterThanOrEqual(152);
     expect(darkCss).toContain('.remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled)');
     expect(darkCss).toMatch(/@media \(pointer: coarse\)\s*\{[\s\S]*\.remote-desktop-macos-space-switcher\s*\{/);
-    expect(darkCss).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*\.remote-desktop-macos-space-switcher/);
+    expect(darkCss).toMatch(/@media \(pointer: coarse\)\s*\{[\s\S]*\.remote-desktop-macos-space-switcher\s*\{/);
+    const reducedMotionMatch = darkCss.match(
+      /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.remote-desktop-macos-space-switcher,\s*\.remote-desktop-macos-space-btn\s*\{([^}]*)\}\s*\.remote-desktop-macos-space-btn:is\(:active,\s*\.is-key-pressed\):not\(:disabled\)\s*\{([^}]*)\}\s*\}/,
+    );
+    expect(reducedMotionMatch, 'reduced-motion rule must keep switcher centering transform intact').toBeTruthy();
+    expect(reducedMotionMatch![1]).toContain('transition: none');
+    expect(reducedMotionMatch![1]).not.toContain('transform:');
+    expect(reducedMotionMatch![2]).toContain('transform: none');
     expect(darkCss).toContain(':is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-macos-space-switcher');
     expect(darkCss).toContain('html[data-native-platform="ios"] .remote-desktop-macos-space-switcher');
 
@@ -194,6 +220,64 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
       for (const key of ['macos_space_switcher_label', 'macos_space_prev', 'macos_space_next'] as const) {
         expect(json.remote_desktop?.[key], `${locale} missing remote_desktop.${key}`).toBeTruthy();
       }
+    }
+  });
+
+  it('stays centered and clear of the keyboard trigger at 320px coarse-pointer with prefers-reduced-motion in real Chromium', async () => {
+    const { chromium } = await import('playwright-core');
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const darkCss = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
+      const lightCss = readFileSync(resolve(WEB_ROOT, 'src/styles-light.css'), 'utf8');
+
+      for (const theme of ['dark', 'light'] as const) {
+        for (const reducedMotion of ['no-preference', 'reduce'] as const) {
+          const context = await browser.newContext({
+            viewport: { width: 320, height: 568 },
+            hasTouch: true,
+            isMobile: true,
+            reducedMotion,
+          });
+          const page = await context.newPage();
+          await page.setContent(`<!doctype html>
+            <html data-theme="${theme}">
+              <head><style>${darkCss}\n${lightCss}</style></head>
+              <body style="margin:0">
+                <div class="remote-desktop-stage" style="position:relative;width:320px;height:400px;">
+                  <div class="remote-desktop-macos-space-switcher remote-desktop-pointer-overlay" data-testid="switcher">
+                    <button type="button" class="remote-desktop-macos-space-btn" data-space-direction="prev"></button>
+                    <span class="remote-desktop-macos-space-divider"></span>
+                    <button type="button" class="remote-desktop-macos-space-btn" data-space-direction="next"></button>
+                  </div>
+                  <button type="button" class="remote-desktop-keyboard-trigger" data-testid="kb">⌨</button>
+                </div>
+              </body>
+            </html>`);
+
+          const metrics = await page.evaluate(() => {
+            const stage = document.querySelector('.remote-desktop-stage')!.getBoundingClientRect();
+            const pill = document.querySelector('[data-testid="switcher"]')!.getBoundingClientRect();
+            const kb = document.querySelector('[data-testid="kb"]')!.getBoundingClientRect();
+            return {
+              stageCenter: stage.left + stage.width / 2,
+              pillCenter: (pill.left + pill.right) / 2,
+              pillRight: pill.right,
+              kbLeft: kb.left,
+            };
+          });
+          expect(
+            Math.abs(metrics.pillCenter - metrics.stageCenter),
+            `theme=${theme} reducedMotion=${reducedMotion} pill centering`,
+          ).toBeLessThanOrEqual(1);
+          expect(
+            metrics.pillRight,
+            `theme=${theme} reducedMotion=${reducedMotion} pill must stay left of keyboard trigger`,
+          ).toBeLessThan(metrics.kbLeft);
+          await context.close();
+        }
+      }
+    } finally {
+      await browser.close();
     }
   });
 });
