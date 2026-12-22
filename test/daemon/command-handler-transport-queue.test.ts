@@ -2606,6 +2606,150 @@ describe('handleWebCommand transport queue behavior', () => {
         status: 'accepted',
         [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
       })]);
+
+      // 3. Stale process counterexamples: zero Escape, zero sendKeys text, NO_PENDING.
+      vi.mocked(sendKey).mockClear();
+      vi.mocked(sendKeys).mockClear();
+      getSessionMock.mockReturnValue({
+        name: 'deck_proc_cancel',
+        agentType: 'claude-code',
+        runtimeType: 'process',
+        sessionInstanceId: 'inst-1',
+        runtimeEpoch: 'epoch-1',
+        paneId: '%1',
+      });
+
+      // 3a. Live question superseded by idle -> new user.message -> running.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_superseded',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_superseded', questions: [{ question: 'Old Q?' }] },
+        });
+        listener({ eventId: 'evt_proc_idle_1', type: 'session.state', sessionId: 'deck_proc_cancel', payload: { state: 'idle' } });
+        listener({ eventId: 'evt_proc_u_new', type: 'user.message', sessionId: 'deck_proc_cancel', payload: { text: 'New task' } });
+        listener({ eventId: 'evt_proc_run_1', type: 'session.state', sessionId: 'deck_proc_cancel', payload: { state: 'running' } });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_superseded',
+        eventId: 'evt_proc_superseded',
+        commandId: 'cmd-cancel-proc-superseded',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-superseded')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+
+      // 3b. Historical replay (suppressPush: true) must NOT authorize Escape.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_hist',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_hist', suppressPush: true, questions: [{ question: 'Replayed Q?' }] },
+        });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_hist',
+        eventId: 'evt_proc_hist',
+        commandId: 'cmd-cancel-proc-hist',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-hist')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+
+      // 3c. Async/nonBlocking question on process session must NOT authorize Escape.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_async',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_async', nonBlocking: true, questions: [{ question: 'Async Q?' }] },
+        });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_async',
+        eventId: 'evt_proc_async',
+        commandId: 'cmd-cancel-proc-async',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-async')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+
+      // 3d. Terminal recreated / runtimeEpoch replaced must NOT authorize Escape.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_epoch',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_epoch', questions: [{ question: 'Epoch 1 Q?' }] },
+        });
+      }
+      getSessionMock.mockReturnValue({
+        name: 'deck_proc_cancel',
+        agentType: 'claude-code',
+        runtimeType: 'process',
+        sessionInstanceId: 'inst-1',
+        runtimeEpoch: 'epoch-2',
+        paneId: '%1',
+      });
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_epoch',
+        eventId: 'evt_proc_epoch',
+        commandId: 'cmd-cancel-proc-epoch',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-epoch')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+
+      // 3e. Positive control: live process question reporting idle (without new user.message) stays cancellable via Escape.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_live_idle',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_live_idle', questions: [{ question: 'Still waiting?' }] },
+        });
+        listener({ eventId: 'evt_proc_wait_idle', type: 'session.state', sessionId: 'deck_proc_cancel', payload: { state: 'idle' } });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_live_idle',
+        eventId: 'evt_proc_live_idle',
+        commandId: 'cmd-cancel-proc-live-idle',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).toHaveBeenCalledExactlyOnceWith('deck_proc_cancel', 'Escape');
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-live-idle')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
     });
 
     it('keeps the legacy fire-and-forget behaviour (no ack) for a browser that sends no commandId', async () => {

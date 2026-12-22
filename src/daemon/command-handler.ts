@@ -232,6 +232,7 @@ import {
   type AskCancelOutcome,
 } from '../../shared/ask-answer.js';
 import { isCodexAsyncQuestionId } from '../../shared/codex-user-input.js';
+import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import {
   extractAskQuestionsFromToolCallPayload,
   extractToolResultIdentity,
@@ -825,11 +826,21 @@ const TIMELINE_HISTORY_TRANSIENT_REASONS = new Set<string>([
   TIMELINE_HISTORY_ERROR_REASONS.QUEUE_FULL,
 ]);
 const RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS: readonly number[] = [200, 400];
+function processSessionAuthorityToken(record: SessionRecord): string | undefined {
+  const parts = [record.sessionInstanceId, record.runtimeEpoch, record.paneId]
+    .map((v) => (typeof v === 'string' && v.trim() ? v.trim() : ''));
+  return parts.some(Boolean) ? parts.join('\0') : undefined;
+}
+
 const askAnswerLedger = new AskAnswerLedger();
 if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string; sessionId?: string; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
   timelineEmitter.on((event) => {
     if (typeof event.sessionId !== 'string' || typeof event.type !== 'string') return;
-    if (event.type === 'ask.question') {
+    if (event.type === 'user.message') {
+      // Any new user message supersedes any previously interruptible process prompt
+      // so stale cards can never inject Escape into a newer turn.
+      askAnswerLedger.clearProcessInterruptibleQuestion(event.sessionId);
+    } else if (event.type === 'ask.question') {
       const tid = typeof event.payload?.toolUseId === 'string' && event.payload.toolUseId.trim()
         ? event.payload.toolUseId.trim()
         : undefined;
@@ -848,7 +859,24 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string
           'ask_question',
           { toolUseId: tid, eventId: eid },
         );
-      } else if (ledgerId) askAnswerLedger.recordQuestion(event.sessionId, ledgerId, { toolUseId: tid, eventId: eid });
+      } else if (ledgerId) {
+        askAnswerLedger.recordQuestion(event.sessionId, ledgerId, { toolUseId: tid, eventId: eid });
+        if (event.payload?.[TIMELINE_SUPPRESS_PUSH_FIELD] !== true && event.payload?.mcpAskUser !== true && !getTransportRuntime(event.sessionId)) {
+          const procRecord = getSession(event.sessionId);
+          if (
+            procRecord
+            && procRecord.runtimeType !== 'transport'
+            && !(typeof procRecord.agentType === 'string' && isTransportAgent(procRecord.agentType))
+          ) {
+            askAnswerLedger.recordProcessInterruptibleQuestion(
+              event.sessionId,
+              ledgerId,
+              { toolUseId: tid, eventId: eid },
+              processSessionAuthorityToken(procRecord),
+            );
+          }
+        }
+      }
     } else if (isAsyncFallbackMcpAskToolCallEvent({ type: event.type, payload: event.payload })) {
       const tid = resolveAskQuestionEventToolUseId({ eventId: event.eventId, type: event.type, payload: event.payload });
       const eid = typeof event.eventId === 'string' && event.eventId.trim()
@@ -11075,7 +11103,18 @@ async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerL
       ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
       return;
     }
-    const matchState = matchesLatestQuestionBinding(latestQuestion, toolUseId, eventId);
+    const liveProcessQuestion = askAnswerLedger.getProcessInterruptibleQuestion(sessionName);
+    if (!liveProcessQuestion) {
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
+    const currentAuthority = processSessionAuthorityToken(record);
+    if (liveProcessQuestion.sessionAuthority !== currentAuthority) {
+      askAnswerLedger.clearProcessInterruptibleQuestion(sessionName);
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
+    const matchState = matchesLatestQuestionBinding(liveProcessQuestion, toolUseId, eventId);
     if (matchState === 'mismatch') {
       ackOutcome(ASK_CANCEL_OUTCOMES.MISMATCH);
       return;
@@ -11091,16 +11130,17 @@ async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerL
         || askAnswerLedger.isFailedFallbackToolResult(sessionName, ledgerKey)
       )
     ) {
+      askAnswerLedger.clearProcessInterruptibleQuestion(sessionName, liveProcessQuestion.key);
       ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
       return;
     }
     let claimed = false;
     try {
-      askAnswerLedger.markQuestionCancelledForTarget(sessionName, toolUseId, eventId, latestQuestion!.key);
+      askAnswerLedger.markQuestionCancelledForTarget(sessionName, toolUseId, eventId, liveProcessQuestion.key);
       transportRelay.markBlockingAskQuestionCancelled?.(sessionName, {
         toolUseId,
         eventId,
-        claimedKey: latestQuestion!.key,
+        claimedKey: liveProcessQuestion.key,
       });
       claimed = true;
       await sendKey(sessionName, 'Escape');
