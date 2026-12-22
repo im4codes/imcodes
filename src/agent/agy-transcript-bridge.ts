@@ -161,7 +161,21 @@ export class AgyTranscriptBridge {
       // on macOS), bypassing fseventsd coalescing latency under heavy CI load.
       const watcher = watch(this.file, { persistent: false }, (eventType) => {
         if (eventType === 'rename' && this.fileWatcher === watcher) {
-          this.closeFileWatcher();
+          // On macOS kqueue, libuv maps NOTE_ATTRIB metadata flushes to 'rename'
+          // even when (dev, ino) is unchanged. Keep the healthy vnode watcher
+          // attached unless the path disappeared, became non-regular, or changed inode.
+          let sameFile = false;
+          try {
+            const cur = statSync(this.file);
+            sameFile = cur.isFile()
+              && Number(cur.ino) === this.fileWatched?.ino
+              && Number(cur.dev) === this.fileWatched?.dev;
+          } catch {
+            sameFile = false;
+          }
+          if (!sameFile) {
+            this.closeFileWatcher();
+          }
         }
         this.schedule();
       });
