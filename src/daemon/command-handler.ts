@@ -826,11 +826,6 @@ const TIMELINE_HISTORY_TRANSIENT_REASONS = new Set<string>([
   TIMELINE_HISTORY_ERROR_REASONS.QUEUE_FULL,
 ]);
 const RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS: readonly number[] = [200, 400];
-function processSessionAuthorityToken(record: SessionRecord): string | undefined {
-  const parts = [record.sessionInstanceId, record.runtimeEpoch, record.paneId]
-    .map((v) => (typeof v === 'string' && v.trim() ? v.trim() : ''));
-  return parts.some(Boolean) ? parts.join('\0') : undefined;
-}
 
 const askAnswerLedger = new AskAnswerLedger();
 if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string; sessionId?: string; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
@@ -11043,6 +11038,12 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     logger.warn({ err, sessionName, commandId, toolUseId }, 'ask.answer: delivery failed');
     fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED);
   }
+}
+
+function processSessionAuthorityToken(record: SessionRecord): string | undefined {
+  const parts = [record.sessionInstanceId, record.runtimeEpoch, record.paneId]
+    .map((v) => (typeof v === 'string' && v.trim() ? v.trim() : ''));
+  return parts.some(Boolean) ? parts.join('\0') : undefined;
 }
 
 function matchesLatestQuestionBinding(
