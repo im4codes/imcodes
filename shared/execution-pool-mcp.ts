@@ -414,15 +414,15 @@ export function validateExecutionPoolBatchSwitchRequest(
     }
     let capabilityId: string | undefined;
     if (item.capabilityId !== undefined) {
-      if (typeof item.capabilityId !== 'string' || !item.capabilityId.trim() || item.capabilityId.trim().length > 256) {
-        return { error: `switches[${i}].capabilityId must be a non-empty string up to 256 characters` };
+      if (typeof item.capabilityId !== 'string' || !item.capabilityId.trim()) {
+        return { error: `switches[${i}].capabilityId must be a non-empty string` };
       }
       capabilityId = item.capabilityId.trim();
     }
     let ccPresetId: string | undefined;
     if (item.ccPresetId !== undefined) {
-      if (typeof item.ccPresetId !== 'string' || !item.ccPresetId.trim() || item.ccPresetId.trim().length > 128) {
-        return { error: `switches[${i}].ccPresetId must be a non-empty string up to 128 characters` };
+      if (typeof item.ccPresetId !== 'string' || !item.ccPresetId.trim()) {
+        return { error: `switches[${i}].ccPresetId must be a non-empty string` };
       }
       ccPresetId = item.ccPresetId.trim();
     }

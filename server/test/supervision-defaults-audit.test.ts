@@ -1129,7 +1129,7 @@ describe('supervision defaults & execution pool server audit logging', () => {
 
     expect(validateExecutionPoolBatchSwitchRequest({
       switches: [{ provider: 'claude-code-sdk', fromModel: 'sonnet', toModel: 'opus', ccPresetId: '   ' }],
-    })).toEqual({ error: 'switches[0].ccPresetId must be a non-empty string up to 128 characters' });
+    })).toEqual({ error: 'switches[0].ccPresetId must be a non-empty string' });
 
     // Valid request with ccPresetId and sessionsOnly passes
     const valid = validateExecutionPoolBatchSwitchRequest({
@@ -1392,13 +1392,100 @@ describe('supervision defaults & execution pool server audit logging', () => {
     const presetB = makeEntry('preset-B');
     const noPreset = makeEntry();
 
-    // Validation rejects empty or oversized capabilityId
+    // Validation rejects empty/whitespace capabilityId, while accepting real long encoded/CJK/128+-char preset capabilityIds
     expect(validateExecutionPoolBatchSwitchRequest({
       switches: [{ provider: 'claude-code-sdk', fromModel: 'claude-sonnet-4-5', toModel: 'opus[1M]', capabilityId: '   ' }],
-    })).toEqual({ error: 'switches[0].capabilityId must be a non-empty string up to 256 characters' });
-    expect(validateExecutionPoolBatchSwitchRequest({
-      switches: [{ provider: 'claude-code-sdk', fromModel: 'claude-sonnet-4-5', toModel: 'opus[1M]', capabilityId: 'x'.repeat(257) }],
-    })).toEqual({ error: 'switches[0].capabilityId must be a non-empty string up to 256 characters' });
+    })).toEqual({ error: 'switches[0].capabilityId must be a non-empty string' });
+
+    const cjkPresetId = '华东研发团队内部模型服务主线路高性能专用配置';
+    const cjkEntry = makeEntry(cjkPresetId);
+    expect(cjkEntry.capabilityId.length).toBeGreaterThan(256);
+    const specialPresetId = 'team/alpha:prod?region=cn&tier=主线路#1';
+    const specialEntry = makeEntry(specialPresetId);
+    const boundary128PresetId = '中'.repeat(128);
+    const boundary128Entry = makeEntry(boundary128PresetId);
+    const over128PresetId = '超长预设'.repeat(35);
+    const over128Entry = makeEntry(over128PresetId);
+
+    for (const longEntry of [cjkEntry, specialEntry, boundary128Entry, over128Entry]) {
+      const validated = validateExecutionPoolBatchSwitchRequest({
+        switches: [{
+          pool: 'primary',
+          capabilityId: longEntry.capabilityId,
+          ccPresetId: longEntry.ccPresetId,
+          provider: 'claude-code-sdk',
+          fromModel: 'claude-sonnet-4-5',
+          toModel: 'opus[1M]',
+        }],
+        switchSessions: true,
+        scope: 'account',
+      });
+      expect(validated).not.toHaveProperty('error');
+    }
+
+    // Route POST switch-models with long CJK + encoded + 128-char preset entries updates and dispatches ONLY the exact target
+    const longPools = {
+      state: 'configured' as const,
+      primaryDevelopmentPool: {
+        configs: [cjkEntry, specialEntry, boundary128Entry, over128Entry, noPreset],
+        controls: makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }).executionPools.primaryDevelopmentPool.controls,
+      },
+      economyTaskPool: {
+        configs: [],
+        controls: makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }).executionPools.economyTaskPool.controls,
+      },
+    };
+    const longCfg = {
+      ...makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }),
+      executionPools: longPools,
+    };
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(longCfg));
+    sendMachineConfigRequestMock.mockReset();
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+      requestId: 'req-cjk-preset',
+      ok: true,
+      sessionResults: [{
+        sessionName: 'deck_sub_cjk',
+        pool: 'primary',
+        fromProvider: 'claude-code-sdk',
+        toProvider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: 'opus[1M]',
+        status: 'switched',
+      }],
+    });
+    const cjkRes = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{
+            pool: 'primary',
+            capabilityId: cjkEntry.capabilityId,
+            ccPresetId: cjkPresetId,
+            provider: 'claude-code-sdk',
+            fromModel: 'claude-sonnet-4-5',
+            toModel: 'opus[1M]',
+          }],
+          switchSessions: true,
+          scope: 'account',
+        }),
+      },
+      { DB: db },
+    );
+    expect(cjkRes.status).toBe(200);
+    const savedLong = JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!) as typeof longCfg;
+    const savedLongPrimary = savedLong.executionPools.primaryDevelopmentPool.configs;
+    expect(savedLongPrimary.find((c) => c.ccPresetId === cjkPresetId)?.model).toBe('opus[1M]');
+    expect(savedLongPrimary.find((c) => c.ccPresetId === specialPresetId)?.model).toBe('claude-sonnet-4-5');
+    expect(savedLongPrimary.find((c) => c.ccPresetId === boundary128PresetId)?.model).toBe('claude-sonnet-4-5');
+    expect(savedLongPrimary.find((c) => c.ccPresetId === over128PresetId)?.model).toBe('claude-sonnet-4-5');
+    expect(savedLongPrimary.find((c) => c.ccPresetId === undefined)?.model).toBe('claude-sonnet-4-5');
+    expect(sendMachineConfigRequestMock).toHaveBeenCalledTimes(1);
+    const cjkRpc = sendMachineConfigRequestMock.mock.calls[0]?.[0] as { matchedEntries: Array<{ before: { capabilityId: string } }> };
+    expect(cjkRpc.matchedEntries.map((m) => m.before.capabilityId)).toEqual([cjkEntry.capabilityId]);
 
     const pools = {
       state: 'configured' as const,
