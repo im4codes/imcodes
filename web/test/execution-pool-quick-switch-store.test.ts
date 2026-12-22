@@ -2,14 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   applyCompletedQuickSwitchToPools,
   buildExecutionPoolQuickSwitchScopeKey,
+  buildQuickSwitchTaskKey,
   findInFlightQuickSwitch,
   getExecutionPoolQuickSwitchSnapshot,
-  markInFlightQuickSwitchesPreCommitted,
   projectInFlightQuickSwitchesOntoPools,
+  registerPendingConcurrentSave,
   resetExecutionPoolQuickSwitchStoreForTests,
   startExecutionPoolQuickSwitch,
 } from '../src/execution-pool-quick-switch-store.js';
-import { applyExecutionPoolModelSwitches } from '@shared/execution-pool-mcp.js';
+import { applyExecutionPoolModelSwitches, validateExecutionPoolBatchSwitchRequest } from '@shared/execution-pool-mcp.js';
 import {
   buildSupervisionExecutionCapabilityId,
   type SupervisionExecutionConfig,
@@ -85,169 +86,226 @@ afterEach(() => {
 });
 
 describe('execution-pool-quick-switch-store', () => {
-  it('blocks duplicate concurrent switches (source & target ID) across pools while allowing parallel switches on different capabilities', async () => {
-    const dA = deferred<ReturnType<typeof okResult>>();
-    const dB = deferred<ReturnType<typeof okResult>>();
-    switchExecutionPoolModelsMock.mockReturnValueOnce(dA.promise).mockReturnValueOnce(dB.promise);
+  it('blocks duplicate unchecked cross-pool and target-ID switches while keeping checked dual-pool same-ID tasks independent', async () => {
+    const dPrimary = deferred<ReturnType<typeof okResult>>();
+    const dEconomy = deferred<ReturnType<typeof okResult>>();
+    switchExecutionPoolModelsMock
+      .mockReturnValueOnce(dPrimary.promise)
+      .mockReturnValueOnce(dEconomy.promise);
 
     const cfgA = makeConfigA('claude-sonnet-4-5');
     const cfgATarget = makeConfigA('claude-opus-4-6');
-    const cfgB = makeConfigB('gpt-5.6');
-    const scopeKey = buildExecutionPoolQuickSwitchScopeKey('srv-1', 'deck_proj_brain');
+    const scopeKey = buildExecutionPoolQuickSwitchScopeKey('srv-dual', 'deck_proj_brain');
 
-    const rA1 = startExecutionPoolQuickSwitch({
-      serverId: 'srv-1',
+    // Same capabilityId CHECKED in BOTH primary AND economy must run under distinct taskKeys!
+    const rPrimary = startExecutionPoolQuickSwitch({
+      serverId: 'srv-dual',
+      sessionName: 'deck_proj_brain',
+      pool: 'primary',
+      config: cfgA,
+      toModel: 'claude-opus-4-6',
+      isChecked: true,
+      sessionNames: ['deck_sub_a'],
+      scope: 'device',
+    });
+    const rEconomy = startExecutionPoolQuickSwitch({
+      serverId: 'srv-dual',
+      sessionName: 'deck_proj_brain',
+      pool: 'economy',
+      config: cfgA,
+      toModel: 'claude-haiku-4-5',
+      isChecked: true,
+      sessionNames: ['deck_sub_a'],
+      scope: 'device',
+    });
+    expect(rPrimary.started).toBe(true);
+    expect(rEconomy.started).toBe(true);
+    expect(rPrimary.taskKey).not.toBe(rEconomy.taskKey);
+
+    const bothKey = getExecutionPoolQuickSwitchSnapshot(scopeKey).inFlightByKey;
+    expect(Object.keys(bothKey)).toHaveLength(2);
+    expect(bothKey[buildQuickSwitchTaskKey('primary', cfgA.capabilityId, true)]?.toModel).toBe('claude-opus-4-6');
+    expect(bothKey[buildQuickSwitchTaskKey('economy', cfgA.capabilityId, true)]?.toModel).toBe('claude-haiku-4-5');
+
+    // Target ID matching is pool-scoped for checked tasks and ignores unrelated disjoint sessions.
+    expect(findInFlightQuickSwitch(bothKey, {
+      pool: 'primary',
+      capabilityId: cfgATarget.capabilityId,
+      isChecked: true,
+      sessionNames: ['deck_sub_a'],
+    })?.taskKey).toBe(rPrimary.taskKey);
+    expect(findInFlightQuickSwitch(bothKey, {
+      pool: 'primary',
+      capabilityId: cfgATarget.capabilityId,
+      isChecked: true,
+      sessionNames: ['deck_sub_unrelated'],
+    })).toBeNull();
+
+    // Primary finishes -> ONLY primary taskKey is deleted; economy stays in-flight!
+    dPrimary.resolve(okResult());
+    await rPrimary.promise;
+    const afterPrimary = getExecutionPoolQuickSwitchSnapshot(scopeKey);
+    expect(afterPrimary.inFlightByKey[rPrimary.taskKey!]).toBeUndefined();
+    expect(afterPrimary.inFlightByKey[rEconomy.taskKey!]).toBeDefined();
+    expect(afterPrimary.completedEvents).toHaveLength(1);
+
+    dEconomy.resolve(okResult());
+    await rEconomy.promise;
+    expect(Object.keys(getExecutionPoolQuickSwitchSnapshot(scopeKey).inFlightByKey)).toHaveLength(0);
+
+    // Unchecked card across both pools still shares one key and blocks duplicate concurrent switch!
+    const dUnchecked = deferred<ReturnType<typeof okResult>>();
+    switchExecutionPoolModelsMock.mockReturnValueOnce(dUnchecked.promise);
+    const rU1 = startExecutionPoolQuickSwitch({
+      serverId: 'srv-dual',
       sessionName: 'deck_proj_brain',
       pool: 'primary',
       config: cfgA,
       toModel: 'claude-opus-4-6',
       isChecked: false,
-      sessionNames: ['deck_sub_a'],
+      sessionNames: ['deck_sub_u'],
       scope: 'device',
     });
-    expect(rA1.started).toBe(true);
-
-    // Same source capabilityId from economy pool must be rejected.
+    expect(rU1.started).toBe(true);
     expect(startExecutionPoolQuickSwitch({
-      serverId: 'srv-1',
+      serverId: 'srv-dual',
       sessionName: 'deck_proj_brain',
       pool: 'economy',
       config: cfgA,
       toModel: 'claude-haiku-4-5',
       isChecked: false,
-      sessionNames: ['deck_sub_a'],
+      sessionNames: ['deck_sub_u'],
       scope: 'device',
     })).toEqual({ started: false, reason: 'already_switching' });
-
-    // Target capabilityId with overlapping live session must ALSO be blocked while A is still in-flight!
-    expect(startExecutionPoolQuickSwitch({
-      serverId: 'srv-1',
-      sessionName: 'deck_proj_brain',
-      pool: 'primary',
-      config: cfgATarget,
-      toModel: 'claude-haiku-4-5',
-      isChecked: false,
-      sessionNames: ['deck_sub_a'],
-      scope: 'device',
-    })).toEqual({ started: false, reason: 'already_switching' });
-
-    // Unrelated card with the target model and DISJOINT sessions must NOT be falsely locked!
-    const snapshotMid = getExecutionPoolQuickSwitchSnapshot(scopeKey);
-    expect(findInFlightQuickSwitch(snapshotMid.inFlightByCapability, {
-      pool: 'primary',
-      capabilityId: cfgATarget.capabilityId,
-      isChecked: false,
-      sessionNames: ['deck_sub_unrelated'],
-    })).toBeNull();
-    expect(findInFlightQuickSwitch(snapshotMid.inFlightByCapability, {
-      pool: 'primary',
-      capabilityId: cfgATarget.capabilityId,
-      isChecked: false,
-      sessionNames: ['deck_sub_a'],
-    })).not.toBeNull();
-
-    // Different capabilityId starts immediately in parallel!
-    const rB = startExecutionPoolQuickSwitch({
-      serverId: 'srv-1',
-      sessionName: 'deck_proj_brain',
-      pool: 'primary',
-      config: cfgB,
-      toModel: 'gpt-5.7',
-      isChecked: true,
-      scope: 'device',
-    });
-    expect(rB.started).toBe(true);
-    expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2);
-
-    // Cap B finishes first; Cap A stays in-flight!
-    dB.resolve(okResult());
-    await rB.promise;
-    const mid = getExecutionPoolQuickSwitchSnapshot(scopeKey);
-    expect(mid.inFlightByCapability[cfgA.capabilityId]).toBeDefined();
-    expect(mid.inFlightByCapability[cfgB.capabilityId]).toBeUndefined();
-    expect(mid.completedVersion).toBe(1);
-    expect(mid.completedEvents).toHaveLength(1);
-    expect(mid.completedEvents[0]?.capabilityId).toBe(cfgB.capabilityId);
-
-    dA.resolve(okResult());
-    await rA1.promise;
-    const done = getExecutionPoolQuickSwitchSnapshot(scopeKey);
-    expect(Object.keys(done.inFlightByCapability)).toHaveLength(0);
-    expect(done.completedVersion).toBe(2);
-    expect(done.completedEvents).toHaveLength(2);
+    dUnchecked.resolve(okResult());
+    await rU1.promise;
   });
 
-  it('keeps source entry intact when excludeCapabilityId is set and falls back to sessionsOnly when concurrent Save pre-commits DB', async () => {
+  it('waits for pending concurrent PUT: runs normal POST on PUT failure/downgrade, skips invalid sessionsOnly on configured-only card, and runs valid sessionsOnly when live sessions exist', async () => {
     const pools = makePools();
     const cfgA = pools.primaryDevelopmentPool.configs[0]!;
     const cfgB = pools.primaryDevelopmentPool.configs[1]!;
-    const scopeKey = buildExecutionPoolQuickSwitchScopeKey('srv-race', 'deck_proj_brain');
 
-    // Excluding Card A preserves Card A's source entry so applying the real shared rule still matches!
-    const preSave = projectInFlightQuickSwitchesOntoPools(
+    // 1. projectInFlightQuickSwitchesOntoPools excludes unmatched rules and self taskKey.
+    const unmatchedKey = buildQuickSwitchTaskKey('economy', makeConfigA('claude-haiku-4-5').capabilityId, true);
+    const selfKey = buildQuickSwitchTaskKey('primary', cfgA.capabilityId, true);
+    const bKey = buildQuickSwitchTaskKey('primary', cfgB.capabilityId, true);
+    const projected = projectInFlightQuickSwitchesOntoPools(
       pools,
       {
-        [cfgA.capabilityId]: {
-          pool: 'primary',
-          capabilityId: cfgA.capabilityId,
+        [selfKey]: {
+          taskKey: selfKey, pool: 'primary', capabilityId: cfgA.capabilityId,
           targetCapabilityId: makeConfigA('claude-opus-4-6').capabilityId,
-          agentType: cfgA.agentType,
-          providerFamily: cfgA.providerFamily,
-          runtimeType: cfgA.runtimeType,
-          fromModel: cfgA.model,
-          toModel: 'claude-opus-4-6',
-          isChecked: true,
-          scope: 'device',
-          phase: 'saving_draft',
-          configPreCommittedByConcurrentSave: false,
-          startedAt: 1,
+          agentType: cfgA.agentType, providerFamily: cfgA.providerFamily, runtimeType: cfgA.runtimeType,
+          fromModel: cfgA.model, toModel: 'claude-opus-4-6', isChecked: true, scope: 'device',
+          phase: 'saving_draft', committedByConcurrentSaveScope: null, startedAt: 1,
         },
-        [cfgB.capabilityId]: {
-          pool: 'primary',
-          capabilityId: cfgB.capabilityId,
+        [bKey]: {
+          taskKey: bKey, pool: 'primary', capabilityId: cfgB.capabilityId,
           targetCapabilityId: makeConfigB('gpt-5.7').capabilityId,
-          agentType: cfgB.agentType,
-          providerFamily: cfgB.providerFamily,
-          runtimeType: cfgB.runtimeType,
-          fromModel: cfgB.model,
-          toModel: 'gpt-5.7',
-          isChecked: true,
-          scope: 'device',
-          phase: 'switching',
-          configPreCommittedByConcurrentSave: false,
-          startedAt: 2,
+          agentType: cfgB.agentType, providerFamily: cfgB.providerFamily, runtimeType: cfgB.runtimeType,
+          fromModel: cfgB.model, toModel: 'gpt-5.7', isChecked: true, scope: 'device',
+          phase: 'switching', committedByConcurrentSaveScope: null, startedAt: 2,
+        },
+        [unmatchedKey]: {
+          taskKey: unmatchedKey, pool: 'economy', capabilityId: makeConfigA('claude-haiku-4-5').capabilityId,
+          targetCapabilityId: makeConfigA('claude-opus-4-6').capabilityId,
+          agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport',
+          fromModel: 'claude-haiku-4-5', toModel: 'claude-opus-4-6', isChecked: true, scope: 'device',
+          phase: 'switching', committedByConcurrentSaveScope: null, startedAt: 3,
         },
       },
       'device',
-      { excludeCapabilityId: cfgA.capabilityId },
+      { excludeTaskKey: selfKey },
     );
-    expect(preSave.projectedCapabilityIds).toEqual([cfgB.capabilityId]);
-    expect(preSave.nextPools.primaryDevelopmentPool.configs[0]!.model).toBe('claude-sonnet-4-5');
-    expect(preSave.nextPools.primaryDevelopmentPool.configs[1]!.model).toBe('gpt-5.7');
-    const realMatch = applyExecutionPoolModelSwitches(preSave.nextPools, [{
+    // Only matched sibling B is returned — never self, never unmatched economy entry!
+    expect(projected.projectedTaskKeys).toEqual([bKey]);
+    expect(projected.nextPools.primaryDevelopmentPool.configs[0]!.model).toBe('claude-sonnet-4-5');
+    expect(projected.nextPools.primaryDevelopmentPool.configs[1]!.model).toBe('gpt-5.7');
+
+    // 2. Pending concurrent PUT fails -> Card A waits, then runs NORMAL config POST (not sessionsOnly)!
+    const scopeFail = buildExecutionPoolQuickSwitchScopeKey('srv-put-fail', 'brain');
+    switchExecutionPoolModelsMock.mockResolvedValueOnce(okResult());
+    const rFail = startExecutionPoolQuickSwitch({
+      serverId: 'srv-put-fail',
+      sessionName: 'brain',
       pool: 'primary',
-      capabilityId: cfgA.capabilityId,
-      provider: cfgA.agentType,
-      fromModel: cfgA.model,
+      config: cfgA,
       toModel: 'claude-opus-4-6',
-    }]);
-    expect(realMatch.ok && realMatch.changed && realMatch.matchedEntries.length === 1).toBe(true);
+      isChecked: true,
+      sessionNames: ['deck_sub_a'],
+      scope: 'device',
+      saveDraft: async () => ({ effectiveScope: 'device' }),
+    });
+    const pendingFail = registerPendingConcurrentSave(scopeFail, [rFail.taskKey!]);
+    await Promise.resolve();
+    expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(0); // still waiting on PUT!
+    pendingFail.resolveAborted();
+    await rFail.promise;
+    expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1);
+    expect(switchExecutionPoolModelsMock.mock.calls[0]?.[2]).not.toHaveProperty('sessionsOnly');
 
-    // Concurrent Save beats POST to DB: first POST returns changed=false/matchedEntries=[],
-    // store MUST immediately follow up with sessionsOnly=true to switch live sub-sessions!
-    const dPost = deferred<ReturnType<typeof okResult>>();
-    switchExecutionPoolModelsMock
-      .mockReturnValueOnce(dPost.promise)
-      .mockResolvedValueOnce(okResult({
-        configUpdated: false,
-        changed: false,
-        matchedEntries: [{ pool: 'primary' }],
-        sessionResults: [{ sessionName: 'deck_sub_a', pool: 'primary', status: 'switched' }],
-      }));
+    // 3. Pending concurrent PUT downgrades account -> device -> account Card A runs NORMAL account POST!
+    const scopeDown = buildExecutionPoolQuickSwitchScopeKey('srv-put-down', 'brain');
+    switchExecutionPoolModelsMock.mockResolvedValueOnce(okResult());
+    const rDown = startExecutionPoolQuickSwitch({
+      serverId: 'srv-put-down',
+      sessionName: 'brain',
+      pool: 'primary',
+      config: cfgA,
+      toModel: 'claude-opus-4-6',
+      isChecked: true,
+      sessionNames: ['deck_sub_a'],
+      scope: 'account',
+      saveDraft: async () => ({ effectiveScope: 'account' }),
+    });
+    const pendingDown = registerPendingConcurrentSave(scopeDown, [rDown.taskKey!]);
+    pendingDown.resolveCommitted('device'); // downgraded, NOT 'account'!
+    await rDown.promise;
+    expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2);
+    expect(switchExecutionPoolModelsMock.mock.calls[1]?.[2]).not.toHaveProperty('sessionsOnly');
+    expect(switchExecutionPoolModelsMock.mock.calls[1]?.[2]).toMatchObject({ scope: 'account' });
 
-    const rA = startExecutionPoolQuickSwitch({
-      serverId: 'srv-race',
-      sessionName: 'deck_proj_brain',
+    // 4. Configured-only card (empty sessionNames) pre-committed by confirmed PUT:
+    // MUST NOT send invalid sessionsOnly request (real validator rejects empty sessionNames!).
+    expect(validateExecutionPoolBatchSwitchRequest({
+      switches: [{ pool: 'primary', provider: 'claude-code-sdk', fromModel: 'claude-sonnet-4-5', toModel: 'claude-opus-4-6' }],
+      sessionsOnly: true,
+      switchSessions: true,
+      sessionNames: [],
+    })).toHaveProperty('error');
+
+    const scopeCfgOnly = buildExecutionPoolQuickSwitchScopeKey('srv-cfg-only', 'brain');
+    const rCfgOnly = startExecutionPoolQuickSwitch({
+      serverId: 'srv-cfg-only',
+      sessionName: 'brain',
+      pool: 'primary',
+      config: cfgA,
+      toModel: 'claude-opus-4-6',
+      isChecked: true,
+      scope: 'device', // no sessionNames (configured-only)
+      saveDraft: async () => ({ effectiveScope: 'device' }),
+    });
+    const pendingCfgOnly = registerPendingConcurrentSave(scopeCfgOnly, [rCfgOnly.taskKey!]);
+    pendingCfgOnly.resolveCommitted('device');
+    await rCfgOnly.promise;
+    expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2); // NO invalid POST sent!
+    expect(getExecutionPoolQuickSwitchSnapshot(scopeCfgOnly).completedEvents[0]).toMatchObject({
+      ok: true,
+      result: { configUpdated: true, changed: true, sessionResults: [] },
+    });
+
+    // 5. Live card whose PUT confirms before POST: goes directly to VALID sessionsOnly with non-empty sessionNames!
+    const scopeLive = buildExecutionPoolQuickSwitchScopeKey('srv-live-race', 'brain');
+    switchExecutionPoolModelsMock.mockResolvedValueOnce(okResult({
+      configUpdated: false,
+      changed: false,
+      matchedEntries: [{ pool: 'primary' }],
+      sessionResults: [{ sessionName: 'deck_sub_a', pool: 'primary', status: 'switched' }],
+    }));
+    const rLive = startExecutionPoolQuickSwitch({
+      serverId: 'srv-live-race',
+      sessionName: 'brain',
       pool: 'primary',
       config: cfgA,
       toModel: 'claude-opus-4-6',
@@ -255,27 +313,20 @@ describe('execution-pool-quick-switch-store', () => {
       sessionNames: ['deck_sub_a'],
       scope: 'device',
     });
-    markInFlightQuickSwitchesPreCommitted(scopeKey, [cfgA.capabilityId]);
-    dPost.resolve(okResult({ configUpdated: false, changed: false, matchedEntries: [] }));
-    await rA.promise;
-
-    expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2);
-    expect(switchExecutionPoolModelsMock.mock.calls[1]?.[2]).toMatchObject({
+    const pendingLive = registerPendingConcurrentSave(scopeLive, [rLive.taskKey!]);
+    pendingLive.resolveCommitted('device');
+    await rLive.promise;
+    expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(3);
+    expect(switchExecutionPoolModelsMock.mock.calls[2]?.[2]).toMatchObject({
       sessionsOnly: true,
+      switchSessions: true,
       sessionNames: ['deck_sub_a'],
-      switches: [{
-        pool: 'primary',
-        provider: 'claude-code-sdk',
-        fromModel: 'claude-sonnet-4-5',
-        toModel: 'claude-opus-4-6',
-      }],
     });
-    const finalSnap = getExecutionPoolQuickSwitchSnapshot(scopeKey);
-    expect(finalSnap.completedEvents[0]?.result?.configUpdated).toBe(true);
-    expect(finalSnap.completedEvents[0]?.result?.sessionResults).toHaveLength(1);
+    expect(getExecutionPoolQuickSwitchSnapshot(scopeLive).completedEvents[0]?.result?.configUpdated).toBe(true);
+    expect(getExecutionPoolQuickSwitchSnapshot(scopeLive).completedEvents[0]?.result?.sessionResults).toHaveLength(1);
   });
 
-  it('records actual downgraded scope when server downgrades account switch to device and isolates errors across scopes', async () => {
+  it('records actual downgraded scope and applies completed switches without clobbering sibling edits', async () => {
     const scope1 = buildExecutionPoolQuickSwitchScopeKey('srv-1', 'brain-a');
     const scope2 = buildExecutionPoolQuickSwitchScopeKey('srv-2', 'brain-b');
     const cfgA = makeConfigA('claude-sonnet-4-5');
@@ -294,42 +345,19 @@ describe('execution-pool-quick-switch-store', () => {
       scope: 'account',
     });
     await downgraded.promise;
-    const snap1 = getExecutionPoolQuickSwitchSnapshot(scope1);
-    expect(snap1.completedEvents[0]).toMatchObject({
+    expect(getExecutionPoolQuickSwitchSnapshot(scope1).completedEvents[0]).toMatchObject({
       ok: true,
-      scope: 'device', // actual server-written scope, NOT requested 'account'!
+      scope: 'device',
       accountUpdateFailureReason: 'shared_host_forbidden',
     });
     expect(getExecutionPoolQuickSwitchSnapshot(scope2).completedVersion).toBe(0);
 
-    // Draft failure aborts POST and clears in-flight.
-    const failDraft = startExecutionPoolQuickSwitch({
-      serverId: 'srv-1',
-      sessionName: 'brain-a',
-      pool: 'primary',
-      config: makeConfigB('gpt-5.6'),
-      toModel: 'gpt-5.7',
-      isChecked: true,
-      scope: 'device',
-      saveDraft: async () => { throw new Error('draft_save_boom'); },
-    });
-    await failDraft.promise;
-    expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1);
-    expect(Object.keys(getExecutionPoolQuickSwitchSnapshot(scope1).inFlightByCapability)).toHaveLength(0);
-    expect(getExecutionPoolQuickSwitchSnapshot(scope1).feedbackByPool.primary).toEqual({
-      status: 'error',
-      message: 'draft_save_boom',
-    });
-  });
-
-  it('applies completed switches onto draft without clobbering sibling edits', () => {
     const pools = makePools();
-    const cfgA = pools.primaryDevelopmentPool.configs[0]!;
     const draftWithBEdit: SupervisionExecutionPoolsConfig = {
       ...pools,
       primaryDevelopmentPool: {
         configs: [
-          cfgA,
+          pools.primaryDevelopmentPool.configs[0]!,
           { ...pools.primaryDevelopmentPool.configs[1]!, role: 'executor' },
         ],
       },

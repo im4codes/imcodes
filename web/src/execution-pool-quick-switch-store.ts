@@ -21,6 +21,7 @@ export type QuickSwitchFeedbackState =
   | { status: 'error'; message: string };
 
 export interface InFlightQuickSwitch {
+  taskKey: string;
   pool: SupervisionExecutionPoolKind;
   capabilityId: string;
   targetCapabilityId: string;
@@ -34,12 +35,14 @@ export interface InFlightQuickSwitch {
   sessionNames?: readonly string[];
   scope: SupervisorDefaultsWritableScope;
   phase: 'saving_draft' | 'switching';
-  configPreCommittedByConcurrentSave: boolean;
+  /** Actual confirmed scope written by a concurrent Save PUT that projected this exact entry. */
+  committedByConcurrentSaveScope: SupervisorDefaultsWritableScope | null;
   startedAt: number;
 }
 
 export interface CompletedQuickSwitchEvent {
   version: number;
+  taskKey: string;
   pool: SupervisionExecutionPoolKind;
   capabilityId: string;
   targetCapabilityId: string;
@@ -55,7 +58,7 @@ export interface CompletedQuickSwitchEvent {
 }
 
 export interface ExecutionPoolQuickSwitchScopeSnapshot {
-  inFlightByCapability: Readonly<Record<string, InFlightQuickSwitch>>;
+  inFlightByKey: Readonly<Record<string, InFlightQuickSwitch>>;
   feedbackByPool: Readonly<Partial<Record<SupervisionExecutionPoolKind, QuickSwitchFeedbackState | null>>>;
   completedVersion: number;
   completedEvents: readonly CompletedQuickSwitchEvent[];
@@ -80,6 +83,7 @@ export interface StartExecutionPoolQuickSwitchParams {
 
 export interface StartExecutionPoolQuickSwitchResult {
   started: boolean;
+  taskKey?: string;
   reason?: 'already_switching' | 'invalid_scope';
   promise?: Promise<void>;
 }
@@ -87,7 +91,7 @@ export interface StartExecutionPoolQuickSwitchResult {
 const MAX_COMPLETED_EVENTS = 50;
 
 const EMPTY_SNAPSHOT: ExecutionPoolQuickSwitchScopeSnapshot = Object.freeze({
-  inFlightByCapability: Object.freeze({}),
+  inFlightByKey: Object.freeze({}),
   feedbackByPool: Object.freeze({}),
   completedVersion: 0,
   completedEvents: Object.freeze([]),
@@ -95,11 +99,22 @@ const EMPTY_SNAPSHOT: ExecutionPoolQuickSwitchScopeSnapshot = Object.freeze({
 
 const scopeSnapshots = new Map<string, ExecutionPoolQuickSwitchScopeSnapshot>();
 const scopeListeners = new Map<string, Set<() => void>>();
+// Tracks in-flight concurrent PUT promises per (scopeKey, taskKey) so a projected
+// switch waits for actual DB commit/failure before deciding whether to use sessionsOnly.
+const pendingPreCommits = new Map<string, Map<string, Set<Promise<void>>>>();
 
 export function buildExecutionPoolQuickSwitchScopeKey(serverId: string, sessionName: string): string {
   const s = serverId.trim();
   const n = sessionName.trim();
   return s && n ? `${s}\0${n}` : '';
+}
+
+export function buildQuickSwitchTaskKey(
+  pool: SupervisionExecutionPoolKind,
+  capabilityId: string,
+  isChecked: boolean,
+): string {
+  return isChecked ? `checked:${pool}:${capabilityId}` : `unchecked:${capabilityId}`;
 }
 
 function getSnapshot(scopeKey: string): ExecutionPoolQuickSwitchScopeSnapshot {
@@ -160,11 +175,14 @@ function sessionsOverlap(
 /**
  * Find an in-flight quick-switch affecting the given pool row, recognizing BOTH the
  * source capabilityId (before server commit) and the target capabilityId (after server
- * commits config while daemon is still switching live sessions). Unrelated sibling cards
- * that already happen to share the target model are excluded via session/pool matching.
+ * commits config while daemon is still switching live sessions).
+ * - Checked cards match strictly within the same `pool` so identical IDs in primary and
+ *   economy pools remain completely independent tasks.
+ * - Unchecked cards match across pools by capabilityId or overlapping live sessions so
+ *   the same live sub-sessions are never switched twice concurrently.
  */
 export function findInFlightQuickSwitch(
-  inFlightByCapability: Readonly<Record<string, InFlightQuickSwitch>>,
+  inFlightByKey: Readonly<Record<string, InFlightQuickSwitch>>,
   target: {
     pool: SupervisionExecutionPoolKind;
     capabilityId: string;
@@ -172,7 +190,7 @@ export function findInFlightQuickSwitch(
     sessionNames?: readonly string[];
   },
 ): InFlightQuickSwitch | null {
-  const entries = Object.values(inFlightByCapability);
+  const entries = Object.values(inFlightByKey);
   for (const entry of entries) {
     // 1. Direct source capability match.
     if (entry.capabilityId === target.capabilityId) {
@@ -184,16 +202,16 @@ export function findInFlightQuickSwitch(
     if (!entry.isChecked && !target.isChecked && sessionsOverlap(entry.sessionNames, target.sessionNames)) {
       return entry;
     }
-    // 3. Target capability match after server config updated to the new model/ID
-    // while daemon is still finishing the live session switch.
+    // 3. Target capability match after server commits the new model/ID while daemon
+    // is still finishing the live session switch.
     if (entry.targetCapabilityId === target.capabilityId && entry.pool === target.pool && entry.isChecked === target.isChecked) {
       const hasEntrySessions = Boolean(entry.sessionNames && entry.sessionNames.length > 0);
       const hasTargetSessions = Boolean(target.sessionNames && target.sessionNames.length > 0);
       if (hasEntrySessions && hasTargetSessions) {
         if (sessionsOverlap(entry.sessionNames, target.sessionNames)) return entry;
       } else if (entry.isChecked && !hasTargetSessions) {
-        // After server commits the new target capabilityId before daemon finishes switching
-        // live sessions, the target row renders as configured-only without sessionNames.
+        // After server updates config to targetCapabilityId (before daemon finishes switching
+        // live sessions), the new target row renders as configured-only without sessionNames.
         return entry;
       } else if (!hasEntrySessions && !hasTargetSessions) {
         return entry;
@@ -205,21 +223,22 @@ export function findInFlightQuickSwitch(
 
 /**
  * Project in-flight checked quick-switches matching `targetScope` onto a pools config
- * using the canonical shared switch applier so concurrent saves never roll back a
- * background switch to its previous model. Callers saving a card's own pre-flight draft
- * MUST pass `excludeCapabilityId` so its source entry remains intact for the POST.
+ * using the canonical shared switch applier. Only entries ACTUALLY matched and modified
+ * (`applied.updatedEntries`) are returned as `projectedTaskKeys`, never unmatched rules.
+ * Callers saving a card's own pre-flight draft MUST pass `excludeTaskKey`.
  */
 export function projectInFlightQuickSwitchesOntoPools(
   pools: SupervisionExecutionPoolsConfig,
-  inFlightByCapability: Readonly<Record<string, InFlightQuickSwitch>>,
+  inFlightByKey: Readonly<Record<string, InFlightQuickSwitch>>,
   targetScope: SupervisorDefaultsWritableScope,
-  options?: { excludeCapabilityId?: string },
-): { nextPools: SupervisionExecutionPoolsConfig; projectedCapabilityIds: string[] } {
+  options?: { excludeTaskKey?: string },
+): { nextPools: SupervisionExecutionPoolsConfig; projectedTaskKeys: string[] } {
+  const candidates: InFlightQuickSwitch[] = [];
   const rules: ExecutionPoolModelSwitchRule[] = [];
-  const projectedCapabilityIds: string[] = [];
-  for (const entry of Object.values(inFlightByCapability)) {
+  for (const entry of Object.values(inFlightByKey)) {
     if (!entry.isChecked || entry.scope !== targetScope || entry.fromModel === entry.toModel) continue;
-    if (options?.excludeCapabilityId && entry.capabilityId === options.excludeCapabilityId) continue;
+    if (options?.excludeTaskKey && entry.taskKey === options.excludeTaskKey) continue;
+    candidates.push(entry);
     rules.push({
       pool: entry.pool,
       capabilityId: entry.capabilityId,
@@ -228,53 +247,107 @@ export function projectInFlightQuickSwitchesOntoPools(
       fromModel: entry.fromModel,
       toModel: entry.toModel,
     });
-    projectedCapabilityIds.push(entry.capabilityId);
   }
-  if (rules.length === 0) return { nextPools: pools, projectedCapabilityIds };
+  if (rules.length === 0) return { nextPools: pools, projectedTaskKeys: [] };
   const applied = applyExecutionPoolModelSwitches(pools, rules);
-  return applied.ok
-    ? { nextPools: applied.nextPools, projectedCapabilityIds }
-    : { nextPools: pools, projectedCapabilityIds: [] };
+  if (!applied.ok || applied.updatedEntries.length === 0) {
+    return { nextPools: pools, projectedTaskKeys: [] };
+  }
+  const projectedTaskKeys: string[] = [];
+  for (const updated of applied.updatedEntries) {
+    const matched = candidates.find(
+      (entry) => entry.pool === updated.pool
+        && entry.capabilityId === updated.before.capabilityId
+        && entry.toModel === updated.after.model,
+    );
+    if (matched && !projectedTaskKeys.includes(matched.taskKey)) {
+      projectedTaskKeys.push(matched.taskKey);
+    }
+  }
+  return { nextPools: applied.nextPools, projectedTaskKeys };
 }
 
 /**
- * Mark projected in-flight switches as having been pre-committed to DB by a concurrent
- * Save PUT so their own switch POST knows to fall back to `sessionsOnly: true` instead
- * of becoming a no-op (`changed: false, matchedEntries: []`).
+ * Register a pending concurrent Save PUT that projected `taskKeys`.
+ * Projected switches wait ONLY on this PUT's actual outcome:
+ * - On `resolveCommitted(actualWrittenScope)`: marks ONLY entries whose `scope === actualWrittenScope`.
+ * - On `resolveAborted()`: leaves entries un-committed so they run their normal config POST.
  */
-export function markInFlightQuickSwitchesPreCommitted(
+export function registerPendingConcurrentSave(
   scopeKey: string,
-  capabilityIds: readonly string[],
-): () => void {
-  if (!scopeKey || capabilityIds.length === 0) return () => undefined;
-  const idSet = new Set(capabilityIds);
-  const changedIds: string[] = [];
-  updateSnapshot(scopeKey, (prev) => {
-    let changed = false;
-    const nextInFlight = { ...prev.inFlightByCapability };
-    for (const id of idSet) {
-      const entry = nextInFlight[id];
-      if (!entry || entry.configPreCommittedByConcurrentSave) continue;
-      nextInFlight[id] = { ...entry, configPreCommittedByConcurrentSave: true };
-      changedIds.push(id);
-      changed = true;
+  taskKeys: readonly string[],
+): {
+  resolveCommitted: (actualWrittenScope: SupervisorDefaultsWritableScope) => void;
+  resolveAborted: () => void;
+} {
+  if (!scopeKey || taskKeys.length === 0) {
+    return { resolveCommitted: () => undefined, resolveAborted: () => undefined };
+  }
+  let settled = false;
+  let release!: () => void;
+  const barrier = new Promise<void>((res) => { release = res; });
+
+  let scopeMap = pendingPreCommits.get(scopeKey);
+  if (!scopeMap) {
+    scopeMap = new Map();
+    pendingPreCommits.set(scopeKey, scopeMap);
+  }
+  const uniqueKeys = [...new Set(taskKeys)];
+  for (const key of uniqueKeys) {
+    let set = scopeMap.get(key);
+    if (!set) {
+      set = new Set();
+      scopeMap.set(key, set);
     }
-    return changed ? { ...prev, inFlightByCapability: nextInFlight } : prev;
-  });
-  return () => {
-    if (changedIds.length === 0) return;
-    updateSnapshot(scopeKey, (prev) => {
-      let changed = false;
-      const nextInFlight = { ...prev.inFlightByCapability };
-      for (const id of changedIds) {
-        const entry = nextInFlight[id];
-        if (!entry || !entry.configPreCommittedByConcurrentSave) continue;
-        nextInFlight[id] = { ...entry, configPreCommittedByConcurrentSave: false };
-        changed = true;
+    set.add(barrier);
+  }
+
+  const cleanupBarriers = () => {
+    const curScopeMap = pendingPreCommits.get(scopeKey);
+    if (curScopeMap) {
+      for (const key of uniqueKeys) {
+        const set = curScopeMap.get(key);
+        if (!set) continue;
+        set.delete(barrier);
+        if (set.size === 0) curScopeMap.delete(key);
       }
-      return changed ? { ...prev, inFlightByCapability: nextInFlight } : prev;
-    });
+      if (curScopeMap.size === 0) pendingPreCommits.delete(scopeKey);
+    }
+    release();
   };
+
+  return {
+    resolveCommitted: (actualWrittenScope) => {
+      if (settled) return;
+      settled = true;
+      updateSnapshot(scopeKey, (prev) => {
+        let changed = false;
+        const nextInFlight = { ...prev.inFlightByKey };
+        for (const key of uniqueKeys) {
+          const entry = nextInFlight[key];
+          if (!entry || entry.scope !== actualWrittenScope) continue;
+          if (entry.committedByConcurrentSaveScope === actualWrittenScope) continue;
+          nextInFlight[key] = { ...entry, committedByConcurrentSaveScope: actualWrittenScope };
+          changed = true;
+        }
+        return changed ? { ...prev, inFlightByKey: nextInFlight } : prev;
+      });
+      cleanupBarriers();
+    },
+    resolveAborted: () => {
+      if (settled) return;
+      settled = true;
+      cleanupBarriers();
+    },
+  };
+}
+
+async function waitForPendingPreCommits(scopeKey: string, taskKey: string): Promise<void> {
+  while (true) {
+    const set = pendingPreCommits.get(scopeKey)?.get(taskKey);
+    if (!set || set.size === 0) return;
+    await Promise.all([...set]);
+  }
 }
 
 /**
@@ -321,8 +394,21 @@ function appendCompletedEvent(
     : combined;
 }
 
+function makeConfigOnlySuccessResult(): ExecutionPoolBatchSwitchApiResult {
+  return {
+    ok: true,
+    dryRun: false,
+    configUpdated: true,
+    changed: true,
+    updatedEntries: [],
+    unchangedEntries: [],
+    matchedEntries: [],
+    sessionResults: [],
+  };
+}
+
 /**
- * Start a detached, per-capability quick-switch request that continues running even if
+ * Start a detached, per-task quick-switch request that continues running even if
  * SessionSettingsDialog unmounts or switches to another session.
  */
 export function startExecutionPoolQuickSwitch(
@@ -336,7 +422,7 @@ export function startExecutionPoolQuickSwitch(
 
   const current = getSnapshot(scopeKey);
   const normalizedSessions = [...new Set((params.sessionNames ?? []).map((n) => n.trim()).filter(Boolean))];
-  const existing = findInFlightQuickSwitch(current.inFlightByCapability, {
+  const existing = findInFlightQuickSwitch(current.inFlightByKey, {
     pool: params.pool,
     capabilityId: config.capabilityId,
     isChecked: params.isChecked,
@@ -346,6 +432,7 @@ export function startExecutionPoolQuickSwitch(
     return { started: false, reason: 'already_switching' };
   }
 
+  const taskKey = buildQuickSwitchTaskKey(params.pool, config.capabilityId, params.isChecked);
   const targetCapabilityId = buildSupervisionExecutionCapabilityId({
     agentType: config.agentType,
     providerFamily: config.providerFamily,
@@ -355,6 +442,7 @@ export function startExecutionPoolQuickSwitch(
   });
 
   const inFlightEntry: InFlightQuickSwitch = {
+    taskKey,
     pool: params.pool,
     capabilityId: config.capabilityId,
     targetCapabilityId,
@@ -368,15 +456,15 @@ export function startExecutionPoolQuickSwitch(
     ...(normalizedSessions.length > 0 ? { sessionNames: normalizedSessions } : {}),
     scope: params.scope,
     phase: params.saveDraft ? 'saving_draft' : 'switching',
-    configPreCommittedByConcurrentSave: false,
+    committedByConcurrentSaveScope: null,
     startedAt: Date.now(),
   };
 
   updateSnapshot(scopeKey, (prev) => ({
     ...prev,
-    inFlightByCapability: {
-      ...prev.inFlightByCapability,
-      [config.capabilityId]: inFlightEntry,
+    inFlightByKey: {
+      ...prev.inFlightByKey,
+      [taskKey]: inFlightEntry,
     },
     feedbackByPool: {
       ...prev.feedbackByPool,
@@ -402,21 +490,17 @@ export function startExecutionPoolQuickSwitch(
           downgradeReason = saved.accountUpdateFailureReason ?? 'account_update_downgraded';
         }
         updateSnapshot(scopeKey, (prev) => {
-          const live = prev.inFlightByCapability[config.capabilityId];
+          const live = prev.inFlightByKey[taskKey];
           if (!live) return prev;
           return {
             ...prev,
-            inFlightByCapability: {
-              ...prev.inFlightByCapability,
-              [config.capabilityId]: { ...live, scope: effectiveScope, phase: 'switching' },
+            inFlightByKey: {
+              ...prev.inFlightByKey,
+              [taskKey]: { ...live, scope: effectiveScope, phase: 'switching' },
             },
           };
         });
       }
-
-      const preCommittedBeforePost = Boolean(
-        getSnapshot(scopeKey).inFlightByCapability[config.capabilityId]?.configPreCommittedByConcurrentSave,
-      );
 
       const baseDirectRule: ExecutionPoolModelSwitchRule = {
         pool: params.pool,
@@ -432,7 +516,7 @@ export function startExecutionPoolQuickSwitch(
 
       const sendSessionsOnly = () => switchExecutionPoolModels(params.serverId, params.sessionName, {
         switches: [baseDirectRule],
-        ...(normalizedSessions.length > 0 ? { sessionNames: normalizedSessions } : {}),
+        sessionNames: normalizedSessions,
         sessionsOnly: true,
         switchSessions: true,
         skipBusySessions: true,
@@ -440,58 +524,71 @@ export function startExecutionPoolQuickSwitch(
         scope: effectiveScope,
       });
 
+      const handleConfirmedPreCommit = async (baseResult?: ExecutionPoolBatchSwitchApiResult): Promise<ExecutionPoolBatchSwitchApiResult> => {
+        // Configured-only entries have zero live sessions: `sessionsOnly: true` requires a
+        // non-empty sessionNames array and would return 400. Config is already confirmed saved!
+        if (normalizedSessions.length === 0) {
+          return baseResult
+            ? { ...baseResult, configUpdated: true, changed: true }
+            : makeConfigOnlySuccessResult();
+        }
+        const direct = await sendSessionsOnly();
+        return baseResult
+          ? {
+              ...baseResult,
+              configUpdated: true,
+              changed: true,
+              matchedEntries: direct.matchedEntries,
+              sessionResults: direct.sessionResults,
+              ...(direct.sessionSwitchError ? { sessionSwitchError: direct.sessionSwitchError } : {}),
+            }
+          : { ...direct, configUpdated: true, changed: true };
+      };
+
       let result: ExecutionPoolBatchSwitchApiResult;
       if (!params.isChecked) {
         result = await sendSessionsOnly();
-      } else if (preCommittedBeforePost) {
-        // A concurrent Save PUT already committed this card's target model to the DB.
-        // Switch the live sub-sessions directly via sessionsOnly so the daemon is notified.
-        const direct = await sendSessionsOnly();
-        result = { ...direct, configUpdated: true, changed: true };
       } else {
-        result = await switchExecutionPoolModels(params.serverId, params.sessionName, {
-          switches: [checkedRule],
-          switchSessions: true,
-          skipBusySessions: true,
-          dryRun: false,
-          scope: effectiveScope,
-        });
-        const preCommittedDuringPost = Boolean(
-          getSnapshot(scopeKey).inFlightByCapability[config.capabilityId]?.configPreCommittedByConcurrentSave,
-        );
-        if (
-          result.ok
-          && !result.configUpdated
-          && !result.changed
-          && result.matchedEntries.length === 0
-          && preCommittedDuringPost
-        ) {
-          // Concurrent Save PUT beat our POST to the DB transaction; follow up with
-          // sessionsOnly so the live sub-sessions are actually switched.
-          const direct = await sendSessionsOnly();
-          result = {
-            ...result,
-            configUpdated: true,
-            changed: true,
-            matchedEntries: direct.matchedEntries,
-            sessionResults: direct.sessionResults,
-            ...(direct.sessionSwitchError ? { sessionSwitchError: direct.sessionSwitchError } : {}),
-          };
+        // Wait ONLY if a concurrent Save PUT that projected THIS exact task is still in-flight.
+        await waitForPendingPreCommits(scopeKey, taskKey);
+        const committedBeforePost = getSnapshot(scopeKey).inFlightByKey[taskKey]?.committedByConcurrentSaveScope === effectiveScope;
+        if (committedBeforePost) {
+          result = await handleConfirmedPreCommit();
+        } else {
+          result = await switchExecutionPoolModels(params.serverId, params.sessionName, {
+            switches: [checkedRule],
+            switchSessions: true,
+            skipBusySessions: true,
+            dryRun: false,
+            scope: effectiveScope,
+          });
+          if (
+            result.ok
+            && !result.configUpdated
+            && !result.changed
+            && result.matchedEntries.length === 0
+          ) {
+            await waitForPendingPreCommits(scopeKey, taskKey);
+            const committedAfterPost = getSnapshot(scopeKey).inFlightByKey[taskKey]?.committedByConcurrentSaveScope === effectiveScope;
+            if (committedAfterPost) {
+              result = await handleConfirmedPreCommit(result);
+            }
+          }
         }
       }
 
       if (result.accountUpdateFailed) {
-        // Server itself downgraded account -> device; record actual written scope!
         effectiveScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
         downgradeReason = result.accountUpdateFailureReason ?? downgradeReason ?? 'account_update_downgraded';
       }
 
       updateSnapshot(scopeKey, (prev) => {
-        const nextInFlight = { ...prev.inFlightByCapability };
-        delete nextInFlight[config.capabilityId];
+        const nextInFlight = { ...prev.inFlightByKey };
+        delete nextInFlight[taskKey];
         const nextVersion = prev.completedVersion + 1;
         const event: CompletedQuickSwitchEvent = {
           version: nextVersion,
+          taskKey,
           pool: params.pool,
           capabilityId: config.capabilityId,
           targetCapabilityId,
@@ -506,7 +603,7 @@ export function startExecutionPoolQuickSwitch(
           ...(downgradeReason ? { accountUpdateFailureReason: downgradeReason } : {}),
         };
         return {
-          inFlightByCapability: nextInFlight,
+          inFlightByKey: nextInFlight,
           feedbackByPool: {
             ...prev.feedbackByPool,
             [params.pool]: { status: 'success', result, toModel: params.toModel },
@@ -518,11 +615,12 @@ export function startExecutionPoolQuickSwitch(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       updateSnapshot(scopeKey, (prev) => {
-        const nextInFlight = { ...prev.inFlightByCapability };
-        delete nextInFlight[config.capabilityId];
+        const nextInFlight = { ...prev.inFlightByKey };
+        delete nextInFlight[taskKey];
         const nextVersion = prev.completedVersion + 1;
         const event: CompletedQuickSwitchEvent = {
           version: nextVersion,
+          taskKey,
           pool: params.pool,
           capabilityId: config.capabilityId,
           targetCapabilityId,
@@ -536,7 +634,7 @@ export function startExecutionPoolQuickSwitch(
           ...(downgradeReason ? { accountUpdateFailureReason: downgradeReason } : {}),
         };
         return {
-          inFlightByCapability: nextInFlight,
+          inFlightByKey: nextInFlight,
           feedbackByPool: {
             ...prev.feedbackByPool,
             [params.pool]: { status: 'error', message },
@@ -548,10 +646,11 @@ export function startExecutionPoolQuickSwitch(
     }
   };
 
-  return { started: true, promise: run() };
+  return { started: true, taskKey, promise: run() };
 }
 
 export function resetExecutionPoolQuickSwitchStoreForTests(): void {
   scopeSnapshots.clear();
   scopeListeners.clear();
+  pendingPreCommits.clear();
 }

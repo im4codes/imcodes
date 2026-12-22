@@ -15,10 +15,11 @@ import {
 } from '../api.js';
 import {
   applyCompletedQuickSwitchToPools,
+  buildQuickSwitchTaskKey,
   findInFlightQuickSwitch,
   getExecutionPoolQuickSwitchSnapshot,
-  markInFlightQuickSwitchesPreCommitted,
   projectInFlightQuickSwitchesOntoPools,
+  registerPendingConcurrentSave,
   startExecutionPoolQuickSwitch,
   useExecutionPoolQuickSwitchState,
   type InFlightQuickSwitch,
@@ -1859,17 +1860,24 @@ export function SessionSettingsDialog({
     const needsSilentReload = pendingEvents.some((event) => event.ok || event.draftSaved);
     if (!needsSilentReload) return;
 
-    void supervisorDefaultsPref.reload({ silent: true })
-      .then((reloaded) => {
+    void supervisorDefaultsPref.reloadState({ silent: true })
+      .then((reloadedState) => {
         if (!mountedRef.current || defaultsScopeKeyRef.current !== submittedScopeKey) return;
-        if (successfulChecked.length === 0 || !reloaded?.executionPools) return;
-        const reloadedCanonical = JSON.stringify(normalizeSupervisionExecutionPools(reloaded.executionPools));
+        if (successfulChecked.length === 0 || !reloadedState) return;
         setEditedExecutionPools((current) => {
           if (!current || current.scopeKey !== submittedScopeKey) return current;
-          // Clear only when the draft matches the authoritative config for that exact targetScope.
           if (!successfulChecked.some((event) => event.scope === current.targetScope)) return current;
+          const authoritativeForDraft = current.targetScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+            ? reloadedState.accountDefaults
+            : (reloadedState.deviceOverrideEnabled
+                ? reloadedState.deviceDefaults
+                : (reloadedState.deviceDefaults ?? reloadedState.accountDefaults));
+          if (!authoritativeForDraft?.executionPools) return current;
+          const authoritativeCanonical = JSON.stringify(
+            normalizeSupervisionExecutionPools(authoritativeForDraft.executionPools),
+          );
           const draftCanonical = JSON.stringify(normalizeSupervisionExecutionPools(current.pools));
-          return draftCanonical === reloadedCanonical ? null : current;
+          return draftCanonical === authoritativeCanonical ? null : current;
         });
       })
       .catch(() => undefined);
@@ -2015,28 +2023,29 @@ export function SessionSettingsDialog({
         saveDraft: async () => {
           let effectiveScope: SupervisorDefaultsWritableScope = requestedScope;
           let savedDefaultsState: SessionSupervisorDefaultsState | null = null;
-          const liveInFlight = getExecutionPoolQuickSwitchSnapshot(submittedScopeKey).inFlightByCapability;
+          const liveInFlight = getExecutionPoolQuickSwitchSnapshot(submittedScopeKey).inFlightByKey;
           const targetScope: SupervisorDefaultsWritableScope = capturedDisableWithoutEdit
             ? (capturedCanEditAccount ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE)
             : (capturedExplicitAccount ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : SUPERVISION_DEFAULTS_SCOPE.DEVICE);
-          // Exclude THIS card so its source model/capabilityId remain in DB for the subsequent POST.
+          const selfTaskKey = buildQuickSwitchTaskKey(pool, config.capabilityId, true);
+          // Exclude THIS task so its source model/capabilityId remain in DB for the subsequent POST.
           const projectedResult = capturedDraftDefaults?.executionPools
             ? projectInFlightQuickSwitchesOntoPools(
                 capturedDraftDefaults.executionPools,
                 liveInFlight,
                 targetScope,
-                { excludeCapabilityId: config.capabilityId },
+                { excludeTaskKey: selfTaskKey },
               )
-            : { nextPools: capturedDraftDefaults?.executionPools, projectedCapabilityIds: [] as string[] };
+            : { nextPools: capturedDraftDefaults?.executionPools, projectedTaskKeys: [] as string[] };
           const projectedDraftDefaults = capturedDraftDefaults
             ? {
                 ...capturedDraftDefaults,
                 ...(projectedResult.nextPools ? { executionPools: projectedResult.nextPools } : {}),
               }
             : null;
-          const undoPreCommit = markInFlightQuickSwitchesPreCommitted(
+          const preCommit = registerPendingConcurrentSave(
             submittedScopeKey,
-            projectedResult.projectedCapabilityIds,
+            projectedResult.projectedTaskKeys,
           );
           try {
             if (capturedDisableWithoutEdit) {
@@ -2057,12 +2066,13 @@ export function SessionSettingsDialog({
               });
             }
           } catch (err) {
-            undoPreCommit();
+            preCommit.resolveAborted();
             throw err;
           }
           if (savedDefaultsState?.accountUpdateFailed === true) {
             effectiveScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
           }
+          preCommit.resolveCommitted(effectiveScope);
           // Clear ONLY draft slices that have NOT been edited since this saveDraft started.
           if (mountedRef.current && defaultsScopeKeyRef.current === submittedScopeKey) {
             if (capturedPoolsVersion !== null) {
@@ -2125,21 +2135,21 @@ export function SessionSettingsDialog({
           const saveScope: SupervisorDefaultsWritableScope = explicitAccountScope
             ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
             : SUPERVISION_DEFAULTS_SCOPE.DEVICE;
-          const liveInFlight = getExecutionPoolQuickSwitchSnapshot(defaultsScopeKey).inFlightByCapability;
+          const liveInFlight = getExecutionPoolQuickSwitchSnapshot(defaultsScopeKey).inFlightByKey;
           const projectedResult = draftSupervisorDefaults.executionPools
             ? projectInFlightQuickSwitchesOntoPools(
                 draftSupervisorDefaults.executionPools,
                 liveInFlight,
                 saveScope,
               )
-            : { nextPools: draftSupervisorDefaults.executionPools, projectedCapabilityIds: [] as string[] };
+            : { nextPools: draftSupervisorDefaults.executionPools, projectedTaskKeys: [] as string[] };
           const defaultsToSave = {
             ...draftSupervisorDefaults,
             ...(projectedResult.nextPools ? { executionPools: projectedResult.nextPools } : {}),
           };
-          const undoPreCommit = markInFlightQuickSwitchesPreCommitted(
+          const preCommit = registerPendingConcurrentSave(
             defaultsScopeKey,
-            projectedResult.projectedCapabilityIds,
+            projectedResult.projectedTaskKeys,
           );
           try {
             if (explicitAccountScope) {
@@ -2154,9 +2164,13 @@ export function SessionSettingsDialog({
               });
             }
           } catch (err) {
-            undoPreCommit();
+            preCommit.resolveAborted();
             throw err;
           }
+          const actualSavedScope: SupervisorDefaultsWritableScope = savedDefaultsState?.accountUpdateFailed === true
+            ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+            : saveScope;
+          preCommit.resolveCommitted(actualSavedScope);
         }
       }
       const accountUpdateDowngraded = savedDefaultsState?.accountUpdateFailed === true;
@@ -2331,7 +2345,7 @@ export function SessionSettingsDialog({
           saving={saving || batchSwitching || !canControlAutomaticSupervision || accountDefaultsReadOnly}
           quickSwitchDisabled={!canControlAutomaticSupervision || accountDefaultsReadOnly || !supervisorDefaultsLoadedOk}
           quickSwitching={batchSwitching || supervisorDefaultsPending}
-          inFlightQuickSwitches={quickSwitchState.inFlightByCapability}
+          inFlightQuickSwitches={quickSwitchState.inFlightByKey}
           quickSwitchFeedback={mergedQuickSwitchFeedback}
           pools={supervisorDefaultsExecutionPools}
           baselinePools={authoritativeScopeDefaults?.executionPools ?? null}

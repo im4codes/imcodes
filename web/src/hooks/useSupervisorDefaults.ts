@@ -38,6 +38,8 @@ export interface UseSupervisorDefaultsResult extends Omit<UsePrefResult<Supervis
   ) => Promise<SessionSupervisorDefaultsState>;
   set: (config: Partial<SupervisorDefaultConfig> | null | undefined) => void;
   reload: (options?: SupervisorDefaultsReloadOptions) => Promise<SupervisorDefaultConfig | null>;
+  /** Full scope-separated refresh result (returns null if superseded by a newer authority write or scope change). */
+  reloadState: (options?: SupervisorDefaultsReloadOptions) => Promise<SessionSupervisorDefaultsState | null>;
 }
 
 async function fetchDefaultsState(
@@ -139,7 +141,9 @@ export function useSupervisorDefaults(
   if (authority.current.scopeKey !== scopeKey || authority.current.enabled !== enabled) {
     authority.current = { scopeKey, enabled, version: authority.current.version + 1 };
   }
-  const reloadScoped = useCallback(async (options?: SupervisorDefaultsReloadOptions): Promise<SupervisorDefaultConfig | null> => {
+  const reloadScopedState = useCallback(async (
+    options?: SupervisorDefaultsReloadOptions,
+  ): Promise<SessionSupervisorDefaultsState | null> => {
     if (!enabled || !serverId || !sessionName) return null;
     const version = ++authority.current.version;
     const current = () => authority.current.version === version && authority.current.scopeKey === scopeKey;
@@ -169,22 +173,21 @@ export function useSupervisorDefaults(
         fetchDefaultsState(serverId, sessionName),
         fetchExecutionPoolCatalog(serverId, sessionName),
       ]);
-      if (current()) {
-        setScopedState({
-          scopeKey,
-          value: defaultsState.defaults,
-          accountDefaults: defaultsState.accountDefaults,
-          deviceDefaults: defaultsState.deviceDefaults,
-          deviceOverrideEnabled: defaultsState.deviceOverrideEnabled,
-          effectiveScope: defaultsState.effectiveScope,
-          canEditAccountDefaults: defaultsState.canEditAccountDefaults,
-          loaded: true,
-          loading: false,
-          error: null,
-          executionPoolSessions,
-        });
-      }
-      return defaultsState.defaults;
+      if (!current()) return null;
+      setScopedState({
+        scopeKey,
+        value: defaultsState.defaults,
+        accountDefaults: defaultsState.accountDefaults,
+        deviceDefaults: defaultsState.deviceDefaults,
+        deviceOverrideEnabled: defaultsState.deviceOverrideEnabled,
+        effectiveScope: defaultsState.effectiveScope,
+        canEditAccountDefaults: defaultsState.canEditAccountDefaults,
+        loaded: true,
+        loading: false,
+        error: null,
+        executionPoolSessions,
+      });
+      return defaultsState;
     } catch (error) {
       if (current() && !keepVisible) {
         setScopedState({
@@ -204,6 +207,13 @@ export function useSupervisorDefaults(
       throw error;
     }
   }, [enabled, scopeKey, serverId, sessionName]);
+
+  const reloadScoped = useCallback(async (
+    options?: SupervisorDefaultsReloadOptions,
+  ): Promise<SupervisorDefaultConfig | null> => {
+    const state = await reloadScopedState(options);
+    return state?.defaults ?? null;
+  }, [reloadScopedState]);
 
   useEffect(() => {
     if (!enabled || !hasScope) {
@@ -303,6 +313,7 @@ export function useSupervisorDefaults(
       save,
       saveState,
       reload: reloadScoped,
+      reloadState: reloadScopedState,
     };
   }
 
@@ -341,5 +352,16 @@ export function useSupervisorDefaults(
     set,
     save,
     saveState,
+    reloadState: async () => {
+      const next = await pref.reload();
+      return {
+        defaults: next,
+        accountDefaults: next,
+        deviceDefaults: null,
+        deviceOverrideEnabled: false,
+        effectiveScope: next ? 'account' : 'none',
+        canEditAccountDefaults: true,
+      };
+    },
   };
 }

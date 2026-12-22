@@ -4182,4 +4182,103 @@ describe('SessionSettingsDialog supervision', () => {
     expect((screen.getByLabelText('economy:deck_sub_eco') as HTMLInputElement).checked).toBe(false);
     view4.unmount();
   });
+
+  it('Round 3 P0 regression: same capabilityId checked in BOTH primary and economy pools switches independently and keeps economy locked on reopen', async () => {
+    const sharedCap = buildSupervisionExecutionCapabilityId({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      runtimeType: 'transport',
+      model: 'claude-sonnet-4-5',
+    });
+    fetchSupervisorDefaultsMock.mockResolvedValue({
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [{ capabilityId: sharedCap, agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-sonnet-4-5', role: 'executor' }],
+        },
+        economyTaskPool: {
+          configs: [{ capabilityId: sharedCap, agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-sonnet-4-5' }],
+        },
+      },
+    });
+    fetchExecutionPoolCatalogMock.mockResolvedValue([
+      { sessionName: 'deck_sub_shared', parentSession: 'deck_proj_brain', type: 'claude-code-sdk', runtimeType: 'transport', label: 'Shared', state: 'idle', activeModel: 'claude-sonnet-4-5', requestedModel: 'claude-sonnet-4-5', providerId: 'anthropic' },
+    ]);
+
+    let resolvePrimary!: (v: unknown) => void;
+    let resolveEconomy!: (v: unknown) => void;
+    switchExecutionPoolModelsMock
+      .mockImplementationOnce(() => new Promise((r) => { resolvePrimary = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveEconomy = r; }));
+
+    const first = render(
+      <SessionSettingsDialog
+        serverId="srv-r3-dual"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const primarySel = await screen.findByTestId(`supervision-execution-pool-model-primary-${sharedCap}`) as HTMLSelectElement;
+    const economySel = screen.getByTestId(`supervision-execution-pool-model-economy-${sharedCap}`) as HTMLSelectElement;
+    const primaryTarget = [...primarySel.options].map((o) => o.value).find((m) => m.includes('opus'))!;
+    const economyTarget = [...economySel.options].map((o) => o.value).find((m) => m.includes('haiku'))!;
+
+    act(() => {
+      primarySel.value = primaryTarget;
+      primarySel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1));
+    // Checked economy card with same ID remains interactive and starts its own independent task!
+    expect(economySel.disabled).toBe(false);
+    act(() => {
+      economySel.value = economyTarget;
+      economySel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2));
+    expect(primarySel.disabled).toBe(true);
+    expect(economySel.disabled).toBe(true);
+
+    // Primary finishes FIRST while economy is still in-flight!
+    await act(async () => {
+      resolvePrimary({ ok: true, dryRun: false, configUpdated: true, changed: true, updatedEntries: [], unchangedEntries: [], matchedEntries: [], sessionResults: [] });
+    });
+    first.unmount();
+
+    // Reopen dialog: primary MUST be enabled; economy MUST remain disabled with economyTarget!
+    const reopened = render(
+      <SessionSettingsDialog
+        serverId="srv-r3-dual"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const primaryReopened = await screen.findByTestId(`supervision-execution-pool-model-primary-${sharedCap}`) as HTMLSelectElement;
+    const economyReopened = screen.getByTestId(`supervision-execution-pool-model-economy-${sharedCap}`) as HTMLSelectElement;
+    expect(primaryReopened.disabled).toBe(false);
+    expect(economyReopened.disabled).toBe(true);
+    expect(economyReopened.value).toBe(economyTarget);
+
+    await act(async () => {
+      resolveEconomy({ ok: true, dryRun: false, configUpdated: true, changed: true, updatedEntries: [], unchangedEntries: [], matchedEntries: [], sessionResults: [] });
+    });
+    await waitFor(() => expect(economyReopened.disabled).toBe(false));
+    reopened.unmount();
+  });
 });
