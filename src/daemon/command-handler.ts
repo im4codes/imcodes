@@ -845,14 +845,18 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string
           ledgerId,
           normalizeAskQuestionsPayload(event.payload.questions).map(q => q.question).join('\n'),
           'ask_question',
+          { toolUseId: tid, eventId: eid },
         );
       } else if (ledgerId) askAnswerLedger.recordQuestion(event.sessionId, ledgerId, { toolUseId: tid, eventId: eid });
     } else if (isAsyncFallbackMcpAskToolCallEvent({ type: event.type, payload: event.payload })) {
       const tid = resolveAskQuestionEventToolUseId({ eventId: event.eventId, type: event.type, payload: event.payload });
+      const eid = typeof event.eventId === 'string' && event.eventId.trim()
+        ? event.eventId.trim()
+        : undefined;
       if (tid) {
         askAnswerLedger.markMcpAskQuestion(event.sessionId, tid);
         const prompt = extractAskQuestionsFromToolCallPayload(event.payload).map(q => q.question).join('\n');
-        askAnswerLedger.recordAsyncQuestion(event.sessionId, tid, prompt, 'tool_call');
+        askAnswerLedger.recordAsyncQuestion(event.sessionId, tid, prompt, 'tool_call', { toolUseId: tid, eventId: eid });
       }
     } else if (event.type === 'tool.result') {
       const tid = extractToolResultIdentity(event.payload);
@@ -11030,15 +11034,21 @@ async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerL
       ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
       return;
     }
+    let claimedKeyRef: string | undefined;
     const outcome = await runtime.cancelPendingAskQuestion({
       ...(toolUseId ? { toolUseId } : {}),
       ...(eventId ? { eventId } : {}),
       ...(latestQuestion ? { latestQuestion } : {}),
       onClaimed: (claimedKey) => {
         claimed = true;
+        claimedKeyRef = claimedKey;
         askAnswerLedger.markQuestionCancelledForTarget(sessionName, toolUseId, eventId, claimedKey);
+        transportRelay.markBlockingAskQuestionCancelled?.(sessionName, { toolUseId, eventId, claimedKey });
       },
     });
+    if (outcome === ASK_CANCEL_OUTCOMES.CANCELLED) {
+      transportRelay.markBlockingAskQuestionCancelled?.(sessionName, { toolUseId, eventId, claimedKey: claimedKeyRef });
+    }
     logger.info({ sessionName, commandId, toolUseId, eventId, outcome }, 'ask.cancel handled');
     ackOutcome(outcome);
   } catch (err) {

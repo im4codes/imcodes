@@ -638,6 +638,23 @@ describe('AG native ACP', () => {
     expect(provider.getSessionDiagnostics(id)?.promptInFlight).toBe(false);
     expect(errors).toHaveBeenCalledTimes(1);
   });
+  it('cancelAndWait resolves cleanly when promptInFlight is false with agyPendingNativeQuestion active and clears pending question state', async () => {
+    const { provider } = await setup();
+    const id = await route(provider);
+    const state = (provider as any).sessions.get(id);
+    // Simulate ACP prompt already settled while native pending question and reactive state remain active.
+    state.promptInFlight = false;
+    state.replaying = false;
+    state.agyPendingNativeQuestion = { stepIndex: 5 };
+    state.agyReactive = true;
+
+    await expect(provider.cancelAndWait(id)).resolves.toBeUndefined();
+    expect(state.agyPendingNativeQuestion).toBeUndefined();
+    expect(state.agyReactive).toBe(false);
+    // Next send succeeds without throwing "ACP prompt terminal unavailable" or "already busy".
+    await expect(provider.send(id, 'AFTER_NATIVE_QUESTION_CANCEL')).resolves.toBeUndefined();
+  });
+
   it('never cancels or confirms a replacement owner through a captured old Stop', async () => {
     const { provider, requests } = await setup(), id = await route(provider), complete = vi.fn();
     provider.onComplete(complete); await provider.send(id, 'A');
@@ -10086,5 +10103,51 @@ rl.on('line', (line) => {
     const out = await owner.output(2);
     expect(out?.step_index).toBe(1242);
     expect(out?.content).toBe('RESUMED-AFTER-BG-TASK');
+  });
+
+  it('recognizes wrapped call_mcp_tool(ask_user) as an interactive native question across planner response, pending check, and cancel', async () => {
+    const { provider } = await setup('native-child-no-owned-output');
+    const id = await route(provider);
+    const state = (provider as any).sessions.get(id);
+    const nativeId = '603298d6-e256-4d18-b4e8-b2d069146dc9';
+    state.acpSessionId = nativeId;
+    state.promptInFlight = false;
+    state.replaying = false;
+
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 201,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Asking user',
+      tool_calls: [{
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: [{ question: 'Ship now?' }] },
+        },
+      }],
+    });
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 201 });
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+
+    // Non-ask call_mcp_tool must NOT be treated as an interactive question.
+    state.agyPendingNativeQuestion = undefined;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 202,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Searching memory',
+      tool_calls: [{
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'search_memory',
+          Arguments: { query: 'test' },
+        },
+      }],
+    });
+    expect(state.agyPendingNativeQuestion).toBeUndefined();
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
   });
 });

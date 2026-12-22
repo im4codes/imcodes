@@ -2330,4 +2330,94 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
       await runtime.kill();
     }
   });
+
+  it('recognizes wrapped call_mcp_tool(ask_user) in _openTools, cancels after tool row closed, waits for cancelAndWait on non-blocking providers, and rejects stale ids', async () => {
+    const baseProvider = makeProvider();
+    let emitTool!: (sid: string, tool: any) => void;
+    let emitComplete!: (sid: string, msg: any) => void;
+    let resolveStop!: () => void;
+    let stopResolved = false;
+    const cancelAndWait = vi.fn(async () => {
+      await new Promise<void>((resolve) => {
+        resolveStop = () => {
+          stopResolved = true;
+          resolve();
+        };
+      });
+    });
+    const sendCalls: Array<{ text: string; stopResolvedAtSend: boolean }> = [];
+    const provider: TransportProvider = {
+      ...baseProvider,
+      id: 'agy-sdk',
+      onToolCall: vi.fn((cb) => { emitTool = cb; return () => {}; }),
+      onComplete: vi.fn((cb) => { emitComplete = cb; return () => {}; }),
+      send: vi.fn(async (_sid: string, text: string) => {
+        sendCalls.push({ text: typeof text === 'string' ? text : JSON.stringify(text), stopResolvedAtSend: stopResolved });
+      }),
+      cancel: vi.fn(async () => {}),
+      cancelAndWait,
+    };
+
+    const runtime = new TransportSessionRuntime(provider, 'deck_agy_wrapped_ask');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_agy_wrapped_ask',
+        sessionName: 'deck_agy_wrapped_ask',
+        cwd: '/tmp/deck_agy_wrapped_ask',
+      });
+      const providerSid = runtime.providerSessionId!;
+
+      // Turn 1 starts and surfaces a wrapped call_mcp_tool(ask_user) tool call.
+      expect(runtime.send('start turn 1', 'cmd-t1')).toBe('sent');
+      await waitForProviderSend(provider);
+      emitTool(providerSid, {
+        id: 'tu-wrapped-1',
+        name: 'call_mcp_tool',
+        status: 'running',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: [{ question: 'Proceed?' }] },
+        },
+      });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      // Even after the wrapped ask tool row transitions to complete, the active turn is still stuck running.
+      emitTool(providerSid, {
+        id: 'tu-wrapped-1',
+        name: 'call_mcp_tool',
+        status: 'complete',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: [{ question: 'Proceed?' }] },
+        },
+      });
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+
+      // User queues a follow-up message while turn 1 is still stuck.
+      expect(runtime.send('queued after cancel', 'cmd-t2')).toBe('queued');
+      expect(provider.send).toHaveBeenCalledTimes(1);
+
+      // A stale question id from an earlier turn must still be rejected.
+      expect(await runtime.cancelPendingAskQuestion({ toolUseId: 'tu-stale-0' })).toBe(ASK_CANCEL_OUTCOMES.MISMATCH);
+      expect(cancelAndWait).not.toHaveBeenCalled();
+
+      // Matching ask.cancel must cancel the active turn AND wait for cancelAndWait BEFORE draining cmd-t2!
+      const cancelPromise = runtime.cancelPendingAskQuestion({ toolUseId: 'tu-wrapped-1' });
+      await vi.waitFor(() => expect(cancelAndWait).toHaveBeenCalledTimes(1));
+      expect(sendCalls).toHaveLength(1);
+
+      resolveStop();
+      expect(await cancelPromise).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
+      await vi.waitFor(() => expect(sendCalls).toHaveLength(2));
+      expect(sendCalls[1]!.text).toContain('queued after cancel');
+      expect(sendCalls[1]!.stopResolvedAtSend).toBe(true);
+
+      emitComplete(providerSid, { id: 'm2', role: 'assistant', content: 'done', timestamp: Date.now() });
+    } finally {
+      resolveStop?.();
+      await runtime.kill();
+    }
+  });
 });

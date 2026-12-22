@@ -228,6 +228,32 @@ export function markBlockingAskQuestionAnswered(sessionName: string, toolUseId?:
   pendingBlockingAsks.delete(sessionName);
 }
 
+/**
+ * Clear a pending blocking ask after user-initiated `ask.cancel` claims it,
+ * matching either `toolUseId`, `eventId`, or ledger `claimedKey` so the
+ * countdown/promotion timer can never emit a stale card after cancellation.
+ */
+export function markBlockingAskQuestionCancelled(
+  sessionName: string,
+  target?: { toolUseId?: string; eventId?: string; claimedKey?: string },
+): void {
+  const existing = pendingBlockingAsks.get(sessionName);
+  if (!existing) return;
+  const toolUseId = typeof target?.toolUseId === 'string' ? target.toolUseId.trim() : '';
+  const eventId = typeof target?.eventId === 'string' ? target.eventId.trim() : '';
+  const claimedKey = typeof target?.claimedKey === 'string' ? target.claimedKey.trim() : '';
+  const matchesToolUseId = Boolean(
+    (toolUseId && existing.toolUseId === toolUseId)
+    || (claimedKey && existing.toolUseId === claimedKey),
+  );
+  const matchesEventId = Boolean(
+    (eventId && existing.eventId === eventId)
+    || (claimedKey && claimedKey === `event:${existing.eventId}`),
+  );
+  if (!matchesToolUseId && !matchesEventId) return;
+  pendingBlockingAsks.delete(sessionName);
+}
+
 function promotePendingBlockingAsk(
   sessionName: string,
   options?: {

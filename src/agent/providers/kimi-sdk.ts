@@ -10,6 +10,11 @@ import {
 } from '../agy-transcript-bridge.js';
 import { countTokensFallback } from '../../context/tokenizer.js';
 import { AgySubagentTracker, extractAgySubagentEvidenceChildIds, isAgyInteractiveTool, isAgySubagentTool, normalizeAgyToolName, stableJson } from '../agy-subagents.js';
+import { resolveAskQuestionToolCall } from '../../../shared/ask-question-normalize.js';
+
+function isAgyInteractiveToolCall(name: string, input?: unknown): boolean {
+  return isAgyInteractiveTool(name) || resolveAskQuestionToolCall(name, input) !== null;
+}
 import { AgyCompactionWatermark } from '../agy-compaction-watermark.js';
 import { AGY_SDK_PROVIDER_ID, AGY_NATIVE_START_RECOVERY_HINT } from '../../../shared/agy-agent.js';
 import { scrubSensitiveQueryParams } from '../../../shared/logging/redact.js';
@@ -1393,7 +1398,7 @@ export class KimiSdkProvider implements TransportProvider {
       .filter((tool) => tool.status === 'pending' || tool.status === 'in_progress').length;
     const hasNativeRunningTool = this.id === AGY_SDK_PROVIDER_ID
       && state.promptInFlight
-      && (state.agyNativeToolOrder?.some((entry) => !entry.acpSettled && !isAgyInteractiveTool(entry.name)) ?? false);
+      && (state.agyNativeToolOrder?.some((entry) => !entry.acpSettled && !isAgyInteractiveToolCall(entry.name, entry.input)) ?? false);
     const activeToolCount = hasNativeRunningTool ? Math.max(acpActiveToolCount, 1) : acpActiveToolCount;
     const orphanToolCount = !state.promptInFlight && !state.replaying && pendingApprovalCount === 0
       ? acpActiveToolCount
@@ -2356,7 +2361,7 @@ export class KimiSdkProvider implements TransportProvider {
     }
     if (row.type === 'PLANNER_RESPONSE') {
       const hasInteractiveTool = (!row.status || row.status === 'DONE')
-        && Boolean(row.tool_calls?.some(call => typeof call?.name === 'string' && isAgyInteractiveTool(call.name)))
+        && Boolean(row.tool_calls?.some(call => typeof call?.name === 'string' && isAgyInteractiveToolCall(call.name, call.args)))
         && !(row.tool_calls?.some(call => typeof call?.name === 'string' && isAgySubagentTool(call.name)));
       if (hasInteractiveTool && isLiveTranscriptRow) {
         state.agyPendingNativeQuestion = { stepIndex: row.step_index };
@@ -2393,7 +2398,7 @@ export class KimiSdkProvider implements TransportProvider {
       if (row.status !== 'RUNNING' && isNewTranscriptRow) {
         const isCancelStatus = isAgyTranscriptCancelStatus(row.status);
         const isFailureStatus = isAgyTranscriptFailureStatus(row.status);
-        if (matched && isAgyInteractiveTool(matched.orderEntry.name)) {
+        if (matched && isAgyInteractiveToolCall(matched.orderEntry.name, matched.orderEntry.input)) {
           state.agyPendingNativeQuestion = undefined;
           if (isFailureStatus && !state.agyForeground?.isBehindContinuationWatermark(cursor)) {
             state.agyForeground?.clearInteractiveAnchor();
@@ -2405,7 +2410,7 @@ export class KimiSdkProvider implements TransportProvider {
           !matched
           && state.agyPendingNativeQuestion
           && row.step_index > state.agyPendingNativeQuestion.stepIndex
-          && !state.agyNativeToolOrder?.some(entry => isAgyInteractiveTool(entry.name))
+          && !state.agyNativeToolOrder?.some(entry => isAgyInteractiveToolCall(entry.name, entry.input))
         ) {
           state.agyPendingNativeQuestion = undefined;
           if (isFailureStatus && !state.agyForeground?.isBehindContinuationWatermark(cursor)) {
@@ -3116,6 +3121,9 @@ export class KimiSdkProvider implements TransportProvider {
         if (!isCurrent()) return Promise.reject(new Error('ACP session owner changed during Stop'));
         return this.cancel(sessionId);
       }, isCurrent);
+    }
+    if (state && !state.promptInFlight && !state.replaying) {
+      return this.cancel(sessionId);
     }
     const terminal = state && this.promptTerminals.get(state);
     if (!state || !terminal) return Promise.reject(new Error('ACP prompt terminal unavailable'));
@@ -5815,7 +5823,7 @@ export class KimiSdkProvider implements TransportProvider {
       if (
         normalizedStatus !== 'running'
         && merged.kind !== 'plan'
-        && !isAgyInteractiveTool(merged.title)
+        && !isAgyInteractiveToolCall(merged.title, merged.rawInput)
         && !state.agySettledAcpToolCallIds?.has(merged.toolCallId)
       ) {
         (state.agySettledAcpToolCallIds ??= new Set()).add(merged.toolCallId);
@@ -7355,7 +7363,7 @@ function hasMatchingAgyToolInput(entry: AgyNativeOrderEntry, acpRawInput: unknow
 }
 
 function scoreAgySettlementMatch(entry: AgyNativeOrderEntry, settlement: AgyUnmatchedAcpSettlement): 0 | 1 | 2 {
-  if (isAgyInteractiveTool(entry.name) || isAgySubagentTool(entry.name) !== settlement.isSubagent) return 0;
+  if (isAgyInteractiveToolCall(entry.name, entry.input) || isAgySubagentTool(entry.name) !== settlement.isSubagent) return 0;
   // Confirmed tool identity is mandatory; matching input alone must never settle a different tool.
   if (!doesAcpTitleMatchNativeEntry(settlement.title, entry)) return 0;
   const entryHasInput = getAgyEntryMatchableInputs(entry).length > 0;

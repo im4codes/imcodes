@@ -54,6 +54,8 @@ import {
   wireProviderToRelay,
   emitTransportUserMessage,
   broadcastProviderStatus,
+  markBlockingAskQuestionCancelled,
+  promotePrematureBlockingAskQuestion,
   __testing__ as relayTesting,
 } from '../../src/daemon/transport-relay.js';
 
@@ -4043,5 +4045,46 @@ process.stdin.on('data', (d) => {
       error: 'The stream was interrupted. Please continue the task you were working on.',
       code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
     });
+  });
+
+  it('markBlockingAskQuestionCancelled clears pendingBlockingAsks by toolUseId, eventId, or event-claimedKey while ignoring mismatched targets', () => {
+    const setupBlockingAsk = (sessionName: string, toolUseId: string) => {
+      let pending = true;
+      const { provider, fireTool } = makeMockProvider({
+        blockingQuestions: true,
+        hasPendingQuestion: () => pending,
+      });
+      wireProviderToRelay(provider);
+      fireTool(sessionName, {
+        id: toolUseId,
+        name: 'AskUserQuestion',
+        status: 'complete',
+        input: { questions: [{ question: 'Continue?' }] },
+      });
+      pending = false;
+      emitMock.mockClear();
+    };
+
+    // 1. Mismatched target must NOT clear pendingBlockingAsks.
+    setupBlockingAsk('sess-cancel-mismatch', 'tu-blk-1');
+    markBlockingAskQuestionCancelled('sess-cancel-mismatch', { toolUseId: 'tu-other', eventId: 'evt-other' });
+    expect(promotePrematureBlockingAskQuestion('sess-cancel-mismatch')).toBe(true);
+    expect(emitMock.mock.calls.some(([, type]) => type === 'ask.question')).toBe(true);
+
+    // 2. Matching toolUseId clears pendingBlockingAsks so promotion never fires.
+    setupBlockingAsk('sess-cancel-tid', 'tu-blk-2');
+    markBlockingAskQuestionCancelled('sess-cancel-tid', { toolUseId: 'tu-blk-2' });
+    expect(promotePrematureBlockingAskQuestion('sess-cancel-tid')).toBe(false);
+    expect(emitMock.mock.calls.some(([, type]) => type === 'ask.question')).toBe(false);
+
+    // 3. Matching eventId clears pendingBlockingAsks.
+    setupBlockingAsk('sess-cancel-eid', 'tu-blk-3');
+    markBlockingAskQuestionCancelled('sess-cancel-eid', { eventId: 'transport-ask:sess-cancel-eid:tu-blk-3' });
+    expect(promotePrematureBlockingAskQuestion('sess-cancel-eid')).toBe(false);
+
+    // 4. Matching claimedKey (`event:<eventId>`) clears pendingBlockingAsks.
+    setupBlockingAsk('sess-cancel-claimed', 'tu-blk-4');
+    markBlockingAskQuestionCancelled('sess-cancel-claimed', { claimedKey: 'event:transport-ask:sess-cancel-claimed:tu-blk-4' });
+    expect(promotePrematureBlockingAskQuestion('sess-cancel-claimed')).toBe(false);
   });
 });

@@ -198,15 +198,11 @@ export class AskAnswerLedger {
     }
   }
 
-  /** Record the newest ask.question identity surfaced for a session so older superseded questions can be rejected. */
-  recordQuestion(
-    sessionName: string,
-    toolUseId: string,
+  private recordLatestQuestionBinding(
+    trimmedSession: string,
+    trimmedId: string,
     binding?: { toolUseId?: string; eventId?: string },
   ): void {
-    const trimmedSession = sessionName.trim();
-    const trimmedId = toolUseId.trim();
-    if (!trimmedSession || !trimmedId) return;
     const trimmedToolUseId = typeof binding?.toolUseId === 'string' && binding.toolUseId.trim()
       ? binding.toolUseId.trim()
       : (!binding ? trimmedId : undefined);
@@ -221,6 +217,18 @@ export class AskAnswerLedger {
       ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
     });
     evictOldest(this.latestQuestionBindingBySession);
+  }
+
+  /** Record the newest ask.question identity surfaced for a session so older superseded questions can be rejected. */
+  recordQuestion(
+    sessionName: string,
+    toolUseId: string,
+    binding?: { toolUseId?: string; eventId?: string },
+  ): void {
+    const trimmedSession = sessionName.trim();
+    const trimmedId = toolUseId.trim();
+    if (!trimmedSession || !trimmedId) return;
+    this.recordLatestQuestionBinding(trimmedSession, trimmedId, binding);
     AskAnswerLedger.addBoundedKey(this.liveQuestions, AskAnswerLedger.questionKey(trimmedSession, trimmedId));
   }
 
@@ -326,19 +334,28 @@ export class AskAnswerLedger {
     toolUseId: string,
     prompt: string,
     source: 'ask_question' | 'tool_call' = 'ask_question',
+    binding?: { toolUseId?: string; eventId?: string },
   ): void {
+    const trimmedSession = sessionName.trim();
+    const trimmedId = toolUseId.trim();
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
-    this.liveQuestions.delete(AskAnswerLedger.questionKey(sessionName.trim(), toolUseId.trim()));
+    this.liveQuestions.delete(AskAnswerLedger.questionKey(trimmedSession, trimmedId));
     if (source === 'tool_call' && this.failedFallbackToolResults.has(key)) return;
     const existing = this.asyncQuestions.get(key);
     if (!existing) {
       this.asyncQuestions.set(key, { prompt, source });
       evictOldest(this.asyncQuestions);
+      if (trimmedSession && trimmedId) {
+        this.recordLatestQuestionBinding(trimmedSession, trimmedId, binding);
+      }
       return;
     }
     if (source === 'ask_question') {
       existing.prompt = prompt;
       existing.source = 'ask_question';
+      if (trimmedSession && trimmedId) {
+        this.recordLatestQuestionBinding(trimmedSession, trimmedId, binding);
+      }
     }
   }
 

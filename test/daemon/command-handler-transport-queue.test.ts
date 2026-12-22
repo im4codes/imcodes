@@ -2052,6 +2052,104 @@ describe('handleWebCommand transport queue behavior', () => {
       })]);
     });
 
+    it('updates latestQuestion binding for nonBlocking ask.question and tool_call fallback so ask.cancel cancels the newest card instead of stale prior card', async () => {
+      const cancelPendingAskQuestion = vi.fn(async (target: { onClaimed?: (k: string) => void }) => {
+        target.onClaimed?.('toolu_nb_2');
+        return ASK_CANCEL_OUTCOMES.CANCELLED;
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: vi.fn(() => 'sent'),
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion,
+      });
+
+      // Emit an older blocking question first.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_old_blocking',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'toolu_old_blocking',
+            questions: [{ question: 'Old blocking?' }],
+          },
+        });
+      }
+
+      // Now emit a newer nonBlocking ask.question (e.g. agy-sdk / mcpAskUser).
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_nb_2',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'toolu_nb_2',
+            nonBlocking: true,
+            mcpAskUser: true,
+            questions: [{ question: 'New non-blocking?' }],
+          },
+        });
+      }
+
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_nb_2',
+        eventId: 'evt_nb_2',
+        commandId: 'cmd-cancel-nb-2',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(cancelPendingAskQuestion).toHaveBeenCalledWith(expect.objectContaining({
+        toolUseId: 'toolu_nb_2',
+        eventId: 'evt_nb_2',
+        latestQuestion: { key: 'toolu_nb_2', toolUseId: 'toolu_nb_2', eventId: 'evt_nb_2' },
+      }));
+      expect(ackCalls('cmd-cancel-nb-2')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+
+      // Emit a wrapped call_mcp_tool(ask_user) fallback event and confirm latestQuestion updates to it too.
+      cancelPendingAskQuestion.mockClear();
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_fb_3',
+          type: 'tool.call',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolCallId: 'toolu_fb_3',
+            tool: 'call_mcp_tool',
+            input: {
+              ServerName: 'imcodes-memory',
+              ToolName: 'ask_user',
+              Arguments: { questions: [{ question: 'Fallback ask?' }] },
+            },
+          },
+        });
+      }
+
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_fb_3',
+        eventId: 'evt_fb_3',
+        commandId: 'cmd-cancel-fb-3',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(cancelPendingAskQuestion).toHaveBeenCalledWith(expect.objectContaining({
+        toolUseId: 'toolu_fb_3',
+        eventId: 'evt_fb_3',
+        latestQuestion: { key: 'toolu_fb_3', toolUseId: 'toolu_fb_3', eventId: 'evt_fb_3' },
+      }));
+      expect(ackCalls('cmd-cancel-fb-3')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+    });
+
     it('keeps the legacy fire-and-forget behaviour (no ack) for a browser that sends no commandId', async () => {
       const answerPendingQuestion = vi.fn(() => true);
       getProviderMock.mockReturnValue({ id: 'mock-provider', answerPendingQuestion });
