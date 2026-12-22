@@ -3,7 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import {
   REMOTE_VOICE_ENV_ASR_DEVICE_ID,
+  REMOTE_VOICE_ERROR_CODES,
+  REMOTE_VOICE_HTTP_ASR_INITIAL_STRIDE_MS,
   REMOTE_VOICE_HTTP_ASR_MAX_AUDIO_BYTES,
+  REMOTE_VOICE_HTTP_ASR_MAX_SEGMENT_MS,
+  REMOTE_VOICE_HTTP_ASR_STRIDE_MS,
   REMOTE_VOICE_MAX_NICKNAME_CHARS,
   REMOTE_VOICE_MAX_PCM_CHUNK_BYTES,
   REMOTE_VOICE_PRIMARY_PROVIDER_PREF_KEY,
@@ -17,6 +21,7 @@ import {
   isValidPcmBase64Chunk,
   isValidRemoteVoiceModel,
   isValidRemoteVoiceModelRegistration,
+  joinRemoteVoiceTranscriptSegments,
   parseRemoteVoiceInboundFrame,
   resolveOpenAiTranscriptionEndpoint,
   resolveSessionTranscriptResult,
@@ -3099,5 +3104,1050 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       },
     });
     expect(evilRes.headers.get('access-control-allow-origin')).toBeNull();
+  });
+});
+
+describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () => {
+  function makeAudiblePcm(sampleCount: number, amplitude = 2400): Buffer {
+    const buf = Buffer.alloc(sampleCount * 2);
+    for (let i = 0; i < sampleCount; i += 1) {
+      buf.writeInt16LE(i % 2 === 0 ? amplitude : -amplitude, i * 2);
+    }
+    return buf;
+  }
+
+  function makeSilentPcm(sampleCount: number): Buffer {
+    return Buffer.alloc(sampleCount * 2, 0);
+  }
+
+  function extractWavDataByteLen(init?: RequestInit): number {
+    const fd = init?.body as FormData;
+    const file = fd.get('file') as File;
+    return Math.max(0, file.size - 44);
+  }
+
+  async function waitFor(cond: () => boolean, timeoutMs = 2000): Promise<void> {
+    const start = Date.now();
+    while (!cond()) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error('Timed out waiting for streaming ASR condition');
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+
+  it('exports desktop-aligned timing constants and joins CJK/Latin segments cleanly', () => {
+    expect(REMOTE_VOICE_HTTP_ASR_INITIAL_STRIDE_MS).toBe(800);
+    expect(REMOTE_VOICE_HTTP_ASR_STRIDE_MS).toBe(1_000);
+    expect(REMOTE_VOICE_HTTP_ASR_MAX_SEGMENT_MS).toBe(13_500);
+
+    expect(joinRemoteVoiceTranscriptSegments('', '')).toBe('');
+    expect(joinRemoteVoiceTranscriptSegments('  你好  ', '')).toBe('你好');
+    expect(joinRemoteVoiceTranscriptSegments('', '  world  ')).toBe('world');
+    expect(joinRemoteVoiceTranscriptSegments('你好', '世界')).toBe('你好世界');
+    expect(joinRemoteVoiceTranscriptSegments('hello', 'world')).toBe('hello world');
+    expect(joinRemoteVoiceTranscriptSegments('v2', 'release')).toBe('v2 release');
+    expect(joinRemoteVoiceTranscriptSegments('测试', 'API')).toBe('测试API');
+    expect(joinRemoteVoiceTranscriptSegments('hello,', 'world')).toBe('hello,world');
+  });
+
+  it('streams partials at 0.8s initial and 1.0s stride, then converges without duplicate request on stop', async () => {
+    const wavBytes: number[] = [];
+    const responses = ['你好', '你好世界', '你好世界，正在测试'];
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      wavBytes.push(extractWavDataByteLen(init));
+      const text = responses[wavBytes.length - 1] ?? '你好世界，正在测试';
+      return new Response(JSON.stringify({ text }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const hub = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 1_000,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      { id: 'asr_stream', name: 'Stream ASR', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const ws = { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(ws, 'u-stream');
+    const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+
+    await proto.handleRawMessage(ws, 'u-stream', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 's-pace',
+      targetDeviceId: 'asr_stream',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+
+    // 0.7s -> below 0.8s initial stride -> zero calls
+    await proto.handleRawMessage(ws, 'u-stream', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 's-pace',
+      pcmBase64: makeAudiblePcm(11_200).toString('base64'),
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(mockFetch).toHaveBeenCalledTimes(0);
+
+    // +0.1s (= 0.8s = 12,800 samples = 25,600 bytes) -> first partial!
+    await proto.handleRawMessage(ws, 'u-stream', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 's-pace',
+      pcmBase64: makeAudiblePcm(1_600).toString('base64'),
+    }));
+    await waitFor(() => sent.some((f) => f.type === 'voice.session.result' && f.isFinal === false));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(wavBytes[0]).toBe(25_600);
+
+    // +0.9s (= 1.7s total, only 0.9s new < 1.0s stride) -> no second call yet
+    await proto.handleRawMessage(ws, 'u-stream', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 's-pace',
+      pcmBase64: makeAudiblePcm(14_400).toString('base64'),
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    // +0.1s (= 1.8s total, 1.0s new) -> second partial!
+    await proto.handleRawMessage(ws, 'u-stream', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 's-pace',
+      pcmBase64: makeAudiblePcm(1_600).toString('base64'),
+    }));
+    await waitFor(() => sent.filter((f) => f.type === 'voice.session.result' && f.isFinal === false).length === 2);
+    expect(wavBytes[1]).toBe(57_600);
+
+    // Stop with NO new audio -> must emit isFinal: true with zero redundant 3rd request!
+    await proto.handleRawMessage(ws, 'u-stream', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-pace' }));
+    await waitFor(() => sent.some((f) => f.type === 'voice.session.end'));
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(sent.filter((f) => f.type === 'voice.session.result')).toEqual([
+      { type: 'voice.session.result', sessionId: 's-pace', text: '你好', isFinal: false },
+      { type: 'voice.session.result', sessionId: 's-pace', text: '你好世界', isFinal: false },
+      { type: 'voice.session.result', sessionId: 's-pace', text: '你好世界', isFinal: true },
+    ]);
+    expect(hub.getActiveSessionCount()).toBe(0);
+    hub.stop();
+  });
+
+  it('enforces single-flight decoding per session and catches up after slow partial returns', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const callBytes: number[] = [];
+    let releaseFirst: (() => void) | null = null;
+
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      inFlight += 1;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      callBytes.push(extractWavDataByteLen(init));
+      const idx = callBytes.length;
+      if (idx === 1) {
+        await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      }
+      inFlight -= 1;
+      return new Response(JSON.stringify({ text: idx === 1 ? '第一段' : '第一段第二段' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const hub = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 200,
+      httpAsrStrideMs: 200,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      { id: 'asr_sf', name: 'SF', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const ws = { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(ws, 'u-sf');
+    const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+
+    await proto.handleRawMessage(ws, 'u-sf', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 's-sf',
+      targetDeviceId: 'asr_sf',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+
+    // 0.2s starts request #1 (held open)
+    await proto.handleRawMessage(ws, 'u-sf', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 's-sf',
+      pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+    }));
+    await waitFor(() => mockFetch.mock.calls.length === 1);
+
+    // Flood 3 more 0.2s chunks while #1 is still in flight -> MUST NOT overlap!
+    for (let i = 0; i < 3; i += 1) {
+      await proto.handleRawMessage(ws, 'u-sf', JSON.stringify({
+        type: 'voice.session.audio',
+        sessionId: 's-sf',
+        pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+      }));
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(maxInFlight).toBe(1);
+
+    // Release #1 -> catch-up request #2 automatically runs with full 0.8s buffer (25,600 bytes)
+    releaseFirst!();
+    await waitFor(() => mockFetch.mock.calls.length === 2);
+    await waitFor(() => sent.some((f) => f.type === 'voice.session.result' && f.text === '第一段第二段'));
+    expect(maxInFlight).toBe(1);
+    expect(callBytes).toEqual([6_400, 25_600]);
+
+    await proto.handleRawMessage(ws, 'u-sf', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-sf' }));
+    await waitFor(() => sent.some((f) => f.type === 'voice.session.end'));
+    expect(hub.getActiveSessionCount()).toBe(0);
+    hub.stop();
+  });
+
+  it('rolls over at maxSegmentMs keeping 2-byte PCM alignment and uploads only the new segment in segment 2', async () => {
+    const callSizes: number[] = [];
+    const responses = ['hello', 'world'];
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const sz = extractWavDataByteLen(init);
+      callSizes.push(sz);
+      // Every uploaded WAV PCM payload MUST be strictly 16-bit aligned (even bytes).
+      expect(sz % 2).toBe(0);
+      const text = responses[callSizes.length - 1] ?? 'world';
+      return new Response(JSON.stringify({ text }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const hub = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 1_000,
+      httpAsrInitialStrideMs: 500,
+      httpAsrStrideMs: 500,
+      httpAsrMaxSegmentMs: 400, // 400ms @ 16kHz = 6,400 samples = 12,800 bytes
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      { id: 'asr_roll', name: 'Roll', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const ws = { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(ws, 'u-roll');
+    const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+
+    await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 's-roll',
+      targetDeviceId: 'asr_roll',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+
+    // Send 600ms (19,200 bytes) in one chunk -> splits at exact 12,800 bytes (seg 1) + 6,400 bytes (seg 2)
+    await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 's-roll',
+      pcmBase64: makeAudiblePcm(9_600).toString('base64'),
+    }));
+    await waitFor(() => sent.some((f) => f.type === 'voice.session.result' && f.text === 'hello' && f.isFinal === false));
+    await proto.handleRawMessage(ws, 'u-roll', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-roll' }));
+    await waitFor(() => sent.some((f) => f.type === 'voice.session.end'));
+
+    expect(callSizes).toEqual([12_800, 6_400]);
+    const finalRes = sent.find((f) => f.type === 'voice.session.result' && f.isFinal === true);
+    expect(finalRes).toEqual({
+      type: 'voice.session.result',
+      sessionId: 's-roll',
+      text: 'hello world',
+      isFinal: true,
+    });
+    expect(hub.getActiveSessionCount()).toBe(0);
+    hub.stop();
+  });
+
+  it('survives partial upstream failure and handles stop race (cancels stale partial when new audio arrives, reuses in-flight when no new audio)', async () => {
+    let callIdx = 0;
+    const abortedFlags: boolean[] = [];
+    let releaseSecond: (() => void) | null = null;
+
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      callIdx += 1;
+      const myIdx = callIdx;
+      if (myIdx === 1) {
+        abortedFlags.push(Boolean(init?.signal?.aborted));
+        // Partial #1 fails with 500 -> must NOT kill session!
+        return new Response('upstream boom', { status: 500 });
+      }
+      if (myIdx === 2) {
+        return await new Promise<Response>((resolve, reject) => {
+          const onAbort = () => {
+            abortedFlags.push(true);
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+          releaseSecond = () => {
+            init?.signal?.removeEventListener('abort', onAbort);
+            abortedFlags.push(false);
+            resolve(new Response(JSON.stringify({ text: '不会用到' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          };
+        });
+      }
+      abortedFlags.push(Boolean(init?.signal?.aborted));
+      return new Response(JSON.stringify({ text: '完整终稿' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const hub = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 200,
+      httpAsrStrideMs: 200,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      { id: 'asr_race', name: 'Race', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const ws = { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(ws, 'u-race');
+    const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+
+    await proto.handleRawMessage(ws, 'u-race', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 's-race',
+      targetDeviceId: 'asr_race',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+
+    // Call #1 fails with 500 -> session stays alive!
+    await proto.handleRawMessage(ws, 'u-race', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 's-race',
+      pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+    }));
+    await waitFor(() => callIdx === 1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sent.some((f) => f.type === 'voice.session.error')).toBe(false);
+    expect(hub.getActiveSessionCount()).toBe(1);
+
+    // Call #2 starts (held open)
+    await proto.handleRawMessage(ws, 'u-race', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 's-race',
+      pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+    }));
+    await waitFor(() => callIdx === 2);
+
+    // New audio arrives, then stop -> MUST abort stale partial #2 and run final call #3!
+    await proto.handleRawMessage(ws, 'u-race', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 's-race',
+      pcmBase64: makeAudiblePcm(1_600).toString('base64'),
+    }));
+    await proto.handleRawMessage(ws, 'u-race', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-race' }));
+    await waitFor(() => sent.some((f) => f.type === 'voice.session.end'));
+    expect(abortedFlags[1]).toBe(true);
+    expect(sent).toContainEqual({ type: 'voice.session.result', sessionId: 's-race', text: '完整终稿', isFinal: true });
+    expect(releaseSecond).not.toBeNull();
+
+    // Case B: stop while partial is in flight WITH NO new audio -> reuses in-flight result, zero extra request!
+    let reuseCalls = 0;
+    let releaseReuse: (() => void) | null = null;
+    const hub2 = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 200,
+      httpAsrStrideMs: 200,
+      fetchFn: vi.fn(async () => {
+        reuseCalls += 1;
+        await new Promise<void>((resolve) => { releaseReuse = resolve; });
+        return new Response(JSON.stringify({ text: '直接复用' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as unknown as typeof fetch,
+    });
+    hub2.setServerAsrServices([
+      { id: 'asr_reuse', name: 'Reuse', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+    const sent2: Array<Record<string, unknown>> = [];
+    const ws2 = { readyState: WebSocket.OPEN, send: (d: string) => sent2.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub2.handleConnection(ws2, 'u-reuse');
+    const p2 = hub2 as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+    await p2.handleRawMessage(ws2, 'u-reuse', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-reuse', targetDeviceId: 'asr_reuse', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    await p2.handleRawMessage(ws2, 'u-reuse', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-reuse', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+    }));
+    await waitFor(() => reuseCalls === 1);
+    await p2.handleRawMessage(ws2, 'u-reuse', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-reuse' }));
+    releaseReuse!();
+    await waitFor(() => sent2.some((f) => f.type === 'voice.session.end'));
+    expect(reuseCalls).toBe(1);
+    expect(sent2.filter((f) => f.type === 'voice.session.result')).toEqual([
+      { type: 'voice.session.result', sessionId: 's-reuse', text: '直接复用', isFinal: true },
+    ]);
+
+    hub.stop();
+    hub2.stop();
+  });
+
+  it('aborts in-flight streaming request cleanly with zero frame leakage, skips tail silence, holds isolated single hotword, scales by sampleRate, and isolates concurrent sessions', async () => {
+    let signalAbortedOnAbort = false;
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const fd = init?.body as FormData;
+      const model = String(fd.get('model'));
+      if (model === 'hang-model') {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            signalAbortedOnAbort = true;
+            reject(new DOMException('Aborted', 'AbortError'));
+          }, { once: true });
+        });
+      }
+      if (model === 'hotword-model') {
+        return new Response(JSON.stringify({ text: 'IM.codes' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      const bytes = extractWavDataByteLen(init);
+      return new Response(JSON.stringify({ text: `${model}:${bytes}` }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    const hub = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 500,
+      httpAsrStrideMs: 500,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      { id: 'asr_hang', name: 'Hang', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'hang-model', enabled: true, source: 'admin' },
+      { id: 'asr_hw', name: 'HW', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'hotword-model', enabled: true, source: 'admin' },
+      { id: 'asr_a', name: 'A', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'mA', enabled: true, source: 'admin' },
+      { id: 'asr_b', name: 'B', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'mB', enabled: true, source: 'admin' },
+    ], false);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const ws = { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(ws, 'u-mix');
+    const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+
+    // 1. Abort cancels in-flight partial with zero trailing frames
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-abort', targetDeviceId: 'asr_hang', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-abort', pcmBase64: makeAudiblePcm(8_000).toString('base64'),
+    }));
+    await waitFor(() => mockFetch.mock.calls.length === 1);
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({ type: 'voice.session.abort', sessionId: 's-abort' }));
+    await waitFor(() => signalAbortedOnAbort);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sent.filter((f) => f.sessionId === 's-abort' && (f.type === 'voice.session.result' || f.type === 'voice.session.end'))).toEqual([]);
+
+    // 2. Tail silence skip + 24kHz sampleRate stride scaling (500ms @ 24kHz = 12,000 samples = 24,000 bytes)
+    //    WS parser strictly requires 16kHz on the wire; invoke startSession directly to test hub's dynamic sampleRate scaling.
+    const internalHub = hub as unknown as {
+      startSession: (ws: WebSocket, u: string, frame: { sessionId: string; targetDeviceId: string; sampleRate: number }) => Promise<void>;
+    };
+    const callsBefore24k = mockFetch.mock.calls.length;
+    await internalHub.startSession(ws, 'u-mix', {
+      sessionId: 's-24k', targetDeviceId: 'asr_a', sampleRate: 24_000,
+    });
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-24k', pcmBase64: makeAudiblePcm(8_000).toString('base64'), // < 500ms @ 24kHz
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(mockFetch.mock.calls.length).toBe(callsBefore24k);
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-24k', pcmBase64: makeAudiblePcm(4_000).toString('base64'), // = 500ms @ 24kHz
+    }));
+    await waitFor(() => sent.some((f) => f.sessionId === 's-24k' && f.text === 'mA:24000' && f.isFinal === false));
+    // Send 600ms pure tail silence -> MUST skip upstream request!
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-24k', pcmBase64: makeSilentPcm(14_400).toString('base64'),
+    }));
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-24k' }));
+    await waitFor(() => sent.some((f) => f.sessionId === 's-24k' && f.type === 'voice.session.end'));
+    expect(mockFetch.mock.calls.length).toBe(callsBefore24k + 1);
+    expect(sent).toContainEqual({ type: 'voice.session.result', sessionId: 's-24k', text: 'mA:24000', isFinal: true });
+
+    // 3. Isolated single hotword NOT emitted as partial interim during streaming
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-hw', targetDeviceId: 'asr_hw', sampleRate: REMOTE_VOICE_SAMPLE_RATE, hotwords: ['IM.codes'],
+    }));
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-hw', pcmBase64: makeAudiblePcm(8_000).toString('base64'),
+    }));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sent.filter((f) => f.sessionId === 's-hw' && f.type === 'voice.session.result' && f.isFinal === false)).toEqual([]);
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({ type: 'voice.session.abort', sessionId: 's-hw' }));
+
+    // 4. Concurrent independent streaming sessions do not interfere
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-c1', targetDeviceId: 'asr_a', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    await proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-c2', targetDeviceId: 'asr_b', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    await Promise.all([
+      proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-c1', pcmBase64: makeAudiblePcm(8_000).toString('base64'),
+      })),
+      proto.handleRawMessage(ws, 'u-mix', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-c2', pcmBase64: makeAudiblePcm(8_000).toString('base64'),
+      })),
+    ]);
+    await waitFor(() =>
+      sent.some((f) => f.sessionId === 's-c1' && f.text === 'mA:16000')
+      && sent.some((f) => f.sessionId === 's-c2' && f.text === 'mB:16000')
+    );
+    await Promise.all([
+      proto.handleRawMessage(ws, 'u-mix', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-c1' })),
+      proto.handleRawMessage(ws, 'u-mix', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-c2' })),
+    ]);
+    await waitFor(() =>
+      sent.some((f) => f.sessionId === 's-c1' && f.type === 'voice.session.end')
+      && sent.some((f) => f.sessionId === 's-c2' && f.type === 'voice.session.end')
+    );
+
+    expect(hub.getActiveSessionCount()).toBe(0);
+    hub.stop();
+  });
+
+  it('retries failed partial on stop (no new audio / trailing silence), throttles retries, and emits UPSTREAM_ERROR when retry or rollover has no fallback', async () => {
+    const mkWs = (sent: Array<Record<string, unknown>>) => ({
+      readyState: WebSocket.OPEN,
+      send: (d: string) => sent.push(JSON.parse(d)),
+      on: () => {},
+      close: () => {},
+    }) as unknown as WebSocket;
+
+    // 1. Partial 500 -> small chunk throttled -> stop with NO new audio retries and succeeds
+    let c1 = 0;
+    const hub1 = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 200,
+      httpAsrStrideMs: 200,
+      fetchFn: vi.fn(async () => {
+        c1 += 1;
+        if (c1 === 1) return new Response('boom', { status: 500 });
+        return new Response(JSON.stringify({ text: '重试成功' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as unknown as typeof fetch,
+    });
+    hub1.setServerAsrServices([
+      { id: 'asr_r1', name: 'R1', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+    const s1: Array<Record<string, unknown>> = [];
+    const ws1 = mkWs(s1);
+    hub1.handleConnection(ws1, 'u-r1');
+    const p1 = hub1 as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+    await p1.handleRawMessage(ws1, 'u-r1', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-r1', targetDeviceId: 'asr_r1', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    await p1.handleRawMessage(ws1, 'u-r1', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-r1', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+    }));
+    await waitFor(() => c1 === 1);
+    await new Promise((r) => setTimeout(r, 20));
+    // Small extra chunk (< 200ms stride) must NOT spin-loop retry
+    await p1.handleRawMessage(ws1, 'u-r1', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-r1', pcmBase64: makeAudiblePcm(320).toString('base64'),
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(c1).toBe(1);
+    // Stop with no further audio MUST retry because lastDecodedSegmentBytes is still 0
+    await p1.handleRawMessage(ws1, 'u-r1', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-r1' }));
+    await waitFor(() => s1.some((f) => f.type === 'voice.session.end'));
+    expect(c1).toBe(2);
+    expect(s1).toContainEqual({ type: 'voice.session.result', sessionId: 's-r1', text: '重试成功', isFinal: true });
+    hub1.stop();
+
+    // 2. Partial 500 -> trailing silence + stop MUST still retry (must not drop earlier speech as silence)
+    let c2 = 0;
+    const hub2 = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 200,
+      httpAsrStrideMs: 200,
+      fetchFn: vi.fn(async () => {
+        c2 += 1;
+        if (c2 === 1) return new Response('boom', { status: 500 });
+        return new Response(JSON.stringify({ text: '静音前语音' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as unknown as typeof fetch,
+    });
+    hub2.setServerAsrServices([
+      { id: 'asr_r2', name: 'R2', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+    const s2: Array<Record<string, unknown>> = [];
+    const ws2 = mkWs(s2);
+    hub2.handleConnection(ws2, 'u-r2');
+    const p2 = hub2 as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+    await p2.handleRawMessage(ws2, 'u-r2', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-r2', targetDeviceId: 'asr_r2', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    await p2.handleRawMessage(ws2, 'u-r2', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-r2', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+    }));
+    await waitFor(() => c2 === 1);
+    await new Promise((r) => setTimeout(r, 20));
+    await p2.handleRawMessage(ws2, 'u-r2', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-r2', pcmBase64: makeSilentPcm(1_600).toString('base64'),
+    }));
+    await p2.handleRawMessage(ws2, 'u-r2', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-r2' }));
+    await waitFor(() => s2.some((f) => f.type === 'voice.session.end'));
+    expect(c2).toBe(2);
+    expect(s2).toContainEqual({ type: 'voice.session.result', sessionId: 's-r2', text: '静音前语音', isFinal: true });
+    hub2.stop();
+
+    // 3. Partial 500 -> stop and final retry also 500 -> MUST emit UPSTREAM_ERROR (no silent end)
+    let c3 = 0;
+    const hub3 = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 200,
+      httpAsrStrideMs: 200,
+      fetchFn: vi.fn(async () => {
+        c3 += 1;
+        return new Response('still failing', { status: 500 });
+      }) as unknown as typeof fetch,
+    });
+    hub3.setServerAsrServices([
+      { id: 'asr_r3', name: 'R3', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+    const s3: Array<Record<string, unknown>> = [];
+    const ws3 = mkWs(s3);
+    hub3.handleConnection(ws3, 'u-r3');
+    const p3 = hub3 as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+    await p3.handleRawMessage(ws3, 'u-r3', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-r3', targetDeviceId: 'asr_r3', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    await p3.handleRawMessage(ws3, 'u-r3', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-r3', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+    }));
+    await waitFor(() => c3 === 1);
+    // Ensure partial #1 settled (not still in-flight) before stop arrives so stop triggers final retry
+    await new Promise((r) => setTimeout(r, 20));
+    await p3.handleRawMessage(ws3, 'u-r3', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-r3' }));
+    await waitFor(() => s3.some((f) => f.type === 'voice.session.error'));
+    expect(c3).toBe(2);
+    expect(s3.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
+    expect(s3.some((f) => f.type === 'voice.session.end')).toBe(false);
+    expect(hub3.getActiveSessionCount()).toBe(0);
+    hub3.stop();
+
+    // 4. Full-segment rollover fails with NO trusted fallback text -> MUST emit UPSTREAM_ERROR (no silent drop)
+    let c4 = 0;
+    const hub4 = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 500,
+      httpAsrStrideMs: 500,
+      httpAsrMaxSegmentMs: 400,
+      fetchFn: vi.fn(async () => {
+        c4 += 1;
+        return new Response('rollover boom', { status: 500 });
+      }) as unknown as typeof fetch,
+    });
+    hub4.setServerAsrServices([
+      { id: 'asr_r4', name: 'R4', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+    const s4: Array<Record<string, unknown>> = [];
+    const ws4 = mkWs(s4);
+    hub4.handleConnection(ws4, 'u-r4');
+    const p4 = hub4 as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+    await p4.handleRawMessage(ws4, 'u-r4', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-r4', targetDeviceId: 'asr_r4', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    // 600ms > 400ms maxSegmentMs triggers rollover with zero prior partial text
+    await p4.handleRawMessage(ws4, 'u-r4', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-r4', pcmBase64: makeAudiblePcm(9_600).toString('base64'),
+    }));
+    await waitFor(() => s4.some((f) => f.type === 'voice.session.error'));
+    expect(c4).toBe(1);
+    expect(s4.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR);
+    expect(hub4.getActiveSessionCount()).toBe(0);
+    hub4.stop();
+  });
+
+  it('does not emit isFinal:false when stop arrives during an in-flight segment rollover', async () => {
+    let callIdx = 0;
+    let releaseRollover: (() => void) | null = null;
+    const mockFetch = vi.fn(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        await new Promise<void>((resolve) => { releaseRollover = resolve; });
+        return new Response(JSON.stringify({ text: '第一段' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ text: '第二段' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    const hub = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 500,
+      httpAsrStrideMs: 500,
+      httpAsrMaxSegmentMs: 400,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      { id: 'asr_rstop', name: 'RStop', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const ws = { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(ws, 'u-rstop');
+    const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+
+    await proto.handleRawMessage(ws, 'u-rstop', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-rstop', targetDeviceId: 'asr_rstop', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    // Trigger rollover (600ms > 400ms maxSegmentMs)
+    await proto.handleRawMessage(ws, 'u-rstop', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-rstop', pcmBase64: makeAudiblePcm(9_600).toString('base64'),
+    }));
+    await waitFor(() => callIdx === 1);
+
+    // Stop arrives while rollover is still in-flight
+    await proto.handleRawMessage(ws, 'u-rstop', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-rstop' }));
+    releaseRollover!();
+    await waitFor(() => sent.some((f) => f.type === 'voice.session.end'));
+
+    expect(sent.filter((f) => f.type === 'voice.session.result' && f.isFinal === false)).toEqual([]);
+    expect(sent.filter((f) => f.type === 'voice.session.result' && f.isFinal === true)).toEqual([
+      { type: 'voice.session.result', sessionId: 's-rstop', text: '第一段第二段', isFinal: true },
+    ]);
+    expect(hub.getActiveSessionCount()).toBe(0);
+    hub.stop();
+  });
+
+  it('cancels open non-2xx upstream error response body before starting the next request', async () => {
+    const events: string[] = [];
+    let callIdx = 0;
+
+    const mockFetch = vi.fn(async () => {
+      callIdx += 1;
+      events.push(`fetch_${callIdx}_start`);
+      if (callIdx === 1) {
+        const openErrorBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('partial error'));
+            // Intentionally keep stream open until explicitly canceled
+          },
+          async cancel() {
+            events.push('error_body_cancel_start');
+            await new Promise((r) => setTimeout(r, 25));
+            events.push('error_body_cancel_done');
+          },
+        });
+        return new Response(openErrorBody, { status: 502, headers: { 'content-type': 'text/plain' } });
+      }
+      return new Response(JSON.stringify({ text: '清理后成功' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const hub = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 200,
+      httpAsrStrideMs: 200,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      { id: 'asr_body', name: 'Body', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const ws = { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(ws, 'u-body');
+    const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+
+    await proto.handleRawMessage(ws, 'u-body', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-body', targetDeviceId: 'asr_body', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    await proto.handleRawMessage(ws, 'u-body', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-body', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+    }));
+    await waitFor(() => events.includes('error_body_cancel_done'));
+    await proto.handleRawMessage(ws, 'u-body', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-body' }));
+    await waitFor(() => sent.some((f) => f.type === 'voice.session.end'));
+
+    expect(events).toEqual([
+      'fetch_1_start',
+      'error_body_cancel_start',
+      'error_body_cancel_done',
+      'fetch_2_start',
+    ]);
+    expect(sent).toContainEqual({ type: 'voice.session.result', sessionId: 's-body', text: '清理后成功', isFinal: true });
+    expect(hub.getActiveSessionCount()).toBe(0);
+    hub.stop();
+  });
+
+  it('waits for async cancel of an in-progress 200 response body before starting the final request on stop', async () => {
+    const events: string[] = [];
+    let callIdx = 0;
+
+    const mockFetch = vi.fn(async () => {
+      callIdx += 1;
+      events.push(`fetch_${callIdx}_start`);
+      if (callIdx === 1) {
+        const openOkBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            events.push('body_200_started');
+            controller.enqueue(new TextEncoder().encode('{"text":"旧'));
+            // Intentionally leave 200 body open while readAsrResponseTextBounded awaits read()
+          },
+          async cancel() {
+            events.push('body_cancel_start');
+            await new Promise((r) => setTimeout(r, 35));
+            events.push('body_cancel_done');
+          },
+        });
+        return new Response(openOkBody, { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ text: '新终稿' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const hub = new RemoteVoiceHub({
+      idleTimeoutMs: 5_000,
+      httpAsrTimeoutMs: 2_000,
+      httpAsrInitialStrideMs: 200,
+      httpAsrStrideMs: 200,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      { id: 'asr_okbody', name: 'OkBody', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+    ], false);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const ws = { readyState: WebSocket.OPEN, send: (d: string) => sent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(ws, 'u-okbody');
+    const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+
+    await proto.handleRawMessage(ws, 'u-okbody', JSON.stringify({
+      type: 'voice.session.start', sessionId: 's-okbody', targetDeviceId: 'asr_okbody', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    await proto.handleRawMessage(ws, 'u-okbody', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-okbody', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+    }));
+    await waitFor(() => events.includes('body_200_started'));
+    // Allow reader.read() to consume the first chunk and suspend awaiting the next chunk
+    await new Promise((r) => setTimeout(r, 20));
+    // New audio + stop aborts the in-progress 200 body read and triggers final request #2
+    await proto.handleRawMessage(ws, 'u-okbody', JSON.stringify({
+      type: 'voice.session.audio', sessionId: 's-okbody', pcmBase64: makeAudiblePcm(1_600).toString('base64'),
+    }));
+    await proto.handleRawMessage(ws, 'u-okbody', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-okbody' }));
+    await waitFor(() => sent.some((f) => f.type === 'voice.session.end'));
+
+    expect(events).toEqual([
+      'fetch_1_start',
+      'body_200_started',
+      'body_cancel_start',
+      'body_cancel_done',
+      'fetch_2_start',
+    ]);
+    expect(sent).toContainEqual({ type: 'voice.session.result', sessionId: 's-okbody', text: '新终稿', isFinal: true });
+    expect(hub.getActiveSessionCount()).toBe(0);
+    hub.stop();
+  });
+
+  it('aborts in-flight http_asr streaming on client disconnect, idle/duration timeout, and service revoke overlapping with stop', async () => {
+    const createMockWs = (sent: Array<Record<string, unknown>>) => {
+      const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+      const ws = {
+        readyState: WebSocket.OPEN,
+        send: (d: string) => sent.push(JSON.parse(d)),
+        on: (ev: string, cb: (...args: unknown[]) => void) => {
+          const list = listeners.get(ev) ?? [];
+          list.push(cb);
+          listeners.set(ev, list);
+        },
+        close: () => {
+          for (const cb of listeners.get('close') ?? []) cb();
+        },
+      } as unknown as WebSocket;
+      return {
+        ws,
+        emitClose: () => {
+          for (const cb of listeners.get('close') ?? []) cb();
+        },
+      };
+    };
+
+    const makeHangingFetch = (signals: AbortSignal[], aborted: boolean[]) => vi.fn(async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const sig = init?.signal as AbortSignal;
+      const idx = signals.length;
+      signals.push(sig);
+      aborted.push(false);
+      return await new Promise<Response>((_resolve, reject) => {
+        if (sig.aborted) {
+          aborted[idx] = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        sig.addEventListener('abort', () => {
+          aborted[idx] = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      });
+    });
+
+    // 1. Client disconnect while streaming partial is in-flight
+    {
+      const signals: AbortSignal[] = [];
+      const aborted: boolean[] = [];
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        httpAsrTimeoutMs: 5_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        fetchFn: makeHangingFetch(signals, aborted) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_dc', name: 'DC', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const { ws, emitClose } = createMockWs(sent);
+      hub.handleConnection(ws, 'u-dc');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-dc', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-dc', targetDeviceId: 'asr_dc', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      }));
+      await proto.handleRawMessage(ws, 'u-dc', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-dc', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+      }));
+      await waitFor(() => signals.length === 1);
+      emitClose();
+      await waitFor(() => aborted[0] === true);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(signals[0]!.aborted).toBe(true);
+      expect(hub.getActiveSessionCount()).toBe(0);
+      expect(sent.filter((f) => f.type === 'voice.session.result' || f.type === 'voice.session.end' || f.type === 'voice.session.error')).toEqual([]);
+      hub.stop();
+    }
+
+    // 2. Idle timeout while streaming partial is in-flight
+    {
+      const signals: AbortSignal[] = [];
+      const aborted: boolean[] = [];
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 60,
+        maxSessionDurationMs: 5_000,
+        httpAsrTimeoutMs: 5_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        fetchFn: makeHangingFetch(signals, aborted) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_idle', name: 'Idle', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const { ws } = createMockWs(sent);
+      hub.handleConnection(ws, 'u-idle');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-idle', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-idle', targetDeviceId: 'asr_idle', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      }));
+      await proto.handleRawMessage(ws, 'u-idle', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-idle', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+      }));
+      await waitFor(() => signals.length === 1);
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.error'));
+      await waitFor(() => aborted[0] === true);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.SESSION_TIMEOUT);
+      expect(sent.filter((f) => f.type === 'voice.session.result' || f.type === 'voice.session.end')).toEqual([]);
+      expect(hub.getActiveSessionCount()).toBe(0);
+      hub.stop();
+    }
+
+    // 3. Max session duration timeout while streaming partial is in-flight
+    {
+      const signals: AbortSignal[] = [];
+      const aborted: boolean[] = [];
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        maxSessionDurationMs: 60,
+        httpAsrTimeoutMs: 5_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        fetchFn: makeHangingFetch(signals, aborted) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_dur', name: 'Dur', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const { ws } = createMockWs(sent);
+      hub.handleConnection(ws, 'u-dur');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-dur', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-dur', targetDeviceId: 'asr_dur', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      }));
+      await proto.handleRawMessage(ws, 'u-dur', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-dur', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+      }));
+      await waitFor(() => signals.length === 1);
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.error'));
+      await waitFor(() => aborted[0] === true);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.SESSION_TIMEOUT);
+      expect(sent.filter((f) => f.type === 'voice.session.result' || f.type === 'voice.session.end')).toEqual([]);
+      expect(hub.getActiveSessionCount()).toBe(0);
+      hub.stop();
+    }
+
+    // 4. Service revoked while streaming partial is in-flight AND overlapping with stop
+    {
+      const signals: AbortSignal[] = [];
+      const aborted: boolean[] = [];
+      const hub = new RemoteVoiceHub({
+        idleTimeoutMs: 5_000,
+        maxSessionDurationMs: 5_000,
+        httpAsrTimeoutMs: 5_000,
+        httpAsrInitialStrideMs: 200,
+        httpAsrStrideMs: 200,
+        fetchFn: makeHangingFetch(signals, aborted) as unknown as typeof fetch,
+      });
+      hub.setServerAsrServices([
+        { id: 'asr_rev', name: 'Rev', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
+      ], false);
+      const sent: Array<Record<string, unknown>> = [];
+      const { ws } = createMockWs(sent);
+      hub.handleConnection(ws, 'u-rev');
+      const proto = hub as unknown as { handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void> };
+      await proto.handleRawMessage(ws, 'u-rev', JSON.stringify({
+        type: 'voice.session.start', sessionId: 's-rev', targetDeviceId: 'asr_rev', sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      }));
+      await proto.handleRawMessage(ws, 'u-rev', JSON.stringify({
+        type: 'voice.session.audio', sessionId: 's-rev', pcmBase64: makeAudiblePcm(3_200).toString('base64'),
+      }));
+      await waitFor(() => signals.length === 1);
+      // Stop arrives, then service is revoked while request is still in-flight
+      await proto.handleRawMessage(ws, 'u-rev', JSON.stringify({ type: 'voice.session.stop', sessionId: 's-rev' }));
+      hub.setServerAsrServices([
+        { id: 'asr_rev', name: 'Rev', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: false, source: 'admin' },
+      ], false);
+      await waitFor(() => sent.some((f) => f.type === 'voice.session.error'));
+      await waitFor(() => aborted[0] === true);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(sent.find((f) => f.type === 'voice.session.error')?.code).toBe(REMOTE_VOICE_ERROR_CODES.PROVIDER_OFFLINE);
+      expect(sent.filter((f) => f.type === 'voice.session.result' || f.type === 'voice.session.end')).toEqual([]);
+      expect(hub.getActiveSessionCount()).toBe(0);
+      hub.stop();
+    }
   });
 });

@@ -22,6 +22,9 @@ export const REMOTE_VOICE_MAX_PCM_CHUNK_BYTES = 64 * 1024;
 export const REMOTE_VOICE_HTTP_ASR_MAX_AUDIO_BYTES = 20 * 1024 * 1024;
 export const REMOTE_VOICE_HTTP_ASR_TIMEOUT_MS = 25_000;
 export const REMOTE_VOICE_HTTP_ASR_MAX_RESPONSE_BYTES = 1024 * 1024;
+export const REMOTE_VOICE_HTTP_ASR_INITIAL_STRIDE_MS = 800;
+export const REMOTE_VOICE_HTTP_ASR_STRIDE_MS = 1_000;
+export const REMOTE_VOICE_HTTP_ASR_MAX_SEGMENT_MS = 13_500;
 export const REMOTE_VOICE_MAX_SERVER_ASR_SERVICES = 16;
 export const REMOTE_VOICE_MAX_NICKNAME_CHARS = 64;
 export const REMOTE_VOICE_MAX_SESSION_DURATION_MS = 10 * 60 * 1000;
@@ -998,4 +1001,24 @@ export function sanitizeAsrRepetitionLoop(text: string): string {
     return '';
   }
   return cleaned;
+}
+
+const ASCII_WORD_CHAR_RE = /^[0-9A-Za-z]$/;
+
+/**
+ * Join a committed transcript segment and the active trailing segment, matching
+ * desktop `QwenSegmentedDecodeEngine.joinTranscriptSegments`: CJK characters stay
+ * adjacent without extra whitespace, while adjacent ASCII word characters are
+ * separated by a single space.
+ */
+export function joinRemoteVoiceTranscriptSegments(committed: string, active: string): string {
+  const lhs = committed.trim();
+  const rhs = active.trim();
+  if (!lhs) return rhs;
+  if (!rhs) return lhs;
+  const lastChar = lhs[lhs.length - 1]!;
+  const firstChar = rhs[0]!;
+  return ASCII_WORD_CHAR_RE.test(lastChar) && ASCII_WORD_CHAR_RE.test(firstChar)
+    ? `${lhs} ${rhs}`
+    : `${lhs}${rhs}`;
 }
