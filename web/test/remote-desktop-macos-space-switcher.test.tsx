@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { act, cleanup, fireEvent, render } from '@testing-library/preact';
@@ -223,9 +223,14 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
     }
   });
 
-  it('stays centered and clear of the keyboard trigger at 320px coarse-pointer with prefers-reduced-motion in real Chromium', async () => {
+  it('stays centered and clear of the keyboard trigger at 320px coarse-pointer with prefers-reduced-motion in real Chromium', async (ctx) => {
     const { chromium } = await import('playwright-core');
-    const browser = await chromium.launch({ headless: true });
+    const executablePath = chromium.executablePath();
+    if (!executablePath || !existsSync(executablePath)) {
+      ctx.skip();
+      return;
+    }
+    const browser = await chromium.launch({ executablePath, headless: true });
     try {
       const darkCss = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
       const lightCss = readFileSync(resolve(WEB_ROOT, 'src/styles-light.css'), 'utf8');
