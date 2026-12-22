@@ -402,9 +402,35 @@ const PROXY_ENV_KEYS = Object.freeze([
   'all_proxy',
 ]);
 
+const HTTPS_OR_ALL_PROXY_ENV_KEYS = Object.freeze([
+  'https_proxy',
+  'HTTPS_PROXY',
+  'all_proxy',
+  'ALL_PROXY',
+]);
+
 export function hasProxyEnvWithoutNodeFlag(env = process.env) {
   if (String(env?.NODE_USE_ENV_PROXY ?? '').trim() === '1') return false;
   return PROXY_ENV_KEYS.some((key) => String(env?.[key] ?? '').trim().length > 0);
+}
+
+function buildCurlProxyEnv(env = process.env) {
+  const hasExplicitHttpsOrAll = HTTPS_OR_ALL_PROXY_ENV_KEYS.some(
+    (key) => String(env?.[key] ?? '').trim().length > 0,
+  );
+  if (hasExplicitHttpsOrAll) {
+    return env;
+  }
+  const httpProxyFallback =
+    String(env?.http_proxy ?? '').trim() || String(env?.HTTP_PROXY ?? '').trim();
+  if (!httpProxyFallback) {
+    return env;
+  }
+  return {
+    ...env,
+    https_proxy: httpProxyFallback,
+    HTTPS_PROXY: httpProxyFallback,
+  };
 }
 
 function assertExpectedSha256(actual, expectedSha256, url) {
@@ -468,6 +494,7 @@ export async function downloadWithPinnedSha256(source, cacheDir, options = {}) {
       const tmpPath = `${archivePath}.${process.pid}.${attempt}.tmp`;
       try {
         if (useCurlForProxy) {
+          const curlEnv = buildCurlProxyEnv(env);
           curlExecFn(
             curlBin,
             [
@@ -482,7 +509,7 @@ export async function downloadWithPinnedSha256(source, cacheDir, options = {}) {
               tmpPath,
               url,
             ],
-            { env, stdio: 'pipe' },
+            { env: curlEnv, stdio: 'pipe' },
           );
           const actual = sha256Buffer(readFileSync(tmpPath));
           assertExpectedSha256(actual, source.sha256, url);
