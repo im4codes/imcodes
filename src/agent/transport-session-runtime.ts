@@ -206,6 +206,18 @@ import { isAskQuestionToolName, resolveAskQuestionToolCall } from '../../shared/
 function isAskQuestionToolEvent(tool: Pick<ToolCallEvent, 'name' | 'input'>): boolean {
   return isAskQuestionToolName(tool.name) || resolveAskQuestionToolCall(tool.name, tool.input) !== null;
 }
+
+/**
+ * Mirrors transport-relay's `readyToSurface` rule so runtime tracks whether a
+ * tool call genuinely surfaced a user-visible question card (and can survive a
+ * generic `tool` error that closes the row while the relay keeps the card alive
+ * as `nonBlocking: true`).
+ */
+function isSurfacedAskQuestionEvent(tool: Pick<ToolCallEvent, 'name' | 'input' | 'status'>): boolean {
+  const resolved = resolveAskQuestionToolCall(tool.name, tool.input);
+  if (!resolved || resolved.questions.length === 0) return false;
+  return tool.status !== 'running' || resolved.canonicalToolName === 'ask_question';
+}
 import { MEMORY_MCP_PROVIDER_ID } from '../../shared/memory-ws.js';
 import type { InteractiveQuestionAnswerer } from './pending-question-registry.js';
 
@@ -1218,11 +1230,12 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _askQuestionOpenedSeq = 0;
   private _turnSawAskQuestionTool = false;
   private readonly _turnAskQuestionIds = new Set<string>();
+  private readonly _turnSurfacedAskQuestionIds = new Set<string>();
   private _turnAskQuestionGeneration = 0;
   private readonly _seenAskQuestionToolIds = new Set<string>();
   private _askQuestionNudgeUsedForTurn = false;
   private _activeTurnSawIneligibleAppend = false;
-  private readonly _openTools = new Map<string, { generation: number; name: string; status: 'running'; isAskQuestion?: boolean }>();
+  private readonly _openTools = new Map<string, { generation: number; name: string; status: 'running'; isAskQuestion?: boolean; hasSurfacedQuestions?: boolean }>();
   private readonly _activeBackgroundSubagents = new Set<string>();
   private readonly _pendingBackgroundSubagentWake = new Map<string, SdkSubagentDetail>();
   private _backgroundSubagentWakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1375,8 +1388,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             reason: 'provider_complete_after_cancel',
           });
           this._sending = false;
-          this._turnSawAskQuestionTool = false;
-          this._turnAskQuestionIds.clear();
+          this.clearTurnAskQuestionState();
           this._activeTurnSawIneligibleAppend = false;
           this._activeTurn?.reject(makeCancelledProviderError());
           this._activeTurn = null;
@@ -1428,8 +1440,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           && !this.requiresSharedMachineAuthority();
         this._activeTurnSawIneligibleAppend = false;
         const sawAskQuestionTool = this._turnSawAskQuestionTool;
-        this._turnSawAskQuestionTool = false;
-        this._turnAskQuestionIds.clear();
+        this.clearTurnAskQuestionState();
         this._lastCompletedTurn = completedEntry && !completedEntry.peerAudit && !completedEntry.delegationReply
           ? {
               taskCommandId: completedEntry.clientMessageId,
@@ -1635,8 +1646,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           });
         }
         this._activeDispatchProviderStarted = false;
-        this._turnSawAskQuestionTool = false;
-        this._turnAskQuestionIds.clear();
+        this.clearTurnAskQuestionState();
         this.closeOpenTools(error.code === 'CANCELLED' ? 'cancelled' : 'errored', error.code === 'CANCELLED' ? 'user_cancelled' : 'provider_error');
         if (this._activeDispatchId !== null) {
           this.clearDispatchCancellationState(this._activeDispatchId);
@@ -3774,6 +3784,15 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
   }
 
+  private clearTurnAskQuestionState(): void {
+    for (const toolId of this._turnAskQuestionIds) {
+      this.rememberSeenAskQuestionToolId(toolId);
+    }
+    this._turnSawAskQuestionTool = false;
+    this._turnAskQuestionIds.clear();
+    this._turnSurfacedAskQuestionIds.clear();
+  }
+
   private getActivitySnapshot(options?: ProviderActiveWorkSnapshotOptions): {
     blockingWorkCount: number;
     backgroundWorkCount: number;
@@ -3882,6 +3901,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     const generation = this._activityGeneration;
     const isAskTool = isAskQuestionToolEvent(tool);
+    const surfacedAskEvent = isSurfacedAskQuestionEvent(tool);
     if (tool.status === 'running') {
       // A tool call belongs to the turn that ran it. With no turn in flight
       // there is nothing to own it: this is a late event from a turn that was
@@ -3894,17 +3914,34 @@ export class TransportSessionRuntime implements SessionRuntime {
         this.rejectLateToolOpen(tool, generation);
         return;
       }
-      if (isAskTool && !this._seenAskQuestionToolIds.has(tool.id)) {
+      const existingOpen = this._openTools.get(tool.id);
+      // Never re-open a previously terminated ask tool (e.g. a late/duplicate
+      // running frame arriving in a later turn); streaming updates for the
+      // currently open tool in the active turn remain allowed.
+      if (
+        tool.id
+        && (!existingOpen || existingOpen.generation !== generation)
+        && this._seenAskQuestionToolIds.has(tool.id)
+        && (isAskTool || isAskQuestionToolName(tool.name))
+      ) {
+        return;
+      }
+      const alreadySeenAskTool = Boolean(tool.id && this._seenAskQuestionToolIds.has(tool.id));
+      if (isAskTool && !alreadySeenAskTool) {
         this._turnSawAskQuestionTool = true;
         this._turnAskQuestionGeneration = generation;
         if (tool.id) this._turnAskQuestionIds.add(tool.id);
         this._askQuestionOpenedSeq += 1;
+      }
+      if (surfacedAskEvent && tool.id && !alreadySeenAskTool) {
+        this._turnSurfacedAskQuestionIds.add(tool.id);
       }
       this._openTools.set(tool.id, {
         generation,
         name: tool.name,
         status: 'running',
         ...(isAskTool ? { isAskQuestion: true } : {}),
+        ...(existingOpen?.hasSurfacedQuestions || surfacedAskEvent ? { hasSurfacedQuestions: true } : {}),
       });
       return;
     }
@@ -3913,9 +3950,28 @@ export class TransportSessionRuntime implements SessionRuntime {
     const wasAskTool = wasOpenAskTool || isAskQuestionToolName(tool.name) || isAskTool;
     const alreadySeenAskTool = Boolean(tool.id && this._seenAskQuestionToolIds.has(tool.id));
     if (tool.status === 'error') {
-      // A failed/empty ask tool event never surfaced a valid question; remove it
-      // so stale `latest` from an earlier turn cannot piggyback onto this turn.
-      if (tool.id && this._turnAskQuestionIds.delete(tool.id) && this._turnAskQuestionIds.size === 0) {
+      // Distinguish a genuine surfaced question whose row closed with a generic
+      // tool error (e.g. ACP `Run ask_question` -> `tool` error `output=aborted`,
+      // which transport-relay promotes to `nonBlocking: true`) from an empty/failed
+      // ask event that never surfaced a valid question.
+      const alreadySurfacedThisTurn = Boolean(
+        tool.id
+        && this._turnAskQuestionGeneration === generation
+        && this._turnSurfacedAskQuestionIds.has(tool.id),
+      );
+      const hadSurfacedInCurrentTurn = Boolean(
+        !alreadySeenAskTool
+        && (
+          (openEntry?.generation === generation && openEntry.hasSurfacedQuestions)
+          || (surfacedAskEvent && (this.hasLocalTurnInFlight() || this.hasActiveTurnWork()))
+        ),
+      );
+      if ((alreadySurfacedThisTurn || hadSurfacedInCurrentTurn) && tool.id) {
+        this._turnSawAskQuestionTool = true;
+        this._turnAskQuestionGeneration = generation;
+        this._turnAskQuestionIds.add(tool.id);
+        this._turnSurfacedAskQuestionIds.add(tool.id);
+      } else if (tool.id && this._turnAskQuestionIds.delete(tool.id) && this._turnAskQuestionIds.size === 0) {
         this._turnSawAskQuestionTool = false;
       }
       if (wasAskTool && tool.id) this.rememberSeenAskQuestionToolId(tool.id);
@@ -3929,6 +3985,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._turnAskQuestionGeneration = generation;
       if (tool.id) {
         this._turnAskQuestionIds.add(tool.id);
+        if (openEntry?.hasSurfacedQuestions || surfacedAskEvent) {
+          this._turnSurfacedAskQuestionIds.add(tool.id);
+        }
         this.rememberSeenAskQuestionToolId(tool.id);
       }
     } else if (wasAskTool && tool.id) {
@@ -5495,7 +5554,12 @@ export class TransportSessionRuntime implements SessionRuntime {
       return true;
     }
     for (const tool of this._openTools.values()) {
-      if (tool.isAskQuestion === true || isAskQuestionToolName(tool.name)) return true;
+      if (
+        tool.generation === this._activityGeneration
+        && (tool.isAskQuestion === true || isAskQuestionToolName(tool.name))
+      ) {
+        return true;
+      }
     }
     return false;
   }
@@ -5561,7 +5625,10 @@ export class TransportSessionRuntime implements SessionRuntime {
 
     const openAskToolIds: string[] = [];
     for (const [toolId, tool] of this._openTools) {
-      if (tool.isAskQuestion === true || isAskQuestionToolName(tool.name)) {
+      if (
+        tool.generation === this._activityGeneration
+        && (tool.isAskQuestion === true || isAskQuestionToolName(tool.name))
+      ) {
         openAskToolIds.push(toolId);
       }
     }
@@ -6875,8 +6942,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._lastActivityAt = dispatchNow;
     this._activeDispatchStartedAt = dispatchNow;
     this._sending = true;
-    this._turnSawAskQuestionTool = false;
-    this._turnAskQuestionIds.clear();
+    this.clearTurnAskQuestionState();
     this._activeTurnSawIneligibleAppend = false;
     this._lastProviderError = null;
     this._lastProviderErrorAt = 0;
@@ -8319,8 +8385,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this.clearInferredCompactionObservation();
     if (!this._activeTurn && !this._sending) {
       this.rollbackActiveSummarySyncReservation(dispatchId ?? undefined);
-      this._turnSawAskQuestionTool = false;
-      this._turnAskQuestionIds.clear();
+      this.clearTurnAskQuestionState();
       this.closeOpenTools('cancelled', 'user_cancelled');
       if (dispatchId !== null) this.clearDispatchCancellationState(dispatchId);
       this.settleActiveDispatchHandoffs(this._activeDispatchEntries, {
@@ -8361,8 +8426,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._activeDispatchProviderStarted = false;
     this.clearActiveDispatchOwner(dispatchId);
     this._activeDispatchStaleRecoveryStarted = false;
-    this._turnSawAskQuestionTool = false;
-    this._turnAskQuestionIds.clear();
+    this.clearTurnAskQuestionState();
     this.closeOpenTools('cancelled', 'user_cancelled');
     if (!this._drainPending()) {
       this.setStatus('idle');
