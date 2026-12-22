@@ -350,17 +350,42 @@ function updateExecutionPoolSelection(
   pools: SupervisionExecutionPoolsConfig,
   pool: SupervisionExecutionPoolKind,
   config: SupervisionExecutionConfig,
+  baselinePools?: SupervisionExecutionPoolsConfig | null,
 ): SupervisionExecutionPoolsConfig {
   const primary = pools.primaryDevelopmentPool.configs.filter((item) => item.capabilityId !== config.capabilityId);
   const economy = pools.economyTaskPool.configs.filter((item) => item.capabilityId !== config.capabilityId);
   const selectedPool = pool === 'primary' ? pools.primaryDevelopmentPool : pools.economyTaskPool;
   // Reusing an already configured capability must retain its role when it is
-  // moved between pools.  The capability id intentionally excludes role.
+  // moved between pools or unchecked and re-checked. The capability id intentionally excludes role.
   const existingConfig = [...pools.primaryDevelopmentPool.configs, ...pools.economyTaskPool.configs]
     .find((item) => item.capabilityId === config.capabilityId);
-  const configToAdd = existingConfig ?? config;
+  const baselineList = baselinePools
+    ? (pool === 'primary' ? baselinePools.primaryDevelopmentPool.configs : baselinePools.economyTaskPool.configs)
+    : [];
+  const baselineIndex = baselineList.findIndex((item) => item.capabilityId === config.capabilityId);
+  const baselineConfig = baselineIndex >= 0
+    ? baselineList[baselineIndex]
+    : baselinePools
+      ? [...baselinePools.primaryDevelopmentPool.configs, ...baselinePools.economyTaskPool.configs]
+          .find((item) => item.capabilityId === config.capabilityId)
+      : undefined;
+  const configToAdd = existingConfig ?? baselineConfig ?? config;
   if (!selectedPool.configs.some((item) => item.capabilityId === config.capabilityId)) {
-    (pool === 'primary' ? primary : economy).push(configToAdd);
+    const target = pool === 'primary' ? primary : economy;
+    if (baselineIndex >= 0) {
+      // Restore relative position against baseline siblings still present in this pool.
+      let insertAt = target.length;
+      for (let i = 0; i < target.length; i += 1) {
+        const siblingBaselineIndex = baselineList.findIndex((item) => item.capabilityId === target[i]!.capabilityId);
+        if (siblingBaselineIndex > baselineIndex) {
+          insertAt = i;
+          break;
+        }
+      }
+      target.splice(insertAt, 0, configToAdd);
+    } else {
+      target.push(configToAdd);
+    }
   }
   return {
     ...pools,
@@ -368,6 +393,39 @@ function updateExecutionPoolSelection(
     primaryDevelopmentPool: { ...pools.primaryDevelopmentPool, configs: primary },
     economyTaskPool: { ...pools.economyTaskPool, configs: economy },
   };
+}
+
+function canonicalizeExecutionPoolConfig(config: SupervisionExecutionConfig): Record<string, unknown> {
+  return {
+    capabilityId: config.capabilityId,
+    runtimeType: config.runtimeType,
+    agentType: config.agentType,
+    providerFamily: config.providerFamily,
+    model: config.model,
+    ...(config.ccPresetId !== undefined ? { ccPresetId: config.ccPresetId } : {}),
+    role: supervisionExecutionConfigRole(config),
+  };
+}
+
+function canonicalizeSupervisorDefaultsForCompare(draft: SupervisionRuntimeDraft): string {
+  const pools = draft.executionPools;
+  const canonical = {
+    ...draft,
+    ...(pools ? {
+      executionPools: {
+        ...pools,
+        primaryDevelopmentPool: {
+          ...pools.primaryDevelopmentPool,
+          configs: pools.primaryDevelopmentPool.configs.map(canonicalizeExecutionPoolConfig),
+        },
+        economyTaskPool: {
+          ...pools.economyTaskPool,
+          configs: pools.economyTaskPool.configs.map(canonicalizeExecutionPoolConfig),
+        },
+      },
+    } : {}),
+  };
+  return JSON.stringify(canonical);
 }
 
 /** Which pair role a pool entry may serve. Auditors currently pick from the primary pool. */
@@ -431,16 +489,39 @@ function formatQuickSwitchFeedback(
   }
   const results = feedback.result.sessionResults ?? [];
   const switched = results.filter((row) => row.status === 'switched' || row.status === 'pending').length;
+  const skippedTotal = results.filter((row) => row.status === 'skipped').length;
   const skippedBusy = results.filter((row) => row.status === 'skipped' && row.reason === 'session_busy').length;
   const failed = results.filter((row) => row.status === 'failed').length;
   const parts: string[] = [];
-  if (results.length === 0 && !feedback.result.sessionSwitchError) {
+  if (!feedback.result.configUpdated) {
+    if (results.length === 0 && !feedback.result.sessionSwitchError) {
+      parts.push(t('session.supervision.quickSwitchNoMatchingSessions', { model: feedback.toModel }));
+    } else if (switched === 0) {
+      parts.push(t('session.supervision.quickSwitchNotSwitchedWithCounts', {
+        model: feedback.toModel,
+        skipped: skippedTotal,
+        failed,
+      }));
+    } else if (skippedTotal > 0 || failed > 0) {
+      parts.push(t('session.supervision.quickSwitchSessionsOnlyWithCounts', {
+        model: feedback.toModel,
+        switched,
+        skipped: skippedTotal,
+        failed,
+      }));
+    } else {
+      parts.push(t('session.supervision.quickSwitchSessionsOnlySuccess', {
+        model: feedback.toModel,
+        switched,
+      }));
+    }
+  } else if (results.length === 0 && !feedback.result.sessionSwitchError) {
     parts.push(t('session.supervision.quickSwitchSuccessConfigOnly', { model: feedback.toModel }));
-  } else if (skippedBusy > 0 || failed > 0) {
+  } else if (skippedTotal > 0 || failed > 0) {
     parts.push(t('session.supervision.quickSwitchSuccessWithCounts', {
       model: feedback.toModel,
       switched,
-      skippedBusy,
+      skippedBusy: skippedBusy > 0 ? skippedBusy : skippedTotal,
       failed,
     }));
   } else {
@@ -515,9 +596,6 @@ function PoolEntryModelSelect({
     return filtered.includes(config.model) ? filtered : [config.model, ...filtered];
   }, [config.agentType, config.model, dynamicModels.defaultModel, dynamicModels.hasLiveCatalog, dynamicModels.models, isChecked, pool]);
 
-  if (options.length <= 1) {
-    return <span>{labelForPoolAgentType(t, config.agentType)} · {config.model}</span>;
-  }
   return (
     <div
       class="session-settings-pool-option-model-row"
@@ -561,6 +639,7 @@ function SupervisionExecutionPoolsEditor({
   quickSwitching,
   quickSwitchFeedback,
   pools,
+  baselinePools,
   candidates,
   onAddPoolSession,
   onQuickSwitchModel,
@@ -574,6 +653,7 @@ function SupervisionExecutionPoolsEditor({
   quickSwitching?: boolean;
   quickSwitchFeedback?: Partial<Record<SupervisionExecutionPoolKind, QuickSwitchFeedbackState | null>>;
   pools: SupervisionExecutionPoolsConfig;
+  baselinePools?: SupervisionExecutionPoolsConfig | null;
   candidates: readonly SupervisionExecutionPoolCandidate[];
   onAddPoolSession?: (pool: SupervisionExecutionPoolKind) => void;
   onQuickSwitchModel?: (
@@ -589,7 +669,7 @@ function SupervisionExecutionPoolsEditor({
       .configs.some((config) => config.capabilityId === capabilityId)
   );
   const toggle = (pool: SupervisionExecutionPoolKind, config: SupervisionExecutionConfig): void => {
-    onChange(updateExecutionPoolSelection(pools, pool, config));
+    onChange(updateExecutionPoolSelection(pools, pool, config, baselinePools));
   };
   const setRole = (capabilityId: string, role: SupervisionExecutionPoolRole): void => {
     onChange(updateExecutionPoolRole(pools, capabilityId, role));
@@ -1578,7 +1658,8 @@ export function SessionSettingsDialog({
     if (deviceOverrideChanged) return true;
     if (accountDefaultsReadOnly) return false;
     if (!authoritativeScopeDefaults || !draftSupervisorDefaults) return false;
-    return JSON.stringify(draftSupervisorDefaults) !== JSON.stringify(authoritativeScopeDefaults);
+    return canonicalizeSupervisorDefaultsForCompare(draftSupervisorDefaults)
+      !== canonicalizeSupervisorDefaultsForCompare(authoritativeScopeDefaults);
   }, [
     accountDefaultsReadOnly,
     authoritativeScopeDefaults,
@@ -1683,7 +1764,7 @@ export function SessionSettingsDialog({
   };
 
   const executionPoolHasUnsavedDraft = supervisorDefaultsLoadedOk
-    && (deviceOverrideChanged || (activeEditedExecutionPools !== null && hasGlobalDefaultsChanges));
+    && (deviceOverrideChanged || hasGlobalDefaultsChanges);
 
   const handleQuickSwitchPoolModel = async (
     pool: SupervisionExecutionPoolKind,
@@ -1708,6 +1789,7 @@ export function SessionSettingsDialog({
       : SUPERVISION_DEFAULTS_SCOPE.DEVICE;
     const switchRule = {
       pool,
+      ...(context.isChecked ? { capabilityId: config.capabilityId } : {}),
       provider: config.agentType,
       fromModel: config.model,
       ...(config.ccPresetId ? { ccPresetId: config.ccPresetId } : {}),
@@ -2027,6 +2109,7 @@ export function SessionSettingsDialog({
           quickSwitching={batchSwitching || supervisorDefaultsPending}
           quickSwitchFeedback={quickSwitchFeedback}
           pools={supervisorDefaultsExecutionPools}
+          baselinePools={authoritativeScopeDefaults?.executionPools ?? null}
           candidates={executionPoolCandidates}
           onAddPoolSession={onAddPoolSession}
           onQuickSwitchModel={handleQuickSwitchPoolModel}

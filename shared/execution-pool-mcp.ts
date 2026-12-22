@@ -285,6 +285,7 @@ export function validateExecutionPoolMcpPatch(input: unknown): ExecutionPoolMcpP
 
 export interface ExecutionPoolModelSwitchRule {
   pool?: ExecutionPoolSwitchPoolTarget;
+  capabilityId?: string;
   fromModel?: string;
   provider?: string;
   role?: ExecutionPoolSwitchRoleFilter;
@@ -411,6 +412,13 @@ export function validateExecutionPoolBatchSwitchRequest(
         return { error: `unsupported provider: ${toProvider}` };
       }
     }
+    let capabilityId: string | undefined;
+    if (item.capabilityId !== undefined) {
+      if (typeof item.capabilityId !== 'string' || !item.capabilityId.trim() || item.capabilityId.trim().length > 256) {
+        return { error: `switches[${i}].capabilityId must be a non-empty string up to 256 characters` };
+      }
+      capabilityId = item.capabilityId.trim();
+    }
     let ccPresetId: string | undefined;
     if (item.ccPresetId !== undefined) {
       if (typeof item.ccPresetId !== 'string' || !item.ccPresetId.trim() || item.ccPresetId.trim().length > 128) {
@@ -420,6 +428,7 @@ export function validateExecutionPoolBatchSwitchRequest(
     }
     switches.push({
       ...(pool !== undefined ? { pool } : {}),
+      ...(capabilityId !== undefined ? { capabilityId } : {}),
       ...(fromModel !== undefined ? { fromModel } : {}),
       ...(provider !== undefined ? { provider } : {}),
       ...(role !== undefined ? { role } : {}),
@@ -671,6 +680,8 @@ export function applyExecutionPoolModelSwitches(
     for (const entry of poolDef.configs) {
       const ruleIndex = rules.findIndex((rule) => {
         if (rule.pool !== undefined && rule.pool !== 'all' && rule.pool !== poolKind) return false;
+        if (rule.capabilityId !== undefined && entry.capabilityId !== rule.capabilityId) return false;
+        if (rule.ccPresetId !== undefined && entry.ccPresetId !== rule.ccPresetId) return false;
         if (rule.role !== undefined && rule.role !== 'any' && supervisionExecutionConfigRole(entry) !== rule.role) {
           return false;
         }

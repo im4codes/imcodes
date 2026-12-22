@@ -12,6 +12,7 @@ import {
 import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../shared/supervision-auto-resolve.js';
 import {
   EXECUTION_POOL_SWITCH_MODELS_MSG,
+  applyExecutionPoolModelSwitches,
   buildDirectSessionSwitchEntries,
   validateExecutionPoolBatchSwitchRequest,
 } from '../../shared/execution-pool-mcp.js';
@@ -1363,5 +1364,145 @@ describe('supervision defaults & execution pool server audit logging', () => {
     });
     expect(prefsStore.size).toBe(0);
     expect(auditInserts).toHaveLength(initialAudits);
+  });
+
+  it('isolates preset-backed and capabilityId-targeted switches in applyExecutionPoolModelSwitches and POST switch-models', async () => {
+    const { sessionMgmtRoutes } = await import('../src/routes/session-mgmt.js');
+    const db = makeMockDb();
+    const app = new Hono<{ Bindings: { DB: typeof db }; Variables: { userId: string; role: string } }>()
+      .use('*', async (c, next) => {
+        c.set('userId', auditState.actorUserId);
+        c.set('role', 'user');
+        await next();
+      })
+      .route('/api/server', sessionMgmtRoutes as never);
+
+    const makeEntry = (ccPresetId?: string) => {
+      const base = {
+        agentType: 'claude-code-sdk',
+        providerFamily: 'anthropic',
+        runtimeType: 'transport' as const,
+        model: 'claude-sonnet-4-5',
+        ...(ccPresetId !== undefined ? { ccPresetId } : {}),
+        role: 'executor' as const,
+      };
+      return { ...base, capabilityId: buildSupervisionExecutionCapabilityId(base) };
+    };
+    const presetA = makeEntry('preset-A');
+    const presetB = makeEntry('preset-B');
+    const noPreset = makeEntry();
+
+    // Validation rejects empty or oversized capabilityId
+    expect(validateExecutionPoolBatchSwitchRequest({
+      switches: [{ provider: 'claude-code-sdk', fromModel: 'claude-sonnet-4-5', toModel: 'opus[1M]', capabilityId: '   ' }],
+    })).toEqual({ error: 'switches[0].capabilityId must be a non-empty string up to 256 characters' });
+    expect(validateExecutionPoolBatchSwitchRequest({
+      switches: [{ provider: 'claude-code-sdk', fromModel: 'claude-sonnet-4-5', toModel: 'opus[1M]', capabilityId: 'x'.repeat(257) }],
+    })).toEqual({ error: 'switches[0].capabilityId must be a non-empty string up to 256 characters' });
+
+    const pools = {
+      state: 'configured' as const,
+      primaryDevelopmentPool: {
+        configs: [presetA, presetB, noPreset],
+        controls: makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }).executionPools.primaryDevelopmentPool.controls,
+      },
+      economyTaskPool: {
+        configs: [],
+        controls: makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }).executionPools.economyTaskPool.controls,
+      },
+    };
+
+    // 1. ccPresetId-scoped rule matches ONLY presetA
+    const onlyA = applyExecutionPoolModelSwitches(pools, [{
+      pool: 'primary',
+      provider: 'claude-code-sdk',
+      fromModel: 'claude-sonnet-4-5',
+      ccPresetId: 'preset-A',
+      toModel: 'opus[1M]',
+    }]);
+    expect(onlyA.ok).toBe(true);
+    if (onlyA.ok) {
+      expect(onlyA.matchedEntries.map((m) => m.before.capabilityId)).toEqual([presetA.capabilityId]);
+    }
+
+    // 2. capabilityId-scoped rule matches ONLY noPreset
+    const onlyNoPreset = applyExecutionPoolModelSwitches(pools, [{
+      pool: 'primary',
+      capabilityId: noPreset.capabilityId,
+      provider: 'claude-code-sdk',
+      fromModel: 'claude-sonnet-4-5',
+      toModel: 'opus[1M]',
+    }]);
+    expect(onlyNoPreset.ok).toBe(true);
+    if (onlyNoPreset.ok) {
+      expect(onlyNoPreset.matchedEntries.map((m) => m.before.capabilityId)).toEqual([noPreset.capabilityId]);
+    }
+
+    // 3. Batch wildcard rule (no ccPresetId, no capabilityId) still matches all three
+    const allThree = applyExecutionPoolModelSwitches(pools, [{
+      pool: 'primary',
+      provider: 'claude-code-sdk',
+      fromModel: 'claude-sonnet-4-5',
+      toModel: 'opus[1M]',
+    }]);
+    expect(allThree.ok).toBe(true);
+    if (allThree.ok) {
+      expect(allThree.matchedEntries.map((m) => m.before.capabilityId)).toEqual([
+        presetA.capabilityId,
+        presetB.capabilityId,
+        noPreset.capabilityId,
+      ]);
+    }
+
+    // 4. Route POST switch-models with capabilityId + ccPresetId updates and dispatches ONLY presetA
+    const baseCfg = {
+      ...makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }),
+      executionPools: pools,
+    };
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(baseCfg));
+    sendMachineConfigRequestMock.mockReset();
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+      requestId: 'req-preset-a',
+      ok: true,
+      sessionResults: [{
+        sessionName: 'deck_sub_preset_a',
+        pool: 'primary',
+        fromProvider: 'claude-code-sdk',
+        toProvider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: 'opus[1M]',
+        status: 'switched',
+      }],
+    });
+    const res = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{
+            pool: 'primary',
+            capabilityId: presetA.capabilityId,
+            ccPresetId: 'preset-A',
+            provider: 'claude-code-sdk',
+            fromModel: 'claude-sonnet-4-5',
+            toModel: 'opus[1M]',
+          }],
+          switchSessions: true,
+          scope: 'account',
+        }),
+      },
+      { DB: db },
+    );
+    expect(res.status).toBe(200);
+    const saved = JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!) as typeof baseCfg;
+    const savedPrimary = saved.executionPools.primaryDevelopmentPool.configs;
+    expect(savedPrimary.find((c) => c.ccPresetId === 'preset-A')?.model).toBe('opus[1M]');
+    expect(savedPrimary.find((c) => c.ccPresetId === 'preset-B')?.model).toBe('claude-sonnet-4-5');
+    expect(savedPrimary.find((c) => c.ccPresetId === undefined)?.model).toBe('claude-sonnet-4-5');
+    expect(sendMachineConfigRequestMock).toHaveBeenCalledTimes(1);
+    const rpcPayload = sendMachineConfigRequestMock.mock.calls[0]?.[0] as { matchedEntries: Array<{ before: { capabilityId: string } }> };
+    expect(rpcPayload.matchedEntries.map((m) => m.before.capabilityId)).toEqual([presetA.capabilityId]);
   });
 });

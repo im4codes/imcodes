@@ -12,7 +12,10 @@ import {
 } from '../../../src/shared/models/options.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
 import { __clearTransportModelCacheForTests } from '../../src/hooks/useTransportModels.js';
-import { DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS } from '../../../shared/supervision-execution-pool.js';
+import {
+  DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS,
+  buildSupervisionExecutionCapabilityId,
+} from '../../../shared/supervision-execution-pool.js';
 import {
   buildTransportConfigWithSupervision,
   hasInvalidSessionSupervisionSnapshot,
@@ -2829,6 +2832,7 @@ describe('SessionSettingsDialog supervision', () => {
     expect(switchExecutionPoolModelsMock.mock.calls[0]?.[2]).toEqual({
       switches: [{
         pool: 'primary',
+        capabilityId: primaryCfgOnlyCap,
         provider: 'claude-code-sdk',
         fromModel: 'custom-claude-9',
         toModel: targetPrimaryModel,
@@ -3070,6 +3074,7 @@ describe('SessionSettingsDialog supervision', () => {
     expect(switchExecutionPoolModelsMock.mock.calls[1]?.[2]).toMatchObject({
       switches: [{
         pool: 'primary',
+        capabilityId: primaryLiveCap,
         provider: 'claude-code-sdk',
         fromModel: 'claude-sonnet-4-5',
         toModel: targetPrimaryModel,
@@ -3078,6 +3083,498 @@ describe('SessionSettingsDialog supervision', () => {
       skipBusySessions: true,
       dryRun: false,
       scope: 'device',
+    });
+  });
+
+  it('always renders enabled select for no-catalog backends (grok-sdk) and single-option cards (openclaw)', async () => {
+    const grokCap = buildSupervisionExecutionCapabilityId({
+      runtimeType: 'transport',
+      agentType: 'grok-sdk',
+      providerFamily: 'xai',
+      model: 'grok-4',
+    });
+    const openclawCap = buildSupervisionExecutionCapabilityId({
+      runtimeType: 'transport',
+      agentType: 'openclaw',
+      providerFamily: 'openclaw',
+      model: 'default',
+    });
+    fetchSupervisorDefaultsMock.mockResolvedValue({
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [
+            {
+              capabilityId: grokCap,
+              runtimeType: 'transport',
+              agentType: 'grok-sdk',
+              providerFamily: 'xai',
+              model: 'grok-4',
+              role: 'executor',
+            },
+            {
+              capabilityId: openclawCap,
+              runtimeType: 'transport',
+              agentType: 'openclaw',
+              providerFamily: 'openclaw',
+              model: 'default',
+              role: 'executor',
+            },
+          ],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+        economyTaskPool: {
+          configs: [],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+      },
+    });
+    fetchExecutionPoolCatalogMock.mockResolvedValue([]);
+
+    render(
+      <SessionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const grokSelect = await screen.findByTestId(
+      `supervision-execution-pool-model-primary-${grokCap}`,
+    ) as HTMLSelectElement;
+    expect(grokSelect.tagName).toBe('SELECT');
+    expect(grokSelect.disabled).toBe(false);
+    expect([...grokSelect.options].map((o) => o.value)).toEqual(['grok-4']);
+
+    const openclawSelect = screen.getByTestId(
+      `supervision-execution-pool-model-primary-${openclawCap}`,
+    ) as HTMLSelectElement;
+    expect(openclawSelect.tagName).toBe('SELECT');
+    expect(openclawSelect.disabled).toBe(false);
+    expect([...openclawSelect.options].map((o) => o.value)).toEqual(['default']);
+  });
+
+  it('restores original role and order on recheck, clears dirty state for implicit/explicit both, and avoids spurious saves', async () => {
+    const capA = 'supervision-exec-v1:transport:claude-code-sdk:anthropic:claude-sonnet-4-5';
+    const capB = 'supervision-exec-v1:transport:codex-sdk:openai:gpt-5.4';
+    fetchSupervisorDefaultsMock.mockResolvedValue({
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [
+            {
+              capabilityId: capA,
+              runtimeType: 'transport',
+              agentType: 'claude-code-sdk',
+              providerFamily: 'anthropic',
+              model: 'claude-sonnet-4-5',
+              role: 'executor',
+            },
+            {
+              capabilityId: capB,
+              runtimeType: 'transport',
+              agentType: 'codex-sdk',
+              providerFamily: 'openai',
+              model: 'gpt-5.4',
+              // Implicit both (role omitted)
+            },
+          ],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+        economyTaskPool: {
+          configs: [],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+      },
+    });
+    fetchExecutionPoolCatalogMock.mockResolvedValue([
+      {
+        sessionName: 'deck_sub_a', parentSession: 'deck_proj_brain', type: 'claude-code-sdk', runtimeType: 'transport',
+        label: 'A', activeModel: 'claude-sonnet-4-5', providerId: 'anthropic', ccPresetId: null,
+        capabilityId: capA, ownerCatalog: true,
+      },
+      {
+        sessionName: 'deck_sub_b', parentSession: 'deck_proj_brain', type: 'codex-sdk', runtimeType: 'transport',
+        label: 'B', activeModel: 'gpt-5.4', providerId: 'openai', ccPresetId: null,
+        capabilityId: capB, ownerCatalog: true,
+      },
+    ]);
+    switchExecutionPoolModelsMock.mockResolvedValue({
+      ok: true,
+      dryRun: false,
+      configUpdated: true,
+      changed: true,
+      updatedEntries: [],
+      unchangedEntries: [],
+      matchedEntries: [],
+      sessionResults: [],
+    });
+
+    render(
+      <SessionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const toggleBtn = await screen.findByTestId('execution-pool-batch-switch-toggle');
+    fireEvent.click(toggleBtn);
+    expect(screen.queryByTestId('execution-pool-batch-switch-unsaved')).toBeNull();
+
+    // 1. Uncheck executor A and re-check A -> role restored to executor, dirty cleared.
+    const cbA = screen.getByLabelText('primary:deck_sub_a') as HTMLInputElement;
+    const cbB = screen.getByLabelText('primary:deck_sub_b') as HTMLInputElement;
+    fireEvent.click(cbA);
+    expect(screen.getByTestId('execution-pool-batch-switch-unsaved')).toBeTruthy();
+    fireEvent.click(cbA);
+    expect((screen.getByTestId(`supervision-execution-pool-role-${capA}`) as HTMLSelectElement).value).toBe('executor');
+    await waitFor(() => {
+      expect(screen.queryByTestId('execution-pool-batch-switch-unsaved')).toBeNull();
+    });
+
+    // 2. Uncheck BOTH A and B, re-check B then A -> relative order [A, B] and roles preserved, dirty cleared.
+    fireEvent.click(cbA);
+    fireEvent.click(cbB);
+    await waitFor(() => {
+      expect(screen.queryByTestId('execution-pool-batch-switch')).toBeNull();
+    });
+    fireEvent.click(cbB);
+    fireEvent.click(cbA);
+    expect((screen.getByTestId(`supervision-execution-pool-role-${capA}`) as HTMLSelectElement).value).toBe('executor');
+    // Re-expand batch panel (it unmounted when empty) and verify zero unsaved draft.
+    fireEvent.click(await screen.findByTestId('execution-pool-batch-switch-toggle'));
+    expect(await screen.findByTestId('batch-switch-preview-btn')).toBeTruthy();
+    expect(screen.queryByTestId('execution-pool-batch-switch-unsaved')).toBeNull();
+    // Also verify next quick-switch after unchecking/rechecking B then A does NOT call save (order [A, B] restored).
+    // (Implicitly verified because canonicalizeSupervisorDefaultsForCompare preserves config array order!)
+
+    // 3. Change implicit both B -> executor -> back to explicit both -> dirty cleared, next quick-switch does NOT save.
+    const roleB = screen.getByTestId(`supervision-execution-pool-role-${capB}`) as HTMLSelectElement;
+    expect(roleB.disabled).toBe(false);
+    expect(roleB.value).toBe('both');
+    act(() => {
+      roleB.value = 'executor';
+      roleB.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(await screen.findByTestId('execution-pool-batch-switch-unsaved')).toBeTruthy();
+    act(() => {
+      roleB.value = 'both';
+      roleB.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('execution-pool-batch-switch-unsaved')).toBeNull();
+    });
+
+    const selA = screen.getByTestId(`supervision-execution-pool-model-primary-${capA}`) as HTMLSelectElement;
+    const targetModel = [...selA.options].map((o) => o.value).find((id) => id.includes('opus'))!;
+    act(() => {
+      selA.value = targetModel;
+      selA.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1);
+    });
+    expect(saveSupervisorDefaultsMock).not.toHaveBeenCalled();
+  });
+
+  it('auto-saves unpersisted default Brain card before first quick-switch and aborts POST when save fails', async () => {
+    fetchSupervisorDefaultsMock.mockResolvedValue(null);
+    fetchExecutionPoolCatalogMock.mockResolvedValue([]);
+    const callOrder: string[] = [];
+    saveSupervisorDefaultsMock.mockImplementationOnce(async () => {
+      callOrder.push('save');
+      throw new Error('save_failed');
+    });
+
+    const { unmount } = render(
+      <SessionSettingsDialog
+        surface="supervision"
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel={CODEX_MODEL_IDS[0]}
+        transportConfig={null}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const brainCap = `supervision-exec-v1:transport:codex-sdk:openai:${CODEX_MODEL_IDS[0]}`;
+    const sel = await screen.findByTestId(`supervision-execution-pool-model-primary-${brainCap}`) as HTMLSelectElement;
+    const nextModel = [...sel.options].map((o) => o.value).find((m) => m !== CODEX_MODEL_IDS[0])!;
+    act(() => {
+      sel.value = nextModel;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('execution-pool-quick-switch-feedback-primary').textContent).toContain('save_failed');
+    });
+    expect(callOrder).toEqual(['save']);
+    expect(switchExecutionPoolModelsMock).not.toHaveBeenCalled();
+
+    unmount();
+    callOrder.length = 0;
+    saveSupervisorDefaultsMock.mockImplementationOnce(async (val: unknown) => {
+      callOrder.push('save');
+      return val;
+    });
+    switchExecutionPoolModelsMock.mockImplementationOnce(async () => {
+      callOrder.push('switch');
+      return {
+        ok: true,
+        dryRun: false,
+        configUpdated: true,
+        changed: true,
+        updatedEntries: [],
+        unchangedEntries: [],
+        matchedEntries: [],
+        sessionResults: [],
+      };
+    });
+
+    render(
+      <SessionSettingsDialog
+        surface="supervision"
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel={CODEX_MODEL_IDS[0]}
+        transportConfig={null}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const sel2 = await screen.findByTestId(`supervision-execution-pool-model-primary-${brainCap}`) as HTMLSelectElement;
+    act(() => {
+      sel2.value = nextModel;
+      sel2.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(callOrder).toEqual(['save', 'switch']);
+    });
+    expect(switchExecutionPoolModelsMock.mock.calls[0]?.[2]).toMatchObject({
+      switches: [{
+        pool: 'primary',
+        capabilityId: brainCap,
+        provider: 'codex-sdk',
+        fromModel: CODEX_MODEL_IDS[0],
+        toModel: nextModel,
+      }],
+    });
+  });
+
+  it('reports accurate sessionsOnly feedback for zero-match, all-skipped, and switched outcomes', async () => {
+    const primaryCap = 'supervision-exec-v1:transport:claude-code-sdk:anthropic:claude-sonnet-4-5';
+    const cursorCap = 'supervision-exec-v1:transport:cursor-headless:cursor:auto';
+    fetchSupervisorDefaultsMock.mockResolvedValue({
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [{
+            capabilityId: primaryCap,
+            runtimeType: 'transport',
+            agentType: 'claude-code-sdk',
+            providerFamily: 'anthropic',
+            model: 'claude-sonnet-4-5',
+            role: 'both',
+          }],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+        economyTaskPool: { configs: [], controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS } },
+      },
+    });
+    fetchExecutionPoolCatalogMock.mockResolvedValue([
+      {
+        sessionName: 'deck_sub_cursor_1', parentSession: 'deck_proj_brain', type: 'cursor-headless', runtimeType: 'transport',
+        label: 'Cursor', activeModel: 'auto', providerId: 'cursor', ccPresetId: null,
+        capabilityId: cursorCap, ownerCatalog: true,
+      },
+    ]);
+    switchExecutionPoolModelsMock
+      .mockResolvedValueOnce({
+        ok: true, dryRun: false, configUpdated: false, changed: false,
+        updatedEntries: [], unchangedEntries: [], matchedEntries: [], sessionResults: [],
+      })
+      .mockResolvedValueOnce({
+        ok: true, dryRun: false, configUpdated: false, changed: false,
+        updatedEntries: [], unchangedEntries: [], matchedEntries: [],
+        sessionResults: [{
+          sessionName: 'deck_sub_cursor_1', pool: 'primary',
+          fromProvider: 'cursor-headless', toProvider: 'cursor-headless',
+          fromModel: 'auto', toModel: 'composer-2.5',
+          status: 'skipped', reason: 'session_busy',
+        }],
+      })
+      .mockResolvedValueOnce({
+        ok: true, dryRun: false, configUpdated: false, changed: false,
+        updatedEntries: [], unchangedEntries: [], matchedEntries: [],
+        sessionResults: [{
+          sessionName: 'deck_sub_cursor_1', pool: 'primary',
+          fromProvider: 'cursor-headless', toProvider: 'cursor-headless',
+          fromModel: 'auto', toModel: 'composer-2.5',
+          status: 'switched',
+        }],
+      });
+
+    render(
+      <SessionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const loadsBefore = fetchSupervisorDefaultsMock.mock.calls.length;
+    const triggerSwitch = async () => {
+      let sel!: HTMLSelectElement;
+      await waitFor(() => {
+        sel = screen.getByTestId(`supervision-execution-pool-model-primary-${cursorCap}`) as HTMLSelectElement;
+        expect(sel.disabled).toBe(false);
+      });
+      act(() => {
+        sel.value = 'composer-2.5';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    };
+
+    // 1. Zero matching sessions
+    await triggerSwitch();
+    const fb1 = await screen.findByTestId('execution-pool-quick-switch-feedback-primary');
+    expect(fb1.textContent).toContain('quickSwitchNoMatchingSessions');
+    expect(fb1.textContent).not.toContain('quickSwitchSuccessConfigOnly');
+    await waitFor(() => {
+      expect(fetchSupervisorDefaultsMock.mock.calls.length).toBeGreaterThan(loadsBefore);
+    });
+
+    // 2. All skipped (busy)
+    await triggerSwitch();
+    await waitFor(() => {
+      expect(screen.getByTestId('execution-pool-quick-switch-feedback-primary').textContent)
+        .toContain('quickSwitchNotSwitchedWithCounts');
+    });
+    expect(screen.getByTestId('execution-pool-quick-switch-feedback-primary').textContent)
+      .not.toContain('quickSwitchSuccessWithCounts');
+
+    // 3. Switched session-only success
+    await triggerSwitch();
+    await waitFor(() => {
+      expect(screen.getByTestId('execution-pool-quick-switch-feedback-primary').textContent)
+        .toContain('quickSwitchSessionsOnlySuccess');
+    });
+  });
+
+  it('sends both capabilityId and ccPresetId when quick-switching a preset-backed checked card', async () => {
+    const presetACap = buildSupervisionExecutionCapabilityId({
+      runtimeType: 'transport',
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      ccPresetId: 'preset-A',
+    });
+    const presetBCap = buildSupervisionExecutionCapabilityId({
+      runtimeType: 'transport',
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      ccPresetId: 'preset-B',
+    });
+    fetchSupervisorDefaultsMock.mockResolvedValue({
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [
+            {
+              capabilityId: presetACap, runtimeType: 'transport', agentType: 'claude-code-sdk',
+              providerFamily: 'anthropic', model: 'claude-sonnet-4-5', ccPresetId: 'preset-A', role: 'executor',
+            },
+            {
+              capabilityId: presetBCap, runtimeType: 'transport', agentType: 'claude-code-sdk',
+              providerFamily: 'anthropic', model: 'claude-sonnet-4-5', ccPresetId: 'preset-B', role: 'executor',
+            },
+          ],
+          controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS },
+        },
+        economyTaskPool: { configs: [], controls: { ...DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS } },
+      },
+    });
+    fetchExecutionPoolCatalogMock.mockResolvedValue([]);
+    switchExecutionPoolModelsMock.mockResolvedValue({
+      ok: true, dryRun: false, configUpdated: true, changed: true,
+      updatedEntries: [], unchangedEntries: [], matchedEntries: [], sessionResults: [],
+    });
+
+    render(
+      <SessionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/tmp/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        surface="supervision"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const selA = await screen.findByTestId(`supervision-execution-pool-model-primary-${presetACap}`) as HTMLSelectElement;
+    const targetModel = [...selA.options].map((o) => o.value).find((m) => m.includes('opus'))!;
+    act(() => {
+      selA.value = targetModel;
+      selA.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1);
+    });
+    expect(switchExecutionPoolModelsMock.mock.calls[0]?.[2]).toMatchObject({
+      switches: [{
+        pool: 'primary',
+        capabilityId: presetACap,
+        ccPresetId: 'preset-A',
+        provider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: targetModel,
+      }],
     });
   });
 });
