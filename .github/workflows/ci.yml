@@ -852,6 +852,8 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
       - run: ./scripts/ci-npm-ci.sh .
       - name: Run Rust unit tests
         run: cargo test --workspace
@@ -2730,6 +2732,8 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
       - name: Setup Zig ARMv7 musl toolchain
         if: matrix.target == 'linux-armv7'
         shell: bash

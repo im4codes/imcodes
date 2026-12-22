@@ -41,7 +41,7 @@ afterEach(() => {
 function buildIsolatedPosixBin(root: string): string {
   const isoDir = join(root, 'posix-bin');
   mkdirSync(isoDir, { recursive: true });
-  const tools = ['awk', 'bash', 'cat', 'chmod', 'dirname', 'grep', 'mkdir', 'rm', 'sed', 'sh', 'sleep', 'sort', 'timeout', 'tr', 'uname'];
+  const tools = ['awk', 'bash', 'cat', 'chmod', 'dirname', 'grep', 'ln', 'mkdir', 'readlink', 'rm', 'sed', 'sh', 'sleep', 'sort', 'timeout', 'tr', 'true', 'uname'];
   const pathDirs = (process.env.PATH ?? '/usr/bin:/bin').split(delimiter).filter(Boolean);
   for (const tool of tools) {
     for (const dir of pathDirs) {
@@ -331,6 +331,7 @@ describe('CI Rust toolchain caching and network retry action', () => {
             foundLocations.push(key);
             const nextStep = steps[idx + 1];
             expect(nextStep?.uses).toBe('Swatinem/rust-cache@v2');
+            expect(nextStep?.with?.['cache-bin'], `Expected cache-bin: false on ${key}`).toBe(false);
             const expectedTargets = expectedLocations.get(key);
             expect(expectedTargets).toBeDefined();
             expect(step.with?.targets).toBe(expectedTargets![0]);
@@ -731,5 +732,261 @@ chmod +x "$out"
     expect(res.status).not.toBe(0);
     expect(readFileSync(join(mock.stateDir, 'attempts'), 'utf8').trim()).toBe('5');
     expect(existsSync(join(mock.stateDir, 'default_toolchain'))).toBe(false);
+  });
+
+  it('re-bootstraps rustup when CARGO_HOME/bin contains dangling cargo/rustc proxies despite another rustup later on PATH', () => {
+    const root = makeTempDir('imcodes-rust-dangling-proxy-');
+    const posixDir = buildIsolatedPosixBin(root);
+    const systemBin = join(root, 'system-bin');
+    const curlDir = join(root, 'curl-bin');
+    const rustupHome = join(root, 'rustup');
+    const cargoHome = join(root, 'cargo');
+    const githubOutput = join(root, 'github-output.txt');
+    const curlAttemptsFile = join(root, 'curl-attempts.txt');
+
+    mkdirSync(systemBin, { recursive: true });
+    mkdirSync(curlDir, { recursive: true });
+    mkdirSync(join(cargoHome, 'bin'), { recursive: true });
+    writeFileSync(curlAttemptsFile, '0');
+
+    // Simulate Swatinem/rust-cache cleanBin deleting cargo/bin/rustup while leaving dangling symlinks.
+    symlinkSync(join(cargoHome, 'bin', 'rustup'), join(cargoHome, 'bin', 'cargo'));
+    symlinkSync(join(cargoHome, 'bin', 'rustup'), join(cargoHome, 'bin', 'rustc'));
+
+    // Secondary rustup later on PATH (e.g. /usr/local/bin/rustup).
+    writeFileSync(join(systemBin, 'rustup'), '#!/usr/bin/env sh\necho "rustup 1.28.2"\n');
+    chmodSync(join(systemBin, 'rustup'), 0o755);
+
+    writeFileSync(
+      join(curlDir, 'curl'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+n="$(cat ${JSON.stringify(curlAttemptsFile)})"
+echo $(( n + 1 )) > ${JSON.stringify(curlAttemptsFile)}
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; out="$1"; fi
+  shift || true
+done
+cat <<'EOF' > "$out"
+#!/usr/bin/env sh
+set -eu
+mkdir -p "$CARGO_HOME/bin"
+cat <<'INNER' > "$CARGO_HOME/bin/rustup"
+#!/usr/bin/env sh
+echo "rustup 1.28.2"
+INNER
+chmod +x "$CARGO_HOME/bin/rustup"
+ln -sf "$CARGO_HOME/bin/rustup" "$CARGO_HOME/bin/cargo"
+ln -sf "$CARGO_HOME/bin/rustup" "$CARGO_HOME/bin/rustc"
+EOF
+chmod +x "$out"
+`,
+    );
+    chmodSync(join(curlDir, 'curl'), 0o755);
+
+    const res = runActionScript('meta', {
+      HOME: root,
+      RUSTUP_HOME: rustupHome,
+      CARGO_HOME: cargoHome,
+      GITHUB_OUTPUT: githubOutput,
+      IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
+      IMCODES_RUSTUP_MAX_ATTEMPTS: '3',
+      PATH: `${curlDir}:${systemBin}:${posixDir}`,
+    });
+
+    expect(res.status, res.stderr).toBe(0);
+    expect(readFileSync(curlAttemptsFile, 'utf8').trim()).toBe('1');
+    expect(existsSync(join(cargoHome, 'bin', 'rustup'))).toBe(true);
+    expect(existsSync(join(cargoHome, 'bin', 'cargo'))).toBe(true);
+    expect(readFileSync(githubOutput, 'utf8')).toContain(`toolchain_cache_path=${rustupHome}/toolchains/1.100.1-*\n`);
+  });
+
+  it('rejects Rosetta x86_64-only rustup on Darwin arm64, bootstraps native arm64, and accepts native/universal binaries', () => {
+    const setupDarwinArm64Mocks = (
+      root: string,
+      opts: {
+        existingArchDesc: string;
+        installedArchDesc: string;
+      },
+    ) => {
+      const posixDir = buildIsolatedPosixBin(root);
+      const darwinDir = join(root, 'darwin-bin');
+      const systemBin = join(root, 'system-bin');
+      const curlDir = join(root, 'curl-bin');
+      const rustupHome = join(root, 'rustup');
+      const cargoHome = join(root, 'cargo');
+      const githubOutput = join(root, 'github-output.txt');
+      const curlAttemptsFile = join(root, 'curl-attempts.txt');
+      const archLog = join(root, 'arch.log');
+      const fileLog = join(root, 'file.log');
+
+      mkdirSync(darwinDir, { recursive: true });
+      mkdirSync(systemBin, { recursive: true });
+      mkdirSync(curlDir, { recursive: true });
+      mkdirSync(join(rustupHome, 'toolchains'), { recursive: true });
+      mkdirSync(join(cargoHome, 'bin'), { recursive: true });
+      writeFileSync(curlAttemptsFile, '0');
+      writeFileSync(archLog, '');
+      writeFileSync(fileLog, '');
+
+      // Mock uname returning Darwin / arm64.
+      writeFileSync(
+        join(darwinDir, 'uname'),
+        `#!/usr/bin/env bash
+case "\${1:-}" in
+  -s) echo "Darwin" ;;
+  -m) echo "arm64" ;;
+  *) echo "Darwin" ;;
+esac
+`,
+      );
+      chmodSync(join(darwinDir, 'uname'), 0o755);
+
+      // Mock arch -arm64 recording invocation and execing remaining args.
+      writeFileSync(
+        join(darwinDir, 'arch'),
+        `#!/usr/bin/env bash
+echo "arch $*" >> ${JSON.stringify(archLog)}
+if [ "\${1:-}" = "-arm64" ]; then
+  shift
+  exec "$@"
+fi
+exit 1
+`,
+      );
+      chmodSync(join(darwinDir, 'arch'), 0o755);
+
+      // Mock file -L returning architecture description by path.
+      writeFileSync(
+        join(darwinDir, 'file'),
+        `#!/usr/bin/env bash
+echo "file $*" >> ${JSON.stringify(fileLog)}
+flag="\${1:-}"
+target="\${2:-}"
+if [ "$flag" != "-L" ]; then
+  echo "$target: symbolic link"
+  exit 0
+fi
+if [ "$target" = "${join(cargoHome, 'bin', 'rustup')}" ]; then
+  echo "$target: ${opts.installedArchDesc}"
+else
+  echo "$target: ${opts.existingArchDesc}"
+fi
+`,
+      );
+      chmodSync(join(darwinDir, 'file'), 0o755);
+
+      // Symlinked Homebrew-style rustup on PATH.
+      const cellarBin = join(root, 'cellar-rustup');
+      writeFileSync(cellarBin, '#!/usr/bin/env sh\necho "rustup 1.28.2"\n');
+      chmodSync(cellarBin, 0o755);
+      symlinkSync(cellarBin, join(systemBin, 'rustup'));
+
+      writeFileSync(
+        join(curlDir, 'curl'),
+        `#!/usr/bin/env bash
+set -euo pipefail
+n="$(cat ${JSON.stringify(curlAttemptsFile)})"
+echo $(( n + 1 )) > ${JSON.stringify(curlAttemptsFile)}
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; out="$1"; fi
+  shift || true
+done
+cat <<'EOF' > "$out"
+#!/usr/bin/env sh
+set -eu
+mkdir -p "$CARGO_HOME/bin"
+cat <<'INNER' > "$CARGO_HOME/bin/rustup"
+#!/usr/bin/env sh
+echo "rustup 1.28.2"
+INNER
+chmod +x "$CARGO_HOME/bin/rustup"
+EOF
+chmod +x "$out"
+`,
+      );
+      chmodSync(join(curlDir, 'curl'), 0o755);
+
+      return {
+        env: {
+          HOME: root,
+          RUSTUP_HOME: rustupHome,
+          CARGO_HOME: cargoHome,
+          GITHUB_OUTPUT: githubOutput,
+          IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
+          IMCODES_RUSTUP_MAX_ATTEMPTS: '3',
+          PATH: `${darwinDir}:${curlDir}:${systemBin}:${posixDir}`,
+        },
+        cargoHome,
+        githubOutput,
+        curlAttemptsFile,
+        archLog,
+        fileLog,
+      };
+    };
+
+    // Case 1: x86_64-only system rustup -> rejected, bootstrapped with arch -arm64, accepted once native arm64.
+    const okRoot = makeTempDir('imcodes-rust-rosetta-heal-');
+    const ok = setupDarwinArm64Mocks(okRoot, {
+      existingArchDesc: 'Mach-O 64-bit executable x86_64',
+      installedArchDesc: 'Mach-O 64-bit executable arm64',
+    });
+    const okRes = runActionScript('meta', ok.env);
+    expect(okRes.status, okRes.stderr).toBe(0);
+    expect(readFileSync(ok.curlAttemptsFile, 'utf8').trim()).toBe('1');
+    expect(readFileSync(ok.fileLog, 'utf8')).toContain('file -L');
+    expect(readFileSync(ok.archLog, 'utf8')).toContain('arch -arm64 sh ');
+    expect(existsSync(join(ok.cargoHome, 'bin', 'rustup'))).toBe(true);
+
+    // Case 2: bootstrap still produces x86_64-only binary -> fails closed after retries with no GITHUB_OUTPUT.
+    const badRoot = makeTempDir('imcodes-rust-rosetta-fail-');
+    const bad = setupDarwinArm64Mocks(badRoot, {
+      existingArchDesc: 'Mach-O 64-bit executable x86_64',
+      installedArchDesc: 'Mach-O 64-bit executable x86_64',
+    });
+    const badRes = runActionScript('meta', bad.env);
+    expect(badRes.status).not.toBe(0);
+    expect(readFileSync(bad.curlAttemptsFile, 'utf8').trim()).toBe('3');
+    expect(existsSync(bad.githubOutput)).toBe(false);
+
+    // Case 3: universal binary (x86_64 + arm64) -> accepted without re-bootstrapping.
+    const uniRoot = makeTempDir('imcodes-rust-universal-');
+    const uni = setupDarwinArm64Mocks(uniRoot, {
+      existingArchDesc:
+        'Mach-O universal binary with 2 architectures: [x86_64:Mach-O 64-bit executable x86_64] [arm64:Mach-O 64-bit executable arm64]',
+      installedArchDesc: 'Mach-O 64-bit executable arm64',
+    });
+    const uniRes = runActionScript('meta', uni.env);
+    expect(uniRes.status, uniRes.stderr).toBe(0);
+    expect(readFileSync(uni.curlAttemptsFile, 'utf8').trim()).toBe('0');
+
+    // Case 4: native arm64 binary -> accepted without re-bootstrapping.
+    const armRoot = makeTempDir('imcodes-rust-arm64-');
+    const arm = setupDarwinArm64Mocks(armRoot, {
+      existingArchDesc: 'Mach-O 64-bit executable arm64',
+      installedArchDesc: 'Mach-O 64-bit executable arm64',
+    });
+    const armRes = runActionScript('meta', arm.env);
+    expect(armRes.status, armRes.stderr).toBe(0);
+    expect(readFileSync(arm.curlAttemptsFile, 'utf8').trim()).toBe('0');
+
+    // Case 5: install-or-verify also rejects x86_64-only rustup and bootstraps native arm64.
+    const verifyRoot = makeTempDir('imcodes-rust-verify-rosetta-');
+    const verify = setupDarwinArm64Mocks(verifyRoot, {
+      existingArchDesc: 'Mach-O 64-bit executable x86_64',
+      installedArchDesc: 'Mach-O 64-bit executable arm64',
+    });
+    const verifyRes = runActionScript('install-or-verify', {
+      ...verify.env,
+      INPUT_TOOLCHAIN: '1.100.1',
+      INPUT_TARGETS: 'aarch64-apple-darwin',
+    });
+    // Bootstrap succeeds with native arm64 rustup (subsequent toolchain install fails cleanly because mock rustup only implements --version).
+    expect(verifyRes.status).not.toBe(0);
+    expect(readFileSync(verify.curlAttemptsFile, 'utf8').trim()).toBe('1');
+    expect(readFileSync(verify.archLog, 'utf8')).toContain('arch -arm64 sh ');
+    expect(existsSync(join(verify.cargoHome, 'bin', 'rustup'))).toBe(true);
   });
 });

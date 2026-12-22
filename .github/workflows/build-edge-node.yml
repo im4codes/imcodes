@@ -84,6 +84,8 @@ jobs:
         with:
           targets: ${{ matrix.rust_targets }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
       - name: Run Rust unit tests
         run: cargo test --workspace
       - name: Build edge node artifact
@@ -191,6 +193,8 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
       - name: Setup Zig ARMv7 musl toolchain
         if: matrix.target == 'linux-armv7'
         shell: bash

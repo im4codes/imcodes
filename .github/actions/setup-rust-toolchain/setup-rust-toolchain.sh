@@ -12,6 +12,89 @@ is_windows_shell() {
   esac
 }
 
+is_macos_arm64_host() {
+  [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] || return 1
+  local machine_arch
+  machine_arch="$(uname -m 2>/dev/null || true)"
+  if [ "$machine_arch" = "arm64" ]; then
+    return 0
+  fi
+  if command -v sysctl >/dev/null 2>&1; then
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = "1" ] && return 0
+  fi
+  return 1
+}
+
+has_broken_cargo_bin_proxy() {
+  local proxy
+  for proxy in "${CARGO_BIN_POSIX}/cargo" "${CARGO_BIN_POSIX}/rustc"; do
+    if [ -L "$proxy" ] || [ -e "$proxy" ]; then
+      if [ ! -x "${CARGO_BIN_POSIX}/rustup" ]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+is_native_rustup_binary() {
+  local rustup_bin="$1"
+  if ! is_macos_arm64_host; then
+    return 0
+  fi
+  if ! command -v file >/dev/null 2>&1; then
+    return 0
+  fi
+  local file_out
+  file_out="$(file -L "$rustup_bin" 2>/dev/null || true)"
+  case "$file_out" in
+    *x86_64*)
+      case "$file_out" in
+        *arm64*) return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+  esac
+  return 0
+}
+
+is_usable_rustup() {
+  local rustup_bin
+  rustup_bin="$(command -v rustup 2>/dev/null || true)"
+  if [ -z "$rustup_bin" ]; then
+    return 1
+  fi
+  if has_broken_cargo_bin_proxy; then
+    return 1
+  fi
+  if ! is_native_rustup_binary "$rustup_bin"; then
+    return 1
+  fi
+  "$rustup_bin" --version >/dev/null 2>&1 || return 1
+  return 0
+}
+
+clean_broken_rustup_proxies() {
+  [ -d "$CARGO_BIN_POSIX" ] || return 0
+  local entry target
+  for entry in "${CARGO_BIN_POSIX}"/*; do
+    if [ -L "$entry" ] && [ ! -e "$entry" ]; then
+      if command -v readlink >/dev/null 2>&1; then
+        target="$(readlink "$entry" 2>/dev/null || true)"
+        case "$target" in
+          *rustup*) rm -f "$entry" || true ;;
+        esac
+      else
+        case "${entry##*/}" in
+          cargo|rustc|rustdoc|rustfmt|clippy-driver|cargo-clippy|cargo-fmt|cargo-miri|rls|rust-analyzer|rust-gdb|rust-gdbgui|rust-lldb)
+            rm -f "$entry" || true
+            ;;
+        esac
+      fi
+    fi
+  done
+}
+
 to_posix_path() {
   local p="${1:-}"
   if [ -z "$p" ]; then
@@ -163,7 +246,7 @@ run_with_optional_timeout() {
 }
 
 install_rustup_with_retry() {
-  if command -v rustup >/dev/null 2>&1 && rustup --version >/dev/null 2>&1; then
+  if is_usable_rustup; then
     return 0
   fi
   mkdir -p "$RUSTUP_HOME_POSIX" "$CARGO_HOME_POSIX" "$CARGO_BIN_POSIX"
@@ -177,14 +260,15 @@ install_rustup_with_retry() {
   while true; do
     rm -rf "$tmp_dir"
     mkdir -p "$tmp_dir"
-    echo "rustup not found on PATH; bootstrapping rustup (attempt ${attempt}/${max_attempts})" >&2
+    clean_broken_rustup_proxies
+    echo "usable rustup not found on PATH; bootstrapping rustup (attempt ${attempt}/${max_attempts})" >&2
     status=0
     if is_windows_shell; then
       local init_exe
       init_exe="$(to_posix_path "${RUNNER_TEMP:-$tmp_dir}")/rustup-init-$$-${attempt}.exe"
       if run_with_optional_timeout curl --proto '=https' --tlsv1.2 -fsSL -o "$init_exe" https://win.rustup.rs/x86_64; then
         if [ -s "$init_exe" ]; then
-          run_with_optional_timeout "$init_exe" -y --no-modify-path --profile minimal --default-toolchain none || status=$?
+          RUSTUP_INIT_SKIP_PATH_CHECK=yes run_with_optional_timeout "$init_exe" -y --no-modify-path --profile minimal --default-toolchain none || status=$?
         else
           status=1
         fi
@@ -196,7 +280,11 @@ install_rustup_with_retry() {
       local init_sh="${tmp_dir}/rustup-init-$$-${attempt}.sh"
       if run_with_optional_timeout curl --proto '=https' --tlsv1.2 -fsSL -o "$init_sh" https://sh.rustup.rs; then
         if [ -s "$init_sh" ]; then
-          run_with_optional_timeout sh "$init_sh" -y --no-modify-path --profile minimal --default-toolchain none || status=$?
+          if is_macos_arm64_host && command -v arch >/dev/null 2>&1 && arch -arm64 true >/dev/null 2>&1; then
+            RUSTUP_INIT_SKIP_PATH_CHECK=yes run_with_optional_timeout arch -arm64 sh "$init_sh" -y --no-modify-path --profile minimal --default-toolchain none || status=$?
+          else
+            RUSTUP_INIT_SKIP_PATH_CHECK=yes run_with_optional_timeout sh "$init_sh" -y --no-modify-path --profile minimal --default-toolchain none || status=$?
+          fi
         else
           status=1
         fi
@@ -205,12 +293,13 @@ install_rustup_with_retry() {
       fi
       rm -f "$init_sh" || true
     fi
-    if [ "$status" -eq 0 ] && command -v rustup >/dev/null 2>&1 && rustup --version >/dev/null 2>&1; then
+    hash -r 2>/dev/null || true
+    if [ "$status" -eq 0 ] && is_usable_rustup; then
       rm -rf "$tmp_dir"
       return 0
     fi
     if [ "$status" -eq 0 ]; then
-      echo "rustup installer exited 0 without producing a usable rustup binary." >&2
+      echo "rustup installer exited 0 without producing a usable native rustup binary." >&2
       status=1
     fi
     if [ "$attempt" -ge "$max_attempts" ]; then
@@ -372,7 +461,7 @@ cmd_meta() {
 
 cmd_install_or_verify() {
   resolve_homes
-  if ! command -v rustup >/dev/null 2>&1; then
+  if ! is_usable_rustup; then
     install_rustup_with_retry
   fi
 
