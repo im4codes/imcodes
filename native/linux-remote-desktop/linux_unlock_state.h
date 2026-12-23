@@ -91,6 +91,12 @@ struct LinuxUnlockState {
     return true;
   }
 
+  static bool DidUnlockInputSucceed(bool text_applied,
+                                    bool enter_down_applied,
+                                    bool enter_up_applied) noexcept {
+    return text_applied && enter_down_applied && enter_up_applied;
+  }
+
   void PruneAttempts(std::int64_t now_monotonic_ms) noexcept {
     attempts_ms.erase(
         std::remove_if(attempts_ms.begin(), attempts_ms.end(),

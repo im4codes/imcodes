@@ -462,7 +462,9 @@ const char* SessionExpiryReason(int64_t now_ms,
 // Locked-session typing continues to wait for IsTypedUnlockSuccess() to verify
 // the actual lock -> unlocked transition.
 bool ShouldMarkUnlockedSecretSuccess(bool session_locked,
-                                     bool typed_ok) noexcept;
+                                     bool typed_ok,
+                                     bool enter_down_ok,
+                                     bool enter_up_ok) noexcept;
 
 }  // namespace imcodes::rd
 

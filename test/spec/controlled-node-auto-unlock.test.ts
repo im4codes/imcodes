@@ -1,4 +1,6 @@
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { readSource } from '../helpers/read-source.js';
 import {
   CONTROLLED_NODE_AUTO_UNLOCK_ACTION,
   CONTROLLED_NODE_AUTO_UNLOCK_ERROR,
@@ -6,6 +8,8 @@ import {
   validateControlledNodeAutoUnlockCommand,
   validateControlledNodeAutoUnlockResult,
 } from '../../shared/controlled-node-auto-unlock.js';
+
+const REPO_ROOT = resolve(__dirname, '../..');
 
 const TYPE = 'controlled_node.auto_unlock';
 const RESULT_TYPE = 'controlled_node.auto_unlock_result';
@@ -76,5 +80,62 @@ describe('controlled-node auto unlock contract', () => {
     expect(validateControlledNodeAutoUnlockResult({
       type: RESULT_TYPE, requestId: 'req', ok: true, configured: true, error: 'other',
     }, RESULT_TYPE)).toBeNull();
+  });
+});
+
+describe('native remote-desktop auto-unlock forwarding and failure contracts', () => {
+  it('exposes every WorkerSession method called by Linux PublishStatusFor and forwards auto_unlock_succeeded', () => {
+    const workerSrc = readSource(
+      resolve(REPO_ROOT, 'native/linux-remote-desktop/linux_remote_desktop_worker_main.cc'),
+    );
+    const workerSessionStart = workerSrc.indexOf('class WorkerSession {');
+    const workerStart = workerSrc.indexOf('class Worker {');
+    expect(workerSessionStart).toBeGreaterThan(-1);
+    expect(workerStart).toBeGreaterThan(workerSessionStart);
+    const workerSessionBody = workerSrc.slice(workerSessionStart, workerStart);
+
+    const publishStart = workerSrc.indexOf('void PublishStatusFor(WorkerSession& session) {');
+    const publishEnd = workerSrc.indexOf('WriteLine(status);', publishStart);
+    expect(publishStart).toBeGreaterThan(-1);
+    expect(publishEnd).toBeGreaterThan(publishStart);
+    const publishBody = workerSrc.slice(publishStart, publishEnd);
+
+    const calledMethods = new Set(
+      [...publishBody.matchAll(/\bsession\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map((m) => m[1]),
+    );
+    expect(calledMethods.has('auto_unlock_succeeded')).toBe(true);
+    for (const method of calledMethods) {
+      expect(
+        workerSessionBody,
+        `WorkerSession must declare ${method}() called by PublishStatusFor`,
+      ).toMatch(new RegExp(`\\b${method}\\s*\\(`));
+    }
+    expect(workerSessionBody).toContain('return session_->auto_unlock_succeeded();');
+    expect(publishBody).toContain('status["autoUnlockSucceeded"] = true;');
+  });
+
+  it('gates Linux, macOS, and Windows unlocked success on observable input completion and active-unlocked state', () => {
+    const linuxSession = readSource(
+      resolve(REPO_ROOT, 'native/linux-remote-desktop/linux_remote_desktop_session.cc'),
+    );
+    expect(linuxSession).toContain('LinuxUnlockState::DidUnlockInputSucceed(');
+    expect(linuxSession).toContain('up == InputResult::kApplied');
+
+    const macWorker = readSource(
+      resolve(REPO_ROOT, 'native/macos-remote-desktop/macos_remote_desktop_worker_main.mm'),
+    );
+    expect(macWorker).toContain('const auto post = [](CGEventRef event) -> bool {');
+    expect(macWorker).toContain('if (!post(CGEventCreateKeyboardEvent(nullptr, kReturn, true)))');
+    expect(macWorker).toContain('if (!post(CGEventCreateKeyboardEvent(nullptr, kReturn, false)))');
+    expect(macWorker).toContain('macos::kNativeSessionStateActiveUnlocked');
+    expect(macWorker).toContain('unlock_state_.RecordTypedUnlockResult(on_lock_screen, active_unlocked,');
+
+    const winWorker = readSource(
+      resolve(REPO_ROOT, 'native/windows-remote-desktop/worker_main.cc'),
+    );
+    expect(winWorker).toContain('const bool enter_down_ok = input_.KeyDown(kAutoUnlockOwner, "Enter", false);');
+    expect(winWorker).toContain('const bool enter_up_ok = input_.KeyUp(kAutoUnlockOwner, "Enter");');
+    expect(winWorker).toContain('if (!enter_down_ok || !enter_up_ok) return false;');
+    expect(winWorker).toContain('ShouldMarkUnlockedSecretSuccess(session_locked_, typed_ok,');
   });
 });

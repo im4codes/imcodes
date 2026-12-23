@@ -291,11 +291,14 @@ bool LinuxRemoteDesktopSession::OnUnlockReply(std::uint64_t request_id,
         };
         if (ApplyText({stamp(), decoded}) == InputResult::kApplied) {
           const InputResult down = ApplyKey({stamp(), "Enter", true});
-          if (down == InputResult::kApplied) {
-            (void)ApplyKey({stamp(), "Enter", false});
-            if (unlock_state_.RecordAutoUnlockSucceeded()) {
-              changed = true;
-            }
+          const InputResult up = down == InputResult::kApplied
+                                     ? ApplyKey({stamp(), "Enter", false})
+                                     : InputResult::kIgnored;
+          if (LinuxUnlockState::DidUnlockInputSucceed(
+                  true, down == InputResult::kApplied,
+                  up == InputResult::kApplied) &&
+              unlock_state_.RecordAutoUnlockSucceeded()) {
+            changed = true;
           }
         }
       }

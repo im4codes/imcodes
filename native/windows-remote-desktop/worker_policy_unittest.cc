@@ -790,12 +790,32 @@ TEST(WorkerPolicyTest, ScalesDynamicMftMeanBitrateWithinSafeBounds) {
 }
 
 TEST(WorkerPolicyTest, MarksUnlockedDesktopSecretSuccessImmediatelyWhileGatingLockScreen) {
-  // Unlocked desktop (UAC / credential prompt): mark success only when typing succeeded.
-  EXPECT_TRUE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/false, /*typed_ok=*/true));
-  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/false, /*typed_ok=*/false));
+  // Unlocked desktop (UAC / credential prompt): mark success only when text AND Enter down/up succeeded.
+  EXPECT_TRUE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/false,
+                                              /*typed_ok=*/true,
+                                              /*enter_down_ok=*/true,
+                                              /*enter_up_ok=*/true));
+  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/false,
+                                               /*typed_ok=*/false,
+                                               /*enter_down_ok=*/true,
+                                               /*enter_up_ok=*/true));
+  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/false,
+                                               /*typed_ok=*/true,
+                                               /*enter_down_ok=*/false,
+                                               /*enter_up_ok=*/true));
+  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/false,
+                                               /*typed_ok=*/true,
+                                               /*enter_down_ok=*/true,
+                                               /*enter_up_ok=*/false));
   // Lock screen: keep waiting for IsTypedUnlockSuccess() lock -> unlocked transition.
-  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/true, /*typed_ok=*/true));
-  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/true, /*typed_ok=*/false));
+  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/true,
+                                               /*typed_ok=*/true,
+                                               /*enter_down_ok=*/true,
+                                               /*enter_up_ok=*/true));
+  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/true,
+                                               /*typed_ok=*/false,
+                                               /*enter_down_ok=*/true,
+                                               /*enter_up_ok=*/true));
 }
 
 }  // namespace

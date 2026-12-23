@@ -353,16 +353,18 @@ struct RouteUnlockState {
                           std::int64_t now_ms);
   void CancelPending() noexcept;
   // Records that the stored credential was just typed. Lock-screen entries
-  // arm ObserveTypedUnlock() to confirm the unlock transition first; unlocked-
-  // desktop entries (sudo/Keychain/permission dialogs) report success right
-  // away so the owner receives the security alert and audit record.
-  bool RecordTypedSecretResult(bool on_lock_screen,
+  // arm ObserveTypedUnlock() to confirm the unlock transition first; active
+  // unlocked-desktop entries (sudo/Keychain/permission dialogs) report success
+  // right away so the owner receives the security alert and audit record.
+  // Inactive or sleeping console states never report success.
+  bool RecordTypedUnlockResult(bool on_lock_screen, bool active_unlocked,
                                std::int64_t monotonic_ms) noexcept {
     if (on_lock_screen) {
       typed = true;
       typed_at_ms = monotonic_ms;
       return false;
     }
+    if (!active_unlocked) return false;
     if (typed_succeeded) return false;
     typed_succeeded = true;
     return true;

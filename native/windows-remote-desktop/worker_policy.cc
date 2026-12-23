@@ -554,8 +554,10 @@ const char* SessionExpiryReason(int64_t now_ms,
 }
 
 bool ShouldMarkUnlockedSecretSuccess(bool session_locked,
-                                     bool typed_ok) noexcept {
-  return !session_locked && typed_ok;
+                                     bool typed_ok,
+                                     bool enter_down_ok,
+                                     bool enter_up_ok) noexcept {
+  return !session_locked && typed_ok && enter_down_ok && enter_up_ok;
 }
 
 }  // namespace imcodes::rd

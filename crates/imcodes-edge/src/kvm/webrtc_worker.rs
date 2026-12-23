@@ -201,6 +201,7 @@ struct ActiveKvmSession {
     capability: String,
     mode: Arc<StdMutex<String>>,
     input_epoch: Arc<AtomicU64>,
+    authority_generation: Arc<AtomicU64>,
     layout_revision: Arc<AtomicU64>,
     last_topology_dims: Arc<StdMutex<Option<(u32, u32)>>>,
     data_seq: Arc<AtomicU64>,
@@ -248,6 +249,7 @@ impl ActiveKvmSession {
             capability,
             mode: Arc::new(StdMutex::new(mode)),
             input_epoch: Arc::new(AtomicU64::new(input_epoch)),
+            authority_generation: Arc::new(AtomicU64::new(0)),
             layout_revision: Arc::new(AtomicU64::new(1)),
             last_topology_dims: Arc::new(StdMutex::new(None)),
             data_seq: Arc::new(AtomicU64::new(0)),
@@ -321,6 +323,35 @@ impl ActiveKvmSession {
 
     fn current_mode(&self) -> String {
         self.mode.lock().unwrap().clone()
+    }
+
+    fn control_state_snapshot(&self) -> (String, u64, u64) {
+        let mode = self.mode.lock().unwrap();
+        let epoch = self.input_epoch.load(Ordering::Acquire);
+        let gen = self.authority_generation.load(Ordering::Acquire);
+        (mode.clone(), epoch, gen)
+    }
+
+    fn set_control_state(&self, next_mode: String, next_epoch: u64) {
+        let mut mode = self.mode.lock().unwrap();
+        *mode = next_mode;
+        self.input_epoch.store(next_epoch, Ordering::Release);
+        self.authority_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn has_unlock_authority(
+        &self,
+        expected_epoch: u64,
+        expected_gen: u64,
+        stop_rx: &watch::Receiver<bool>,
+    ) -> bool {
+        if *stop_rx.borrow() || expected_epoch == 0 {
+            return false;
+        }
+        let mode = self.mode.lock().unwrap();
+        let epoch = self.input_epoch.load(Ordering::Acquire);
+        let gen = self.authority_generation.load(Ordering::Acquire);
+        *mode == "control" && epoch == expected_epoch && gen == expected_gen
     }
 
     fn effective_bitrate_kbps(&self, is_relayed: bool) -> Option<u32> {
@@ -806,8 +837,7 @@ async fn handle_worker_command(
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("user_selected");
-            *sess.mode.lock().unwrap() = mode.clone();
-            sess.input_epoch.store(input_epoch, Ordering::Release);
+            sess.set_control_state(mode.clone(), input_epoch);
             if mode != "control" || input_epoch == 0 {
                 sess.held_keys.lock().unwrap().clear();
                 sess.held_buttons.lock().unwrap().clear();
@@ -1613,11 +1643,11 @@ async fn handle_data_channel_message(
     }
     let msg_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let seq = obj.get("sequence").and_then(|v| v.as_u64());
-    let epoch = sess.input_epoch.load(Ordering::Acquire);
+    let (current_mode, epoch, authority_gen) = sess.control_state_snapshot();
     let msg_epoch = obj.get("inputEpoch").and_then(|v| v.as_u64()).unwrap_or(0);
     let rev = sess.layout_revision.load(Ordering::Acquire);
     let can_control =
-        sess.current_mode() == "control" && epoch > 0 && msg_epoch == epoch && ActiveKvmSession::has_hid(kvm);
+        current_mode == "control" && epoch > 0 && msg_epoch == epoch && ActiveKvmSession::has_hid(kvm);
 
     match msg_type {
         "remote_desktop.data.control" => {
@@ -1661,7 +1691,7 @@ async fn handle_data_channel_message(
                     apply_video_constraints(kvm, sess).await;
                 }
                 "unlock" => {
-                    handle_unlock_control(kvm, sess, event_tx, can_control, seq).await;
+                    handle_unlock_control(kvm, sess, event_tx, can_control, epoch, authority_gen, seq).await;
                 }
                 _ => {}
             }
@@ -1896,6 +1926,8 @@ async fn handle_unlock_control(
     sess: &Arc<ActiveKvmSession>,
     event_tx: &mpsc::UnboundedSender<WorkerEvent>,
     can_control: bool,
+    expected_epoch: u64,
+    expected_gen: u64,
     seq: Option<u64>,
 ) {
     if !can_control {
@@ -1940,6 +1972,14 @@ async fn handle_unlock_control(
         return;
     }
 
+    let stop_rx = sess.stop_tx.subscribe();
+    if !sess.has_unlock_authority(expected_epoch, expected_gen, &stop_rx) {
+        drop(secret_bytes);
+        drop(guard);
+        send_control_rejected(sess, "unlock", "not_permitted").await;
+        return;
+    }
+
     if let Some(s) = seq {
         send_input_ack(sess, s).await;
     }
@@ -1947,7 +1987,6 @@ async fn handle_unlock_control(
     let task_kvm = Arc::clone(kvm);
     let task_sess = Arc::clone(sess);
     let task_event_tx = event_tx.clone();
-    let stop_rx = sess.stop_tx.subscribe();
     let handle = tokio::spawn(async move {
         let _guard = guard;
         let _secret = secret_bytes;
@@ -1955,10 +1994,10 @@ async fn handle_unlock_control(
             return;
         };
         let hid = task_kvm.hid_controller();
-        task_kvm.video_controller().record_input_activity();
-        if *stop_rx.borrow() {
+        if !task_sess.has_unlock_authority(expected_epoch, expected_gen, &stop_rx) {
             return;
         }
+        task_kvm.video_controller().record_input_activity();
         // Harmless ShiftLeft tap wakes display / dismisses Windows lock curtain
         // without inserting a character if the password field is already focused.
         if tap_hid_key(hid, "ShiftLeft", 20).await.is_err() {
@@ -1966,7 +2005,7 @@ async fn handle_unlock_control(
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         for ch in secret_str.chars() {
-            if *stop_rx.borrow() {
+            if !task_sess.has_unlock_authority(expected_epoch, expected_gen, &stop_rx) {
                 return;
             }
             let Some((key_name, need_shift)) = super::hid::char_to_hid_key(ch) else {
@@ -1977,14 +2016,17 @@ async fn handle_unlock_control(
             }
             tokio::time::sleep(Duration::from_millis(8)).await;
         }
-        if *stop_rx.borrow() {
+        if !task_sess.has_unlock_authority(expected_epoch, expected_gen, &stop_rx) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
+        if !task_sess.has_unlock_authority(expected_epoch, expected_gen, &stop_rx) {
+            return;
+        }
         if tap_hid_key(hid, "Enter", 25).await.is_err() {
             return;
         }
-        if *stop_rx.borrow() {
+        if !task_sess.has_unlock_authority(expected_epoch, expected_gen, &stop_rx) {
             return;
         }
         task_sess.auto_unlock_succeeded.store(true, Ordering::Release);
@@ -3430,6 +3472,8 @@ mod tests {
             assert_eq!(msgs[0]["reason"], "not_permitted");
         }
         assert!(events.lock().unwrap().is_empty());
+        assert!(sess_view.status_payload(&kvm, None).get("autoUnlockSucceeded").is_none());
+        assert!(event_rx.try_recv().is_err());
 
         // 3. Control mode without stored secret is rejected with unlock_unavailable.
         let sess_ctrl = Arc::new(
@@ -3463,6 +3507,8 @@ mod tests {
             assert_eq!(msgs[0]["reason"], "unlock_unavailable");
         }
         assert!(events.lock().unwrap().is_empty());
+        assert!(sess_ctrl.status_payload(&kvm, None).get("autoUnlockSucceeded").is_none());
+        assert!(event_rx.try_recv().is_err());
 
         // 4. Non-ASCII secret is rejected cleanly before typing anything.
         assert!(store_macos_unlock_secret(&unlock_dir, "密码"));
@@ -3475,6 +3521,8 @@ mod tests {
             assert_eq!(msgs[0]["reason"], "unlock_unavailable");
         }
         assert!(events.lock().unwrap().is_empty());
+        assert!(sess_ctrl.status_payload(&kvm, None).get("autoUnlockSucceeded").is_none());
+        assert!(event_rx.try_recv().is_err());
 
         // 5. Store secret with uppercase, lowercase, digit, and shifted symbols.
         let test_secret = "Ab1!~";
@@ -3596,19 +3644,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|m| m["kind"] == "input_ack" && m["acknowledgedSequence"] == json!(9)),
-            "aborted unlock request must match sessionId and reach unlock task spawn"
+                .any(|m| m["type"] == "remote_desktop.data.control_rejected"
+                    && m["kind"] == "unlock"
+                    && m["reason"] == "not_permitted"),
+            "unlock request after shutdown must be rejected without spawning or acking"
         );
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if !sess_aborted.unlock_in_flight.load(Ordering::Acquire) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        })
-        .await
-        .expect("aborted unlock task should exit");
+        assert!(!sess_aborted.unlock_in_flight.load(Ordering::Acquire));
         assert_eq!(events.lock().unwrap().len(), events_before_abort);
         assert!(sess_aborted.status_payload(&kvm, None).get("autoUnlockSucceeded").is_none());
         while let Ok(WorkerEvent::Line(line)) = abort_rx.try_recv() {
@@ -3618,6 +3659,242 @@ mod tests {
         }
         assert!(clear_macos_unlock_secret(&unlock_dir));
 
+        let _ = std::fs::remove_dir_all(&unlock_dir);
+    }
+
+    struct UnlockControlMockDriver {
+        events: Arc<StdMutex<Vec<String>>>,
+        on_shift_released: Option<Arc<tokio::sync::Notify>>,
+        fail_enter: bool,
+    }
+
+    impl KvmDriver for UnlockControlMockDriver {
+        fn driver_id(&self) -> &'static str {
+            "unlock_ctrl_mock"
+        }
+        fn backend_id(&self) -> String {
+            "unlock_ctrl_mock".to_string()
+        }
+        fn has_explicit_configuration(&self) -> bool {
+            true
+        }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            Box::pin(async {
+                KvmProbeResult {
+                    available: true,
+                    backend: Some("unlock_ctrl_mock".to_string()),
+                    video_mjpeg: true,
+                    video_h264: true,
+                    hid: true,
+                    msd: false,
+                    msd_non_otg: false,
+                    atx: false,
+                    diagnostic_error: None,
+                    diagnostics: None,
+                }
+            })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            Box::pin(async {
+                Ok(KvmCapturedFrame {
+                    jpeg_bytes: vec![0xff, 0xd8, 0xff, 0xd9],
+                    width: Some(1280),
+                    height: Some(720),
+                })
+            })
+        }
+        fn start_stream(
+            &self,
+            _frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            mut stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async move {
+                let _ = stop_rx.changed().await;
+                Ok(())
+            })
+        }
+        fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            let events = Arc::clone(&self.events);
+            let on_shift_released = self.on_shift_released.clone();
+            let fail_enter = self.fail_enter;
+            Box::pin(async move {
+                match cmd {
+                    KvmHidCommand::Key { key, action } => {
+                        if fail_enter && key == "Enter" && action == KvmInputAction::Pressed {
+                            events.lock().unwrap().push("key:Enter:Pressed:ERR".to_string());
+                            return Err(KvmError::new("hid_failed", "enter tap failed"));
+                        }
+                        events.lock().unwrap().push(format!("key:{key}:{action:?}"));
+                        if key == "ShiftLeft" && action == KvmInputAction::Released {
+                            if let Some(notify) = on_shift_released {
+                                notify.notify_one();
+                            }
+                        }
+                        Ok(())
+                    }
+                    other => {
+                        events.lock().unwrap().push(format!("other:{other:?}"));
+                        Ok(())
+                    }
+                }
+            })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kvm_unlock_revoked_mid_typing_or_enter_failure_never_reports_success() {
+        use crate::remote_desktop::ipc::{
+            clear_macos_unlock_secret, store_macos_unlock_secret,
+        };
+
+        let unlock_dir = std::env::temp_dir().join(format!(
+            "kvm_unlock_revoke_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&unlock_dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&unlock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(store_macos_unlock_secret(&unlock_dir, "a1"));
+
+        let wait_unlock_done = |sess: Arc<ActiveKvmSession>| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if !sess.unlock_in_flight.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("unlock task should exit");
+        };
+
+        let assert_no_auto_unlock = |kvm: &Arc<KvmPlugin>,
+                                     sess: &Arc<ActiveKvmSession>,
+                                     rx: &mut mpsc::UnboundedReceiver<WorkerEvent>| {
+            assert!(
+                sess.status_payload(kvm, None).get("autoUnlockSucceeded").is_none(),
+                "revoked or failed unlock must not set autoUnlockSucceeded"
+            );
+            while let Ok(WorkerEvent::Line(line)) = rx.try_recv() {
+                if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                    assert!(
+                        val.get("autoUnlockSucceeded").is_none(),
+                        "revoked or failed unlock must not emit autoUnlockSucceeded"
+                    );
+                }
+            }
+        };
+
+        // Case A: demoted control -> view during 150ms wake sleep.
+        // Case B: epoch changed 1 -> 2 during 150ms wake sleep.
+        // Case C: same-epoch control -> view -> control during 150ms wake sleep.
+        for case in ["demote", "epoch_change", "same_epoch_bounce"] {
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let kvm = Arc::new(KvmPlugin::from_driver(Arc::new(UnlockControlMockDriver {
+                events: Arc::clone(&events),
+                on_shift_released: Some(Arc::clone(&notify)),
+                fail_enter: false,
+            })));
+            kvm.probe_capabilities().await;
+            let sess = Arc::new(
+                ActiveKvmSession::new(
+                    format!("sess-{case}"),
+                    format!("req-{case}"),
+                    REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+                    "control".to_string(),
+                    1,
+                    Vec::new(),
+                    None,
+                )
+                .with_unlock_secret_dir(Some(unlock_dir.clone())),
+            );
+            let msg = DataChannelMessage {
+                is_string: true,
+                data: Bytes::from(
+                    json!({
+                        "type": "remote_desktop.data.control",
+                        "sessionId": format!("sess-{case}"),
+                        "sequence": 1,
+                        "inputEpoch": 1,
+                        "kind": "unlock",
+                    })
+                    .to_string(),
+                ),
+            };
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            handle_data_channel_message(&kvm, &sess, &tx, RD_CHANNEL_CONTROL, &msg).await;
+            tokio::time::timeout(Duration::from_secs(2), notify.notified())
+                .await
+                .expect("wake ShiftLeft should fire");
+            match case {
+                "demote" => sess.set_control_state("view".to_string(), 1),
+                "epoch_change" => sess.set_control_state("control".to_string(), 2),
+                "same_epoch_bounce" => {
+                    sess.set_control_state("view".to_string(), 1);
+                    sess.set_control_state("control".to_string(), 1);
+                }
+                _ => unreachable!(),
+            }
+            wait_unlock_done(Arc::clone(&sess)).await;
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["key:ShiftLeft:Pressed", "key:ShiftLeft:Released"],
+                "case {case}: must stop before typing any secret character or Enter"
+            );
+            assert_no_auto_unlock(&kvm, &sess, &mut rx);
+        }
+
+        // Case D: Enter HID tap failure must not set or emit autoUnlockSucceeded.
+        let events_err = Arc::new(StdMutex::new(Vec::new()));
+        let kvm_err = Arc::new(KvmPlugin::from_driver(Arc::new(UnlockControlMockDriver {
+            events: Arc::clone(&events_err),
+            on_shift_released: None,
+            fail_enter: true,
+        })));
+        kvm_err.probe_capabilities().await;
+        let sess_err = Arc::new(
+            ActiveKvmSession::new(
+                "sess-enter-err".to_string(),
+                "req-enter-err".to_string(),
+                REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+                "control".to_string(),
+                1,
+                Vec::new(),
+                None,
+            )
+            .with_unlock_secret_dir(Some(unlock_dir.clone())),
+        );
+        let msg_err = DataChannelMessage {
+            is_string: true,
+            data: Bytes::from(
+                json!({
+                    "type": "remote_desktop.data.control",
+                    "sessionId": "sess-enter-err",
+                    "sequence": 2,
+                    "inputEpoch": 1,
+                    "kind": "unlock",
+                })
+                .to_string(),
+            ),
+        };
+        let (tx_err, mut rx_err) = mpsc::unbounded_channel();
+        handle_data_channel_message(&kvm_err, &sess_err, &tx_err, RD_CHANNEL_CONTROL, &msg_err).await;
+        wait_unlock_done(Arc::clone(&sess_err)).await;
+        assert!(events_err.lock().unwrap().iter().any(|e| e == "key:Enter:Pressed:ERR"));
+        assert_no_auto_unlock(&kvm_err, &sess_err, &mut rx_err);
+
+        assert!(clear_macos_unlock_secret(&unlock_dir));
         let _ = std::fs::remove_dir_all(&unlock_dir);
     }
 

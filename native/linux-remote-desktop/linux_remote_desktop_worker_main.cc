@@ -224,6 +224,10 @@ class WorkerSession {
     return session_->unlock_available();
   }
 
+  [[nodiscard]] bool auto_unlock_succeeded() const noexcept {
+    return session_->auto_unlock_succeeded();
+  }
+
   [[nodiscard]] std::optional<std::uint64_t> pending_unlock_request_id()
       const noexcept {
     return session_->pending_unlock_request_id();

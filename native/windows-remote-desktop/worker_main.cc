@@ -1546,12 +1546,14 @@ class WorkerRuntime {
     SecureZeroMemory(typed.data(), typed.size() * sizeof(char16_t));
     typed.clear();
     if (!typed_ok) return false;
-    input_.KeyDown(kAutoUnlockOwner, "Enter", false);
-    input_.KeyUp(kAutoUnlockOwner, "Enter");
+    const bool enter_down_ok = input_.KeyDown(kAutoUnlockOwner, "Enter", false);
+    const bool enter_up_ok = input_.KeyUp(kAutoUnlockOwner, "Enter");
+    if (!enter_down_ok || !enter_up_ok) return false;
     if (session_locked_) {
       secret_typed_this_lock_ = true;
       secret_typed_at_ms_ = static_cast<int64_t>(GetTickCount64());
-    } else if (ShouldMarkUnlockedSecretSuccess(session_locked_, typed_ok)) {
+    } else if (ShouldMarkUnlockedSecretSuccess(session_locked_, typed_ok,
+                                               enter_down_ok, enter_up_ok)) {
       MarkUnlockedSecretTypedSuccess(trigger_session_id);
     }
     writer_->Emit(AutoUnlockAttemptEnvelope());
