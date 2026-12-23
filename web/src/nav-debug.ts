@@ -140,31 +140,26 @@ function decodeSegmentSafe(segment: string): string {
 }
 
 function sanitizeStackFrame(line: string): string {
-  // Match any URL-like token (`scheme://...`), preserve an optional trailing `:line[:col]`,
-  // and strip everything from the first `?` or `#` onward (even when query/fragment values contain `:`).
-  const sanitized = line.replace(
-    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^)\s]+?)(:\d+(?::\d+)?)?(?=[)\s]|$)/g,
-    (_full, rawUrl: string, loc?: string) => {
-      const cutIdx = (() => {
-        const q = rawUrl.indexOf('?');
-        const h = rawUrl.indexOf('#');
-        if (q < 0) return h;
-        if (h < 0) return q;
-        return Math.min(q, h);
-      })();
-      const base = cutIdx >= 0 ? rawUrl.slice(0, cutIdx) : rawUrl;
-      if (!base || base.includes('?') || base.includes('#')) {
-        return `<redacted>${loc ?? ''}`;
-      }
-      return `${base}${loc ?? ''}`;
-    },
-  );
-  // Defense-in-depth for non-scheme URL-like tokens that still carry query or fragment markers.
-  if (sanitized.includes('?') || sanitized.includes('#')) {
-    const locMatch = sanitized.match(/(:\d+(?::\d+)?)\s*\)?\s*$/);
-    return `<redacted>${locMatch ? locMatch[1] : ''}`;
+  const trimmed = line.trim();
+  if (!trimmed) return '';
+  const qIdx = trimmed.indexOf('?');
+  const hIdx = trimmed.indexOf('#');
+  if (qIdx < 0 && hIdx < 0) return trimmed;
+  // Unconditionally drop everything from the first `?` or `#` through just before
+  // any trailing `:line[:col]` location, so colons, parentheses, spaces, or nested
+  // URLs inside query/fragment values can never escape redaction.
+  const cutIdx = qIdx < 0 ? hIdx : (hIdx < 0 ? qIdx : Math.min(qIdx, hIdx));
+  const tailMatch = trimmed.match(/(:\d+(?::\d+)?)(\)?)$/);
+  const loc = tailMatch ? tailMatch[1] : '';
+  const prefix = trimmed.slice(0, cutIdx);
+  if (!prefix || prefix.includes('?') || prefix.includes('#')) {
+    return `<redacted>${loc}`;
   }
-  return sanitized;
+  if (!prefix.includes('://')) {
+    return `<redacted>${loc}`;
+  }
+  const needsCloseParen = prefix.includes('(') && !prefix.includes(')');
+  return `${prefix}${loc}${needsCloseParen ? ')' : ''}`;
 }
 
 export function captureNavDebugStack(): string[] {

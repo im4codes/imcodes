@@ -5910,6 +5910,7 @@ describe('App Workspace Aggregate integration', () => {
             sharedEntryId: `tok-${i}`,
             stack: [
               'at fn (https://example.com/app.js?token=abc:def&x=1#frag:2:3:12:3)',
+              'at paren (https://example.com/app.js?q=before)after_sentinel&z=2#h)end:15:4)',
               'at webview (capacitor://localhost/assets/index.js?session=cap:secret#h:4:42:9)',
               'at local (file:///data/user/0/app/index.js?key=s1:s2#hh:7:8)',
               'at weird (unparseable?secret=nope#x:9:1)',
@@ -5927,6 +5928,7 @@ describe('App Workspace Aggregate integration', () => {
         expect(serialized).not.toContain('super-secret');
         expect(serialized).not.toContain('token=abc');
         expect(serialized).not.toContain('abc:def');
+        expect(serialized).not.toContain('after_sentinel');
         expect(serialized).not.toContain('cap:secret');
         expect(serialized).not.toContain('s1:s2');
         expect(serialized).not.toContain('secret=nope');
@@ -5934,6 +5936,7 @@ describe('App Workspace Aggregate integration', () => {
         expect(api.getEntries()[0]!.hash).toMatch(/^#\/srv#\d+\/ses#\d+\?shared=shr#\d+$/);
         expect(api.getEntries()[0]!.stack).toEqual([
           'at fn (https://example.com/app.js:12:3)',
+          'at paren (https://example.com/app.js:15:4)',
           'at webview (capacitor://localhost/assets/index.js:42:9)',
           'at local (file:///data/user/0/app/index.js:7:8)',
           '<redacted>:9:1',
