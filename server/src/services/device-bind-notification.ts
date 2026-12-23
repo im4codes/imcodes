@@ -1,7 +1,10 @@
 import type { Database } from '../db/client.js';
 import type { Env } from '../env.js';
 import type { PushPayload } from '../routes/push.js';
-import { PUSH_NOTIFICATION_TYPE_DEVICE_BIND } from '../../../shared/push-notifications.js';
+import {
+  PUSH_DATA_TYPE_DEVICE_BIND,
+  PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
+} from '../../../shared/push-notifications.js';
 import logger from '../util/logger.js';
 
 export type DeviceBindSource = 'daemon_bind' | 'daemon_rebind' | 'daemon_confirm' | 'controlled_node';
@@ -95,7 +98,7 @@ export async function notifyDeviceBind(
       title: titleForSource(event.source),
       body: `设备「${device}」(${sourceParts.join(' · ')})。如非本人操作，请立即在控制台移除该设备并吊销绑定 Key。`,
       data: {
-        type: 'security.device_bind',
+        type: PUSH_DATA_TYPE_DEVICE_BIND,
         serverId: event.serverId,
         deviceName: device,
         source: event.source,

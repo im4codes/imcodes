@@ -32,6 +32,7 @@ import {
   type PushNotificationType,
 } from '@shared/push-notifications.js';
 import { isCodexAsyncQuestionId } from '@shared/codex-user-input.js';
+import { emitSecurityAlertFromNativePush } from './security-alert-events.js';
 
 export type AndroidBackgroundPushConnectionState =
   | 'disabled'
@@ -614,19 +615,22 @@ async function initApnsOrFcm(apiKey: string, cfWorkerUrl: string, explicitUserId
   await removeApnsFcmListeners();
   if (myGen !== nativePushGeneration) return;
 
-  pushSupported = true;
-  await PushNotifications.register();
-  if (myGen !== nativePushGeneration) return;
-
+  // Attach listeners BEFORE calling PushNotifications.register(): on iOS, APNs can
+  // invoke the 'registration' callback synchronously/immediately when a token is cached.
   const regHandle = await PushNotifications.addListener('registration', async (token: { value: string }) => {
     if (myGen !== nativePushGeneration) return;
     const platform: PushPlatform =
       getPlatform() === 'ios' ? PUSH_PLATFORM_IOS : PUSH_PLATFORM_ANDROID_FCM;
     await registerDeviceToken(token.value, platform, apiKey, cfWorkerUrl, myGen);
   });
+  const regErrHandle = await PushNotifications.addListener('registrationError', (error: unknown) => {
+    if (myGen !== nativePushGeneration) return;
+    console.warn('Push registration error:', error);
+  });
   const recvHandle = await PushNotifications.addListener('pushNotificationReceived', (notification: unknown) => {
     if (myGen !== nativePushGeneration) return;
     console.log('Push received:', notification);
+    emitSecurityAlertFromNativePush(notification);
   });
   const actHandle = await PushNotifications.addListener('pushNotificationActionPerformed', (action: { notification: { data: unknown } }) => {
     if (myGen !== nativePushGeneration) return;
@@ -634,15 +638,30 @@ async function initApnsOrFcm(apiKey: string, cfWorkerUrl: string, explicitUserId
     const data = action.notification.data as Record<string, string> | undefined;
     handleNotificationOpen(data);
   });
+  const ownHandles = [regHandle, regErrHandle, recvHandle, actHandle].filter(Boolean);
   if (myGen !== nativePushGeneration) {
-    await Promise.allSettled([
-      regHandle?.remove?.().catch(() => {}),
-      recvHandle?.remove?.().catch(() => {}),
-      actHandle?.remove?.().catch(() => {}),
-    ]);
+    await Promise.allSettled(ownHandles.map((h) => h?.remove?.().catch(() => {})));
     return;
   }
-  apnsFcmListenerHandles = [regHandle, recvHandle, actHandle].filter(Boolean);
+  apnsFcmListenerHandles = ownHandles;
+  pushSupported = true;
+
+  try {
+    await PushNotifications.register();
+  } catch (err) {
+    if (apnsFcmListenerHandles === ownHandles) {
+      apnsFcmListenerHandles = [];
+    }
+    await Promise.allSettled(ownHandles.map((h) => h?.remove?.().catch(() => {})));
+    throw err;
+  }
+  if (myGen !== nativePushGeneration) {
+    if (apnsFcmListenerHandles === ownHandles) {
+      apnsFcmListenerHandles = [];
+    }
+    await Promise.allSettled(ownHandles.map((h) => h?.remove?.().catch(() => {})));
+    return;
+  }
 
   // Run optional ImcodesPro Live Activity sync on an independent bounded path so a slow/hung
   // optional plugin getter or endpoint never delays APNs/FCM registration.

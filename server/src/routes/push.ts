@@ -40,6 +40,7 @@ import {
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   PUSH_DATA_TYPE_ASK_QUESTION,
+  PUSH_DATA_TYPE_DEVICE_BIND,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
@@ -71,6 +72,7 @@ import {
   type PushPlatform,
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
+import { REMOTE_DESKTOP_AUDIT_EVENT } from '../../../shared/remote-desktop.js';
 import {
   MAX_LIVE_ACTIVITY_ACTIVE_ITEMS,
   MAX_LIVE_ACTIVITY_LABEL_LENGTH,
@@ -1717,7 +1719,10 @@ export function buildApnsPayload(payload: PushPayload): Record<string, unknown> 
   const isAskQuestion =
     payload.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
     || payload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION;
-  const isTimeSensitive = isAskQuestion || isMandatorySecurityPush(payload);
+  const isTimeSensitive = isAskQuestion
+    || shouldBypassServerPushMute(payload.type, payload.mandatory)
+    || payload.data?.type === REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED
+    || payload.data?.type === PUSH_DATA_TYPE_DEVICE_BIND;
   const rawData: Record<string, string> = { ...(payload.data ?? {}) };
   const hasToolUseId = typeof rawData.toolUseId === 'string' && rawData.toolUseId.trim().length > 0;
 

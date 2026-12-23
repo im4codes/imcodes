@@ -6,9 +6,13 @@ import {
   APNS_CATEGORY_ASK_QUESTION_REPLY,
   APNS_MAX_PAYLOAD_BYTES,
   ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
+  PUSH_DATA_TYPE_DEVICE_BIND,
+  PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
+  PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
 } from '../../shared/push-notifications.js';
+import { REMOTE_DESKTOP_AUDIT_EVENT } from '../../shared/remote-desktop.js';
 import {
   ASK_ANSWER_ACK_CAPABILITY_V1,
   ASK_ANSWER_ACK_ERRORS,
@@ -141,6 +145,48 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     });
     expect((nonAsk.aps as Record<string, unknown>).category).toBeUndefined();
     expect((nonAsk.aps as Record<string, unknown>)['interruption-level']).toBeUndefined();
+
+    // Remote desktop & device_bind security alerts MUST be APNs time-sensitive (including under 4096-byte truncation).
+    const remoteDesktop = buildApnsPayload({
+      userId: 'u1',
+      title: 'Remote Desktop Unlocked',
+      body: `Auto-unlocked by agent ${'x'.repeat(5000)}`,
+      type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+      data: {
+        serverId: 'srv-1',
+        type: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED,
+      },
+    });
+    expect((remoteDesktop.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+    expect((remoteDesktop.aps as Record<string, unknown>).category).toBeUndefined();
+    expect(Buffer.byteLength(JSON.stringify(remoteDesktop), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+
+    const deviceBind = buildApnsPayload({
+      userId: 'u1',
+      title: 'Device Bound',
+      body: 'New controlled node bound',
+      type: PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
+      mandatory: true,
+      data: { serverId: 'srv-1', type: PUSH_DATA_TYPE_DEVICE_BIND },
+    });
+    expect((deviceBind.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+
+    // Older relay sender providing only data.type (without top-level type) still gets time-sensitive.
+    const legacyUnlock = buildApnsPayload({
+      userId: 'u1',
+      title: 'Legacy Unlock',
+      body: 'Unlocked',
+      data: { serverId: 'srv-1', type: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED },
+    });
+    expect((legacyUnlock.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+
+    const legacyBind = buildApnsPayload({
+      userId: 'u1',
+      title: 'Legacy Bind',
+      body: 'Bound',
+      data: { serverId: 'srv-1', type: PUSH_DATA_TYPE_DEVICE_BIND },
+    });
+    expect((legacyBind.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
   });
 
   it('enriches ask.question dispatchPush payloads with recommended answer, skips partial defaults, and caps oversized answers', async () => {

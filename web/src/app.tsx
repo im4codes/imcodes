@@ -472,6 +472,8 @@ import { NewUserGuide, type NewUserGuideStep } from './components/NewUserGuide.j
 import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
 import { FeatureAnnouncementHost } from './components/FeatureAnnouncement.js';
 import { PcAppUpdateBanner } from './components/PcAppUpdateBanner.js';
+import { SecurityAlertBanner } from './components/SecurityAlertBanner.js';
+import { emitSecurityAlertFromPushNotification } from './security-alert-events.js';
 import { AndroidUpdateBanner } from './components/AndroidUpdateBanner.js';
 import { ServerSwitchWatermark } from './components/ServerSwitchWatermark.js';
 import { MobileSwipeHudOverlay, resolveMobileSwipeTargets, type MobileSwipeHudOverlayHandle } from './components/MobileSwipeHud.js';
@@ -712,8 +714,6 @@ import {
   hasUnsyncedPushEnabledServerEdits,
 } from './push-notifications.js';
 import {
-  canReceiveDesktopNotifications,
-  DESKTOP_NOTIFICATION_PREFS_CHANGED_EVENT,
   showDesktopNotification,
 } from './desktop-notifications.js';
 import { syncTtsConfigFromServer } from './tts.js';
@@ -4408,24 +4408,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
   }, [voiceAuthIdentityKey]);
 
-  // Desktop / pc-app: keep GlobalTaskHub notification stream active when OS notifications
-  // are permitted & enabled, and dispatch native Notification banners across all servers.
+  // Desktop / pc-app: keep GlobalTaskHub notification stream active for all authenticated
+  // sessions so in-app security alerts always arrive even when OS notification permission is
+  // denied/default/unsupported or desktop notifications are disabled.
   useEffect(() => {
     if (!auth || isNative()) return;
-    let releaseStream: (() => void) | null = null;
-    const syncStream = () => {
-      const shouldListen = canReceiveDesktopNotifications();
-      if (shouldListen && !releaseStream) {
-        releaseStream = globalTaskModeStore.acquire();
-      } else if (!shouldListen && releaseStream) {
-        const rel = releaseStream;
-        releaseStream = null;
-        rel();
-      }
-    };
-    syncStream();
-    window.addEventListener(DESKTOP_NOTIFICATION_PREFS_CHANGED_EVENT, syncStream);
+    const releaseStream = globalTaskModeStore.acquire();
     const unsubscribeNotifications = globalTaskModeStore.subscribeNotifications((event) => {
+      emitSecurityAlertFromPushNotification(event);
       const hubServers = globalTaskModeStore.getState().servers.map((s) => s.id);
       const accessible = new Set<string>([...hubServers, ...serversRef.current.map((s) => s.id)]);
       showDesktopNotification(event, {
@@ -4435,12 +4425,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     });
     return () => {
-      window.removeEventListener(DESKTOP_NOTIFICATION_PREFS_CHANGED_EVENT, syncStream);
       unsubscribeNotifications();
-      if (releaseStream) {
-        releaseStream();
-        releaseStream = null;
-      }
+      releaseStream();
     };
   }, [auth]);
 
@@ -27514,6 +27500,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         onClose={() => setOpenSpecAutoStopConfirmTarget(null)}
         onConfirm={handleConfirmOpenSpecAutoStop}
       />
+
+      <SecurityAlertBanner />
 
       {/* Toasts: idle completions + CC notifications */}
       {toasts.length > 0 && (

@@ -2132,4 +2132,115 @@ describe('clearDeliveredAskQuestionNotifications', () => {
     pushGetDeliveredNotificationsMock.mockRejectedValueOnce(new Error('UNUserNotificationCenter unavailable'));
     await expect(clearDeliveredAskQuestionNotifications({ serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-1' })).resolves.toBe(0);
   });
+
+  it('attaches registration, registrationError, received, and action listeners BEFORE register() so immediate cached tokens are not dropped', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const listenerOrder: string[] = [];
+    const removeFns = new Map<string, ReturnType<typeof vi.fn>>();
+
+    pushAddListenerMock.mockImplementation(async (eventName: string, handler: (payload: unknown) => unknown) => {
+      listenerOrder.push(`addListener:${eventName}`);
+      pushListeners[eventName] = handler;
+      const remove = vi.fn(async () => {});
+      removeFns.set(eventName, remove);
+      return { remove };
+    });
+    pushRegisterMock.mockImplementation(async () => {
+      listenerOrder.push('register');
+      // Simulate iOS APNs firing cached device token immediately during register().
+      await pushListeners.registration?.({ value: 'apns-cached-token-123' });
+    });
+
+    const { initPushNotifications } = await import('../src/push-notifications.js');
+    const { subscribeSecurityAlerts, resetSecurityAlertsForTests } = await import('../src/security-alert-events.js');
+    resetSecurityAlertsForTests();
+
+    await initPushNotifications('api-key-ios', 'https://app.im.codes');
+
+    expect(listenerOrder.slice(0, 5)).toEqual([
+      'addListener:registration',
+      'addListener:registrationError',
+      'addListener:pushNotificationReceived',
+      'addListener:pushNotificationActionPerformed',
+      'register',
+    ]);
+    const registerCall = fetchSpy.mock.calls.find(([url]) => String(url).includes('/api/push/register'));
+    expect(registerCall).toBeDefined();
+    expect(JSON.parse(String((registerCall?.[1] as RequestInit).body))).toMatchObject({
+      token: 'apns-cached-token-123',
+      platform: 'ios',
+    });
+
+    // registrationError logs cleanly without throwing.
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    pushListeners.registrationError?.({ error: 'apns_disabled' });
+    expect(warnSpy).toHaveBeenCalled();
+
+    // Foreground native security alerts emit in-app banner events; non-security pushes do not.
+    const receivedAlerts: Array<{ eventId: string; title: string; body: string }> = [];
+    const unsub = subscribeSecurityAlerts((a) => receivedAlerts.push(a));
+    pushListeners.pushNotificationReceived?.({
+      id: 'sec-1',
+      title: 'Screen Unlocked',
+      body: 'Mac unlocked via remote desktop',
+      data: { type: 'remote_desktop.auto_unlock_succeeded', serverId: 'srv-1' },
+    });
+    pushListeners.pushNotificationReceived?.({
+      id: 'sec-2',
+      title: 'Device Bound',
+      body: 'New host bound',
+      data: { type: 'security.device_bind', serverId: 'srv-2' },
+    });
+    pushListeners.pushNotificationReceived?.({
+      id: 'non-sec-1',
+      title: 'Task Complete',
+      body: 'Done',
+      data: { type: 'session.idle', notificationType: 'task_complete' },
+    });
+    unsub();
+    expect(receivedAlerts).toHaveLength(2);
+    expect(receivedAlerts.map((a) => a.eventId)).toEqual(['sec-1', 'sec-2']);
+
+    fetchSpy.mockRestore();
+    warnSpy.mockRestore();
+    resetSecurityAlertsForTests();
+  });
+
+  it('cleans up attached listeners and suppresses stale registration when generation is superseded during register()', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const removes: Array<ReturnType<typeof vi.fn>> = [];
+    let releaseFirstRegister!: () => void;
+    let firstHandler!: (payload: unknown) => unknown;
+    let regCallCount = 0;
+
+    pushAddListenerMock.mockImplementation(async (eventName: string, handler: (payload: unknown) => unknown) => {
+      if (eventName === 'registration' && !firstHandler) firstHandler = handler;
+      pushListeners[eventName] = handler;
+      const remove = vi.fn(async () => {});
+      removes.push(remove);
+      return { remove };
+    });
+    pushRegisterMock.mockImplementation(async () => {
+      regCallCount += 1;
+      if (regCallCount === 1) {
+        await new Promise<void>((r) => { releaseFirstRegister = r; });
+      }
+    });
+
+    const { initPushNotifications } = await import('../src/push-notifications.js');
+    const first = initPushNotifications('old-key', 'https://app.im.codes');
+    await vi.waitFor(() => expect(regCallCount).toBe(1));
+    // Supersede generation while first register() is still pending.
+    const second = initPushNotifications('new-key', 'https://app.im.codes');
+    await second;
+    releaseFirstRegister();
+    await first;
+
+    // First generation's 4 listeners were removed cleanly (no leak).
+    expect(removes.slice(0, 4).every((fn) => fn.mock.calls.length >= 1)).toBe(true);
+    // Late callback from superseded generation must NOT register stale token.
+    await firstHandler({ value: 'stale-apns-token' });
+    expect(fetchSpy.mock.calls.some(([url]) => String(url).includes('/api/push/register'))).toBe(false);
+    fetchSpy.mockRestore();
+  });
 });

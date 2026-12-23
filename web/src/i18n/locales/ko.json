@@ -7180,5 +7180,10 @@
     "target_os_prompt_label": "대상 운영체제 선택",
     "target_os_prompt_title": "단축키를 맞출 대상 OS를 선택하세요:",
     "target_os_prompt_later": "나중에"
+  },
+  "securityAlert": {
+    "badge": "보안 경고",
+    "dismiss": "보안 경고 닫기",
+    "regionLabel": "보안 경고"
   }
 }
