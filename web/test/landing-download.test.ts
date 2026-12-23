@@ -52,8 +52,8 @@ function bootLanding(nav: MockNavOptions) {
   return dom;
 }
 
-describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-first downloads', () => {
-  it('uses Apple Liquid Glass tokens, capsule CTAs, mobile 375px safety, and leads with IM.codes + AIDesk 4K Remote Desktop', () => {
+describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & desktop-first downloads', () => {
+  it('uses Apple Liquid Glass tokens, capsule CTAs, mobile 375px safety, and restores IM.codes AI Agent IM Hero', () => {
     expect(landingHtml).toContain('--nd-bg: #080b10;');
     expect(landingHtml).toContain('--nd-glass:');
     expect(landingHtml).toContain('--nd-glass-strong:');
@@ -63,7 +63,7 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     expect(landingHtml).toContain('overflow-x: clip;');
     expect(landingHtml).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*grid-template-columns:\s*1fr/);
 
-    // Zero third-party remote-desktop competitor names leaked
+    // Zero third-party remote-desktop competitor names or private repo identifiers leaked
     const forbiddenNames = [
       'anydesk',
       'teamviewer',
@@ -73,11 +73,18 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
       'rustdesk',
       'parsec',
       'splashtop',
+      'imcodes-ios-pro',
+      'imcodes-enterprise',
+      'cdn-middle',
     ];
     const lowerHtml = landingHtml.toLowerCase();
     for (const name of forbiddenNames) {
       expect(lowerHtml).not.toContain(name);
     }
+
+    // Windows is no longer experimental & retired OpenSpec Auto Deliver is not promoted (all 7 languages)
+    expect(landingHtml).not.toMatch(/experimental|试验性|試驗性|实验性|實驗性|実験的|실험적|экспериментал/i);
+    expect(landingHtml).not.toMatch(/openspec|auto[\s-]?deliver/i);
 
     const dom = bootLanding({
       userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
@@ -85,26 +92,73 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     });
     const doc = dom.window.document;
 
-    // Hero emphasizes IM.codes + AIDesk / AIDesk.to + free 4K Remote Desktop
+    // Hero leads with IM.codes official AI Agent IM couplet and imcodes0.png showcase
     const heroText = doc.querySelector('.hero')?.textContent ?? '';
+    expect(heroText).toContain('Stop chatting with one AI. Command an AI Force.');
+    expect(heroText).toContain('One workbench — every model, every machine, under your command.');
     expect(heroText).toContain('IM.codes');
+    expect(heroText).toContain('SDK-native');
     expect(heroText).toContain('AIDesk');
     expect(heroText).toContain('AIDesk.to');
     expect(heroText).toContain('4K');
+    const heroCouplet = doc.querySelector('.hero-couplet')?.textContent ?? '';
+    expect(heroCouplet.toLowerCase()).not.toContain('aikvm');
 
-    // Pillar 1 (featured) is Free AI-Controlled 4K Remote Desktop; Task Pairs placed after Remote Desktop, Nodes, and Cloud Docs
+    const heroPreview = doc.querySelector('.hero-showcase');
+    expect(heroPreview?.getAttribute('onclick')).toContain('openLightbox(1)');
+    expect(heroPreview?.querySelector('img')?.getAttribute('src')).toBe('imcodes0.png');
+
+    // #pillars presents 7 crisp Pain Points → Solutions cards
     const pillars = Array.from(doc.querySelectorAll('#pillars .pillar-card'));
-    expect(pillars.length).toBe(5);
+    expect(pillars.length).toBe(7);
     expect(pillars[0].classList.contains('featured')).toBe(true);
-    expect(pillars[0].textContent).toContain('4K Remote Desktop');
-    expect(pillars[0].textContent).toContain('AIDesk');
-    const natNote = pillars[0].querySelector('.nat-note[data-i18n="p1_nat_note"]');
+    for (const card of pillars) {
+      expect(card.querySelector('.pain-line')).toBeTruthy();
+    }
+    expect(pillars[0].textContent).toContain('Split View');
+    expect(pillars[1].textContent).toContain('windows, projects, servers, and model providers');
+    expect(pillars[1].textContent).toContain('Cross-machine chat history');
+    expect(pillars[2].textContent).toContain('7-day quota');
+    expect(pillars[2].textContent).toContain('Execution Pool');
+    expect(pillars[3].textContent).toContain('Executor × Auditor');
+    expect(pillars[3].textContent).toContain('pair_resource_claim');
+    expect(pillars[3].textContent).toContain('supervised execution');
+    expect(pillars[4].textContent).toContain('Controlled Nodes');
+    expect(pillars[4].textContent).toContain('AIDesk');
+    expect(pillars[4].textContent).toContain('16-host');
+    expect(pillars[4].textContent).toContain('Open Computer Use');
+    const natNote = pillars[4].querySelector('.nat-note[data-i18n="p1_nat_note"]');
     expect(natNote).toBeTruthy();
     expect(natNote?.textContent).toContain('NAT1–NAT3');
     expect(natNote?.textContent).toContain('NAT4');
-    expect(pillars[1].textContent).toContain('Controlled Nodes');
-    expect(pillars[2].textContent).toContain('Cloud Docs');
-    expect(pillars[3].textContent).toContain('Task Pairs');
+    expect(pillars[5].textContent).toContain('localhost');
+    expect(pillars[5].textContent).toContain('HMR');
+    expect(pillars[5].textContent).toContain('OTA');
+    expect(pillars[6].textContent).toContain(';;(name)');
+    expect(pillars[6].textContent).toContain('Cloud Docs');
+    expect(pillars[6].textContent).toContain('viewer');
+    expect(pillars[6].textContent).toContain('participant');
+
+    // Optional #aikvm hardware add-on sits cleanly below #screenshots, #download, and #selfhost
+    const bodyHtml = doc.body.innerHTML;
+    expect(bodyHtml.indexOf('id="pillars"')).toBeLessThan(bodyHtml.indexOf('id="screenshots"'));
+    expect(bodyHtml.indexOf('id="screenshots"')).toBeLessThan(bodyHtml.indexOf('id="download"'));
+    expect(bodyHtml.indexOf('id="download"')).toBeLessThan(bodyHtml.indexOf('id="selfhost"'));
+    expect(bodyHtml.indexOf('id="selfhost"')).toBeLessThan(bodyHtml.indexOf('id="aikvm"'));
+    expect(bodyHtml.indexOf('id="aikvm"')).toBeLessThan(bodyHtml.indexOf('id="license-info"'));
+
+    const aikvmText = doc.querySelector('#aikvm')?.textContent ?? '';
+    expect(aikvmText).toContain('Optional Hardware Add-On');
+    expect(aikvmText).toContain('1080p · Up to 60 FPS');
+    expect(aikvmText).toContain('Hardware H.264');
+    expect(aikvmText).toContain('~$15 AIKVMbox');
+    expect(aikvmText).toContain('7.5 MB');
+    expect(aikvmText).toContain('zero GPL/AGPL source code is copied');
+
+    // SDK-first positioning in Requirements (tmux/ConPTY optional only)
+    const reqText = doc.querySelector('[data-i18n="req_mux"]')?.textContent ?? '';
+    expect(reqText).toContain('SDK-native');
+    expect(reqText).toContain('optional');
 
     dom.window.close();
   });
@@ -172,6 +226,10 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     for (let i = 0; i < 23; i++) {
       expect(seenIndices.has(i)).toBe(true);
     }
+    const desktopImgs = Array.from(doc.querySelectorAll('#screenshots .shots-grid.desktop img')).map((el) =>
+      el.getAttribute('src'),
+    );
+    expect(desktopImgs.slice(0, 3)).toEqual(['imcodes-sidebar.png', 'imcodes0.png', 'imcodes1.png']);
 
     // BSL 1.1 & CLI install / npm fallback remain documented
     expect(doc.querySelector('#license-info')?.textContent).toContain('Business Source License 1.1 / BSL 1.1');
@@ -212,6 +270,11 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
       expect(dict.page_title).toBeTruthy();
       for (const key of uniqueDomKeys) {
         expect(dict[key], `missing I18N["${lang}"]["${key}"]`).toBeTruthy();
+      }
+      for (const key of Object.keys(dict)) {
+        if (key !== 'page_title') {
+          expect(uniqueDomKeys, `dead key I18N["${lang}"]["${key}"]`).toContain(key);
+        }
       }
     }
 
