@@ -10,6 +10,7 @@ export interface UserPrefChangedWsMessage {
   type: typeof USER_PREF_CHANGED_WS_TYPE;
   key: string;
   value: unknown;
+  userId?: string;
   revision?: number;
 }
 

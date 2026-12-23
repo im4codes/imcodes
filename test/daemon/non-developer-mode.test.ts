@@ -5,7 +5,10 @@ import {
   NON_DEVELOPER_MODE_PREF_VALUES,
   USER_UI_MODES,
 } from '../../shared/non-developer-mode.js';
-import { validateExecutionPoolMcpPatch } from '../../shared/execution-pool-mcp.js';
+import {
+  EXECUTION_POOL_DAEMON_INTERNAL_TOOLS,
+  validateExecutionPoolMcpPatch,
+} from '../../shared/execution-pool-mcp.js';
 import { TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT, TASK_PAIR_CREATED_SESSION_REASONS } from '../../shared/task-pair.js';
 import { buildSupervisionExecutionCapabilityId } from '../../shared/supervision-execution-pool.js';
 import { SUPERVISION_MODE } from '../../shared/supervision-config.js';
@@ -906,8 +909,74 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     expect(getCachedNonDeveloperMode()).toBe(true);
     oldServerIgnoreToggle = false;
 
-    // 13. Round 2 P0 #2: delegated SET_SCOPED RPC must require explicit nonDeveloperModeConfirmed: true
-    // from main daemon — old daemon returning cached same OR different mode MUST return feature_disabled!
+    // 13. Round 2 & 3 P0 #2: delegated mode writes MUST route through SET_SCOPED_WITH_MODE so an old
+    // main daemon rejects combined { nonDeveloperMode, auditByDefault } BEFORE any policy write runs!
+    const rpcCalls: Array<{ tool: string; input: unknown }> = [];
+    let oldDaemonPolicyWrites = 0;
+    const oldDaemonRejectsUnknown = createExecutionPoolMcpToolHandlers(brainCaller, {
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      invokeDaemonTool: async (tool, input) => {
+        rpcCalls.push({ tool, input });
+        if (tool === EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED_WITH_MODE) {
+          // Simulates old hook-server checking isExecutionPoolDaemonRpcToolName before touching defaults.
+          throw Object.assign(new Error('daemon_execution_pool_tool_forbidden'), { statusCode: 400 });
+        }
+        oldDaemonPolicyWrites += 1;
+        return { status: 'ok', configured: false, entries: [] };
+      },
+    });
+    expect(await oldDaemonRejectsUnknown.execution_pool_set({
+      nonDeveloperMode: true,
+      auditByDefault: false,
+    })).toMatchObject({ status: 'error', reason: 'feature_disabled' });
+    expect(rpcCalls[0]?.tool).toBe(EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED_WITH_MODE);
+    expect(oldDaemonPolicyWrites).toBe(0);
+
+    // Same-version main daemon accepts SET_SCOPED_WITH_MODE and commits both updates cleanly
+    const sameVersionCalls: Array<{ tool: string; input: unknown }> = [];
+    const newDaemonCombined = createExecutionPoolMcpToolHandlers(brainCaller, {
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      invokeDaemonTool: async (tool, input) => {
+        sameVersionCalls.push({ tool, input });
+        return {
+          status: 'ok',
+          configured: false,
+          entries: [],
+          auditByDefault: false,
+          nonDeveloperMode: true,
+          userUiMode: 'non_developer',
+          nonDeveloperModeConfirmed: true,
+        };
+      },
+    });
+    expect(await newDaemonCombined.execution_pool_set({
+      nonDeveloperMode: true,
+      auditByDefault: false,
+    })).toMatchObject({
+      status: 'ok',
+      auditByDefault: false,
+      nonDeveloperMode: true,
+      userUiMode: 'non_developer',
+      nonDeveloperModeConfirmed: true,
+    });
+    expect(sameVersionCalls[0]?.tool).toBe(EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED_WITH_MODE);
+
+    // Non-mode write keeps using SET_SCOPED for backwards compatibility with older main daemons
+    const poolOnlyCalls: string[] = [];
+    const poolOnlyHandler = createExecutionPoolMcpToolHandlers(brainCaller, {
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      invokeDaemonTool: async (tool) => {
+        poolOnlyCalls.push(tool);
+        return { status: 'ok', configured: false, entries: [], auditByDefault: false };
+      },
+    });
+    expect(await poolOnlyHandler.execution_pool_set({ auditByDefault: false })).toMatchObject({ status: 'ok' });
+    expect(poolOnlyCalls).toEqual([EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED]);
+
+    // Defense-in-depth: even if an RPC returns status=ok without nonDeveloperModeConfirmed: true, reject!
     const oldDaemonDifferent = createExecutionPoolMcpToolHandlers(brainCaller, {
       isProjectBrain: () => true,
       resolveTurnAccess: async () => ({ kind: 'owner' }),

@@ -192,6 +192,7 @@ export function broadcastUserPrefChangedToBrowsers(
     type: USER_PREF_CHANGED_WS_TYPE,
     key,
     value,
+    userId,
     ...(typeof revision === 'number' && Number.isFinite(revision) ? { revision } : {}),
   };
   return WsBridge.broadcastToUserBrowsers(userId, payload as unknown as Record<string, unknown>);

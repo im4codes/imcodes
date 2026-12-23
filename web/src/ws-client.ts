@@ -3641,11 +3641,12 @@ export class WsClient {
 
   private dispatch(msg: ServerMessage): void {
     if (msg.type === USER_PREF_CHANGED_WS_TYPE) {
-      applyRemoteUserPrefChanged(
-        msg.key,
-        msg.value,
-        typeof msg.revision === 'number' ? msg.revision : undefined,
-      );
+      const socketAccountUserId = this.getAccountUserId();
+      applyRemoteUserPrefChanged(msg.key, msg.value, {
+        revision: typeof msg.revision === 'number' ? msg.revision : undefined,
+        accountUserId: socketAccountUserId ?? msg.userId ?? null,
+        fromSecondarySocket: socketAccountUserId !== null,
+      });
       return;
     }
     if (msg.type === TIMELINE_MESSAGES.EVENT) markPerfFrame(msg.event?.type ?? 'other');

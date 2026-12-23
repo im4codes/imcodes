@@ -513,7 +513,10 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
   };
 
   const invokeScopedDaemonWrite = async (
-    scopedTool: typeof EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED | typeof EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SWITCH_MODELS_SCOPED,
+    scopedTool:
+      | typeof EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED
+      | typeof EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED_WITH_MODE
+      | typeof EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SWITCH_MODELS_SCOPED,
     input: unknown,
     requestedScope: SupervisorDefaultsWritableScope | undefined,
     localFallback: () => Promise<ToolResult>,
@@ -600,7 +603,9 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       }
     }
     return invokeScopedDaemonWrite(
-      EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED,
+      parsed.nonDeveloperMode !== undefined
+        ? EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED_WITH_MODE
+        : EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED,
       input,
       parsed.scope,
       localFallback,
