@@ -2472,4 +2472,96 @@ describe('SessionTabs', () => {
     expect(plainTab.style.getPropertyValue('--agg-server-rgb')).toBe('');
     expect(plainTab.querySelector('.tab-server-badge')).toBeNull();
   });
+
+  it('blocks same-gesture compat mouse events across remount but accepts new physical mouse input and keyboard clicks immediately', () => {
+    const sessions = makeSessions([
+      { name: 'sess_a', label: 'Alpha', state: 'idle' },
+      { name: 'sess_b', label: 'Beta', state: 'idle' },
+    ]);
+    const onSelect1 = vi.fn();
+    const view1 = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="sess_a"
+        onSelect={onSelect1}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+    const dispatchPtr = (
+      el: Element,
+      type: 'pointerdown' | 'pointerup' | 'PointerDown' | 'PointerUp',
+      pointerType: 'touch' | 'mouse',
+      pointerId: number,
+      x: number,
+      y: number,
+    ) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true }) as Event & {
+        pointerId: number;
+        pointerType: string;
+        button: number;
+        clientX: number;
+        clientY: number;
+        isPrimary: boolean;
+      };
+      ev.pointerId = pointerId;
+      ev.pointerType = pointerType;
+      ev.button = 0;
+      ev.clientX = x;
+      ev.clientY = y;
+      ev.isPrimary = true;
+      el.dispatchEvent(ev);
+    };
+
+    // 1. Touch-select Alpha at (120, 20), then unmount/remount SessionTabs (mirrors key={selectedServerId}).
+    const tabA1 = screen.getByRole('tab', { name: /alpha/i });
+    dispatchPtr(tabA1, 'pointerdown', 'touch', 11, 120, 20);
+    dispatchPtr(tabA1, 'PointerDown', 'touch', 11, 120, 20);
+    dispatchPtr(tabA1, 'pointerup', 'touch', 11, 120, 20);
+    dispatchPtr(tabA1, 'PointerUp', 'touch', 11, 120, 20);
+    expect(onSelect1).toHaveBeenCalledWith('sess_a');
+    view1.unmount();
+
+    const onSelect2 = vi.fn();
+    const view2 = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="sess_a"
+        onSelect={onSelect2}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+    const tabB2 = screen.getByRole('tab', { name: /beta/i });
+
+    // 2. Same-gesture compatibility mousedown/mouseup/click at the exact same touch coordinates (120, 20) MUST be blocked.
+    fireEvent.mouseDown(tabB2, { button: 0, clientX: 120, clientY: 20 });
+    fireEvent.mouseUp(tabB2, { button: 0, clientX: 120, clientY: 20 });
+    fireEvent.click(tabB2, { detail: 1, clientX: 120, clientY: 20 });
+    expect(onSelect2).not.toHaveBeenCalled();
+
+    // 3. New physical mouse click at a different coordinate (300, 20) MUST succeed immediately.
+    dispatchPtr(tabB2, 'pointerdown', 'mouse', 1, 300, 20);
+    dispatchPtr(tabB2, 'PointerDown', 'mouse', 1, 300, 20);
+    fireEvent.mouseDown(tabB2, { button: 0, clientX: 300, clientY: 20 });
+    dispatchPtr(tabB2, 'pointerup', 'mouse', 1, 300, 20);
+    dispatchPtr(tabB2, 'PointerUp', 'mouse', 1, 300, 20);
+    fireEvent.mouseUp(tabB2, { button: 0, clientX: 300, clientY: 20 });
+    fireEvent.click(tabB2, { detail: 1, clientX: 300, clientY: 20 });
+    expect(onSelect2).toHaveBeenCalledTimes(1);
+    expect(onSelect2).toHaveBeenCalledWith('sess_b');
+
+    // 4. Touch-tap again, then keyboard-generated Enter + click (detail === 0, clientX/Y === 0) MUST succeed immediately.
+    const tabA2 = screen.getByRole('tab', { name: /alpha/i });
+    dispatchPtr(tabA2, 'pointerdown', 'touch', 12, 120, 20);
+    dispatchPtr(tabA2, 'PointerDown', 'touch', 12, 120, 20);
+    dispatchPtr(tabA2, 'pointerup', 'touch', 12, 120, 20);
+    dispatchPtr(tabA2, 'PointerUp', 'touch', 12, 120, 20);
+    onSelect2.mockClear();
+    fireEvent.keyDown(tabB2, { key: 'Enter' });
+    fireEvent.click(tabB2, { detail: 0, clientX: 0, clientY: 0 });
+    expect(onSelect2).toHaveBeenCalledTimes(1);
+    expect(onSelect2).toHaveBeenCalledWith('sess_b');
+    view2.unmount();
+  });
 });

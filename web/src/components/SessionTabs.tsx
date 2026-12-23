@@ -1,4 +1,5 @@
-import { useState, useRef, useEffect, useMemo, useCallback } from 'preact/hooks';
+import { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from 'preact/hooks';
+import { isNavDebugEnabled, recordNavDebug } from '../nav-debug.js';
 import { memo } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import type { SessionInfo } from '../types.js';
@@ -127,6 +128,114 @@ interface PointerDragState {
 
 type SuppressClickReason = 'touch' | 'mouse';
 
+// Module-level so synthetic compatibility mouse/click suppression and tab-bar
+// scroll restoration survive <SessionTabs> remounts triggered by the parent
+// layout's `key={selectedServerId ?? ''}` on cross-server switches.
+const COMPAT_CLICK_RADIUS_PX = 24;
+let nextTabBarInstanceId = 0;
+interface SharedSuppressClickState {
+  reason: SuppressClickReason;
+  until: number;
+  x: number;
+  y: number;
+  altX?: number;
+  altY?: number;
+  instanceId: number;
+}
+let sharedSuppressClick: SharedSuppressClickState | null = null;
+const MAX_TAB_BAR_SCROLL_SCOPES = 32;
+const sharedTabBarScrollByScope = new Map<string, number>();
+
+function getEventFiresTouch(e: Event): boolean {
+  return (e as Event & { sourceCapabilities?: { firesTouchEvents?: boolean } }).sourceCapabilities?.firesTouchEvents === true;
+}
+
+function isNearPoint(cx: number, cy: number, px: number, py: number): boolean {
+  return Math.hypot(cx - px, cy - py) <= COMPAT_CLICK_RADIUS_PX;
+}
+
+function getActiveSuppressClickState(): SharedSuppressClickState | null {
+  if (!sharedSuppressClick) return null;
+  if (Date.now() >= sharedSuppressClick.until) {
+    sharedSuppressClick = null;
+    return null;
+  }
+  return sharedSuppressClick;
+}
+
+function setSharedSuppressClick(
+  reason: SuppressClickReason,
+  durationMs: number,
+  instanceId: number,
+  coords?: { x: number; y: number; altX?: number; altY?: number },
+): void {
+  sharedSuppressClick = {
+    reason,
+    until: Date.now() + durationMs,
+    x: coords?.x ?? 0,
+    y: coords?.y ?? 0,
+    instanceId,
+    ...(coords?.altX !== undefined && coords?.altY !== undefined ? { altX: coords.altX, altY: coords.altY } : {}),
+  };
+}
+
+function clearSharedSuppressClick(): void {
+  sharedSuppressClick = null;
+}
+
+function shouldSuppressCompatMouseEvent(
+  e: MouseEvent,
+  phase: 'mousedown' | 'mouseup' | 'click',
+  instanceId: number,
+): SuppressClickReason | null {
+  const state = getActiveSuppressClickState();
+  if (!state) return null;
+  const sameInstance = state.instanceId === instanceId;
+  if (state.reason === 'touch') {
+    if (getEventFiresTouch(e)) return 'touch';
+    // On the same mounted instance, preserve legacy duplicate-click suppression
+    // (including synthetic `click` events dispatched by tests with detail === 0).
+    // Across a remount, never block keyboard/detail===0 clicks without firesTouchEvents.
+    if (sameInstance && phase === 'click') return 'touch';
+    if (phase === 'click' && e.detail === 0) return null;
+    if (
+      isNearPoint(e.clientX, e.clientY, state.x, state.y)
+      || (state.altX !== undefined && state.altY !== undefined && isNearPoint(e.clientX, e.clientY, state.altX, state.altY))
+    ) {
+      return 'touch';
+    }
+    return null;
+  }
+  // `reason === 'mouse'` blocks only the duplicate click synthesized after onTabMouseEnd/drag.
+  if (sameInstance && phase === 'click') return 'mouse';
+  if (phase === 'click' && e.detail === 0) return null;
+  if (
+    phase !== 'click'
+    || isNearPoint(e.clientX, e.clientY, state.x, state.y)
+    || (state.altX !== undefined && state.altY !== undefined && isNearPoint(e.clientX, e.clientY, state.altX, state.altY))
+  ) {
+    return 'mouse';
+  }
+  return null;
+}
+
+function saveTabBarScrollLeft(scopeKey: string | null, tabBar: HTMLDivElement | null): void {
+  if (!scopeKey || !tabBar) return;
+  if (tabBar.scrollWidth <= tabBar.clientWidth) return;
+  sharedTabBarScrollByScope.delete(scopeKey);
+  sharedTabBarScrollByScope.set(scopeKey, tabBar.scrollLeft);
+  while (sharedTabBarScrollByScope.size > MAX_TAB_BAR_SCROLL_SCOPES) {
+    const oldest = sharedTabBarScrollByScope.keys().next().value;
+    if (oldest === undefined) break;
+    sharedTabBarScrollByScope.delete(oldest);
+  }
+}
+
+export function resetSessionTabsTransientStateForTests(): void {
+  sharedSuppressClick = null;
+  sharedTabBarScrollByScope.clear();
+}
+
 interface DragIndicator {
   idx: number;
   position: 'before' | 'after';
@@ -173,9 +282,16 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   const longPressRef = useRef<LongPressState | null>(null);
   const touchPressRef = useRef<TouchPressState | null>(null);
   const mousePressRef = useRef<MousePressState | null>(null);
-  const suppressClickReasonRef = useRef<SuppressClickReason | null>(null);
-  const suppressNextClickResetRef = useRef<number | null>(null);
+  const instanceIdRef = useRef<number>(0);
+  if (instanceIdRef.current === 0) {
+    instanceIdRef.current = ++nextTabBarInstanceId;
+  }
   const viewedActiveIdleAlertsRef = useRef<Set<string>>(new Set());
+  const scrollScopeKey = workspaceAggregateMode
+    ? 'workspace-aggregate'
+    : (workspaceAggregateServerId ? `server:${workspaceAggregateServerId}` : null);
+  const scrollScopeKeyRef = useRef<string | null>(scrollScopeKey);
+  scrollScopeKeyRef.current = scrollScopeKey;
   const prevActiveSessionRef = useRef<string | null>(activeSession);
 
   // Drag state
@@ -263,22 +379,15 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   }, []);
 
   const clearSuppressNextClick = useCallback(() => {
-    suppressClickReasonRef.current = null;
-    if (suppressNextClickResetRef.current !== null) {
-      window.clearTimeout(suppressNextClickResetRef.current);
-      suppressNextClickResetRef.current = null;
-    }
+    clearSharedSuppressClick();
   }, []);
 
-  const suppressNextSyntheticClick = useCallback((reason: SuppressClickReason, resetAfterMs = 800) => {
-    suppressClickReasonRef.current = reason;
-    if (suppressNextClickResetRef.current !== null) {
-      window.clearTimeout(suppressNextClickResetRef.current);
-    }
-    suppressNextClickResetRef.current = window.setTimeout(() => {
-      suppressClickReasonRef.current = null;
-      suppressNextClickResetRef.current = null;
-    }, resetAfterMs);
+  const suppressNextSyntheticClick = useCallback((
+    reason: SuppressClickReason,
+    resetAfterMs = 800,
+    coords?: { x: number; y: number; altX?: number; altY?: number },
+  ) => {
+    setSharedSuppressClick(reason, resetAfterMs, instanceIdRef.current, coords);
   }, []);
 
   const cleanupPointerDrag = useCallback(() => {
@@ -294,10 +403,6 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     cleanupPointerDrag();
     touchPressRef.current = null;
     mousePressRef.current = null;
-    if (suppressNextClickResetRef.current !== null) {
-      window.clearTimeout(suppressNextClickResetRef.current);
-      suppressNextClickResetRef.current = null;
-    }
   }, [cleanupPointerDrag, clearLongPress]);
 
   useEffect(() => {
@@ -318,19 +423,52 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   }, [renderItems]);
 
   useEffect(() => {
+    const tabBar = tabBarRef.current;
+    if (!tabBar) return;
+    const onScroll = () => {
+      saveTabBarScrollLeft(scrollScopeKeyRef.current, tabBar);
+      if (tabBar.scrollLeft !== 0) return;
+      const idx = renderItems.findIndex((item) => (
+        item.aggregateTab
+          ? (workspaceAggregateMode?.activeServerId === item.aggregateTab.serverId && activeSession === item.aggregateTab.sessionName)
+          : item.session.name === activeSession
+      ));
+      if (idx > 0 && isNavDebugEnabled()) {
+        recordNavDebug({
+          event: 'tabbar.scroll_reset',
+          source: 'SessionTabs',
+          toServerId: workspaceAggregateMode?.activeServerId ?? workspaceAggregateServerId ?? null,
+          toSession: activeSession ?? null,
+          scrollLeft: tabBar.scrollLeft,
+          activeTabIndex: idx,
+        });
+      }
+    };
+    tabBar.addEventListener('scroll', onScroll, { passive: true });
+    return () => tabBar.removeEventListener('scroll', onScroll);
+  }, [activeSession, renderItems, workspaceAggregateMode?.activeServerId, workspaceAggregateServerId]);
+
+  useLayoutEffect(() => {
     if (!activeSession && !workspaceAggregateMode) return;
-    const frame = requestAnimationFrame(() => {
-      const tabBar = tabBarRef.current;
-      const activeTab = tabBar?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]');
-      if (!tabBar || !activeTab) return;
+    const alignActiveTab = (tabBar: HTMLDivElement): boolean => {
+      const saved = scrollScopeKeyRef.current ? sharedTabBarScrollByScope.get(scrollScopeKeyRef.current) : undefined;
+      if (saved !== undefined && saved > 0 && Math.abs(tabBar.scrollLeft - saved) > 0.5) {
+        const maxSaved = Math.max(0, tabBar.scrollWidth - tabBar.clientWidth);
+        if (maxSaved > 0) {
+          tabBar.scrollLeft = Math.max(0, Math.min(saved, maxSaved));
+        }
+      }
+      const activeTab = tabBar.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]');
+      if (!activeTab) return false;
+      const tabRect = activeTab.getBoundingClientRect();
+      const barRect = tabBar.getBoundingClientRect();
+      if (barRect.width <= 0) return false;
       // User report (image: ce683be95d350b6cda6852eae74bb320.png — "怎么往左偏这么多!"):
       // Element.scrollIntoView() walks the entire ancestor scroll chain and
       // scrolls EVERY scrollable ancestor — which on mobile included
       // `.chat-main` / the document, dragging the whole chat layout left.
       // Roll our own: only mutate this tab-bar's scrollLeft, never anything
       // outside it.
-      const tabRect = activeTab.getBoundingClientRect();
-      const barRect = tabBar.getBoundingClientRect();
       const desiredCenter = tabBar.scrollLeft + (tabRect.left - barRect.left)
         - (barRect.width / 2 - tabRect.width / 2);
       const maxScroll = Math.max(0, tabBar.scrollWidth - tabBar.clientWidth);
@@ -338,6 +476,34 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       if (Math.abs(target - tabBar.scrollLeft) > 0.5) {
         tabBar.scrollLeft = target;
       }
+      saveTabBarScrollLeft(scrollScopeKeyRef.current, tabBar);
+      return true;
+    };
+    const tabBarNow = tabBarRef.current;
+    if (tabBarNow && alignActiveTab(tabBarNow)) {
+      if (tabBarNow.scrollLeft === 0) {
+        const idx = renderItems.findIndex((item) => (
+          item.aggregateTab
+            ? (workspaceAggregateMode?.activeServerId === item.aggregateTab.serverId && activeSession === item.aggregateTab.sessionName)
+            : item.session.name === activeSession
+        ));
+        if (idx > 0 && isNavDebugEnabled()) {
+          recordNavDebug({
+            event: 'tabbar.mount_or_change_zero',
+            source: 'SessionTabs',
+            toServerId: workspaceAggregateMode?.activeServerId ?? workspaceAggregateServerId ?? null,
+            toSession: activeSession ?? null,
+            scrollLeft: tabBarNow.scrollLeft,
+            activeTabIndex: idx,
+          });
+        }
+      }
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      const tabBar = tabBarRef.current;
+      if (!tabBar) return;
+      alignActiveTab(tabBar);
     });
     return () => cancelAnimationFrame(frame);
   // Session activity updates replace the session objects frequently, but do
@@ -408,6 +574,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   }, [openCtxAt]);
 
   const selectTab = useCallback((tabKey: string) => {
+    saveTabBarScrollLeft(scrollScopeKeyRef.current, tabBarRef.current);
     const aggMode = workspaceAggregateModeRef.current;
     if (aggMode) {
       const targetItem = renderItemsRef.current.find((it) => it.tabKey === tabKey);
@@ -561,7 +728,12 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         state.active = true;
         mousePressRef.current = null;
         onActivate?.();
-        suppressNextSyntheticClick(suppressReason, 400);
+        suppressNextSyntheticClick(suppressReason, 400, {
+          x: state.startX,
+          y: state.startY,
+          altX: moveEvent.clientX,
+          altY: moveEvent.clientY,
+        });
         window.getSelection?.()?.removeAllRanges();
         setDraggingSession(state.sessionName);
       }
@@ -585,7 +757,12 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       cleanupPointerDrag();
       if (shouldSuppressClick) {
         mousePressRef.current = null;
-        suppressNextSyntheticClick(suppressReason, 400);
+        suppressNextSyntheticClick(suppressReason, 400, {
+          x: upEvent.clientX,
+          y: upEvent.clientY,
+          altX: state.startX,
+          altY: state.startY,
+        });
       }
       if (target) {
         commitTabReorder(fromName, target.toName, target.insertAfter);
@@ -595,7 +772,14 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     const onWindowPointerCancel = (cancelEvent: PointerEvent) => {
       const state = pointerDragRef.current;
       if (!state || cancelEvent.pointerId !== state.pointerId) return;
-      if (state.active || state.cancelled) suppressNextSyntheticClick(suppressReason, 400);
+      if (state.active || state.cancelled) {
+        suppressNextSyntheticClick(suppressReason, 400, {
+          x: cancelEvent.clientX,
+          y: cancelEvent.clientY,
+          altX: state.startX,
+          altY: state.startY,
+        });
+      }
       mousePressRef.current = null;
       cleanupPointerDrag();
     };
@@ -609,7 +793,9 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       mousePressRef.current = null;
       setDraggingSession(null);
       setDragIndicator(null);
-      if (state.active) suppressNextSyntheticClick(suppressReason, 400);
+      if (state.active) {
+        suppressNextSyntheticClick(suppressReason, 400, { x: state.startX, y: state.startY });
+      }
     };
 
     window.addEventListener('pointermove', onWindowPointerMove);
@@ -635,7 +821,9 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
 
   const onTabPointerDown = useCallback((e: PointerEvent, item: RenderTabItem) => {
     if (typeof e.button === 'number' && e.button !== 0) return;
-    clearSuppressNextClick();
+    if (!(getEventFiresTouch(e) && e.pointerType !== 'touch')) {
+      clearSuppressNextClick();
+    }
     if (e.pointerType !== 'touch') {
       startWindowPointerDrag({
         pointerId: e.pointerId,
@@ -673,7 +861,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           touchPressRef.current.longPressTriggered = true;
         }
         longPressRef.current = null;
-        suppressNextSyntheticClick('touch', 800);
+        suppressNextSyntheticClick('touch', 800, { x: startX, y: startY });
         openCtxAt(startX, startY, item);
         triggerHaptic('medium', 20);
         const currentAgg = workspaceAggregateModeRef.current;
@@ -733,7 +921,12 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     const movedOnRelease = Math.hypot(dx, dy) > TAB_LONG_PRESS_MOVE_CANCEL_PX;
     if (touchState.moved || movedOnRelease || touchState.longPressTriggered) return;
 
-    suppressNextSyntheticClick('touch', 400);
+    suppressNextSyntheticClick('touch', 400, {
+      x: e.clientX,
+      y: e.clientY,
+      altX: touchState.startX,
+      altY: touchState.startY,
+    });
     selectTab(touchState.sessionName);
   }, [clearLongPress, selectTab, suppressNextSyntheticClick]);
 
@@ -752,7 +945,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
 
   const onTabMouseDown = useCallback((e: MouseEvent, item: RenderTabItem) => {
     if (e.button !== 0) return;
-    if (suppressClickReasonRef.current === 'touch') return;
+    if (shouldSuppressCompatMouseEvent(e, 'mousedown', instanceIdRef.current) === 'touch') return;
     clearSuppressNextClick();
     mousePressRef.current = {
       sessionName: item.tabKey,
@@ -778,14 +971,19 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     if (
       pointerDragRef.current?.active
       || pointerDragRef.current?.cancelled
-      || suppressClickReasonRef.current !== null
+      || shouldSuppressCompatMouseEvent(e, 'mouseup', instanceIdRef.current) !== null
     ) {
       return;
     }
     const dx = e.clientX - mouseState.startX;
     const dy = e.clientY - mouseState.startY;
     if (Math.hypot(dx, dy) > TAB_MOUSE_CLICK_MOVE_CANCEL_PX) return;
-    suppressNextSyntheticClick('mouse', 180);
+    suppressNextSyntheticClick('mouse', 180, {
+      x: e.clientX,
+      y: e.clientY,
+      altX: mouseState.startX,
+      altY: mouseState.startY,
+    });
     selectTab(mouseState.sessionName);
   }, [selectTab, suppressNextSyntheticClick]);
 
@@ -1034,9 +1232,17 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 class={classes}
                 role="tab"
                 aria-selected={isActive}
-                onClick={() => {
-                  if (suppressClickReasonRef.current !== null) {
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
                     clearSuppressNextClick();
+                  }
+                }}
+                onClick={(e) => {
+                  const suppressReason = shouldSuppressCompatMouseEvent(e as MouseEvent, 'click', instanceIdRef.current);
+                  if (suppressReason !== null) {
+                    if (suppressReason !== 'touch') {
+                      clearSuppressNextClick();
+                    }
                     return;
                   }
                   selectTab(item.tabKey);

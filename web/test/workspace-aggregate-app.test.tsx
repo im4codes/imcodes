@@ -6,6 +6,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
 import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
+import { resetSessionTabsTransientStateForTests } from '../src/components/SessionTabs.js';
+import { recordNavDebug, resetNavDebugForTests } from '../src/nav-debug.js';
 import { peekPendingWebDeepLink, persistPendingWebDeepLink } from '../src/native-deep-link.js';
 import type { SessionInfo } from '../src/types.js';
 
@@ -296,6 +298,8 @@ describe('App Workspace Aggregate integration', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
     localStorage.clear();
     sessionStorage.clear();
+    resetSessionTabsTransientStateForTests();
+    resetNavDebugForTests();
     wsInstances.length = 0;
     serverPrefs.clear();
     nativePreferencesState.clear();
@@ -5738,6 +5742,270 @@ describe('App Workspace Aggregate integration', () => {
         expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-active')).toBe('true');
         expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-pending-prefill')).toBe('cold launch note');
       });
+    }, 20_000);
+
+    it('suppresses compatibility mouse/click events across SessionTabs remount after a touch cross-server tap', async () => {
+      await setupTwoServerAggregate({
+        includeShared: true,
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByTestId('workspace-tab-server-srv-shared::deck_shared_a')).toBeTruthy();
+      });
+
+      // Land on shared-in server first (mirrors 39825.mov starting on 100管理机).
+      fireEvent.click(screen.getByTestId('workspace-tab-server-srv-shared::deck_shared_a').closest('[role="tab"]')!);
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-shared::deck_shared_a');
+      });
+      const sharesOpenedBeforeTap = openedShareTargets.length;
+
+      // Tap owned srv-2 tab via touch pointerdown/pointerup (triggers layout key={selectedServerId} remount).
+      const ownedTab = screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!;
+      const dispatchTouch = (el: Element, type: 'pointerdown' | 'pointerup' | 'PointerDown' | 'PointerUp') => {
+        const ev = new Event(type, { bubbles: true, cancelable: true }) as Event & {
+          pointerId: number;
+          pointerType: string;
+          button: number;
+          clientX: number;
+          clientY: number;
+          isPrimary: boolean;
+        };
+        ev.pointerId = 9;
+        ev.pointerType = 'touch';
+        ev.button = 0;
+        ev.clientX = 120;
+        ev.clientY = 20;
+        ev.isPrimary = true;
+        el.dispatchEvent(ev);
+      };
+      dispatchTouch(ownedTab, 'pointerdown');
+      dispatchTouch(ownedTab, 'PointerDown');
+      dispatchTouch(ownedTab, 'pointerup');
+      dispatchTouch(ownedTab, 'PointerUp');
+
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      });
+
+      // Immediately dispatch compatibility mousedown/mouseup/click on the remounted shared-in tab.
+      const remountedSharedTab = screen.getByTestId('workspace-tab-server-srv-shared::deck_shared_a').closest('[role="tab"]')!;
+      fireEvent.mouseDown(remountedSharedTab, { button: 0, clientX: 120, clientY: 20 });
+      fireEvent.mouseUp(remountedSharedTab, { button: 0, clientX: 120, clientY: 20 });
+      fireEvent.click(remountedSharedTab, { detail: 1, clientX: 120, clientY: 20 });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      expect(screen.getByTestId('session-pane-deck_jdzs_brain').getAttribute('data-active')).toBe('true');
+      expect(openedShareTargets).toHaveLength(sharesOpenedBeforeTap);
+
+      // Immediately after (still within 400ms), a genuine physical mouse click at another coordinate selects target!
+      const dispatchMousePtr = (el: Element, type: 'pointerdown' | 'pointerup' | 'PointerDown' | 'PointerUp', x: number, y: number) => {
+        const ev = new Event(type, { bubbles: true, cancelable: true }) as Event & {
+          pointerId: number; pointerType: string; button: number; clientX: number; clientY: number; isPrimary: boolean;
+        };
+        ev.pointerId = 1; ev.pointerType = 'mouse'; ev.button = 0; ev.clientX = x; ev.clientY = y; ev.isPrimary = true;
+        el.dispatchEvent(ev);
+      };
+      dispatchMousePtr(remountedSharedTab, 'pointerdown', 300, 20);
+      dispatchMousePtr(remountedSharedTab, 'PointerDown', 300, 20);
+      fireEvent.mouseDown(remountedSharedTab, { button: 0, clientX: 300, clientY: 20 });
+      dispatchMousePtr(remountedSharedTab, 'pointerup', 300, 20);
+      dispatchMousePtr(remountedSharedTab, 'PointerUp', 300, 20);
+      fireEvent.mouseUp(remountedSharedTab, { button: 0, clientX: 300, clientY: 20 });
+      fireEvent.click(remountedSharedTab, { detail: 1, clientX: 300, clientY: 20 });
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-shared::deck_shared_a');
+      });
+      expect(openedShareTargets.length).toBeGreaterThan(sharesOpenedBeforeTap);
+
+      // Touch-tap owned tab again, then immediately activate shared tab via keyboard click (detail === 0).
+      const ownedTabAgain = screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!;
+      dispatchTouch(ownedTabAgain, 'pointerdown');
+      dispatchTouch(ownedTabAgain, 'PointerDown');
+      dispatchTouch(ownedTabAgain, 'pointerup');
+      dispatchTouch(ownedTabAgain, 'PointerUp');
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+      });
+      const remountedSharedForKbd = screen.getByTestId('workspace-tab-server-srv-shared::deck_shared_a').closest('[role="tab"]')!;
+      fireEvent.click(remountedSharedForKbd, { detail: 0, clientX: 0, clientY: 0 });
+      await waitFor(() => {
+        expect(getActiveTabKey()).toBe('srv-shared::deck_shared_a');
+      });
+    }, 20_000);
+
+    it('restores .tab-bar scrollLeft synchronously before rAF on cross-server SessionTabs remount', async () => {
+      await setupTwoServerAggregate({
+        cachedB: [
+          { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
+          { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
+        ],
+      });
+      const origScrollWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollWidth');
+      const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+      Object.defineProperty(HTMLElement.prototype, 'scrollWidth', {
+        configurable: true,
+        get() { return this.classList?.contains('tab-bar') ? 1000 : 0; },
+      });
+      Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+        configurable: true,
+        get() { return this.classList?.contains('tab-bar') ? 390 : 0; },
+      });
+      const queuedRafs: FrameRequestCallback[] = [];
+      const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+        queuedRafs.push(cb);
+        return queuedRafs.length;
+      });
+      try {
+        const { App } = await import('../src/app.js');
+        const { container } = render(<App />);
+        await waitFor(() => {
+          expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
+        });
+        const initialBar = container.querySelector<HTMLDivElement>('.tab-bar')!;
+        initialBar.scrollLeft = 440;
+        initialBar.dispatchEvent(new Event('scroll'));
+
+        queuedRafs.length = 0;
+        fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_jdzs_brain').closest('[role="tab"]')!);
+        await waitFor(() => {
+          expect(getActiveTabKey()).toBe('srv-2::deck_jdzs_brain');
+        });
+        const remountedBar = container.querySelector<HTMLDivElement>('.tab-bar')!;
+        expect(remountedBar).not.toBe(initialBar);
+        // Must already be restored synchronously before any rAF fires (no scrollLeft=0 flash).
+        expect(remountedBar.scrollLeft).toBe(440);
+      } finally {
+        rafSpy.mockRestore();
+        if (origScrollWidth) Object.defineProperty(HTMLElement.prototype, 'scrollWidth', origScrollWidth);
+        if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth);
+      }
+    }, 20_000);
+
+    it('keeps __imcodesNavDebug off by default, redacts secrets/PII, and avoids false-positive warnings', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+      try {
+        window.history.replaceState(null, '', '/#/secret-srv/secret-sess?shared=tok-123&apiKey=super-secret');
+        // Default OFF: zero entries, zero warnings, zero info logs.
+        recordNavDebug({ event: 'selectAggregateTab', fromServerId: 'secret-srv', toServerId: 'srv-2', explicit: true });
+        recordNavDebug({ event: 'handleOpenSharedEntry:commit', source: 'external', fromServerId: 'srv-2', toServerId: 'secret-srv' });
+        expect(window.__imcodesNavDebug).toBeUndefined();
+        expect(warnSpy).not.toHaveBeenCalled();
+        expect(infoSpy).not.toHaveBeenCalled();
+
+        // Explicit opt-in enables bounded capture with strict anonymization & stack URL scrubbing.
+        localStorage.setItem('imcodes_nav_debug', '1');
+        for (let i = 0; i < 120; i += 1) {
+          recordNavDebug({
+            event: 'trace',
+            toServerId: `secret-srv-${i}`,
+            toSession: `secret-sess-${i}`,
+            sharedEntryId: `tok-${i}`,
+            stack: ['at fn (https://example.com/app.js?token=abc#frag:12:3)'],
+          });
+        }
+        const api = window.__imcodesNavDebug!;
+        expect(api.getEntries()).toHaveLength(api.maxEntries);
+        expect(api.maxEntries).toBe(100);
+        const serialized = JSON.stringify(api.getEntries());
+        expect(serialized).not.toContain('secret-srv');
+        expect(serialized).not.toContain('secret-sess');
+        expect(serialized).not.toContain('tok-123');
+        expect(serialized).not.toContain('super-secret');
+        expect(serialized).not.toContain('token=abc');
+        expect(serialized).not.toContain('#frag');
+        expect(api.getEntries()[0]!.hash).toMatch(/^#\/srv#\d+\/ses#\d+\?shared=shr#\d+$/);
+        expect(api.getEntries()[0]!.stack[0]).toBe('at fn (https://example.com/app.js:12:3)');
+        expect(warnSpy).not.toHaveBeenCalled();
+
+        // Explicit owned switch -> fast explicit shared menu open within 2s must NOT warn.
+        recordNavDebug({ event: 'handleSelectServer', fromServerId: 'srv-shared', toServerId: 'srv-owned', explicit: true });
+        recordNavDebug({ event: 'handleOpenSharedEntry:commit', source: 'ui', fromServerId: 'srv-owned', toServerId: 'srv-shared', explicit: true });
+        expect(warnSpy).not.toHaveBeenCalled();
+
+        // Non-explicit recovery commit flipping away from the explicit target within 2s warns once.
+        recordNavDebug({ event: 'handleOpenSharedEntry:commit', source: 'fallback_recovery', fromServerId: 'srv-owned', toServerId: 'srv-other' });
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        localStorage.removeItem('imcodes_nav_debug');
+        warnSpy.mockRestore();
+        infoSpy.mockRestore();
+      }
+    });
+
+    it('routes hashchange to a companion server as companion-owned without calling /api/shares/open', async () => {
+      const now = Date.now();
+      const baseFetch = fetchMock.getMockImplementation();
+      const companionSessionRequests: Array<{ expectedUser: string | null; auth: string | null }> = [];
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const headers = new Headers(init?.headers);
+        const expectedUser = headers.get('X-IMCodes-Expected-User-Id');
+        if (url.endsWith('/api/auth/accounts')) {
+          return makeJsonResponse({
+            accounts: [],
+            companionAccounts: [{ userId: 'user-comp-2', username: 'companion', displayName: 'Companion', source: 'plugin' }],
+          });
+        }
+        if (url.endsWith('/api/auth/companion-tokens')) {
+          return makeJsonResponse({
+            tokens: {
+              'user-comp-2': {
+                userId: 'user-comp-2',
+                token: 'tok_comp_2',
+                expiresAt: now + 300_000,
+                source: 'plugin',
+              },
+            },
+          });
+        }
+        if (url.endsWith('/api/server') && expectedUser === 'user-comp-2') {
+          return makeJsonResponse({
+            servers: [{ id: 'srv-comp', name: 'Companion Box', status: 'online', lastHeartbeatAt: now, createdAt: now }],
+          });
+        }
+        if (url.includes('/api/server/srv-comp/sessions')) {
+          companionSessionRequests.push({ expectedUser, auth: headers.get('Authorization') });
+          return makeJsonResponse({
+            sessions: [{ name: 'deck_comp_brain', project_name: 'comp', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'Comp' }],
+          });
+        }
+        return baseFetch ? baseFetch(input, init) : makeJsonResponse({});
+      });
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+      // Wait for companion inventory to finish merging into companionServerIdsRef.
+      await waitFor(() => {
+        expect(fetchMock.mock.calls.some(([u, init]) => {
+          const url = String(u);
+          return url.endsWith('/api/server') && new Headers(init?.headers).get('X-IMCodes-Expected-User-Id') === 'user-comp-2';
+        })).toBe(true);
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      const sharesOpenedBefore = openedShareTargets.length;
+      act(() => {
+        window.history.replaceState(null, '', '/#/srv-comp/deck_comp_brain');
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_comp_brain').getAttribute('data-active')).toBe('true');
+      });
+      expect(openedShareTargets).toHaveLength(sharesOpenedBefore);
+      expect(companionSessionRequests.length).toBeGreaterThan(0);
+      expect(companionSessionRequests.some((r) => r.expectedUser === 'user-comp-2' && r.auth === 'Bearer tok_comp_2')).toBe(true);
     }, 20_000);
   });
 });
