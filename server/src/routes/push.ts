@@ -2267,25 +2267,35 @@ async function sendApnsRawToHost(
   });
 }
 
-async function sendApnsWithSandboxFallback(
+export async function sendApnsWithSandboxFallback(
   token: string,
   sendToHost: (host: string) => Promise<{ status: number; body: string }>,
 ): Promise<void> {
   // Try production first, fallback to sandbox for development tokens (Xcode builds).
-  // APNs returns 400 BadDeviceToken when environment doesn't match.
+  // APNs returns 400 BadDeviceToken on environment mismatch, or 410 Unregistered
+  // when a dev device previously registered a Production/TestFlight token on the same bundle.
   const hosts = ['api.push.apple.com', 'api.sandbox.push.apple.com'];
+  let prodUnregistered = false;
 
   for (let i = 0; i < hosts.length; i++) {
     const res = await sendToHost(hosts[i]!);
     if (res.status === 200) return;
 
-    const unregistered = res.status === 410 || res.body.includes('Unregistered');
+    const isUnregistered = res.status === 410 || res.body.includes('Unregistered');
+    const isBadDeviceToken = res.status === 400 && res.body.includes('BadDeviceToken');
 
-    if (i === 0 && res.status === 400 && res.body.includes('BadDeviceToken')) {
+    if (i === 0 && isBadDeviceToken) {
       logger.info({ token: token.slice(0, 10) }, 'APNs production rejected token, trying sandbox');
       continue;
     }
 
+    if (i === 0 && isUnregistered) {
+      prodUnregistered = true;
+      logger.info({ token: token.slice(0, 10) }, 'APNs production returned Unregistered, trying sandbox');
+      continue;
+    }
+
+    const unregistered = isUnregistered || (i === 1 && prodUnregistered && isBadDeviceToken);
     throw new PushError(`APNs ${res.status}: ${res.body}`, unregistered);
   }
 }

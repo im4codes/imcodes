@@ -85,8 +85,10 @@ import {
   buildApnsPayload,
   buildLiveActivityApnsPayload,
   dispatchPush,
+  PushError,
   pushRoutes,
   sendApnsLiveActivity,
+  sendApnsWithSandboxFallback,
   setApnsHttp2TimeoutMsForTesting,
 } from '../src/routes/push.js';
 import {
@@ -5994,7 +5996,8 @@ describe('Live Activity remote push & registration', () => {
       { status: 200 }, // 2a. Reply-only ask.question: silent LA update
       { status: 200 }, // 2b. Reply-only ask.question: regular iOS APNs (IMCODES_ASK_QUESTION_REPLY)
       { status: 200 }, // 3.  push_to_start + iOS token: ONLY regular iOS APNs (IMCODES_ASK_QUESTION), NO LA start!
-      { status: 410, body: '{"reason":"Unregistered"}', matchPushType: APNS_PUSH_TYPE_LIVE_ACTIVITY, minCallCount: 4 }, // 3b-1. stale update token returns 410 (no push_to_start fallback!)
+      { status: 410, body: '{"reason":"Unregistered"}', matchPushType: APNS_PUSH_TYPE_LIVE_ACTIVITY, minCallCount: 4 }, // 3b-1a. stale update token returns 410 on production
+      { status: 410, body: '{"reason":"Unregistered"}', matchPushType: APNS_PUSH_TYPE_LIVE_ACTIVITY, minCallCount: 4 }, // 3b-1b. stale update token returns 410 on sandbox (no push_to_start fallback!)
       { status: 200 }, // 3b-2. regular iOS APNs (IMCODES_ASK_QUESTION)
       { status: 200 }, // 4. LA-only user (0 regular iOS tokens): LA update w/ alert
       { status: 200 }, // 5. Android-only token + LA token: LA update w/ alert
@@ -6215,9 +6218,14 @@ describe('Live Activity remote push & registration', () => {
         },
       }, centralEnv);
 
-      expect(http2Calls).toHaveLength(6);
-      const pts410La = http2Calls.slice(4, 6).find((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY)!;
-      const pts410Alert = http2Calls.slice(4, 6).find((c) => c.headers['apns-push-type'] === 'alert')!;
+      expect(http2Calls).toHaveLength(7);
+      const pts410LaCalls = http2Calls.slice(4, 7).filter((c) => c.headers['apns-push-type'] === APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect(pts410LaCalls.map((c) => c.url)).toEqual([
+        'https://api.push.apple.com',
+        'https://api.sandbox.push.apple.com',
+      ]);
+      const pts410La = pts410LaCalls[0]!;
+      const pts410Alert = http2Calls.slice(4, 7).find((c) => c.headers['apns-push-type'] === 'alert')!;
       expect((pts410La.body.aps as Record<string, unknown>).event).toBe('update');
       expect((pts410La.body.aps as Record<string, unknown>).alert).toBeUndefined();
       expect(mockDb.execute).toHaveBeenCalledWith(
@@ -6261,10 +6269,10 @@ describe('Live Activity remote push & registration', () => {
         },
       }, centralEnv);
 
-      expect(http2Calls).toHaveLength(7);
-      expect(http2Calls[6]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[6]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
-      expect(http2Calls[6]!.headers['apns-priority']).toBe('5');
+      expect(http2Calls).toHaveLength(8);
+      expect(http2Calls[7]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[7]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(http2Calls[7]!.headers['apns-priority']).toBe('5');
 
       // 5. Android-only token + iOS LA token -> Live Activity stays silent (no aps.alert)
       mockDb.query
@@ -6302,9 +6310,9 @@ describe('Live Activity remote push & registration', () => {
         },
       }, centralEnv);
 
-      expect(http2Calls).toHaveLength(8);
-      expect(http2Calls[7]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
-      expect((http2Calls[7]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(http2Calls).toHaveLength(9);
+      expect(http2Calls[8]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[8]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
 
       // 6. JPush-only credentials (no APNs credentials): relays silent LA update AND interactive iOS ask.question via same relay while delivering Android JPush locally
       relayedBodies.length = 0;
@@ -8742,5 +8750,298 @@ describe('Live Activity remote push & registration', () => {
         expect(state.urgentPrompt).toBe('Prompt body');
       }
     }
+  });
+
+  it('falls back to APNs sandbox on prod 410 Unregistered without dropping live dev tokens or masking dead/transient outcomes', async () => {
+    // 1. Direct matrix covering all production/sandbox fallback and boundary combinations
+    const cases: Array<{
+      name: string;
+      prod: { status: number; body: string };
+      sandbox?: { status: number; body: string } | Error;
+      expectHosts: string[];
+      expectThrow?: { unregistered: boolean; messageContains: string };
+    }> = [
+      {
+        name: 'prod 410 Unregistered + sandbox 200 -> succeeds on sandbox',
+        prod: { status: 410, body: '{"reason":"Unregistered","timestamp":1797937133060}' },
+        sandbox: { status: 200, body: '' },
+        expectHosts: ['api.push.apple.com', 'api.sandbox.push.apple.com'],
+      },
+      {
+        name: 'prod 410 Unregistered + sandbox 400 BadDeviceToken -> unregistered=true',
+        prod: { status: 410, body: '{"reason":"Unregistered"}' },
+        sandbox: { status: 400, body: '{"reason":"BadDeviceToken"}' },
+        expectHosts: ['api.push.apple.com', 'api.sandbox.push.apple.com'],
+        expectThrow: { unregistered: true, messageContains: 'APNs 400' },
+      },
+      {
+        name: 'prod 410 Unregistered + sandbox 410 Unregistered -> unregistered=true',
+        prod: { status: 410, body: '{"reason":"Unregistered"}' },
+        sandbox: { status: 410, body: '{"reason":"Unregistered"}' },
+        expectHosts: ['api.push.apple.com', 'api.sandbox.push.apple.com'],
+        expectThrow: { unregistered: true, messageContains: 'APNs 410' },
+      },
+      {
+        name: 'prod 410 Unregistered + sandbox 503 -> unregistered=false (preserve token)',
+        prod: { status: 410, body: '{"reason":"Unregistered"}' },
+        sandbox: { status: 503, body: '{"reason":"ServiceUnavailable"}' },
+        expectHosts: ['api.push.apple.com', 'api.sandbox.push.apple.com'],
+        expectThrow: { unregistered: false, messageContains: 'APNs 503' },
+      },
+      {
+        name: 'prod 410 Unregistered + sandbox network timeout -> non-unregistered error',
+        prod: { status: 410, body: '{"reason":"Unregistered"}' },
+        sandbox: new PushError('APNs request timed out after 10000ms', false),
+        expectHosts: ['api.push.apple.com', 'api.sandbox.push.apple.com'],
+        expectThrow: { unregistered: false, messageContains: 'timed out' },
+      },
+      {
+        name: 'prod 400 BadDeviceToken + sandbox 200 -> succeeds on sandbox',
+        prod: { status: 400, body: '{"reason":"BadDeviceToken"}' },
+        sandbox: { status: 200, body: '' },
+        expectHosts: ['api.push.apple.com', 'api.sandbox.push.apple.com'],
+      },
+      {
+        name: 'prod 400 BadDeviceToken + sandbox 410 Unregistered -> unregistered=true',
+        prod: { status: 400, body: '{"reason":"BadDeviceToken"}' },
+        sandbox: { status: 410, body: '{"reason":"Unregistered"}' },
+        expectHosts: ['api.push.apple.com', 'api.sandbox.push.apple.com'],
+        expectThrow: { unregistered: true, messageContains: 'APNs 410' },
+      },
+      {
+        name: 'prod 400 BadDeviceToken + sandbox 400 BadDeviceToken -> unregistered=false',
+        prod: { status: 400, body: '{"reason":"BadDeviceToken"}' },
+        sandbox: { status: 400, body: '{"reason":"BadDeviceToken"}' },
+        expectHosts: ['api.push.apple.com', 'api.sandbox.push.apple.com'],
+        expectThrow: { unregistered: false, messageContains: 'APNs 400' },
+      },
+      {
+        name: 'boundary prod 403 InvalidProviderToken -> no fallback, unregistered=false',
+        prod: { status: 403, body: '{"reason":"InvalidProviderToken"}' },
+        expectHosts: ['api.push.apple.com'],
+        expectThrow: { unregistered: false, messageContains: 'APNs 403' },
+      },
+      {
+        name: 'boundary prod 413 PayloadTooLarge -> no fallback, unregistered=false',
+        prod: { status: 413, body: '{"reason":"PayloadTooLarge"}' },
+        expectHosts: ['api.push.apple.com'],
+        expectThrow: { unregistered: false, messageContains: 'APNs 413' },
+      },
+      {
+        name: 'boundary prod 429 TooManyRequests -> no fallback, unregistered=false',
+        prod: { status: 429, body: '{"reason":"TooManyRequests"}' },
+        expectHosts: ['api.push.apple.com'],
+        expectThrow: { unregistered: false, messageContains: 'APNs 429' },
+      },
+      {
+        name: 'boundary prod 500 InternalServerError -> no fallback, unregistered=false',
+        prod: { status: 500, body: '{"reason":"InternalServerError"}' },
+        expectHosts: ['api.push.apple.com'],
+        expectThrow: { unregistered: false, messageContains: 'APNs 500' },
+      },
+      {
+        name: 'boundary prod 503 ServiceUnavailable -> no fallback, unregistered=false',
+        prod: { status: 503, body: '{"reason":"ServiceUnavailable"}' },
+        expectHosts: ['api.push.apple.com'],
+        expectThrow: { unregistered: false, messageContains: 'APNs 503' },
+      },
+      {
+        name: 'boundary prod 400 BadTopic -> no fallback, unregistered=false',
+        prod: { status: 400, body: '{"reason":"BadTopic"}' },
+        expectHosts: ['api.push.apple.com'],
+        expectThrow: { unregistered: false, messageContains: 'APNs 400' },
+      },
+      {
+        name: 'boundary prod 400 PayloadEmpty -> no fallback, unregistered=false',
+        prod: { status: 400, body: '{"reason":"PayloadEmpty"}' },
+        expectHosts: ['api.push.apple.com'],
+        expectThrow: { unregistered: false, messageContains: 'APNs 400' },
+      },
+    ];
+
+    for (const tc of cases) {
+      const seenHosts: string[] = [];
+      let thrown: unknown = null;
+      try {
+        await sendApnsWithSandboxFallback('35856195ecd4a0f1'.repeat(4), async (host) => {
+          seenHosts.push(host);
+          if (seenHosts.length === 1) return tc.prod;
+          if (tc.sandbox instanceof Error) throw tc.sandbox;
+          return tc.sandbox!;
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(seenHosts, tc.name).toEqual(tc.expectHosts);
+      if (!tc.expectThrow) {
+        expect(thrown, tc.name).toBeNull();
+      } else {
+        expect(thrown, tc.name).toBeInstanceOf(PushError);
+        expect((thrown as PushError).unregistered, tc.name).toBe(tc.expectThrow.unregistered);
+        expect((thrown as PushError).message, tc.name).toContain(tc.expectThrow.messageContains);
+      }
+    }
+
+    // 2. End-to-end /api/push/relay + dispatchPush + sendApnsLiveActivity over HTTP/2 mock
+    const apnsEnv = {
+      DB: mockDb as unknown as Database,
+      APNS_KEY: generateTestApnsKey(),
+      APNS_KEY_ID: 'KEY123',
+      APNS_TEAM_ID: 'TEAM123',
+      APNS_BUNDLE_ID: 'com.im.codes',
+    } as any;
+    const relayApp = new Hono<{ Bindings: any }>();
+    relayApp.route('/api/push', pushRoutes);
+    const devToken = '35856195ecd4a0f1'.repeat(4);
+
+    // 2a. Relay: prod 410 + sandbox 200 -> HTTP 200 (regular alert delivered on sandbox)
+    const relayOkCalls = makeFakeHttp2Client([
+      { status: 410, body: '{"reason":"Unregistered","timestamp":1797937133060}' },
+      { status: 200 },
+    ]);
+    const relayOkRes = await relayApp.request('/api/push/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: devToken,
+        platform: PUSH_PLATFORM_IOS,
+        title: 'Security Alert',
+        body: 'Unlocked',
+        type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+      }),
+    }, apnsEnv);
+    expect(relayOkRes.status).toBe(200);
+    expect(relayOkCalls.map((c) => c.url)).toEqual([
+      'https://api.push.apple.com',
+      'https://api.sandbox.push.apple.com',
+    ]);
+
+    // 2b. Relay: prod 410 + sandbox 400 BadDeviceToken -> HTTP 410 { unregistered: true }
+    const relayGoneCalls = makeFakeHttp2Client([
+      { status: 410, body: '{"reason":"Unregistered"}' },
+      { status: 400, body: '{"reason":"BadDeviceToken"}' },
+    ]);
+    const relayGoneRes = await relayApp.request('/api/push/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: devToken,
+        platform: PUSH_PLATFORM_IOS,
+        title: 'Security Alert',
+        body: 'Unlocked',
+        type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+      }),
+    }, apnsEnv);
+    expect(relayGoneRes.status).toBe(410);
+    expect(await relayGoneRes.json()).toMatchObject({ unregistered: true });
+    expect(relayGoneCalls.map((c) => c.url)).toEqual([
+      'https://api.push.apple.com',
+      'https://api.sandbox.push.apple.com',
+    ]);
+
+    // 2c. Relay: prod 410 + sandbox 503 -> HTTP 502 { unregistered: false }
+    makeFakeHttp2Client([
+      { status: 410, body: '{"reason":"Unregistered"}' },
+      { status: 503, body: '{"reason":"ServiceUnavailable"}' },
+    ]);
+    const relay503Res = await relayApp.request('/api/push/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: devToken,
+        platform: PUSH_PLATFORM_IOS,
+        title: 'Security Alert',
+        body: 'Unlocked',
+        type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+      }),
+    }, apnsEnv);
+    expect(relay503Res.status).toBe(502);
+    expect(await relay503Res.json()).toMatchObject({ unregistered: false });
+
+    // 2d. Direct dispatchPush: prod 410 + sandbox 200 preserves push_tokens; prod 410 + sandbox 400 BadDeviceToken deletes push_tokens
+    const desktopSpy = vi.spyOn(globalTaskHub, 'notifyPushNotification').mockResolvedValue(undefined);
+    const streamSpy = vi.spyOn(globalTaskHub, 'notifyPushStream').mockResolvedValue(undefined);
+    try {
+      mockDb.execute.mockClear();
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: false,
+          token: devToken,
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{ badge_count: 1 }]);
+      makeFakeHttp2Client([
+        { status: 410, body: '{"reason":"Unregistered"}' },
+        { status: 200 },
+      ]);
+      await dispatchPush({
+        userId: 'u-dev-sandbox',
+        serverId: 'srv-1',
+        title: 'Screen Unlocked',
+        body: 'Unlocked',
+        type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+      }, apnsEnv);
+      expect(mockDb.execute).not.toHaveBeenCalledWith(
+        expect.stringContaining('DELETE FROM push_tokens'),
+        expect.anything(),
+      );
+
+      mockDb.execute.mockClear();
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: false,
+          token: devToken,
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{ badge_count: 2 }]);
+      makeFakeHttp2Client([
+        { status: 410, body: '{"reason":"Unregistered"}' },
+        { status: 400, body: '{"reason":"BadDeviceToken"}' },
+      ]);
+      await dispatchPush({
+        userId: 'u-dead-prod',
+        serverId: 'srv-1',
+        title: 'Screen Unlocked',
+        body: 'Unlocked',
+        type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+      }, apnsEnv);
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        'DELETE FROM push_tokens WHERE token = $1',
+        [devToken],
+      );
+    } finally {
+      desktopSpy.mockRestore();
+      streamSpy.mockRestore();
+    }
+
+    // 2e. Live Activity: prod 410 + sandbox 200 succeeds without throwing
+    const laCalls = makeFakeHttp2Client([
+      { status: 410, body: '{"reason":"Unregistered"}' },
+      { status: 200 },
+    ]);
+    await expect(sendApnsLiveActivity(
+      VALID_TOKEN_64,
+      'com.im.codes',
+      {
+        aps: {
+          timestamp: 1_700_000_000,
+          event: 'update',
+          'content-state': { activeCount: 1, waitingCount: 0, onlineServers: 1, totalServers: 1 },
+        },
+      },
+      apnsEnv,
+    )).resolves.toBeUndefined();
+    expect(laCalls.map((c) => c.url)).toEqual([
+      'https://api.push.apple.com',
+      'https://api.sandbox.push.apple.com',
+    ]);
   });
 });
