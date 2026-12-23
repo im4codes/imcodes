@@ -29,6 +29,7 @@ export function dispatchSessionSend(
   serverId: string | null | undefined,
   payload: Record<string, unknown>,
   onHttpFailure?: (err: unknown) => void,
+  onHttpSuccess?: () => void,
 ): 'ws' | 'http' {
   if (ws) {
     try {
@@ -44,17 +45,27 @@ export function dispatchSessionSend(
         serverId,
         payload,
         ws.getExplicitAccountUserId?.(),
-      ).catch((httpErr) => {
-        onHttpFailure?.(httpErr);
-      });
+      ).then(
+        () => {
+          onHttpSuccess?.();
+        },
+        (httpErr) => {
+          onHttpFailure?.(httpErr);
+        },
+      );
       return 'http';
     }
   }
   if (!serverId) {
     throw new Error('WebSocket not connected');
   }
-  void sendSessionViaHttp(serverId, payload).catch((httpErr) => {
-    onHttpFailure?.(httpErr);
-  });
+  void sendSessionViaHttp(serverId, payload).then(
+    () => {
+      onHttpSuccess?.();
+    },
+    (httpErr) => {
+      onHttpFailure?.(httpErr);
+    },
+  );
   return 'http';
 }

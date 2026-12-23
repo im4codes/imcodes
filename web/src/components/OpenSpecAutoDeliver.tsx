@@ -7,6 +7,7 @@ import { parseBooleanish, usePref } from '../hooks/usePref.js';
 export interface OpenSpecAutoDeliverLauncherProps {
   open: boolean;
   changeName: string | null;
+  dispatching?: boolean;
   onClose: () => void;
   onLaunch: (changeName: string, options: { autoCommitPush: boolean }) => void;
 }
@@ -14,6 +15,7 @@ export interface OpenSpecAutoDeliverLauncherProps {
 export function OpenSpecAutoDeliverLauncher({
   open,
   changeName,
+  dispatching = false,
   onClose,
   onLaunch,
 }: OpenSpecAutoDeliverLauncherProps) {
@@ -102,7 +104,7 @@ export function OpenSpecAutoDeliverLauncher({
             type="button"
             class="btn btn-primary"
             data-testid="openspec-auto-dispatch-btn"
-            disabled={!slugResult.ok}
+            disabled={!slugResult.ok || dispatching}
             onClick={handleSubmit}
           >
             {t('openspec.auto.dispatch_to_tasks')}

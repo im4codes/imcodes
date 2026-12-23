@@ -4955,6 +4955,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [openSpecExpandedChange, setOpenSpecExpandedChange] = useState<string | null>(null);
   const [openSpecFolderPath, setOpenSpecFolderPath] = useState<string | null>(null);
   const [openSpecAutoLauncherChange, setOpenSpecAutoLauncherChange] = useState<string | null>(null);
+  const [openSpecAutoDispatching, setOpenSpecAutoDispatching] = useState(false);
+  const openSpecAutoDispatchPendingRef = useRef(false);
+  const openSpecAutoDispatchGenRef = useRef(0);
+  useEffect(() => {
+    openSpecAutoDispatchGenRef.current += 1;
+    openSpecAutoDispatchPendingRef.current = false;
+    setOpenSpecAutoDispatching(false);
+  }, [activeSession?.name, serverId]);
   const [openSpecLayoutTick, setOpenSpecLayoutTick] = useState(0);
   const [model, setModel] = useState<ModelChoice | null>(loadModel);
   const [codexModel, setCodexModel] = useState<CodexModelChoice | null>(loadCodexModelPreference);
@@ -10073,7 +10081,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     text: string,
     extra: Record<string, unknown> = {},
     commandId = makeCommandId(),
-    onHttpFailure?: (err: unknown) => void,
+    callbacks?: {
+      onHttpFailure?: (err: unknown) => void;
+      onHttpSuccess?: () => void;
+      onDispatched?: (transport: 'ws' | 'http') => void;
+    },
   ): string | null => {
     if (!activeSession) return null;
     if (effectiveRuntimeType === 'transport' && text.trim() === '/stop') {
@@ -10101,9 +10113,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return changed ? next : prev;
       });
       onSendFailed?.(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      onHttpFailure?.(err);
+      callbacks?.onHttpFailure?.(err);
     };
-    dispatchSessionSend(ws, serverId, payload, markSendFailed);
+    const transport = dispatchSessionSend(ws, serverId, payload, markSendFailed, callbacks?.onHttpSuccess);
+    callbacks?.onDispatched?.(transport);
     requestActiveTimelineRefreshAfterUserAction();
     return commandId;
   }, [activeSession, cancelActiveTransportTurn, effectiveRuntimeType, i18n?.language, i18n?.resolvedLanguage, makeCommandId, onSendFailed, serverId, showStopFeedback, ws]);
@@ -10166,6 +10179,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       programmaticDelegation?: boolean;
       retainOnRejection?: boolean;
       onHttpFailure?: (err: unknown) => void;
+      onHttpSuccess?: () => void;
+      onDispatched?: (transport: 'ws' | 'http') => void;
     },
   ): 'accepted' | 'rejected' => {
     if (!activeSession) return 'rejected';
@@ -10268,7 +10283,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const commandId = makeCommandId();
     let localFailure: string | undefined;
     try {
-      if (!sendSessionMessage(payload.text, effectiveSendExtra, commandId, options?.onHttpFailure)) return 'rejected';
+      if (!sendSessionMessage(payload.text, effectiveSendExtra, commandId, {
+        onHttpFailure: options?.onHttpFailure,
+        onHttpSuccess: options?.onHttpSuccess,
+        onDispatched: options?.onDispatched,
+      })) return 'rejected';
     } catch (err) {
       localFailure = err instanceof Error ? err.message : String(err || 'Send failed');
     }
@@ -10999,14 +11018,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     else pending.onConfirmedRejected?.();
   }, [finalizeSend, maybePersistComboSendSkip, mountedSkillsContextKey]);
 
-  const sendOpenSpecPrompt = useCallback((text: string, onHttpFailure?: (err: unknown) => void): 'accepted' | 'rejected' => {
+  const sendOpenSpecPrompt = useCallback((
+    text: string,
+    callbacks?: {
+      onHttpFailure?: (err: unknown) => void;
+      onHttpSuccess?: () => void;
+      onDispatched?: (transport: 'ws' | 'http') => void;
+    },
+  ): 'accepted' | 'rejected' => {
     return finalizeSend(
       { text, extra: {} },
-      { clearComposer: false, programmaticDelegation: true, onHttpFailure },
+      { clearComposer: false, programmaticDelegation: true, ...callbacks },
     );
   }, [finalizeSend]);
 
   const launchOpenSpecAutoDeliver = useCallback((changeName: string, options: { autoCommitPush: boolean }) => {
+    if (openSpecAutoDispatchPendingRef.current) return;
     const slugResult = validateOpenSpecChangeSlug(changeName);
     if (!slugResult.ok) {
       onErrorToast?.(t('openspec.auto.invalid_change_name'));
@@ -11017,17 +11044,40 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       autoCommitPush: options.autoCommitPush,
       locale: i18n.language,
     });
-    const outcome = sendOpenSpecPrompt(prompt, () => {
+    const dispatchGen = ++openSpecAutoDispatchGenRef.current;
+    let dispatchedTransport: 'ws' | 'http' | null = null;
+    const finishSuccess = () => {
+      if (openSpecAutoDispatchGenRef.current !== dispatchGen) return;
+      openSpecAutoDispatchPendingRef.current = false;
+      setOpenSpecAutoDispatching(false);
+      setOpenSpecAutoLauncherChange(null);
+      setOpenSpecOpen(false);
+      onOpenTaskConsole?.();
+      onSuccessToast?.(t('openspec.auto.dispatched_toast', { changeName: slugResult.value }));
+    };
+    const finishFailure = () => {
+      if (openSpecAutoDispatchGenRef.current !== dispatchGen) return;
+      openSpecAutoDispatchPendingRef.current = false;
+      setOpenSpecAutoDispatching(false);
       onErrorToast?.(t('openspec.auto.error.launch_failed'));
+    };
+    const outcome = sendOpenSpecPrompt(prompt, {
+      onDispatched: (transport) => {
+        dispatchedTransport = transport;
+      },
+      onHttpSuccess: finishSuccess,
+      onHttpFailure: finishFailure,
     });
     if (outcome !== 'accepted') {
-      onErrorToast?.(t('openspec.auto.error.launch_failed'));
+      finishFailure();
       return;
     }
-    setOpenSpecAutoLauncherChange(null);
-    setOpenSpecOpen(false);
-    onOpenTaskConsole?.();
-    onSuccessToast?.(t('openspec.auto.dispatched_toast', { changeName: slugResult.value }));
+    if (dispatchedTransport === 'http') {
+      openSpecAutoDispatchPendingRef.current = true;
+      setOpenSpecAutoDispatching(true);
+      return;
+    }
+    finishSuccess();
   }, [i18n.language, onErrorToast, onOpenTaskConsole, onSuccessToast, sendOpenSpecPrompt, t]);
 
   // Voice is an alternate editor for the same composer, not a separate send
@@ -16804,7 +16854,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 <OpenSpecAutoDeliverLauncher
                   open={!!openSpecAutoLauncherChange}
                   changeName={openSpecAutoLauncherChange}
+                  dispatching={openSpecAutoDispatching}
                   onClose={() => {
+                    openSpecAutoDispatchGenRef.current += 1;
+                    openSpecAutoDispatchPendingRef.current = false;
+                    setOpenSpecAutoDispatching(false);
                     setOpenSpecAutoLauncherChange(null);
                   }}
                   onLaunch={launchOpenSpecAutoDeliver}

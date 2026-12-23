@@ -2936,12 +2936,18 @@ afterEach(() => {
     expect(onErrorToast).toHaveBeenCalledWith('Launch failed');
   });
 
-  it('reports error via onErrorToast when OpenSpec Auto Deliver HTTP fallback fails', async () => {
+  it('keeps launcher open while HTTP fallback is pending, keeps it retryable on 503, and closes only after HTTP succeeds', async () => {
     const ws = makeWs();
     ws.sendSessionCommandUrgent.mockImplementation(() => {
       throw new Error('socket closed');
     });
-    sendSessionViaHttpMock.mockRejectedValueOnce(new Error('http 503'));
+    let rejectFirst!: (err: Error) => void;
+    let resolveSecond!: () => void;
+    sendSessionViaHttpMock
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject; }))
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveSecond = resolve; }));
+    const onOpenTaskConsole = vi.fn();
+    const onSuccessToast = vi.fn();
     const onErrorToast = vi.fn();
     render(
       <SessionControls
@@ -2949,6 +2955,8 @@ afterEach(() => {
         activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
         quickData={makeQuickData() as any}
         serverId="srv-1"
+        onOpenTaskConsole={onOpenTaskConsole}
+        onSuccessToast={onSuccessToast}
         onErrorToast={onErrorToast}
       />,
     );
@@ -2966,11 +2974,42 @@ afterEach(() => {
     await flushAsync();
 
     fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
-    fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
-    await flushAsync();
+    const dispatchBtn = screen.getByTestId('openspec-auto-dispatch-btn') as HTMLButtonElement;
+    fireEvent.click(dispatchBtn);
 
+    // Pending: launcher remains open, button disabled, no premature success/jump/error
     expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('openspec-auto-launcher')).toBeTruthy();
+    expect(dispatchBtn.disabled).toBe(true);
+    expect(onOpenTaskConsole).not.toHaveBeenCalled();
+    expect(onSuccessToast).not.toHaveBeenCalled();
+    expect(onErrorToast).not.toHaveBeenCalled();
+
+    // 503 failure: launcher stays open and re-enables for retry, error toast fires, no success/jump
+    rejectFirst(new Error('http 503'));
+    await flushAsync();
+    expect(screen.getByTestId('openspec-auto-launcher')).toBeTruthy();
+    expect(dispatchBtn.disabled).toBe(false);
+    expect(onOpenTaskConsole).not.toHaveBeenCalled();
+    expect(onSuccessToast).not.toHaveBeenCalled();
     expect(onErrorToast).toHaveBeenCalledWith('Launch failed');
+
+    // Retry while pending -> still open and disabled
+    onErrorToast.mockClear();
+    fireEvent.click(dispatchBtn);
+    expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('openspec-auto-launcher')).toBeTruthy();
+    expect(dispatchBtn.disabled).toBe(true);
+    expect(onOpenTaskConsole).not.toHaveBeenCalled();
+    expect(onSuccessToast).not.toHaveBeenCalled();
+
+    // HTTP success -> closes launcher, opens Task Console, shows success toast
+    resolveSecond();
+    await flushAsync();
+    expect(screen.queryByTestId('openspec-auto-launcher')).toBeNull();
+    expect(onOpenTaskConsole).toHaveBeenCalledTimes(1);
+    expect(onSuccessToast).toHaveBeenCalledTimes(1);
+    expect(onErrorToast).not.toHaveBeenCalled();
   });
 
     it('opens an openspec change folder in the file browser and can insert files from it', async () => {
