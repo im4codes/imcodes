@@ -3167,7 +3167,10 @@
     "voice_input_title": "语音输入",
     "auto_dictate_on_focus": "点击输入框时自动听写",
     "auto_dictate_on_focus_desc": "点击或轻触消息输入框时，自动直接开始行内语音听写。",
-    "theme_desc": "默认跟随系统外观，也可手动锁定为深色或浅色模式。"
+    "theme_desc": "默认跟随系统外观，也可手动锁定为深色或浅色模式。",
+    "replay_guide_title": "新手引导",
+    "replay_guide_desc": "随时重新打开使用场景选择卡与分步骤按钮高亮引导。",
+    "replay_guide_btn": "重播新手引导"
   },
   "capabilities": {
     "eyebrow": "跨 Agent 的 AI 能力",
@@ -3845,12 +3848,22 @@
   },
   "onboarding": {
     "prompt": {
-      "title": "开启新手引导？",
+      "title": "选择你的主要使用场景",
       "body_1": "你的第一个主 session 已经创建完成。如果你是新手，这个简短引导会带你认识核心操作。",
       "body_2": "引导会先讲基础按钮，最后再讲多 Agent 讨论如何获得更好的效果。",
       "beginner": "我是新手，开启引导",
-      "expert": "我是老手，不再提示",
-      "later": "关闭，下次再说"
+      "expert": "跳过，不再提示",
+      "later": "稍后再说",
+      "subtitle": "选择最贴合你日常工作的模式，我们会自动应用推荐设置并开启简短的按钮引导。",
+      "role_developer_title": "写代码 / 工程开发",
+      "role_developer_desc": "保留完整的仓库、子会话、自动交付与多智能体审查控制。",
+      "role_developer_rec": "推荐：开发者模式 + 自动配对与默认审计",
+      "role_developer_cta": "选用并开始引导 →",
+      "role_non_developer_title": "日常办公 / 通用",
+      "role_non_developer_desc": "精简清爽的对话界面，适合写作、文档、总结、定时任务与远程协作。",
+      "role_non_developer_rec": "推荐：精简模式 + 单窗口直接输出",
+      "role_non_developer_cta": "选用并开始引导 →",
+      "settings_note": "之后随时可在「设置」中切换模式、调整审计默认项或重播本引导。"
     },
     "team_discussion_guide": {
       "title": "这里是 Team 讨论模式",
@@ -3900,6 +3913,34 @@
         "body_1": "在输入框输入 @@all(discuss)、@@all(review) 或其它模式，就能快速发起共享讨论。",
         "body_2": "Agent 讨论通常至少 2 个更好，尤其是不同厂商、不同类型的 Agent，一起更容易突破定式思维，效果通常更好。",
         "body_3": "多 Agent 讨论会共享文件、保留更完整的历史；一对一更像一次性讨论。实战里 2 轮通常是一个很好的默认值。"
+      },
+      "auto_deliver": {
+        "title": "查看自动交付状态",
+        "body_1": "项目启用自动交付时，可在这里查看进度并管理多步自动执行任务。"
+      },
+      "cloud_docs": {
+        "title": "打开云文档",
+        "body_1": "在工作区内直接浏览、新建和协作编辑文档、表格与演示文稿。"
+      },
+      "remote_desktop": {
+        "title": "打开远程桌面",
+        "body_1": "需要可视化操作时，可一键连接当前主机或受控设备的桌面。"
+      },
+      "upload": {
+        "title": "上传文件或图片",
+        "body_1": "选择本地文件、截图或文档，直接发送给当前会话处理。"
+      },
+      "voice_input": {
+        "title": "使用语音输入",
+        "body_1": "点击即可流式语音转文字，免打字快速下达指令。"
+      },
+      "mode_toggle": {
+        "title": "切换精简 / 开发者模式",
+        "body_1": "随时在简洁办公界面与完整工程开发者界面之间切换。"
+      },
+      "settings": {
+        "title": "设置与重播引导",
+        "body_1": "在这里调整偏好、快捷键、语音、执行池，也可在「设置 → 使用指南」随时重播本引导。"
       }
     }
   },

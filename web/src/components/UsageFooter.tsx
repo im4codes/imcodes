@@ -400,6 +400,7 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
           <button
             type="button"
             data-testid="nondev-mode-toggle"
+            data-onboarding="nondev-mode-toggle"
             class={`shortcut-btn shortcut-btn-icon shortcut-btn-nondev-mode${nonDeveloperMode ? ' is-on' : ''}`}
             aria-pressed={nonDeveloperMode}
             aria-label={t('non_dev_mode.toggle_aria')}

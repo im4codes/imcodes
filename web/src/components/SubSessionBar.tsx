@@ -2293,6 +2293,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
           <button
             class={`subcard-toolbar-btn subcard-toolbar-btn-auto${desktopLayoutCapable ? ' subcard-toolbar-btn-labeled' : ''}`}
             data-testid="subsession-auto-deliver-status"
+            data-onboarding="auto-deliver"
             onClick={onViewAutoDeliver}
             title={autoDeliverButtonLabel}
             aria-label={autoDeliverButtonLabel}

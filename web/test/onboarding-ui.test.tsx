@@ -1,0 +1,218 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { NewUserRolePrompt } from '../src/components/NewUserRolePrompt.js';
+import { NewUserGuide } from '../src/components/NewUserGuide.js';
+import { NON_DEVELOPER_MODE_PREF_VALUES } from '@shared/non-developer-mode.js';
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, params?: Record<string, unknown>) =>
+      params ? `${key}:${JSON.stringify(params)}` : key,
+    i18n: { language: 'en' },
+  }),
+}));
+
+function makeEl(onboardingId: string, rect: { top: number; left: number; width: number; height: number }, display = 'block'): HTMLButtonElement {
+  const el = document.createElement('button');
+  el.setAttribute('data-onboarding', onboardingId);
+  el.style.display = display;
+  el.getBoundingClientRect = () => ({
+    top: rect.top,
+    left: rect.left,
+    width: rect.width,
+    height: rect.height,
+    bottom: rect.top + rect.height,
+    right: rect.left + rect.width,
+    x: rect.left,
+    y: rect.top,
+    toJSON: () => ({}),
+  });
+  return el;
+}
+
+describe('onboarding UI & i18n contracts', () => {
+  afterEach(() => {
+    cleanup();
+    document.body.innerHTML = '';
+  });
+
+  it('NewUserRolePrompt lets users choose Coding, Daily Office, Disable, Later, or Escape', () => {
+    const onSelectRole = vi.fn();
+    const onDisable = vi.fn();
+    const onLater = vi.fn();
+
+    render(
+      <NewUserRolePrompt
+        open
+        onSelectRole={onSelectRole}
+        onDisable={onDisable}
+        onLater={onLater}
+      />,
+    );
+
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('onboarding-role-developer'));
+    expect(onSelectRole).toHaveBeenCalledWith(NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
+
+    fireEvent.click(screen.getByTestId('onboarding-role-non-developer'));
+    expect(onSelectRole).toHaveBeenCalledWith(NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+
+    fireEvent.click(screen.getByTestId('onboarding-prompt-disable'));
+    expect(onDisable).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId('onboarding-prompt-later'));
+    expect(onLater).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onLater).toHaveBeenCalledTimes(2);
+  });
+
+  it('NewUserGuide skips missing/hidden selectors, updates on mode switch, and clamps to 390px mobile viewport', async () => {
+    const origWidth = window.innerWidth;
+    const origHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+
+    const devBtn = makeEl('dev-btn', { top: 40, left: 320, width: 60, height: 36 });
+    const officeBtn = makeEl('office-btn', { top: 680, left: 20, width: 80, height: 36 });
+    const hiddenBtn = makeEl('hidden-btn', { top: 100, left: 100, width: 80, height: 36 }, 'none');
+    document.body.append(devBtn, officeBtn, hiddenBtn);
+
+    const steps = [
+      { selector: '[data-onboarding="missing-btn"]', titleKey: 'missing', bodyKeys: ['m1'] },
+      { selector: '[data-onboarding="hidden-btn"]', titleKey: 'hidden', bodyKeys: ['h1'] },
+      { selector: '[data-onboarding="dev-btn"]', titleKey: 'dev', bodyKeys: ['d1'], modes: [NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER] },
+      { selector: '[data-onboarding="office-btn"]', titleKey: 'office', bodyKeys: ['o1'], modes: [NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER] },
+    ];
+    const onClose = vi.fn();
+    const onComplete = vi.fn();
+
+    try {
+      const { rerender } = render(
+        <NewUserGuide
+          open
+          mode={NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER}
+          steps={steps}
+          onClose={onClose}
+          onComplete={onComplete}
+        />,
+      );
+
+      expect(screen.getByText('dev')).toBeTruthy();
+      expect(screen.queryByText('missing')).toBeNull();
+      expect(screen.queryByText('hidden')).toBeNull();
+
+      await waitFor(() => {
+        const card = screen.getByTestId('new-user-guide-dialog');
+        const left = parseFloat(card.style.left);
+        const width = parseFloat(card.style.width);
+        expect(left).toBeGreaterThanOrEqual(16);
+        expect(left + width).toBeLessThanOrEqual(390 - 16 + 0.5);
+        expect(screen.getByTestId('onboarding-highlight')).toBeTruthy();
+      });
+
+      rerender(
+        <NewUserGuide
+          open
+          mode={NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER}
+          steps={steps}
+          onClose={onClose}
+          onComplete={onComplete}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('office')).toBeTruthy();
+        expect(screen.queryByText('dev')).toBeNull();
+      });
+
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origHeight });
+    }
+  });
+
+  it('NewUserGuide gracefully closes without rendering an orphan card when zero targets are visible', async () => {
+    const onClose = vi.fn();
+    const onComplete = vi.fn();
+
+    render(
+      <NewUserGuide
+        open
+        mode={NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER}
+        steps={[{ selector: '[data-onboarding="absent"]', titleKey: 'absent', bodyKeys: ['a1'] }]}
+        onClose={onClose}
+        onComplete={onComplete}
+      />,
+    );
+
+    expect(screen.queryByTestId('new-user-guide-dialog')).toBeNull();
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('keeps onboarding and Settings replay keys complete across all 7 locales', () => {
+    const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
+    const readLocale = (code: string) =>
+      JSON.parse(readFileSync(resolve(__dirname, `../src/i18n/locales/${code}.json`), 'utf8'));
+
+    const en = readLocale('en');
+    const expectedPromptKeys = Object.keys(en.onboarding.prompt).sort();
+    const expectedStepKeys = Object.keys(en.onboarding.steps).sort();
+    const replayKeys = ['replay_guide_title', 'replay_guide_desc', 'replay_guide_btn'];
+
+    for (const code of locales) {
+      const data = readLocale(code);
+      expect(Object.keys(data.onboarding.prompt).sort(), `${code} onboarding.prompt`).toEqual(expectedPromptKeys);
+      expect(Object.keys(data.onboarding.steps).sort(), `${code} onboarding.steps`).toEqual(expectedStepKeys);
+      for (const k of expectedPromptKeys) {
+        expect(typeof data.onboarding.prompt[k]).toBe('string');
+        expect(data.onboarding.prompt[k].trim().length, `${code} prompt.${k}`).toBeGreaterThan(0);
+      }
+      for (const k of expectedStepKeys) {
+        expect(Object.keys(data.onboarding.steps[k]).sort(), `${code} steps.${k}`).toEqual(
+          Object.keys(en.onboarding.steps[k]).sort(),
+        );
+      }
+      for (const k of replayKeys) {
+        expect(typeof data.settings[k], `${code} settings.${k}`).toBe('string');
+        expect(data.settings[k].trim().length, `${code} settings.${k}`).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it('SettingsPage renders the Replay Guide button under the Guide tab and calls onReplayNewUserGuide', async () => {
+    const { SettingsPage } = await import('../src/pages/SettingsPage.js');
+    const onReplay = vi.fn();
+
+    render(
+      <SettingsPage
+        displayName="Test User"
+        username="tester"
+        hasPassword
+        initialTab="guide"
+        onBack={vi.fn()}
+        onReplayNewUserGuide={onReplay}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+
+    const btn = screen.getByTestId('settings-replay-guide-btn');
+    fireEvent.click(btn);
+    expect(onReplay).toHaveBeenCalledTimes(1);
+  });
+
+  it('defines responsive mobile layout and light-theme overrides for the role onboarding card', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    expect(css).toContain('.onboarding-role-grid');
+    expect(css).toMatch(/@media\s*\(max-width:\s*540px\)\s*\{\s*\.onboarding-role-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+    expect(lightCss).toContain('html[data-theme="light"] .onboarding-role-card');
+  });
+});

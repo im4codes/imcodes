@@ -1664,6 +1664,7 @@ function ComposerUploadAction({
               type="button"
               class={`${buttonClass} composer-upload-trigger`}
               data-testid="composer-upload-direct-btn"
+              data-onboarding="composer-upload"
               aria-haspopup="menu"
               aria-expanded={showMenuInCurrentLayout && activeAndroidMediaTransport === FILE_RELAY_MODE.DIRECT}
               onPointerDown={preventFocusLoss}
@@ -1682,6 +1683,7 @@ function ComposerUploadAction({
         <button
           type="button"
           class={buttonClass}
+          data-onboarding="composer-upload"
           onPointerDown={preventFocusLoss}
           onClick={onDirectUpload}
           disabled={disabled}
@@ -1700,6 +1702,7 @@ function ComposerUploadAction({
           type="button"
           class={`${buttonClass} composer-upload-trigger${isDirectDefault ? ' has-default-transport' : ''}`}
           data-testid="composer-upload-direct-btn"
+          data-onboarding="composer-upload"
           data-default-transport={isDirectDefault ? FILE_RELAY_MODE.DIRECT : undefined}
           aria-haspopup={hasAndroidMediaActions || defaultTransport ? 'menu' : undefined}
           aria-expanded={
@@ -1795,6 +1798,7 @@ function ComposerUploadAction({
         type="button"
         class={`${buttonClass} composer-upload-trigger${defaultTransport ? ' has-default-transport' : ''}`}
         data-testid="composer-upload-menu-btn"
+        data-onboarding="composer-upload"
         data-default-transport={defaultTransport ?? undefined}
         aria-haspopup="menu"
         aria-expanded={uploadMenuOpen}
@@ -3940,6 +3944,7 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
           disabled={inputDisabled}
           aria-pressed={voiceVisualMode !== 'overlay' ? inlineVoiceActive : undefined}
           data-voice-trigger="embedded"
+          data-onboarding="voice-input"
           data-voice-intent={voiceVisualMode === 'overlay' ? 'overlay' : 'inline'}
           data-voice-mode={useCompactInlineVoiceButton ? 'inline-compact' : undefined}
           data-auto-dictate={autoDictate ? 'true' : 'false'}
@@ -4083,6 +4088,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
       disabled={inputDisabled}
       aria-pressed={voiceVisualMode !== 'overlay' ? inlineVoiceActive : undefined}
       data-voice-trigger="desktop"
+      data-onboarding="voice-input"
       data-voice-intent={voiceVisualMode === 'overlay' ? 'overlay' : 'inline'}
       data-auto-dictate={autoDictate ? 'true' : 'false'}
       data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}

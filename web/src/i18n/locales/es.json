@@ -3167,7 +3167,10 @@
     "voice_input_title": "Entrada de voz",
     "auto_dictate_on_focus": "Dictar automáticamente al enfocar el cuadro",
     "auto_dictate_on_focus_desc": "Inicia automáticamente el dictado integrado al tocar o hacer clic en el cuadro de mensajes.",
-    "theme_desc": "Sigue la apariencia del dispositivo de forma predeterminada o fija la interfaz en modo oscuro o claro."
+    "theme_desc": "Sigue la apariencia del dispositivo de forma predeterminada o fija la interfaz en modo oscuro o claro.",
+    "replay_guide_title": "Guía para nuevos usuarios",
+    "replay_guide_desc": "Vuelve a abrir el selector de rol y el recorrido paso a paso cuando lo necesites.",
+    "replay_guide_btn": "Repetir guía"
   },
   "capabilities": {
     "eyebrow": "Capacidades de IA portátiles",
@@ -3845,12 +3848,22 @@
   },
   "onboarding": {
     "prompt": {
-      "title": "¿Activar la guía para nuevos usuarios?",
+      "title": "Elige cómo usas IM.codes",
       "body_1": "Tu primera sesión principal ya está lista. Si eres nuevo, esta guía corta te mostrará los controles principales.",
       "body_2": "Primero cubre los botones básicos y al final explica cómo sacar más provecho a las discusiones multiagente.",
       "beginner": "Soy nuevo, iniciar guía",
-      "expert": "Tengo experiencia, no volver a mostrar",
-      "later": "Cerrar, recuérdamelo la próxima vez"
+      "expert": "Omitir, no volver a mostrar",
+      "later": "Más tarde",
+      "subtitle": "Selecciona el espacio que mejor se adapte a tu trabajo diario. Aplicaremos los ajustes recomendados e iniciaremos un breve recorrido.",
+      "role_developer_title": "Programación e ingeniería",
+      "role_developer_desc": "Controles completos para repositorios, subsesiones, entrega automática y revisiones multiagente.",
+      "role_developer_rec": "Recomendado: Modo desarrollador + emparejamiento y auditoría automáticos",
+      "role_developer_cta": "Usar y empezar guía →",
+      "role_non_developer_title": "Oficina diaria y uso general",
+      "role_non_developer_desc": "Interfaz de chat simplificada para redactar, documentos, resúmenes, tareas programadas y acciones remotas.",
+      "role_non_developer_rec": "Recomendado: Modo simplificado + salida directa en una ventana",
+      "role_non_developer_cta": "Usar y empezar guía →",
+      "settings_note": "Puedes cambiar el modo, los valores de auditoría o repetir esta guía en Ajustes."
     },
     "team_discussion_guide": {
       "title": "Aquí está el modo de discusión Team",
@@ -3900,6 +3913,34 @@
         "body_1": "Escribe @@all(discuss), @@all(review) u otro modo para iniciar una discusión compartida rápidamente.",
         "body_2": "Las discusiones funcionan mejor con 2 o más agentes de distintos proveedores o tipos. Eso rompe el pensamiento fijo y suele dar mejores resultados.",
         "body_3": "Las discusiones multiagente comparten archivos y conservan mejor historial. Uno a uno se parece más a una discusión puntual. En la práctica, 2 rondas son un buen valor por defecto."
+      },
+      "auto_deliver": {
+        "title": "Seguir la entrega automática",
+        "body_1": "Supervisa y gestiona las ejecuciones de entrega automática por pasos cuando estén disponibles."
+      },
+      "cloud_docs": {
+        "title": "Abrir documentos en la nube",
+        "body_1": "Explora, crea y edita documentos, hojas de cálculo y presentaciones compartidas en tu espacio."
+      },
+      "remote_desktop": {
+        "title": "Abrir escritorio remoto",
+        "body_1": "Conéctate directamente a tu escritorio o equipos gestionados cuando necesites control visual."
+      },
+      "upload": {
+        "title": "Subir archivos o imágenes",
+        "body_1": "Adjunta archivos locales, capturas o documentos directamente a la sesión actual."
+      },
+      "voice_input": {
+        "title": "Usar entrada de voz",
+        "body_1": "Dicta tus indicaciones con reconocimiento de voz en tiempo real en lugar de escribir."
+      },
+      "mode_toggle": {
+        "title": "Cambiar modo simple / desarrollador",
+        "body_1": "Alterna en cualquier momento entre la vista simplificada y el espacio completo de desarrollo."
+      },
+      "settings": {
+        "title": "Ajustes y repetir guía",
+        "body_1": "Configura preferencias, atajos, voz y grupos de ejecución, o repite este recorrido en Ajustes → Guía de uso."
       }
     }
   },
