@@ -794,4 +794,19 @@ process.exit(res.status ?? 1);
     expect(readdirSync(sharedCache2)).toEqual([`zig-linux-x86_64-${ZIG_VERSION}`]);
     expect(existsSync(join(sharedCache2, `zig-linux-x86_64-${ZIG_VERSION}`, 'zig'))).toBe(true);
   });
+
+  it('stays compatible with macOS Bash 3.2 and BSD mktemp (no declare -A, trailing XXXXXX, guarded empty arrays)', () => {
+    const scriptRaw = readFileSync(SCRIPT_PATH, 'utf8');
+    expect(scriptRaw).not.toMatch(/^\s*declare\s+-[A-Za-z]*A\b/m);
+    expect(scriptRaw).not.toMatch(/mktemp[^\n]*XXXXXX[^\s"')]+/);
+    const mktempTemplates = [...scriptRaw.matchAll(/mktemp(?:\s+-d)?\s+"([^"]+)"/g)].map((m) => m[1]);
+    expect(mktempTemplates.length).toBeGreaterThanOrEqual(2);
+    for (const tpl of mktempTemplates) {
+      expect(tpl, `mktemp template must end with XXXXXX for BSD compatibility: ${tpl}`).toMatch(/XXXXXX$/);
+    }
+    expect(scriptRaw).not.toMatch(/(?<!\+)\"\$\{MIRROR_URLS\[@\]\}\"/);
+    expect(scriptRaw).not.toMatch(/(?<!\+)\"\$\{FAILURE_REASONS\[@\]\}\"/);
+    expect(scriptRaw).not.toMatch(/(?<!\+)\"\$\{DEFAULT_ZIG_MIRRORS\[@\]\}\"/);
+    expect(scriptRaw).toContain('shasum -a 256 -c -');
+  });
 });

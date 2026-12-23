@@ -124,7 +124,6 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
     echo "Reusing cached Zig ${ZIG_VERSION} from ${ZIG_DIR}"
   else
     declare -a MIRROR_URLS=()
-    declare -A SEEN_MIRRORS=()
 
     add_mirror() {
       local raw="${1:-}"
@@ -145,11 +144,26 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
         *) return 0 ;;
       esac
       local full_url="${raw}/${TARBALL_NAME}"
-      if [ -n "${SEEN_MIRRORS[${full_url}]+x}" ]; then
-        return 0
-      fi
-      SEEN_MIRRORS["${full_url}"]=1
+      local existing_url=""
+      for existing_url in ${MIRROR_URLS[@]+"${MIRROR_URLS[@]}"}; do
+        if [ "${existing_url}" = "${full_url}" ]; then
+          return 0
+        fi
+      done
       MIRROR_URLS+=("${full_url}")
+    }
+
+    verify_sha256() {
+      local expected_sha="$1"
+      local archive_path="$2"
+      if command -v sha256sum >/dev/null 2>&1; then
+        echo "${expected_sha}  ${archive_path}" | sha256sum -c -
+      elif command -v shasum >/dev/null 2>&1; then
+        echo "${expected_sha}  ${archive_path}" | shasum -a 256 -c -
+      else
+        echo "Error: neither sha256sum nor shasum is available to verify ${archive_path}" >&2
+        return 1
+      fi
     }
 
     if [ -n "${ZIG_MIRROR_URLS:-}" ]; then
@@ -172,7 +186,7 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
       "https://zig.squirl.dev"
       "https://pkg.earth/zig"
     )
-    for mirror_base in "${DEFAULT_ZIG_MIRRORS[@]}"; do
+    for mirror_base in ${DEFAULT_ZIG_MIRRORS[@]+"${DEFAULT_ZIG_MIRRORS[@]}"}; do
       add_mirror "${mirror_base}"
     done
 
@@ -197,8 +211,8 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
     DOWNLOAD_SUCCEEDED=0
     declare -a FAILURE_REASONS=()
 
-    for url in "${MIRROR_URLS[@]}"; do
-      TMP_ARCHIVE="$(mktemp "${WORK_ROOT}/zig-download.XXXXXX.tar.xz")"
+    for url in ${MIRROR_URLS[@]+"${MIRROR_URLS[@]}"}; do
+      TMP_ARCHIVE="$(mktemp "${WORK_ROOT}/zig-download.tar.xz.XXXXXX")"
       echo "Downloading Zig ${ZIG_VERSION} from ${url}"
       if ! curl -fsSL --proto '=https' --proto-redir '=https' \
         --connect-timeout "${ZIG_CONNECT_TIMEOUT}" \
@@ -213,7 +227,7 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
         continue
       fi
 
-      if ! echo "${ZIG_SHA256}  ${TMP_ARCHIVE}" | sha256sum -c -; then
+      if ! verify_sha256 "${ZIG_SHA256}" "${TMP_ARCHIVE}"; then
         echo "Warning: SHA-256 verification failed for ${url}, discarding and trying next mirror" >&2
         FAILURE_REASONS+=("${url}: sha256 mismatch")
         rm -f "${TMP_ARCHIVE}"
@@ -267,7 +281,7 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
 
     if [ "${DOWNLOAD_SUCCEEDED}" -ne 1 ]; then
       echo "Error: failed to download and verify Zig ${ZIG_VERSION} from all ${#MIRROR_URLS[@]} mirrors:" >&2
-      for reason in "${FAILURE_REASONS[@]}"; do
+      for reason in ${FAILURE_REASONS[@]+"${FAILURE_REASONS[@]}"}; do
         echo "  - ${reason}" >&2
       done
       exit 1
