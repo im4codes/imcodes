@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import type { Env } from '../env.js';
 import type { PushPayload } from '../routes/push.js';
@@ -90,9 +91,11 @@ export async function notifyDeviceBind(
     const dispatch = deps.dispatchPush
       ?? (await import('../routes/push.js')).dispatchPush as (payload: PushPayload, db: Database, env: Env) => Promise<void>;
     const timeoutMs = deps.timeoutMs ?? DEFAULT_DEVICE_BIND_NOTIFICATION_TIMEOUT_MS;
+    const eventId = `device_bind_${randomUUID()}`;
     const payload: PushPayload = {
       userId: event.userId,
       serverId: event.serverId,
+      eventId,
       type: PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
       mandatory: true,
       title: titleForSource(event.source),
@@ -102,6 +105,7 @@ export async function notifyDeviceBind(
         serverId: event.serverId,
         deviceName: device,
         source: event.source,
+        eventId,
         ...(keyLabel ? { keyLabel } : {}),
       },
     };

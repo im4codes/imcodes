@@ -473,7 +473,7 @@ import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
 import { FeatureAnnouncementHost } from './components/FeatureAnnouncement.js';
 import { PcAppUpdateBanner } from './components/PcAppUpdateBanner.js';
 import { SecurityAlertBanner } from './components/SecurityAlertBanner.js';
-import { emitSecurityAlertFromPushNotification } from './security-alert-events.js';
+import { useDesktopAndSecurityNotifications } from './hooks/useDesktopAndSecurityNotifications.js';
 import { AndroidUpdateBanner } from './components/AndroidUpdateBanner.js';
 import { ServerSwitchWatermark } from './components/ServerSwitchWatermark.js';
 import { MobileSwipeHudOverlay, resolveMobileSwipeTargets, type MobileSwipeHudOverlayHandle } from './components/MobileSwipeHud.js';
@@ -713,9 +713,6 @@ import {
   hasUnsyncedPushNotificationEdits,
   hasUnsyncedPushEnabledServerEdits,
 } from './push-notifications.js';
-import {
-  showDesktopNotification,
-} from './desktop-notifications.js';
 import { syncTtsConfigFromServer } from './tts.js';
 import {
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
@@ -4407,28 +4404,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       remoteVoiceProvider.stop();
     };
   }, [voiceAuthIdentityKey]);
-
-  // Desktop / pc-app: keep GlobalTaskHub notification stream active for all authenticated
-  // sessions so in-app security alerts always arrive even when OS notification permission is
-  // denied/default/unsupported or desktop notifications are disabled.
-  useEffect(() => {
-    if (!auth || isNative()) return;
-    const releaseStream = globalTaskModeStore.acquire();
-    const unsubscribeNotifications = globalTaskModeStore.subscribeNotifications((event) => {
-      emitSecurityAlertFromPushNotification(event);
-      const hubServers = globalTaskModeStore.getState().servers.map((s) => s.id);
-      const accessible = new Set<string>([...hubServers, ...serversRef.current.map((s) => s.id)]);
-      showDesktopNotification(event, {
-        activeServerId: selectedServerIdRef.current,
-        activeSession: activeSessionRef.current,
-        accessibleServerIds: [...accessible],
-      });
-    });
-    return () => {
-      unsubscribeNotifications();
-      releaseStream();
-    };
-  }, [auth]);
 
   // When session expires mid-session (refresh failed), clear auth and show login.
   // Registered once so any apiFetch 401 after refresh failure lands here.
@@ -8652,6 +8627,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   activeSessionRef.current = activeSession;
   const navigableMainSessionsRef = useRef(navigableMainSessions);
   navigableMainSessionsRef.current = navigableMainSessions;
+
+  // Desktop / pc-app: keep GlobalTaskHub notification stream active for all authenticated
+  // sessions so in-app security alerts always arrive even when OS notification permission is
+  // denied/default/unsupported or desktop notifications are disabled.
+  useDesktopAndSecurityNotifications({
+    enabled: Boolean(auth && !isNative()),
+    selectedServerIdRef,
+    activeSessionRef,
+    serversRef,
+  });
 
   const closeAllSubSessionWindows = useCallback(() => {
     setMaximizedSubIds(new Set());

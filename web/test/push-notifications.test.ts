@@ -2243,4 +2243,57 @@ describe('clearDeliveredAskQuestionNotifications', () => {
     expect(fetchSpy.mock.calls.some(([url]) => String(url).includes('/api/push/register'))).toBe(false);
     fetchSpy.mockRestore();
   });
+
+  it('cleans up partially installed listeners when a later addListener rejects or is cancelled mid-install', async () => {
+    const { initPushNotifications, resetAndroidBackgroundPushStateForTesting } = await import('../src/push-notifications.js');
+
+    // Case A: 3rd addListener rejects -> handles 1 & 2 MUST be removed, register() never called.
+    resetAndroidBackgroundPushStateForTesting();
+    const removedA: string[] = [];
+    let callA = 0;
+    pushAddListenerMock.mockReset().mockImplementation(async (eventName: string, handler: (payload: unknown) => unknown) => {
+      callA += 1;
+      pushListeners[eventName] = handler;
+      if (callA === 3) {
+        throw new Error('listener_install_failed');
+      }
+      return { remove: vi.fn(async () => { removedA.push(eventName); }) };
+    });
+    pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    await expect(initPushNotifications('api-key-a', 'https://app.im.codes')).rejects.toThrow('listener_install_failed');
+    expect(removedA).toEqual(['registration', 'registrationError']);
+    expect(pushRegisterMock).not.toHaveBeenCalled();
+
+    // Case B: superseded while awaiting 2nd addListener -> handles 1 & 2 removed, 3rd/4th & register() skipped, newer gen untouched.
+    resetAndroidBackgroundPushStateForTesting();
+    const removedB: string[] = [];
+    const removedNewer: string[] = [];
+    let callB = 0;
+    let releaseSecond!: () => void;
+    let gen2Call = 0;
+    pushAddListenerMock.mockReset().mockImplementation(async (eventName: string, handler: (payload: unknown) => unknown) => {
+      callB += 1;
+      pushListeners[eventName] = handler;
+      if (callB === 2) {
+        await new Promise<void>((r) => { releaseSecond = r; });
+        return { remove: vi.fn(async () => { removedB.push(`${eventName}-g1`); }) };
+      }
+      if (callB === 1) {
+        return { remove: vi.fn(async () => { removedB.push(`${eventName}-g1`); }) };
+      }
+      gen2Call += 1;
+      return { remove: vi.fn(async () => { removedNewer.push(`${eventName}-g2`); }) };
+    });
+    const first = initPushNotifications('api-key-b1', 'https://app.im.codes');
+    await vi.waitFor(() => expect(callB).toBe(2));
+    const second = initPushNotifications('api-key-b2', 'https://app.im.codes');
+    await second;
+    releaseSecond();
+    await first;
+
+    expect(removedB.sort()).toEqual(['registration-g1', 'registrationError-g1']);
+    expect(removedNewer).toEqual([]);
+    expect(gen2Call).toBe(4);
+    expect(pushRegisterMock).toHaveBeenCalledTimes(1);
+  });
 });

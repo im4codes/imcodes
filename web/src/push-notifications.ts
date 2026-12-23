@@ -617,49 +617,59 @@ async function initApnsOrFcm(apiKey: string, cfWorkerUrl: string, explicitUserId
 
   // Attach listeners BEFORE calling PushNotifications.register(): on iOS, APNs can
   // invoke the 'registration' callback synchronously/immediately when a token is cached.
-  const regHandle = await PushNotifications.addListener('registration', async (token: { value: string }) => {
-    if (myGen !== nativePushGeneration) return;
-    const platform: PushPlatform =
-      getPlatform() === 'ios' ? PUSH_PLATFORM_IOS : PUSH_PLATFORM_ANDROID_FCM;
-    await registerDeviceToken(token.value, platform, apiKey, cfWorkerUrl, myGen);
-  });
-  const regErrHandle = await PushNotifications.addListener('registrationError', (error: unknown) => {
-    if (myGen !== nativePushGeneration) return;
-    console.warn('Push registration error:', error);
-  });
-  const recvHandle = await PushNotifications.addListener('pushNotificationReceived', (notification: unknown) => {
-    if (myGen !== nativePushGeneration) return;
-    console.log('Push received:', notification);
-    emitSecurityAlertFromNativePush(notification);
-  });
-  const actHandle = await PushNotifications.addListener('pushNotificationActionPerformed', (action: { notification: { data: unknown } }) => {
-    if (myGen !== nativePushGeneration) return;
-    console.log('Push action:', action);
-    const data = action.notification.data as Record<string, string> | undefined;
-    handleNotificationOpen(data);
-  });
-  const ownHandles = [regHandle, regErrHandle, recvHandle, actHandle].filter(Boolean);
-  if (myGen !== nativePushGeneration) {
-    await Promise.allSettled(ownHandles.map((h) => h?.remove?.().catch(() => {})));
-    return;
-  }
-  apnsFcmListenerHandles = ownHandles;
-  pushSupported = true;
-
+  // Track every installed handle inside one ownership scope so a partial addListener
+  // failure, register() failure, or mid-setup cancellation cleans up every handle.
+  const ownHandles: Array<{ remove?: () => Promise<void> }> = [];
+  const cleanupOwnHandles = async (): Promise<void> => {
+    if (apnsFcmListenerHandles === ownHandles) {
+      apnsFcmListenerHandles = [];
+    }
+    const toRemove = ownHandles.splice(0, ownHandles.length);
+    await Promise.allSettled(toRemove.map((h) => h?.remove?.().catch(() => {})));
+  };
+  const trackHandle = async (handle: { remove?: () => Promise<void> } | undefined): Promise<boolean> => {
+    if (handle) ownHandles.push(handle);
+    if (myGen !== nativePushGeneration) {
+      await cleanupOwnHandles();
+      return false;
+    }
+    return true;
+  };
   try {
+    if (!(await trackHandle(await PushNotifications.addListener('registration', async (token) => {
+      if (myGen !== nativePushGeneration) return;
+      const platform: PushPlatform =
+        getPlatform() === 'ios' ? PUSH_PLATFORM_IOS : PUSH_PLATFORM_ANDROID_FCM;
+      await registerDeviceToken(token.value, platform, apiKey, cfWorkerUrl, myGen);
+    })))) return;
+    if (!(await trackHandle(await PushNotifications.addListener('registrationError', (error) => {
+      if (myGen !== nativePushGeneration) return;
+      console.warn('Push registration error:', error);
+    })))) return;
+    if (!(await trackHandle(await PushNotifications.addListener('pushNotificationReceived', (notification) => {
+      if (myGen !== nativePushGeneration) return;
+      console.log('Push received:', notification);
+      emitSecurityAlertFromNativePush(notification);
+    })))) return;
+    if (!(await trackHandle(await PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
+      if (myGen !== nativePushGeneration) return;
+      console.log('Push action:', action);
+      const data = action.notification.data as Record<string, string> | undefined;
+      handleNotificationOpen(data);
+    })))) return;
+
+    apnsFcmListenerHandles = ownHandles;
+    pushSupported = true;
     await PushNotifications.register();
+    if (myGen !== nativePushGeneration) {
+      await cleanupOwnHandles();
+      return;
+    }
   } catch (err) {
-    if (apnsFcmListenerHandles === ownHandles) {
-      apnsFcmListenerHandles = [];
+    await cleanupOwnHandles();
+    if (myGen === nativePushGeneration) {
+      throw err;
     }
-    await Promise.allSettled(ownHandles.map((h) => h?.remove?.().catch(() => {})));
-    throw err;
-  }
-  if (myGen !== nativePushGeneration) {
-    if (apnsFcmListenerHandles === ownHandles) {
-      apnsFcmListenerHandles = [];
-    }
-    await Promise.allSettled(ownHandles.map((h) => h?.remove?.().catch(() => {})));
     return;
   }
 

@@ -826,4 +826,139 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     expect(await revokedRes.json()).toEqual({ error: 'notification_binding_expired' });
     expect(daemonWs.sent.length).toBe(sentBeforeLogout);
   });
+
+  it('generates distinct eventIds for repeated identical security alerts and propagates the same eventId to Hub, APNs, and relay', async () => {
+    const { notifyRemoteDesktopAutoUnlock, notifyMcpAutoUnlock } = await import('../src/services/remote-desktop-auto-unlock-notification.js');
+    const { notifyDeviceBind } = await import('../src/services/device-bind-notification.js');
+    const { dispatchPush, buildApnsPayload } = await vi.importActual<typeof import('../src/routes/push.js')>('../src/routes/push.js');
+
+    const sentPayloads: Array<{ eventId?: string; title: string; body: string; data?: Record<string, string> }> = [];
+    const fakeDb = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM users usr')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: null,
+            push_notification_types: [PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP],
+            has_live_activity_tokens: false,
+            token: 'a'.repeat(64),
+            platform: 'ios',
+            notification_types: [PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP],
+          }];
+        }
+        if (sql.includes('UPDATE users SET badge_count')) {
+          return [{ badge_count: 1 }];
+        }
+        return [];
+      }),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) return { user_id: 'u-sec', name: 'Office Mac' };
+        if (sql.includes('FROM users')) return { display_name: 'Owner', username: 'owner', push_notification_types: null };
+        if (sql.includes('FROM api_keys')) return { label: 'Laptop' };
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+    const fakeDispatch = vi.fn(async (p: { eventId?: string; title: string; body: string; data?: Record<string, string> }) => {
+      sentPayloads.push(p);
+    });
+
+    // Two identical remote-desktop auto-unlock events MUST get distinct eventIds matching data.eventId.
+    const rdEvent = {
+      serverId: 'srv-mac',
+      sessionId: 'sess-1',
+      userId: 'u-sec',
+      actor: { source: 'account' as const, userId: 'u-sec' },
+    };
+    await notifyRemoteDesktopAutoUnlock(fakeDb as never, {} as never, rdEvent, { dispatchPush: fakeDispatch });
+    await notifyRemoteDesktopAutoUnlock(fakeDb as never, {} as never, rdEvent, { dispatchPush: fakeDispatch });
+    expect(sentPayloads).toHaveLength(2);
+    expect(sentPayloads[0]!.eventId).toBeTruthy();
+    expect(sentPayloads[0]!.eventId).toBe(sentPayloads[0]!.data?.eventId);
+    expect(sentPayloads[1]!.eventId).toBe(sentPayloads[1]!.data?.eventId);
+    expect(sentPayloads[0]!.eventId).not.toBe(sentPayloads[1]!.eventId);
+
+    // Two identical MCP auto-unlock events MUST get distinct eventIds.
+    const mcpEvent = { targetServerId: 'srv-mac', sourceServerId: 'srv-ctrl', userId: 'u-sec' };
+    await notifyMcpAutoUnlock(fakeDb as never, {} as never, mcpEvent, { dispatchPush: fakeDispatch });
+    await notifyMcpAutoUnlock(fakeDb as never, {} as never, mcpEvent, { dispatchPush: fakeDispatch });
+    expect(sentPayloads[2]!.eventId).not.toBe(sentPayloads[3]!.eventId);
+    expect(sentPayloads[2]!.eventId).toBe(sentPayloads[2]!.data?.eventId);
+
+    // Two identical device bind events MUST get distinct eventIds.
+    const bindEvent = { userId: 'u-sec', serverId: 'srv-mac', deviceName: 'Office Mac', source: 'daemon_bind' as const, keyId: 'k1' };
+    await notifyDeviceBind(fakeDb as never, {} as never, bindEvent, { dispatchPush: fakeDispatch });
+    await notifyDeviceBind(fakeDb as never, {} as never, bindEvent, { dispatchPush: fakeDispatch });
+    expect(sentPayloads[4]!.eventId).not.toBe(sentPayloads[5]!.eventId);
+    expect(sentPayloads[4]!.eventId).toBe(sentPayloads[4]!.data?.eventId);
+
+    // dispatchPush without explicit eventId assigns distinct eventIds to consecutive security alerts
+    // and propagates the EXACT same eventId to both GlobalTaskHub and relay POST body (data.eventId + eventId).
+    const hubEvents: Array<{ eventId: string }> = [];
+    const streamEvents: Array<{ eventId: string; data?: Record<string, string> }> = [];
+    const relayBodies: Array<{ eventId?: string; type?: string; data?: Record<string, string> }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      relayBodies.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    const fakeHub = {
+      notifyPushNotification: vi.fn(async (_db: unknown, ev: { eventId: string }) => { hubEvents.push(ev); }),
+      notifyPushStream: vi.fn(async (_db: unknown, ev: { eventId: string; data?: Record<string, string> }) => { streamEvents.push(ev); }),
+    };
+    const relayEnv = { DB: fakeDb, PUSH_RELAY_URL: 'https://relay.example' } as never;
+    try {
+      await dispatchPush(
+        {
+          userId: 'u-sec',
+          serverId: 'srv-mac',
+          type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+          title: 'Remote Desktop Unlocked',
+          body: 'Same copy',
+          data: { serverId: 'srv-mac', type: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED },
+        },
+        fakeDb as never,
+        relayEnv,
+        { globalHub: fakeHub as never },
+      );
+      await dispatchPush(
+        {
+          userId: 'u-sec',
+          serverId: 'srv-mac',
+          type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+          title: 'Remote Desktop Unlocked',
+          body: 'Same copy',
+          data: { serverId: 'srv-mac', type: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED },
+        },
+        fakeDb as never,
+        relayEnv,
+        { globalHub: fakeHub as never },
+      );
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    expect(hubEvents).toHaveLength(2);
+    expect(streamEvents).toHaveLength(2);
+    expect(relayBodies).toHaveLength(2);
+    expect(hubEvents[0]!.eventId).not.toBe(hubEvents[1]!.eventId);
+    expect(streamEvents[0]!.eventId).toBe(hubEvents[0]!.eventId);
+    expect(streamEvents[1]!.eventId).toBe(hubEvents[1]!.eventId);
+    expect(relayBodies[0]!.eventId).toBe(hubEvents[0]!.eventId);
+    expect(relayBodies[0]!.data?.eventId).toBe(hubEvents[0]!.eventId);
+    expect(relayBodies[1]!.eventId).toBe(hubEvents[1]!.eventId);
+    expect(relayBodies[1]!.data?.eventId).toBe(hubEvents[1]!.eventId);
+
+    // APNs payload built from the propagated event carries the same eventId and time-sensitive level.
+    const apns0 = buildApnsPayload({
+      userId: 'u-sec',
+      eventId: relayBodies[0]!.eventId,
+      type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+      title: 'Remote Desktop Unlocked',
+      body: 'Same copy',
+      data: relayBodies[0]!.data,
+    });
+    expect(apns0.eventId).toBe(hubEvents[0]!.eventId);
+    expect((apns0.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+  });
 });

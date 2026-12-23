@@ -894,6 +894,7 @@ describe('push preferences and registration routes', () => {
         expect(body.notification.android.extras).toEqual({
           serverId: 'muted-srv-1',
           type: 'auto_unlock_succeeded',
+          eventId: expect.stringMatching(/^evt_/),
         });
         expect(body.notification.android.priority).toBe(2);
       }

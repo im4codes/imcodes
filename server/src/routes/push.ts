@@ -13,7 +13,7 @@
  * via POST /api/push/relay back to the central server.
  */
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
@@ -945,6 +945,7 @@ pushRoutes.post('/relay', async (c) => {
     kind?: string;
     token?: string;
     platform?: string;
+    eventId?: string;
     title?: string;
     body?: string;
     badge?: number;
@@ -1026,12 +1027,19 @@ pushRoutes.post('/relay', async (c) => {
     const relayType = isPushNotificationType(body.type)
       ? body.type
       : (body.type === PUSH_NOTIFICATION_TYPE_DEVICE_BIND ? PUSH_NOTIFICATION_TYPE_DEVICE_BIND : undefined);
+    const relayEventId = typeof body.eventId === 'string' && body.eventId.trim()
+      ? body.eventId.trim()
+      : (typeof body.data?.eventId === 'string' && body.data.eventId.trim() ? body.data.eventId.trim() : undefined);
+    const relayData = relayEventId && !body.data?.eventId
+      ? { ...(body.data ?? {}), eventId: relayEventId }
+      : body.data;
     const relayPayload: PushPayload = {
       userId: '',
+      ...(relayEventId ? { eventId: relayEventId } : {}),
       title: body.title,
       body: body.body ?? '',
       badge: body.badge,
-      data: body.data,
+      data: relayData,
       type: relayType,
       mandatory: body.mandatory === true || relayType === PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
     };
@@ -1129,11 +1137,21 @@ export async function getAccessiblePushServerIds(db: Database, userId: string): 
 }
 
 function resolvePushEventId(payload: PushPayload, targetServerId: string | null): string {
-  const explicit = typeof payload.eventId === 'string' ? payload.eventId.trim() : '';
+  const explicit = typeof payload.eventId === 'string' && payload.eventId.trim()
+    ? payload.eventId.trim()
+    : (typeof payload.data?.eventId === 'string' && payload.data.eventId.trim() ? payload.data.eventId.trim() : '');
   if (explicit) {
     return Buffer.byteLength(explicit, 'utf8') <= 128
       ? explicit
       : `evt_${sha256Hex(explicit).slice(0, 32)}`;
+  }
+  const isSecurityEvent = shouldBypassServerPushMute(payload.type, payload.mandatory)
+    || payload.data?.type === REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED
+    || payload.data?.type === PUSH_DATA_TYPE_DEVICE_BIND;
+  if (isSecurityEvent) {
+    // Each real security alert gets a unique eventId so repeated identical unlocks
+    // are never collapsed by Hub or banner deduplication.
+    return `evt_${randomUUID()}`;
   }
   const scope = payload.data?.session ?? payload.data?.taskId ?? '';
   const eventType = payload.data?.type ?? payload.type ?? 'push';
@@ -1278,9 +1296,16 @@ export async function dispatchPush(
 
   if (!wantsTokenMobile && !wantsStreamMobile && !wantsLiveActivity) return;
 
-  let effectivePayload = payload;
-  if (payload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION) {
-    const nextData: Record<string, string> = { ...payload.data, userId: payload.userId };
+  let effectivePayload: PushPayload = {
+    ...payload,
+    eventId,
+    data: {
+      ...(payload.data ?? {}),
+      ...(payload.data?.eventId ? {} : { eventId }),
+    },
+  };
+  if (effectivePayload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION) {
+    const nextData: Record<string, string> = { ...effectivePayload.data, userId: payload.userId };
     const serverOrigin = nextData.serverOrigin || normalizeOriginUrl(env.SERVER_URL) || '';
     if (serverOrigin) {
       nextData.serverOrigin = serverOrigin;
@@ -1303,7 +1328,7 @@ export async function dispatchPush(
       delete nextData.recommendedAnswer;
       delete nextData.recommendedLabel;
     }
-    effectivePayload = { ...payload, data: nextData };
+    effectivePayload = { ...effectivePayload, data: nextData };
   }
 
   const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
@@ -1607,6 +1632,7 @@ async function relayPush(
     {
       token,
       platform,
+      ...(payload.eventId ? { eventId: payload.eventId } : {}),
       title: payload.title,
       body: payload.body,
       badge: payload.badge,

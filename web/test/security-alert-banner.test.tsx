@@ -2,9 +2,10 @@
  * @vitest-environment jsdom
  */
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import type { GlobalTaskNotificationEvent } from '@shared/global-task-mode.js';
 import {
   PUSH_DATA_TYPE_DEVICE_BIND,
   PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
@@ -12,13 +13,35 @@ import {
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
 } from '@shared/push-notifications.js';
 import { REMOTE_DESKTOP_AUDIT_EVENT } from '@shared/remote-desktop.js';
-import {
-  emitSecurityAlert,
-  emitSecurityAlertFromNativePush,
-  emitSecurityAlertFromPushNotification,
-  resetSecurityAlertsForTests,
-} from '../src/security-alert-events.js';
-import { SecurityAlertBanner } from '../src/components/SecurityAlertBanner.js';
+
+const { hubMock, notificationListeners } = vi.hoisted(() => {
+  const listeners = new Set<(event: GlobalTaskNotificationEvent) => void>();
+  const releaseFn = vi.fn();
+  const unsubFn = vi.fn();
+  return {
+    notificationListeners: listeners,
+    hubMock: {
+      releaseFn,
+      unsubFn,
+      acquire: vi.fn(() => releaseFn),
+      subscribeNotifications: vi.fn((listener: (event: GlobalTaskNotificationEvent) => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+          unsubFn();
+        };
+      }),
+      getState: vi.fn(() => ({ servers: [{ id: 'srv-1' }] })),
+      emit(event: GlobalTaskNotificationEvent) {
+        for (const listener of [...listeners]) listener(event);
+      },
+    },
+  };
+});
+
+vi.mock('../src/global-task-mode-store.js', () => ({
+  globalTaskModeStore: hubMock,
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -27,13 +50,38 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
+import { DESKTOP_NOTIFICATIONS_ENABLED_KEY } from '../src/desktop-notifications.js';
+import { useDesktopAndSecurityNotifications } from '../src/hooks/useDesktopAndSecurityNotifications.js';
+import {
+  emitSecurityAlert,
+  emitSecurityAlertFromNativePush,
+  resetSecurityAlertsForTests,
+} from '../src/security-alert-events.js';
+import { SecurityAlertBanner } from '../src/components/SecurityAlertBanner.js';
+
 const LOCALES = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'] as const;
 
-describe('SecurityAlertBanner & security-alert-events', () => {
+function TestAppNotificationHarness({ enabled = true }: { enabled?: boolean }) {
+  useDesktopAndSecurityNotifications({
+    enabled,
+    selectedServerIdRef: { current: 'srv-1' },
+    activeSessionRef: { current: 'deck_main' },
+    serversRef: { current: [{ id: 'srv-1' }] },
+  });
+  return <SecurityAlertBanner />;
+}
+
+describe('SecurityAlertBanner & useDesktopAndSecurityNotifications real wiring', () => {
   const originalNotification = globalThis.Notification;
 
   beforeEach(() => {
     resetSecurityAlertsForTests();
+    notificationListeners.clear();
+    hubMock.acquire.mockClear();
+    hubMock.releaseFn.mockClear();
+    hubMock.subscribeNotifications.mockClear();
+    hubMock.unsubFn.mockClear();
+    localStorage.clear();
     vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   });
@@ -49,110 +97,98 @@ describe('SecurityAlertBanner & security-alert-events', () => {
     }
   });
 
-  it('displays dismissible role="alert" banners even when Notification API is missing or denied and tab is focused', () => {
+  it('keeps GlobalTaskHub active with disabled prefs and denied/missing Notification API, shows two identical unlocks, dedupes Hub+native same eventId, skips non-security, and cleans up on unmount', () => {
+    // Disable desktop OS notifications AND remove Notification API entirely.
+    localStorage.setItem(DESKTOP_NOTIFICATIONS_ENABLED_KEY, '0');
     delete (globalThis as { Notification?: unknown }).Notification;
-    render(<SecurityAlertBanner />);
+
+    const view = render(<TestAppNotificationHarness enabled />);
+    expect(hubMock.acquire).toHaveBeenCalledTimes(1);
+    expect(hubMock.subscribeNotifications).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId('security-alert-banner')).toBeNull();
 
-    // remote_desktop event with active focused tab and missing Notification API.
+    // Two independent real remote_desktop unlocks with IDENTICAL title & body but distinct eventIds MUST BOTH appear!
     act(() => {
-      expect(emitSecurityAlertFromPushNotification({
-        eventId: 'evt-rd-1',
-        title: 'Mac Unlocked',
-        body: 'Unlocked via remote desktop',
+      hubMock.emit({
+        eventId: 'rd_unlock_1',
+        title: 'Remote Desktop Unlocked',
+        body: 'Office Mac was unlocked',
         notificationType: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
         eventType: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED,
         serverId: 'srv-1',
         ts: 1000,
-      })).toBe(true);
-    });
-    expect(screen.getAllByTestId('security-alert-banner')).toHaveLength(1);
-    expect(screen.getByRole('alert').textContent).toContain('Mac Unlocked');
-    expect(screen.getByRole('alert').textContent).toContain('Unlocked via remote desktop');
-
-    // Duplicate eventId is deduplicated cleanly.
-    act(() => {
-      expect(emitSecurityAlertFromPushNotification({
-        eventId: 'evt-rd-1',
-        title: 'Mac Unlocked',
-        body: 'Duplicate delivery',
+      });
+      hubMock.emit({
+        eventId: 'rd_unlock_2',
+        title: 'Remote Desktop Unlocked',
+        body: 'Office Mac was unlocked',
         notificationType: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
-        ts: 1001,
-      })).toBe(false);
-    });
-    expect(screen.getAllByTestId('security-alert-banner')).toHaveLength(1);
-
-    // Notification.permission === 'denied' + device_bind still displays.
-    Object.defineProperty(globalThis, 'Notification', {
-      configurable: true,
-      value: { permission: 'denied' },
-    });
-    act(() => {
-      expect(emitSecurityAlertFromPushNotification({
-        eventId: 'evt-bind-1',
-        title: 'New Device Bound',
-        body: 'Host added via API key',
-        notificationType: PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
-        ts: 1002,
-      })).toBe(true);
+        eventType: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED,
+        serverId: 'srv-1',
+        ts: 2000,
+      });
     });
     expect(screen.getAllByTestId('security-alert-banner')).toHaveLength(2);
 
-    // Older server without notificationType (eventType only) still triggers.
+    // Same eventId arriving via foreground native push MUST deduplicate to 1 banner (still 2 total)!
     act(() => {
-      expect(emitSecurityAlertFromPushNotification({
-        eventId: 'evt-legacy-rd',
-        title: 'Legacy Unlock Alert',
-        body: 'From older server',
-        eventType: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED,
-        ts: 1003,
-      })).toBe(true);
-      expect(emitSecurityAlertFromPushNotification({
-        eventId: 'evt-legacy-bind',
-        title: 'Legacy Bind Alert',
-        body: 'From older server',
-        eventType: PUSH_DATA_TYPE_DEVICE_BIND,
-        ts: 1004,
-      })).toBe(true);
-    });
-    expect(screen.getAllByTestId('security-alert-banner')).toHaveLength(4);
-
-    // Non-security notification is ignored.
-    act(() => {
-      expect(emitSecurityAlertFromPushNotification({
-        eventId: 'evt-idle-1',
-        title: 'Task Done',
-        body: 'Finished',
-        notificationType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
-        ts: 1005,
+      expect(emitSecurityAlertFromNativePush({
+        id: 'apns-sys-id-999',
+        title: 'Remote Desktop Unlocked',
+        body: 'Office Mac was unlocked',
+        data: {
+          eventId: 'rd_unlock_2',
+          type: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED,
+          serverId: 'srv-1',
+        },
       })).toBe(false);
     });
-    expect(screen.getAllByTestId('security-alert-banner')).toHaveLength(4);
+    expect(screen.getAllByTestId('security-alert-banner')).toHaveLength(2);
 
-    // Dismiss removes only the dismissed alert.
+    // Denied OS Notification + device_bind & older-server eventType-only still surface; non-security produces neither banner nor OS Notification.
+    const notifCtor = vi.fn();
+    Object.defineProperty(globalThis, 'Notification', {
+      configurable: true,
+      value: Object.assign(notifCtor, { permission: 'denied' }),
+    });
+    act(() => {
+      hubMock.emit({
+        eventId: 'device_bind_1',
+        title: 'New Device Bound',
+        body: 'Host bound',
+        notificationType: PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
+        ts: 3000,
+      });
+      hubMock.emit({
+        eventId: 'legacy_bind_1',
+        title: 'Legacy Bind',
+        body: 'From older server',
+        eventType: PUSH_DATA_TYPE_DEVICE_BIND,
+        ts: 4000,
+      });
+      hubMock.emit({
+        eventId: 'idle_1',
+        title: 'Task Done',
+        body: 'Normal completion',
+        notificationType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        ts: 5000,
+      });
+    });
+    expect(screen.getAllByTestId('security-alert-banner')).toHaveLength(4);
+    expect(notifCtor).not.toHaveBeenCalled();
+
+    // Dismiss removes only the clicked banner.
     fireEvent.click(screen.getAllByTestId('security-alert-dismiss')[0]!);
     expect(screen.getAllByTestId('security-alert-banner')).toHaveLength(3);
+
+    // Unmount releases BOTH notification subscription AND GlobalTaskHub stream!
+    view.unmount();
+    expect(hubMock.unsubFn).toHaveBeenCalledTimes(1);
+    expect(hubMock.releaseFn).toHaveBeenCalledTimes(1);
+    expect(notificationListeners.size).toBe(0);
   });
 
-  it('handles native foreground push payloads and bounds deduplication cache at 500 entries', () => {
-    expect(emitSecurityAlertFromNativePush({
-      title: 'Foreground Unlock',
-      body: 'Screen unlocked',
-      data: { type: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED, serverId: 'srv-9', ts: '42' },
-    })).toBe(true);
-    expect(emitSecurityAlertFromNativePush({
-      title: 'Foreground Unlock',
-      body: 'Screen unlocked',
-      data: { type: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED, serverId: 'srv-9', ts: '42' },
-    })).toBe(false);
-    expect(emitSecurityAlertFromNativePush({
-      id: 'n-idle',
-      title: 'Done',
-      body: 'Normal push',
-      data: { notificationType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE, type: 'session.idle' },
-    })).toBe(false);
-
-    // Evicts oldest past 500 seen IDs so memory remains bounded.
+  it('bounds deduplication cache at 500 entries and ships securityAlert keys across all 7 locales', () => {
     for (let i = 0; i < 505; i += 1) {
       expect(emitSecurityAlert({
         eventId: `bounded-${i}`,
@@ -169,16 +205,11 @@ describe('SecurityAlertBanner & security-alert-events', () => {
       notificationType: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
       ts: 999,
     })).toBe(true);
-  });
 
-  it('keeps app.tsx GlobalTaskHub security subscription decoupled from OS notification permission and ships all 7 locales', () => {
-    const appSrc = readFileSync(resolve(process.cwd(), 'web/src/app.tsx'), 'utf8');
-    expect(appSrc).toContain('emitSecurityAlertFromPushNotification(event);');
-    expect(appSrc).toContain('<SecurityAlertBanner />');
-    expect(appSrc).not.toContain('const shouldListen = canReceiveDesktopNotifications();');
-
+    const webRoot = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
     for (const locale of LOCALES) {
-      const json = JSON.parse(readFileSync(resolve(process.cwd(), `web/src/i18n/locales/${locale}.json`), 'utf8')) as {
+      const localePath = join(webRoot, `src/i18n/locales/${locale}.json`);
+      const json = JSON.parse(readFileSync(localePath, 'utf8')) as {
         securityAlert?: Record<string, string>;
       };
       expect(json.securityAlert?.badge).toBeTruthy();
