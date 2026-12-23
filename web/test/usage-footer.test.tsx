@@ -270,10 +270,10 @@ describe('UsageFooter', () => {
     expect(status?.getAttribute('aria-label')).toContain('Agent idle');
   });
 
-  it('defaults the tools/thinking toggle on while undecided and first click turns it off', () => {
+  it('defaults the tools/thinking toggle off when unset with no bubble and first click turns it on', () => {
     toolPref.value = null;
 
-    const { container } = render(
+    const { container, unmount } = render(
       <UsageFooter
         usage={{
           inputTokens: 0,
@@ -285,14 +285,39 @@ describe('UsageFooter', () => {
       />,
     );
 
-    expect(container.querySelector('.shortcut-btn-tools-bubble')).toBeTruthy();
+    expect(container.querySelector('.shortcut-btn-tools-bubble')).toBeNull();
     const button = container.querySelector('.shortcut-btn-tools') as HTMLButtonElement | null;
     expect(button).toBeTruthy();
-    expect(button?.className).toContain('is-on');
+    expect(button?.className).not.toContain('is-on');
+    expect(button?.className).not.toContain('is-undecided');
+    expect(button?.getAttribute('aria-pressed')).toBe('false');
 
     fireEvent.click(button!);
 
+    expect(toolPref.save).toHaveBeenCalledWith(true);
+    unmount();
+
+    toolPref.save.mockClear();
+    toolPref.value = true;
+    const onView = render(
+      <UsageFooter
+        usage={{
+          inputTokens: 0,
+          cacheTokens: 0,
+          contextWindow: 1_000_000,
+          model: 'coder-model',
+        }}
+        sessionName="deck_test_brain"
+      />,
+    );
+    const onButton = onView.container.querySelector('.shortcut-btn-tools') as HTMLButtonElement | null;
+    expect(onButton?.className).toContain('is-on');
+    expect(onButton?.getAttribute('aria-pressed')).toBe('true');
+
+    fireEvent.click(onButton!);
+
     expect(toolPref.save).toHaveBeenCalledWith(false);
+    onView.unmount();
   });
 
   it('does not render the retired manual memory-summary sync button', () => {
@@ -935,7 +960,7 @@ describe('UsageFooter', () => {
     expect(idleView.container.querySelector('.session-live-status-text')).toBeNull();
   });
 
-  it('hides the pick-view prompt when show_tool_calls fails to load with 502 and shows it only when genuinely unset', () => {
+  it('keeps the tools toggle off with no pick-view prompt both on 502 load failure and when genuinely unset', () => {
     const sampleUsage = {
       inputTokens: 100,
       cacheTokens: 0,
@@ -943,7 +968,7 @@ describe('UsageFooter', () => {
       contextWindowSource: USAGE_CONTEXT_WINDOW_SOURCES.PRESET,
       model: 'claude-sonnet',
     };
-    // Transient 502/network error keeps loaded:false, value:null -> must NOT pop onboarding bubble.
+    // Transient 502/network error keeps loaded:false, value:null -> OFF, no bubble.
     toolPref.value = null;
     toolPref.loaded = false;
     toolPref.error = new Error('API 502');
@@ -956,9 +981,11 @@ describe('UsageFooter', () => {
       />,
     );
     expect(failedView.container.textContent).not.toContain('chat.tool_calls_choose_prompt');
+    expect(failedView.container.querySelector('.shortcut-btn-tools-bubble')).toBeNull();
+    expect(failedView.container.querySelector('.shortcut-btn-tools')?.getAttribute('aria-pressed')).toBe('false');
     failedView.unmount();
 
-    // Genuine 200 { value: null } sets loaded:true, value:null -> shows first-run prompt.
+    // Genuine 200 { value: null } sets loaded:true, value:null -> still OFF, no bubble/prompt.
     toolPref.value = null;
     toolPref.loaded = true;
     toolPref.error = null;
@@ -970,7 +997,11 @@ describe('UsageFooter', () => {
         agentType="claude-code"
       />,
     );
-    expect(unsetView.container.textContent).toContain('chat.tool_calls_choose_prompt');
+    expect(unsetView.container.textContent).not.toContain('chat.tool_calls_choose_prompt');
+    expect(unsetView.container.querySelector('.shortcut-btn-tools-bubble')).toBeNull();
+    expect(unsetView.container.querySelector('.shortcut-btn-tools')?.className).not.toContain('is-on');
+    expect(unsetView.container.querySelector('.shortcut-btn-tools')?.className).not.toContain('is-undecided');
+    expect(unsetView.container.querySelector('.shortcut-btn-tools')?.getAttribute('aria-pressed')).toBe('false');
     unsetView.unmount();
   });
 });

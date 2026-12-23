@@ -92,27 +92,22 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
   recordPerfRender('UsageFooter');
   const { t } = useTranslation();
 
-  // Wrench pill: tri-state toggle for "show developer details in chat timeline".
-  // Sourced from usePref → SharedResource, so this UsageFooter and ChatView
-  // share one GET / one listener / one cache entry per tab.
-  //   value === null  → undecided (first run; defaults ON, pill shows prompt)
+  // Wrench pill: binary toggle for "show developer details in chat timeline"
+  // (defaults OFF when unset). Sourced from usePref → SharedResource, so this
+  // UsageFooter and ChatView share one GET / one listener / one cache entry per tab.
+  //   value === null  → unset (defaults OFF, pill dim, no chooser prompt)
   //   value === true  → developer view (pill highlighted, details visible)
   //   value === false → simple chat (pill dim, details hidden)
   const showToolCallsPref = usePref<boolean>(PREF_KEY_SHOW_TOOL_CALLS, { parse: parseBooleanish });
   const showToolCallsValue = showToolCallsPref.value;
-  const showToolCallsLoaded = showToolCallsPref.loaded;
-  const showToolCallsActive = showToolCallsValue !== false;
-  const showToolCallsUndecided = showToolCallsLoaded && showToolCallsValue === null;
+  const showToolCallsActive = showToolCallsValue === true;
   const { enabled: nonDeveloperMode, toggle: toggleNonDeveloperMode } = useNonDeveloperMode();
   const handleShowToolCallsToggle = useCallback(() => {
-    // Tri-state click cycle:
-    //   undecided → false (Simple; default is already Developer)
-    //   true      → false (Simple)
-    //   false     → true (Developer)
-    // Once decided, the pill is a plain on/off toggle. The first click from
-    // an undecided state closes the developer details the user is already
-    // seeing by default.
-    const next = showToolCallsValue === false ? true : false;
+    // OFF-by-default click cycle:
+    //   null  → true  (Developer)
+    //   false → true  (Developer)
+    //   true  → false (Simple)
+    const next = showToolCallsValue === true ? false : true;
     void showToolCallsPref.save(next);
   }, [showToolCallsPref, showToolCallsValue]);
   // shell / script sessions are NOT agents — they're plain terminals. The
@@ -429,30 +424,13 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
           {!nonDeveloperMode && (
             <>
               <span class="shortcut-btn-tools-wrapper">
-                {/* Undecided-state bubble. Points the user at the wrench so the
-                 *  first-run choice surface is obvious even before they scroll
-                 *  the chat (where the larger chooser banner lives). The bubble
-                 *  unmounts automatically the moment `showToolCallsUndecided`
-                 *  flips false — picking either banner button or clicking the
-                 *  wrench saves the pref, which clears the undecided state. */}
-                {showToolCallsUndecided && (
-                  <span
-                    class="shortcut-btn-tools-bubble"
-                    role="status"
-                    aria-live="polite"
-                  >
-                    {t('chat.tool_calls_choose_prompt')}
-                  </span>
-                )}
                 <button
                   type="button"
-                  class={`shortcut-btn shortcut-btn-icon shortcut-btn-tools${showToolCallsActive ? ' is-on' : ''}${showToolCallsUndecided ? ' is-undecided' : ''}`}
+                  class={`shortcut-btn shortcut-btn-icon shortcut-btn-tools${showToolCallsActive ? ' is-on' : ''}`}
                   title={
                     showToolCallsActive
                       ? t('chat.tool_calls_toggle_hide')
-                      : showToolCallsUndecided
-                        ? t('chat.tool_calls_toggle_undecided')
-                        : t('chat.tool_calls_toggle_show')
+                      : t('chat.tool_calls_toggle_show')
                   }
                   aria-label={
                     showToolCallsActive
