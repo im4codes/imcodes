@@ -333,6 +333,31 @@ describe('SessionControls quick input integration', () => {
     expect(container.querySelector('[data-slash-command="/fast on"]')).toBeTruthy();
     expect(container.querySelector('[data-slash-command="/code-review"]')).toBeTruthy();
 
+    // Built-in commands show inline i18n descriptions and title tooltips without shrinking <code>;
+    // custom commands omit the description span.
+    for (const [cmd, expectedLeaf] of [
+      ['/stop', 'stop'],
+      ['/clear', 'clear'],
+      ['/handoff', 'handoff'],
+      ['/model', 'model'],
+    ] as const) {
+      const option = container.querySelector(`[data-slash-command="${cmd}"]`) as HTMLElement | null;
+      expect(option).toBeTruthy();
+      expect(option!.getAttribute('title')).toBe(expectedLeaf);
+      const code = option!.querySelector('code') as HTMLElement | null;
+      expect(code?.style.flexShrink).toBe('0');
+      const desc = option!.querySelector('.controls-slash-command-desc');
+      expect(desc?.textContent).toBe(expectedLeaf);
+    }
+    const customOption = container.querySelector('[data-slash-command="/code-review"]') as HTMLElement | null;
+    expect(customOption?.querySelector('.controls-slash-command-desc')).toBeNull();
+    expect(customOption?.getAttribute('title')).toBeNull();
+
+    // Selecting a built-in command inserts only the raw command text, never the description.
+    fireEvent.click(container.querySelector('[data-slash-command="/handoff"]')!);
+    expect(input.textContent).toBe('/handoff');
+    expect(container.querySelector('.controls-slash-picker')).toBeNull();
+
     input.textContent = '/co';
     fireEvent.input(input);
     expect(container.querySelector('[data-slash-command="/compact"]')).toBeTruthy();

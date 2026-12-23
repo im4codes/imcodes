@@ -8910,5 +8910,135 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         vi.useRealTimers();
       }
     });
+
+    it('renders RemoteDesktopMacSpaceSwitcher only for presented controllable macOS targets, elevates in mouse mode, and isolates events', async () => {
+      const prevReq = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, 'requestVideoFrameCallback');
+      const prevCancel = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, 'cancelVideoFrameCallback');
+      let presentedCallback: VideoFrameRequestCallback | undefined;
+      Object.defineProperties(HTMLVideoElement.prototype, {
+        requestVideoFrameCallback: {
+          configurable: true,
+          value: (cb: VideoFrameRequestCallback) => {
+            presentedCallback = cb;
+            return 91;
+          },
+        },
+        cancelVideoFrameCallback: { configurable: true, value: vi.fn() },
+      });
+      const getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+        .mockReturnValue({ drawImage: vi.fn(), clearRect: vi.fn() } as unknown as CanvasRenderingContext2D);
+      const track = Object.assign(new EventTarget(), {
+        muted: false,
+        readyState: 'live' as MediaStreamTrackState,
+      });
+      const stream = { getVideoTracks: () => [track] } as unknown as MediaStream;
+      const pushSnapshot = (patch: Partial<RemoteDesktopSnapshot> = {}) => {
+        act(() => clientHooks[clientHooks.length - 1]!.onSnapshot({
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+          inputEpoch: 1,
+          inputEnabled: true,
+          route: 'direct',
+          displays: [{
+            id: 'display-primary', label: 'Display 1', primary: true, available: true,
+            width: 1920, height: 1080, dpiScale: 2, rotation: 0,
+          }],
+          selectedDisplayId: 'display-primary',
+          layoutRevision: 1,
+          stream,
+          ...patch,
+        }));
+      };
+
+      try {
+        // Non-macOS targets (Linux, Windows/legacy) MUST NOT render the switcher even when presented & controlling
+        for (const caps of [[...LINUX_TARGET_CAPABILITIES], [REMOTE_DESKTOP_CAPABILITY]]) {
+          clientHooks.length = 0;
+          const otherRendered = await renderPanel(undefined, caps);
+          pushSnapshot();
+          act(() => presentedCallback?.(100, {} as VideoFrameCallbackMetadata));
+          expect(otherRendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeNull();
+          otherRendered.unmount();
+        }
+
+        // macOS target: hidden before stream presentation
+        clientHooks.length = 0;
+        const macRendered = await renderPanel(undefined, [...MAC_TARGET_CAPABILITIES]);
+        pushSnapshot({ stream: null });
+        expect(macRendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeNull();
+
+        // Presented + controlling macOS target shows switcher cleanly
+        pushSnapshot();
+        act(() => presentedCallback?.(200, {} as VideoFrameCallbackMetadata));
+        const switcher = macRendered.getByTestId('remote-desktop-macos-space-switcher');
+        expect(switcher.classList.contains('is-elevated')).toBe(false);
+
+        tapChords.mockClear();
+        pointerMove.mockClear();
+        pointerButton.mockClear();
+        releasePointerButtons.mockClear();
+        wheel.mockClear();
+        key.mockClear();
+
+        const prevBtn = switcher.querySelector('[data-space-direction="prev"]') as HTMLButtonElement;
+        const nextBtn = switcher.querySelector('[data-space-direction="next"]') as HTMLButtonElement;
+        mousePointer(prevBtn, 'pointerdown', { pointerId: 11, clientX: 200, clientY: 280 });
+        mousePointer(prevBtn, 'pointermove', { pointerId: 11, clientX: 200, clientY: 280 });
+        mousePointer(prevBtn, 'pointerup', { pointerId: 11, clientX: 200, clientY: 280 });
+        mousePointer(prevBtn, 'lostpointercapture', { pointerId: 11, clientX: 200, clientY: 280 });
+        mousePointer(switcher, 'lostpointercapture', { pointerId: 12, clientX: 200, clientY: 280 });
+        prevBtn.dispatchEvent(new Event('touchend', { bubbles: true }));
+        fireEvent.wheel(prevBtn);
+        fireEvent.keyDown(prevBtn, { key: 'Enter', code: 'Enter' });
+        fireEvent.click(switcher);
+        expect(tapChords).not.toHaveBeenCalled();
+        fireEvent.click(prevBtn);
+        expect(tapChords).toHaveBeenCalledTimes(1);
+        expect(tapChords).toHaveBeenLastCalledWith([[
+          { code: 'ControlLeft', key: 'Control' },
+          { code: 'ArrowLeft', key: 'ArrowLeft' },
+        ]]);
+
+        fireEvent.click(nextBtn);
+        expect(tapChords).toHaveBeenLastCalledWith([[
+          { code: 'ControlLeft', key: 'Control' },
+          { code: 'ArrowRight', key: 'ArrowRight' },
+        ]]);
+        expect(pointerMove).not.toHaveBeenCalled();
+        expect(pointerButton).not.toHaveBeenCalled();
+        expect(releasePointerButtons).not.toHaveBeenCalled();
+        expect(wheel).not.toHaveBeenCalled();
+        expect(key).not.toHaveBeenCalled();
+
+        // Virtual mouse mode elevates switcher above RemoteDesktopVirtualMouseBar
+        fireEvent.click(macRendered.getByRole('button', { name: 'remote_desktop.mouse_mode' }));
+        expect(macRendered.getByTestId('remote-desktop-macos-space-switcher').classList.contains('is-elevated')).toBe(true);
+
+        // Mobile software keyboard hides switcher while open
+        fireEvent.click(macRendered.getByRole('button', { name: 'remote_desktop.mobile_keyboard' }));
+        expect(macRendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeNull();
+        fireEvent.click(macRendered.getByRole('button', { name: 'remote_desktop.close_mobile_keyboard' }));
+        expect(macRendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeTruthy();
+
+        // View-only (inputEnabled: false) hides switcher
+        pushSnapshot({ mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW, inputEnabled: false });
+        expect(macRendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeNull();
+
+        // Restoring control shows it again; media recovery hides it
+        pushSnapshot({ mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL, inputEnabled: true });
+        expect(macRendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeTruthy();
+        track.muted = true;
+        act(() => track.dispatchEvent(new Event('mute')));
+        expect(macRendered.queryByTestId('remote-desktop-macos-space-switcher')).toBeNull();
+
+        macRendered.unmount();
+      } finally {
+        getContext.mockRestore();
+        if (prevReq) Object.defineProperty(HTMLVideoElement.prototype, 'requestVideoFrameCallback', prevReq);
+        else delete (HTMLVideoElement.prototype as unknown as Record<string, unknown>).requestVideoFrameCallback;
+        if (prevCancel) Object.defineProperty(HTMLVideoElement.prototype, 'cancelVideoFrameCallback', prevCancel);
+        else delete (HTMLVideoElement.prototype as unknown as Record<string, unknown>).cancelVideoFrameCallback;
+      }
+    });
   });
 });

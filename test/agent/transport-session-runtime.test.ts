@@ -2330,4 +2330,331 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
       await runtime.kill();
     }
   });
+
+  it('recognizes wrapped call_mcp_tool(ask_user) in _openTools, cancels after tool row closed, waits for cancelAndWait on non-blocking providers, and rejects stale ids', async () => {
+    const baseProvider = makeProvider();
+    let emitTool!: (sid: string, tool: any) => void;
+    let emitComplete!: (sid: string, msg: any) => void;
+    let resolveStop!: () => void;
+    let stopResolved = false;
+    const cancelAndWait = vi.fn(async () => {
+      await new Promise<void>((resolve) => {
+        resolveStop = () => {
+          stopResolved = true;
+          resolve();
+        };
+      });
+    });
+    const sendCalls: Array<{ text: string; stopResolvedAtSend: boolean }> = [];
+    const provider: TransportProvider = {
+      ...baseProvider,
+      id: 'agy-sdk',
+      onToolCall: vi.fn((cb) => { emitTool = cb; return () => {}; }),
+      onComplete: vi.fn((cb) => { emitComplete = cb; return () => {}; }),
+      send: vi.fn(async (_sid: string, text: string) => {
+        sendCalls.push({ text: typeof text === 'string' ? text : JSON.stringify(text), stopResolvedAtSend: stopResolved });
+      }),
+      cancel: vi.fn(async () => {}),
+      cancelAndWait,
+    };
+
+    const runtime = new TransportSessionRuntime(provider, 'deck_agy_wrapped_ask');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_agy_wrapped_ask',
+        sessionName: 'deck_agy_wrapped_ask',
+        cwd: '/tmp/deck_agy_wrapped_ask',
+      });
+      const providerSid = runtime.providerSessionId!;
+
+      // Turn 1 starts and surfaces a wrapped call_mcp_tool(ask_user) tool call.
+      expect(runtime.send('start turn 1', 'cmd-t1')).toBe('sent');
+      await waitForProviderSend(provider);
+      emitTool(providerSid, {
+        id: 'tu-wrapped-1',
+        name: 'call_mcp_tool',
+        status: 'running',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: [{ question: 'Proceed?' }] },
+        },
+      });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      // Even after the wrapped ask tool row transitions to complete, the active turn is still stuck running.
+      emitTool(providerSid, {
+        id: 'tu-wrapped-1',
+        name: 'call_mcp_tool',
+        status: 'complete',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: [{ question: 'Proceed?' }] },
+        },
+      });
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+
+      // User queues a follow-up message while turn 1 is still stuck.
+      expect(runtime.send('queued after cancel', 'cmd-t2')).toBe('queued');
+      expect(provider.send).toHaveBeenCalledTimes(1);
+
+      // A stale question id from an earlier turn must still be rejected.
+      expect(await runtime.cancelPendingAskQuestion({ toolUseId: 'tu-stale-0' })).toBe(ASK_CANCEL_OUTCOMES.MISMATCH);
+      expect(cancelAndWait).not.toHaveBeenCalled();
+
+      // Matching ask.cancel must cancel the active turn AND wait for cancelAndWait BEFORE draining cmd-t2!
+      const cancelPromise = runtime.cancelPendingAskQuestion({ toolUseId: 'tu-wrapped-1' });
+      await vi.waitFor(() => expect(cancelAndWait).toHaveBeenCalledTimes(1));
+      expect(sendCalls).toHaveLength(1);
+
+      resolveStop();
+      expect(await cancelPromise).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
+      await vi.waitFor(() => expect(sendCalls).toHaveLength(2));
+      expect(sendCalls[1]!.text).toContain('queued after cancel');
+      expect(sendCalls[1]!.stopResolvedAtSend).toBe(true);
+
+      emitComplete(providerSid, { id: 'm2', role: 'assistant', content: 'done', timestamp: Date.now() });
+    } finally {
+      resolveStop?.();
+      await runtime.kill();
+    }
+  });
+
+  it.each(['running', 'complete'] as const)(
+    'prevents stale q1 duplicate %s or failed empty q2 error from cancelling turn 2, while enforcing same-turn q2 supersession',
+    async (replayStatus) => {
+      const baseProvider = makeProvider();
+      let emitTool!: (sid: string, tool: any) => void;
+      let emitComplete!: (sid: string, msg: any) => void;
+      const cancelAndWait = vi.fn(async () => {});
+      const provider: TransportProvider = {
+        ...baseProvider,
+        id: 'agy-sdk',
+        onToolCall: vi.fn((cb) => { emitTool = cb; return () => {}; }),
+        onComplete: vi.fn((cb) => { emitComplete = cb; return () => {}; }),
+        send: vi.fn(async () => {}),
+        cancel: vi.fn(async () => {}),
+        cancelAndWait,
+      };
+
+      const runtime = new TransportSessionRuntime(provider, `deck_stale_q1_two_turns_${replayStatus}`);
+      try {
+        await runtime.initialize({
+          sessionKey: `deck_stale_q1_two_turns_${replayStatus}`,
+          sessionName: `deck_stale_q1_two_turns_${replayStatus}`,
+          cwd: `/tmp/deck_stale_q1_two_turns_${replayStatus}`,
+        });
+        const providerSid = runtime.providerSessionId!;
+
+        // Turn 1 surfaces q1/e1 (running -> complete) and finishes cleanly.
+        expect(runtime.isIdleForAskCancel()).toBe(true);
+        expect(runtime.send('turn 1', 'cmd-t1')).toBe('sent');
+        expect(runtime.isIdleForAskCancel()).toBe(false);
+        await waitForProviderSend(provider);
+        emitTool(providerSid, {
+          id: 'q1',
+          name: 'AskUserQuestion',
+          status: 'running',
+          input: { questions: [{ question: 'First?' }] },
+        });
+        expect(runtime.isIdleForAskCancel()).toBe(false);
+        emitTool(providerSid, {
+          id: 'q1',
+          name: 'AskUserQuestion',
+          status: 'complete',
+          input: { questions: [{ question: 'First?' }] },
+        });
+        emitComplete(providerSid, { id: 'm1', role: 'assistant', content: 'done 1', timestamp: Date.now() });
+        expect(runtime.isIdleForAskCancel()).toBe(true);
+
+        // Turn 2 starts (no question surfaced in Turn 2).
+        expect(runtime.send('turn 2', 'cmd-t2')).toBe('sent');
+        await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(2));
+        const staleLatest = { key: 'q1', toolUseId: 'q1', eventId: 'e1' };
+
+        // (a) Late duplicate q1 running/complete arriving in Turn 2 must NOT create a ghost open row or cancel Turn 2.
+        emitTool(providerSid, {
+          id: 'q1',
+          name: 'AskUserQuestion',
+          status: replayStatus,
+          input: { questions: [{ question: 'First?' }] },
+        });
+        expect(runtime.hasPendingAskQuestion()).toBe(false);
+        expect((runtime as any)._openTools.has('q1')).toBe(false);
+        expect(await runtime.cancelPendingAskQuestion({
+          toolUseId: 'q1',
+          eventId: 'e1',
+          latestQuestion: staleLatest,
+        })).toBe(ASK_CANCEL_OUTCOMES.NO_PENDING);
+        expect(cancelAndWait).not.toHaveBeenCalled();
+
+        // (b) Failed/empty q2 error in Turn 2 (even after empty running) must NOT authorize cancelling Turn 2 with stale q1 latest.
+        emitTool(providerSid, {
+          id: 'q2-err',
+          name: 'AskUserQuestion',
+          status: 'running',
+          input: {},
+        });
+        emitTool(providerSid, {
+          id: 'q2-err',
+          name: 'AskUserQuestion',
+          status: 'error',
+          input: {},
+        });
+        expect(await runtime.cancelPendingAskQuestion({
+          toolUseId: 'q1',
+          eventId: 'e1',
+          latestQuestion: staleLatest,
+        })).toBe(ASK_CANCEL_OUTCOMES.NO_PENDING);
+        expect(cancelAndWait).not.toHaveBeenCalled();
+
+        // (c) Same-turn new questions q2 -> q3 supersede each other: cancelling q2 fails MISMATCH, cancelling q3 succeeds.
+        emitTool(providerSid, {
+          id: 'q2',
+          name: 'AskUserQuestion',
+          status: 'complete',
+          input: { questions: [{ question: 'Second?' }] },
+        });
+        emitTool(providerSid, {
+          id: 'q3',
+          name: 'AskUserQuestion',
+          status: 'complete',
+          input: { questions: [{ question: 'Third?' }] },
+        });
+        const latestQ3 = { key: 'q3', toolUseId: 'q3', eventId: 'e3' };
+        expect(await runtime.cancelPendingAskQuestion({
+          toolUseId: 'q2',
+          eventId: 'e2',
+          latestQuestion: latestQ3,
+        })).toBe(ASK_CANCEL_OUTCOMES.MISMATCH);
+        expect(cancelAndWait).not.toHaveBeenCalled();
+
+        expect(await runtime.cancelPendingAskQuestion({
+          toolUseId: 'q3',
+          eventId: 'e3',
+          latestQuestion: latestQ3,
+        })).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
+        expect(cancelAndWait).toHaveBeenCalledTimes(1);
+      } finally {
+        await runtime.kill();
+      }
+    },
+  );
+
+  it('keeps surfaced ACP ask_question cancellable after generic tool error (aborted) and drains pre-queued message, while still rejecting empty errors', async () => {
+    const baseProvider = makeProvider();
+    let emitTool!: (sid: string, tool: any) => void;
+    let emitComplete!: (sid: string, msg: any) => void;
+    let resolveCancel!: () => void;
+    const sentTexts: string[] = [];
+    const cancelAndWait = vi.fn(async () => {
+      await new Promise<void>((resolve) => {
+        resolveCancel = resolve;
+      });
+    });
+    const provider: TransportProvider = {
+      ...baseProvider,
+      id: 'agy-sdk',
+      onToolCall: vi.fn((cb) => { emitTool = cb; return () => {}; }),
+      onComplete: vi.fn((cb) => { emitComplete = cb; return () => {}; }),
+      send: vi.fn(async (_sid: string, payload: unknown) => {
+        const text = typeof payload === 'string'
+          ? payload
+          : typeof (payload as { userMessage?: unknown })?.userMessage === 'string'
+            ? (payload as { userMessage: string }).userMessage
+            : String(payload);
+        sentTexts.push(text);
+      }),
+      cancel: vi.fn(async () => {}),
+      cancelAndWait,
+    };
+
+    const runtime = new TransportSessionRuntime(provider, 'deck_acp_gen_err_cancel');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_acp_gen_err_cancel',
+        sessionName: 'deck_acp_gen_err_cancel',
+        cwd: '/tmp/deck_acp_gen_err_cancel',
+      });
+      const providerSid = runtime.providerSessionId!;
+
+      // Turn 1: Run ask_question surfaced while running, then generic tool error (aborted) closes row
+      // (matching transport-relay promoting the card to nonBlocking=true on the same eventId).
+      expect(runtime.send('turn 1', 'cmd-t1')).toBe('sent');
+      await waitForProviderSend(provider);
+      emitTool(providerSid, {
+        id: 'acp-gen-err',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Generic error?', options: ['Retry'] },
+      });
+      // Streaming running update for the same open tool in this turn stays allowed.
+      emitTool(providerSid, {
+        id: 'acp-gen-err',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Generic error?', options: ['Retry', 'Abort'] },
+      });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      emitTool(providerSid, {
+        id: 'acp-gen-err',
+        name: 'tool',
+        status: 'error',
+        output: 'aborted',
+      });
+      // Duplicate error frame must NOT drop the surfaced question's cancellation binding.
+      emitTool(providerSid, {
+        id: 'acp-gen-err',
+        name: 'tool',
+        status: 'error',
+        output: 'aborted',
+      });
+      expect((runtime as any)._openTools.has('acp-gen-err')).toBe(false);
+
+      // Pre-queue the next user message while the turn is still running.
+      expect(runtime.send('queued after aborted tool row', 'cmd-q1')).toBe('queued');
+      expect(sentTexts).toEqual(['turn 1']);
+
+      const cancelPromise = runtime.cancelPendingAskQuestion({
+        toolUseId: 'acp-gen-err',
+        eventId: 'evt-gen-err',
+        latestQuestion: { key: 'acp-gen-err', toolUseId: 'acp-gen-err', eventId: 'evt-gen-err' },
+      });
+      await vi.waitFor(() => expect(cancelAndWait).toHaveBeenCalledTimes(1));
+      // Must NOT dispatch queued message before physical stop confirmation.
+      expect(sentTexts).toEqual(['turn 1']);
+      resolveCancel();
+      expect(await cancelPromise).toBe(ASK_CANCEL_OUTCOMES.CANCELLED);
+
+      await vi.waitFor(() => expect(sentTexts).toEqual(['turn 1', 'queued after aborted tool row']));
+      emitComplete(providerSid, { id: 'm2', role: 'assistant', content: 'done 2', timestamp: Date.now() });
+
+      // Turn 2: stale acp-gen-err running/error replay must NOT resurrect cancellation for Turn 2.
+      expect(runtime.send('turn 2', 'cmd-t2')).toBe('sent');
+      await vi.waitFor(() => expect(sentTexts).toHaveLength(3));
+      emitTool(providerSid, {
+        id: 'acp-gen-err',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Generic error?', options: ['Retry'] },
+      });
+      emitTool(providerSid, {
+        id: 'empty-err',
+        name: 'AskUserQuestion',
+        status: 'error',
+        input: {},
+      });
+      expect((runtime as any)._openTools.has('acp-gen-err')).toBe(false);
+      expect(await runtime.cancelPendingAskQuestion({
+        toolUseId: 'acp-gen-err',
+        eventId: 'evt-gen-err',
+        latestQuestion: { key: 'acp-gen-err', toolUseId: 'acp-gen-err', eventId: 'evt-gen-err' },
+      })).toBe(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      expect(cancelAndWait).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.kill();
+    }
+  });
 });

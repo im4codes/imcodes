@@ -43,7 +43,7 @@ function getApiBaseUrlSafe(): string {
 export const REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS = 3_000;
 export const REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS = 2_000;
 export const REMOTE_VOICE_OFFLINE_COOLDOWN_MS = 20_000;
-export const REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS = 400;
+export const REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS = 1_500;
 export const REMOTE_VOICE_CLIENT_BUSY_RETRIES = 2;
 export const REMOTE_VOICE_CLIENT_BUSY_RETRY_DELAY_MS = 250;
 export const REMOTE_VOICE_CLIENT_STOP_DRAIN_MS = 5_000;
@@ -52,7 +52,7 @@ export const REMOTE_VOICE_CLIENT_PING_INTERVAL_MS = 4_000;
 export const REMOTE_VOICE_CLIENT_PONG_TIMEOUT_MS = 10_000;
 export const REMOTE_VOICE_CLIENT_SEND_STALL_TIMEOUT_MS = 5_000;
 export const REMOTE_VOICE_CLIENT_MAX_BUFFERED_BYTES = 256 * 1024;
-export const REMOTE_VOICE_FRESHNESS_TIMEOUT_MS = 800;
+export const REMOTE_VOICE_FRESHNESS_TIMEOUT_MS = 2_000;
 export const REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS = 10_000;
 export const REMOTE_VOICE_NATIVE_CAPTURE_STOP_TIMEOUT_MS = 3_000;
 export const NATIVE_RAW_PCM_START_TIMEOUT_ERROR = 'native_raw_pcm_start_timeout';
@@ -70,7 +70,7 @@ class NativeRawPcmTimeoutError extends Error {
 export function isNativeRawPcmTimeoutError(err: unknown): boolean {
   return err instanceof NativeRawPcmTimeoutError;
 }
-const REMOTE_VOICE_CACHE_FRESH_MS = 5_000;
+const REMOTE_VOICE_CACHE_FRESH_MS = 15_000;
 const PCM_TARGET_CHUNK_SAMPLES = 1_600; // 100ms @ 16kHz = 3200 bytes
 const MAX_PRE_READY_PCM_SAMPLES = REMOTE_VOICE_SAMPLE_RATE * 15; // 15s cap (~480KB)
 const MAX_FALLBACK_PCM_SAMPLES = REMOTE_VOICE_SAMPLE_RATE * 30; // 30s cap = 480k samples (~960KB)
@@ -831,8 +831,9 @@ export type RemoteVoiceRouteDecision =
 /**
  * Inspect whether voice recognition should route to a configured primary shared provider.
  * When `primaryDeviceId === null`, returns synchronously with zero network calls.
- * When `primaryDeviceId` is set, refreshes stale/offline state with a bounded <=800ms
- * timeout so a primary PC coming back online automatically switches back on the next utterance.
+ * When `primaryDeviceId` is set, refreshes stale/offline state with bounded timeouts
+ * (`REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS` / `REMOTE_VOICE_FRESHNESS_TIMEOUT_MS`)
+ * so a primary PC coming back online automatically switches back on the next utterance.
  */
 export async function resolveRemoteVoiceRoute(
   options: { timeoutMs?: number; signal?: AbortSignal } = {},

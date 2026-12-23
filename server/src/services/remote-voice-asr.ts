@@ -1,10 +1,13 @@
 import {
   REMOTE_VOICE_ENV_ASR_DEVICE_ID,
+  REMOTE_VOICE_HTTP_ASR_MAX_RESPONSE_BYTES,
   REMOTE_VOICE_MAX_SERVER_ASR_SERVICES,
   REMOTE_VOICE_SAMPLE_RATE,
   REMOTE_VOICE_SERVER_ASR_SERVICES_SETTING_KEY,
+  formatVoiceHotwordsContext,
   isValidRemoteVoiceId,
   maskRemoteVoiceApiKey,
+  resolveOpenAiTranscriptionEndpoint,
   sanitizeRemoteVoiceAsrText,
   validateRemoteVoiceAsrBaseUrl,
   type RemoteVoiceServerAsrServicePublic,
@@ -238,10 +241,24 @@ export function toPublicServerAsrService(
   };
 }
 
+async function cancelResponseBody(res: Response): Promise<void> {
+  const body = res.body;
+  if (!body || body.locked) return;
+  try {
+    await body.cancel();
+  } catch {
+    // Ignore cancel errors on already-closed or errored streams.
+  }
+}
+
 /**
  * Read a fetch response body as UTF-8 text bounded to `maxBytes` bytes.
  */
-export async function readAsrResponseTextBounded(res: Response, maxBytes: number): Promise<string> {
+export async function readAsrResponseTextBounded(
+  res: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
   if (!res.body) {
     const text = await res.text();
     if (Buffer.byteLength(text, 'utf8') > maxBytes) {
@@ -253,24 +270,188 @@ export async function readAsrResponseTextBounded(res: Response, maxBytes: number
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
+  let cancelPromise: Promise<void> | null = null;
+  const cancelReader = (): Promise<void> => {
+    if (!cancelPromise) {
+      cancelPromise = (async () => {
         try {
           await reader.cancel();
         } catch {
           // Ignore cancel error.
         }
+      })();
+    }
+    return cancelPromise;
+  };
+  const onAbort = (): void => {
+    void cancelReader();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await cancelReader();
+      reader.releaseLock();
+      throw new Error('aborted');
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (signal?.aborted || cancelPromise) {
+        await cancelReader();
+        throw new Error('aborted');
+      }
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await cancelReader();
         throw new Error('response_too_large');
       }
       chunks.push(value);
     }
+    if (cancelPromise || signal?.aborted) {
+      await cancelReader();
+      throw new Error('aborted');
+    }
+  } catch (err) {
+    await cancelReader();
+    throw err;
   } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
     reader.releaseLock();
   }
   return Buffer.concat(chunks, total).toString('utf8');
+}
+
+export type HttpAsrRequestResult =
+  | { ok: true; text: string }
+  | {
+    ok: false;
+    reason: 'aborted' | 'timeout' | 'invalid_endpoint' | 'http_error' | 'invalid_response' | 'network_error';
+  };
+
+/**
+ * Execute a single OpenAI-compatible `/v1/audio/transcriptions` request for mono PCM16 audio
+ * with bounded response reading, timeout handling, and leak-free AbortSignal cascading.
+ */
+export async function requestHttpAsrTranscription(params: {
+  fetchFn: typeof fetch;
+  service: RuntimeServerAsrService;
+  pcmBuffer: Buffer;
+  sampleRate: number;
+  locale?: string;
+  hotwords?: string[];
+  timeoutMs: number;
+  signals?: readonly (AbortSignal | undefined)[];
+}): Promise<HttpAsrRequestResult> {
+  const activeSignals = (params.signals ?? []).filter((s): s is AbortSignal => Boolean(s));
+  if (activeSignals.some((s) => s.aborted)) {
+    return { ok: false, reason: 'aborted' };
+  }
+
+  let endpoint: string;
+  try {
+    endpoint = resolveOpenAiTranscriptionEndpoint(params.service.baseUrl);
+  } catch {
+    return { ok: false, reason: 'invalid_endpoint' };
+  }
+
+  const wavBuffer = encodePcm16MonoToWav(params.pcmBuffer, params.sampleRate);
+  const formData = new FormData();
+  formData.append('file', new Blob([new Uint8Array(wavBuffer)], { type: 'audio/wav' }), 'audio.wav');
+  formData.append('model', params.service.model);
+  formData.append('response_format', 'json');
+  const lang = normalizeAsrLanguage(params.locale);
+  if (lang) {
+    formData.append('language', lang);
+  }
+  if (params.hotwords && params.hotwords.length > 0) {
+    const prompt = formatVoiceHotwordsContext(params.hotwords);
+    if (prompt) {
+      formData.append('prompt', prompt);
+    }
+  }
+
+  const combined = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = (): void => {
+    combined.abort();
+  };
+  for (const sig of activeSignals) {
+    sig.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    combined.abort();
+  }, params.timeoutMs);
+  if (typeof (timeoutHandle as { unref?: () => void }).unref === 'function') {
+    (timeoutHandle as { unref: () => void }).unref();
+  }
+
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (params.service.apiKey) {
+      headers.Authorization = `Bearer ${params.service.apiKey}`;
+    }
+    const res = await params.fetchFn(endpoint, {
+      method: 'POST',
+      headers,
+      body: formData,
+      redirect: 'error',
+      signal: combined.signal,
+    });
+
+    if (combined.signal.aborted) {
+      await cancelResponseBody(res);
+      return { ok: false, reason: timedOut && !activeSignals.some((s) => s.aborted) ? 'timeout' : 'aborted' };
+    }
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return { ok: false, reason: 'http_error' };
+    }
+
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    const rawText = await readAsrResponseTextBounded(res, REMOTE_VOICE_HTTP_ASR_MAX_RESPONSE_BYTES, combined.signal);
+    if (combined.signal.aborted) {
+      return { ok: false, reason: timedOut && !activeSignals.some((s) => s.aborted) ? 'timeout' : 'aborted' };
+    }
+
+    let transcript: string | null = null;
+    if (contentType.includes('text/plain')) {
+      transcript = rawText.trim();
+    } else {
+      try {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const textVal = (parsed as Record<string, unknown>).text;
+          if (typeof textVal === 'string') {
+            transcript = textVal.trim();
+          }
+        }
+      } catch {
+        transcript = null;
+      }
+    }
+
+    if (transcript === null) {
+      return { ok: false, reason: 'invalid_response' };
+    }
+    return { ok: true, text: transcript };
+  } catch {
+    if (activeSignals.some((s) => s.aborted)) {
+      return { ok: false, reason: 'aborted' };
+    }
+    if (timedOut) {
+      return { ok: false, reason: 'timeout' };
+    }
+    return { ok: false, reason: 'network_error' };
+  } finally {
+    clearTimeout(timeoutHandle);
+    for (const sig of activeSignals) {
+      sig.removeEventListener('abort', onExternalAbort);
+    }
+  }
 }

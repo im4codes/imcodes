@@ -10767,7 +10767,9 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
             <span class={`ask-question-compact-badge${effectiveAnsweredText ? '' : ' is-unanswered'}`}>
               {effectiveAnsweredText
                 ? t('askQuestion.answered', { defaultValue: 'Answered' })
-                : t('askQuestion.timelineFallback', { defaultValue: 'Question asked' })}
+                : isUnansweredDismissal
+                  ? t('askQuestion.cancelled', { defaultValue: 'Cancelled' })
+                  : t('askQuestion.timelineFallback', { defaultValue: 'Question asked' })}
             </span>
             {displayQuestions.length === 1 && displayQuestions[0]?.header && (
               <span class="ask-header ask-question-compact-header">{displayQuestions[0].header}</span>

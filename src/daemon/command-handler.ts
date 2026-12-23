@@ -232,6 +232,7 @@ import {
   type AskCancelOutcome,
 } from '../../shared/ask-answer.js';
 import { isCodexAsyncQuestionId } from '../../shared/codex-user-input.js';
+import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import {
   extractAskQuestionsFromToolCallPayload,
   extractToolResultIdentity,
@@ -245,6 +246,7 @@ import {
   AskAnswerLedger,
   computeAskAnswerFingerprint,
   type AskAnswerOutcome,
+  type LatestQuestionBinding,
 } from './ask-answer-ledger.js';
 import {
   AGENT_DELEGATION_ERROR_CODES,
@@ -824,11 +826,16 @@ const TIMELINE_HISTORY_TRANSIENT_REASONS = new Set<string>([
   TIMELINE_HISTORY_ERROR_REASONS.QUEUE_FULL,
 ]);
 const RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS: readonly number[] = [200, 400];
+
 const askAnswerLedger = new AskAnswerLedger();
 if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string; sessionId?: string; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
   timelineEmitter.on((event) => {
     if (typeof event.sessionId !== 'string' || typeof event.type !== 'string') return;
-    if (event.type === 'ask.question') {
+    if (event.type === 'user.message') {
+      // Any new user message supersedes any previously interruptible process prompt
+      // so stale cards can never inject Escape into a newer turn.
+      askAnswerLedger.clearProcessInterruptibleQuestion(event.sessionId);
+    } else if (event.type === 'ask.question') {
       const tid = typeof event.payload?.toolUseId === 'string' && event.payload.toolUseId.trim()
         ? event.payload.toolUseId.trim()
         : undefined;
@@ -845,14 +852,35 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string
           ledgerId,
           normalizeAskQuestionsPayload(event.payload.questions).map(q => q.question).join('\n'),
           'ask_question',
+          { toolUseId: tid, eventId: eid },
         );
-      } else if (ledgerId) askAnswerLedger.recordQuestion(event.sessionId, ledgerId, { toolUseId: tid, eventId: eid });
+      } else if (ledgerId) {
+        askAnswerLedger.recordQuestion(event.sessionId, ledgerId, { toolUseId: tid, eventId: eid });
+        if (event.payload?.[TIMELINE_SUPPRESS_PUSH_FIELD] !== true && event.payload?.mcpAskUser !== true && !getTransportRuntime(event.sessionId)) {
+          const procRecord = getSession(event.sessionId);
+          if (
+            procRecord
+            && procRecord.runtimeType !== 'transport'
+            && !(typeof procRecord.agentType === 'string' && isTransportAgent(procRecord.agentType))
+          ) {
+            askAnswerLedger.recordProcessInterruptibleQuestion(
+              event.sessionId,
+              ledgerId,
+              { toolUseId: tid, eventId: eid },
+              processSessionAuthorityToken(procRecord),
+            );
+          }
+        }
+      }
     } else if (isAsyncFallbackMcpAskToolCallEvent({ type: event.type, payload: event.payload })) {
       const tid = resolveAskQuestionEventToolUseId({ eventId: event.eventId, type: event.type, payload: event.payload });
+      const eid = typeof event.eventId === 'string' && event.eventId.trim()
+        ? event.eventId.trim()
+        : undefined;
       if (tid) {
         askAnswerLedger.markMcpAskQuestion(event.sessionId, tid);
         const prompt = extractAskQuestionsFromToolCallPayload(event.payload).map(q => q.question).join('\n');
-        askAnswerLedger.recordAsyncQuestion(event.sessionId, tid, prompt, 'tool_call');
+        askAnswerLedger.recordAsyncQuestion(event.sessionId, tid, prompt, 'tool_call', { toolUseId: tid, eventId: eid });
       }
     } else if (event.type === 'tool.result') {
       const tid = extractToolResultIdentity(event.payload);
@@ -10906,15 +10934,15 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     }
 
     if (ledgerQuestionId) {
+      if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
+        fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+        return;
+      }
       if (!toolUseId || !isCodexAsyncQuestionId(toolUseId)) {
         const record = getSession(sessionName);
         const isTransportSession = record?.runtimeType === 'transport'
           || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
         let asyncPrompt = askAnswerLedger.getAsyncQuestion(sessionName, ledgerQuestionId);
-        if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
-          fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
-          return;
-        }
         if (
           asyncPrompt === undefined
           && (askAnswerLedger.isFailedFallbackToolResult(sessionName, ledgerQuestionId)
@@ -10926,6 +10954,10 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
         const hasLiveQuestion = askAnswerLedger.hasQuestion(sessionName, ledgerQuestionId);
         if (asyncPrompt === undefined && !hasLiveQuestion && isTransportSession) {
           const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId ?? '', RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS, eventId);
+          if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
+            fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+            return;
+          }
           if (recovered.status === 'answered' || recovered.status === 'failed') {
             fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
             return;
@@ -10942,8 +10974,21 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
           }
         }
       }
+      if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
+        fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+        return;
+      }
       if (commandId) {
-        const claimStatus = askAnswerLedger.claimQuestionStatus(sessionName, ledgerQuestionId, commandId);
+        const claimStatus = askAnswerLedger.claimQuestionStatus(
+          sessionName,
+          ledgerQuestionId,
+          commandId,
+          { toolUseId, eventId },
+        );
+        if (claimStatus === 'cancelled') {
+          fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+          return;
+        }
         if (claimStatus === 'in_flight') {
           fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED, {
             extras: { [ASK_ANSWER_IN_PROGRESS_FIELD]: true },
@@ -10995,6 +11040,28 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   }
 }
 
+function processSessionAuthorityToken(record: SessionRecord): string | undefined {
+  const parts = [record.sessionInstanceId, record.runtimeEpoch, record.paneId]
+    .map((v) => (typeof v === 'string' && v.trim() ? v.trim() : ''));
+  return parts.some(Boolean) ? parts.join('\0') : undefined;
+}
+
+function matchesLatestQuestionBinding(
+  latest: LatestQuestionBinding | undefined,
+  toolUseId?: string,
+  eventId?: string,
+): 'match' | 'mismatch' | 'missing' {
+  if (!toolUseId && !eventId) return 'mismatch';
+  if (!latest) return 'missing';
+  if (toolUseId && latest.toolUseId && toolUseId !== latest.toolUseId) return 'mismatch';
+  if (eventId && latest.eventId && eventId !== latest.eventId) return 'mismatch';
+  if (toolUseId && !latest.toolUseId && latest.eventId && latest.key !== toolUseId) return 'mismatch';
+  if (!toolUseId && eventId && latest.toolUseId && latest.eventId !== eventId) return 'mismatch';
+  const tidMatch = Boolean(toolUseId && (latest.toolUseId === toolUseId || (!latest.toolUseId && latest.key === toolUseId)));
+  const eidMatch = Boolean(eventId && latest.eventId === eventId);
+  return tidMatch || eidMatch ? 'match' : 'mismatch';
+}
+
 async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const sessionName = resolveSessionCommandName(cmd);
   const commandId = typeof cmd.commandId === 'string' && cmd.commandId.trim() ? cmd.commandId.trim() : undefined;
@@ -11017,28 +11084,121 @@ async function handleAskCancel(cmd: Record<string, unknown>, serverLink: ServerL
     });
   };
 
+  if (
+    askAnswerLedger.hasAnswerClaimForTarget(sessionName, toolUseId, eventId)
+    || askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)
+  ) {
+    ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+    return;
+  }
+
+  const ledgerKey = askAnswerLedger.resolveCanonicalQuestionKey(sessionName, toolUseId, eventId);
+  const latestQuestion = askAnswerLedger.getLatestQuestionBinding(sessionName);
   const runtime = getTransportRuntime(sessionName);
   if (!runtime) {
-    ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+    const record = getSession(sessionName);
+    const isTransportSession = !record
+      || record.runtimeType === 'transport'
+      || (typeof record.agentType === 'string' && isTransportAgent(record.agentType));
+    if (isTransportSession) {
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
+    const liveProcessQuestion = askAnswerLedger.getProcessInterruptibleQuestion(sessionName);
+    if (!liveProcessQuestion) {
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
+    const currentAuthority = processSessionAuthorityToken(record);
+    if (liveProcessQuestion.sessionAuthority !== currentAuthority) {
+      askAnswerLedger.clearProcessInterruptibleQuestion(sessionName);
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
+    const matchState = matchesLatestQuestionBinding(liveProcessQuestion, toolUseId, eventId);
+    if (matchState === 'mismatch') {
+      ackOutcome(ASK_CANCEL_OUTCOMES.MISMATCH);
+      return;
+    }
+    if (matchState === 'missing') {
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
+    if (
+      ledgerKey
+      && (
+        askAnswerLedger.isToolResultAnswered(sessionName, ledgerKey)
+        || askAnswerLedger.isFailedFallbackToolResult(sessionName, ledgerKey)
+      )
+    ) {
+      askAnswerLedger.clearProcessInterruptibleQuestion(sessionName, liveProcessQuestion.key);
+      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
+      return;
+    }
+    let claimed = false;
+    try {
+      askAnswerLedger.markQuestionCancelledForTarget(sessionName, toolUseId, eventId, liveProcessQuestion.key);
+      transportRelay.markBlockingAskQuestionCancelled?.(sessionName, {
+        toolUseId,
+        eventId,
+        claimedKey: liveProcessQuestion.key,
+      });
+      claimed = true;
+      await sendKey(sessionName, 'Escape');
+      logger.info({ sessionName, commandId, toolUseId, eventId, outcome: ASK_CANCEL_OUTCOMES.CANCELLED, mode: 'process' }, 'ask.cancel handled');
+      ackOutcome(ASK_CANCEL_OUTCOMES.CANCELLED);
+    } catch (err) {
+      logger.warn({ err, sessionName, commandId, toolUseId, eventId, claimed }, 'ask.cancel: process cancel failed');
+      if (commandId) {
+        emitCommandAckReliable(serverLink, {
+          commandId,
+          sessionName,
+          status: 'error',
+          error: claimed ? ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED : ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+          [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.FAILED,
+          ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+          ...(eventId ? { askQuestionEventId: eventId } : {}),
+        });
+      }
+    }
     return;
   }
 
   let claimed = false;
   try {
-    const latestQuestion = askAnswerLedger.getLatestQuestionBinding(sessionName);
-    if (askAnswerLedger.hasAnswerClaimForTarget(sessionName, toolUseId, eventId)) {
-      ackOutcome(ASK_CANCEL_OUTCOMES.NO_PENDING);
-      return;
-    }
-    const outcome = await runtime.cancelPendingAskQuestion({
+    let claimedKeyRef: string | undefined;
+    let outcome = await runtime.cancelPendingAskQuestion({
       ...(toolUseId ? { toolUseId } : {}),
       ...(eventId ? { eventId } : {}),
       ...(latestQuestion ? { latestQuestion } : {}),
       onClaimed: (claimedKey) => {
         claimed = true;
+        claimedKeyRef = claimedKey;
         askAnswerLedger.markQuestionCancelledForTarget(sessionName, toolUseId, eventId, claimedKey);
+        transportRelay.markBlockingAskQuestionCancelled?.(sessionName, { toolUseId, eventId, claimedKey });
       },
     });
+    if (
+      outcome === ASK_CANCEL_OUTCOMES.NO_PENDING
+      && !claimed
+      && (toolUseId || eventId)
+      && matchesLatestQuestionBinding(latestQuestion, toolUseId, eventId) === 'match'
+      && !askAnswerLedger.hasAnswerClaimForTarget(sessionName, toolUseId, eventId)
+      && !askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)
+      && !(ledgerKey && (
+        askAnswerLedger.isToolResultAnswered(sessionName, ledgerKey)
+        || askAnswerLedger.isFailedFallbackToolResult(sessionName, ledgerKey)
+      ))
+      && runtime.isIdleForAskCancel?.() === true
+    ) {
+      claimed = true;
+      claimedKeyRef = latestQuestion!.key;
+      askAnswerLedger.markQuestionCancelledForTarget(sessionName, toolUseId, eventId, claimedKeyRef);
+      outcome = ASK_CANCEL_OUTCOMES.CANCELLED;
+    }
+    if (outcome === ASK_CANCEL_OUTCOMES.CANCELLED) {
+      transportRelay.markBlockingAskQuestionCancelled?.(sessionName, { toolUseId, eventId, claimedKey: claimedKeyRef });
+    }
     logger.info({ sessionName, commandId, toolUseId, eventId, outcome }, 'ask.cancel handled');
     ackOutcome(outcome);
   } catch (err) {
@@ -11125,7 +11285,7 @@ async function recoverPersistedAsyncQuestion(
     ? normalizeAskQuestionsPayload(askQuestionEvent.payload?.questions)
     : extractAskQuestionsFromToolCallPayload(fallbackToolCallEvent!.payload);
   const prompt = questions.map(q => q.question).join('\n');
-  askAnswerLedger.recordAsyncQuestion(
+  askAnswerLedger.cacheRecoveredAsyncQuestion(
     sessionName,
     ledgerKey,
     prompt,
@@ -11163,6 +11323,9 @@ async function deliverAskAnswer(
     || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
   const isCodexAsync = isCodexAsyncQuestionId(toolUseId);
   const ledgerQuestionId = AskAnswerLedger.resolveQuestionKey(toolUseId, eventId);
+  if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
+    return 'question_mismatch';
+  }
   if (ledgerQuestionId && askAnswerLedger.isToolResultAnswered(sessionName, ledgerQuestionId)) {
     return 'question_mismatch';
   }
@@ -11178,6 +11341,9 @@ async function deliverAskAnswer(
       const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId ?? '', RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS, eventId);
       if (recovered.status !== 'ok') return 'question_mismatch';
       prompt = recovered.prompt;
+    }
+    if (askAnswerLedger.isQuestionCancelledForTarget(sessionName, toolUseId, eventId)) {
+      return 'question_mismatch';
     }
     const providerText = `Answer to your earlier question(s):\n${prompt}\n\n${answer}`;
     const runtime = getTransportRuntime(sessionName);
@@ -11484,6 +11650,12 @@ async function deliverAskAnswer(
   );
   try {
     await sendKey(sessionName, 'Escape');
+    // Escape has physically interrupted the terminal dialog; clear the live
+    // process binding immediately so a later sendKeys failure cannot allow a
+    // duplicate Escape on a subsequent cancel.
+    if (ledgerQuestionId) {
+      askAnswerLedger.clearProcessInterruptibleQuestion(sessionName, ledgerQuestionId);
+    }
     await new Promise<void>((r) => setTimeout(r, 150));
     await sendKeys(sessionName, answer, resolveProcessSendOptions(sessionName, record.agentType));
     processBinding.typed();

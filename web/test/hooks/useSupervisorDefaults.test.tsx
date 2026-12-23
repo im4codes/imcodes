@@ -54,4 +54,34 @@ describe('scoped supervisor preference authority', () => {
     await expect(result.current.save(defaults('unsaved'))).rejects.toThrow('persist failed');
     expect(result.current.value?.model).toBe('saved');
   });
+
+  it('refreshes silently without clearing loaded state or wiping data on failure', async () => {
+    api.get.mockResolvedValue(defaults('initial'));
+    api.catalog.mockResolvedValue([{ sessionName: 'deck_sub_1', type: 'codex-sdk', label: 'Sub1' }] as never);
+    const { result } = renderHook(() => useSupervisorDefaults(true, { serverId: 's', sessionName: 'brain' }));
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+
+    const refresh = deferred<ReturnType<typeof defaults>>();
+    api.get.mockReturnValueOnce(refresh.promise);
+    let pending!: Promise<unknown>;
+    act(() => { pending = result.current.reload({ silent: true }); });
+
+    // Must remain loaded and keep existing value + catalog visible while refreshing!
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.value?.model).toBe('initial');
+    expect(result.current.executionPoolSessions).toHaveLength(1);
+
+    await act(async () => { refresh.resolve(defaults('updated')); await pending; });
+    expect(result.current.value?.model).toBe('updated');
+    expect(result.current.loaded).toBe(true);
+
+    // Silent refresh failure must retain previously loaded data instead of wiping the UI.
+    api.get.mockRejectedValueOnce(new Error('network blip'));
+    await expect(act(async () => { await result.current.reload({ silent: true }); })).rejects.toThrow('network blip');
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.error).toBeNull();
+    expect(result.current.value?.model).toBe('updated');
+  });
 });

@@ -285,11 +285,13 @@ export function validateExecutionPoolMcpPatch(input: unknown): ExecutionPoolMcpP
 
 export interface ExecutionPoolModelSwitchRule {
   pool?: ExecutionPoolSwitchPoolTarget;
+  capabilityId?: string;
   fromModel?: string;
   provider?: string;
   role?: ExecutionPoolSwitchRoleFilter;
   toModel: string;
   toProvider?: string;
+  ccPresetId?: string;
 }
 
 export interface ExecutionPoolBatchSwitchRequest {
@@ -297,6 +299,7 @@ export interface ExecutionPoolBatchSwitchRequest {
   switchSessions: boolean;
   skipBusySessions: boolean;
   sessionNames?: string[];
+  sessionsOnly?: boolean;
   dryRun: boolean;
   scope?: SupervisorDefaultsWritableScope;
 }
@@ -409,17 +412,33 @@ export function validateExecutionPoolBatchSwitchRequest(
         return { error: `unsupported provider: ${toProvider}` };
       }
     }
+    let capabilityId: string | undefined;
+    if (item.capabilityId !== undefined) {
+      if (typeof item.capabilityId !== 'string' || !item.capabilityId.trim()) {
+        return { error: `switches[${i}].capabilityId must be a non-empty string` };
+      }
+      capabilityId = item.capabilityId.trim();
+    }
+    let ccPresetId: string | undefined;
+    if (item.ccPresetId !== undefined) {
+      if (typeof item.ccPresetId !== 'string' || !item.ccPresetId.trim()) {
+        return { error: `switches[${i}].ccPresetId must be a non-empty string` };
+      }
+      ccPresetId = item.ccPresetId.trim();
+    }
     switches.push({
       ...(pool !== undefined ? { pool } : {}),
+      ...(capabilityId !== undefined ? { capabilityId } : {}),
       ...(fromModel !== undefined ? { fromModel } : {}),
       ...(provider !== undefined ? { provider } : {}),
       ...(role !== undefined ? { role } : {}),
       toModel,
       ...(toProvider !== undefined ? { toProvider } : {}),
+      ...(ccPresetId !== undefined ? { ccPresetId } : {}),
     });
   }
 
-  for (const key of ['switchSessions', 'skipBusySessions', 'dryRun'] as const) {
+  for (const key of ['switchSessions', 'skipBusySessions', 'sessionsOnly', 'dryRun'] as const) {
     if (value[key] !== undefined && typeof value[key] !== 'boolean') {
       return { error: `${key} must be boolean` };
     }
@@ -443,6 +462,41 @@ export function validateExecutionPoolBatchSwitchRequest(
     sessionNames = [...deduped];
   }
 
+  const sessionsOnly = value.sessionsOnly === true;
+  if (sessionsOnly) {
+    if (value.switchSessions !== true) {
+      return { error: 'sessionsOnly requires switchSessions=true' };
+    }
+    if (!sessionNames || sessionNames.length === 0) {
+      return { error: 'sessionsOnly requires a non-empty sessionNames array' };
+    }
+    for (let i = 0; i < switches.length; i += 1) {
+      const rule = switches[i]!;
+      if (!rule.provider || !rule.fromModel) {
+        return { error: `switches[${i}] requires provider and fromModel when sessionsOnly=true` };
+      }
+      if (rule.toProvider !== undefined) {
+        const fromCfg = configFromExecutionPoolEntry({
+          provider: rule.provider,
+          model: rule.fromModel,
+          role: 'both',
+          enabled: true,
+        });
+        const toCfg = configFromExecutionPoolEntry({
+          provider: rule.toProvider,
+          model: rule.toModel,
+          role: 'both',
+          enabled: true,
+        });
+        if (fromCfg.agentType !== toCfg.agentType) {
+          return {
+            error: `switches[${i}] cannot change provider when sessionsOnly=true (${fromCfg.agentType} -> ${toCfg.agentType})`,
+          };
+        }
+      }
+    }
+  }
+
   let scope: SupervisorDefaultsWritableScope | undefined;
   if (value.scope !== undefined) {
     if (value.scope !== SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && value.scope !== SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
@@ -456,9 +510,100 @@ export function validateExecutionPoolBatchSwitchRequest(
     switchSessions: value.switchSessions === true,
     skipBusySessions: value.skipBusySessions !== false,
     ...(sessionNames !== undefined ? { sessionNames } : {}),
+    ...(sessionsOnly ? { sessionsOnly: true } : {}),
     dryRun: value.dryRun === true,
     ...(scope !== undefined ? { scope } : {}),
   };
+}
+
+/**
+ * Build matched before/after execution entries for same-provider session-only
+ * switches without mutating or validating against configured pool lists.
+ * Preserves `ccPresetId`, recomputes `capabilityId`, skips no-ops, rejects
+ * removed providers and cross-provider switches, and allows excluded dev models
+ * because the pool config itself is not mutated.
+ */
+export function buildDirectSessionSwitchEntries(
+  rules: readonly ExecutionPoolModelSwitchRule[],
+): { ok: true; matchedEntries: ExecutionPoolMatchedEntry[] } | { ok: false; error: string } {
+  const matchedEntries: ExecutionPoolMatchedEntry[] = [];
+  for (let i = 0; i < rules.length; i += 1) {
+    const rule = rules[i]!;
+    const rawProvider = rule.provider?.trim() ?? '';
+    const rawFromModel = rule.fromModel?.trim() ?? '';
+    if (!rawProvider || !rawFromModel) {
+      return { ok: false, error: `switches[${i}] requires provider and fromModel for sessionsOnly switch` };
+    }
+    if (isRemovedProviderName(rawProvider)) {
+      return { ok: false, error: `unsupported provider: ${rawProvider}` };
+    }
+    const rawToProvider = rule.toProvider?.trim() || rawProvider;
+    if (isRemovedProviderName(rawToProvider)) {
+      return { ok: false, error: `unsupported provider: ${rawToProvider}` };
+    }
+    const pool: SupervisionExecutionPoolKind = rule.pool === 'economy' ? 'economy' : 'primary';
+    const entryRole: ExecutionPoolMcpRole = rule.role === 'executor' || rule.role === 'auditor' ? rule.role : 'both';
+    const beforeResolved = configFromExecutionPoolEntry({
+      provider: rawProvider,
+      model: rawFromModel,
+      role: entryRole,
+      enabled: true,
+    });
+    const afterResolved = configFromExecutionPoolEntry({
+      provider: rawToProvider,
+      model: rule.toModel,
+      role: entryRole,
+      enabled: true,
+    });
+    if (isRemovedProviderName(beforeResolved.agentType) || isRemovedProviderName(afterResolved.agentType)) {
+      return { ok: false, error: `unsupported provider: ${rawToProvider}` };
+    }
+    if (beforeResolved.agentType !== afterResolved.agentType) {
+      return {
+        ok: false,
+        error: `sessionsOnly switch requires same provider (${beforeResolved.agentType} -> ${afterResolved.agentType})`,
+      };
+    }
+    const ccPresetId = rule.ccPresetId?.trim() || undefined;
+    if (ccPresetId !== undefined) {
+      const targetBackend = normalizeSharedContextRuntimeBackend(afterResolved.agentType);
+      if (!targetBackend || !doesSharedContextBackendSupportPresets(targetBackend)) {
+        return {
+          ok: false,
+          error: `cannot switch preset-backed session (${ccPresetId}) to backend "${afterResolved.agentType}" that does not support presets`,
+        };
+      }
+    }
+    const beforeBase: Omit<SupervisionExecutionConfig, 'capabilityId'> = {
+      agentType: beforeResolved.agentType,
+      providerFamily: beforeResolved.providerFamily,
+      runtimeType: beforeResolved.runtimeType,
+      model: beforeResolved.model,
+      ...(ccPresetId !== undefined ? { ccPresetId } : {}),
+      ...(beforeResolved.role !== undefined ? { role: beforeResolved.role } : {}),
+    };
+    const afterBase: Omit<SupervisionExecutionConfig, 'capabilityId'> = {
+      agentType: afterResolved.agentType,
+      providerFamily: afterResolved.providerFamily,
+      runtimeType: afterResolved.runtimeType,
+      model: afterResolved.model,
+      ...(ccPresetId !== undefined ? { ccPresetId } : {}),
+      ...(afterResolved.role !== undefined ? { role: afterResolved.role } : {}),
+    };
+    const before: SupervisionExecutionConfig = {
+      ...beforeBase,
+      capabilityId: buildSupervisionExecutionCapabilityId(beforeBase),
+    };
+    const after: SupervisionExecutionConfig = {
+      ...afterBase,
+      capabilityId: buildSupervisionExecutionCapabilityId(afterBase),
+    };
+    if (before.capabilityId === after.capabilityId) {
+      continue;
+    }
+    matchedEntries.push({ pool, before, after, ruleIndex: i });
+  }
+  return { ok: true, matchedEntries };
 }
 
 function mergePoolConfigsByCapability(configs: readonly SupervisionExecutionConfig[]): SupervisionExecutionConfig[] {
@@ -535,6 +680,8 @@ export function applyExecutionPoolModelSwitches(
     for (const entry of poolDef.configs) {
       const ruleIndex = rules.findIndex((rule) => {
         if (rule.pool !== undefined && rule.pool !== 'all' && rule.pool !== poolKind) return false;
+        if (rule.capabilityId !== undefined && entry.capabilityId !== rule.capabilityId) return false;
+        if (rule.ccPresetId !== undefined && entry.ccPresetId !== rule.ccPresetId) return false;
         if (rule.role !== undefined && rule.role !== 'any' && supervisionExecutionConfigRole(entry) !== rule.role) {
           return false;
         }

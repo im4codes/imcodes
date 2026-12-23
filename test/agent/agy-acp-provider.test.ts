@@ -638,6 +638,23 @@ describe('AG native ACP', () => {
     expect(provider.getSessionDiagnostics(id)?.promptInFlight).toBe(false);
     expect(errors).toHaveBeenCalledTimes(1);
   });
+  it('cancelAndWait resolves cleanly when promptInFlight is false with agyPendingNativeQuestion active and clears pending question state', async () => {
+    const { provider } = await setup();
+    const id = await route(provider);
+    const state = (provider as any).sessions.get(id);
+    // Simulate ACP prompt already settled while native pending question and reactive state remain active.
+    state.promptInFlight = false;
+    state.replaying = false;
+    state.agyPendingNativeQuestion = { stepIndex: 5 };
+    state.agyReactive = true;
+
+    await expect(provider.cancelAndWait(id)).resolves.toBeUndefined();
+    expect(state.agyPendingNativeQuestion).toBeUndefined();
+    expect(state.agyReactive).toBe(false);
+    // Next send succeeds without throwing "ACP prompt terminal unavailable" or "already busy".
+    await expect(provider.send(id, 'AFTER_NATIVE_QUESTION_CANCEL')).resolves.toBeUndefined();
+  });
+
   it('never cancels or confirms a replacement owner through a captured old Stop', async () => {
     const { provider, requests } = await setup(), id = await route(provider), complete = vi.fn();
     provider.onComplete(complete); await provider.send(id, 'A');
@@ -10086,5 +10103,240 @@ rl.on('line', (line) => {
     const out = await owner.output(2);
     expect(out?.step_index).toBe(1242);
     expect(out?.content).toBe('RESUMED-AFTER-BG-TASK');
+  });
+
+  it('recognizes wrapped call_mcp_tool(ask_user) as an interactive native question across planner response, pending check, and cancel', async () => {
+    const { provider } = await setup('native-child-no-owned-output');
+    const id = await route(provider);
+    const state = (provider as any).sessions.get(id);
+    const nativeId = '603298d6-e256-4d18-b4e8-b2d069146dc9';
+    state.acpSessionId = nativeId;
+    state.promptInFlight = false;
+    state.replaying = false;
+
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 201,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Asking user',
+      tool_calls: [{
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: [{ question: 'Ship now?' }] },
+        },
+      }],
+    });
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 201 });
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+
+    // Non-ask call_mcp_tool must NOT be treated as an interactive question.
+    state.agyPendingNativeQuestion = undefined;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 202,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Searching memory',
+      tool_calls: [{
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'search_memory',
+          Arguments: { query: 'test' },
+        },
+      }],
+    });
+    expect(state.agyPendingNativeQuestion).toBeUndefined();
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+  });
+
+  it('end-to-end cancelPendingAskQuestion on real AgyAcpProvider (honors cancel) drains queued message once after stop confirmation', async () => {
+    resetTransportQueueStoreForTests();
+    const { provider, root, requests } = await setup();
+    const id = 'deck_test_agy_e2e_ask_cancel_ok';
+    const runtime = new TransportSessionRuntime(provider, id);
+    const completed: string[] = [];
+    const errors: string[] = [];
+    provider.onComplete((sid, msg) => { if (sid === id) completed.push(msg.content); });
+    provider.onError((sid, err) => { if (sid === id) errors.push(err.code); });
+
+    const holdFile = path.join(root, 'rpc.jsonl.hold');
+    await runtime.initialize({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-a' });
+    try {
+      expect(runtime.send('warm', 'cmd-warm')).toBe('sent');
+      await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 5000 });
+
+      await writeFile(holdFile, 'hold');
+      expect(runtime.send('held-ask-turn', 'cmd-held')).toBe('sent');
+      await vi.waitFor(
+        async () => expect((await requests()).filter((r) => r.method === 'session/prompt')).toHaveLength(2),
+        { timeout: 5000 },
+      );
+
+      // Surface an active wrapped call_mcp_tool(ask_user) on the held turn and queue the user's next message.
+      const state = (provider as any).sessions.get(id);
+      (provider as any).toolCallCallbacks.forEach((cb: (sid: string, tool: any) => void) => cb(id, {
+        id: 'tu-acp-ok-1',
+        name: 'call_mcp_tool',
+        status: 'running',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: [{ question: 'Proceed?' }] },
+        },
+      }));
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+      expect(runtime.send('queued-after-ask-cancel', 'cmd-queued-ok')).toBe('queued');
+
+      // Release hold only after cancel notification hits ACP so we prove zero premature dispatch.
+      const cancelPromise = runtime.cancelPendingAskQuestion({
+        toolUseId: 'tu-acp-ok-1',
+        latestQuestion: { key: 'tu-acp-ok-1', toolUseId: 'tu-acp-ok-1', eventId: 'evt-acp-ok-1' },
+      });
+      await vi.waitFor(
+        async () => expect((await requests()).some((r) => r.method === 'session/cancel')).toBe(true),
+        { timeout: 5000 },
+      );
+      await rm(holdFile, { force: true });
+
+      expect(await cancelPromise).toBe('cancelled');
+      expect((runtime as any)._unconfirmedProviderStop).toBe(false);
+      await vi.waitFor(() => expect(completed).toHaveLength(2), { timeout: 5000 });
+      expect(completed[1]).toContain('queued-after-ask-cancel');
+      expect(errors.filter((c) => c !== PROVIDER_ERROR_CODES.CANCELLED)).toEqual([]);
+      const promptCount = (await requests()).filter((r) => r.method === 'session/prompt').length;
+      expect(promptCount).toBe(3);
+      expect(state.promptInFlight).toBe(false);
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+    } finally {
+      await rm(holdFile, { force: true }).catch(() => {});
+      await runtime.kill();
+    }
+  });
+
+  it('end-to-end cancelPendingAskQuestion on real AgyAcpProvider (ignores cancel) uses grace teardown and drains queued message once', async () => {
+    resetTransportQueueStoreForTests();
+    vi.stubEnv('IMCODES_ACP_CANCEL_GRACE_MS', '120');
+    const { provider, root, requests } = await setup();
+    const id = 'deck_test_agy_e2e_ask_cancel_grace';
+    const runtime = new TransportSessionRuntime(provider, id);
+    const completed: string[] = [];
+    const errors: string[] = [];
+    provider.onComplete((sid, msg) => { if (sid === id) completed.push(msg.content); });
+    provider.onError((sid, err) => { if (sid === id) errors.push(err.code); });
+
+    const holdFile = path.join(root, 'rpc.jsonl.hold');
+    const cancelIgnoreFile = path.join(root, 'rpc.jsonl.cancel-ignore');
+    await runtime.initialize({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-a' });
+    try {
+      expect(runtime.send('warm', 'cmd-warm')).toBe('sent');
+      await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 5000 });
+
+      await writeFile(holdFile, 'hold');
+      await writeFile(cancelIgnoreFile, 'ignore');
+      expect(runtime.send('wedged-ask-turn', 'cmd-wedged')).toBe('sent');
+      await vi.waitFor(
+        async () => expect((await requests()).filter((r) => r.method === 'session/prompt')).toHaveLength(2),
+        { timeout: 5000 },
+      );
+
+      const state = (provider as any).sessions.get(id);
+      expect(state.promptInFlight).toBe(true);
+      (provider as any).toolCallCallbacks.forEach((cb: (sid: string, tool: any) => void) => cb(id, {
+        id: 'tu-acp-grace-1',
+        name: 'ask_question',
+        status: 'running',
+        input: { questions: [{ question: 'Continue?' }] },
+      }));
+      expect(runtime.send('queued-after-grace-cancel', 'cmd-queued-grace')).toBe('queued');
+
+      const cancelPromise = runtime.cancelPendingAskQuestion({
+        toolUseId: 'tu-acp-grace-1',
+        latestQuestion: { key: 'tu-acp-grace-1', toolUseId: 'tu-acp-grace-1', eventId: 'evt-acp-grace-1' },
+      });
+      await vi.waitFor(
+        async () => expect((await requests()).some((r) => r.fixture === 'cancel-ignored')).toBe(true),
+        { timeout: 5000 },
+      );
+      // Grace teardown fires while hold/cancel-ignore are still present; no busy error and no premature send!
+      expect(await cancelPromise).toBe('cancelled');
+      expect((runtime as any)._unconfirmedProviderStop).toBe(false);
+      await rm(holdFile, { force: true });
+      await rm(cancelIgnoreFile, { force: true });
+
+      await vi.waitFor(() => expect(completed).toHaveLength(2), { timeout: 5000 });
+      expect(completed[1]).toContain('queued-after-grace-cancel');
+      expect(errors.filter((c) => c !== PROVIDER_ERROR_CODES.CANCELLED)).toEqual([]);
+      expect((await requests()).filter((r) => r.method === 'session/prompt')).toHaveLength(3);
+      expect(state.promptInFlight).toBe(false);
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+    } finally {
+      await rm(holdFile, { force: true }).catch(() => {});
+      await rm(cancelIgnoreFile, { force: true }).catch(() => {});
+      await runtime.kill();
+    }
+  });
+
+  it('end-to-end cancelPendingAskQuestion on real AgyAcpProvider (prompt settled, native pending question active) clears state and drains queued message once', async () => {
+    resetTransportQueueStoreForTests();
+    const { provider, requests } = await setup();
+    const id = 'deck_test_agy_e2e_ask_cancel_native';
+    const runtime = new TransportSessionRuntime(provider, id);
+    const completed: string[] = [];
+    const errors: string[] = [];
+    provider.onComplete((sid, msg) => { if (sid === id) completed.push(msg.content); });
+    provider.onError((sid, err) => { if (sid === id) errors.push(err.code); });
+
+    await runtime.initialize({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-a' });
+    try {
+      expect(runtime.send('warm', 'cmd-warm')).toBe('sent');
+      await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 5000 });
+
+      const state = (provider as any).sessions.get(id);
+      const nativeId = state.acpSessionId;
+      expect(state.promptInFlight).toBe(false);
+      state.replaying = false;
+      state.agyReactive = true;
+      (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+        step_index: 301,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'Need confirmation',
+        tool_calls: [{
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'imcodes-memory',
+            ToolName: 'ask_user',
+            Arguments: { questions: [{ question: 'Native?' }] },
+          },
+        }],
+      });
+      expect(provider.hasPendingQuestion?.(id)).toBe(true);
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      // Queue a message while native pending question is active (non-blocking provider allows manual user preempt when idle, so use QUEUE delivery mode).
+      expect(runtime.send('queued-after-native-cancel', 'cmd-queued-native', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+      })).toBe('queued');
+      expect((await requests()).filter((r) => r.method === 'session/prompt')).toHaveLength(1);
+
+      expect(await runtime.cancelPendingAskQuestion({
+        toolUseId: 'tu-native-1',
+        latestQuestion: { key: 'tu-native-1', toolUseId: 'tu-native-1', eventId: 'evt-native-1' },
+      })).toBe('cancelled');
+      expect(state.agyPendingNativeQuestion).toBeUndefined();
+      expect(state.agyReactive).toBe(false);
+      expect((runtime as any)._unconfirmedProviderStop).toBe(false);
+
+      await vi.waitFor(() => expect(completed).toHaveLength(2), { timeout: 5000 });
+      expect(completed[1]).toContain('queued-after-native-cancel');
+      expect(errors).toEqual([]);
+      expect((await requests()).filter((r) => r.method === 'session/prompt')).toHaveLength(2);
+      expect(state.promptInFlight).toBe(false);
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+    } finally {
+      await runtime.kill();
+    }
   });
 });

@@ -449,10 +449,11 @@ vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => {
         pending: { sessionName: string; toolUseId: string; eventId?: string };
         onSubmit: (a: string) => void;
         onDismiss?: () => void;
+        onExpire?: () => void;
       }>;
     }) => (
       <div data-testid="ask-dialog-host">
-        {(pendingItems ?? []).map(({ pending: p, onSubmit, onDismiss }) => (
+        {(pendingItems ?? []).map(({ pending: p, onSubmit, onDismiss, onExpire }) => (
           <div
             key={`${p.sessionName}:${p.toolUseId}:${p.eventId ?? ''}`}
             data-testid={`ask-card-${p.toolUseId || p.eventId}`}
@@ -470,6 +471,13 @@ vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => {
               onClick={() => onDismiss?.()}
             >
               Dismiss
+            </button>
+            <button
+              type="button"
+              data-testid={`expire-btn-${p.toolUseId || p.eventId}`}
+              onClick={() => onExpire?.()}
+            >
+              Expire
             </button>
           </div>
         ))}
@@ -1080,7 +1088,7 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
       expect(dismissCtxRef.current?.submittedAnswers?.get(winKey)).toBe('Opt A');
     });
   });
-  it('App sends sendAskCancel ONLY on inline cancel (dismissInline), never on AskQuestionDialog close/dismiss', async () => {
+  it('App sends sendAskCancel on both AskQuestionDialog Close and inline cancel (never on onExpire), and closes inline cards on remote dismissed', async () => {
     render(<App />);
     await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-a')).toBe(true), { timeout: 5000 });
     const ws = wsInstances.filter((w) => w.serverId === 'srv-a').at(-1)!;
@@ -1121,19 +1129,78 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
     });
 
     await waitFor(() => expect(screen.getByTestId('dismiss-btn-tu-dlg-1')).toBeTruthy());
-    fireEvent.click(screen.getByTestId('dismiss-btn-tu-dlg-1'));
-    expect(ws.sendAskCancel).not.toHaveBeenCalled();
 
-    // Explicit inline cancel (dismissInline) MUST call sendAskCancel with exact identity.
+    // 1. Clicking floating AskQuestionDialog Close sends ask.cancel and closes inline card ('inline_dismissed').
+    fireEvent.click(screen.getByTestId('dismiss-btn-tu-dlg-1'));
+    expect(ws.sendAskCancel).toHaveBeenCalledTimes(1);
+    expect(ws.sendAskCancel).toHaveBeenLastCalledWith('deck_b_brain', {
+      toolUseId: 'tu-dlg-1',
+      eventId: 'evt-dlg-1',
+    });
+    expect(dismissCtxRef.current?.closedQuestions?.get(getPendingQuestionKey('deck_b_brain', 'tu-dlg-1', 'evt-dlg-1'))).toBe('inline_dismissed');
+
+    // 2. Countdown auto-expiry (onExpire) hides popup locally ('dismissed') and NEVER sends ask.cancel.
+    act(() => {
+      ws.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-exp-1',
+          sessionId: 'deck_b_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: 'tu-exp-1',
+            questions: [{ question: 'Expires?', options: [{ label: 'B' }] }],
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('expire-btn-tu-exp-1')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('expire-btn-tu-exp-1'));
+    expect(ws.sendAskCancel).toHaveBeenCalledTimes(1);
+    expect(dismissCtxRef.current?.closedQuestions?.get(getPendingQuestionKey('deck_b_brain', 'tu-exp-1', 'evt-exp-1'))).toBe('dismissed');
+
+    // 3. Explicit inline cancel (dismissInline) calls sendAskCancel with exact identity and marks 'inline_dismissed'.
     expect(typeof dismissCtxRef.current?.dismissInline).toBe('function');
     act(() => {
       dismissCtxRef.current!.dismissInline!('deck_main_brain', 'tu-inl-1', 'evt-inl-1');
     });
-    expect(ws.sendAskCancel).toHaveBeenCalledTimes(1);
-    expect(ws.sendAskCancel).toHaveBeenCalledWith('deck_main_brain', {
+    expect(ws.sendAskCancel).toHaveBeenCalledTimes(2);
+    expect(ws.sendAskCancel).toHaveBeenLastCalledWith('deck_main_brain', {
       toolUseId: 'tu-inl-1',
       eventId: 'evt-inl-1',
     });
+    expect(dismissCtxRef.current?.closedQuestions?.get(getPendingQuestionKey('deck_main_brain', 'tu-inl-1', 'evt-inl-1'))).toBe('inline_dismissed');
+
+    // 4. Remote ASK_ANSWER_RESOLVED_MSG with disposition='dismissed' closes BOTH dialog and inline card ('inline_dismissed').
+    act(() => {
+      ws.emitMessage({
+        type: 'timeline.event',
+        event: {
+          type: 'ask.question',
+          eventId: 'evt-rem-1',
+          sessionId: 'deck_b_brain',
+          ts: Date.now(),
+          payload: {
+            toolUseId: 'tu-rem-1',
+            questions: [{ question: 'Remote cancel?', options: [{ label: 'C' }] }],
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('ask-card-tu-rem-1')).toBeTruthy());
+    act(() => {
+      ws.emitMessage({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        sessionName: 'deck_b_brain',
+        toolUseId: 'tu-rem-1',
+        eventId: 'evt-rem-1',
+        disposition: 'dismissed',
+        resolvedAt: Date.now(),
+      });
+    });
+    await waitFor(() => expect(screen.queryByTestId('ask-card-tu-rem-1')).toBeNull());
+    expect(dismissCtxRef.current?.closedQuestions?.get(getPendingQuestionKey('deck_b_brain', 'tu-rem-1', 'evt-rem-1'))).toBe('inline_dismissed');
   });
 });
 
@@ -1287,7 +1354,7 @@ describe('find-pending-question & WsClient cross-device helpers', () => {
     expect(client.sendAskCancel('deck_a', { toolUseId: 'tu-2' })).toBe(false);
   });
 
-  it('real AskQuestionDialog close button and countdown auto-expiry invoke onDismiss without sending ask.cancel', async () => {
+  it('real AskQuestionDialog separates close button (onDismiss) from countdown auto-expiry (onExpire)', async () => {
     vi.useFakeTimers();
     try {
       const { AskQuestionDialog } = await vi.importActual<typeof import('../src/components/AskQuestionDialog.js')>(
@@ -1295,9 +1362,10 @@ describe('find-pending-question & WsClient cross-device helpers', () => {
       );
       const { ASK_QUESTION_RETENTION_MS } = await import('@shared/ask-question-timing.js');
       const onDismiss = vi.fn();
+      const onExpire = vi.fn();
       const onSubmit = vi.fn();
 
-      // 1. Real close/dismiss button click.
+      // 1. Real close/dismiss button click invokes onDismiss only (not onExpire).
       const first = render(
         <AskQuestionDialog
           pending={{
@@ -1309,13 +1377,15 @@ describe('find-pending-question & WsClient cross-device helpers', () => {
           }}
           onSubmit={onSubmit}
           onDismiss={onDismiss}
+          onExpire={onExpire}
         />,
       );
       fireEvent.click(first.container.querySelector('button.ask-btn-cancel')!);
       expect(onDismiss).toHaveBeenCalledTimes(1);
+      expect(onExpire).not.toHaveBeenCalled();
       first.unmount();
 
-      // 2. Real countdown auto-expiry.
+      // 2. Real countdown auto-expiry invokes onExpire only (not onDismiss).
       render(
         <AskQuestionDialog
           pending={{
@@ -1327,13 +1397,16 @@ describe('find-pending-question & WsClient cross-device helpers', () => {
           }}
           onSubmit={onSubmit}
           onDismiss={onDismiss}
+          onExpire={onExpire}
         />,
       );
       expect(onDismiss).toHaveBeenCalledTimes(1);
+      expect(onExpire).not.toHaveBeenCalled();
       await act(async () => {
         vi.advanceTimersByTime(1_000 + ASK_QUESTION_RETENTION_MS + 1_500);
       });
-      expect(onDismiss).toHaveBeenCalledTimes(2);
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+      expect(onExpire).toHaveBeenCalledTimes(1);
       expect(onSubmit).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();

@@ -90,6 +90,7 @@ import {
   mapRemoteDesktopKeyboardEvent,
   readControllerPlatform,
   remoteDesktopCommandBridge,
+  remoteDesktopMacosSpaceSwitchChord,
   REMOTE_DESKTOP_CLIPBOARD_SHORTCUT,
   remoteDesktopKeyboardAccessoryInset,
   remoteDesktopMobileShortcutKeys,
@@ -98,6 +99,7 @@ import {
   splitRemoteDesktopMobileTextEnter,
   translateRemoteDesktopShortcut,
   type RemoteDesktopComputerKeySpec,
+  type RemoteDesktopMacosSpaceDirection,
 } from '../remote-desktop-keyboard.js';
 import { resolveRemoteDesktopSessionProfile } from '@shared/remote-desktop-platform.js';
 import { formatByteRate, formatByteSize } from '../util/byte-size.js';
@@ -124,6 +126,7 @@ import {
   type MobileKeyboardTab,
 } from './MobileComputerKeyboard.js';
 import { RemoteDesktopVirtualMouseBar } from './RemoteDesktopVirtualMouseBar.js';
+import { RemoteDesktopMacSpaceSwitcher } from './RemoteDesktopMacSpaceSwitcher.js';
 import {
   EMPTY_QUICK_DATA,
   QuickInputPanel,
@@ -5311,6 +5314,17 @@ function WebRtcRemoteDesktopPanel({
                 onLostPointerCapture={cancelTouchRing}
               />
             </>
+          )}
+          {targetPlatform === 'macos' && currentStreamPresented && !mediaRecovering && snapshot.inputEnabled && !mobileTextOpen && (
+            <RemoteDesktopMacSpaceSwitcher
+              inputEnabled={snapshot.inputEnabled}
+              elevated={mobileInputMode === 'mouse'}
+              onSwitchSpace={(direction: RemoteDesktopMacosSpaceDirection) => {
+                const client = clientRef.current;
+                if (!client || !snapshot.inputEnabled) return;
+                client.tapChords([remoteDesktopMacosSpaceSwitchChord(direction)]);
+              }}
+            />
           )}
           <button
             type="button"

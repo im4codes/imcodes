@@ -160,8 +160,23 @@ export class AgyTranscriptBridge {
       // Non-recursive file watch binds the kernel vnode directly (kqueue EVFILT_VNODE
       // on macOS), bypassing fseventsd coalescing latency under heavy CI load.
       const watcher = watch(this.file, { persistent: false }, (eventType) => {
-        if (eventType === 'rename' && this.fileWatcher === watcher) {
-          this.closeFileWatcher();
+        if (this.closed || this.fileWatcher !== watcher) return;
+        if (eventType === 'rename') {
+          // On macOS kqueue, libuv maps NOTE_ATTRIB metadata flushes to 'rename'
+          // even when (dev, ino) is unchanged. Keep the healthy vnode watcher
+          // attached unless the path disappeared, became non-regular, or changed inode.
+          let sameFile = false;
+          try {
+            const cur = statSync(this.file);
+            sameFile = cur.isFile()
+              && Number(cur.ino) === this.fileWatched?.ino
+              && Number(cur.dev) === this.fileWatched?.dev;
+          } catch {
+            sameFile = false;
+          }
+          if (!sameFile) {
+            this.closeFileWatcher();
+          }
         }
         this.schedule();
       });
@@ -213,7 +228,10 @@ export class AgyTranscriptBridge {
         const watcher = watch(
           dir,
           { persistent: false, recursive: process.platform === 'darwin' || process.platform === 'win32' },
-          () => this.schedule(),
+          () => {
+            if (this.closed || this.watcher !== watcher) return;
+            this.schedule();
+          },
         );
         this.watcher = watcher;
         watcher.on('error', () => {

@@ -2052,6 +2052,792 @@ describe('handleWebCommand transport queue behavior', () => {
       })]);
     });
 
+    it('updates latestQuestion binding for nonBlocking ask.question and tool_call fallback so ask.cancel cancels the newest card instead of stale prior card', async () => {
+      const cancelPendingAskQuestion = vi.fn(async (target: { onClaimed?: (k: string) => void }) => {
+        target.onClaimed?.('toolu_nb_2');
+        return ASK_CANCEL_OUTCOMES.CANCELLED;
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: vi.fn(() => 'sent'),
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion,
+      });
+
+      // Emit an older blocking question first.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_old_blocking',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'toolu_old_blocking',
+            questions: [{ question: 'Old blocking?' }],
+          },
+        });
+      }
+
+      // Now emit a newer nonBlocking ask.question (e.g. agy-sdk / mcpAskUser).
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_nb_2',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'toolu_nb_2',
+            nonBlocking: true,
+            mcpAskUser: true,
+            questions: [{ question: 'New non-blocking?' }],
+          },
+        });
+      }
+
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_nb_2',
+        eventId: 'evt_nb_2',
+        commandId: 'cmd-cancel-nb-2',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(cancelPendingAskQuestion).toHaveBeenCalledWith(expect.objectContaining({
+        toolUseId: 'toolu_nb_2',
+        eventId: 'evt_nb_2',
+        latestQuestion: { key: 'toolu_nb_2', toolUseId: 'toolu_nb_2', eventId: 'evt_nb_2' },
+      }));
+      expect(ackCalls('cmd-cancel-nb-2')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+
+      // Emit a wrapped call_mcp_tool(ask_user) fallback event and confirm latestQuestion updates to it too.
+      cancelPendingAskQuestion.mockClear();
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_fb_3',
+          type: 'tool.call',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolCallId: 'toolu_fb_3',
+            tool: 'call_mcp_tool',
+            input: {
+              ServerName: 'imcodes-memory',
+              ToolName: 'ask_user',
+              Arguments: { questions: [{ question: 'Fallback ask?' }] },
+            },
+          },
+        });
+      }
+
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_fb_3',
+        eventId: 'evt_fb_3',
+        commandId: 'cmd-cancel-fb-3',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(cancelPendingAskQuestion).toHaveBeenCalledWith(expect.objectContaining({
+        toolUseId: 'toolu_fb_3',
+        eventId: 'evt_fb_3',
+        latestQuestion: { key: 'toolu_fb_3', toolUseId: 'toolu_fb_3', eventId: 'evt_fb_3' },
+      }));
+      expect(ackCalls('cmd-cancel-fb-3')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+    });
+
+    it('preserves live q2/e2 latestQuestion binding when recovering older persisted q1 for ask.answer', async () => {
+      const sendSpy = vi.fn(() => 'sent');
+      const cancelPendingAskQuestion = vi.fn(async () => ASK_CANCEL_OUTCOMES.CANCELLED);
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: sendSpy,
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion,
+      });
+
+      // Live newer question q2/e2 is surfaced first.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'e2_live',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'q2_live',
+            nonBlocking: true,
+            questions: [{ question: 'Current Q2?' }],
+          },
+        });
+      }
+
+      // Persisted history contains older async q1 that the user answers after restart.
+      vi.mocked(timelineStore.readByTypesPreferred).mockResolvedValueOnce([
+        {
+          eventId: 'e1_old',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'q1_old',
+            nonBlocking: true,
+            questions: [{ question: 'Older Q1?' }],
+          },
+        } as any,
+      ]);
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q1_old',
+        eventId: 'e1_old',
+        answer: 'old answer',
+        commandId: 'cmd-answer-old-q1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+
+      // Now cancel live q2/e2 -> latestQuestion MUST still be q2_live/e2_live, NOT clobbered to q1_old!
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q2_live',
+        eventId: 'e2_live',
+        commandId: 'cmd-cancel-live-q2',
+      }, serverLink as any);
+      await flushAsync();
+      expect(cancelPendingAskQuestion).toHaveBeenCalledWith(expect.objectContaining({
+        toolUseId: 'q2_live',
+        eventId: 'e2_live',
+        latestQuestion: { key: 'q2_live', toolUseId: 'q2_live', eventId: 'e2_live' },
+      }));
+      expect(ackCalls('cmd-cancel-live-q2')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+    });
+
+    it('blocks cancelled codex-async, post-recovery async, and no-commandId answers once ask.cancel wins', async () => {
+      const sendSpy = vi.fn(() => 'sent');
+      const cancelPendingAskQuestion = vi.fn(async (target: { onClaimed?: (k: string) => void; toolUseId?: string }) => {
+        target.onClaimed?.(target.toolUseId ?? 'unknown');
+        return ASK_CANCEL_OUTCOMES.CANCELLED;
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: sendSpy,
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion,
+      });
+
+      // 1. Codex async question cancelled first -> subsequent ask.answer fails QUESTION_MISMATCH and never calls send.
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        agentType: 'codex-sdk',
+        runtimeType: 'transport',
+      });
+      const codexTid = 'codex-async-question:item_1';
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_codex_1',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: codexTid,
+            nonBlocking: true,
+            questions: [{ question: 'Codex async?' }],
+          },
+        });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: codexTid,
+        eventId: 'evt_codex_1',
+        commandId: 'cmd-cancel-codex-1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-cancel-codex-1')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: codexTid,
+        eventId: 'evt_codex_1',
+        answer: 'late codex answer',
+        commandId: 'cmd-answer-codex-1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-answer-codex-1')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+
+      // 2. Non-Codex async question cancelled WHILE recoverPersistedAsyncQuestion is awaiting history -> answer rejected!
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        agentType: 'agy-sdk',
+        runtimeType: 'transport',
+      });
+      let resolveHistory!: (rows: any[]) => void;
+      vi.mocked(timelineStore.readByTypesPreferred).mockImplementationOnce(() => new Promise((resolve) => {
+        resolveHistory = resolve;
+      }));
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_race_1',
+        eventId: 'e_race_1',
+        answer: 'racing answer',
+        commandId: 'cmd-answer-race-1',
+      }, serverLink as any);
+      await flushAsync();
+
+      // Cancel wins before history read resolves.
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_race_1',
+        eventId: 'e_race_1',
+        commandId: 'cmd-cancel-race-1',
+      }, serverLink as any);
+      await flushAsync();
+
+      resolveHistory([{
+        eventId: 'e_race_1',
+        type: 'ask.question',
+        sessionId: 'deck_transport_brain',
+        payload: {
+          toolUseId: 'q_race_1',
+          nonBlocking: true,
+          questions: [{ question: 'Race?' }],
+        },
+      }]);
+      await flushAsync();
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-answer-race-1')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+
+      // 3. No-commandId legacy answer after cancellation is also blocked without sending.
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_race_1',
+        eventId: 'e_race_1',
+        answer: 'legacy no-commandId answer',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      // 4. Delayed-stop race: cancel claims before async stop resolves; concurrent answer fails and duplicate cancel returns no_pending.
+      let resolveStop!: (outcome: string) => void;
+      let cancelInFlight = false;
+      const delayedStopCancel = vi.fn(async (target: { onClaimed?: (k: string) => void; toolUseId?: string }) => {
+        if (cancelInFlight) return ASK_CANCEL_OUTCOMES.NO_PENDING;
+        cancelInFlight = true;
+        target.onClaimed?.(target.toolUseId ?? 'unknown');
+        try {
+          return await new Promise<string>((resolve) => {
+            resolveStop = resolve;
+          });
+        } finally {
+          cancelInFlight = false;
+        }
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: sendSpy,
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion: delayedStopCancel,
+      });
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'e_delay_1',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'q_delay_1',
+            nonBlocking: true,
+            questions: [{ question: 'Delayed stop?' }],
+          },
+        });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_delay_1',
+        eventId: 'e_delay_1',
+        commandId: 'cmd-cancel-delay-1',
+      }, serverLink as any);
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_delay_1',
+        eventId: 'e_delay_1',
+        commandId: 'cmd-cancel-delay-dup',
+      }, serverLink as any);
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_delay_1',
+        eventId: 'e_delay_1',
+        answer: 'answer during delayed stop',
+        commandId: 'cmd-answer-during-stop',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-answer-during-stop')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+      expect(ackCalls('cmd-cancel-delay-dup')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+      resolveStop(ASK_CANCEL_OUTCOMES.CANCELLED);
+      await flushAsync();
+      expect(ackCalls('cmd-cancel-delay-1')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+
+      // 5. Answer-first race: once ask.answer claims an async question, ask.cancel returns no_pending without calling runtime cancel.
+      const answerFirstCancelSpy = vi.fn(async () => ASK_CANCEL_OUTCOMES.CANCELLED);
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: sendSpy,
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion: answerFirstCancelSpy,
+      });
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'e_ans_first',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'q_ans_first',
+            nonBlocking: true,
+            questions: [{ question: 'Answer first?' }],
+          },
+        });
+      }
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_ans_first',
+        eventId: 'e_ans_first',
+        answer: 'normal async answer',
+        commandId: 'cmd-answer-first-1',
+      }, serverLink as any);
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'q_ans_first',
+        eventId: 'e_ans_first',
+        commandId: 'cmd-cancel-after-answer',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(answerFirstCancelSpy).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-after-answer')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+    });
+
+    it('cancels idle settled async questions and live process questions directly with stop/Escape only (no extra user message)', async () => {
+      const { sendKey, sendKeys } = await import('../../src/agent/tmux.js');
+      vi.mocked(sendKey).mockClear();
+      vi.mocked(sendKeys).mockClear();
+      const sendSpy = vi.fn(() => 'sent');
+      const cancelPendingAskQuestion = vi.fn(async () => ASK_CANCEL_OUTCOMES.NO_PENDING);
+      const isIdleForAskCancel = vi.fn(() => true);
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send: sendSpy,
+        cancel: vi.fn(async () => {}),
+        cancelPendingAskQuestion,
+        isIdleForAskCancel,
+      });
+
+      // 1. Idle settled async question: cancel marks ledger cancelled and acks CANCELLED without sending any text message.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_idle_async_1',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'toolu_idle_async_1',
+            nonBlocking: true,
+            questions: [{ question: 'Idle async?' }],
+          },
+        });
+      }
+      const userEventsBefore = emitMock.mock.calls.filter((call) => call[1] === 'user.message').length;
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_idle_async_1',
+        eventId: 'evt_idle_async_1',
+        commandId: 'cmd-cancel-idle-1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-cancel-idle-1')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(emitMock.mock.calls.filter((call) => call[1] === 'user.message').length).toBe(userEventsBefore);
+
+      // Duplicate cancel on the same already-cancelled question is idempotent NO_PENDING and skips runtime.
+      cancelPendingAskQuestion.mockClear();
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_idle_async_1',
+        eventId: 'evt_idle_async_1',
+        commandId: 'cmd-cancel-idle-dup',
+      }, serverLink as any);
+      await flushAsync();
+      expect(cancelPendingAskQuestion).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-idle-dup')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+
+      // Busy runtime must NOT cancel a settled async question or stop a newer turn.
+      isIdleForAskCancel.mockReturnValue(false);
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_busy_async_2',
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId: 'toolu_busy_async_2',
+            nonBlocking: true,
+            questions: [{ question: 'Busy async?' }],
+          },
+        });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'toolu_busy_async_2',
+        eventId: 'evt_busy_async_2',
+        commandId: 'cmd-cancel-busy-2',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-cancel-busy-2')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      // 2. Process/tmux session: Escape only, no sendKeys text, no user.message, mismatch/dup guarded.
+      getTransportRuntimeMock.mockReturnValue(undefined);
+      getSessionMock.mockReturnValue({
+        name: 'deck_proc_cancel',
+        agentType: 'claude-code',
+        runtimeType: 'process',
+      });
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_1',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: {
+            toolUseId: 'toolu_proc_1',
+            questions: [{ question: 'Process Q?' }],
+          },
+        });
+      }
+      // Stale/mismatched id -> MISMATCH without Escape.
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_stale',
+        eventId: 'evt_proc_stale',
+        commandId: 'cmd-cancel-proc-stale',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-stale')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.MISMATCH,
+      })]);
+
+      // Matching live process question -> Escape only, zero sendKeys text, ack CANCELLED.
+      const procUserEventsBefore = emitMock.mock.calls.filter((call) => call[1] === 'user.message').length;
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_1',
+        eventId: 'evt_proc_1',
+        commandId: 'cmd-cancel-proc-ok',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).toHaveBeenCalledExactlyOnceWith('deck_proc_cancel', 'Escape');
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(emitMock.mock.calls.filter((call) => call[1] === 'user.message').length).toBe(procUserEventsBefore);
+      expect(ackCalls('cmd-cancel-proc-ok')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+
+      // Duplicate process cancel -> NO_PENDING without second Escape.
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_1',
+        eventId: 'evt_proc_1',
+        commandId: 'cmd-cancel-proc-dup',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).toHaveBeenCalledTimes(1);
+      expect(ackCalls('cmd-cancel-proc-dup')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+
+      // 3. Stale process counterexamples: zero Escape, zero sendKeys text, NO_PENDING.
+      vi.mocked(sendKey).mockClear();
+      vi.mocked(sendKeys).mockClear();
+      getSessionMock.mockReturnValue({
+        name: 'deck_proc_cancel',
+        agentType: 'claude-code',
+        runtimeType: 'process',
+        sessionInstanceId: 'inst-1',
+        runtimeEpoch: 'epoch-1',
+        paneId: '%1',
+      });
+
+      // 3a. Live question superseded by idle -> new user.message -> running.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_superseded',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_superseded', questions: [{ question: 'Old Q?' }] },
+        });
+        listener({ eventId: 'evt_proc_idle_1', type: 'session.state', sessionId: 'deck_proc_cancel', payload: { state: 'idle' } });
+        listener({ eventId: 'evt_proc_u_new', type: 'user.message', sessionId: 'deck_proc_cancel', payload: { text: 'New task' } });
+        listener({ eventId: 'evt_proc_run_1', type: 'session.state', sessionId: 'deck_proc_cancel', payload: { state: 'running' } });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_superseded',
+        eventId: 'evt_proc_superseded',
+        commandId: 'cmd-cancel-proc-superseded',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-superseded')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+
+      // 3b. Historical replay (suppressPush: true) must NOT authorize Escape.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_hist',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_hist', suppressPush: true, questions: [{ question: 'Replayed Q?' }] },
+        });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_hist',
+        eventId: 'evt_proc_hist',
+        commandId: 'cmd-cancel-proc-hist',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-hist')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+
+      // 3c. Async/nonBlocking question on process session must NOT authorize Escape.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_async',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_async', nonBlocking: true, questions: [{ question: 'Async Q?' }] },
+        });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_async',
+        eventId: 'evt_proc_async',
+        commandId: 'cmd-cancel-proc-async',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-async')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+
+      // 3d. Terminal recreated / runtimeEpoch replaced must NOT authorize Escape.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_epoch',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_epoch', questions: [{ question: 'Epoch 1 Q?' }] },
+        });
+      }
+      getSessionMock.mockReturnValue({
+        name: 'deck_proc_cancel',
+        agentType: 'claude-code',
+        runtimeType: 'process',
+        sessionInstanceId: 'inst-1',
+        runtimeEpoch: 'epoch-2',
+        paneId: '%1',
+      });
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_epoch',
+        eventId: 'evt_proc_epoch',
+        commandId: 'cmd-cancel-proc-epoch',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-epoch')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+
+      // 3e. Positive control: live process question reporting idle (without new user.message) stays cancellable via Escape.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_live_idle',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_live_idle', questions: [{ question: 'Still waiting?' }] },
+        });
+        listener({ eventId: 'evt_proc_wait_idle', type: 'session.state', sessionId: 'deck_proc_cancel', payload: { state: 'idle' } });
+      }
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_live_idle',
+        eventId: 'evt_proc_live_idle',
+        commandId: 'cmd-cancel-proc-live-idle',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).toHaveBeenCalledExactlyOnceWith('deck_proc_cancel', 'Escape');
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-live-idle')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+
+      // 3f. Rejected ask.answer BEFORE first Escape (EAGAIN): claim releases and question stays cancellable once.
+      vi.mocked(sendKey).mockClear();
+      vi.mocked(sendKeys).mockClear();
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_eagain',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_eagain', questions: [{ question: 'Retry cancel after EAGAIN?' }] },
+        });
+      }
+      vi.mocked(sendKey).mockRejectedValueOnce(new Error('EAGAIN'));
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_eagain',
+        eventId: 'evt_proc_eagain',
+        answer: 'Option A',
+        commandId: 'cmd-ans-proc-eagain',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-ans-proc-eagain')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      })]);
+
+      // Same session, same turn, same question -> ask.cancel MUST still succeed and send Escape once.
+      vi.mocked(sendKey).mockClear();
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_eagain',
+        eventId: 'evt_proc_eagain',
+        commandId: 'cmd-cancel-proc-after-eagain',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).toHaveBeenCalledExactlyOnceWith('deck_proc_cancel', 'Escape');
+      expect(sendKeys).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-after-eagain')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      })]);
+
+      // 3g. ask.answer AFTER Escape succeeded but sendKeys failed: must NOT send a duplicate Escape on subsequent ask.cancel.
+      vi.mocked(sendKey).mockClear();
+      vi.mocked(sendKeys).mockClear();
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          eventId: 'evt_proc_post_esc_fail',
+          type: 'ask.question',
+          sessionId: 'deck_proc_cancel',
+          payload: { toolUseId: 'toolu_proc_post_esc_fail', questions: [{ question: 'Post-Escape sendKeys fail?' }] },
+        });
+      }
+      vi.mocked(sendKeys).mockRejectedValueOnce(new Error('pane exited'));
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_post_esc_fail',
+        eventId: 'evt_proc_post_esc_fail',
+        answer: 'Option B',
+        commandId: 'cmd-ans-proc-post-esc-fail',
+      }, serverLink as any);
+      await vi.waitFor(() => expect(ackCalls('cmd-ans-proc-post-esc-fail')).toHaveLength(1), { timeout: 2000 });
+      expect(sendKey).toHaveBeenCalledExactlyOnceWith('deck_proc_cancel', 'Escape');
+      expect(ackCalls('cmd-ans-proc-post-esc-fail')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      })]);
+
+      vi.mocked(sendKey).mockClear();
+      handleWebCommand({
+        type: ASK_CANCEL_COMMAND,
+        sessionName: 'deck_proc_cancel',
+        toolUseId: 'toolu_proc_post_esc_fail',
+        eventId: 'evt_proc_post_esc_fail',
+        commandId: 'cmd-cancel-proc-after-post-esc-fail',
+      }, serverLink as any);
+      await flushAsync();
+      expect(sendKey).not.toHaveBeenCalled();
+      expect(ackCalls('cmd-cancel-proc-after-post-esc-fail')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.NO_PENDING,
+      })]);
+    });
+
     it('keeps the legacy fire-and-forget behaviour (no ack) for a browser that sends no commandId', async () => {
       const answerPendingQuestion = vi.fn(() => true);
       getProviderMock.mockReturnValue({ id: 'mock-provider', answerPendingQuestion });

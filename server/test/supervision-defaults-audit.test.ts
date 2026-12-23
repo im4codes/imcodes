@@ -10,7 +10,12 @@ import {
   sanitizeSupervisionDefaultsAuditSource,
 } from '../../shared/supervision-audit.js';
 import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../shared/supervision-auto-resolve.js';
-import { EXECUTION_POOL_SWITCH_MODELS_MSG } from '../../shared/execution-pool-mcp.js';
+import {
+  EXECUTION_POOL_SWITCH_MODELS_MSG,
+  applyExecutionPoolModelSwitches,
+  buildDirectSessionSwitchEntries,
+  validateExecutionPoolBatchSwitchRequest,
+} from '../../shared/execution-pool-mcp.js';
 import {
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
@@ -1084,5 +1089,507 @@ describe('supervision defaults & execution pool server audit logging', () => {
       && p.revision >= 1
       && p.defaults?.executionPools?.primaryDevelopmentPool?.configs?.[0]?.model === 'claude-sonnet-4-6'
     ))).toBe(true);
+  });
+
+  it('validates sessionsOnly and ccPresetId rules and builds direct same-provider entries', () => {
+    // Rejects missing switchSessions=true, empty sessionNames, missing provider/fromModel, cross-provider, removed provider, bad ccPresetId
+    expect(validateExecutionPoolBatchSwitchRequest({
+      switches: [{ provider: 'claude-code-sdk', fromModel: 'sonnet', toModel: 'opus' }],
+      sessionsOnly: true,
+      sessionNames: ['deck_sub_1'],
+    })).toEqual({ error: 'sessionsOnly requires switchSessions=true' });
+
+    expect(validateExecutionPoolBatchSwitchRequest({
+      switches: [{ provider: 'claude-code-sdk', fromModel: 'sonnet', toModel: 'opus' }],
+      sessionsOnly: true,
+      switchSessions: true,
+      sessionNames: [],
+    })).toEqual({ error: 'sessionsOnly requires a non-empty sessionNames array' });
+
+    expect(validateExecutionPoolBatchSwitchRequest({
+      switches: [{ fromModel: 'sonnet', toModel: 'opus' }],
+      sessionsOnly: true,
+      switchSessions: true,
+      sessionNames: ['deck_sub_1'],
+    })).toEqual({ error: 'switches[0] requires provider and fromModel when sessionsOnly=true' });
+
+    expect(validateExecutionPoolBatchSwitchRequest({
+      switches: [{ provider: 'claude-code-sdk', fromModel: 'sonnet', toProvider: 'codex-sdk', toModel: 'gpt-5.4' }],
+      sessionsOnly: true,
+      switchSessions: true,
+      sessionNames: ['deck_sub_1'],
+    })).toEqual({ error: 'switches[0] cannot change provider when sessionsOnly=true (claude-code-sdk -> codex-sdk)' });
+
+    expect(validateExecutionPoolBatchSwitchRequest({
+      switches: [{ provider: 'gemini', fromModel: 'g1', toModel: 'g2' }],
+      sessionsOnly: true,
+      switchSessions: true,
+      sessionNames: ['deck_sub_1'],
+    })).toEqual({ error: 'unsupported provider: gemini' });
+
+    expect(validateExecutionPoolBatchSwitchRequest({
+      switches: [{ provider: 'claude-code-sdk', fromModel: 'sonnet', toModel: 'opus', ccPresetId: '   ' }],
+    })).toEqual({ error: 'switches[0].ccPresetId must be a non-empty string' });
+
+    // Valid request with ccPresetId and sessionsOnly passes
+    const valid = validateExecutionPoolBatchSwitchRequest({
+      switches: [{
+        pool: 'primary',
+        provider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: 'haiku',
+        ccPresetId: ' preset-1 ',
+      }],
+      sessionsOnly: true,
+      switchSessions: true,
+      skipBusySessions: true,
+      sessionNames: ['deck_sub_1', 'deck_sub_1'],
+    });
+    expect(valid).toEqual({
+      switches: [{
+        pool: 'primary',
+        provider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: 'haiku',
+        ccPresetId: 'preset-1',
+      }],
+      switchSessions: true,
+      skipBusySessions: true,
+      sessionNames: ['deck_sub_1'],
+      sessionsOnly: true,
+      dryRun: false,
+    });
+
+    // buildDirectSessionSwitchEntries preserves ccPresetId, recomputes capabilityId, allows excluded dev models
+    const built = buildDirectSessionSwitchEntries([
+      {
+        pool: 'primary',
+        provider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: 'haiku',
+        ccPresetId: 'preset-1',
+      },
+      // No-op skipped
+      {
+        pool: 'economy',
+        provider: 'codex-sdk',
+        fromModel: 'gpt-5.4',
+        toModel: 'gpt-5.4',
+      },
+    ]);
+    expect(built.ok).toBe(true);
+    if (built.ok) {
+      expect(built.matchedEntries).toHaveLength(1);
+      const entry = built.matchedEntries[0]!;
+      expect(entry.pool).toBe('primary');
+      expect(entry.before.ccPresetId).toBe('preset-1');
+      expect(entry.after.ccPresetId).toBe('preset-1');
+      expect(entry.before.capabilityId).toBe(buildSupervisionExecutionCapabilityId({
+        agentType: 'claude-code-sdk',
+        providerFamily: entry.before.providerFamily,
+        runtimeType: entry.before.runtimeType,
+        model: entry.before.model,
+        ccPresetId: 'preset-1',
+      }));
+      expect(entry.after.capabilityId).toBe(buildSupervisionExecutionCapabilityId({
+        agentType: 'claude-code-sdk',
+        providerFamily: entry.after.providerFamily,
+        runtimeType: entry.after.runtimeType,
+        model: entry.after.model,
+        ccPresetId: 'preset-1',
+      }));
+      expect(entry.before.capabilityId).not.toBe(entry.after.capabilityId);
+    }
+
+    // Rejects preset on non-preset backend, removed provider, and cross-provider
+    const badPreset = buildDirectSessionSwitchEntries([
+      { provider: 'agy-sdk', fromModel: 'gemini-3.8-flash-low', toModel: 'gemini-3.8-pro-high', ccPresetId: 'preset-1' },
+    ]);
+    expect(badPreset.ok).toBe(false);
+    const badCross = buildDirectSessionSwitchEntries([
+      { provider: 'claude-code-sdk', fromModel: 'sonnet', toProvider: 'codex-sdk', toModel: 'gpt-5.4' },
+    ]);
+    expect(badCross.ok).toBe(false);
+    const badRemoved = buildDirectSessionSwitchEntries([
+      { provider: 'gemini-sdk', fromModel: 'a', toModel: 'b' },
+    ]);
+    expect(badRemoved.ok).toBe(false);
+  });
+
+  it('handles POST execution-pool/switch-models with sessionsOnly=true without configured pool or mutations', async () => {
+    const { sessionMgmtRoutes } = await import('../src/routes/session-mgmt.js');
+    const db = makeMockDb();
+    const app = new Hono<{ Bindings: { DB: typeof db }; Variables: { userId: string; role: string } }>()
+      .use('*', async (c, next) => {
+        c.set('userId', auditState.actorUserId);
+        c.set('role', 'user');
+        await next();
+      })
+      .route('/api/server', sessionMgmtRoutes as never);
+    // Deliberately leave prefsStore EMPTY (no configured pool!)
+    prefsStore.clear();
+    const initialAudits = auditInserts.length;
+    sendToDaemonMock.mockClear();
+    sendMachineConfigRequestMock.mockReset();
+
+    // 1. Live sessionsOnly switch succeeds without pool config, mutation, or DEFAULTS_UPDATE audit
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+      requestId: 'req-direct-1',
+      ok: true,
+      sessionResults: [{
+        sessionName: 'deck_sub_cx_1',
+        pool: 'primary',
+        fromProvider: 'codex-sdk',
+        toProvider: 'codex-sdk',
+        fromModel: 'gpt-5.4',
+        toModel: 'gpt-5.5',
+        status: 'switched',
+        applied: 'live',
+      }],
+    });
+    const liveRes = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{ pool: 'primary', provider: 'codex-sdk', fromModel: 'gpt-5.4', toModel: 'gpt-5.5' }],
+          sessionNames: ['deck_sub_cx_1'],
+          sessionsOnly: true,
+          switchSessions: true,
+          skipBusySessions: true,
+          dryRun: false,
+          scope: 'device',
+        }),
+      },
+      { DB: db },
+    );
+    expect(liveRes.status).toBe(200);
+    await expect(liveRes.json()).resolves.toMatchObject({
+      ok: true,
+      dryRun: false,
+      configUpdated: false,
+      changed: false,
+      updatedEntries: [],
+      unchangedEntries: [],
+      sessionResults: [expect.objectContaining({ sessionName: 'deck_sub_cx_1', status: 'switched' })],
+    });
+    expect(prefsStore.size).toBe(0);
+    expect(auditInserts).toHaveLength(initialAudits);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // 2. dryRun=true with daemon offline returns 502
+    sendMachineConfigRequestMock.mockRejectedValueOnce(new Error('daemon_offline'));
+    const dryOffline = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{ pool: 'primary', provider: 'codex-sdk', fromModel: 'gpt-5.4', toModel: 'gpt-5.5' }],
+          sessionNames: ['deck_sub_cx_1'],
+          sessionsOnly: true,
+          switchSessions: true,
+          dryRun: true,
+        }),
+      },
+      { DB: db },
+    );
+    expect(dryOffline.status).toBe(502);
+
+    // 3. dryRun=false with daemon error returns 200 with sessionSwitchError surfaced
+    sendMachineConfigRequestMock.mockRejectedValueOnce(new Error('daemon_offline'));
+    const liveOffline = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{ pool: 'primary', provider: 'codex-sdk', fromModel: 'gpt-5.4', toModel: 'gpt-5.5' }],
+          sessionNames: ['deck_sub_cx_1'],
+          sessionsOnly: true,
+          switchSessions: true,
+          dryRun: false,
+        }),
+      },
+      { DB: db },
+    );
+    expect(liveOffline.status).toBe(200);
+    await expect(liveOffline.json()).resolves.toMatchObject({
+      ok: true,
+      configUpdated: false,
+      changed: false,
+      sessionResults: [],
+      sessionSwitchError: 'daemon_offline',
+    });
+
+    // 4. dryRun=true with daemon ok returns preview results without mutations
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+      requestId: 'req-direct-dry',
+      ok: true,
+      sessionResults: [{
+        sessionName: 'deck_sub_cx_1',
+        pool: 'primary',
+        fromProvider: 'codex-sdk',
+        toProvider: 'codex-sdk',
+        fromModel: 'gpt-5.4',
+        toModel: 'gpt-5.5',
+        status: 'would_switch',
+      }],
+    });
+    const dryOk = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{ pool: 'primary', provider: 'codex-sdk', fromModel: 'gpt-5.4', toModel: 'gpt-5.5' }],
+          sessionNames: ['deck_sub_cx_1'],
+          sessionsOnly: true,
+          switchSessions: true,
+          dryRun: true,
+        }),
+      },
+      { DB: db },
+    );
+    expect(dryOk.status).toBe(200);
+    await expect(dryOk.json()).resolves.toMatchObject({
+      ok: true,
+      dryRun: true,
+      configUpdated: false,
+      changed: false,
+      sessionResults: [expect.objectContaining({ sessionName: 'deck_sub_cx_1', status: 'would_switch' })],
+    });
+    expect(prefsStore.size).toBe(0);
+    expect(auditInserts).toHaveLength(initialAudits);
+  });
+
+  it('isolates preset-backed and capabilityId-targeted switches in applyExecutionPoolModelSwitches and POST switch-models', async () => {
+    const { sessionMgmtRoutes } = await import('../src/routes/session-mgmt.js');
+    const db = makeMockDb();
+    const app = new Hono<{ Bindings: { DB: typeof db }; Variables: { userId: string; role: string } }>()
+      .use('*', async (c, next) => {
+        c.set('userId', auditState.actorUserId);
+        c.set('role', 'user');
+        await next();
+      })
+      .route('/api/server', sessionMgmtRoutes as never);
+
+    const makeEntry = (ccPresetId?: string) => {
+      const base = {
+        agentType: 'claude-code-sdk',
+        providerFamily: 'anthropic',
+        runtimeType: 'transport' as const,
+        model: 'claude-sonnet-4-5',
+        ...(ccPresetId !== undefined ? { ccPresetId } : {}),
+        role: 'executor' as const,
+      };
+      return { ...base, capabilityId: buildSupervisionExecutionCapabilityId(base) };
+    };
+    const presetA = makeEntry('preset-A');
+    const presetB = makeEntry('preset-B');
+    const noPreset = makeEntry();
+
+    // Validation rejects empty/whitespace capabilityId, while accepting real long encoded/CJK/128+-char preset capabilityIds
+    expect(validateExecutionPoolBatchSwitchRequest({
+      switches: [{ provider: 'claude-code-sdk', fromModel: 'claude-sonnet-4-5', toModel: 'opus[1M]', capabilityId: '   ' }],
+    })).toEqual({ error: 'switches[0].capabilityId must be a non-empty string' });
+
+    const cjkPresetId = '华东研发团队内部模型服务主线路高性能专用配置';
+    const cjkEntry = makeEntry(cjkPresetId);
+    expect(cjkEntry.capabilityId.length).toBeGreaterThan(256);
+    const specialPresetId = 'team/alpha:prod?region=cn&tier=主线路#1';
+    const specialEntry = makeEntry(specialPresetId);
+    const boundary128PresetId = '中'.repeat(128);
+    const boundary128Entry = makeEntry(boundary128PresetId);
+    const over128PresetId = '超长预设'.repeat(35);
+    const over128Entry = makeEntry(over128PresetId);
+
+    for (const longEntry of [cjkEntry, specialEntry, boundary128Entry, over128Entry]) {
+      const validated = validateExecutionPoolBatchSwitchRequest({
+        switches: [{
+          pool: 'primary',
+          capabilityId: longEntry.capabilityId,
+          ccPresetId: longEntry.ccPresetId,
+          provider: 'claude-code-sdk',
+          fromModel: 'claude-sonnet-4-5',
+          toModel: 'opus[1M]',
+        }],
+        switchSessions: true,
+        scope: 'account',
+      });
+      expect(validated).not.toHaveProperty('error');
+    }
+
+    // Route POST switch-models with long CJK + encoded + 128-char preset entries updates and dispatches ONLY the exact target
+    const longPools = {
+      state: 'configured' as const,
+      primaryDevelopmentPool: {
+        configs: [cjkEntry, specialEntry, boundary128Entry, over128Entry, noPreset],
+        controls: makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }).executionPools.primaryDevelopmentPool.controls,
+      },
+      economyTaskPool: {
+        configs: [],
+        controls: makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }).executionPools.economyTaskPool.controls,
+      },
+    };
+    const longCfg = {
+      ...makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }),
+      executionPools: longPools,
+    };
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(longCfg));
+    sendMachineConfigRequestMock.mockReset();
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+      requestId: 'req-cjk-preset',
+      ok: true,
+      sessionResults: [{
+        sessionName: 'deck_sub_cjk',
+        pool: 'primary',
+        fromProvider: 'claude-code-sdk',
+        toProvider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: 'opus[1M]',
+        status: 'switched',
+      }],
+    });
+    const cjkRes = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{
+            pool: 'primary',
+            capabilityId: cjkEntry.capabilityId,
+            ccPresetId: cjkPresetId,
+            provider: 'claude-code-sdk',
+            fromModel: 'claude-sonnet-4-5',
+            toModel: 'opus[1M]',
+          }],
+          switchSessions: true,
+          scope: 'account',
+        }),
+      },
+      { DB: db },
+    );
+    expect(cjkRes.status).toBe(200);
+    const savedLong = JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!) as typeof longCfg;
+    const savedLongPrimary = savedLong.executionPools.primaryDevelopmentPool.configs;
+    expect(savedLongPrimary.find((c) => c.ccPresetId === cjkPresetId)?.model).toBe('opus[1M]');
+    expect(savedLongPrimary.find((c) => c.ccPresetId === specialPresetId)?.model).toBe('claude-sonnet-4-5');
+    expect(savedLongPrimary.find((c) => c.ccPresetId === boundary128PresetId)?.model).toBe('claude-sonnet-4-5');
+    expect(savedLongPrimary.find((c) => c.ccPresetId === over128PresetId)?.model).toBe('claude-sonnet-4-5');
+    expect(savedLongPrimary.find((c) => c.ccPresetId === undefined)?.model).toBe('claude-sonnet-4-5');
+    expect(sendMachineConfigRequestMock).toHaveBeenCalledTimes(1);
+    const cjkRpc = sendMachineConfigRequestMock.mock.calls[0]?.[0] as { matchedEntries: Array<{ before: { capabilityId: string } }> };
+    expect(cjkRpc.matchedEntries.map((m) => m.before.capabilityId)).toEqual([cjkEntry.capabilityId]);
+
+    const pools = {
+      state: 'configured' as const,
+      primaryDevelopmentPool: {
+        configs: [presetA, presetB, noPreset],
+        controls: makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }).executionPools.primaryDevelopmentPool.controls,
+      },
+      economyTaskPool: {
+        configs: [],
+        controls: makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }).executionPools.economyTaskPool.controls,
+      },
+    };
+
+    // 1. ccPresetId-scoped rule matches ONLY presetA
+    const onlyA = applyExecutionPoolModelSwitches(pools, [{
+      pool: 'primary',
+      provider: 'claude-code-sdk',
+      fromModel: 'claude-sonnet-4-5',
+      ccPresetId: 'preset-A',
+      toModel: 'opus[1M]',
+    }]);
+    expect(onlyA.ok).toBe(true);
+    if (onlyA.ok) {
+      expect(onlyA.matchedEntries.map((m) => m.before.capabilityId)).toEqual([presetA.capabilityId]);
+    }
+
+    // 2. capabilityId-scoped rule matches ONLY noPreset
+    const onlyNoPreset = applyExecutionPoolModelSwitches(pools, [{
+      pool: 'primary',
+      capabilityId: noPreset.capabilityId,
+      provider: 'claude-code-sdk',
+      fromModel: 'claude-sonnet-4-5',
+      toModel: 'opus[1M]',
+    }]);
+    expect(onlyNoPreset.ok).toBe(true);
+    if (onlyNoPreset.ok) {
+      expect(onlyNoPreset.matchedEntries.map((m) => m.before.capabilityId)).toEqual([noPreset.capabilityId]);
+    }
+
+    // 3. Batch wildcard rule (no ccPresetId, no capabilityId) still matches all three
+    const allThree = applyExecutionPoolModelSwitches(pools, [{
+      pool: 'primary',
+      provider: 'claude-code-sdk',
+      fromModel: 'claude-sonnet-4-5',
+      toModel: 'opus[1M]',
+    }]);
+    expect(allThree.ok).toBe(true);
+    if (allThree.ok) {
+      expect(allThree.matchedEntries.map((m) => m.before.capabilityId)).toEqual([
+        presetA.capabilityId,
+        presetB.capabilityId,
+        noPreset.capabilityId,
+      ]);
+    }
+
+    // 4. Route POST switch-models with capabilityId + ccPresetId updates and dispatches ONLY presetA
+    const baseCfg = {
+      ...makePoolConfig({ model: 'claude-sonnet-4-5', concurrency: 4 }),
+      executionPools: pools,
+    };
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(baseCfg));
+    sendMachineConfigRequestMock.mockReset();
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+      requestId: 'req-preset-a',
+      ok: true,
+      sessionResults: [{
+        sessionName: 'deck_sub_preset_a',
+        pool: 'primary',
+        fromProvider: 'claude-code-sdk',
+        toProvider: 'claude-code-sdk',
+        fromModel: 'claude-sonnet-4-5',
+        toModel: 'opus[1M]',
+        status: 'switched',
+      }],
+    });
+    const res = await app.request(
+      '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          switches: [{
+            pool: 'primary',
+            capabilityId: presetA.capabilityId,
+            ccPresetId: 'preset-A',
+            provider: 'claude-code-sdk',
+            fromModel: 'claude-sonnet-4-5',
+            toModel: 'opus[1M]',
+          }],
+          switchSessions: true,
+          scope: 'account',
+        }),
+      },
+      { DB: db },
+    );
+    expect(res.status).toBe(200);
+    const saved = JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!) as typeof baseCfg;
+    const savedPrimary = saved.executionPools.primaryDevelopmentPool.configs;
+    expect(savedPrimary.find((c) => c.ccPresetId === 'preset-A')?.model).toBe('opus[1M]');
+    expect(savedPrimary.find((c) => c.ccPresetId === 'preset-B')?.model).toBe('claude-sonnet-4-5');
+    expect(savedPrimary.find((c) => c.ccPresetId === undefined)?.model).toBe('claude-sonnet-4-5');
+    expect(sendMachineConfigRequestMock).toHaveBeenCalledTimes(1);
+    const rpcPayload = sendMachineConfigRequestMock.mock.calls[0]?.[0] as { matchedEntries: Array<{ before: { capabilityId: string } }> };
+    expect(rpcPayload.matchedEntries.map((m) => m.before.capabilityId)).toEqual([presetA.capabilityId]);
   });
 });

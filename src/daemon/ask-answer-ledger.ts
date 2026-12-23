@@ -28,6 +28,10 @@ export interface LatestQuestionBinding {
   eventId?: string;
 }
 
+export interface ProcessInterruptibleQuestion extends LatestQuestionBinding {
+  sessionAuthority?: string;
+}
+
 const MAX_TRACKED = 512;
 
 interface TrackedCommandEntry {
@@ -69,6 +73,7 @@ export class AskAnswerLedger {
   private readonly cancelledQuestions = new Set<string>();
   private readonly latestQuestionBySession = new Map<string, string>();
   private readonly latestQuestionBindingBySession = new Map<string, LatestQuestionBinding>();
+  private readonly liveProcessQuestions = new Map<string, ProcessInterruptibleQuestion>();
 
   static resolveQuestionKey(toolUseId?: string, eventId?: string): string | undefined {
     return resolveAskQuestionKey(toolUseId, eventId);
@@ -114,8 +119,19 @@ export class AskAnswerLedger {
    * Claim the question for this command, distinguishing an active/unconfirmed
    * in-flight holder from an already authoritatively answered question.
    */
-  claimQuestionStatus(sessionName: string, toolUseId: string, commandId: string): 'claimed' | 'in_flight' | 'already_answered' {
+  claimQuestionStatus(
+    sessionName: string,
+    toolUseId: string,
+    commandId: string,
+    binding?: { toolUseId?: string; eventId?: string },
+  ): 'claimed' | 'in_flight' | 'already_answered' | 'cancelled' {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (
+      this.cancelledQuestions.has(key)
+      || this.isQuestionCancelledForTarget(sessionName, binding?.toolUseId ?? toolUseId, binding?.eventId)
+    ) {
+      return 'cancelled';
+    }
     if (this.asyncQuestions.get(key)?.answered || this.answeredByToolResult.has(key)) return 'already_answered';
     const holder = this.answered.get(key);
     if (holder !== undefined && holder !== commandId) {
@@ -192,21 +208,18 @@ export class AskAnswerLedger {
     if (outcome.status === 'accepted' && toolUseId) {
       const question = this.asyncQuestions.get(AskAnswerLedger.questionKey(sessionName, toolUseId));
       if (question) question.answered = true;
+      this.clearProcessInterruptibleQuestion(sessionName, toolUseId);
     }
     if (!preserveClaim && toolUseId) {
       this.releaseQuestionClaim(sessionName, toolUseId, commandId);
     }
   }
 
-  /** Record the newest ask.question identity surfaced for a session so older superseded questions can be rejected. */
-  recordQuestion(
-    sessionName: string,
-    toolUseId: string,
+  private recordLatestQuestionBinding(
+    trimmedSession: string,
+    trimmedId: string,
     binding?: { toolUseId?: string; eventId?: string },
   ): void {
-    const trimmedSession = sessionName.trim();
-    const trimmedId = toolUseId.trim();
-    if (!trimmedSession || !trimmedId) return;
     const trimmedToolUseId = typeof binding?.toolUseId === 'string' && binding.toolUseId.trim()
       ? binding.toolUseId.trim()
       : (!binding ? trimmedId : undefined);
@@ -221,11 +234,76 @@ export class AskAnswerLedger {
       ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
     });
     evictOldest(this.latestQuestionBindingBySession);
+  }
+
+  /** Record the newest ask.question identity surfaced for a session so older superseded questions can be rejected. */
+  recordQuestion(
+    sessionName: string,
+    toolUseId: string,
+    binding?: { toolUseId?: string; eventId?: string },
+  ): void {
+    const trimmedSession = sessionName.trim();
+    const trimmedId = toolUseId.trim();
+    if (!trimmedSession || !trimmedId) return;
+    this.recordLatestQuestionBinding(trimmedSession, trimmedId, binding);
     AskAnswerLedger.addBoundedKey(this.liveQuestions, AskAnswerLedger.questionKey(trimmedSession, trimmedId));
   }
 
   getLatestQuestionBinding(sessionName: string): LatestQuestionBinding | undefined {
     return this.latestQuestionBindingBySession.get(sessionName.trim());
+  }
+
+  /**
+   * Record a live, blocking, non-replayed question on a process/tmux session
+   * that is eligible for physical `Escape` interruption until superseded by
+   * user input, resolved, failed, cancelled, or replaced by a new session instance.
+   */
+  recordProcessInterruptibleQuestion(
+    sessionName: string,
+    key: string,
+    binding?: { toolUseId?: string; eventId?: string },
+    sessionAuthority?: string,
+  ): void {
+    const trimmedSession = sessionName.trim();
+    const trimmedKey = key.trim();
+    if (!trimmedSession || !trimmedKey) return;
+    const trimmedToolUseId = typeof binding?.toolUseId === 'string' && binding.toolUseId.trim()
+      ? binding.toolUseId.trim()
+      : undefined;
+    const trimmedEventId = typeof binding?.eventId === 'string' && binding.eventId.trim()
+      ? binding.eventId.trim()
+      : undefined;
+    this.liveProcessQuestions.set(trimmedSession, {
+      key: trimmedKey,
+      ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
+      ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
+      ...(sessionAuthority ? { sessionAuthority } : {}),
+    });
+    evictOldest(this.liveProcessQuestions);
+  }
+
+  getProcessInterruptibleQuestion(sessionName: string): ProcessInterruptibleQuestion | undefined {
+    return this.liveProcessQuestions.get(sessionName.trim());
+  }
+
+  clearProcessInterruptibleQuestion(sessionName: string, key?: string): void {
+    const trimmedSession = sessionName.trim();
+    if (!trimmedSession) return;
+    if (key === undefined) {
+      this.liveProcessQuestions.delete(trimmedSession);
+      return;
+    }
+    const trimmedKey = key.trim();
+    const cur = this.liveProcessQuestions.get(trimmedSession);
+    if (!cur || !trimmedKey) return;
+    if (
+      cur.key === trimmedKey
+      || cur.toolUseId === trimmedKey
+      || cur.eventId === trimmedKey
+      || `event:${cur.eventId}` === trimmedKey
+    ) {
+      this.liveProcessQuestions.delete(trimmedSession);
+    }
   }
 
   private getMatchingNonConflictingBinding(
@@ -289,6 +367,7 @@ export class AskAnswerLedger {
     if (!trimmedSession || !trimmedId) return;
     const key = AskAnswerLedger.questionKey(trimmedSession, trimmedId);
     this.liveQuestions.delete(key);
+    this.clearProcessInterruptibleQuestion(trimmedSession, trimmedId);
     AskAnswerLedger.addBoundedKey(this.cancelledQuestions, key);
   }
 
@@ -326,9 +405,43 @@ export class AskAnswerLedger {
     toolUseId: string,
     prompt: string,
     source: 'ask_question' | 'tool_call' = 'ask_question',
+    binding?: { toolUseId?: string; eventId?: string },
+  ): void {
+    const trimmedSession = sessionName.trim();
+    const trimmedId = toolUseId.trim();
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    this.liveQuestions.delete(AskAnswerLedger.questionKey(trimmedSession, trimmedId));
+    if (source === 'tool_call' && this.failedFallbackToolResults.has(key)) return;
+    const existing = this.asyncQuestions.get(key);
+    if (!existing) {
+      this.asyncQuestions.set(key, { prompt, source });
+      evictOldest(this.asyncQuestions);
+      if (trimmedSession && trimmedId) {
+        this.recordLatestQuestionBinding(trimmedSession, trimmedId, binding);
+      }
+      return;
+    }
+    if (source === 'ask_question') {
+      existing.prompt = prompt;
+      existing.source = 'ask_question';
+      if (trimmedSession && trimmedId) {
+        this.recordLatestQuestionBinding(trimmedSession, trimmedId, binding);
+      }
+    }
+  }
+
+  /**
+   * Populate the recoverable async prompt cache from persisted timeline history
+   * without mutating `latestQuestionBySession`, `latestQuestionBindingBySession`,
+   * or live blocking question state so an active newer question stays cancellable.
+   */
+  cacheRecoveredAsyncQuestion(
+    sessionName: string,
+    toolUseId: string,
+    prompt: string,
+    source: 'ask_question' | 'tool_call' = 'ask_question',
   ): void {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
-    this.liveQuestions.delete(AskAnswerLedger.questionKey(sessionName.trim(), toolUseId.trim()));
     if (source === 'tool_call' && this.failedFallbackToolResults.has(key)) return;
     const existing = this.asyncQuestions.get(key);
     if (!existing) {
@@ -345,6 +458,7 @@ export class AskAnswerLedger {
   markFailedToolResult(sessionName: string, toolUseId: string): void {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
     this.liveQuestions.delete(AskAnswerLedger.questionKey(sessionName.trim(), toolUseId.trim()));
+    this.clearProcessInterruptibleQuestion(sessionName, toolUseId);
     AskAnswerLedger.addBoundedKey(this.failedFallbackToolResults, key);
     const existing = this.asyncQuestions.get(key);
     if (existing && existing.source === 'tool_call') {
@@ -372,6 +486,7 @@ export class AskAnswerLedger {
     if (this.mcpAskQuestions.has(key)) return;
     AskAnswerLedger.addBoundedKey(this.answeredByToolResult, key);
     this.liveQuestions.delete(AskAnswerLedger.questionKey(sessionName.trim(), toolUseId.trim()));
+    this.clearProcessInterruptibleQuestion(sessionName, toolUseId);
     const existing = this.asyncQuestions.get(key);
     if (existing) {
       existing.answered = true;
@@ -397,6 +512,7 @@ export class AskAnswerLedger {
     this.answered.clear();
     this.latestQuestionBySession.clear();
     this.latestQuestionBindingBySession.clear();
+    this.liveProcessQuestions.clear();
     this.asyncQuestions.clear();
     this.failedFallbackToolResults.clear();
     this.answeredByToolResult.clear();

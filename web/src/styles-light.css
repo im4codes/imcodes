@@ -9251,8 +9251,13 @@ html[data-theme="light"] .single-agent-dialog-checkbox {
 
 html[data-theme="light"] .session-settings-pool-model-select {
   color: var(--light-text);
+  opacity: 1;
   background: #ffffff;
-  border-color: var(--light-border);
+  border-color: var(--light-border-strong);
+}
+
+html[data-theme="light"] .session-settings-pool-model-select:disabled {
+  cursor: default;
 }
 
 html[data-theme="light"] .session-settings-pool-quick-feedback.is-success {
@@ -9261,6 +9266,15 @@ html[data-theme="light"] .session-settings-pool-quick-feedback.is-success {
 
 html[data-theme="light"] .session-settings-pool-quick-feedback.is-error {
   color: #b91c1c;
+}
+
+html[data-theme="light"] .session-settings-pool-option.is-switching {
+  border-color: #38bdf8;
+  background: #f0f9ff;
+}
+
+html[data-theme="light"] .session-settings-pool-switching-badge {
+  color: #0369a1;
 }
 
 html[data-theme="light"] .session-identity-tab-list button.active {
@@ -10036,6 +10050,48 @@ html[data-theme="light"] .remote-desktop-virtual-mouse-handle span {
   color: #0369a1;
   border-color: rgba(2, 132, 199, 0.34);
   box-shadow: inset 0 0 10px rgba(14, 165, 233, 0.14), 0 0 8px rgba(14, 165, 233, 0.10);
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-switcher {
+  color: #0f172a;
+  background: linear-gradient(180deg, rgb(255 255 255 / 72%), rgb(236 244 254 / 64%));
+  border-color: rgb(14 116 144 / 22%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 88%),
+    0 6px 18px rgb(15 23 42 / 14%),
+    0 0 12px rgb(14 165 233 / 10%);
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-switcher:hover,
+html[data-theme="light"] .remote-desktop-macos-space-switcher:focus-within,
+html[data-theme="light"] .remote-desktop-macos-space-switcher:active {
+  border-color: rgb(14 116 144 / 44%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 96%),
+    0 8px 22px rgb(15 23 42 / 20%),
+    0 0 16px rgb(14 165 233 / 18%);
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-btn {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-btn:hover:not(:disabled) {
+  background: rgb(14 165 233 / 14%);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled) {
+  background: rgb(14 165 233 / 24%);
+  color: #0c4a6e;
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-btn:focus-visible {
+  outline-color: rgb(2 132 199 / 72%);
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-divider {
+  background: linear-gradient(180deg, transparent, rgb(14 116 144 / 24%), transparent);
 }
 
 html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button.is-active,
@@ -11202,7 +11258,7 @@ html[data-theme="light"] .session-settings-pool-add:disabled,
 html[data-theme="light"] .session-agent-refresh-btn:disabled,
 html[data-theme="light"] .session-agent-card:disabled,
 html[data-theme="light"] .session-agent-card.is-unavailable,
-html[data-theme="light"] .session-settings-pool-option.is-configured-only,
+html[data-theme="light"] .session-settings-pool-option.is-configured-only .session-settings-pool-option-label,
 html[data-theme="light"] .shared-entry-row:disabled,
 html[data-theme="light"] .shared-entries-refresh:disabled,
 html[data-theme="light"] .share-revoke-btn:disabled,
@@ -12189,6 +12245,7 @@ html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data
   .session-settings-dialog,
   .remote-desktop-mobile-keyboard,
   .remote-desktop-virtual-mouse,
+  .remote-desktop-macos-space-switcher,
   .voice-overlay,
   .voice-hold-hud,
   .voice-hold-hud-card
@@ -13442,6 +13499,7 @@ html[data-theme="light"][data-native-platform="ios"] :is(
   .session-settings-dialog,
   .remote-desktop-mobile-keyboard,
   .remote-desktop-virtual-mouse,
+  .remote-desktop-macos-space-switcher,
   .voice-overlay,
   .voice-hold-hud,
   .voice-hold-hud-card,

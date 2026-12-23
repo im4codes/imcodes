@@ -125,7 +125,7 @@ describe('ask.question timeline card in ChatView', () => {
     expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
     const history = container.querySelector('[data-event-id="cancel-1"]');
     expect(history?.getAttribute('data-ask-state')).toBe('unanswered');
-    expect(history?.querySelector('.ask-question-compact-badge.is-unanswered')?.textContent).toBe('Question asked');
+    expect(history?.querySelector('.ask-question-compact-badge.is-unanswered')?.textContent).toBe('Cancelled');
     expect(history?.querySelector('.ask-question-compact-answer')).toBeNull();
 
     rerender(renderPane([event, makeTextEvent('u-2', 'user.message', 'An unrelated message')], dismissed));
@@ -1561,7 +1561,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     // Explicitly inline-cancelled card stays compact unanswered
     const inlineClosedCard = container.querySelector('[data-event-id="ask-reopen-inline"]');
     expect(inlineClosedCard?.getAttribute('data-ask-state')).toBe('unanswered');
-    expect(inlineClosedCard?.querySelector('.ask-question-compact-badge.is-unanswered')?.textContent).toBe('Question asked');
+    expect(inlineClosedCard?.querySelector('.ask-question-compact-badge.is-unanswered')?.textContent).toBe('Cancelled');
 
     // Popup-dismissed ('d') questions remain interactive in both timeline and dock
     expect(screen.getByTestId('chat-pending-ask-dock')).toBeTruthy();

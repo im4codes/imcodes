@@ -2,22 +2,24 @@ import { WebSocket } from 'ws';
 import { deriveDisplayName } from '../../../shared/machine-reference.js';
 import {
   REMOTE_VOICE_ERROR_CODES,
+  REMOTE_VOICE_HTTP_ASR_INITIAL_STRIDE_MS,
   REMOTE_VOICE_HTTP_ASR_MAX_AUDIO_BYTES,
-  REMOTE_VOICE_HTTP_ASR_MAX_RESPONSE_BYTES,
+  REMOTE_VOICE_HTTP_ASR_MAX_SEGMENT_MS,
+  REMOTE_VOICE_HTTP_ASR_STRIDE_MS,
   REMOTE_VOICE_HTTP_ASR_TIMEOUT_MS,
   REMOTE_VOICE_MAX_SESSION_DURATION_MS,
   REMOTE_VOICE_MODEL_LABELS,
   REMOTE_VOICE_PROVIDER_NICKNAMES_PREF_KEY,
+  REMOTE_VOICE_SAMPLE_RATE,
   REMOTE_VOICE_SERVER_SHARED_SETTING_KEY,
   REMOTE_VOICE_SESSION_IDLE_TIMEOUT_MS,
   REMOTE_VOICE_SESSION_READY_TIMEOUT_MS,
   formatDefaultRemoteVoiceNickname,
-  formatVoiceHotwordsContext,
   isValidRemoteVoiceModelRegistration,
+  joinRemoteVoiceTranscriptSegments,
   parseProviderNicknamesPref,
   parseRemoteVoiceInboundFrame,
   parseServerSharedProvidersSetting,
-  resolveOpenAiTranscriptionEndpoint,
   resolveSessionTranscriptResult,
   sanitizeCrossAccountOwnerLabel,
   sanitizeRemoteVoiceDeviceName,
@@ -32,7 +34,7 @@ import {
   type RemoteVoiceServerFrame,
   type RemoteVoiceServerSharedEntry,
 } from '../../../shared/remote-voice.js';
-import { hasPcm16SpeechEnergy } from '../../../shared/voice-hotwords.js';
+import { hasPcm16SpeechEnergy, stripVoiceHotwordHallucination } from '../../../shared/voice-hotwords.js';
 import type { Database } from '../db/client.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { getSetting, getUserById, getUserPref } from '../db/queries.js';
@@ -44,11 +46,10 @@ import {
   type LiveCompanionConnectionEntry,
 } from '../security/companion-ws.js';
 import { ACCOUNT_WS_CLOSE_CODE } from '../../../shared/user-status.js';
+import logger from '../util/logger.js';
 import {
-  encodePcm16MonoToWav,
   loadRuntimeServerAsrServices,
-  normalizeAsrLanguage,
-  readAsrResponseTextBounded,
+  requestHttpAsrTranscription,
   type RuntimeServerAsrService,
   type ServerAsrEnvInput,
 } from './remote-voice-asr.js';
@@ -199,8 +200,19 @@ interface ActiveVoiceSession {
   locale?: string;
   sampleRate?: number;
   hotwords?: string[];
-  audioChunks?: Buffer[];
   totalAudioBytes?: number;
+  activeSegmentChunks?: Buffer[];
+  activeSegmentBytes?: number;
+  lastDecodedSegmentBytes?: number;
+  lastAttemptedSegmentBytes?: number;
+  pendingAudioChunks?: Buffer[];
+  pendingAudioBytes?: number;
+  committedText?: string;
+  activeText?: string;
+  lastEmittedText?: string;
+  decodeInFlight?: boolean;
+  inFlightDecodedBytes?: number;
+  partialAbortController?: AbortController;
   lastNonEmptyText?: string;
   stopping?: boolean;
   abortController?: AbortController;
@@ -211,10 +223,84 @@ export interface RemoteVoiceHubOptions {
   idleTimeoutMs?: number;
   maxSessionDurationMs?: number;
   httpAsrTimeoutMs?: number;
+  httpAsrInitialStrideMs?: number;
+  httpAsrStrideMs?: number;
+  httpAsrMaxSegmentMs?: number;
   providerLivenessIntervalMs?: number;
   providerStaleTimeoutMs?: number;
   readyProbeGraceMs?: number;
   fetchFn?: typeof fetch;
+}
+
+function safePcmByteLen(sampleRate: number, ms: number): number {
+  const rate = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : REMOTE_VOICE_SAMPLE_RATE;
+  const samples = Math.max(1, Math.round((rate * ms) / 1000));
+  return samples * 2;
+}
+
+function concatPcmChunks(chunks: readonly Buffer[], totalBytes: number): Buffer {
+  if (totalBytes <= 0 || chunks.length === 0) return Buffer.alloc(0);
+  if (chunks.length === 1) return chunks[0]!;
+  return Buffer.concat(chunks, totalBytes);
+}
+
+function slicePcmChunks(chunks: readonly Buffer[], startByte: number, endByte: number): Buffer {
+  if (endByte <= startByte || chunks.length === 0) return Buffer.alloc(0);
+  const out: Buffer[] = [];
+  let cursor = 0;
+  let copied = 0;
+  for (const chunk of chunks) {
+    const chunkStart = cursor;
+    const chunkEnd = cursor + chunk.length;
+    cursor = chunkEnd;
+    if (chunkEnd <= startByte) continue;
+    if (chunkStart >= endByte) break;
+    const sliceStart = Math.max(0, startByte - chunkStart);
+    const sliceEnd = Math.min(chunk.length, endByte - chunkStart);
+    if (sliceEnd > sliceStart) {
+      const part = chunk.subarray(sliceStart, sliceEnd);
+      out.push(part);
+      copied += part.length;
+    }
+  }
+  return copied > 0 ? concatPcmChunks(out, copied) : Buffer.alloc(0);
+}
+
+function fillActiveSegmentFromPending(session: ActiveVoiceSession, maxSegmentBytes: number): void {
+  const pending = session.pendingAudioChunks;
+  if (!pending || pending.length === 0) return;
+  let activeBytes = session.activeSegmentBytes ?? 0;
+  let space = maxSegmentBytes - activeBytes;
+  // Never split a 16-bit PCM sample across segments.
+  space -= space % 2;
+  if (space <= 0) return;
+
+  session.activeSegmentChunks ??= [];
+  let pendingBytes = session.pendingAudioBytes ?? 0;
+  while (pending.length > 0 && space > 0) {
+    const head = pending[0]!;
+    if (head.length <= space) {
+      session.activeSegmentChunks.push(head);
+      activeBytes += head.length;
+      pendingBytes -= head.length;
+      space -= head.length;
+      pending.shift();
+    } else {
+      const take = space;
+      session.activeSegmentChunks.push(head.subarray(0, take));
+      pending[0] = head.subarray(take);
+      activeBytes += take;
+      pendingBytes -= take;
+      space = 0;
+    }
+  }
+  session.activeSegmentBytes = activeBytes;
+  session.pendingAudioBytes = Math.max(0, pendingBytes);
+}
+
+function abortHttpAsrSession(session: ActiveVoiceSession): void {
+  session.partialAbortController?.abort();
+  session.abortController?.abort();
 }
 
 const DEFAULT_PROVIDER_LIVENESS_INTERVAL_MS = 30_000;
@@ -248,6 +334,9 @@ export class RemoteVoiceHub {
   private readonly idleTimeoutMs: number;
   private readonly maxSessionDurationMs: number;
   private readonly httpAsrTimeoutMs: number;
+  private readonly httpAsrInitialStrideMs: number;
+  private readonly httpAsrStrideMs: number;
+  private readonly httpAsrMaxSegmentMs: number;
   private readonly providerLivenessIntervalMs: number;
   private readonly providerStaleTimeoutMs: number;
   private readonly readyProbeGraceMs: number;
@@ -272,6 +361,9 @@ export class RemoteVoiceHub {
     this.idleTimeoutMs = options.idleTimeoutMs ?? REMOTE_VOICE_SESSION_IDLE_TIMEOUT_MS;
     this.maxSessionDurationMs = options.maxSessionDurationMs ?? REMOTE_VOICE_MAX_SESSION_DURATION_MS;
     this.httpAsrTimeoutMs = options.httpAsrTimeoutMs ?? REMOTE_VOICE_HTTP_ASR_TIMEOUT_MS;
+    this.httpAsrInitialStrideMs = options.httpAsrInitialStrideMs ?? REMOTE_VOICE_HTTP_ASR_INITIAL_STRIDE_MS;
+    this.httpAsrStrideMs = options.httpAsrStrideMs ?? REMOTE_VOICE_HTTP_ASR_STRIDE_MS;
+    this.httpAsrMaxSegmentMs = options.httpAsrMaxSegmentMs ?? REMOTE_VOICE_HTTP_ASR_MAX_SEGMENT_MS;
     this.providerLivenessIntervalMs = options.providerLivenessIntervalMs ?? DEFAULT_PROVIDER_LIVENESS_INTERVAL_MS;
     this.providerStaleTimeoutMs = options.providerStaleTimeoutMs ?? DEFAULT_PROVIDER_STALE_TIMEOUT_MS;
     this.readyProbeGraceMs = options.readyProbeGraceMs ?? DEFAULT_READY_PROBE_GRACE_MS;
@@ -378,7 +470,7 @@ export class RemoteVoiceHub {
       if (session.kind !== 'http_asr') continue;
       const activeSvc = next.get(session.providerDeviceId);
       if (!activeSvc || !activeSvc.enabled) {
-        session.abortController?.abort();
+        abortHttpAsrSession(session);
         this.failSession(sessionId, REMOTE_VOICE_ERROR_CODES.PROVIDER_OFFLINE, 'Speech service unavailable');
       }
     }
@@ -709,7 +801,7 @@ export class RemoteVoiceHub {
       }
     }
     for (const [sessionId, session] of [...this.sessions]) {
-      session.abortController?.abort();
+      abortHttpAsrSession(session);
       this.cleanupSession(sessionId);
     }
     for (const [userId, sockets] of [...this.userSockets]) {
@@ -807,7 +899,7 @@ export class RemoteVoiceHub {
             if (session.providerWs) {
               safeSendWs(session.providerWs, { type: 'voice.session.abort', sessionId: parsed.sessionId });
             }
-            session.abortController?.abort();
+            abortHttpAsrSession(session);
             this.cleanupSession(parsed.sessionId);
           }
           return;
@@ -1031,8 +1123,17 @@ export class RemoteVoiceHub {
         locale: frame.locale,
         sampleRate: frame.sampleRate,
         ...(frame.hotwords && frame.hotwords.length > 0 ? { hotwords: [...frame.hotwords] } : {}),
-        audioChunks: [],
         totalAudioBytes: 0,
+        activeSegmentChunks: [],
+        activeSegmentBytes: 0,
+        lastDecodedSegmentBytes: 0,
+        lastAttemptedSegmentBytes: 0,
+        pendingAudioChunks: [],
+        pendingAudioBytes: 0,
+        committedText: '',
+        activeText: '',
+        lastEmittedText: '',
+        decodeInFlight: false,
         stopping: false,
         abortController: new AbortController(),
       };
@@ -1041,7 +1142,7 @@ export class RemoteVoiceHub {
       session.durationTimer = unrefTimer(setTimeout(() => {
         const current = this.sessions.get(frame.sessionId);
         if (!current) return;
-        current.abortController?.abort();
+        abortHttpAsrSession(current);
         this.failSession(frame.sessionId, REMOTE_VOICE_ERROR_CODES.SESSION_TIMEOUT, 'Session exceeded maximum duration');
       }, this.maxSessionDurationMs));
 
@@ -1137,7 +1238,7 @@ export class RemoteVoiceHub {
       if (session.providerWs) {
         safeSendWs(session.providerWs, { type: 'voice.session.abort', sessionId: session.sessionId });
       }
-      session.abortController?.abort();
+      abortHttpAsrSession(session);
       this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.SESSION_TIMEOUT, 'Session idle timeout');
     }, this.idleTimeoutMs));
   }
@@ -1158,13 +1259,31 @@ export class RemoteVoiceHub {
       const chunk = Buffer.from(pcmBase64, 'base64');
       const nextBytes = (session.totalAudioBytes ?? 0) + chunk.length;
       if (nextBytes > REMOTE_VOICE_HTTP_ASR_MAX_AUDIO_BYTES) {
+        abortHttpAsrSession(session);
         this.failSession(sessionId, REMOTE_VOICE_ERROR_CODES.CHUNK_TOO_LARGE, 'Audio buffer exceeds max size');
         return;
       }
-      session.audioChunks ??= [];
-      session.audioChunks.push(chunk);
       session.totalAudioBytes = nextBytes;
+      session.pendingAudioChunks ??= [];
+      session.pendingAudioChunks.push(chunk);
+      session.pendingAudioBytes = (session.pendingAudioBytes ?? 0) + chunk.length;
+
+      const sampleRate = session.sampleRate ?? REMOTE_VOICE_SAMPLE_RATE;
+      const initialStrideBytes = safePcmByteLen(sampleRate, this.httpAsrInitialStrideMs);
+      const strideBytes = safePcmByteLen(sampleRate, this.httpAsrStrideMs);
+      const maxSegmentBytes = safePcmByteLen(sampleRate, this.httpAsrMaxSegmentMs);
+
+      fillActiveSegmentFromPending(session, maxSegmentBytes);
       this.resetIdleTimer(session);
+
+      const lastAttempted = session.lastAttemptedSegmentBytes ?? 0;
+      const activeBytes = session.activeSegmentBytes ?? 0;
+      const newAttemptedBytes = activeBytes - lastAttempted;
+      const neededBytes = lastAttempted === 0 ? initialStrideBytes : strideBytes;
+      const segmentReadyToCommit = activeBytes >= maxSegmentBytes && (session.pendingAudioBytes ?? 0) > 0;
+      if (!session.decodeInFlight && (newAttemptedBytes >= neededBytes || segmentReadyToCommit)) {
+        void this.drainHttpAsrLoop(session);
+      }
       return;
     }
 
@@ -1191,7 +1310,7 @@ export class RemoteVoiceHub {
 
     if (session.kind === 'http_asr') {
       if (type === 'voice.session.abort') {
-        session.abortController?.abort();
+        abortHttpAsrSession(session);
         this.cleanupSession(sessionId);
         return;
       }
@@ -1203,10 +1322,20 @@ export class RemoteVoiceHub {
       }
       const svc = this.serverAsrServices.get(session.providerDeviceId);
       if (!svc || !svc.enabled) {
+        abortHttpAsrSession(session);
         this.failSession(sessionId, REMOTE_VOICE_ERROR_CODES.PROVIDER_OFFLINE, 'Speech service unavailable');
         return;
       }
-      void this.runHttpAsrTranscription(session, svc);
+      if (session.decodeInFlight) {
+        const hasNewAudioSinceInFlight =
+          (session.activeSegmentBytes ?? 0) > (session.inFlightDecodedBytes ?? 0)
+          || (session.pendingAudioBytes ?? 0) > 0;
+        if (hasNewAudioSinceInFlight && session.partialAbortController) {
+          session.partialAbortController.abort();
+        }
+        return;
+      }
+      void this.drainHttpAsrLoop(session);
       return;
     }
 
@@ -1222,132 +1351,277 @@ export class RemoteVoiceHub {
     }
   }
 
-  private async runHttpAsrTranscription(
-    session: ActiveVoiceSession,
-    svc: RuntimeServerAsrService,
-  ): Promise<void> {
-    const chunks = session.audioChunks ?? [];
-    const totalBytes = session.totalAudioBytes ?? 0;
-    const pcmBuffer = totalBytes > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0);
-    session.audioChunks = [];
-    session.totalAudioBytes = 0;
-
-    if (pcmBuffer.length === 0 || !hasPcm16SpeechEnergy(pcmBuffer, session.sampleRate)) {
-      if (this.sessions.get(session.sessionId) === session) {
-        safeSendWs(session.clientWs, { type: 'voice.session.end', sessionId: session.sessionId });
-        this.cleanupSession(session.sessionId);
-      }
-      return;
-    }
-
-    let endpoint: string;
-    try {
-      endpoint = resolveOpenAiTranscriptionEndpoint(svc.baseUrl);
-    } catch {
-      if (this.sessions.get(session.sessionId) === session) {
-        this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, 'Speech recognition upstream error');
-      }
-      return;
-    }
-
-    const wavBuffer = encodePcm16MonoToWav(pcmBuffer, session.sampleRate);
-    const formData = new FormData();
-    formData.append('file', new Blob([new Uint8Array(wavBuffer)], { type: 'audio/wav' }), 'audio.wav');
-    formData.append('model', svc.model);
-    formData.append('response_format', 'json');
-    const lang = normalizeAsrLanguage(session.locale);
-    if (lang) {
-      formData.append('language', lang);
-    }
-    if (session.hotwords && session.hotwords.length > 0) {
-      const prompt = formatVoiceHotwordsContext(session.hotwords);
-      if (prompt) {
-        formData.append('prompt', prompt);
-      }
-    }
-
-    const abortController = session.abortController ?? new AbortController();
-    let timedOut = false;
-    const timeoutHandle = unrefTimer(setTimeout(() => {
-      timedOut = true;
-      abortController.abort();
-    }, this.httpAsrTimeoutMs));
-
-    try {
-      const headers: Record<string, string> = { Accept: 'application/json' };
-      if (svc.apiKey) {
-        headers.Authorization = `Bearer ${svc.apiKey}`;
-      }
-      const res = await this.fetchFn(endpoint, {
-        method: 'POST',
-        headers,
-        body: formData,
-        redirect: 'error',
-        signal: abortController.signal,
+  private emitHttpAsrFinalAndCleanup(session: ActiveVoiceSession, text: string): void {
+    if (this.sessions.get(session.sessionId) !== session) return;
+    if (text.length > 0) {
+      safeSendWs(session.clientWs, {
+        type: 'voice.session.result',
+        sessionId: session.sessionId,
+        text,
+        isFinal: true,
       });
+    }
+    safeSendWs(session.clientWs, { type: 'voice.session.end', sessionId: session.sessionId });
+    this.cleanupSession(session.sessionId);
+  }
 
-      if (this.sessions.get(session.sessionId) !== session || abortController.signal.aborted) {
-        if (timedOut && this.sessions.get(session.sessionId) === session) {
-          this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, 'Speech recognition upstream timeout');
+  private async drainHttpAsrLoop(session: ActiveVoiceSession): Promise<void> {
+    if (session.decodeInFlight) return;
+    session.decodeInFlight = true;
+
+    const sampleRate = session.sampleRate ?? REMOTE_VOICE_SAMPLE_RATE;
+    const initialStrideBytes = safePcmByteLen(sampleRate, this.httpAsrInitialStrideMs);
+    const strideBytes = safePcmByteLen(sampleRate, this.httpAsrStrideMs);
+    const maxSegmentBytes = safePcmByteLen(sampleRate, this.httpAsrMaxSegmentMs);
+
+    try {
+      while (
+        this.sessions.get(session.sessionId) === session
+        && !session.abortController?.signal.aborted
+      ) {
+        fillActiveSegmentFromPending(session, maxSegmentBytes);
+
+        const svc = this.serverAsrServices.get(session.providerDeviceId);
+        if (!svc || !svc.enabled) {
+          this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.PROVIDER_OFFLINE, 'Speech service unavailable');
+          return;
         }
-        return;
-      }
 
-      if (!res.ok) {
-        this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, 'Speech recognition upstream error');
-        return;
-      }
+        const activeChunks = session.activeSegmentChunks ?? [];
+        const activeBytes = session.activeSegmentBytes ?? 0;
+        const lastDecoded = session.lastDecodedSegmentBytes ?? 0;
+        const lastAttempted = session.lastAttemptedSegmentBytes ?? 0;
+        const pendingBytes = session.pendingAudioBytes ?? 0;
+        const newBytes = activeBytes - lastDecoded;
+        const newAttemptedBytes = activeBytes - lastAttempted;
+        const isFullWithPending = activeBytes >= maxSegmentBytes && pendingBytes > 0;
+        const neededBytes = lastAttempted === 0 ? initialStrideBytes : strideBytes;
 
-      const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-      const rawText = await readAsrResponseTextBounded(res, REMOTE_VOICE_HTTP_ASR_MAX_RESPONSE_BYTES);
-      if (this.sessions.get(session.sessionId) !== session || abortController.signal.aborted) {
-        if (timedOut && this.sessions.get(session.sessionId) === session) {
-          this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, 'Speech recognition upstream timeout');
-        }
-        return;
-      }
+        // 1. Segment rollover when the active segment reached maxSegmentBytes and more audio is queued.
+        if (isFullWithPending) {
+          const fullPcm = concatPcmChunks(activeChunks, activeBytes);
+          const hasAnySpeech = hasPcm16SpeechEnergy(fullPcm, sampleRate);
+          const hasTailSpeech = lastDecoded === 0
+            ? hasAnySpeech
+            : (newBytes > 0 && hasPcm16SpeechEnergy(slicePcmChunks(activeChunks, lastDecoded, activeBytes), sampleRate));
 
-      let transcript: string | null = null;
-      if (contentType.includes('text/plain')) {
-        transcript = rawText.trim();
-      } else {
-        try {
-          const parsed = JSON.parse(rawText) as unknown;
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            const textVal = (parsed as Record<string, unknown>).text;
-            if (typeof textVal === 'string') {
-              transcript = textVal.trim();
+          let segmentText = session.activeText ?? '';
+          if (!hasAnySpeech) {
+            segmentText = '';
+          } else if (newBytes > 0 && hasTailSpeech) {
+            session.inFlightDecodedBytes = activeBytes;
+            const res = await requestHttpAsrTranscription({
+              fetchFn: this.fetchFn,
+              service: svc,
+              pcmBuffer: fullPcm,
+              sampleRate,
+              locale: session.locale,
+              hotwords: session.hotwords,
+              timeoutMs: this.httpAsrTimeoutMs,
+              signals: [session.abortController?.signal],
+            });
+            if (this.sessions.get(session.sessionId) !== session || session.abortController?.signal.aborted) {
+              return;
+            }
+            if (!res.ok) {
+              if (res.reason === 'aborted') return;
+              if (segmentText.length === 0) {
+                const message = res.reason === 'timeout'
+                  ? 'Speech recognition upstream timeout'
+                  : 'Speech recognition upstream error';
+                this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+                return;
+              }
+              logger.warn(
+                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
+                'HTTP ASR segment commit failed; keeping best partial text',
+              );
+            } else {
+              const sanitized = sanitizeVoiceTranscriptWithHotwords(res.text, session.hotwords);
+              const trusted = session.hotwords && session.hotwords.length > 0
+                ? stripVoiceHotwordHallucination(sanitized, session.hotwords, { silentAudio: true })
+                : sanitized;
+              if (trusted.length > 0) {
+                segmentText = trusted;
+              }
             }
           }
-        } catch {
-          transcript = null;
+
+          if (segmentText.length > 0) {
+            session.committedText = joinRemoteVoiceTranscriptSegments(session.committedText ?? '', segmentText);
+          }
+          session.activeSegmentChunks = [];
+          session.activeSegmentBytes = 0;
+          session.lastDecodedSegmentBytes = 0;
+          session.lastAttemptedSegmentBytes = 0;
+          session.activeText = '';
+          session.inFlightDecodedBytes = undefined;
+          fillActiveSegmentFromPending(session, maxSegmentBytes);
+
+          if (!session.stopping && session.committedText && session.committedText !== session.lastEmittedText) {
+            session.lastEmittedText = session.committedText;
+            safeSendWs(session.clientWs, {
+              type: 'voice.session.result',
+              sessionId: session.sessionId,
+              text: session.committedText,
+              isFinal: false,
+            });
+          }
+          continue;
+        }
+
+        // 2. Finalize on client stop (no pending rollover audio left).
+        if (session.stopping) {
+          const committed = session.committedText ?? '';
+          const activeText = session.activeText ?? '';
+          if (newBytes === 0) {
+            const finalCombined = joinRemoteVoiceTranscriptSegments(committed, activeText);
+            this.emitHttpAsrFinalAndCleanup(session, finalCombined);
+            return;
+          }
+
+          const fullPcm = concatPcmChunks(activeChunks, activeBytes);
+          if (fullPcm.length === 0 || !hasPcm16SpeechEnergy(fullPcm, sampleRate)) {
+            this.emitHttpAsrFinalAndCleanup(session, committed);
+            return;
+          }
+
+          if (lastDecoded > 0 && !hasPcm16SpeechEnergy(slicePcmChunks(activeChunks, lastDecoded, activeBytes), sampleRate)) {
+            const finalCombined = joinRemoteVoiceTranscriptSegments(committed, activeText);
+            this.emitHttpAsrFinalAndCleanup(session, finalCombined);
+            return;
+          }
+
+          session.inFlightDecodedBytes = activeBytes;
+          const res = await requestHttpAsrTranscription({
+            fetchFn: this.fetchFn,
+            service: svc,
+            pcmBuffer: fullPcm,
+            sampleRate,
+            locale: session.locale,
+            hotwords: session.hotwords,
+            timeoutMs: this.httpAsrTimeoutMs,
+            signals: [session.abortController?.signal],
+          });
+          if (this.sessions.get(session.sessionId) !== session || session.abortController?.signal.aborted) {
+            return;
+          }
+          if (!res.ok) {
+            if (res.reason === 'aborted') return;
+            const fallback = joinRemoteVoiceTranscriptSegments(committed, activeText);
+            if (fallback.length > 0) {
+              logger.warn(
+                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
+                'HTTP ASR final decode failed; emitting preserved streaming text',
+              );
+              this.emitHttpAsrFinalAndCleanup(session, fallback);
+              return;
+            }
+            const message = res.reason === 'timeout'
+              ? 'Speech recognition upstream timeout'
+              : 'Speech recognition upstream error';
+            this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+            return;
+          }
+
+          const resolved = resolveSessionTranscriptResult(res.text, true, activeText, session.hotwords);
+          const finalCombined = joinRemoteVoiceTranscriptSegments(committed, resolved.text);
+          this.emitHttpAsrFinalAndCleanup(session, finalCombined);
+          return;
+        }
+
+        // 3. Streaming partial decode when enough new audio has accumulated.
+        if (newAttemptedBytes < neededBytes) {
+          break;
+        }
+
+        const fullPcm = concatPcmChunks(activeChunks, activeBytes);
+        if (!hasPcm16SpeechEnergy(fullPcm, sampleRate)) {
+          session.lastDecodedSegmentBytes = activeBytes;
+          session.lastAttemptedSegmentBytes = activeBytes;
+          continue;
+        }
+        if (lastDecoded > 0 && !hasPcm16SpeechEnergy(slicePcmChunks(activeChunks, lastDecoded, activeBytes), sampleRate)) {
+          session.lastDecodedSegmentBytes = activeBytes;
+          session.lastAttemptedSegmentBytes = activeBytes;
+          continue;
+        }
+
+        const partialAbort = new AbortController();
+        session.partialAbortController = partialAbort;
+        session.inFlightDecodedBytes = activeBytes;
+        const res = await requestHttpAsrTranscription({
+          fetchFn: this.fetchFn,
+          service: svc,
+          pcmBuffer: fullPcm,
+          sampleRate,
+          locale: session.locale,
+          hotwords: session.hotwords,
+          timeoutMs: this.httpAsrTimeoutMs,
+          signals: [session.abortController?.signal, partialAbort.signal],
+        });
+        if (session.partialAbortController === partialAbort) {
+          session.partialAbortController = undefined;
+        }
+        if (this.sessions.get(session.sessionId) !== session || session.abortController?.signal.aborted) {
+          return;
+        }
+
+        if (!res.ok) {
+          if (res.reason === 'aborted') {
+            continue;
+          }
+          // Throttle retries via lastAttemptedSegmentBytes, keeping lastDecodedSegmentBytes
+          // pinned to the last confirmed decode/silence so stop/rollover never drops speech.
+          session.lastAttemptedSegmentBytes = activeBytes;
+          const noMoreAudio = (session.activeSegmentBytes ?? 0) === activeBytes && (session.pendingAudioBytes ?? 0) === 0;
+          if (session.stopping && noMoreAudio) {
+            const fallback = joinRemoteVoiceTranscriptSegments(session.committedText ?? '', session.activeText ?? '');
+            if (fallback.length > 0) {
+              logger.warn(
+                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
+                'HTTP ASR final partial failed during stop; emitting preserved streaming text',
+              );
+              this.emitHttpAsrFinalAndCleanup(session, fallback);
+              return;
+            }
+            const message = res.reason === 'timeout'
+              ? 'Speech recognition upstream timeout'
+              : 'Speech recognition upstream error';
+            this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+            return;
+          }
+          logger.warn(
+            { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
+            'HTTP ASR partial decode failed; keeping session alive',
+          );
+          continue;
+        }
+
+        session.lastDecodedSegmentBytes = activeBytes;
+        session.lastAttemptedSegmentBytes = activeBytes;
+        const resolved = resolveSessionTranscriptResult(
+          res.text,
+          false,
+          session.activeText ?? '',
+          session.hotwords,
+        );
+        session.activeText = resolved.nextLastNonEmptyText;
+        const combined = joinRemoteVoiceTranscriptSegments(session.committedText ?? '', session.activeText);
+        if (!session.stopping && resolved.emit && combined.length > 0 && combined !== session.lastEmittedText) {
+          session.lastEmittedText = combined;
+          safeSendWs(session.clientWs, {
+            type: 'voice.session.result',
+            sessionId: session.sessionId,
+            text: combined,
+            isFinal: false,
+          });
         }
       }
-
-      if (transcript === null) {
-        this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, 'Speech recognition upstream error');
-        return;
-      }
-
-      const sanitized = sanitizeVoiceTranscriptWithHotwords(transcript, session.hotwords);
-      if (sanitized.length > 0) {
-        safeSendWs(session.clientWs, {
-          type: 'voice.session.result',
-          sessionId: session.sessionId,
-          text: sanitized,
-          isFinal: true,
-        });
-      }
-      safeSendWs(session.clientWs, { type: 'voice.session.end', sessionId: session.sessionId });
-      this.cleanupSession(session.sessionId);
-    } catch {
-      if (this.sessions.get(session.sessionId) !== session) {
-        return;
-      }
-      const message = timedOut ? 'Speech recognition upstream timeout' : 'Speech recognition upstream error';
-      this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
     } finally {
-      clearTimeout(timeoutHandle);
+      session.decodeInFlight = false;
+      session.partialAbortController = undefined;
+      session.inFlightDecodedBytes = undefined;
     }
   }
 
@@ -1431,10 +1705,17 @@ export class RemoteVoiceHub {
     if (session.idleTimer) clearTimeout(session.idleTimer);
     if (session.durationTimer) clearTimeout(session.durationTimer);
     session.hotwords = undefined;
-    if (session.audioChunks) {
-      session.audioChunks = [];
-      session.totalAudioBytes = 0;
-    }
+    session.partialAbortController = undefined;
+    session.totalAudioBytes = 0;
+    session.activeSegmentChunks = [];
+    session.activeSegmentBytes = 0;
+    session.lastDecodedSegmentBytes = 0;
+    session.lastAttemptedSegmentBytes = 0;
+    session.pendingAudioChunks = [];
+    session.pendingAudioBytes = 0;
+    session.committedText = '';
+    session.activeText = '';
+    session.lastEmittedText = '';
 
     if (session.kind === 'pc_app') {
       const provider = this.providers.get(session.providerUserId)?.get(session.providerDeviceId);
@@ -1490,7 +1771,7 @@ export class RemoteVoiceHub {
             this.armProviderReadyProbe(session.providerUserId, session.providerDeviceId, session.providerWs);
           }
         }
-        session.abortController?.abort();
+        abortHttpAsrSession(session);
         this.cleanupSession(sessionId);
       } else if (session.providerWs && session.providerWs === ws) {
         this.failSession(sessionId, disconnectErrorCode);

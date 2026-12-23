@@ -13,6 +13,8 @@ import {
   REMOTE_DESKTOP_MOBILE_INPUT_ACCESSORY_SUPPRESS_MS,
   REMOTE_DESKTOP_MOBILE_SHORTCUT_IDS,
   remoteDesktopCommandBridge,
+  remoteDesktopMacosSpaceSwitchChord,
+  REMOTE_DESKTOP_MACOS_SPACE_DIRECTION,
   remoteDesktopMobileDeletionKey,
   remoteDesktopMobileShortcutKeys,
   remoteDesktopShortcutLabel,
@@ -719,5 +721,17 @@ describe('encodeRemoteDesktopKeyToTerminalInput', () => {
     expect(computeMobileKeyboardMaxHeight(800, 76, 800)).toBe(360);
     expect(computeMobileKeyboardMaxHeight(300, 76, 800)).toBe(152);
     expect(computeMobileKeyboardMaxHeight(140, 80, 300)).toBe(35);
+  });
+
+  it('builds native macOS Space switch chords for prev and next directions', () => {
+    expect(REMOTE_DESKTOP_MACOS_SPACE_DIRECTION).toEqual({ PREV: 'prev', NEXT: 'next' });
+    expect(remoteDesktopMacosSpaceSwitchChord(REMOTE_DESKTOP_MACOS_SPACE_DIRECTION.PREV)).toEqual([
+      { code: 'ControlLeft', key: 'Control' },
+      { code: 'ArrowLeft', key: 'ArrowLeft' },
+    ]);
+    expect(remoteDesktopMacosSpaceSwitchChord(REMOTE_DESKTOP_MACOS_SPACE_DIRECTION.NEXT)).toEqual([
+      { code: 'ControlLeft', key: 'Control' },
+      { code: 'ArrowRight', key: 'ArrowRight' },
+    ]);
   });
 });

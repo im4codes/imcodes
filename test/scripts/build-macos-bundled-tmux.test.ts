@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -5,18 +6,21 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 // @ts-expect-error ESM script module
 import {
   BUNDLED_TMUX_REQUIRED_ARCHS,
   BUNDLED_TMUX_REQUIRED_TERMS,
   BUNDLED_TMUX_SOURCES,
   downloadWithPinnedSha256,
+  hasProxyEnvWithoutNodeFlag,
   parseBuildBundledTmuxArgs,
   runTerminfoSessionGate,
   validateBundledTmuxLayout,
@@ -59,6 +63,7 @@ function createValidStagedFixture(root: string, options: { hexTerminfo?: boolean
 }
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
@@ -385,5 +390,419 @@ describe('build-macos-bundled-tmux manifest and verification gates', () => {
     const out = await downloadWithPinnedSha256(source, cacheDir, { fetchFn });
     expect(out).toBe(cachedPath);
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('detects proxy env vars without NODE_USE_ENV_PROXY=1 accurately', () => {
+    expect(hasProxyEnvWithoutNodeFlag({})).toBe(false);
+    expect(hasProxyEnvWithoutNodeFlag({ HTTPS_PROXY: '   ', http_proxy: '' })).toBe(false);
+    expect(hasProxyEnvWithoutNodeFlag({ HTTPS_PROXY: 'http://127.0.0.1:7890' })).toBe(true);
+    expect(hasProxyEnvWithoutNodeFlag({ http_proxy: 'http://127.0.0.1:7890' })).toBe(true);
+    expect(hasProxyEnvWithoutNodeFlag({ ALL_PROXY: 'socks5://127.0.0.1:7890' })).toBe(true);
+    expect(hasProxyEnvWithoutNodeFlag({ all_proxy: 'http://127.0.0.1:7890' })).toBe(true);
+    expect(
+      hasProxyEnvWithoutNodeFlag({
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        NODE_USE_ENV_PROXY: '0',
+      }),
+    ).toBe(true);
+    expect(
+      hasProxyEnvWithoutNodeFlag({
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        NODE_USE_ENV_PROXY: '1',
+      }),
+    ).toBe(false);
+    expect(
+      hasProxyEnvWithoutNodeFlag({
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        NODE_USE_ENV_PROXY: ' 1 ',
+      }),
+    ).toBe(false);
+  });
+
+  it('downloads via curl when proxy env is set without NODE_USE_ENV_PROXY=1 and no fetchFn is passed', async () => {
+    const cacheDir = makeTempDir();
+    const payload = Buffer.from('proxy-curl-good-tarball');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const source = {
+      filename: 'pkg-proxy.tar.gz',
+      sha256,
+      urls: ['https://mirror-a.example/pkg-proxy.tar.gz'],
+    };
+    const env = { HTTPS_PROXY: 'http://127.0.0.1:7890' };
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const curlExecFn = vi.fn((bin: string, args: string[], opts: { env?: NodeJS.ProcessEnv; stdio?: string }) => {
+      const expectedBin = process.platform === 'darwin' ? '/usr/bin/curl' : 'curl';
+      expect(bin).toBe(expectedBin);
+      expect(args.slice(0, 7)).toEqual([
+        '-fsSL',
+        '--proto',
+        '=https,http',
+        '--connect-timeout',
+        '1',
+        '--max-time',
+        '1',
+      ]);
+      expect(args[7]).toBe('-o');
+      expect(args[9]).toBe(source.urls[0]);
+      expect(opts).toEqual({ env, stdio: 'pipe' });
+      writeFileSync(args[8]!, payload);
+    });
+
+    const out = await downloadWithPinnedSha256(source, cacheDir, {
+      curlExecFn,
+      env,
+      timeoutMs: 500,
+      maxAttemptsPerUrl: 2,
+      retryDelayMs: 0,
+    });
+    expect(out).toBe(join(cacheDir, 'pkg-proxy.tar.gz'));
+    expect(curlExecFn).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(readdirSync(cacheDir)).toEqual(['pkg-proxy.tar.gz']);
+  });
+
+  it('propagates HTTP_PROXY/http_proxy fallback to HTTPS for curl without mutating caller env or overriding explicit HTTPS/ALL proxies', async () => {
+    const payload = Buffer.from('proxy-env-fallback-payload');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const source = {
+      filename: 'pkg-proxy-env.tar.gz',
+      sha256,
+      urls: ['https://mirror-a.example/pkg-proxy-env.tar.gz'],
+    };
+
+    for (const [key, proxyUrl] of [
+      ['HTTP_PROXY', 'http://127.0.0.1:7891'],
+      ['http_proxy', 'http://127.0.0.1:7892'],
+    ] as const) {
+      const cacheDir = makeTempDir();
+      const inputEnv: Record<string, string> = {
+        [key]: proxyUrl,
+        NO_PROXY: 'localhost,127.0.0.1',
+      };
+      const beforeSnapshot = { ...inputEnv };
+      let seenEnv: Record<string, string | undefined> | undefined;
+      await downloadWithPinnedSha256(source, cacheDir, {
+        env: inputEnv,
+        retryDelayMs: 0,
+        curlExecFn: (_bin: string, args: string[], opts: { env?: Record<string, string | undefined> }) => {
+          seenEnv = opts.env;
+          writeFileSync(args[8]!, payload);
+        },
+      });
+      expect(seenEnv?.https_proxy).toBe(proxyUrl);
+      expect(seenEnv?.HTTPS_PROXY).toBe(proxyUrl);
+      expect(seenEnv?.NO_PROXY).toBe('localhost,127.0.0.1');
+      expect(inputEnv).toEqual(beforeSnapshot);
+    }
+
+    // Whitespace-only https_proxy falls back to HTTP_PROXY
+    {
+      const cacheDir = makeTempDir();
+      let seenEnv: Record<string, string | undefined> | undefined;
+      await downloadWithPinnedSha256(source, cacheDir, {
+        env: { https_proxy: '   ', HTTP_PROXY: 'http://127.0.0.1:7893' },
+        retryDelayMs: 0,
+        curlExecFn: (_bin: string, args: string[], opts: { env?: Record<string, string | undefined> }) => {
+          seenEnv = opts.env;
+          writeFileSync(args[8]!, payload);
+        },
+      });
+      expect(seenEnv?.https_proxy).toBe('http://127.0.0.1:7893');
+      expect(seenEnv?.HTTPS_PROXY).toBe('http://127.0.0.1:7893');
+    }
+
+    // Explicit https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY must NOT be overridden
+    for (const [explicitKey, explicitVal] of [
+      ['https_proxy', 'http://127.0.0.1:7894'],
+      ['HTTPS_PROXY', 'http://127.0.0.1:7895'],
+      ['all_proxy', 'http://127.0.0.1:7896'],
+      ['ALL_PROXY', 'http://127.0.0.1:7897'],
+    ] as const) {
+      const cacheDir = makeTempDir();
+      const inputEnv: Record<string, string> = {
+        [explicitKey]: explicitVal,
+        HTTP_PROXY: 'http://127.0.0.1:7898',
+        http_proxy: 'http://127.0.0.1:7899',
+      };
+      let seenEnv: Record<string, string | undefined> | undefined;
+      await downloadWithPinnedSha256(source, cacheDir, {
+        env: inputEnv,
+        retryDelayMs: 0,
+        curlExecFn: (_bin: string, args: string[], opts: { env?: Record<string, string | undefined> }) => {
+          seenEnv = opts.env;
+          writeFileSync(args[8]!, payload);
+        },
+      });
+      expect(seenEnv).toBe(inputEnv);
+      expect(seenEnv?.[explicitKey]).toBe(explicitVal);
+      if (explicitKey !== 'https_proxy') {
+        expect(seenEnv?.https_proxy).toBeUndefined();
+      }
+      if (explicitKey !== 'HTTPS_PROXY') {
+        expect(seenEnv?.HTTPS_PROXY).toBeUndefined();
+      }
+    }
+  });
+
+  it('routes real curl HTTPS downloads through a loopback CONNECT proxy for HTTP_PROXY-only and http_proxy-only envs', async () => {
+    const serverScript = [
+      'const http = require("node:http");',
+      'const net = require("node:net");',
+      'let directHits = 0;',
+      'let connectHits = 0;',
+      'const target = net.createServer((s) => { directHits += 1; s.destroy(); });',
+      'const proxy = http.createServer((_req, res) => { res.writeHead(405).end(); });',
+      'proxy.on("connect", (_req, s) => { connectHits += 1; s.end("HTTP/1.1 502 Bad Gateway\\r\\nContent-Length: 0\\r\\n\\r\\n"); });',
+      'target.listen(0, "127.0.0.1", () => {',
+      '  proxy.listen(0, "127.0.0.1", () => {',
+      '    process.stdout.write(JSON.stringify({ targetPort: target.address().port, proxyPort: proxy.address().port }) + "\\n");',
+      '  });',
+      '});',
+      'process.stdin.setEncoding("utf8");',
+      'process.stdin.on("data", () => {',
+      '  process.stdout.write(JSON.stringify({ directHits, connectHits }) + "\\n", () => {',
+      '    proxy.close(() => target.close(() => process.exit(0)));',
+      '  });',
+      '});',
+    ].join('\n');
+
+    for (const envKey of ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'ALL_PROXY'] as const) {
+      const child = spawn(process.execPath, ['-e', serverScript], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdoutBuf = '';
+      const readLine = async (): Promise<string> => new Promise((resolve, reject) => {
+        const onData = (chunk: Buffer) => {
+          stdoutBuf += chunk.toString('utf8');
+          const nl = stdoutBuf.indexOf('\n');
+          if (nl !== -1) {
+            const line = stdoutBuf.slice(0, nl);
+            stdoutBuf = stdoutBuf.slice(nl + 1);
+            cleanup();
+            resolve(line);
+          }
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const onExit = (code: number | null) => {
+          cleanup();
+          reject(new Error(`loopback proxy helper exited early with code ${code}`));
+        };
+        const cleanup = () => {
+          child.stdout.off('data', onData);
+          child.off('error', onError);
+          child.off('exit', onExit);
+        };
+        child.stdout.on('data', onData);
+        child.once('error', onError);
+        child.once('exit', onExit);
+      });
+
+      try {
+        const { targetPort, proxyPort } = JSON.parse(await readLine()) as {
+          targetPort: number;
+          proxyPort: number;
+        };
+        const cacheDir = makeTempDir();
+        const source = {
+          filename: `loopback-${envKey}.tar.gz`,
+          sha256: 'c'.repeat(64),
+          urls: [`https://127.0.0.1:${targetPort}/pkg.tar.gz`],
+        };
+        await expect(
+          downloadWithPinnedSha256(source, cacheDir, {
+            env: {
+              PATH: process.env.PATH ?? '/usr/bin:/bin',
+              [envKey]: `http://127.0.0.1:${proxyPort}`,
+            },
+            maxAttemptsPerUrl: 1,
+            timeoutMs: 5_000,
+            retryDelayMs: 0,
+          }),
+        ).rejects.toThrow(/Failed to download/);
+
+        child.stdin.write('report\n');
+        const { directHits, connectHits } = JSON.parse(await readLine()) as {
+          directHits: number;
+          connectHits: number;
+        };
+        expect(connectHits, `CONNECT proxy hits for ${envKey}`).toBe(1);
+        expect(directHits, `direct target hits for ${envKey}`).toBe(0);
+        expect(readdirSync(cacheDir)).toEqual([]);
+      } finally {
+        if (!child.killed && child.exitCode === null) {
+          child.kill('SIGTERM');
+        }
+      }
+    }
+  });
+
+  it('retries transient curl failures, cleans up tmp files, preserves stderr, and switches mirror immediately on SHA-256 mismatch', async () => {
+    const cacheDir = makeTempDir();
+    const goodPayload = Buffer.from('proxy-curl-mirror-b');
+    const sha256 = createHash('sha256').update(goodPayload).digest('hex');
+    const source = {
+      filename: 'pkg-proxy-retry.tar.gz',
+      sha256,
+      urls: [
+        'https://bad-sha.example/pkg-proxy-retry.tar.gz',
+        'https://flaky-good.example/pkg-proxy-retry.tar.gz',
+      ],
+    };
+    const env = { HTTP_PROXY: 'http://127.0.0.1:7890' };
+    const seenUrls: string[] = [];
+    let flakyAttempts = 0;
+    const curlExecFn = vi.fn((_bin: string, args: string[]) => {
+      const tmpPath = args[8]!;
+      const url = args[9]!;
+      seenUrls.push(url);
+      if (url.includes('bad-sha')) {
+        writeFileSync(tmpPath, Buffer.from('corrupt-mirror-a'));
+        return;
+      }
+      flakyAttempts += 1;
+      if (flakyAttempts === 1) {
+        writeFileSync(tmpPath, Buffer.from('partial-tmp'));
+        const err = new Error('Command failed: curl') as Error & { stderr?: Buffer };
+        err.stderr = Buffer.from('curl: (28) Operation timed out');
+        throw err;
+      }
+      writeFileSync(tmpPath, goodPayload);
+    });
+
+    const out = await downloadWithPinnedSha256(source, cacheDir, {
+      curlExecFn,
+      env,
+      maxAttemptsPerUrl: 3,
+      retryDelayMs: 0,
+    });
+    expect(out).toBe(join(cacheDir, 'pkg-proxy-retry.tar.gz'));
+    expect(seenUrls).toEqual([
+      'https://bad-sha.example/pkg-proxy-retry.tar.gz',
+      'https://flaky-good.example/pkg-proxy-retry.tar.gz',
+      'https://flaky-good.example/pkg-proxy-retry.tar.gz',
+    ]);
+    expect(readdirSync(cacheDir)).toEqual(['pkg-proxy-retry.tar.gz']);
+
+    const failCacheDir = makeTempDir();
+    const failSource = {
+      filename: 'pkg-proxy-fail.tar.gz',
+      sha256: 'b'.repeat(64),
+      urls: ['https://broken.example/pkg-proxy-fail.tar.gz'],
+    };
+    const alwaysFailCurl = vi.fn((_bin: string, args: string[]) => {
+      writeFileSync(args[8]!, Buffer.from('partial'));
+      const err = new Error('Command failed: curl') as Error & { stderr?: Buffer };
+      err.stderr = Buffer.from('curl: (7) Failed to connect to proxy');
+      throw err;
+    });
+    await expect(
+      downloadWithPinnedSha256(failSource, failCacheDir, {
+        curlExecFn: alwaysFailCurl,
+        env,
+        maxAttemptsPerUrl: 2,
+        retryDelayMs: 0,
+      }),
+    ).rejects.toThrow(/curl: \(7\) Failed to connect to proxy/);
+    expect(readdirSync(failCacheDir)).toEqual([]);
+  });
+
+  it('prefers explicit fetchFn over proxy curl and bypasses curl when NODE_USE_ENV_PROXY=1', async () => {
+    const payload = Buffer.from('fetch-path-payload');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const source = {
+      filename: 'pkg-precedence.tar.gz',
+      sha256,
+      urls: ['https://mirror.example/pkg-precedence.tar.gz'],
+    };
+
+    const cacheA = makeTempDir();
+    const curlA = vi.fn();
+    const fetchFn = vi.fn(async () => new Response(payload, { status: 200 }));
+    await downloadWithPinnedSha256(source, cacheA, {
+      fetchFn,
+      curlExecFn: curlA,
+      env: { HTTPS_PROXY: 'http://127.0.0.1:7890' },
+      retryDelayMs: 0,
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(curlA).not.toHaveBeenCalled();
+
+    const cacheB = makeTempDir();
+    const curlB = vi.fn();
+    const globalFetch = vi.fn(async () => new Response(payload, { status: 200 }));
+    vi.stubGlobal('fetch', globalFetch);
+    await downloadWithPinnedSha256(source, cacheB, {
+      curlExecFn: curlB,
+      env: {
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        NODE_USE_ENV_PROXY: '1',
+      },
+      retryDelayMs: 0,
+    });
+    expect(globalFetch).toHaveBeenCalledTimes(1);
+    expect(curlB).not.toHaveBeenCalled();
+  });
+
+  it('sets NODE_USE_ENV_PROXY=1 surgically on targeted CI Node download steps and not on unit tests', () => {
+    type WorkflowStep = { name?: string; id?: string; run?: string; env?: Record<string, string> };
+    type WorkflowJob = { env?: Record<string, string>; steps: WorkflowStep[] };
+    type WorkflowDoc = { env?: Record<string, string>; jobs: Record<string, WorkflowJob> };
+
+    const pcApp = parseYaml(
+      readFileSync(join(process.cwd(), '.github/workflows/build-pc-app.yml'), 'utf8'),
+    ) as WorkflowDoc;
+    expect(pcApp.env?.NODE_USE_ENV_PROXY).toBeUndefined();
+    const macSteps = pcApp.jobs['build-macos']!.steps;
+    for (const id of ['fetch_edge', 'fetch_runtime']) {
+      const step = macSteps.find((s) => s.id === id);
+      expect(step?.env?.NODE_USE_ENV_PROXY, `build-pc-app.yml step id=${id}`).toBe('1');
+    }
+    const tmuxStep = macSteps.find((s) => s.name === 'Build and verify universal bundled tmux');
+    expect(tmuxStep?.env?.NODE_USE_ENV_PROXY).toBe('1');
+
+    const ci = parseYaml(
+      readFileSync(join(process.cwd(), '.github/workflows/ci.yml'), 'utf8'),
+    ) as WorkflowDoc;
+    expect(ci.env?.NODE_USE_ENV_PROXY).toBeUndefined();
+
+    for (const jobId of ['macos-unit-tests', 'macos-remote-desktop-tests', 'unit-tests']) {
+      expect(
+        ci.jobs[jobId]?.env?.NODE_USE_ENV_PROXY,
+        `ci.yml job ${jobId} env must not set NODE_USE_ENV_PROXY globally`,
+      ).toBeUndefined();
+    }
+
+    const macUnitSteps = ci.jobs['macos-unit-tests']!.steps;
+    expect(macUnitSteps.find((s) => s.name === 'Install tmux')?.env?.NODE_USE_ENV_PROXY).toBe('1');
+    for (const step of macUnitSteps) {
+      if ((step.run ?? '').includes('test:unit')) {
+        expect(step.env?.NODE_USE_ENV_PROXY).toBeUndefined();
+      }
+    }
+
+    const rdCompSteps = ci.jobs['macos-remote-desktop-components']!.steps;
+    expect(
+      rdCompSteps.find((s) => s.name === 'Install the pinned Chromium LLVM Intel host toolchain')?.env
+        ?.NODE_USE_ENV_PROXY,
+    ).toBe('1');
+
+    const rdUnitSteps = ci.jobs['macos-remote-desktop-tests']!.steps;
+    for (const step of rdUnitSteps) {
+      if ((step.run ?? '').includes('test:unit')) {
+        expect(step.env?.NODE_USE_ENV_PROXY).toBeUndefined();
+      }
+    }
+
+    const edgeSteps = ci.jobs['controlled-node-executables']!.steps;
+    for (const name of [
+      'Build controlled-node executable',
+      'Install the pinned Chromium LLVM Intel host toolchain',
+      'Build, verify and smoke-test POSIX daemon-runtime bundle',
+    ]) {
+      const step = edgeSteps.find((s) => s.name === name);
+      expect(step?.env?.NODE_USE_ENV_PROXY, `ci.yml controlled-node-executables step "${name}"`).toBe('1');
+    }
   });
 });

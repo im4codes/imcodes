@@ -1,13 +1,15 @@
 import {afterEach,describe,expect,it,vi} from 'vitest';
-import {mkdtemp,mkdir,writeFile,appendFile,rename,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';
+import {mkdtemp,mkdir,writeFile,appendFile,rename,rm,unlink} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';
 const streamGate=vi.hoisted(()=>({pauseNext:false,entered:false,release:undefined as undefined|(()=>void),reads:0}));
 const watchGate=vi.hoisted(()=>({
   dropDirectoryEvents:false,
+  dropFileEvents:false,
   fileWatchCount:0,
   fileWatcherCloses:0,
   dirWatchCount:0,
   dirWatcherCloses:0,
   lastFileWatchOpts:undefined as unknown,
+  lastFileWatchCb:undefined as undefined|((eventType:'rename'|'change',changedFile:string|Buffer|null)=>void),
 }));
 vi.mock('node:fs',async original=>{
   const actual=await original<typeof import('node:fs')>();
@@ -26,9 +28,13 @@ vi.mock('node:fs',async original=>{
       const wrapped=cb
         ?(eventType:'rename'|'change',changedFile:string|Buffer|null)=>{
             if(!isTranscriptFile&&watchGate.dropDirectoryEvents)return;
+            if(isTranscriptFile&&watchGate.dropFileEvents)return;
             (cb as any)(eventType,changedFile);
           }
         :undefined;
+      if(isTranscriptFile&&cb){
+        watchGate.lastFileWatchCb=(eventType,changedFile)=>(cb as any)(eventType,changedFile);
+      }
       const watcher=opts!==undefined
         ?actual.watch(filename,opts,wrapped as any)
         :actual.watch(filename,wrapped as any);
@@ -59,7 +65,7 @@ vi.mock('node:fs',async original=>{
 });
 import {AgyTranscriptBridge,agyTranscriptFile} from '../../src/agent/agy-transcript-bridge.js';
 const roots:string[]=[],bridges:AgyTranscriptBridge[]=[];
-afterEach(async()=>{watchGate.dropDirectoryEvents=false;streamGate.pauseNext=false;streamGate.entered=false;streamGate.release?.();streamGate.release=undefined;for(const b of bridges.splice(0))b.close();for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});});
+afterEach(async()=>{watchGate.dropDirectoryEvents=false;watchGate.dropFileEvents=false;streamGate.pauseNext=false;streamGate.entered=false;streamGate.release?.();streamGate.release=undefined;for(const b of bridges.splice(0))b.close();for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});});
 const row=(step_index:number,content='reply',status='DONE')=>JSON.stringify({step_index,type:'PLANNER_RESPONSE',status,content})+'\n';
 const waitOpts={timeout:5000,interval:50};
 describe('AG native transcript event bridge',()=>{
@@ -258,6 +264,90 @@ describe('AG native transcript event bridge',()=>{
      [7,'GENERIC','ERROR'],
      [8,'GENERIC','DONE'],
    ]);
+ });
+
+ it('ignores spurious same-inode rename events (macOS kqueue NOTE_ATTRIB) while still flushing appends/truncation and rebinding on real rotation or unlink',async()=>{
+   const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-spurious-rename-'));roots.push(home);
+   const file=agyTranscriptFile(home,'same-inode-rename')!;
+   await mkdir(path.dirname(file),{recursive:true});
+   await writeFile(file,row(0,'initial'));
+
+   const baseFileWatches=watchGate.fileWatchCount;
+   const baseFileCloses=watchGate.fileWatcherCloses;
+   watchGate.dropDirectoryEvents=true;
+
+   const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+   await b.start(false);
+   expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
+   expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(0);
+   expect(typeof watchGate.lastFileWatchCb).toBe('function');
+
+   // 1. Spurious 'rename' on the exact same (dev, ino) must NOT close or rebind fileWatcher,
+   //    and must still schedule delivery of a concurrent append.
+   await appendFile(file,row(1,'after-spurious-rename'));
+   watchGate.lastFileWatchCb!('rename',path.basename(file));
+   await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(1),waitOpts);
+   expect(cb.mock.calls[0][0]).toMatchObject({step_index:1,content:'after-spurious-rename'});
+   expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(0);
+   expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
+
+   // 2. In-place truncation on the same inode + spurious 'rename' keeps the watcher attached and flushes.
+   await writeFile(file,row(2,'after-truncate'));
+   watchGate.lastFileWatchCb!('rename',path.basename(file));
+   await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(2),waitOpts);
+   expect(cb.mock.calls[1][0]).toMatchObject({step_index:2,content:'after-truncate'});
+   expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(0);
+   expect(watchGate.fileWatchCount-baseFileWatches).toBe(1);
+
+   // 3. Real rotation (new inode) closes stale watcher and rebinds exactly once.
+   const staleFileCb=watchGate.lastFileWatchCb!;
+   await rename(file,file+'.rotated');
+   await writeFile(file,row(3,'after-real-rotation'));
+   staleFileCb('rename',path.basename(file));
+   await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(3),waitOpts);
+   expect(cb.mock.calls[2][0]).toMatchObject({step_index:3,content:'after-real-rotation'});
+   expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(1);
+   expect(watchGate.fileWatchCount-baseFileWatches).toBe(2);
+   const currentFileCb=watchGate.lastFileWatchCb!;
+   expect(currentFileCb).not.toBe(staleFileCb);
+
+   // 3b. Stale watcher callback fired after rebind (bridge still open, no pending timer)
+   //     must be a complete no-op while the current watcher callback still schedules.
+   watchGate.dropFileEvents=true;
+   await vi.waitFor(()=>expect((b as any).timer).toBeUndefined(),waitOpts);
+   await appendFile(file,row(4,'only-current-watcher'));
+   staleFileCb('rename',path.basename(file));
+   staleFileCb('change',path.basename(file));
+   expect((b as any).timer).toBeUndefined();
+   await new Promise(r=>setTimeout(r,180));
+   expect(cb).toHaveBeenCalledTimes(3);
+   currentFileCb('change',path.basename(file));
+   await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(4),waitOpts);
+   expect(cb.mock.calls[3][0]).toMatchObject({step_index:4,content:'only-current-watcher'});
+   watchGate.dropFileEvents=false;
+
+   // 4. Delete without immediate recreate closes watcher and discovers late replacement via pendingFileProbe.
+   await unlink(file);
+   watchGate.lastFileWatchCb!('rename',path.basename(file));
+   expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(2);
+   await new Promise(r=>setTimeout(r,200));
+   await writeFile(file,row(5,'late-replacement'));
+   await vi.waitFor(()=>expect(cb).toHaveBeenCalledTimes(5),waitOpts);
+   expect(cb.mock.calls[4][0]).toMatchObject({step_index:5,content:'late-replacement'});
+   expect(watchGate.fileWatchCount-baseFileWatches).toBe(3);
+
+   // 5. Replacing the path with a non-regular entry (directory) closes the stale watcher.
+   await unlink(file);
+   await mkdir(file);
+   watchGate.lastFileWatchCb!('rename',path.basename(file));
+   expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(3);
+   await rm(file,{recursive:true,force:true});
+
+   // 6. Post-close event is a safe no-op.
+   b.close();
+   watchGate.lastFileWatchCb!('rename',path.basename(file));
+   expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(3);
+   expect(watchGate.fileWatchCount-baseFileWatches).toBe(3);
  });
 
 });

@@ -393,27 +393,86 @@ export function verifyBundledTmux(
   };
 }
 
+const PROXY_ENV_KEYS = Object.freeze([
+  'HTTPS_PROXY',
+  'https_proxy',
+  'HTTP_PROXY',
+  'http_proxy',
+  'ALL_PROXY',
+  'all_proxy',
+]);
+
+const HTTPS_OR_ALL_PROXY_ENV_KEYS = Object.freeze([
+  'https_proxy',
+  'HTTPS_PROXY',
+  'all_proxy',
+  'ALL_PROXY',
+]);
+
+export function hasProxyEnvWithoutNodeFlag(env = process.env) {
+  if (String(env?.NODE_USE_ENV_PROXY ?? '').trim() === '1') return false;
+  return PROXY_ENV_KEYS.some((key) => String(env?.[key] ?? '').trim().length > 0);
+}
+
+function buildCurlProxyEnv(env = process.env) {
+  const hasExplicitHttpsOrAll = HTTPS_OR_ALL_PROXY_ENV_KEYS.some(
+    (key) => String(env?.[key] ?? '').trim().length > 0,
+  );
+  if (hasExplicitHttpsOrAll) {
+    return env;
+  }
+  const httpProxyFallback =
+    String(env?.http_proxy ?? '').trim() || String(env?.HTTP_PROXY ?? '').trim();
+  if (!httpProxyFallback) {
+    return env;
+  }
+  return {
+    ...env,
+    https_proxy: httpProxyFallback,
+    HTTPS_PROXY: httpProxyFallback,
+  };
+}
+
+function assertExpectedSha256(actual, expectedSha256, url) {
+  const expected = expectedSha256.toLowerCase();
+  if (actual !== expected) {
+    const mismatch = new Error(
+      `SHA-256 mismatch from ${url}: expected ${expectedSha256}, got ${actual}`,
+    );
+    mismatch.sha256Mismatch = true;
+    throw mismatch;
+  }
+}
+
 function formatDownloadError(err) {
   if (!(err instanceof Error)) return String(err);
+  const stderr = 'stderr' in err && err.stderr ? String(err.stderr).trim() : '';
+  const stderrPart = stderr && !err.message.includes(stderr) ? stderr : '';
   const cause = err.cause;
-  if (!cause) return err.message;
+  if (!cause) {
+    return stderrPart ? `${err.message} (${stderrPart})` : err.message;
+  }
   const causeCode = typeof cause === 'object' && cause !== null && 'code' in cause ? String(cause.code) : '';
   const causeMsg = cause instanceof Error
     ? cause.message
     : typeof cause === 'object' && cause !== null && 'message' in cause
       ? String(cause.message)
       : String(cause);
-  const detail = [causeCode, causeMsg].filter(Boolean).join(': ');
+  const detail = [causeCode, causeMsg, stderrPart].filter(Boolean).join(': ');
   return detail ? `${err.message} (${detail})` : err.message;
 }
 
 export async function downloadWithPinnedSha256(source, cacheDir, options = {}) {
   const {
-    fetchFn = fetch,
+    fetchFn,
+    curlExecFn = execFileSync,
+    env = process.env,
     maxAttemptsPerUrl = 3,
     timeoutMs = 60_000,
     retryDelayMs = 1_000,
   } = options;
+  const useCurlForProxy = fetchFn === undefined && hasProxyEnvWithoutNodeFlag(env);
+  const effectiveFetchFn = fetchFn ?? fetch;
   mkdirSync(cacheDir, { recursive: true });
   const archivePath = join(cacheDir, source.filename);
   if (existsSync(archivePath)) {
@@ -425,12 +484,39 @@ export async function downloadWithPinnedSha256(source, cacheDir, options = {}) {
     }
   }
 
+  const maxTimeSec = Math.max(1, Math.ceil(timeoutMs / 1000));
+  const connectTimeoutSec = Math.max(1, Math.min(30, maxTimeSec));
+  const curlBin = process.platform === 'darwin' ? '/usr/bin/curl' : 'curl';
+
   const failures = [];
   for (const url of source.urls) {
     for (let attempt = 1; attempt <= maxAttemptsPerUrl; attempt += 1) {
       const tmpPath = `${archivePath}.${process.pid}.${attempt}.tmp`;
       try {
-        const response = await fetchFn(url, {
+        if (useCurlForProxy) {
+          const curlEnv = buildCurlProxyEnv(env);
+          curlExecFn(
+            curlBin,
+            [
+              '-fsSL',
+              '--proto',
+              '=https,http',
+              '--connect-timeout',
+              String(connectTimeoutSec),
+              '--max-time',
+              String(maxTimeSec),
+              '-o',
+              tmpPath,
+              url,
+            ],
+            { env: curlEnv, stdio: 'pipe' },
+          );
+          const actual = sha256Buffer(readFileSync(tmpPath));
+          assertExpectedSha256(actual, source.sha256, url);
+          renameSync(tmpPath, archivePath);
+          return archivePath;
+        }
+        const response = await effectiveFetchFn(url, {
           redirect: 'follow',
           signal: AbortSignal.timeout(timeoutMs),
         });
@@ -439,13 +525,7 @@ export async function downloadWithPinnedSha256(source, cacheDir, options = {}) {
         }
         const buf = Buffer.from(await response.arrayBuffer());
         const actual = sha256Buffer(buf);
-        if (actual !== source.sha256) {
-          const mismatch = new Error(
-            `SHA-256 mismatch from ${url}: expected ${source.sha256}, got ${actual}`,
-          );
-          mismatch.sha256Mismatch = true;
-          throw mismatch;
-        }
+        assertExpectedSha256(actual, source.sha256, url);
         writeFileSync(tmpPath, buf);
         renameSync(tmpPath, archivePath);
         return archivePath;

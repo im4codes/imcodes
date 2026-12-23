@@ -105,6 +105,7 @@ import {
 import {
   EXECUTION_POOL_SWITCH_MODELS_MSG,
   applyExecutionPoolModelSwitches,
+  buildDirectSessionSwitchEntries,
   validateExecutionPoolBatchSwitchRequest,
   type ExecutionPoolSessionSwitchResult,
 } from '../../../shared/execution-pool-mcp.js';
@@ -940,6 +941,71 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/execution-pool/switch-mo
   const isMachineOwner = resolved.access.membership === 'owner' && userId === resolved.ownerUserId;
   const overrideKey = supervisorServerOverridePrefKey(serverId);
   const attemptedAccountDefaultsMutation = parsed.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+
+  if (parsed.sessionsOnly === true) {
+    const built = buildDirectSessionSwitchEntries(parsed.switches);
+    if (!built.ok) {
+      return c.json({ error: 'invalid_switch_request', message: built.error }, 400);
+    }
+    const isSharedHost = await isSharedOrContributedServer(c.env.DB, serverId);
+    const accountDefaultsWriteRestricted = !isMachineOwner || isSharedHost;
+    const rawAccount = await getUserPref(c.env.DB, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+    const rawOverride = await getUserPref(c.env.DB, resolved.ownerUserId, overrideKey);
+    const accountDefaults = parseSupervisorDefaultsJson(rawAccount);
+    const serverOverride = parseSupervisorServerOverrideJson(rawOverride);
+    const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
+    let sessionResults: ExecutionPoolSessionSwitchResult[] = [];
+    let sessionSwitchError: string | undefined;
+    if (built.matchedEntries.length > 0) {
+      try {
+        const reply = await WsBridge.get(serverId).sendMachineConfigRequest({
+          type: EXECUTION_POOL_SWITCH_MODELS_MSG.REQUEST,
+          requestId: randomHex(12),
+          brainSessionName: sessionName,
+          matchedEntries: built.matchedEntries,
+          skipBusySessions: parsed.skipBusySessions,
+          ...(parsed.sessionNames !== undefined ? { sessionNames: parsed.sessionNames } : {}),
+          dryRun: parsed.dryRun,
+        }, 60_000);
+        if (reply.ok === true) {
+          sessionResults = Array.isArray(reply.sessionResults)
+            ? reply.sessionResults as ExecutionPoolSessionSwitchResult[]
+            : [];
+        } else if (parsed.dryRun) {
+          return c.json({
+            error: 'session_switch_failed',
+            message: typeof reply.error === 'string' ? reply.error : 'Daemon failed to preview session switches.',
+          }, 502);
+        } else {
+          sessionSwitchError = typeof reply.error === 'string'
+            ? reply.error
+            : 'Daemon failed to switch matching sub-sessions.';
+        }
+      } catch (err) {
+        if (parsed.dryRun) {
+          const isTimeout = err instanceof Error && err.message === 'timeout';
+          return c.json({
+            error: isTimeout ? SUPERVISION_AUTO_RESOLVE_ERROR.TIMEOUT : SUPERVISION_AUTO_RESOLVE_ERROR.DAEMON_OFFLINE,
+            message: isTimeout ? 'Timed out previewing session model switches on daemon.' : 'Daemon is offline.',
+          }, 502);
+        }
+        sessionSwitchError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    return c.json({
+      ok: true,
+      dryRun: parsed.dryRun,
+      configUpdated: false,
+      changed: false,
+      updatedEntries: [],
+      unchangedEntries: [],
+      matchedEntries: built.matchedEntries,
+      sessionResults,
+      ...(sessionSwitchError ? { sessionSwitchError } : {}),
+      ...resolution,
+      canEditAccountDefaults: !accountDefaultsWriteRestricted,
+    });
+  }
 
   if (parsed.dryRun) {
     const isSharedHost = await isSharedOrContributedServer(c.env.DB, serverId);

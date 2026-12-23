@@ -46,6 +46,7 @@ vi.mock('../../src/components/file-browser-lazy.js', () => ({
 }));
 
 import { SupervisionSettingsDialog } from '../../src/components/SessionSettingsDialog.js';
+import { resetExecutionPoolQuickSwitchStoreForTests } from '../../src/execution-pool-quick-switch-store.js';
 
 function makeDefaults(model: string, role: 'executor' | 'auditor' | 'both' = 'both') {
   const capabilityId = buildSupervisionExecutionCapabilityId({
@@ -1054,5 +1055,112 @@ describe('SessionSettingsDialog device-level execution pool override', () => {
     fireEvent.click(screen.getByTestId('batch-switch-preview-btn'));
     await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(2));
     expect(switchExecutionPoolModelsMock.mock.calls[1]?.[2]).toMatchObject({ dryRun: true, scope: 'account' });
+  });
+
+  it('Round 3 P0 regression: compares account draft against accountDefaults (never deviceDefaults) on silent reload after account quick-switch', async () => {
+    resetExecutionPoolQuickSwitchStoreForTests();
+    const capA = buildSupervisionExecutionCapabilityId({ agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-sonnet-4-5' });
+    const capATarget = buildSupervisionExecutionCapabilityId({ agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-opus-4-6' });
+    const capB = buildSupervisionExecutionCapabilityId({ agentType: 'codex-sdk', providerFamily: 'openai', runtimeType: 'transport', model: 'gpt-5.6' });
+
+    const makeDualDefaults = (aModel: string, bRole: 'executor' | 'auditor' | 'both') => normalizeSupervisorDefaultConfig({
+      mode: 'brain',
+      auditBlockingSeverities: ['P0'],
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [
+            { capabilityId: buildSupervisionExecutionCapabilityId({ agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: aModel }), agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: aModel, role: 'executor' },
+            { capabilityId: capB, agentType: 'codex-sdk', providerFamily: 'openai', runtimeType: 'transport', model: 'gpt-5.6', role: bRole },
+          ],
+        },
+        economyTaskPool: { configs: [] },
+      },
+    });
+
+    // Device override already has (opus, bRole='both').
+    // Real account initially has (sonnet, bRole='auditor'), and after quick-switch has (opus, bRole='auditor').
+    const deviceDefaults = makeDualDefaults('claude-opus-4-6', 'both');
+    let accountDefaults = makeDualDefaults('claude-sonnet-4-5', 'auditor');
+    fetchDefaultsStateMock.mockImplementation(async () => ({
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+    } satisfies SessionSupervisorDefaultsState));
+    fetchExecutionPoolCatalogMock.mockResolvedValue([
+      { sessionName: 'deck_sub_a', parentSession: 'deck_proj_brain', type: 'claude-code-sdk', runtimeType: 'transport', label: 'SubA', state: 'idle', activeModel: 'claude-sonnet-4-5', requestedModel: 'claude-sonnet-4-5', providerId: 'anthropic' },
+      { sessionName: 'deck_sub_b', parentSession: 'deck_proj_brain', type: 'codex-sdk', runtimeType: 'transport', label: 'SubB', state: 'idle', activeModel: 'gpt-5.6', requestedModel: 'gpt-5.6', providerId: 'openai' },
+    ]);
+    let resolveSwitch!: (v: unknown) => void;
+    switchExecutionPoolModelsMock.mockImplementationOnce(() => new Promise((r) => { resolveSwitch = r; }));
+
+    render(
+      <SupervisionSettingsDialog
+        serverId="srv-dual-scope"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description=""
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel="gpt-5.6"
+        peerAuditSessions={[]}
+        canControlAutomaticSupervision
+        transportConfig={{ supervision: { mode: 'off' } }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    // Switch to explicit account editing.
+    fireEvent.click(await screen.findByTestId('edit-account-defaults-toggle'));
+    const selA = await screen.findByTestId(`supervision-execution-pool-model-primary-${capA}`) as HTMLSelectElement;
+    const targetOpus = [...selA.options].map((o) => o.value).find((m) => m.includes('opus'))!;
+    const capATargetDynamic = buildSupervisionExecutionCapabilityId({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      runtimeType: 'transport',
+      model: targetOpus,
+    });
+    // Start account quick-switch A: sonnet -> opus (clean account draft).
+    act(() => {
+      selA.value = targetOpus;
+      selA.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => expect(switchExecutionPoolModelsMock).toHaveBeenCalledTimes(1));
+
+    // Edit account Card B role: 'auditor' -> 'both' (happens to MATCH deviceDefaults!).
+    const roleB = screen.getByTestId(`supervision-execution-pool-role-${capB}`) as HTMLSelectElement;
+    act(() => {
+      roleB.value = 'both';
+      roleB.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // Server updates real account A to targetOpus while account B is STILL 'auditor'!
+    accountDefaults = makeDualDefaults(targetOpus, 'auditor');
+    const loadsBefore = fetchDefaultsStateMock.mock.calls.length;
+    await act(async () => {
+      resolveSwitch({
+        ok: true, dryRun: false, configUpdated: true, changed: true,
+        updatedEntries: [{
+          pool: 'primary',
+          before: { capabilityId: capA, agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: 'claude-sonnet-4-5', role: 'executor' },
+          after: { capabilityId: capATargetDynamic, agentType: 'claude-code-sdk', providerFamily: 'anthropic', runtimeType: 'transport', model: targetOpus, role: 'executor' },
+        }],
+        unchangedEntries: [], matchedEntries: [], sessionResults: [],
+      });
+    });
+
+    // Keep reference clean if capATarget unused
+    expect(capATarget).toBeTruthy();
+
+    await waitFor(() => expect(fetchDefaultsStateMock.mock.calls.length).toBeGreaterThan(loadsBefore));
+    // Account draft Card B ('both') MUST survive because accountDefaults.B is still 'auditor' (even though deviceDefaults.B === 'both')!
+    await waitFor(() => {
+      expect((screen.getByTestId(`supervision-execution-pool-role-${capB}`) as HTMLSelectElement).value).toBe('both');
+    });
+    resetExecutionPoolQuickSwitchStoreForTests();
   });
 });
