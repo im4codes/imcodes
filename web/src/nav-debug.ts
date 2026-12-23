@@ -140,7 +140,31 @@ function decodeSegmentSafe(segment: string): string {
 }
 
 function sanitizeStackFrame(line: string): string {
-  return line.replace(/(https?:\/\/[^)\s?#]+)[?#][^)\s:]*/g, '$1');
+  // Match any URL-like token (`scheme://...`), preserve an optional trailing `:line[:col]`,
+  // and strip everything from the first `?` or `#` onward (even when query/fragment values contain `:`).
+  const sanitized = line.replace(
+    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^)\s]+?)(:\d+(?::\d+)?)?(?=[)\s]|$)/g,
+    (_full, rawUrl: string, loc?: string) => {
+      const cutIdx = (() => {
+        const q = rawUrl.indexOf('?');
+        const h = rawUrl.indexOf('#');
+        if (q < 0) return h;
+        if (h < 0) return q;
+        return Math.min(q, h);
+      })();
+      const base = cutIdx >= 0 ? rawUrl.slice(0, cutIdx) : rawUrl;
+      if (!base || base.includes('?') || base.includes('#')) {
+        return `<redacted>${loc ?? ''}`;
+      }
+      return `${base}${loc ?? ''}`;
+    },
+  );
+  // Defense-in-depth for non-scheme URL-like tokens that still carry query or fragment markers.
+  if (sanitized.includes('?') || sanitized.includes('#')) {
+    const locMatch = sanitized.match(/(:\d+(?::\d+)?)\s*\)?\s*$/);
+    return `<redacted>${locMatch ? locMatch[1] : ''}`;
+  }
+  return sanitized;
 }
 
 export function captureNavDebugStack(): string[] {
@@ -190,7 +214,6 @@ export type RecordNavDebugInput = Omit<NavDebugEntry, 'seq' | 'ts' | 'hash' | 's
 };
 
 const NON_EXPLICIT_BOUNCE_SOURCES = new Set([
-  'external',
   'startup',
   'fallback_recovery',
   'downgraded_retry',

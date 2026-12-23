@@ -5908,10 +5908,16 @@ describe('App Workspace Aggregate integration', () => {
             toServerId: `secret-srv-${i}`,
             toSession: `secret-sess-${i}`,
             sharedEntryId: `tok-${i}`,
-            stack: ['at fn (https://example.com/app.js?token=abc#frag:12:3)'],
+            stack: [
+              'at fn (https://example.com/app.js?token=abc:def&x=1#frag:2:3:12:3)',
+              'at webview (capacitor://localhost/assets/index.js?session=cap:secret#h:4:42:9)',
+              'at local (file:///data/user/0/app/index.js?key=s1:s2#hh:7:8)',
+              'at weird (unparseable?secret=nope#x:9:1)',
+            ],
           });
         }
         const api = window.__imcodesNavDebug!;
+        api.setConsoleEnabled(false);
         expect(api.getEntries()).toHaveLength(api.maxEntries);
         expect(api.maxEntries).toBe(100);
         const serialized = JSON.stringify(api.getEntries());
@@ -5920,15 +5926,26 @@ describe('App Workspace Aggregate integration', () => {
         expect(serialized).not.toContain('tok-123');
         expect(serialized).not.toContain('super-secret');
         expect(serialized).not.toContain('token=abc');
+        expect(serialized).not.toContain('abc:def');
+        expect(serialized).not.toContain('cap:secret');
+        expect(serialized).not.toContain('s1:s2');
+        expect(serialized).not.toContain('secret=nope');
         expect(serialized).not.toContain('#frag');
         expect(api.getEntries()[0]!.hash).toMatch(/^#\/srv#\d+\/ses#\d+\?shared=shr#\d+$/);
-        expect(api.getEntries()[0]!.stack[0]).toBe('at fn (https://example.com/app.js:12:3)');
+        expect(api.getEntries()[0]!.stack).toEqual([
+          'at fn (https://example.com/app.js:12:3)',
+          'at webview (capacitor://localhost/assets/index.js:42:9)',
+          'at local (file:///data/user/0/app/index.js:7:8)',
+          '<redacted>:9:1',
+        ]);
         expect(warnSpy).not.toHaveBeenCalled();
 
-        // Explicit owned switch -> fast explicit shared menu open within 2s must NOT warn.
+        // Explicit owned switch -> fast explicit shared menu open OR real browser history (`external`) to a different server within 2s must NOT warn.
         recordNavDebug({ event: 'handleSelectServer', fromServerId: 'srv-shared', toServerId: 'srv-owned', explicit: true });
         recordNavDebug({ event: 'handleOpenSharedEntry:commit', source: 'ui', fromServerId: 'srv-owned', toServerId: 'srv-shared', explicit: true });
+        recordNavDebug({ event: 'handleOpenSharedEntry:commit', source: 'external', fromServerId: 'srv-shared', toServerId: 'srv-history' });
         expect(warnSpy).not.toHaveBeenCalled();
+        expect(api.getEntries().some((e) => e.source === 'external')).toBe(true);
 
         // Non-explicit recovery commit flipping away from the explicit target within 2s warns once.
         recordNavDebug({ event: 'handleOpenSharedEntry:commit', source: 'fallback_recovery', fromServerId: 'srv-owned', toServerId: 'srv-other' });

@@ -427,13 +427,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     if (!tabBar) return;
     const onScroll = () => {
       saveTabBarScrollLeft(scrollScopeKeyRef.current, tabBar);
-      if (tabBar.scrollLeft !== 0) return;
+      if (tabBar.scrollLeft !== 0 || !isNavDebugEnabled()) return;
       const idx = renderItems.findIndex((item) => (
         item.aggregateTab
           ? (workspaceAggregateMode?.activeServerId === item.aggregateTab.serverId && activeSession === item.aggregateTab.sessionName)
           : item.session.name === activeSession
       ));
-      if (idx > 0 && isNavDebugEnabled()) {
+      if (idx > 0) {
         recordNavDebug({
           event: 'tabbar.scroll_reset',
           source: 'SessionTabs',
@@ -481,13 +481,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     };
     const tabBarNow = tabBarRef.current;
     if (tabBarNow && alignActiveTab(tabBarNow)) {
-      if (tabBarNow.scrollLeft === 0) {
+      if (tabBarNow.scrollLeft === 0 && isNavDebugEnabled()) {
         const idx = renderItems.findIndex((item) => (
           item.aggregateTab
             ? (workspaceAggregateMode?.activeServerId === item.aggregateTab.serverId && activeSession === item.aggregateTab.sessionName)
             : item.session.name === activeSession
         ));
-        if (idx > 0 && isNavDebugEnabled()) {
+        if (idx > 0) {
           recordNavDebug({
             event: 'tabbar.mount_or_change_zero',
             source: 'SessionTabs',
