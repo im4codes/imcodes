@@ -16,11 +16,34 @@ ZIG_CONNECT_TIMEOUT="${ZIG_CONNECT_TIMEOUT:-15}"
 ZIG_MAX_TIME="${ZIG_MAX_TIME:-90}"
 ZIG_SPEED_LIMIT="${ZIG_SPEED_LIMIT:-65536}"
 ZIG_SPEED_TIME="${ZIG_SPEED_TIME:-15}"
+ZIG_LOCK_TIMEOUT="${ZIG_LOCK_TIMEOUT:-120}"
 ZIG_COMMUNITY_MIRRORS_URL="${ZIG_COMMUNITY_MIRRORS_URL-https://ziglang.org/download/community-mirrors.txt}"
 
 TMP_ARCHIVE=""
 STAGE_DIR=""
+LOCK_DIR=""
+LOCK_HELD=0
+acquire_lock() {
+  local max_attempts=$(( ZIG_LOCK_TIMEOUT * 10 ))
+  local attempt=0
+  while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
+    attempt=$(( attempt + 1 ))
+    if [ "${attempt}" -ge "${max_attempts}" ]; then
+      echo "Error: timed out waiting for Zig cache lock at ${LOCK_DIR}" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+  LOCK_HELD=1
+}
+release_lock() {
+  if [ "${LOCK_HELD}" -eq 1 ] && [ -n "${LOCK_DIR}" ]; then
+    rmdir "${LOCK_DIR}" 2>/dev/null || rm -rf "${LOCK_DIR}"
+    LOCK_HELD=0
+  fi
+}
 cleanup_tmp() {
+  release_lock
   if [ -n "${TMP_ARCHIVE}" ]; then
     rm -f "${TMP_ARCHIVE}"
   fi
@@ -30,20 +53,31 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 
+is_valid_zig_dir() {
+  local dir="$1"
+  [ -x "${dir}/zig" ] && [ "$("${dir}/zig" version 2>/dev/null || true)" = "${ZIG_VERSION}" ]
+}
+
+remove_cache_entry() {
+  local target="$1"
+  if [ -L "${target}" ]; then
+    # Remove only the symlink entry without following it.
+    rm -f "${target}"
+  elif [ -e "${target}" ]; then
+    rm -rf "${target}"
+  fi
+}
+
 ZIG_BIN="$(command -v zig || true)"
 if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${ZIG_VERSION}" ]; then
   mkdir -p "${ZIG_CACHE_DIR}"
   TARBALL_NAME="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
   ZIG_DIR="${ZIG_CACHE_DIR}/zig-linux-x86_64-${ZIG_VERSION}"
+  LOCK_DIR="${ZIG_CACHE_DIR}/.zig-lock-${ZIG_VERSION}"
 
-  if [ -x "${ZIG_DIR}/zig" ] && [ "$("${ZIG_DIR}/zig" version 2>/dev/null || true)" = "${ZIG_VERSION}" ]; then
+  if is_valid_zig_dir "${ZIG_DIR}"; then
     echo "Reusing cached Zig ${ZIG_VERSION} from ${ZIG_DIR}"
   else
-    if [ -e "${ZIG_DIR}" ]; then
-      echo "Removing invalid or mismatched Zig cache directory ${ZIG_DIR}" >&2
-      rm -rf "${ZIG_DIR}"
-    fi
-
     declare -a MIRROR_URLS=()
     declare -A SEEN_MIRRORS=()
 
@@ -154,7 +188,7 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
       fi
 
       STAGED_ZIG_DIR="${STAGE_DIR}/zig-linux-x86_64-${ZIG_VERSION}"
-      if [ ! -x "${STAGED_ZIG_DIR}/zig" ] || [ "$("${STAGED_ZIG_DIR}/zig" version 2>/dev/null || true)" != "${ZIG_VERSION}" ]; then
+      if ! is_valid_zig_dir "${STAGED_ZIG_DIR}"; then
         echo "Warning: extracted Zig binary missing or version mismatch from ${url}, trying next mirror" >&2
         FAILURE_REASONS+=("${url}: invalid extracted toolchain")
         rm -rf "${STAGE_DIR}"
@@ -164,15 +198,41 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
         continue
       fi
 
-      mv "${STAGED_ZIG_DIR}" "${ZIG_DIR}"
+      acquire_lock
+      if is_valid_zig_dir "${ZIG_DIR}"; then
+        release_lock
+        echo "Reusing concurrently installed Zig ${ZIG_VERSION} from ${ZIG_DIR}"
+      else
+        if [ -L "${ZIG_DIR}" ] || [ -e "${ZIG_DIR}" ]; then
+          echo "Removing invalid or mismatched Zig cache entry ${ZIG_DIR}" >&2
+          remove_cache_entry "${ZIG_DIR}"
+        fi
+        mv "${STAGED_ZIG_DIR}" "${ZIG_DIR}"
+        release_lock
+        echo "Installed Zig ${ZIG_VERSION} from ${url} into ${ZIG_DIR}"
+      fi
       rm -rf "${STAGE_DIR}"
       STAGE_DIR=""
       rm -f "${TMP_ARCHIVE}"
       TMP_ARCHIVE=""
       DOWNLOAD_SUCCEEDED=1
-      echo "Installed Zig ${ZIG_VERSION} from ${url} into ${ZIG_DIR}"
       break
     done
+
+    if [ "${DOWNLOAD_SUCCEEDED}" -ne 1 ]; then
+      if acquire_lock; then
+        if is_valid_zig_dir "${ZIG_DIR}"; then
+          release_lock
+          DOWNLOAD_SUCCEEDED=1
+          echo "Reusing concurrently installed Zig ${ZIG_VERSION} from ${ZIG_DIR}"
+        else
+          if [ -L "${ZIG_DIR}" ] || [ -e "${ZIG_DIR}" ]; then
+            remove_cache_entry "${ZIG_DIR}"
+          fi
+          release_lock
+        fi
+      fi
+    fi
 
     if [ "${DOWNLOAD_SUCCEEDED}" -ne 1 ]; then
       echo "Error: failed to download and verify Zig ${ZIG_VERSION} from all ${#MIRROR_URLS[@]} mirrors:" >&2

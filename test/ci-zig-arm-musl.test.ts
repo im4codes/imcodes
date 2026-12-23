@@ -1,6 +1,6 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -49,7 +49,7 @@ function sha256File(filePath: string): string {
 function buildIsolatedPosixBin(root: string): string {
   const isoDir = join(root, 'posix-bin');
   mkdirSync(isoDir, { recursive: true });
-  const tools = ['bash', 'cat', 'chmod', 'mktemp', 'mkdir', 'mv', 'rm', 'tar', 'xz', 'true', 'sha256sum'];
+  const tools = ['bash', 'cat', 'chmod', 'mktemp', 'mkdir', 'mv', 'rm', 'rmdir', 'sleep', 'tar', 'xz', 'true', 'sha256sum'];
   const pathDirs = (process.env.PATH ?? '/usr/bin:/bin').split(delimiter).filter(Boolean);
   for (const tool of tools) {
     let linked = false;
@@ -489,5 +489,162 @@ describe('CI Zig ARMv7 musl toolchain setup script and workflow caching', () => 
     expect(sysRes.status, sysRes.stderr).toBe(0);
     expect(readCurlCalls(logFile2)).toEqual([]);
     expect(readFileSync(join(tmpFallback, 'zig-arm-musl', 'bin', 'arm-musl-cc'), 'utf8')).toContain(join(sysZigDir, 'zig'));
+  });
+
+  it('recovers dangling symlinks, invalid symlink targets, and regular files without following links', () => {
+    const root = makeTempDir('imcodes-zig-symlink-');
+    const posixDir = buildIsolatedPosixBin(root);
+    const mockBin = join(root, 'mock-bin');
+    const runnerTemp = join(root, 'runner-temp');
+    const logFile = join(root, 'curl.log');
+    mkdirSync(runnerTemp, { recursive: true });
+
+    const goodArchive = createFakeZigArchive(root, 'symlink-good', ZIG_VERSION);
+    installMockCurl({
+      binDir: mockBin,
+      logFile,
+      responses: {
+        [`https://symlink-src.example/${TARBALL_NAME}`]: {
+          type: 'file',
+          path: goodArchive.archivePath,
+        },
+      },
+    });
+
+    // 1. Dangling symlink at ZIG_DIR -> replaced with real toolchain directory; missing target stays missing.
+    const cacheDangling = join(root, 'cache-dangling');
+    mkdirSync(cacheDangling, { recursive: true });
+    const missingTarget = join(root, 'does-not-exist-target');
+    const danglingEntry = join(cacheDangling, `zig-linux-x86_64-${ZIG_VERSION}`);
+    symlinkSync(missingTarget, danglingEntry);
+
+    const danglingRes = runScript({
+      PATH: `${mockBin}:${posixDir}`,
+      RUNNER_TEMP: runnerTemp,
+      ZIG_CACHE_DIR: cacheDangling,
+      ZIG_SHA256: goodArchive.sha256,
+      ZIG_MIRROR_URLS: 'https://symlink-src.example',
+      ZIG_COMMUNITY_MIRRORS_URL: '',
+    });
+    expect(danglingRes.status, danglingRes.stderr).toBe(0);
+    expect(lstatSync(danglingEntry).isDirectory()).toBe(true);
+    expect(lstatSync(danglingEntry).isSymbolicLink()).toBe(false);
+    expect(existsSync(missingTarget)).toBe(false);
+    expect(readdirSync(cacheDangling)).toEqual([`zig-linux-x86_64-${ZIG_VERSION}`]);
+    expect(existsSync(join(danglingEntry, `zig-linux-x86_64-${ZIG_VERSION}`))).toBe(false);
+
+    // 2. Symlink pointing to an existing invalid directory -> only symlink removed; external directory & sentinel untouched.
+    const cacheLiveLink = join(root, 'cache-live-link');
+    const externalDir = join(root, 'external-dir');
+    mkdirSync(cacheLiveLink, { recursive: true });
+    mkdirSync(externalDir, { recursive: true });
+    writeFileSync(join(externalDir, 'sentinel.txt'), 'keep-me');
+    const liveLinkEntry = join(cacheLiveLink, `zig-linux-x86_64-${ZIG_VERSION}`);
+    symlinkSync(externalDir, liveLinkEntry);
+
+    const liveLinkRes = runScript({
+      PATH: `${mockBin}:${posixDir}`,
+      RUNNER_TEMP: runnerTemp,
+      ZIG_CACHE_DIR: cacheLiveLink,
+      ZIG_SHA256: goodArchive.sha256,
+      ZIG_MIRROR_URLS: 'https://symlink-src.example',
+      ZIG_COMMUNITY_MIRRORS_URL: '',
+    });
+    expect(liveLinkRes.status, liveLinkRes.stderr).toBe(0);
+    expect(lstatSync(liveLinkEntry).isDirectory()).toBe(true);
+    expect(lstatSync(liveLinkEntry).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(externalDir, 'sentinel.txt'), 'utf8')).toBe('keep-me');
+    expect(existsSync(join(externalDir, 'zig'))).toBe(false);
+
+    // 3. Regular file at ZIG_DIR -> replaced with real toolchain directory.
+    const cacheFile = join(root, 'cache-file');
+    mkdirSync(cacheFile, { recursive: true });
+    const fileEntry = join(cacheFile, `zig-linux-x86_64-${ZIG_VERSION}`);
+    writeFileSync(fileEntry, 'not-a-directory');
+
+    const fileRes = runScript({
+      PATH: `${mockBin}:${posixDir}`,
+      RUNNER_TEMP: runnerTemp,
+      ZIG_CACHE_DIR: cacheFile,
+      ZIG_SHA256: goodArchive.sha256,
+      ZIG_MIRROR_URLS: 'https://symlink-src.example',
+      ZIG_COMMUNITY_MIRRORS_URL: '',
+    });
+    expect(fileRes.status, fileRes.stderr).toBe(0);
+    expect(lstatSync(fileEntry).isDirectory()).toBe(true);
+    expect(existsSync(join(fileEntry, 'zig'))).toBe(true);
+    expect(readdirSync(cacheFile)).toEqual([`zig-linux-x86_64-${ZIG_VERSION}`]);
+  });
+
+  it('publishes only a single toolchain directory when two cold starts share ZIG_CACHE_DIR concurrently', async () => {
+    const root = makeTempDir('imcodes-zig-concurrent-');
+    const posixDir = buildIsolatedPosixBin(root);
+    const mockBin = join(root, 'mock-bin');
+    const sharedCache = join(root, 'shared-cache');
+    const runnerTemp1 = join(root, 'runner-temp-1');
+    const runnerTemp2 = join(root, 'runner-temp-2');
+    const barrierDir = join(root, 'barrier');
+    mkdirSync(mockBin, { recursive: true });
+    mkdirSync(sharedCache, { recursive: true });
+    mkdirSync(runnerTemp1, { recursive: true });
+    mkdirSync(runnerTemp2, { recursive: true });
+    mkdirSync(barrierDir, { recursive: true });
+
+    const goodArchive = createFakeZigArchive(root, 'concurrent-good', ZIG_VERSION);
+    const curlJsPath = join(mockBin, 'barrier-curl.cjs');
+    const curlPath = join(mockBin, 'curl');
+    writeFileSync(
+      curlJsPath,
+      `const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+let outPath = null;
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '-o') outPath = args[++i];
+}
+const barrierDir = ${JSON.stringify(barrierDir)};
+const marker = path.join(barrierDir, String(process.pid));
+fs.writeFileSync(marker, 'arrived');
+const deadline = Date.now() + 5000;
+while (fs.readdirSync(barrierDir).length < 2 && Date.now() < deadline) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+}
+if (fs.readdirSync(barrierDir).length < 2) {
+  process.stderr.write('barrier timed out\\n');
+  process.exit(99);
+}
+fs.copyFileSync(${JSON.stringify(goodArchive.archivePath)}, outPath);
+`,
+    );
+    writeFileSync(curlPath, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(curlJsPath)} "$@"\n`);
+    chmodSync(curlPath, 0o755);
+
+    const runAsync = (runnerTemp: string) => new Promise<{ code: number | null; stderr: string }>((resolvePromise) => {
+      const child = spawn('bash', [SCRIPT_PATH], {
+        env: {
+          PATH: `${mockBin}:${posixDir}`,
+          RUNNER_TEMP: runnerTemp,
+          ZIG_CACHE_DIR: sharedCache,
+          ZIG_SHA256: goodArchive.sha256,
+          ZIG_MIRROR_URLS: 'https://concurrent-src.example',
+          ZIG_COMMUNITY_MIRRORS_URL: '',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+      child.on('close', (code) => resolvePromise({ code, stderr }));
+    });
+
+    const [r1, r2] = await Promise.all([runAsync(runnerTemp1), runAsync(runnerTemp2)]);
+    expect(r1.code, r1.stderr).toBe(0);
+    expect(r2.code, r2.stderr).toBe(0);
+
+    const topEntries = readdirSync(sharedCache);
+    expect(topEntries).toEqual([`zig-linux-x86_64-${ZIG_VERSION}`]);
+    const zigDir = join(sharedCache, `zig-linux-x86_64-${ZIG_VERSION}`);
+    expect(existsSync(join(zigDir, 'zig'))).toBe(true);
+    expect(existsSync(join(zigDir, `zig-linux-x86_64-${ZIG_VERSION}`))).toBe(false);
+    expect(readdirSync(zigDir)).toEqual(['zig']);
   });
 });
