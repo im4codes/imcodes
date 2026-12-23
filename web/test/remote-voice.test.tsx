@@ -3865,7 +3865,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       onEnd: vi.fn(),
       getWsBaseUrl: () => 'https://relay.example',
     });
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1), { interval: 5 });
     FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!.emitOpen();
     await expect(timeoutSessionP).resolves.toMatchObject({ ok: false, reason: 'ready_timeout' });
     rejectDelayedTimeoutSession(Object.assign(new Error('Constraint failed'), { name: 'OverconstrainedError' }));
