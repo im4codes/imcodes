@@ -3575,41 +3575,6 @@ export async function startRemoteVoiceSession(
       return { ok: false, cancelled: true, reason: 'auth_scope_changed' };
     }
 
-    // Both production default loader and injected test factories share the exact same
-    // cancellable, bounded readiness wait before opening the session start handshake.
-    if (opusEncoderInitPromise && !opusEncoderSettled) {
-      const initBudgetMs = Math.max(10, Math.min(opts.opusInitTimeoutMs ?? 400, readyTimeoutMs));
-      let initTimer: ReturnType<typeof setTimeout> | null = null;
-      const initTimeoutP = new Promise<void>((res) => {
-        initTimer = setTimeout(res, initBudgetMs);
-      });
-      try {
-        await Promise.race([
-          opusEncoderInitPromise.then(() => undefined),
-          readyPromise.then(() => undefined),
-          initTimeoutP,
-        ]);
-      } finally {
-        if (initTimer !== null) {
-          clearTimeout(initTimer);
-          initTimer = null;
-        }
-      }
-      if (cancelled || terminated) {
-        opts.signal?.removeEventListener('abort', onAbortSignal);
-        const drainP = drainOrAbortAudio(cancelled);
-        if (drainP) await drainP;
-        cleanupWs();
-        const bufferedPcm = cancelled ? undefined : consumeFallbackPcm();
-        return {
-          ok: false,
-          cancelled,
-          reason: cancelled ? 'cancelled' : (terminalReason || 'remote_start_failed'),
-          ...(bufferedPcm && bufferedPcm.length > 0 ? { bufferedPcm } : {}),
-        };
-      }
-    }
-
     connectPhase = 'ws_open';
     const wsBase = opts.getWsBaseUrl ? opts.getWsBaseUrl() : getApiBaseUrlSafe();
     const wsUrl = `${wsBase.replace(/^http/, 'ws').replace(/\/$/, '')}${REMOTE_VOICE_WS_PATH}?ticket=${encodeURIComponent(ticketRes.ticket)}`;
@@ -3663,6 +3628,28 @@ export async function startRemoteVoiceSession(
     ws.addEventListener('open', () => {
       connectPhase = 'ws_ready';
       if (cancelled || terminated || !ws) return;
+      // Overlap WASM load with WS handshake; if still cold-loading when open fires, wait
+      // on a bounded cancellable race (leaving headroom for ready) before sending start.
+      if (opusEncoderInitPromise && !opusEncoderSettled) {
+        const initBudgetMs = Math.max(10, Math.min(opts.opusInitTimeoutMs ?? 400, Math.floor(readyTimeoutMs * 0.5)));
+        let initTimer: ReturnType<typeof setTimeout> | null = null;
+        const initTimeoutP = new Promise<void>((res) => {
+          initTimer = setTimeout(res, initBudgetMs);
+        });
+        void Promise.race([
+          opusEncoderInitPromise.then(() => undefined),
+          readyPromise.then(() => undefined),
+          initTimeoutP,
+        ]).finally(() => {
+          if (initTimer !== null) {
+            clearTimeout(initTimer);
+            initTimer = null;
+          }
+          if (cancelled || terminated || readySettled || !ws || ws.readyState !== WebSocket.OPEN) return;
+          sendVoiceSessionStart();
+        });
+        return;
+      }
       sendVoiceSessionStart();
     });
 
