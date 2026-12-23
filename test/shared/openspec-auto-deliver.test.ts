@@ -8,6 +8,7 @@ import {
 describe('shared/openspec-auto-deliver', () => {
   it('validates safe change slugs and rejects traversal, separators, whitespace, and control chars', () => {
     expect(validateOpenSpecChangeSlug('my-feature_v2.1')).toEqual({ ok: true, value: 'my-feature_v2.1' });
+    expect(validateOpenSpecChangeSlug('中文-变更')).toEqual({ ok: true, value: '中文-变更' });
 
     for (const bad of [
       '',
@@ -25,6 +26,22 @@ describe('shared/openspec-auto-deliver', () => {
       'has space',
       'bad\nname',
       'bad\0name',
+      'bad\u00a0name',
+      'bad\u2028name',
+      'bad\u2029name',
+      'bad\u0085name',
+      'bad\u200bname',
+      'bad\u202ename',
+      'bad\ufeffname',
+      'bad\u3000name',
+      'bad`tick',
+      'bad"quote',
+      "bad'quote",
+      'bad<angle>',
+      'bad:colon',
+      'bad|pipe',
+      'bad?q',
+      'bad*star',
       'x'.repeat(129),
     ]) {
       expect(validateOpenSpecChangeSlug(bad).ok, `expected invalid: ${JSON.stringify(bad)}`).toBe(false);

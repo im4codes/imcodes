@@ -121,7 +121,6 @@ import { timelineEmitter } from './timeline-emitter.js';
 import { removeResendEntries } from './transport-resend-queue.js';
 import { buildTransportQueueSnapshotPayload } from './transport-queue-projection.js';
 import {
-  evaluateP2pLaunchAdmission,
   sanitizeP2pLaunchOriginForProjection,
   type P2pLaunchOrigin,
 } from './p2p-launch-admission.js';
@@ -1541,11 +1540,6 @@ export async function startP2pRun(...args:
     launchOrigin: opts.launchOrigin,
     initiatorSession,
     projectName: frozenProjectName,
-  });
-  evaluateP2pLaunchAdmission({
-    mainSession,
-    origin: opts.launchOrigin,
-    activeRuns: listP2pRuns(),
   });
   for (const t of targets) {
     if (resolveP2pSessionDomain(t.session) !== mainSession) {

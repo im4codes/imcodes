@@ -2837,6 +2837,142 @@ afterEach(() => {
     expect(screen.queryByTestId('openspec-auto-launcher')).toBeNull();
   });
 
+  it('dispatches OpenSpec Auto Deliver as an independent session.send while editing a queued transport message', async () => {
+    const ws = makeWs();
+    const onOpenTaskConsole = vi.fn();
+    const onSuccessToast = vi.fn();
+    const runningSession = makeSession({
+      name: 'qwen-session',
+      projectDir: '/repo',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'running',
+      transportPendingMessages: ['queued send'],
+      transportPendingMessageEntries: [
+        { clientMessageId: 'msg-1', text: 'queued send' },
+      ],
+    });
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={runningSession}
+        quickData={makeQuickData() as any}
+        serverId="srv-1"
+        onOpenTaskConsole={onOpenTaskConsole}
+        onSuccessToast={onSuccessToast}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /edit/i }));
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    expect(input.textContent).toBe('queued send');
+    input.textContent = 'draft edit in progress';
+    fireEvent.input(input);
+
+    fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
+    ws.emit({
+      type: 'fs.ls_response',
+      requestId: 'openspec-request',
+      status: 'ok',
+      resolvedPath: '/repo/openspec/changes',
+      entries: [
+        { name: 'change-a', path: '/repo/openspec/changes/change-a', isDir: true, hidden: false },
+      ],
+    });
+    await flushAsync();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
+    fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
+
+    expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({
+      type: 'session.edit_queued_message',
+    }));
+    const sentCalls = gatherSendCalls(ws);
+    expect(sentCalls).toHaveLength(1);
+    expect(String(sentCalls[0]?.text ?? '')).toContain('openspec/changes/change-a/');
+    expect(input.textContent).toBe('draft edit in progress');
+    expect(onOpenTaskConsole).toHaveBeenCalledTimes(1);
+    expect(onSuccessToast).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('openspec-auto-launcher')).toBeNull();
+  });
+
+  it('keeps OpenSpec Auto Deliver launcher open and reports error when local send is rejected', async () => {
+    const ws = makeWs();
+    ws.sendSessionCommandUrgent.mockImplementation(() => {
+      throw new Error('socket closed');
+    });
+    const onOpenTaskConsole = vi.fn();
+    const onSuccessToast = vi.fn();
+    const onErrorToast = vi.fn();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
+        quickData={makeQuickData() as any}
+        onOpenTaskConsole={onOpenTaskConsole}
+        onSuccessToast={onSuccessToast}
+        onErrorToast={onErrorToast}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
+    ws.emit({
+      type: 'fs.ls_response',
+      requestId: 'openspec-request',
+      status: 'ok',
+      resolvedPath: '/repo/openspec/changes',
+      entries: [
+        { name: 'change-a', path: '/repo/openspec/changes/change-a', isDir: true, hidden: false },
+      ],
+    });
+    await flushAsync();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
+    fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
+
+    expect(screen.getByTestId('openspec-auto-launcher')).toBeTruthy();
+    expect(onOpenTaskConsole).not.toHaveBeenCalled();
+    expect(onSuccessToast).not.toHaveBeenCalled();
+    expect(onErrorToast).toHaveBeenCalledWith('Launch failed');
+  });
+
+  it('reports error via onErrorToast when OpenSpec Auto Deliver HTTP fallback fails', async () => {
+    const ws = makeWs();
+    ws.sendSessionCommandUrgent.mockImplementation(() => {
+      throw new Error('socket closed');
+    });
+    sendSessionViaHttpMock.mockRejectedValueOnce(new Error('http 503'));
+    const onErrorToast = vi.fn();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
+        quickData={makeQuickData() as any}
+        serverId="srv-1"
+        onErrorToast={onErrorToast}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
+    ws.emit({
+      type: 'fs.ls_response',
+      requestId: 'openspec-request',
+      status: 'ok',
+      resolvedPath: '/repo/openspec/changes',
+      entries: [
+        { name: 'change-a', path: '/repo/openspec/changes/change-a', isDir: true, hidden: false },
+      ],
+    });
+    await flushAsync();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
+    fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
+    await flushAsync();
+
+    expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+    expect(onErrorToast).toHaveBeenCalledWith('Launch failed');
+  });
+
     it('opens an openspec change folder in the file browser and can insert files from it', async () => {
     const ws = makeWs();
     render(

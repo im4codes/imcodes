@@ -1,19 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  evaluateP2pLaunchAdmission,
   hasActiveP2pRunForMainSession,
 } from '../../src/daemon/p2p-launch-admission.js';
 
 describe('P2P launch admission', () => {
-  it('allows normal manual launches', () => {
-    expect(evaluateP2pLaunchAdmission({
-      mainSession: 'deck_proj',
-      origin: { kind: 'manual', commandId: 'manual-1' },
-      activeRuns: [],
-    })).toEqual({ ok: true });
-  });
-
   it('detects active manual Team runs by owning main session without treating terminal runs as busy', () => {
     expect(hasActiveP2pRunForMainSession([
       {

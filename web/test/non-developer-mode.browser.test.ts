@@ -355,7 +355,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       const developerScreenshot = screenshotPath ? await mobileToggle.screenshot() : null;
       await mobileToggle.tap();
       await mobilePage.waitForSelector('[data-testid="nondev-supervision-toggle"]');
-      await mobilePage.waitForSelector('[data-testid="nondev-active-openspec-stop"]');
+      expect(await mobilePage.locator('[data-testid="nondev-active-openspec-stop"]').count()).toBe(0);
       await mobilePage.waitForSelector('[data-testid="nondev-active-discussion-stop"]');
       await mobilePage.waitForSelector('[data-testid="session-model-trigger"]');
       expect(await mobileToggle.getAttribute('aria-pressed')).toBe('true');

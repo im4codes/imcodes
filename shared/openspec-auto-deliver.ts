@@ -21,7 +21,11 @@ export type OpenSpecChangeSlugValidationResult =
 
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
 const WINDOWS_UNC_RE = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/;
-const CONTROL_OR_WHITESPACE_RE = /[\u0000-\u0020\u007f]/;
+// Reject all ASCII & Unicode whitespace (including NBSP U+00A0, LS/PS U+2028/2029),
+// control/format/surrogate/private-use/unassigned code points (including NEL U+0085, ZWSP U+200B, bidi overrides),
+// and characters that break path/shell/markdown references in the generated prompt.
+const UNICODE_CONTROL_OR_WHITESPACE_RE = /[\s\p{Z}\p{C}]/u;
+const INVALID_PROMPT_PATH_CHARS_RE = /[`"'<>:|?*]/;
 
 function byteLength(value: string): number {
   return new TextEncoder().encode(value).byteLength;
@@ -34,8 +38,11 @@ export function validateOpenSpecChangeSlug(value: unknown): OpenSpecChangeSlugVa
   if (value.length === 0 || value.trim().length === 0) {
     return { ok: false, code: 'empty_change_slug', message: 'Change name cannot be empty.' };
   }
-  if (value.trim() !== value || CONTROL_OR_WHITESPACE_RE.test(value)) {
+  if (value.trim() !== value || UNICODE_CONTROL_OR_WHITESPACE_RE.test(value)) {
     return { ok: false, code: 'change_slug_whitespace', message: 'Change name must not contain whitespace or control characters.' };
+  }
+  if (INVALID_PROMPT_PATH_CHARS_RE.test(value)) {
+    return { ok: false, code: 'change_slug_invalid_chars', message: 'Change name contains characters invalid in prompt paths.' };
   }
   if (byteLength(value) > OPENSPEC_CHANGE_SLUG_MAX_BYTES) {
     return { ok: false, code: 'change_slug_too_large', message: 'Change name exceeds the byte limit.' };

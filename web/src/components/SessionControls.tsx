@@ -10069,7 +10069,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => clearTimeout(timer);
   }, [stopRequested, activeSession?.state]);
 
-  const sendSessionMessage = useCallback((text: string, extra: Record<string, unknown> = {}, commandId = makeCommandId()): string | null => {
+  const sendSessionMessage = useCallback((
+    text: string,
+    extra: Record<string, unknown> = {},
+    commandId = makeCommandId(),
+    onHttpFailure?: (err: unknown) => void,
+  ): string | null => {
     if (!activeSession) return null;
     if (effectiveRuntimeType === 'transport' && text.trim() === '/stop') {
       showStopFeedback();
@@ -10096,6 +10101,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return changed ? next : prev;
       });
       onSendFailed?.(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
+      onHttpFailure?.(err);
     };
     dispatchSessionSend(ws, serverId, payload, markSendFailed);
     requestActiveTimelineRefreshAfterUserAction();
@@ -10155,7 +10161,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const finalizeSend = useCallback((
     payload: PendingSendPayload,
-    options?: { clearComposer?: boolean; programmaticDelegation?: boolean; retainOnRejection?: boolean },
+    options?: {
+      clearComposer?: boolean;
+      programmaticDelegation?: boolean;
+      retainOnRejection?: boolean;
+      onHttpFailure?: (err: unknown) => void;
+    },
   ): 'accepted' | 'rejected' => {
     if (!activeSession) return 'rejected';
     const uploadWarning = options?.programmaticDelegation ? null : getUploadSendWarning();
@@ -10257,7 +10268,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const commandId = makeCommandId();
     let localFailure: string | undefined;
     try {
-      if (!sendSessionMessage(payload.text, effectiveSendExtra, commandId)) return 'rejected';
+      if (!sendSessionMessage(payload.text, effectiveSendExtra, commandId, options?.onHttpFailure)) return 'rejected';
     } catch (err) {
       localFailure = err instanceof Error ? err.message : String(err || 'Send failed');
     }
@@ -10988,8 +10999,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     else pending.onConfirmedRejected?.();
   }, [finalizeSend, maybePersistComboSendSkip, mountedSkillsContextKey]);
 
-  const sendOpenSpecPrompt = useCallback((text: string) => {
-    finalizeSend({ text, extra: {} }, { clearComposer: false });
+  const sendOpenSpecPrompt = useCallback((text: string, onHttpFailure?: (err: unknown) => void): 'accepted' | 'rejected' => {
+    return finalizeSend(
+      { text, extra: {} },
+      { clearComposer: false, programmaticDelegation: true, onHttpFailure },
+    );
   }, [finalizeSend]);
 
   const launchOpenSpecAutoDeliver = useCallback((changeName: string, options: { autoCommitPush: boolean }) => {
@@ -11003,7 +11017,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       autoCommitPush: options.autoCommitPush,
       locale: i18n.language,
     });
-    sendOpenSpecPrompt(prompt);
+    const outcome = sendOpenSpecPrompt(prompt, () => {
+      onErrorToast?.(t('openspec.auto.error.launch_failed'));
+    });
+    if (outcome !== 'accepted') {
+      onErrorToast?.(t('openspec.auto.error.launch_failed'));
+      return;
+    }
     setOpenSpecAutoLauncherChange(null);
     setOpenSpecOpen(false);
     onOpenTaskConsole?.();

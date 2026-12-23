@@ -18,18 +18,6 @@ export interface P2pAdmissionRunSnapshot {
   launchOrigin?: P2pLaunchOrigin;
 }
 
-export interface P2pLaunchAdmissionInput {
-  mainSession: string;
-  origin?: P2pLaunchOrigin;
-  activeRuns: readonly P2pAdmissionRunSnapshot[];
-}
-
-export type P2pLaunchAdmissionResult = { ok: true };
-
-export function evaluateP2pLaunchAdmission(_input: P2pLaunchAdmissionInput): P2pLaunchAdmissionResult {
-  return { ok: true };
-}
-
 export function sanitizeP2pLaunchOriginForProjection(origin: P2pLaunchOrigin | undefined): Record<string, unknown> | undefined {
   if (!origin) return undefined;
   const base: Record<string, unknown> = { kind: origin.kind };

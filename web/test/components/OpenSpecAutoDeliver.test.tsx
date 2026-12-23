@@ -70,24 +70,27 @@ describe('OpenSpecAutoDeliverLauncher', () => {
     expect(onLaunch).toHaveBeenCalledWith('simplify-openspec', { autoCommitPush: true });
   });
 
-  it('rejects invalid traversal change names and disables dispatch', () => {
-    const onLaunch = vi.fn();
+  it.each(['../escape', 'bad\u00a0name', 'bad\u2028name', 'bad\u0085name', 'bad`tick'])(
+    'rejects invalid change name %j and disables dispatch',
+    (badName) => {
+      const onLaunch = vi.fn();
 
-    render(
-      <OpenSpecAutoDeliverLauncher
-        open
-        changeName="../escape"
-        onClose={vi.fn()}
-        onLaunch={onLaunch}
-      />,
-    );
+      render(
+        <OpenSpecAutoDeliverLauncher
+          open
+          changeName={badName}
+          onClose={vi.fn()}
+          onLaunch={onLaunch}
+        />,
+      );
 
-    expect(screen.getByTestId('openspec-auto-error')).toBeTruthy();
-    const dispatchBtn = screen.getByTestId('openspec-auto-dispatch-btn') as HTMLButtonElement;
-    expect(dispatchBtn.disabled).toBe(true);
-    fireEvent.click(dispatchBtn);
-    expect(onLaunch).not.toHaveBeenCalled();
-  });
+      expect(screen.getByTestId('openspec-auto-error')).toBeTruthy();
+      const dispatchBtn = screen.getByTestId('openspec-auto-dispatch-btn') as HTMLButtonElement;
+      expect(dispatchBtn.disabled).toBe(true);
+      fireEvent.click(dispatchBtn);
+      expect(onLaunch).not.toHaveBeenCalled();
+    },
+  );
 
   it('hydrates saved autoCommitPush preference when opening', () => {
     prefState.value = true;
