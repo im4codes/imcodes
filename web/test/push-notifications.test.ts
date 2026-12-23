@@ -2296,4 +2296,106 @@ describe('clearDeliveredAskQuestionNotifications', () => {
     expect(gen2Call).toBe(4);
     expect(pushRegisterMock).toHaveBeenCalledTimes(1);
   });
+
+  it('does not publish listeners, flip pushSupported, or call register() after logout in any final-listener microtask gap', async () => {
+    pushCheckPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    };
+    const {
+      initPushNotifications,
+      stopAndroidBackgroundPushOnLogout,
+      isPushSupported,
+      resetAndroidBackgroundPushStateForTesting,
+    } = await import('../src/push-notifications.js');
+
+    // Case 1: Logout runs immediately before initApnsOrFcm resumes from the 4th addListener().
+    resetAndroidBackgroundPushStateForTesting();
+    const removed1: string[] = [];
+    let logout1: Promise<void> | undefined;
+    pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    pushAddListenerMock.mockReset().mockImplementation((eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      const p = Promise.resolve({ remove: vi.fn(async () => { removed1.push(eventName); }) });
+      if (eventName === 'pushNotificationActionPerformed') {
+        void p.then(() => {
+          logout1 = stopAndroidBackgroundPushOnLogout();
+        });
+      }
+      return p;
+    });
+    await initPushNotifications('api-key-logout-1', 'https://app.im.codes');
+    await logout1;
+    expect(pushRegisterMock).not.toHaveBeenCalled();
+    expect(isPushSupported()).toBe(false);
+    expect(removed1.sort()).toEqual([
+      'pushNotificationActionPerformed',
+      'pushNotificationReceived',
+      'registration',
+      'registrationError',
+    ]);
+
+    // Case 2: Logout queued one microtask after the 4th addListener resolves (exact gap exposed
+    // when handle tracking was async): register() must NEVER fire after logout starts, and
+    // logout must leave isPushSupported() === false with all 4 handles cleaned up.
+    resetAndroidBackgroundPushStateForTesting();
+    const removed2: string[] = [];
+    let logoutStarted = false;
+    let registerCallsAfterLogout = 0;
+    let logout2: Promise<void> | undefined;
+    pushRegisterMock.mockReset().mockImplementation(async () => {
+      if (logoutStarted) registerCallsAfterLogout += 1;
+    });
+    pushAddListenerMock.mockReset().mockImplementation((eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      const p = Promise.resolve({ remove: vi.fn(async () => { removed2.push(eventName); }) });
+      if (eventName === 'pushNotificationActionPerformed') {
+        // Defer logout by one microtask after the 4th addListener resolves.
+        void p.then(() => Promise.resolve().then(() => {
+          logoutStarted = true;
+          logout2 = stopAndroidBackgroundPushOnLogout();
+        }));
+      }
+      return p;
+    });
+    await initPushNotifications('api-key-logout-2', 'https://app.im.codes');
+    await logout2;
+    expect(registerCallsAfterLogout).toBe(0);
+    expect(isPushSupported()).toBe(false);
+    expect(removed2.sort()).toEqual([
+      'pushNotificationActionPerformed',
+      'pushNotificationReceived',
+      'registration',
+      'registrationError',
+    ]);
+
+    // Case 3: Logout while register() is pending/never settles cleans up all 4 handles immediately.
+    resetAndroidBackgroundPushStateForTesting();
+    const removed3: string[] = [];
+    let releaseHungRegister!: () => void;
+    let registerEntered!: () => void;
+    const registerStarted = new Promise<void>((r) => { registerEntered = r; });
+    pushRegisterMock.mockReset().mockImplementation(() => {
+      registerEntered();
+      return new Promise<void>((r) => { releaseHungRegister = r; });
+    });
+    pushAddListenerMock.mockReset().mockImplementation(async (eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      return { remove: vi.fn(async () => { removed3.push(eventName); }) };
+    });
+    const init3 = initPushNotifications('api-key-logout-3', 'https://app.im.codes');
+    await registerStarted;
+    await stopAndroidBackgroundPushOnLogout();
+    expect(isPushSupported()).toBe(false);
+    expect(removed3.sort()).toEqual([
+      'pushNotificationActionPerformed',
+      'pushNotificationReceived',
+      'registration',
+      'registrationError',
+    ]);
+    releaseHungRegister();
+    await init3;
+    expect(isPushSupported()).toBe(false);
+  });
 });
