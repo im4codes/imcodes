@@ -290,13 +290,13 @@ bool LinuxRemoteDesktopSession::OnUnlockReply(std::uint64_t request_id,
           };
         };
         if (ApplyText({stamp(), decoded}) == InputResult::kApplied) {
-          const InputResult down = ApplyKey({stamp(), "Enter", true});
-          const InputResult up = down == InputResult::kApplied
-                                     ? ApplyKey({stamp(), "Enter", false})
-                                     : InputResult::kIgnored;
+          const bool enter_down_applied =
+              ApplyKey({stamp(), "Enter", true}) == InputResult::kApplied;
+          const bool enter_up_applied =
+              enter_down_applied &&
+              ApplyKey({stamp(), "Enter", false}) == InputResult::kApplied;
           if (LinuxUnlockState::DidUnlockInputSucceed(
-                  true, down == InputResult::kApplied,
-                  up == InputResult::kApplied) &&
+                  true, enter_down_applied, enter_up_applied) &&
               unlock_state_.RecordAutoUnlockSucceeded()) {
             changed = true;
           }

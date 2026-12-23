@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { readSource } from '../helpers/read-source.js';
@@ -119,7 +120,40 @@ describe('native remote-desktop auto-unlock forwarding and failure contracts', (
       resolve(REPO_ROOT, 'native/linux-remote-desktop/linux_remote_desktop_session.cc'),
     );
     expect(linuxSession).toContain('LinuxUnlockState::DidUnlockInputSucceed(');
-    expect(linuxSession).toContain('up == InputResult::kApplied');
+    expect(linuxSession).toContain('ApplyKey({stamp(), "Enter", false}) == InputResult::kApplied');
+    const inputLedgerHeader = readSource(
+      resolve(REPO_ROOT, 'native/remote-desktop-common/input_ledger.h'),
+    );
+    const inputResultRefs = new Set(
+      [...linuxSession.matchAll(/\bInputResult::(k[A-Za-z0-9_]+)/g)].map((m) => m[1]),
+    );
+    expect(inputResultRefs.size).toBeGreaterThan(0);
+    const enumBodyMatch = inputLedgerHeader.match(/enum class InputResult\s*:\s*std::uint8_t\s*\{([\s\S]*?)\};/);
+    expect(enumBodyMatch).not.toBeNull();
+    const declaredInputResults = new Set(
+      [...enumBodyMatch![1].matchAll(/\b(k[A-Za-z0-9_]+)\s*,/g)].map((m) => m[1]),
+    );
+    for (const ref of inputResultRefs) {
+      expect(
+        declaredInputResults.has(ref),
+        `linux_remote_desktop_session.cc references nonexistent InputResult::${ref}`,
+      ).toBe(true);
+    }
+    const gppCheck = [
+      '#include "native/remote-desktop-common/input_ledger.h"',
+      'using imcodes::remote_desktop::common::InputResult;',
+      ...[...inputResultRefs].sort().map((ref) => `constexpr auto test_${ref} = InputResult::${ref};`),
+    ].join('\n');
+    try {
+      execFileSync('g++', ['-std=c++20', '-fsyntax-only', '-I.', '-x', 'c++', '-'], {
+        cwd: REPO_ROOT,
+        input: gppCheck,
+        stdio: 'pipe',
+      });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') throw error;
+    }
 
     const macWorker = readSource(
       resolve(REPO_ROOT, 'native/macos-remote-desktop/macos_remote_desktop_worker_main.mm'),
