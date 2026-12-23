@@ -217,15 +217,38 @@ describe('new user onboarding gating', () => {
     expect(devRes.next.executionPools.primaryDevelopmentPool.configs).toEqual(configured.executionPools.primaryDevelopmentPool.configs);
     expect(devRes.next.executionPools.economyTaskPool.configs).toEqual(configured.executionPools.economyTaskPool.configs);
 
+    // Daily Office steps supervised_audit down to supervised (does not turn off non-audit supervision).
     const officeRes = buildRoleRecommendedSupervisorDefaults(devRes.next, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
     expect(officeRes.changed).toBe(true);
-    expect(officeRes.next.mode).toBeUndefined();
+    expect(officeRes.next.mode).toBe(SUPERVISION_MODE.SUPERVISED);
+    expect(officeRes.next.pairEngine).toBe('pairs');
     expect(officeRes.next.executionPools.state).toBe('configured');
     expect(officeRes.next.executionPools.primaryDevelopmentPool.configs).toEqual(configured.executionPools.primaryDevelopmentPool.configs);
     expect(officeRes.next.executionPools.economyTaskPool.configs).toEqual(configured.executionPools.economyTaskPool.configs);
 
+    // Already non-audit `supervised` is a no-op for Daily Office.
     const unchangedOffice = buildRoleRecommendedSupervisorDefaults(officeRes.next, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
     expect(unchangedOffice.changed).toBe(false);
+
+    // Already-off config is also a no-op for Daily Office.
+    const offConfig = normalizeSupervisorDefaultConfig({
+      ...configured,
+      pairEngine: 'legacy',
+      mode: SUPERVISION_MODE.OFF,
+    });
+    expect(buildRoleRecommendedSupervisorDefaults(offConfig, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER).changed).toBe(false);
+
+    // Coding preserves `pairEngine: 'legacy'` and is a no-op when audit is already enabled.
+    const legacyAudited = normalizeSupervisorDefaultConfig({
+      ...configured,
+      pairEngine: 'legacy',
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+    });
+    expect(buildRoleRecommendedSupervisorDefaults(legacyAudited, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER).changed).toBe(false);
+    const devFromLegacyOff = buildRoleRecommendedSupervisorDefaults(offConfig, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
+    expect(devFromLegacyOff.changed).toBe(true);
+    expect(devFromLegacyOff.next.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
+    expect(devFromLegacyOff.next.pairEngine).toBe('legacy');
   });
 
   it('resolves only the active writable supervisor-defaults scope', () => {
@@ -375,8 +398,8 @@ describe('new user onboarding gating', () => {
       deviceOverrideEnabled: true,
     });
     expect(save.mock.calls[0]![1]).toMatchObject({
-      pairEngine: 'pairs',
       mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
     });
+    expect(save.mock.calls[0]![1].pairEngine).toBeUndefined();
   });
 });

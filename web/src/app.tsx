@@ -6739,6 +6739,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [guideTargetMode, setGuideTargetMode] = useState<OnboardingRole | null>(null);
   const [guidePromptSnoozed, setGuidePromptSnoozed] = useState(false);
   const onboardingRoleOpGenRef = useRef(0);
+  // Monotonically invalidate any in-flight onboarding defaults fetch whenever the
+  // account, server, session, or share binding changes (including A -> B -> A) or on unmount.
+  useEffect(() => {
+    onboardingRoleOpGenRef.current += 1;
+    return () => {
+      onboardingRoleOpGenRef.current += 1;
+    };
+  }, [auth?.userId, auth?.baseUrl, selectedServerId, activeSession, selectedShareTarget]);
   const sawLoadedEmptySessionsRef = useRef(false);
 
   // Per-panel heights (device-local, not synced)

@@ -1482,4 +1482,45 @@ describe('auth nonce exchange API', () => {
       '/api/auth/user/me',
     ]);
   });
+
+  it('rejects apiFetch with 409 auth_identity_changed when expectedUserId switches during delayed JSON body read', async () => {
+    const fetchMock = vi.mocked(fetch);
+    let resolveJson!: (val: unknown) => void;
+    const delayedResponse = {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: () => new Promise<string>((resolve) => {
+        resolveJson = (v) => resolve(JSON.stringify(v));
+      }),
+      json: () => new Promise<unknown>((resolve) => {
+        resolveJson = resolve;
+      }),
+    } as unknown as Response;
+    fetchMock.mockResolvedValueOnce(delayedResponse);
+
+    const { configure, configureExpectedUserId, apiFetch } = await import('../src/api.js');
+    configure('https://api.example.com');
+    configureExpectedUserId('user-a');
+
+    const reqPromise = apiFetch<{ secret: string }>('/api/preferences/supervision.user_default', {
+      expectedUserId: 'user-a',
+    });
+
+    await waitForMicrotasks();
+    // Switch active account while the JSON response body is still streaming.
+    configureExpectedUserId('user-b');
+    resolveJson({ secret: 'from-user-a' });
+
+    await expect(reqPromise).rejects.toMatchObject({
+      status: 409,
+      body: 'auth_identity_changed',
+    });
+  });
 });
+
+async function waitForMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}

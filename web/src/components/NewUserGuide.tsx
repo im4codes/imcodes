@@ -50,6 +50,10 @@ export function NewUserGuide({ open, steps, mode, onClose, onComplete }: Props) 
   const [stepIndex, setStepIndex] = useState(0);
   const [layoutTick, setLayoutTick] = useState(0);
   const [measured, setMeasured] = useState<MeasuredTarget | null>(null);
+  const [viewport, setViewport] = useState(() => ({
+    vw: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    vh: typeof window !== 'undefined' ? window.innerHeight : 800,
+  }));
   const cardRef = useRef<HTMLDivElement | null>(null);
   const scrolledKeyRef = useRef<string | null>(null);
   const emptyCloseFiredRef = useRef(false);
@@ -73,6 +77,7 @@ export function NewUserGuide({ open, steps, mode, onClose, onComplete }: Props) 
     setMeasured(null);
     scrolledKeyRef.current = null;
     emptyCloseFiredRef.current = false;
+    setViewport({ vw: window.innerWidth, vh: window.innerHeight });
     // Wait two animation frames after open/mode switch so newly mounted/unmounted controls settle.
     let raf1 = 0;
     let raf2 = 0;
@@ -196,6 +201,7 @@ export function NewUserGuide({ open, steps, mode, onClose, onComplete }: Props) 
 
     update(true);
     const onResize = () => {
+      setViewport({ vw: window.innerWidth, vh: window.innerHeight });
       setLayoutTick((tick) => tick + 1);
       update(false);
     };
@@ -241,8 +247,7 @@ export function NewUserGuide({ open, steps, mode, onClose, onComplete }: Props) 
 
   const cardStyle = useMemo(() => {
     if (!activeRect) return undefined;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const { vw, vh } = viewport;
     const cardWidth = Math.min(420, Math.max(240, vw - 32));
     const measuredHeight = cardRef.current?.getBoundingClientRect?.().height ?? 0;
     const cardHeight = measuredHeight > 0 ? measuredHeight : 230;
@@ -254,12 +259,11 @@ export function NewUserGuide({ open, steps, mode, onClose, onComplete }: Props) 
       : clamp(activeRect.top - cardHeight - gap, 16, maxTop);
     const left = clamp(activeRect.left + (activeRect.width / 2) - (cardWidth / 2), 16, vw - cardWidth - 16);
     return { top: `${top}px`, left: `${left}px`, width: `${cardWidth}px` };
-  }, [activeRect]);
+  }, [activeRect, viewport]);
 
   const highlightStyle = useMemo(() => {
     if (!activeRect) return undefined;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const { vw, vh } = viewport;
     const top = clamp(activeRect.top - 6, 2, vh - 8);
     const left = clamp(activeRect.left - 6, 2, vw - 8);
     const width = clamp(activeRect.width + 12, 0, Math.max(0, vw - left - 2));
@@ -270,7 +274,7 @@ export function NewUserGuide({ open, steps, mode, onClose, onComplete }: Props) 
       width: `${width}px`,
       height: `${height}px`,
     };
-  }, [activeRect]);
+  }, [activeRect, viewport]);
 
   if (!open || !step) return null;
   // Never render a selector-bound card until the current step's visible target is measured.

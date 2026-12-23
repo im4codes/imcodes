@@ -31942,9 +31942,43 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(putCalls).toHaveLength(1));
       expect(putCalls[0]!.body.scope).toBe('account');
       expect(putCalls[0]!.body.deviceOverrideEnabled).toBeUndefined();
-      expect((putCalls[0]!.body.defaults as Record<string, unknown>).mode).toBeUndefined();
+      expect((putCalls[0]!.body.defaults as Record<string, unknown>).mode).toBe('supervised');
+      expect((putCalls[0]!.body.defaults as Record<string, unknown>).pairEngine).toBe('pairs');
       expect(unhandled).toHaveLength(0);
       nonDevMockState.onSave = null;
+      fireEvent.click(screen.getByText('guide-close'));
+
+      // 2b. Daily Office on already non-audit `supervised` account scope -> no-op (0 PUTs).
+      putCalls.length = 0;
+      currentDefaultsResponse = {
+        defaults: { ...accountDefaults, mode: 'supervised' },
+        accountDefaults: { ...accountDefaults, mode: 'supervised' },
+        deviceDefaults: null,
+        deviceOverrideEnabled: false,
+        effectiveScope: 'account',
+        canEditAccountDefaults: true,
+      };
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByTestId('settings-replay-guide-btn'));
+      fireEvent.click(await screen.findByTestId('onboarding-role-non-developer'));
+      await new Promise((r) => setTimeout(r, 80));
+      expect(putCalls).toHaveLength(0);
+      fireEvent.click(screen.getByText('guide-close'));
+
+      // 2c. Coding on already-audited `pairEngine: 'legacy'` account scope -> no-op (0 PUTs).
+      currentDefaultsResponse = {
+        defaults: { ...accountDefaults, pairEngine: 'legacy', mode: 'supervised_audit' },
+        accountDefaults: { ...accountDefaults, pairEngine: 'legacy', mode: 'supervised_audit' },
+        deviceDefaults: null,
+        deviceOverrideEnabled: false,
+        effectiveScope: 'account',
+        canEditAccountDefaults: true,
+      };
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByTestId('settings-replay-guide-btn'));
+      fireEvent.click(await screen.findByTestId('onboarding-role-developer'));
+      await new Promise((r) => setTimeout(r, 80));
+      expect(putCalls).toHaveLength(0);
       fireEvent.click(screen.getByText('guide-close'));
 
       // 3. Read-only account scope -> skips PUT cleanly.
@@ -31964,7 +31998,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(putCalls).toHaveLength(0);
       fireEvent.click(screen.getByText('guide-close'));
 
-      // 4. Slow GET resolves after switching server -> stale, skips PUT cleanly.
+      // 4. Slow GET resolves after switching server A -> B -> A -> still stale, skips PUT cleanly.
       currentDefaultsResponse = {
         defaults: deviceDefaults,
         accountDefaults,
@@ -31979,9 +32013,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       fireEvent.click(await screen.findByTestId('settings-replay-guide-btn'));
       fireEvent.click(await screen.findByTestId('onboarding-role-developer'));
       await waitFor(() => expect(delayedResolve).toBeTypeOf('function'));
-      // Switch server via the server rail while the delayed GET is still in flight.
+      // Switch A -> B -> A without re-selecting role while the delayed GET is still in flight.
       fireEvent.click(screen.getByTestId('server-icon-srv-2'));
       await screen.findByTestId('pane-composer-deck_gamma_brain');
+      fireEvent.click(screen.getByTestId('server-icon-srv-1'));
+      await screen.findByTestId('pane-composer-deck_alpha_brain');
       await act(async () => {
         delayedResolve!(currentDefaultsResponse);
       });

@@ -209,6 +209,50 @@ describe('onboarding UI & i18n contracts', () => {
     });
   });
 
+  it('NewUserGuide reclamps an open guide when resizing from desktop 1280px to mobile 390px with a fixed target rect', async () => {
+    const origWidth = window.innerWidth;
+    const origHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+
+    const target = makeEl('fixed-btn', { top: 100, left: 100, width: 80, height: 36 });
+    document.body.append(target);
+
+    try {
+      render(
+        <NewUserGuide
+          open
+          mode={NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER}
+          steps={[{ selector: '[data-onboarding="fixed-btn"]', titleKey: 'fixed', bodyKeys: ['f1'] }]}
+          onClose={vi.fn()}
+          onComplete={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        const card = screen.getByTestId('new-user-guide-dialog');
+        expect(parseFloat(card.style.width)).toBe(420);
+      });
+
+      // Shrink viewport WITHOUT moving the target rect.
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+      fireEvent(window, new Event('resize'));
+
+      await waitFor(() => {
+        const card = screen.getByTestId('new-user-guide-dialog');
+        const left = parseFloat(card.style.left);
+        const width = parseFloat(card.style.width);
+        expect(width).toBe(358);
+        expect(left).toBeGreaterThanOrEqual(16);
+        expect(left + width).toBeLessThanOrEqual(390 - 16 + 0.5);
+      });
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origHeight });
+    }
+  });
+
   it('NewUserGuide gracefully closes without rendering an orphan card when zero targets are visible', async () => {
     const onClose = vi.fn();
     const onComplete = vi.fn();

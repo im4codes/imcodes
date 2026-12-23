@@ -187,27 +187,31 @@ export function resolveScopedOnboardingDefaultsTarget(
 
 /**
  * Compute updated supervisor defaults for an onboarding role choice while
- * preserving every already-configured field (execution pool entries, models,
- * backend, presets, backups, custom instructions, concurrency cap).
+ * changing ONLY `auditByDefault` (its `mode` projection) and preserving every
+ * other field (`pairEngine`, execution pool entries, models, backend, presets,
+ * backups, custom instructions, concurrency cap).
  *
- * Returns `changed: false` when the recommended setting is already applied.
+ * - Coding (`developer`): enables `supervised_audit` only when not already enabled.
+ * - Daily Office (`non_developer`): steps `supervised_audit` down to `supervised`
+ *   (never turns off non-audit `supervised` or mutates already-non-audit configs).
+ *
+ * Returns `changed: false` when the recommended audit boolean already matches.
  */
 export function buildRoleRecommendedSupervisorDefaults(
   current: SupervisorDefaultConfig,
   role: OnboardingRole,
 ): { next: SupervisorDefaultConfig; changed: boolean } {
   const isDeveloper = role === NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER;
-  const desiredMode = isDeveloper ? SUPERVISION_MODE.SUPERVISED_AUDIT : SUPERVISION_MODE.OFF;
-  const currentMode = current.mode ?? SUPERVISION_MODE.OFF;
-  const desiredPairEngine = isDeveloper ? 'pairs' : (current.pairEngine ?? 'pairs');
-  const changed = currentMode !== desiredMode
-    || (isDeveloper && current.pairEngine !== 'pairs');
+  const currentAuditEnabled = current.mode === SUPERVISION_MODE.SUPERVISED_AUDIT;
+  if (currentAuditEnabled === isDeveloper) {
+    return { next: current, changed: false };
+  }
+  const nextMode = isDeveloper ? SUPERVISION_MODE.SUPERVISED_AUDIT : SUPERVISION_MODE.SUPERVISED;
   const next = normalizeSupervisorDefaultConfig({
     ...current,
-    pairEngine: desiredPairEngine,
-    mode: desiredMode,
+    mode: nextMode,
   });
-  return { next, changed };
+  return { next, changed: true };
 }
 
 /**
