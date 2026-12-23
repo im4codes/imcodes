@@ -3,8 +3,12 @@ import { getFullServersByUserId, getUserPref, setUserPref } from '../db/queries.
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
   NON_DEVELOPER_MODE_PREF_KEY,
+  USER_PREF_CHANGED_WS_TYPE,
   parseStoredNonDeveloperModePref,
+  resolveUserUiMode,
+  type UserPrefChangedWsMessage,
 } from '../../../shared/non-developer-mode.js';
+import { WsBridge } from '../ws/bridge.js';
 import {
   parseSupervisorDefaultsJson,
   parseSupervisorServerOverrideJson,
@@ -177,6 +181,22 @@ async function sendLiveSupervisionDefaultsFrame(
   return false;
 }
 
+export function broadcastUserPrefChangedToBrowsers(
+  userId: string,
+  key: string,
+  value: unknown,
+  revision?: number,
+): number {
+  if (typeof WsBridge.broadcastToUserBrowsers !== 'function') return 0;
+  const payload: UserPrefChangedWsMessage = {
+    type: USER_PREF_CHANGED_WS_TYPE,
+    key,
+    value,
+    ...(typeof revision === 'number' && Number.isFinite(revision) ? { revision } : {}),
+  };
+  return WsBridge.broadcastToUserBrowsers(userId, payload as unknown as Record<string, unknown>);
+}
+
 export async function dispatchSupervisionDefaultsPush(
   db: Database,
   ownerUserId: string,
@@ -187,6 +207,7 @@ export async function dispatchSupervisionDefaultsPush(
     accountChanged: boolean;
     nonDeveloperMode?: boolean;
     includeDeviceOverrideServers?: boolean;
+    broadcastNonDeveloperModePref?: boolean;
     revision?: number;
     findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
     fallbackSend?: (serverId: string, payload: string) => unknown;
@@ -199,6 +220,15 @@ export async function dispatchSupervisionDefaultsPush(
   const effectiveNonDeveloperMode = typeof options.nonDeveloperMode === 'boolean'
     ? options.nonDeveloperMode
     : await readUserNonDeveloperMode(db, ownerUserId);
+
+  if (options.broadcastNonDeveloperModePref) {
+    broadcastUserPrefChangedToBrowsers(
+      ownerUserId,
+      NON_DEVELOPER_MODE_PREF_KEY,
+      resolveUserUiMode(effectiveNonDeveloperMode),
+      options.revision,
+    );
+  }
 
   if (sourceServerId) {
     const sourceFrame = buildSupervisorDefaultsChangedFrame(
@@ -265,12 +295,13 @@ export async function dispatchSupervisionDefaultsPush(
     }
   }
 
-  if (remoteServerIds.length > 0 && options.rebalancer?.isPgListening()) {
+  if ((remoteServerIds.length > 0 || options.broadcastNonDeveloperModePref) && options.rebalancer?.isPgListening()) {
     await options.rebalancer.publishSupervisionDefaultsPush(db, {
       userId: ownerUserId,
       serverIds: remoteServerIds,
       ...(sourceServerId ? { sourceServerId } : {}),
       ...(options.includeDeviceOverrideServers ? { includeDeviceOverrideServers: true } : {}),
+      ...(options.broadcastNonDeveloperModePref ? { broadcastNonDeveloperModePref: true } : {}),
     });
   }
 }
@@ -300,11 +331,27 @@ export async function deliverSupervisionDefaultsPushLocally(
   db: Database,
   notification: Pick<
     SupervisionDefaultsPushPodNotification,
-    'userId' | 'serverIds' | 'sourceServerId' | 'includeDeviceOverrideServers'
+    'userId' | 'serverIds' | 'sourceServerId' | 'includeDeviceOverrideServers' | 'broadcastNonDeveloperModePref'
   >,
   findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
 ): Promise<number> {
   let delivered = 0;
+  if (notification.broadcastNonDeveloperModePref) {
+    try {
+      const { nonDeveloperMode, revision } = await withOwnerSupervisionPrefsTransaction(db, notification.userId, async (tx) => ({
+        nonDeveloperMode: await readUserNonDeveloperMode(tx, notification.userId),
+        revision: await readSupervisionDefaultsRevision(tx, notification.userId),
+      }));
+      broadcastUserPrefChangedToBrowsers(
+        notification.userId,
+        NON_DEVELOPER_MODE_PREF_KEY,
+        resolveUserUiMode(nonDeveloperMode),
+        revision,
+      );
+    } catch (err) {
+      logger.warn({ err, userId: notification.userId }, 'Failed cross-pod nonDeveloperMode browser pref broadcast');
+    }
+  }
   for (const serverId of notification.serverIds) {
     const bridge = findBridge(serverId);
     const connected = Boolean(bridge && (bridge.isFullDaemonConnected?.() ?? bridge.isDaemonConnected?.() ?? false));

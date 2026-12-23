@@ -15,13 +15,18 @@ import { buildSupervisionExecutionCapabilityId } from '../../shared/supervision-
 import {
   NON_DEVELOPER_MODE_PREF_KEY,
   NON_DEVELOPER_MODE_PREF_VALUES,
+  USER_PREF_CHANGED_WS_TYPE,
 } from '../../shared/non-developer-mode.js';
-import { __resetSupervisionDefaultsSyncForTests } from '../src/util/supervision-defaults-sync.js';
+import {
+  __resetSupervisionDefaultsSyncForTests,
+  deliverSupervisionDefaultsPushLocally,
+} from '../src/util/supervision-defaults-sync.js';
 
 const mockResolveSharedMachineAuthority = vi.fn();
 const mockIsSharedOrContributedServer = vi.fn<() => Promise<boolean>>();
 const mockIsHostCliControlEnabled = vi.fn<() => Promise<boolean>>();
 const mockSendToDaemon = vi.fn(() => true);
+const mockBroadcastToUserBrowsers = vi.fn(() => 1);
 const mockBridges = new Map<string, {
   isFullDaemonConnected: () => boolean;
   isDaemonConnected: () => boolean;
@@ -77,6 +82,7 @@ vi.mock('../src/ws/bridge.js', () => ({
   WsBridge: {
     find: vi.fn((id: string) => mockBridges.get(id)),
     get: vi.fn((id: string) => mockBridges.get(id) ?? { sendToDaemon: mockSendToDaemon }),
+    broadcastToUserBrowsers: (...args: unknown[]) => mockBroadcastToUserBrowsers(...args as []),
   },
 }));
 
@@ -706,7 +712,16 @@ describe('daemon supervision defaults participant device-override routes', () =>
     });
     const app = await buildTestApp();
 
-    // 1. Standalone nonDeveloperMode=true persists canonical pref, leaves defaults & override untouched, and broadcasts to device-override server
+    // 0. GET advertises nonDeveloperModeWriteSupported: true
+    const getRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'GET',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner' },
+    });
+    expect(getRes.status).toBe(200);
+    expect(await getRes.json()).toMatchObject({ nonDeveloperModeWriteSupported: true });
+
+    // 1. Standalone nonDeveloperMode=true persists canonical pref, leaves defaults & override untouched, and broadcasts to device-override server AND user browsers
+    mockBroadcastToUserBrowsers.mockClear();
     const onRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
       method: 'PUT',
       headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
@@ -728,9 +743,19 @@ describe('daemon supervision defaults participant device-override routes', () =>
       nonDeveloperMode: true,
       defaults: { model: 'gpt-6-sol' },
     });
+    expect(mockBroadcastToUserBrowsers).toHaveBeenCalledWith(
+      'owner-1',
+      expect.objectContaining({
+        type: USER_PREF_CHANGED_WS_TYPE,
+        key: NON_DEVELOPER_MODE_PREF_KEY,
+        value: 'non_developer',
+        revision: expect.any(Number),
+      }),
+    );
 
-    // 2. Standalone nonDeveloperMode=false persists 'developer'
+    // 2. Standalone nonDeveloperMode=false persists 'developer' and broadcasts to browsers
     otherBridgeSend.mockClear();
+    mockBroadcastToUserBrowsers.mockClear();
     const offRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
       method: 'PUT',
       headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
@@ -749,6 +774,32 @@ describe('daemon supervision defaults participant device-override routes', () =>
     expect(JSON.parse(String(otherBridgeSend.mock.calls[0]?.[0]))).toMatchObject({
       nonDeveloperMode: false,
     });
+    expect(mockBroadcastToUserBrowsers).toHaveBeenCalledWith(
+      'owner-1',
+      expect.objectContaining({
+        type: USER_PREF_CHANGED_WS_TYPE,
+        key: NON_DEVELOPER_MODE_PREF_KEY,
+        value: 'developer',
+        revision: expect.any(Number),
+      }),
+    );
+
+    // Cross-pod delivery broadcasts to browsers even when serverIds is empty
+    mockBroadcastToUserBrowsers.mockClear();
+    await deliverSupervisionDefaultsPushLocally(
+      { transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({}) } as never,
+      { userId: 'owner-1', serverIds: [], broadcastNonDeveloperModePref: true },
+      () => undefined,
+    );
+    expect(mockBroadcastToUserBrowsers).toHaveBeenCalledWith(
+      'owner-1',
+      expect.objectContaining({
+        type: USER_PREF_CHANGED_WS_TYPE,
+        key: NON_DEVELOPER_MODE_PREF_KEY,
+        value: 'developer',
+        revision: expect.any(Number),
+      }),
+    );
 
     // 3. Combined update persists both account defaults and nonDeveloperMode
     const combinedRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {

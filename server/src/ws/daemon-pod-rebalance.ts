@@ -191,6 +191,7 @@ export interface SupervisionDefaultsPushPodNotification {
   serverIds: string[];
   sourceServerId?: string;
   includeDeviceOverrideServers?: boolean;
+  broadcastNonDeveloperModePref?: boolean;
 }
 
 export interface CloudDocAutoSummaryPodNotification {
@@ -1095,11 +1096,16 @@ export class DaemonPodRebalancer {
   /** Publish a compact cross-pod hint for `supervisor_defaults.changed` live pushes. */
   async publishSupervisionDefaultsPush(
     db: QueryableDb | null | undefined,
-    input: { userId: string; serverIds: string[]; sourceServerId?: string; includeDeviceOverrideServers?: boolean },
+    input: {
+      userId: string;
+      serverIds: string[];
+      sourceServerId?: string;
+      includeDeviceOverrideServers?: boolean;
+      broadcastNonDeveloperModePref?: boolean;
+    },
   ): Promise<boolean> {
-    if (!input.userId.trim() || input.serverIds.length === 0) return false;
     const serverIds = [...new Set(input.serverIds.filter((id) => typeof id === 'string' && id.trim().length > 0))];
-    if (serverIds.length === 0) return false;
+    if (!input.userId.trim() || (serverIds.length === 0 && !input.broadcastNonDeveloperModePref)) return false;
     const envelope: SupervisionDefaultsPushPodNotification = {
       originPodId: this.getPodId(),
       ts: this.getNow(),
@@ -1107,6 +1113,7 @@ export class DaemonPodRebalancer {
       serverIds,
       ...(input.sourceServerId?.trim() ? { sourceServerId: input.sourceServerId.trim() } : {}),
       ...(input.includeDeviceOverrideServers ? { includeDeviceOverrideServers: true } : {}),
+      ...(input.broadcastNonDeveloperModePref ? { broadcastNonDeveloperModePref: true } : {}),
     };
     return this.publishChannelMessage(
       db,
@@ -1396,7 +1403,7 @@ export class DaemonPodRebalancer {
     const handler = defaultSupervisionDefaultsPushHandler;
     if (!db || !handler) return false;
     const serverIds = candidate.serverIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
-    if (serverIds.length === 0) return false;
+    if (serverIds.length === 0 && candidate.broadcastNonDeveloperModePref !== true) return false;
     await handler(
       db,
       {
@@ -1409,6 +1416,9 @@ export class DaemonPodRebalancer {
           : {}),
         ...(candidate.includeDeviceOverrideServers === true
           ? { includeDeviceOverrideServers: true }
+          : {}),
+        ...(candidate.broadcastNonDeveloperModePref === true
+          ? { broadcastNonDeveloperModePref: true }
           : {}),
       },
       this.findBridge,

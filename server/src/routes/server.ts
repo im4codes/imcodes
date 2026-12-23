@@ -1758,6 +1758,7 @@ serverRoutes.get('/:id/supervision/user-defaults/daemon', async (c) => {
         }
       : {}),
     nonDeveloperMode: resolution.nonDeveloperMode,
+    nonDeveloperModeWriteSupported: true,
     deviceOverrideEnabled: resolution.deviceOverrideEnabled,
     scope: resolution.effectiveScope,
     writableScope,
@@ -2026,7 +2027,12 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     sourceDefaults: committed.effectiveDefaults,
     accountDefaults: committed.accountDefaults,
     accountChanged: committed.accountChanged || committed.nonDeveloperModeChanged,
-    ...(committed.nonDeveloperModeChanged ? { includeDeviceOverrideServers: true } : {}),
+    ...(committed.nonDeveloperModeChanged
+      ? {
+          includeDeviceOverrideServers: true,
+          broadcastNonDeveloperModePref: true,
+        }
+      : {}),
     nonDeveloperMode: committed.nonDeveloperMode,
     revision: committed.revision,
     findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,

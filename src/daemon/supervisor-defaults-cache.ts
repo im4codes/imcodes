@@ -219,6 +219,7 @@ interface DaemonSupervisorDefaultsGetBody {
   defaults?: Partial<SupervisorDefaultConfig> | null;
   accountDefaults?: Partial<SupervisorDefaultConfig> | null;
   deviceDefaults?: Partial<SupervisorDefaultConfig> | null;
+  nonDeveloperModeWriteSupported?: unknown;
   deviceOverrideEnabled?: unknown;
   revision?: unknown;
   scope?: unknown;
@@ -629,6 +630,11 @@ export async function updateSupervisorDefaultsCacheWithResult(
         expectedRevision = parseRevision(body.revision);
         expectedScope = body.scope === 'account' || body.scope === 'device' ? body.scope : null;
         if (options.nonDeveloperMode !== undefined) {
+          if (body.nonDeveloperModeWriteSupported !== true) {
+            throw new SupervisorDefaultsUnsupportedScopeError(
+              'server does not support updating nonDeveloperMode via supervision defaults; upgrade the server first',
+            );
+          }
           const supportedScopes = parseSupportedWritableScopes(body.supportedScopes);
           if (supportedScopes && !supportedScopes.includes(SUPERVISION_DEFAULTS_SCOPE.ACCOUNT)) {
             throw new SupervisorDefaultsAuthorityError(
@@ -846,12 +852,27 @@ export async function updateSupervisorDefaultsCacheWithResult(
       const confirmedServerNonDev = typeof body.nonDeveloperMode === 'boolean'
         ? body.nonDeveloperMode
         : undefined;
-      if (options.nonDeveloperMode !== undefined && confirmedServerNonDev === undefined) {
-        if (!shouldOmitDefaultsInPayload) {
-          commitCachedSupervisorDefaults(nextEffective, putRev, putMeta);
+      // Validate that PUT actually applied the requested nonDeveloperMode BEFORE letting
+      // a newer deferred WS push mask an unapplied or ignored write.
+      if (options.nonDeveloperMode !== undefined && confirmedServerNonDev !== options.nonDeveloperMode) {
+        if (deferredWins && deferred) {
+          deferredPushedDefaults = null;
+          commitCachedSupervisorDefaults(deferred.defaults, deferred.revision, putMeta);
+          commitCachedNonDeveloperMode(
+            deferred.nonDeveloperMode !== undefined ? deferred.nonDeveloperMode : (confirmedServerNonDev ?? false),
+          );
+        } else {
+          if (!shouldOmitDefaultsInPayload) {
+            commitCachedSupervisorDefaults(nextEffective, putRev, putMeta);
+          }
+          if (confirmedServerNonDev !== undefined) {
+            commitCachedNonDeveloperMode(confirmedServerNonDev);
+          }
         }
         throw new SupervisorDefaultsUnsupportedScopeError(
-          'server did not confirm nonDeveloperMode update; upgrade the server first',
+          confirmedServerNonDev === undefined
+            ? 'server did not confirm nonDeveloperMode update; upgrade the server first'
+            : 'server did not apply the requested nonDeveloperMode update',
         );
       }
       if (deferredWins && deferred) {
@@ -877,17 +898,6 @@ export async function updateSupervisorDefaultsCacheWithResult(
           ...(putMeta ?? {}),
           ...downgradeFields,
         };
-      }
-      if (options.nonDeveloperMode !== undefined && confirmedServerNonDev !== options.nonDeveloperMode) {
-        if (!shouldOmitDefaultsInPayload) {
-          commitCachedSupervisorDefaults(nextEffective, putRev, putMeta);
-        }
-        if (confirmedServerNonDev !== undefined) {
-          commitCachedNonDeveloperMode(confirmedServerNonDev);
-        }
-        throw new SupervisorDefaultsUnsupportedScopeError(
-          'server did not apply the requested nonDeveloperMode update',
-        );
       }
       deferredPushedDefaults = null;
       commitCachedSupervisorDefaults(nextEffective, putRev, putMeta);

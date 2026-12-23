@@ -713,6 +713,7 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     let currentRevision = 10;
     let supportedScopes: string[] = ['account', 'device'];
     let writableScope: 'account' | 'device' = 'account';
+    let writeSupported = true;
     let conflictOnce = false;
     let oldServerOmitInPut = false;
     let oldServer400Standalone = false;
@@ -726,6 +727,7 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
           defaults: baseDefaults,
           accountDefaults: baseDefaults,
           nonDeveloperMode: currentServerNonDev,
+          ...(writeSupported ? { nonDeveloperModeWriteSupported: true } : {}),
           scope: 'account',
           writableScope,
           supportedScopes,
@@ -882,5 +884,96 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     expect(ignoreRes).toMatchObject({ status: 'error', reason: 'feature_disabled' });
     expect(getCachedNonDeveloperMode()).toBe(false);
     oldServerIgnoreToggle = false;
+
+    // 11. Round 2 P0 #3: GET missing nonDeveloperModeWriteSupported aborts combined write BEFORE PUT (zero partial commit!)
+    putBodies.length = 0;
+    writeSupported = false;
+    const unsupportedCombinedRes = await ownerHandlers.execution_pool_set({
+      nonDeveloperMode: true,
+      auditByDefault: false,
+    });
+    expect(unsupportedCombinedRes).toMatchObject({ status: 'error', reason: 'feature_disabled' });
+    expect(putBodies).toHaveLength(0);
+    writeSupported = true;
+
+    // 12. Round 2 P0 #3: deferred newer WS push MUST NOT mask an unapplied/ignored PUT response,
+    // while still updating the cache with the newer pushed mode!
+    currentServerNonDev = false;
+    oldServerIgnoreToggle = true;
+    deferredPushDuringPut = { revision: currentRevision + 20, nonDeveloperMode: true };
+    const maskedRes = await ownerHandlers.execution_pool_set({ nonDeveloperMode: true });
+    expect(maskedRes).toMatchObject({ status: 'error', reason: 'feature_disabled' });
+    expect(getCachedNonDeveloperMode()).toBe(true);
+    oldServerIgnoreToggle = false;
+
+    // 13. Round 2 P0 #2: delegated SET_SCOPED RPC must require explicit nonDeveloperModeConfirmed: true
+    // from main daemon — old daemon returning cached same OR different mode MUST return feature_disabled!
+    const oldDaemonDifferent = createExecutionPoolMcpToolHandlers(brainCaller, {
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      invokeDaemonTool: async () => ({
+        status: 'ok',
+        configured: false,
+        entries: [],
+        nonDeveloperMode: false,
+        userUiMode: 'developer',
+      }),
+    });
+    expect(await oldDaemonDifferent.execution_pool_set({ nonDeveloperMode: true })).toMatchObject({
+      status: 'error',
+      reason: 'feature_disabled',
+    });
+    const oldDaemonSame = createExecutionPoolMcpToolHandlers(brainCaller, {
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      invokeDaemonTool: async () => ({
+        status: 'ok',
+        configured: false,
+        entries: [],
+        nonDeveloperMode: true,
+        userUiMode: 'non_developer',
+      }),
+    });
+    expect(await oldDaemonSame.execution_pool_set({ nonDeveloperMode: true })).toMatchObject({
+      status: 'error',
+      reason: 'feature_disabled',
+    });
+    const newDaemonConfirmed = createExecutionPoolMcpToolHandlers(brainCaller, {
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      invokeDaemonTool: async () => ({
+        status: 'ok',
+        configured: false,
+        entries: [],
+        nonDeveloperMode: true,
+        userUiMode: 'non_developer',
+        nonDeveloperModeConfirmed: true,
+      }),
+    });
+    expect(await newDaemonConfirmed.execution_pool_set({ nonDeveloperMode: true })).toMatchObject({
+      status: 'ok',
+      nonDeveloperMode: true,
+      userUiMode: 'non_developer',
+      nonDeveloperModeConfirmed: true,
+    });
+    // Delegated call where concurrent deferred push won returns the authoritative confirmed result
+    const newDaemonDeferredWin = createExecutionPoolMcpToolHandlers(brainCaller, {
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+      invokeDaemonTool: async () => ({
+        status: 'ok',
+        configured: false,
+        entries: [],
+        nonDeveloperMode: false,
+        userUiMode: 'developer',
+        nonDeveloperModeConfirmed: true,
+      }),
+    });
+    expect(await newDaemonDeferredWin.execution_pool_set({ nonDeveloperMode: true })).toMatchObject({
+      status: 'ok',
+      nonDeveloperMode: false,
+      userUiMode: 'developer',
+      nonDeveloperModeConfirmed: true,
+    });
   });
 });

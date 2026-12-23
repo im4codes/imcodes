@@ -29,6 +29,7 @@ import {
   EXECUTION_POOL_DAEMON_INTERNAL_TOOLS,
   EXECUTION_POOL_MCP_TOOLS,
   EXECUTION_POOL_MCP_LIMITS,
+  NON_DEVELOPER_MODE_CONFIRMED_FIELD,
   EXECUTION_POOL_SWITCH_POOL_TARGETS,
   EXECUTION_POOL_SWITCH_ROLE_FILTERS,
   applyExecutionPoolModelSwitches,
@@ -516,6 +517,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     input: unknown,
     requestedScope: SupervisorDefaultsWritableScope | undefined,
     localFallback: () => Promise<ToolResult>,
+    requestedNonDeveloperMode?: boolean,
   ): Promise<ToolResult> => {
     const turnAccess = await resolveTurnAccess();
     if (turnAccess.kind === 'forbidden') {
@@ -534,6 +536,19 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
         ? { ...(input as Record<string, unknown>), scope: targetScope }
         : { scope: targetScope };
       const rpcResult = await deps.invokeDaemonTool(scopedTool, scopedInput);
+      if (
+        requestedNonDeveloperMode !== undefined
+        && rpcResult.status === 'ok'
+        && (
+          rpcResult[NON_DEVELOPER_MODE_CONFIRMED_FIELD] !== true
+          || typeof rpcResult.nonDeveloperMode !== 'boolean'
+        )
+      ) {
+        return error(
+          'running main daemon does not support confirmed nonDeveloperMode writes via execution_pool_set; upgrade or restart the main daemon first',
+          MCP_ERROR_REASONS.FEATURE_DISABLED,
+        );
+      }
       if (rpcResult.status === 'ok' && participantDowngradedFromAccount && rpcResult.accountUpdateFailed !== true) {
         return {
           ...rpcResult,
@@ -584,7 +599,13 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
         return error('nonDeveloperMode can only be changed by the owner session', MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
       }
     }
-    return invokeScopedDaemonWrite(EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED, input, parsed.scope, localFallback);
+    return invokeScopedDaemonWrite(
+      EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED,
+      input,
+      parsed.scope,
+      localFallback,
+      parsed.nonDeveloperMode,
+    );
   };
 
   const invokeSwitchModelsThroughDaemon = async (input: unknown, localFallback: () => Promise<ToolResult>): Promise<ToolResult> => {
@@ -784,6 +805,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
           ? {
               nonDeveloperMode: confirmedNonDeveloperMode,
               userUiMode: resolveUserUiMode(confirmedNonDeveloperMode),
+              ...(hasNonDeveloperModeChange ? { [NON_DEVELOPER_MODE_CONFIRMED_FIELD]: true } : {}),
             }
           : {}),
         ...(latestKnowledge !== undefined ? { learnedModelsUpdated: learnedTiers.length } : {}),

@@ -75,6 +75,7 @@ export const EXECUTION_POOL_MCP_LIMITS = Object.freeze({
   MAX_BATCH_SWITCH_RULES: 50,
   MAX_BATCH_SWITCH_SESSIONS: 100,
 });
+export const NON_DEVELOPER_MODE_CONFIRMED_FIELD = 'nonDeveloperModeConfirmed' as const;
 export const EXECUTION_POOL_SWITCH_POOL_TARGETS = ['primary', 'economy', 'all'] as const;
 export type ExecutionPoolSwitchPoolTarget = typeof EXECUTION_POOL_SWITCH_POOL_TARGETS[number];
 export const EXECUTION_POOL_SWITCH_ROLE_FILTERS = ['executor', 'auditor', 'both', 'any'] as const;

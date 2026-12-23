@@ -4,6 +4,14 @@
  */
 
 export const NON_DEVELOPER_MODE_PREF_KEY = 'non_developer_mode' as const;
+export const USER_PREF_CHANGED_WS_TYPE = 'user_pref.changed' as const;
+
+export interface UserPrefChangedWsMessage {
+  type: typeof USER_PREF_CHANGED_WS_TYPE;
+  key: string;
+  value: unknown;
+  revision?: number;
+}
 
 export const NON_DEVELOPER_MODE_PREF_VALUES = {
   NON_DEVELOPER: 'non_developer',

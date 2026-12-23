@@ -4089,10 +4089,12 @@ export interface UserPrefChangedMeta {
   source: 'local' | 'broadcast';
 }
 
-function emitUserPrefChanged(key: string, value: unknown): void {
+const lastRemotePrefRevision = new Map<string, number>();
+
+function emitUserPrefChanged(key: string, value: unknown, source: UserPrefChangedMeta['source'] = 'local'): void {
   try {
     window.dispatchEvent(new CustomEvent(USER_PREF_CHANGED_EVENT, {
-      detail: { key, value },
+      detail: { key, value, source },
     }));
   } catch { /* window may be unavailable */ }
   try {
@@ -4100,11 +4102,27 @@ function emitUserPrefChanged(key: string, value: unknown): void {
   } catch { /* ignore */ }
 }
 
+/**
+ * Apply a server-pushed user preference change (e.g. triggered via MCP) to
+ * mounted `usePref` subscribers and sibling tabs. Monotonic per-key revisions
+ * prevent stale out-of-order frames from rolling back newer state.
+ */
+export function applyRemoteUserPrefChanged(key: string, value: unknown, revision?: number): boolean {
+  if (!key) return false;
+  if (typeof revision === 'number' && Number.isFinite(revision)) {
+    const prev = lastRemotePrefRevision.get(key);
+    if (prev !== undefined && revision < prev) return false;
+    lastRemotePrefRevision.set(key, revision);
+  }
+  emitUserPrefChanged(key, value, 'broadcast');
+  return true;
+}
+
 export function onUserPrefChanged(cb: (key: string, value: unknown, meta: UserPrefChangedMeta) => void): () => void {
   const handleWindowEvent = (event: Event) => {
-    const detail = (event as CustomEvent<{ key?: unknown; value?: unknown }>).detail;
+    const detail = (event as CustomEvent<{ key?: unknown; value?: unknown; source?: unknown }>).detail;
     if (!detail || typeof detail.key !== 'string') return;
-    cb(detail.key, detail.value, { source: 'local' });
+    cb(detail.key, detail.value, { source: detail.source === 'broadcast' ? 'broadcast' : 'local' });
   };
   const handleChannelEvent = (event: MessageEvent<unknown>) => {
     const data = event.data as { key?: unknown; value?: unknown } | null;
