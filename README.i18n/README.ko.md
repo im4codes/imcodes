@@ -31,13 +31,13 @@ IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하는
 **해결책:** 플래그십 Brain이 목표를 의존성 브리프와 번호 체크리스트(`[ ][ ]`, `pair_create`, `pair_task_update`)로 분해하고, 격리된 **git worktree**에서 크로스 벤더 **`Executor × Auditor`** 페어가 테스트와 CI가 통과할 때까지 구조화된 `PASS` / `REWORK`(`pair_verdict`)로 수렴합니다. **공유 리소스 락**(`pair_resource_claim`)으로 테스트 VM·GPU·디렉터리 충돌을 막으며, **Team 토론**(`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) 및 턴 단위 **감독 실행**(`off` / `supervised` / `supervised_audit`)도 제공합니다.
 
 ### 5. 태평양 건너편에서도 여러 머신의 AI와 PC를 동시에 제어
-**해결책:** 데스크톱, 웹, iPad, **iPhone Duo / 폴더블** 듀얼 스크린, 네이티브 iOS/Android(생체 인증, 잠금 화면 진행률, 사용자 정의 핫워드 스트리밍 음성), **Apple Watch**(미읽음 수, 푸시 알림, 손목 음성 지시)에서 실시간 동기화됩니다. NAT 뒤 Linux/Windows/macOS는 경량 Rust `imcodes-edge`로 **제어 노드**로 등록(공인 IP·VPN·포트포워딩 불필요). `^` / `^^(nodeId)`로 `exec_remote`, 파일 전송, `computer_use_call` **AI 데스크톱 자동화**(Leo의 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use), MIT 통합), 루프백 CDP 브라우저 자동화를 실행하고, 내장 무료 **4K 원격 데스크톱(`AIDesk` / `AIDesk.to`)**으로 터치 조작·가상 마우스·**최대 16대** 데스크톱 월(스크린샷은 4분할)을 사용하세요. `NAT1–NAT3`는 직접 P2P, `NAT4`는 릴레이 폴백을 사용합니다.
+**해결책:** 데스크톱, 웹, iPad, **iPhone Duo / 폴더블** 듀얼 스크린, 네이티브 iOS/Android(생체 인증, 잠금 화면 진행률, 사용자 정의 핫워드 스트리밍 음성), **Apple Watch**(미읽음 수, 푸시 알림, 손목 음성 지시)에서 실시간 동기화됩니다. NAT 뒤 Linux/Windows/macOS는 경량 Rust `imcodes-edge`로 **제어 노드**로 등록(공인 IP·VPN·포트포워딩 불필요). `^` / `^^(nodeId)`로 `exec_remote`, 파일 전송, `computer_use_call` **고속 AI 데스크톱 자동화**(**OS 네이티브 UI 트리 탐색 + 다단계 일괄(배치) 실행**으로 업그레이드되어 느린 단일 스크린샷 클릭보다 훨씬 빠름; Leo의 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use), MIT 기반 고도화), 루프백 CDP 브라우저 자동화를 실행하고, 내장 무료 **4K 원격 데스크톱(`AIDesk` / `AIDesk.to`)**으로 터치 조작·가상 마우스·**최대 16대** 데스크톱 월(스크린샷은 4분할)을 사용하세요. `NAT1–NAT3`는 직접 P2P, `NAT4`는 릴레이 폴백을 사용합니다.
 
 ### 6. 자리 비우면 코드, Git Diff, `localhost` 미리보기를 볼 수 없음
 **해결책:** 모바일·웹 **파일 브라우저 & Git 변경**이 트리 탐색, 업로드/다운로드, 인라인 이미지 라이트박스, 컬러 `+추가`/`-삭제` diff, 구문 강조, 안전한 HTML 미리보기, 5초 자동 새로고침을 제공합니다. **WebSocket 터널 `localhost` 실시간 미리보기**는 외부 터널 없이 HMR/핫 리로드를 지원하며, **TCP 포트 포워딩**(`port_forward_*`)과 **원클릭 전체 OTA 데몬 업그레이드**도 내장되어 있습니다.
 
 ### 7. 서버 IP 암기, 흩어진 런북, 안전한 팀 공유의 어려움
-**해결책:** 소유자 전용 **프라이빗 호스트 별칭**을 `;` / `;;(name)`로 삽입(기기 간 동기화·대역 외 해석)해 IP를 외울 필요가 없습니다. 내장 **Cloud Docs + ONLYOFFICE + DocBuilder**(`&` 피커, `cloud_docs` MCP)로 사양서·런북·AI Skills를 코드 옆에 보관하고 DOCX/XLSX/PPTX/Markdown을 공동 편집·변환합니다. 팀 개발 PC, 제어 노드, 라이브 세션, Cloud Docs는 **`viewer` / `participant`** 역할과 원클릭 회수로 안전하게 공유하고, 프라이빗 그룹으로 개인/가족 기기를 격리합니다.
+**해결책:** 소유자 전용 **프라이빗 호스트 별칭**을 `;` / `;;(name)`로 삽입(기기 간 동기화·대역 외 해석)해 IP를 외울 필요가 없습니다. 내장 **Cloud Docs + ONLYOFFICE / Collabora Online (WOPI) + DocBuilder**(`&` 피커, `cloud_docs` MCP)로 사양서·런북·AI Skills를 코드 옆에 보관하고 DOCX/XLSX/PPTX/Markdown을 공동 편집·변환합니다. 팀 개발 PC, 제어 노드, 라이브 세션, Cloud Docs는 **`viewer` / `participant`** 역할과 원클릭 회수로 안전하게 공유하고, 프라이빗 그룹으로 개인/가족 기기를 격리합니다.
 
 ## 스크린샷
 

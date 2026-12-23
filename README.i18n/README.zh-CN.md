@@ -31,13 +31,13 @@ IM.codes 是一座自托管、源码可用（[BSL 1.1](#许可证)）、零厂�
 **解法：** 旗舰 Brain 将目标拆解为有依赖关系的简报与编号 `[ ][ ]` 清单（`pair_create`、`pair_task_update`），在隔离的 **git worktree** 中派发跨厂商 **`Executor × Auditor`** 配对循环，按结构化 `PASS` / `REWORK` 裁决（`pair_verdict`）收敛至测试与 CI 全绿。**共享资源锁**（`pair_resource_claim`）彻底避免多任务抢占同一台测试机、GPU 或目录。需要更强把关时，可启用多 Agent **Team 讨论**（`audit` / `review` / `discuss` / `brainstorm`，`@@all(config)`）及轮次级**监督执行**（`off` / `supervised` / `supervised_audit`，支持全局 + 单会话双层自定义指令）。
 
 ### 5. 跨机甚至跨太平洋同时控制 AI 与电脑
-**解法：** 桌面、Web、iPad、**iPhone Duo / 折叠屏**双屏跨展、原生 iOS/Android App（生物识别登录、锁屏实时进度、支持自定义热词的流式语音）与 **Apple Watch**（未读数、推送提醒、抬手语音派活）全端实时同步。内网 Linux、Windows、macOS 机器通过轻量级 Rust 边缘端（`imcodes-edge`）注册为**受控节点**——无需公网 IP、VPN 或端口转发。在任意对话输入 `^` / `^^(nodeId)` 即可执行受限 `exec_remote`、直连/中继文件传输、**AI 桌面自动化** `computer_use_call`（集成 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)，MIT 协议）以及回环 CDP 浏览器自动化。浏览器或手机端直接拉起内建免费 **4K 远程桌面（`AIDesk` / `AIDesk.to`）**，支持触控手势、虚拟鼠标与**最多 16 台**多机桌面墙（截图展示 4 宫格）。`NAT1–NAT3` 优先直连 P2P，`NAT4` 自动回退中继。
+**解法：** 桌面、Web、iPad、**iPhone Duo / 折叠屏**双屏跨展、原生 iOS/Android App（生物识别登录、锁屏实时进度、支持自定义热词的流式语音）与 **Apple Watch**（未读数、推送提醒、抬手语音派活）全端实时同步。内网 Linux、Windows、macOS 机器通过轻量级 Rust 边缘端（`imcodes-edge`）注册为**受控节点**——无需公网 IP、VPN 或端口转发。在任意对话输入 `^` / `^^(nodeId)` 即可执行受限 `exec_remote`、直连/中继文件传输、**高速 AI 桌面操控** `computer_use_call`——已升级支持**原生系统 UI 树读取与多步批量动作**一次下发执行（远快于传统单步截屏点击；基于 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) MIT 演进）以及回环 CDP 浏览器自动化。浏览器或手机端直接拉起内建免费 **4K 远程桌面（`AIDesk` / `AIDesk.to`）**，支持触控手势、虚拟鼠标与**最多 16 台**多机桌面墙（截图展示 4 宫格）。`NAT1–NAT3` 优先直连 P2P，`NAT4` 自动回退中继。
 
 ### 6. 离开电脑后没法看代码、Git Diff 和 `localhost` 实时预览
 **解法：** 手机与 Web 端内置完整**文件浏览器与 Git 变更**，支持目录树、上传/下载、聊天内本地图片缩略图与全屏灯箱、彩色 `+新增`/`-删除` Git Diff、语法高亮预览、HTML 安全渲染预览及 5 秒自动刷新。通过 **WebSocket 隧道 `localhost` 实时预览**（支持 HMR 热更新）在任意设备直接预览本地开发服务——无需公网域名或第三方穿透工具。内置 **TCP 端口转发**（`port_forward_*`）与**一键全群 OTA 守护进程升级**。
 
 ### 7. 记不住服务器 IP、运维手册散落各处、团队协作不敢放权
-**解法：** 保存私有**主机别名**并在输入框通过 `;` / `;;(name)` 引用——跨设备同步并在带外解析，再也不用死记一堆 IP。内置 **云端文档 + ONLYOFFICE + DocBuilder**，在代码旁统一管理规范、运维手册与 AI Skills，输入 `&` 即可注入对话，也可让 Agent 通过 `cloud_docs` MCP 协作创建、转换与编辑 DOCX/XLSX/PPTX/Markdown。支持按个人或群组对团队开发机、受控节点、实时会话/子会话与云端文档进行细粒度 **`viewer` / `participant`** 实时协作（操作者标签清晰、支持一键撤销），私有分组将个人与家庭设备严格隔离。
+**解法：** 保存私有**主机别名**并在输入框通过 `;` / `;;(name)` 引用——跨设备同步并在带外解析，再也不用死记一堆 IP。内置 **云端文档 + ONLYOFFICE / Collabora Online（WOPI）双引擎 + DocBuilder**，在代码旁统一管理规范、运维手册与 AI Skills，输入 `&` 即可注入对话，也可让 Agent 通过 `cloud_docs` MCP 协作创建、转换与编辑 DOCX/XLSX/PPTX/Markdown。支持按个人或群组对团队开发机、受控节点、实时会话/子会话与云端文档进行细粒度 **`viewer` / `participant`** 实时协作（操作者标签清晰、支持一键撤销），私有分组将个人与家庭设备严格隔离。
 
 ## 界面截图
 

@@ -127,6 +127,8 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(pillars[4].textContent).toContain('AIDesk');
     expect(pillars[4].textContent).toContain('16-host');
     expect(pillars[4].textContent).toContain('Open Computer Use');
+    expect(pillars[4].textContent).toContain('UI-tree');
+    expect(pillars[4].textContent).toContain('multi-step batch');
     const natNote = pillars[4].querySelector('.nat-note[data-i18n="p1_nat_note"]');
     expect(natNote).toBeTruthy();
     expect(natNote?.textContent).toContain('NAT1–NAT3');
@@ -136,6 +138,8 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(pillars[5].textContent).toContain('OTA');
     expect(pillars[6].textContent).toContain(';;(name)');
     expect(pillars[6].textContent).toContain('Cloud Docs');
+    expect(pillars[6].textContent).toContain('ONLYOFFICE');
+    expect(pillars[6].textContent).toContain('Collabora Online');
     expect(pillars[6].textContent).toContain('viewer');
     expect(pillars[6].textContent).toContain('participant');
 

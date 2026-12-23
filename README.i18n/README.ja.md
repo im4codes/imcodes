@@ -31,13 +31,13 @@ IM.codes は、5〜10 個のプロジェクトを複数マシンで並列運用�
 **解決策:** 旗艦 Brain が目標を依存関係付きブリーフと番号付き `[ ][ ]` チェックリスト（`pair_create`、`pair_task_update`）に分解し、隔離された **git worktree** 上でクロスベンダーの **`Executor × Auditor`** ペアがテストと CI が通るまで `PASS` / `REWORK`（`pair_verdict`）で収束します。**共有リソースロック**（`pair_resource_claim`）が検証 VM・GPU・ディレクトリの衝突を防止。さらに **Team 議論**（`audit` / `review` / `discuss` / `brainstorm`、`@@all(config)`）およびターン単位の**監視実行**（`off` / `supervised` / `supervised_audit`）も備えます。
 
 ### 5. 太平洋を挟んでも、複数マシンの AI と PC を同時に操縦したい
-**解決策:** デスクトップ、Web、iPad、**iPhone Duo / 折りたたみ**2 画面、ネイティブ iOS/Android（生体認証、ロック画面進捗、カスタムホットワード付きストリーミング音声）、**Apple Watch**（未読数、プッシュ通知、手首からの音声指示）でリアルタイム同期。NAT 配下の Linux / Windows / macOS は軽量 Rust バイナリ `imcodes-edge` で**管理ノード**として登録（パブリック IP・VPN・ポート開放不要）。`^` / `^^(nodeId)` からスコープ付き `exec_remote`、ファイル転送、`computer_use_call` による **AI デスクトップ自動化**（Leo 氏の [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)、MIT を統合）、ループバック CDP ブラウザ自動化を実行可能。内蔵の無料 **4K リモートデスクトップ（`AIDesk` / `AIDesk.to`）** では、タッチ操作・仮想マウス・**最大 16 台**のデスクトップウォール（スクショは 4 分割）を利用でき、`NAT1–NAT3` は直接 P2P、`NAT4` はリレーへ自動フォールバックします。
+**解決策:** デスクトップ、Web、iPad、**iPhone Duo / 折りたたみ**2 画面、ネイティブ iOS/Android（生体認証、ロック画面進捗、カスタムホットワード付きストリーミング音声）、**Apple Watch**（未読数、プッシュ通知、手首からの音声指示）でリアルタイム同期。NAT 配下の Linux / Windows / macOS は軽量 Rust バイナリ `imcodes-edge` で**管理ノード**として登録（パブリック IP・VPN・ポート開放不要）。`^` / `^^(nodeId)` からスコープ付き `exec_remote`、ファイル転送、`computer_use_call` による**高速 AI デスクトップ操作**（**OS ネイティブ UI ツリー解析＋マルチステップ一括実行**へ進化し、遅い単発スクショ操作を大幅高速化；Leo 氏の [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)、MIT を基盤に拡張）、ループバック CDP ブラウザ自動化を実行可能。内蔵の無料 **4K リモートデスクトップ（`AIDesk` / `AIDesk.to`）** では、タッチ操作・仮想マウス・**最大 16 台**のデスクトップウォール（スクショは 4 分割）を利用でき、`NAT1–NAT3` は直接 P2P、`NAT4` はリレーへ自動フォールバックします。
 
 ### 6. 外出先からコード・Git Diff・`localhost` プレビューを確認できない
 **解決策:** モバイルと Web の**ファイルブラウザ & Git 変更**はツリー表示、アップロード/ダウンロード、チャット内の画像サムネイル・ライトボックス、カラーの `+追加`/`-削除` diff、シンタックスハイライト、HTML 安全プレビュー、5 秒自動更新に対応。**WebSocket トンネル経由の `localhost` ライブプレビュー**は HMR/ホットリロードに対応し、外部トンネル不要です。**TCP ポートフォワーディング**（`port_forward_*`）と**ワンクリック一括 OTA 更新**も備えます。
 
 ### 7. サーバー IP の暗記、手順書の散在、安全なチーム共有の難しさ
-**解決策:** オーナー単位の**プライベートエイリアス**を `;` / `;;(name)` で挿入（デバイス間同期・帯域外解決）すれば、IP を暗記する必要はもうありません。内蔵 **Cloud Docs + ONLYOFFICE + DocBuilder**（`&` ピッカー、`cloud_docs` MCP）で仕様書・Runbook・AI Skills をコードの隣で管理し、DOCX/XLSX/PPTX/Markdown を共同編集・変換できます。チーム開発機・管理ノード・ライブセッション・Cloud Docs は **`viewer` / `participant`** 権限とワンクリック取り消しで安全に共有でき、プライベートグループで個人/家庭用マシンを隔離します。
+**解決策:** オーナー単位の**プライベートエイリアス**を `;` / `;;(name)` で挿入（デバイス間同期・帯域外解決）すれば、IP を暗記する必要はもうありません。内蔵 **Cloud Docs + ONLYOFFICE / Collabora Online (WOPI) + DocBuilder**（`&` ピッカー、`cloud_docs` MCP）で仕様書・Runbook・AI Skills をコードの隣で管理し、DOCX/XLSX/PPTX/Markdown を共同編集・変換できます。チーム開発機・管理ノード・ライブセッション・Cloud Docs は **`viewer` / `participant`** 権限とワンクリック取り消しで安全に共有でき、プライベートグループで個人/家庭用マシンを隔離します。
 
 ## スクリーンショット
 

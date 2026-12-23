@@ -31,13 +31,13 @@ IM.codes 是一座自託管、源碼可用（[BSL 1.1](#授權條款)）、零�
 **解法：** 旗艦 Brain 將目標拆解為有相依關係的簡報與編號 `[ ][ ]` 清單（`pair_create`、`pair_task_update`），在隔離的 **git worktree** 中派發跨廠商 **`Executor × Auditor`** 配對循環，依結構化 `PASS` / `REWORK` 裁決（`pair_verdict`）收斂至測試與 CI 全綠。**共享資源鎖**（`pair_resource_claim`）徹底避免多任務搶佔同一台測試機、GPU 或目錄。需要更強把關時，可啟用多 Agent **Team 討論**（`audit` / `review` / `discuss` / `brainstorm`，`@@all(config)`）及輪次級**監督執行**（`off` / `supervised` / `supervised_audit`，支援全域 + 單會話雙層自訂指令）。
 
 ### 5. 跨機甚至跨太平洋同時控制 AI 與電腦
-**解法：** 桌面、Web、iPad、**iPhone Duo / 摺疊螢幕**雙螢幕跨展、原生 iOS/Android App（生物辨識登入、鎖定畫面即時進度、支援自訂熱詞的串流語音）與 **Apple Watch**（未讀數、推播提醒、抬手語音派活）全端即時同步。內網 Linux、Windows、macOS 機器透過輕量級 Rust 邊緣端（`imcodes-edge`）註冊為**受控節點**——無需公網 IP、VPN 或連接埠轉發。在任意對話輸入 `^` / `^^(nodeId)` 即可執行受限 `exec_remote`、直連/中繼檔案傳輸、**AI 桌面自動化** `computer_use_call`（整合 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)，MIT 授權）以及迴環 CDP 瀏覽器自動化。瀏覽器或手機端直接開啟內建免費 **4K 遠端桌面（`AIDesk` / `AIDesk.to`）**，支援觸控手勢、虛擬滑鼠與**最多 16 台**多機桌面牆（截圖展示 4 宮格）。`NAT1–NAT3` 優先直連 P2P，`NAT4` 自動回退中繼。
+**解法：** 桌面、Web、iPad、**iPhone Duo / 摺疊螢幕**雙螢幕跨展、原生 iOS/Android App（生物辨識登入、鎖定畫面即時進度、支援自訂熱詞的串流語音）與 **Apple Watch**（未讀數、推播提醒、抬手語音派活）全端即時同步。內網 Linux、Windows、macOS 機器透過輕量級 Rust 邊緣端（`imcodes-edge`）註冊為**受控節點**——無需公網 IP、VPN 或連接埠轉發。在任意對話輸入 `^` / `^^(nodeId)` 即可執行受限 `exec_remote`、直連/中繼檔案傳輸、**高速 AI 桌面操控** `computer_use_call`——已升級支援**原生系統 UI 樹讀取與多步批次動作**一次下發執行（遠快於傳統單步截圖點擊；基於 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) MIT 演進）以及迴環 CDP 瀏覽器自動化。瀏覽器或手機端直接開啟內建免費 **4K 遠端桌面（`AIDesk` / `AIDesk.to`）**，支援觸控手勢、虛擬滑鼠與**最多 16 台**多機桌面牆（截圖展示 4 宮格）。`NAT1–NAT3` 優先直連 P2P，`NAT4` 自動回退中繼。
 
 ### 6. 離開電腦後沒法看程式碼、Git Diff 和 `localhost` 即時預覽
 **解法：** 手機與 Web 端內建完整**檔案瀏覽器與 Git 變更**，支援目錄樹、上傳/下載、聊天內本地圖片縮圖與全螢幕燈箱、彩色 `+新增`/`-刪除` Git Diff、語法高亮預覽、HTML 安全渲染預覽及 5 秒自動更新。透過 **WebSocket 通道 `localhost` 即時預覽**（支援 HMR 熱重載）在任意裝置直接預覽本地開發伺服器——無需公網網域或第三方穿透工具。內建 **TCP 連接埠轉發**（`port_forward_*`）與**一鍵全群 OTA 守護行程升級**。
 
 ### 7. 記不住伺服器 IP、維運手冊散落各處、團隊協作不敢放權
-**解法：** 儲存私有**主機別名**並在輸入框透過 `;` / `;;(name)` 引用——跨裝置同步並在頻外解析，再也不用死記一堆 IP。內建 **雲端文件 + ONLYOFFICE + DocBuilder**，在程式碼旁統一管理規範、維運手冊與 AI Skills，輸入 `&` 即可注入對話，也可讓 Agent 透過 `cloud_docs` MCP 協作建立、轉換與編輯 DOCX/XLSX/PPTX/Markdown。支援依個人或群組對團隊開發機、受控節點、即時會話/子會話與雲端文件進行細粒度 **`viewer` / `participant`** 即時協作（操作者標籤清晰、支援一鍵撤銷），私有群組將個人與家庭裝置嚴格隔離。
+**解法：** 儲存私有**主機別名**並在輸入框透過 `;` / `;;(name)` 引用——跨裝置同步並在頻外解析，再也不用死記一堆 IP。內建 **雲端文件 + ONLYOFFICE / Collabora Online（WOPI）雙引擎 + DocBuilder**，在程式碼旁統一管理規範、維運手冊與 AI Skills，輸入 `&` 即可注入對話，也可讓 Agent 透過 `cloud_docs` MCP 協作建立、轉換與編輯 DOCX/XLSX/PPTX/Markdown。支援依個人或群組對團隊開發機、受控節點、即時會話/子會話與雲端文件進行細粒度 **`viewer` / `participant`** 即時協作（操作者標籤清晰、支援一鍵撤銷），私有群組將個人與家庭裝置嚴格隔離。
 
 ## 介面截圖
 
