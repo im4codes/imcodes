@@ -3167,7 +3167,10 @@
     "voice_input_title": "語音輸入",
     "auto_dictate_on_focus": "點擊輸入框時自動聽寫",
     "auto_dictate_on_focus_desc": "點擊或輕觸訊息輸入框時，自動直接開始行內語音聽寫。",
-    "theme_desc": "預設跟隨系統外觀，也可手動鎖定為深色或淺色模式。"
+    "theme_desc": "預設跟隨系統外觀，也可手動鎖定為深色或淺色模式。",
+    "replay_guide_title": "新手導覽",
+    "replay_guide_desc": "隨時重新開啟使用情境選擇卡與分步驟按鈕重點導覽。",
+    "replay_guide_btn": "重播新手導覽"
   },
   "capabilities": {
     "eyebrow": "跨 Agent 的 AI 能力",
@@ -3845,12 +3848,22 @@
   },
   "onboarding": {
     "prompt": {
-      "title": "開啟新手引導？",
+      "title": "選擇你的主要使用情境",
       "body_1": "你的第一個主 session 已經建立完成。如果你是新手，這個簡短引導會帶你認識核心操作。",
       "body_2": "引導會先講基礎按鈕，最後再講多 Agent 討論如何得到更好的效果。",
       "beginner": "我是新手，開啟引導",
-      "expert": "我是老手，不再提示",
-      "later": "關閉，下次再說"
+      "expert": "略過，不再顯示",
+      "later": "稍後再說",
+      "subtitle": "選擇最符合你日常工作的模式，我們會自動套用推薦設定並啟動簡短的按鈕導覽。",
+      "role_developer_title": "寫程式 / 工程開發",
+      "role_developer_desc": "保留完整的儲存庫、子工作階段、自動交付與多代理審查控制。",
+      "role_developer_rec": "推薦：開發者模式 + 自動配對與預設稽核",
+      "role_developer_cta": "選用並開始導覽 →",
+      "role_non_developer_title": "日常辦公 / 通用",
+      "role_non_developer_desc": "精簡清爽的對話介面，適合寫作、文件、摘要、排程任務與遠端協作。",
+      "role_non_developer_rec": "推薦：精簡模式 + 單視窗直接輸出",
+      "role_non_developer_cta": "選用並開始導覽 →",
+      "settings_note": "之後隨時可在「設定」中切換模式、調整預設稽核或重播此導覽。"
     },
     "team_discussion_guide": {
       "title": "這裡是 Team 討論模式",
@@ -3900,6 +3913,34 @@
         "body_1": "在輸入框輸入 @@all(discuss)、@@all(review) 或其它模式，就能快速發起共享討論。",
         "body_2": "Agent 討論通常至少 2 個更好，尤其是不同廠商、不同類型的 Agent，一起更容易突破定式思維，效果通常更好。",
         "body_3": "多 Agent 討論會共享檔案、保留更完整的歷史；一對一更像一次性討論。實戰裡 2 輪通常是很好的預設值。"
+      },
+      "auto_deliver": {
+        "title": "檢視自動交付狀態",
+        "body_1": "專案啟用自動交付時，可在此檢視進度並管理多步驟自動執行任務。"
+      },
+      "cloud_docs": {
+        "title": "開啟雲端文件",
+        "body_1": "在工作區內直接瀏覽、建立與協作編輯文件、試算表與簡報。"
+      },
+      "remote_desktop": {
+        "title": "開啟遠端桌面",
+        "body_1": "需要視覺化操作時，可一鍵連線至目前主機或受控裝置的桌面。"
+      },
+      "upload": {
+        "title": "上傳檔案或圖片",
+        "body_1": "選取本機檔案、截圖或文件，直接傳送給目前工作階段處理。"
+      },
+      "voice_input": {
+        "title": "使用語音輸入",
+        "body_1": "點擊即可進行即時語音轉文字，免打字快速輸入指令。"
+      },
+      "mode_toggle": {
+        "title": "切換精簡 / 開發者模式",
+        "body_1": "隨時在簡潔辦公介面與完整工程開發者介面之間切換。"
+      },
+      "settings": {
+        "title": "設定與重播導覽",
+        "body_1": "在此調整偏好、快捷鍵、語音與執行池，也可在「設定 → 使用指南」隨時重播此導覽。"
       }
     }
   },

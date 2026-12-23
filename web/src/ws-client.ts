@@ -4,7 +4,8 @@
  */
 import type { TerminalDiff } from './types.js';
 import type { TransportPendingMessageEntry } from './transport-queue.js';
-import { apiFetch, ApiError, getServerAccountUserId } from './api.js';
+import { apiFetch, ApiError, applyRemoteUserPrefChanged, getServerAccountUserId } from './api.js';
+import { USER_PREF_CHANGED_WS_TYPE, type UserPrefChangedWsMessage } from '@shared/non-developer-mode.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
 import { DAEMON_LIVENESS_MSG, DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
@@ -224,6 +225,7 @@ export type SessionEventReason =
 export type ServerMessage =
   | ResourceChangedMessage
   | QuickDataUpdatedMessage
+  | UserPrefChangedWsMessage
   | DirectFileTransferServerMessage
   | ControlledNodeWorkerRefreshStatusMessage
   | { type: 'terminal.diff'; diff: TerminalDiff }
@@ -3638,6 +3640,15 @@ export class WsClient {
   }
 
   private dispatch(msg: ServerMessage): void {
+    if (msg.type === USER_PREF_CHANGED_WS_TYPE) {
+      const socketAccountUserId = this.getAccountUserId();
+      applyRemoteUserPrefChanged(msg.key, msg.value, {
+        revision: typeof msg.revision === 'number' ? msg.revision : undefined,
+        accountUserId: socketAccountUserId ?? msg.userId ?? null,
+        fromSecondarySocket: socketAccountUserId !== null,
+      });
+      return;
+    }
     if (msg.type === TIMELINE_MESSAGES.EVENT) markPerfFrame(msg.event?.type ?? 'other');
     if (msg.type === 'session_list') {
       this.sessionListRequestInFlight = false;

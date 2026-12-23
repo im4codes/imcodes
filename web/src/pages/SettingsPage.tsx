@@ -175,6 +175,7 @@ interface Props {
     value: KeyboardShortcutOverrides | ((prev: KeyboardShortcutOverrides) => KeyboardShortcutOverrides),
   ) => void;
   onBack: () => void;
+  onReplayNewUserGuide?: () => void;
   onOpenSidebar?: () => void;
   sidebarOpen?: boolean;
   onDisplayNameChanged: (name: string) => void;
@@ -209,6 +210,7 @@ export function SettingsPage({
   shortcutOverrides,
   onChangeShortcutOverrides,
   onBack,
+  onReplayNewUserGuide,
   onOpenSidebar,
   sidebarOpen = false,
   onDisplayNameChanged,
@@ -2604,6 +2606,26 @@ export function SettingsPage({
               aria-labelledby="settings-tab-guide"
               aria-label={t('settings.tab_guide')}
             >
+              {onReplayNewUserGuide && (
+                <div class="settings-card settings-replay-guide-card" data-testid="settings-replay-guide-card">
+                  <div class="settings-replay-guide-copy">
+                    <h2 class="settings-card-heading settings-replay-guide-heading">
+                      {t('settings.replay_guide_title')}
+                    </h2>
+                    <p class="settings-replay-guide-desc">
+                      {t('settings.replay_guide_desc')}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    class="settings-btn-primary settings-replay-guide-btn"
+                    data-testid="settings-replay-guide-btn"
+                    onClick={onReplayNewUserGuide}
+                  >
+                    {t('settings.replay_guide_btn')}
+                  </button>
+                </div>
+              )}
               <GuidePage />
             </div>
           )}

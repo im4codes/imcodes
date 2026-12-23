@@ -1140,8 +1140,8 @@ function ToolResultDetailPanel({ detail, payloadOutput }: { detail: unknown; pay
  *                                  agent introspection, noisy in casual
  *                                  chat.
  *   - `assistant.thinking`       — reasoning/progress details. The wrench
- *                                  defaults ON for undecided users, and a
- *                                  click turns these details off.
+ *                                  defaults OFF when unset, and a click turns
+ *                                  these details on.
  */
 const TOOL_LIKE_EVENT_TYPES = TIMELINE_TOOL_LIKE_EVENT_TYPES;
 
@@ -1170,10 +1170,10 @@ function isVisibleChatTimelineEvent(event: TimelineEvent, showToolCalls: boolean
   // - mode.state: shown elsewhere (tabs/header)
   // - command.ack, terminal.snapshot: internal plumbing
   // - session.state running/idle/queued: live status belongs in footer/header/queue UI, not chat history
-  // - TOOL_LIKE_EVENT_TYPES: optional developer details — hidden when the user
-  //   explicitly turns the wrench preference off. buildViewItems retains only
+  // - TOOL_LIKE_EVENT_TYPES: optional developer details — hidden unless the user
+  //   turns the wrench preference on (`true`). buildViewItems retains only
   //   tool.call/result long enough to replace their detail rows with a compact
-  //   activity rail. Undecided users default to ON and see the chooser.
+  //   activity rail. Unset (`null`) defaults to OFF without showing a chooser.
   return (
     !event.hidden &&
     event.type !== 'agent.status' &&
@@ -4717,29 +4717,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     />
   ), [cloudDocClickHandler, downloadHandler, htmlPreviewHandler, imagePreviewHandler, onOpenLocalWebPreview, pathClickHandler, remoteDesktopClickHandler, remoteDesktopQuoteHandler, urlClickHandler]);
 
-  // Tool-call/detail visibility preference (shared cache via usePref). Tri-state:
+  // Tool-call/detail visibility preference (shared cache via usePref):
   //   value === true  → developer view, show tool/file/thinking rows
   //   value === false → simple chat, summarize tools and hide other details
-  //   value === null  → undecided (first run); show by default and surface a
-  //                     one-time chooser banner above the timeline if the
-  //                     user has actually generated developer-detail events.
+  //   value === null  → unset; defaults OFF with no chooser banner.
   const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const showToolCallsPref = usePref<boolean>(PREF_KEY_SHOW_TOOL_CALLS, { parse: parseBooleanish });
-  const showToolCalls = showToolCallsPref.value !== false;
+  const showToolCalls = showToolCallsPref.value === true;
   const effectiveShowToolCalls = nonDeveloperMode ? false : showToolCalls;
-  const showToolCallsUndecided = showToolCallsPref.loaded && showToolCallsPref.value === null;
-  // Only show the chooser banner when the user has events the toggle would
-  // actually affect. If the timeline has no tool/file/memory rows, the
-  // choice is hypothetical and the prompt would be confusing. Mirrors the
-  // exact set the show_tool_calls preference governs in `buildViewItems`.
-  const hasToolEvents = showToolCallsUndecided && !preview ? historySignals.hasAnyToolEvent : false;
-  const showFirstTimeChooser = !nonDeveloperMode && showToolCallsUndecided && hasToolEvents && !preview;
-  const handleChooserPickDeveloper = useCallback(() => {
-    void showToolCallsPref.save(true);
-  }, [showToolCallsPref]);
-  const handleChooserPickSimple = useCallback(() => {
-    void showToolCallsPref.save(false);
-  }, [showToolCallsPref]);
   const hasSdkAgentEvents = historySignals.hasSdkAgentEvents;
   // Keyed by content so assistant blocks re-render only when a status changes.
   const liveAssignmentStatusesSignature = historySignals.assignmentStatusesSignature;
@@ -8181,42 +8166,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 </div>
               )
           ) : null}
-          {/* First-time tool-call view chooser. Renders only when the user
-           *  has never picked AND the current timeline has tool events to
-           *  toggle. Picking either button writes the show_tool_calls
-           *  preference and removes the banner from every subscribed view
-           *  (same-tab fan-out via SharedResource). */}
-          {showFirstTimeChooser && (
-            <div
-              class="chat-tool-chooser"
-              role="region"
-              aria-label={t('chat.tool_chooser_title')}
-            >
-              <div class="chat-tool-chooser-title">{t('chat.tool_chooser_title')}</div>
-              <div class="chat-tool-chooser-subtitle">{t('chat.tool_chooser_subtitle')}</div>
-              <div class="chat-tool-chooser-actions">
-                <button
-                  type="button"
-                  class="chat-tool-chooser-btn chat-tool-chooser-btn-simple"
-                  onClick={handleChooserPickSimple}
-                >
-                  <span class="chat-tool-chooser-btn-icon" aria-hidden="true">💬</span>
-                  <span class="chat-tool-chooser-btn-label">{t('chat.tool_chooser_simple_label')}</span>
-                  <span class="chat-tool-chooser-btn-hint">{t('chat.tool_chooser_simple_hint')}</span>
-                </button>
-                <button
-                  type="button"
-                  class="chat-tool-chooser-btn chat-tool-chooser-btn-developer"
-                  onClick={handleChooserPickDeveloper}
-                >
-                  <span class="chat-tool-chooser-btn-icon" aria-hidden="true">🛠</span>
-                  <span class="chat-tool-chooser-btn-label">{t('chat.tool_chooser_developer_label')}</span>
-                  <span class="chat-tool-chooser-btn-hint">{t('chat.tool_chooser_developer_hint')}</span>
-                </button>
-              </div>
-              <div class="chat-tool-chooser-footnote">{t('chat.tool_chooser_footnote')}</div>
-            </div>
-          )}
           {/* The hole lies above everything rendered: the same marker as the inline one, as a plain row at the top
               (outside the virtualized list, so it is always in the DOM while the hole is open). */}
           {historyGapPlacement.kind === 'above' && (

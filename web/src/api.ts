@@ -2561,16 +2561,19 @@ async function apiFetchInner<T = unknown>(
     throw new ApiError(res.status, body);
   }
 
-  assertCookieEpoch(cookieEpoch);
-  if (
-    (opts.expectedUserId === undefined && startExpectedUserId !== null)
-    || (typeof opts.expectedUserId === 'string' && _authIdentityEpoch !== startAuthEpoch)
-  ) {
-    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
-  }
+  const assertBindingStillCurrent = () => {
+    assertCookieEpoch(cookieEpoch);
+    if (
+      (opts.expectedUserId === undefined && startExpectedUserId !== null)
+      || (typeof opts.expectedUserId === 'string' && _authIdentityEpoch !== startAuthEpoch)
+    ) {
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+    }
+  };
+  assertBindingStillCurrent();
 
   const json = await readResponseJsonWithSignal<T>(res, opts.signal, deadlineAt, timeoutAbort);
-  assertCookieEpoch(cookieEpoch);
+  assertBindingStillCurrent();
   return json;
 }
 
@@ -4089,26 +4092,113 @@ export interface UserPrefChangedMeta {
   source: 'local' | 'broadcast';
 }
 
-function emitUserPrefChanged(key: string, value: unknown): void {
+const lastRemotePrefRevision = new Map<string, number>();
+
+export interface RemoteUserPrefChangedOptions {
+  revision?: number;
+  accountUserId?: string | null;
+  fromSecondarySocket?: boolean;
+}
+
+function normalizePrefAccountId(userId: string | null | undefined): string | null {
+  if (typeof userId !== 'string') return null;
+  const trimmed = userId.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function prefRevisionKey(accountUserId: string | null, key: string): string {
+  return `${accountUserId ?? ''}::${key}`;
+}
+
+function acceptRemotePrefRevision(accountUserId: string | null, key: string, revision?: number): boolean {
+  if (typeof revision !== 'number' || !Number.isFinite(revision)) return true;
+  const rk = prefRevisionKey(accountUserId, key);
+  const prev = lastRemotePrefRevision.get(rk);
+  if (prev !== undefined && revision < prev) return false;
+  lastRemotePrefRevision.set(rk, revision);
+  return true;
+}
+
+function emitUserPrefChanged(
+  key: string,
+  value: unknown,
+  options: {
+    source?: UserPrefChangedMeta['source'];
+    accountUserId?: string | null;
+    revision?: number;
+    dispatchLocal?: boolean;
+  } = {},
+): void {
+  const source = options.source ?? 'local';
+  const accountUserId = options.accountUserId !== undefined
+    ? normalizePrefAccountId(options.accountUserId)
+    : _expectedUserId;
+  if (options.dispatchLocal !== false) {
+    try {
+      window.dispatchEvent(new CustomEvent(USER_PREF_CHANGED_EVENT, {
+        detail: { key, value, source },
+      }));
+    } catch { /* window may be unavailable */ }
+  }
   try {
-    window.dispatchEvent(new CustomEvent(USER_PREF_CHANGED_EVENT, {
-      detail: { key, value },
-    }));
-  } catch { /* window may be unavailable */ }
-  try {
-    userPrefChannel?.postMessage({ key, value });
+    userPrefChannel?.postMessage({
+      key,
+      value,
+      ...(accountUserId ? { accountUserId } : {}),
+      ...(typeof options.revision === 'number' && Number.isFinite(options.revision) ? { revision: options.revision } : {}),
+    });
   } catch { /* ignore */ }
+}
+
+/**
+ * Apply a server-pushed user preference change (e.g. triggered via MCP) to
+ * mounted `usePref` subscribers and sibling tabs strictly within the owning
+ * active account (`_expectedUserId`). Secondary-account sockets and mismatched
+ * accounts are ignored so they can neither overwrite nor poison revision state.
+ */
+export function applyRemoteUserPrefChanged(
+  key: string,
+  value: unknown,
+  options: RemoteUserPrefChangedOptions = {},
+): boolean {
+  if (!key) return false;
+  const activeAccount = normalizePrefAccountId(_expectedUserId);
+  const eventAccount = normalizePrefAccountId(options.accountUserId);
+  if (options.fromSecondarySocket) {
+    if (!activeAccount || !eventAccount || eventAccount !== activeAccount) return false;
+  } else if (activeAccount && eventAccount && eventAccount !== activeAccount) {
+    return false;
+  }
+  const effectiveAccount = activeAccount ?? eventAccount;
+  if (!acceptRemotePrefRevision(effectiveAccount, key, options.revision)) return false;
+  emitUserPrefChanged(key, value, {
+    source: 'broadcast',
+    accountUserId: effectiveAccount,
+    revision: options.revision,
+  });
+  return true;
+}
+
+export function __resetRemotePrefRevisionsForTests(): void {
+  lastRemotePrefRevision.clear();
 }
 
 export function onUserPrefChanged(cb: (key: string, value: unknown, meta: UserPrefChangedMeta) => void): () => void {
   const handleWindowEvent = (event: Event) => {
-    const detail = (event as CustomEvent<{ key?: unknown; value?: unknown }>).detail;
+    const detail = (event as CustomEvent<{ key?: unknown; value?: unknown; source?: unknown }>).detail;
     if (!detail || typeof detail.key !== 'string') return;
-    cb(detail.key, detail.value, { source: 'local' });
+    cb(detail.key, detail.value, { source: detail.source === 'broadcast' ? 'broadcast' : 'local' });
   };
   const handleChannelEvent = (event: MessageEvent<unknown>) => {
-    const data = event.data as { key?: unknown; value?: unknown } | null;
+    const data = event.data as { key?: unknown; value?: unknown; accountUserId?: unknown; revision?: unknown } | null;
     if (!data || typeof data.key !== 'string') return;
+    const activeAccount = normalizePrefAccountId(_expectedUserId);
+    const eventAccount = normalizePrefAccountId(typeof data.accountUserId === 'string' ? data.accountUserId : null);
+    if (activeAccount && eventAccount && eventAccount !== activeAccount) return;
+    if (!activeAccount && eventAccount) return;
+    if (activeAccount && !eventAccount) return;
+    const rev = typeof data.revision === 'number' && Number.isFinite(data.revision) ? data.revision : undefined;
+    if (!acceptRemotePrefRevision(activeAccount ?? eventAccount, data.key, rev)) return;
     cb(data.key, data.value, { source: 'broadcast' });
   };
   try { window.addEventListener(USER_PREF_CHANGED_EVENT, handleWindowEvent as EventListener); } catch { /* */ }
@@ -4120,13 +4210,23 @@ export function onUserPrefChanged(cb: (key: string, value: unknown, meta: UserPr
 }
 
 export async function saveUserPref(key: string, value: unknown, options: { signal?: AbortSignal } = {}): Promise<void> {
-  await apiFetch(`/api/preferences/${key}`, {
+  const startAccount = normalizePrefAccountId(_expectedUserId);
+  const res = await apiFetch<{ revision?: unknown } | undefined>(`/api/preferences/${key}`, {
     signal: options.signal,
-    headers: _expectedUserId ? { [EXPECTED_USER_ID_HEADER]: _expectedUserId } : undefined,
+    headers: startAccount ? { [EXPECTED_USER_ID_HEADER]: startAccount } : undefined,
     method: 'PUT',
     body: JSON.stringify({ value }),
   });
-  emitUserPrefChanged(key, value);
+  const revision = typeof res?.revision === 'number' && Number.isFinite(res.revision)
+    ? res.revision
+    : undefined;
+  if (!acceptRemotePrefRevision(startAccount, key, revision)) return;
+  emitUserPrefChanged(key, value, {
+    source: 'local',
+    accountUserId: startAccount,
+    revision,
+    dispatchLocal: normalizePrefAccountId(_expectedUserId) === startAccount,
+  });
 }
 
 export async function fetchVoiceHotwords(

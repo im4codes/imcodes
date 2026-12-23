@@ -4663,35 +4663,79 @@ describe('ChatView', () => {
     expect(container.querySelector('.chat-tool-chooser')).toBeNull();
     expect(container.querySelector('.chat-sdk-agents-badge-zero')?.textContent).toBe('0');
 
-    // Adding a tool call flips hasToolEvents without scanning absent agent events,
-    // and keeps the tail ask card answered.
+    // Adding a tool call must NOT surface the retired first-time chooser banner,
+    // keeps tool details hidden/summarized when show_tool_calls is unset (null),
+    // and keeps ask_question cards visible and answered.
+    const eventsWithTool = [
+      ...tailEvents,
+      {
+        eventId: 'tail-tool',
+        type: 'tool.call',
+        ts: 1_700_000_100_300,
+        epoch: 1,
+        seq: 244,
+        sessionId: 'deck_windowed_ops',
+        source: 'daemon',
+        confidence: 'high',
+        payload: { tool: 'Read', input: { file_path: 'README.md' } },
+      },
+      {
+        eventId: 'tail-ask-tool',
+        type: 'tool.call',
+        ts: 1_700_000_100_400,
+        epoch: 1,
+        seq: 245,
+        sessionId: 'deck_windowed_ops',
+        source: 'daemon',
+        confidence: 'high',
+        payload: {
+          tool: 'ask_question',
+          input: { questions: [{ question: 'Deploy now?', options: ['Yes', 'No'] }] },
+        },
+      },
+    ] as any;
     rerender(
       <ChatView
-        events={[
-          ...tailEvents,
-          {
-            eventId: 'tail-tool',
-            type: 'tool.call',
-            ts: 1_700_000_100_300,
-            epoch: 1,
-            seq: 244,
-            sessionId: 'deck_windowed_ops',
-            source: 'daemon',
-            confidence: 'high',
-            payload: { tool: 'Read', input: { file_path: 'README.md' } },
-          },
-        ] as any}
+        events={eventsWithTool}
         loading={false}
         sessionId="deck_windowed_ops"
         onSend={vi.fn()}
       />,
     );
 
-    expect(container.querySelector('.chat-tool-chooser')).not.toBeNull();
+    expect(container.querySelector('.chat-tool-chooser')).toBeNull();
+    expect(container.querySelector('.chat-tool')).toBeNull();
+    expect(container.querySelector('[data-event-id="tail-ask-tool"]')).not.toBeNull();
     expect(container.querySelector('.chat-sdk-agents-badge-zero')?.textContent).toBe('0');
     const askCardAfterTool = container.querySelector('[data-event-id="tail-ask"].ask-question-timeline-card');
     expect(askCardAfterTool?.classList.contains('ask-question-timeline-card-answered')).toBe(true);
     expect(askCardAfterTool?.querySelector('.ask-question-compact-answer')?.textContent).toBe('Prod');
+
+    // Explicitly turning show_tool_calls ON shows tool detail rows; explicit OFF hides them again.
+    showToolCallsPref.value = true;
+    rerender(
+      <ChatView
+        events={eventsWithTool}
+        loading={false}
+        sessionId="deck_windowed_ops"
+        onSend={vi.fn()}
+      />,
+    );
+    expect(container.querySelector('.chat-tool-chooser')).toBeNull();
+    expect(container.querySelector('.chat-tool')?.textContent).toContain('README.md');
+
+    showToolCallsPref.value = false;
+    rerender(
+      <ChatView
+        events={eventsWithTool}
+        loading={false}
+        sessionId="deck_windowed_ops"
+        onSend={vi.fn()}
+      />,
+    );
+    expect(container.querySelector('.chat-tool-chooser')).toBeNull();
+    expect(container.querySelector('.chat-tool')).toBeNull();
+    expect(container.querySelector('[data-event-id="tail-ask-tool"]')).not.toBeNull();
   });
 
   it('keeps prefix slot accesses at zero across 500 vs 8000 rows on verified tail streaming updates while re-deriving on unverified or structural changes', () => {

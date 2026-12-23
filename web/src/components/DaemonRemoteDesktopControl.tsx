@@ -100,6 +100,8 @@ export interface DaemonRemoteDesktopControlProps {
    * daemon and the machine link are both owner-only on the server.
    */
   canSetUp?: boolean;
+  /** Optional `data-onboarding` hook attached to the main remote-desktop button. */
+  onboardingId?: string;
   /**
    * Authenticated user/baseUrl scope. Isolates daemon capability cache across accounts.
    */
@@ -252,6 +254,7 @@ export function DaemonRemoteDesktopControl({
   offerLoginScreenSetup = true,
   machines,
   canSetUp = true,
+  onboardingId,
   accountScope,
 }: DaemonRemoteDesktopControlProps) {
   const { t } = useTranslation();
@@ -547,6 +550,7 @@ export function DaemonRemoteDesktopControl({
       <>
         <button
           class="view-toggle daemon-remote-desktop-btn"
+          data-onboarding={onboardingId}
           title={linkedOpenable && linkedNode
             ? t('remote_desktop.daemon_control_linked', { machine: linkedNode.displayName })
             : t('remote_desktop.daemon_control')}
@@ -672,6 +676,7 @@ export function DaemonRemoteDesktopControl({
       <>
         <button
           class={`view-toggle daemon-remote-desktop-btn is-setup-required${linkedConfiguring ? ' is-configuring' : ''}`}
+          data-onboarding={onboardingId}
           title={setupTitle}
           aria-label={setupTitle}
           onClick={() => setSetupOpen(true)}
@@ -699,6 +704,7 @@ export function DaemonRemoteDesktopControl({
   return (
     <button
       class={`view-toggle daemon-remote-desktop-btn${configuringState ? ' is-configuring' : ''}`}
+      data-onboarding={onboardingId}
       // Inline rather than a class: styles.css is shared and this is the only
       // rule the control needs beyond `view-toggle`.
       style={failed ? { color: 'var(--light-danger, #f87171)', borderColor: 'var(--light-danger, #7f1d1d)' } : undefined}

@@ -2058,7 +2058,10 @@ export async function startHookServer(
           return;
         }
         let dispatchedTool: ExecutionPoolMcpToolName;
-        if (body.tool === EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED) {
+        if (
+          body.tool === EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED
+          || body.tool === EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED_WITH_MODE
+        ) {
           const parsedPatch = validateExecutionPoolMcpPatch(body.input);
           if ('error' in parsedPatch) {
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2079,7 +2082,22 @@ export async function startHookServer(
               result: {
                 status: 'error',
                 reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
-                message: `${EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED} requires an explicit scope ("account" or "device")`,
+                message: `${body.tool} requires an explicit scope ("account" or "device")`,
+              },
+            }));
+            return;
+          }
+          if (
+            body.tool === EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED_WITH_MODE
+            && parsedPatch.nonDeveloperMode === undefined
+          ) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              result: {
+                status: 'error',
+                reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+                message: `${EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED_WITH_MODE} requires boolean nonDeveloperMode`,
               },
             }));
             return;

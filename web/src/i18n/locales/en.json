@@ -3167,7 +3167,10 @@
     "voice_input_title": "Voice Input",
     "auto_dictate_on_focus": "Auto-dictate when focusing input",
     "auto_dictate_on_focus_desc": "Automatically start inline voice dictation when you tap or click the message input box.",
-    "theme_desc": "Follows your device appearance by default, or locks the interface to Dark or Light mode."
+    "theme_desc": "Follows your device appearance by default, or locks the interface to Dark or Light mode.",
+    "replay_guide_title": "New-user walkthrough",
+    "replay_guide_desc": "Reopen the workspace role selector and step-by-step button guide anytime.",
+    "replay_guide_btn": "Replay guide"
   },
   "capabilities": {
     "eyebrow": "Portable AI capabilities",
@@ -3845,12 +3848,22 @@
   },
   "onboarding": {
     "prompt": {
-      "title": "Enable the new-user guide?",
+      "title": "Choose how you use IM.codes",
       "body_1": "Your first main session is ready. If you are new, this short guide will walk you through the core controls.",
       "body_2": "It starts with the basic buttons, then ends with how multi-agent discussions work best.",
       "beginner": "I'm new, start guide",
-      "expert": "I'm experienced, don't show again",
-      "later": "Close, remind me next time"
+      "expert": "Skip, don't show again",
+      "later": "Later",
+      "subtitle": "Pick the workspace that fits your daily work. We will set recommended defaults and start a short button walkthrough.",
+      "role_developer_title": "Coding & Engineering",
+      "role_developer_desc": "Full controls for code repositories, sub-sessions, automated delivery, and multi-agent reviews.",
+      "role_developer_rec": "Recommended: Developer mode + auto-pairing & auto-audit",
+      "role_developer_cta": "Use this & start guide →",
+      "role_non_developer_title": "Daily Office & General",
+      "role_non_developer_desc": "Streamlined chat interface for writing, documents, summaries, schedules, and remote tasks.",
+      "role_non_developer_rec": "Recommended: Simplified mode + direct single-window output",
+      "role_non_developer_cta": "Use this & start guide →",
+      "settings_note": "You can switch mode, audit defaults, or replay this guide anytime in Settings."
     },
     "team_discussion_guide": {
       "title": "Team discussion mode lives here",
@@ -3900,6 +3913,34 @@
         "body_1": "Type @@all(discuss), @@all(review), or another mode to start a shared discussion quickly.",
         "body_2": "Agent discussions work best with 2 or more agents from different providers or types. That helps break fixed thinking patterns and usually gives better results.",
         "body_3": "Multi-agent discussions share files and preserve fuller history. One-to-one discussions are treated more like one-off discussions. In practice, 2 rounds are a strong default."
+      },
+      "auto_deliver": {
+        "title": "Track automated delivery",
+        "body_1": "Monitor and manage automated multi-step task delivery runs when available for your project."
+      },
+      "cloud_docs": {
+        "title": "Open Cloud Docs",
+        "body_1": "Browse, create, and edit shared documents, spreadsheets, and slides directly in your workspace."
+      },
+      "remote_desktop": {
+        "title": "Open Remote Desktop",
+        "body_1": "Connect directly to your desktop or managed machines when you need visual access."
+      },
+      "upload": {
+        "title": "Upload files or images",
+        "body_1": "Attach local files, screenshots, or documents to share them directly with the current session."
+      },
+      "voice_input": {
+        "title": "Use voice input",
+        "body_1": "Dictate prompts hands-free with streaming voice recognition instead of typing."
+      },
+      "mode_toggle": {
+        "title": "Switch Simple / Developer mode",
+        "body_1": "Toggle between the streamlined office view and the full developer workspace anytime."
+      },
+      "settings": {
+        "title": "Settings & guide replay",
+        "body_1": "Adjust preferences, shortcuts, voice, execution pools, or replay this walkthrough under Settings → User Guide."
       }
     }
   },

@@ -292,7 +292,7 @@ export function ServerIconBar({
         </button>
       )}
       {onSettings && (
-        <button class="server-icon" onClick={onSettings} title={t('common.settings', 'Settings')}>
+        <button class="server-icon" data-onboarding="settings-page" onClick={onSettings} title={t('common.settings', 'Settings')}>
           ⚙
         </button>
       )}

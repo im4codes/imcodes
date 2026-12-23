@@ -470,6 +470,7 @@ import {
 } from './native-deep-link.js';
 import { ContextDiagnosticsPanel } from './components/ContextDiagnosticsPanel.js';
 import { NewUserGuide, type NewUserGuideStep } from './components/NewUserGuide.js';
+import { NewUserRolePrompt } from './components/NewUserRolePrompt.js';
 import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
 import { FeatureAnnouncementHost } from './components/FeatureAnnouncement.js';
 import { PcAppUpdateBanner } from './components/PcAppUpdateBanner.js';
@@ -602,12 +603,15 @@ import { useProgressiveMount } from './hooks/useProgressiveMount.js';
 import {
   DEFAULT_NEW_USER_GUIDE_PREF,
   DEFAULT_TEAM_DISCUSSION_GUIDE_PREF,
+  applyRoleRecommendedSupervisorDefaults,
   shouldMarkNewUserGuidePending,
   shouldShowNewUserGuidePrompt,
   shouldShowTeamDiscussionGuide,
   type NewUserGuidePref,
+  type OnboardingRole,
   type TeamDiscussionGuidePref,
 } from './onboarding.js';
+import { NON_DEVELOPER_MODE_PREF_VALUES } from '@shared/non-developer-mode.js';
 // useSwipeBack now handled inside FloatingPanel for discussion/repo pages
 import { WsClient, type P2pWorkflowRequestScope } from './ws-client.js';
 import {
@@ -6731,7 +6735,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [featureAnnouncementsPending, setFeatureAnnouncementsPending] = useState(true);
   const [showNewUserGuidePrompt, setShowNewUserGuidePrompt] = useState(false);
   const [showNewUserGuide, setShowNewUserGuide] = useState(false);
+  const [guideReplayActive, setGuideReplayActive] = useState(false);
+  const [guideTargetMode, setGuideTargetMode] = useState<OnboardingRole | null>(null);
   const [guidePromptSnoozed, setGuidePromptSnoozed] = useState(false);
+  const onboardingRoleOpGenRef = useRef(0);
+  // Monotonically invalidate any in-flight onboarding defaults fetch whenever the
+  // account, server, session, or share binding changes (including A -> B -> A) or on unmount.
+  useEffect(() => {
+    onboardingRoleOpGenRef.current += 1;
+    return () => {
+      onboardingRoleOpGenRef.current += 1;
+    };
+  }, [auth?.userId, auth?.baseUrl, selectedServerId, activeSession, selectedShareTarget]);
   const sawLoadedEmptySessionsRef = useRef(false);
 
   // Per-panel heights (device-local, not synced)
@@ -6915,11 +6930,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setShowNewUserGuidePrompt(true);
       return;
     }
+    if (guideReplayActive) return;
     if (!newUserGuidePref.pending || newUserGuidePref.completed || newUserGuidePref.disabled) {
       setShowNewUserGuidePrompt(false);
       setShowNewUserGuide(false);
     }
-  }, [guidePromptSnoozed, newUserGuidePref, sessionsLoaded, sessions.length, showNewUserGuide]);
+  }, [guidePromptSnoozed, guideReplayActive, newUserGuidePref, sessionsLoaded, sessions.length, showNewUserGuide]);
 
   useEffect(() => {
     const markActive = () => { lastImcodesActivityRef.current = Date.now(); };
@@ -8112,7 +8128,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const discussionsRef = useRef(discussions);
   discussionsRef.current = discussions;
 
-  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const { enabled: nonDeveloperMode, setEnabled: setNonDeveloperMode } = useNonDeveloperMode();
   const emptyP2pLabelsRef = useRef<Set<string>>(new Set());
   /** Set of session names enabled in the P2P config for the active root session. */
   const [p2pSessionNames, setP2pSessionNames] = useState<Set<string>>(new Set());
@@ -17340,6 +17356,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowNewUserGuidePrompt(false);
     setGuidePromptSnoozed(true);
     setShowNewUserGuide(false);
+    setGuideReplayActive(false);
+    setGuideTargetMode(null);
+    onboardingRoleOpGenRef.current += 1;
     setShowDesktopFileBrowser(false);
     setPreviewFileRequest(null);
     setRemoteDesktopWorkspaceMinimized((prev) => (remoteDesktopWorkspaceRef.current.open && !prev ? true : prev));
@@ -19792,51 +19811,124 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ],
     },
     {
+      selector: '[data-onboarding="auto-deliver"]',
+      titleKey: 'onboarding.steps.auto_deliver.title',
+      bodyKeys: ['onboarding.steps.auto_deliver.body_1'],
+      modes: [NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER],
+    },
+    {
       selector: '[data-onboarding="discussion-history"]',
       titleKey: 'onboarding.steps.discussions.title',
-      bodyKeys: [
-        'onboarding.steps.discussions.body_1',
-      ],
+      bodyKeys: ['onboarding.steps.discussions.body_1'],
+      modes: [NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER],
     },
     {
       selector: '[data-onboarding="repo-page"]',
       titleKey: 'onboarding.steps.repo.title',
-      bodyKeys: [
-        'onboarding.steps.repo.body_1',
-      ],
+      bodyKeys: ['onboarding.steps.repo.body_1'],
+      modes: [NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER],
+    },
+    {
+      selector: '[data-onboarding="cloud-docs"]',
+      titleKey: 'onboarding.steps.cloud_docs.title',
+      bodyKeys: ['onboarding.steps.cloud_docs.body_1'],
+      modes: [NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER],
+    },
+    {
+      selector: '[data-onboarding="remote-desktop"]',
+      titleKey: 'onboarding.steps.remote_desktop.title',
+      bodyKeys: ['onboarding.steps.remote_desktop.body_1'],
+      modes: [NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER],
     },
     {
       selector: '[data-onboarding="cron-manager"]',
       titleKey: 'onboarding.steps.cron.title',
-      bodyKeys: [
-        'onboarding.steps.cron.body_1',
-      ],
+      bodyKeys: ['onboarding.steps.cron.body_1'],
+      modes: [NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER],
     },
     {
-      selector: '[data-onboarding="view-toggle"]',
-      titleKey: 'onboarding.steps.view_toggle.title',
-      bodyKeys: [
-        'onboarding.steps.view_toggle.body_1',
-      ],
+      selector: '[data-onboarding="composer-upload"]',
+      titleKey: 'onboarding.steps.upload.title',
+      bodyKeys: ['onboarding.steps.upload.body_1'],
     },
     {
-      selector: '[data-onboarding="p2p-mode"]',
-      titleKey: 'onboarding.steps.p2p_defaults.title',
-      bodyKeys: [
-        'onboarding.steps.p2p_defaults.body_1',
-        'onboarding.steps.p2p_defaults.body_2',
-      ],
+      selector: '[data-onboarding="voice-input"]',
+      titleKey: 'onboarding.steps.voice_input.title',
+      bodyKeys: ['onboarding.steps.voice_input.body_1'],
     },
     {
-      selector: '[data-onboarding="chat-input"]',
-      titleKey: 'onboarding.steps.p2p_send.title',
-      bodyKeys: [
-        'onboarding.steps.p2p_send.body_1',
-        'onboarding.steps.p2p_send.body_2',
-        'onboarding.steps.p2p_send.body_3',
-      ],
+      selector: '[data-onboarding="nondev-mode-toggle"]',
+      titleKey: 'onboarding.steps.mode_toggle.title',
+      bodyKeys: ['onboarding.steps.mode_toggle.body_1'],
+    },
+    {
+      selector: '[data-onboarding="settings-page"]',
+      titleKey: 'onboarding.steps.settings.title',
+      bodyKeys: ['onboarding.steps.settings.body_1'],
     },
   ], []);
+  const handleSelectOnboardingRole = useCallback((role: OnboardingRole) => {
+    void Promise.resolve(
+      setNonDeveloperMode(role === NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER),
+    ).catch(() => undefined);
+    setGuideTargetMode(role);
+    setShowNewUserGuidePrompt(false);
+    setGuidePromptSnoozed(false);
+    setShowNewUserGuide(true);
+
+    const startAuth = authRef.current;
+    const startUserId = startAuth?.userId ?? null;
+    const startBaseUrl = startAuth?.baseUrl ?? null;
+    const startServerId = selectedServerIdRef.current ?? null;
+    const startSessionName = activeSessionRef.current ?? null;
+    const opGen = ++onboardingRoleOpGenRef.current;
+    if (!startUserId || !startServerId || !startSessionName || isDocCollaborator || selectedShareTargetRef.current) {
+      return;
+    }
+
+    const isBindingCurrent = () => (
+      onboardingRoleOpGenRef.current === opGen
+      && authRef.current?.userId === startUserId
+      && authRef.current?.baseUrl === startBaseUrl
+      && selectedServerIdRef.current === startServerId
+      && activeSessionRef.current === startSessionName
+      && !selectedShareTargetRef.current
+    );
+    const endpoint = `/api/server/${encodeURIComponent(startServerId)}/sessions/${encodeURIComponent(startSessionName)}/supervision/defaults`;
+
+    void applyRoleRecommendedSupervisorDefaults(role, {
+      isCurrent: isBindingCurrent,
+      read: async () => {
+        const res = await apiFetch<Record<string, unknown>>(endpoint, {
+          expectedUserId: startUserId,
+        });
+        if (!res || typeof res !== 'object' || Array.isArray(res) || !('effectiveScope' in res)) {
+          return { ok: false as const };
+        }
+        return { ok: true as const, value: res };
+      },
+      save: async (target, next) => {
+        await apiFetch(endpoint, {
+          method: 'PUT',
+          expectedUserId: startUserId,
+          body: JSON.stringify({
+            defaults: next,
+            scope: target.scope,
+            ...(target.deviceOverrideEnabled ? { deviceOverrideEnabled: true } : {}),
+          }),
+        });
+      },
+    });
+  }, [isDocCollaborator, setNonDeveloperMode]);
+  const handleReplayNewUserGuide = useCallback(() => {
+    setShowSettingsPage(false);
+    setSettingsFocusTarget(null);
+    setGuideReplayActive(true);
+    setGuideTargetMode(null);
+    setGuidePromptSnoozed(false);
+    setShowNewUserGuide(false);
+    setShowNewUserGuidePrompt(true);
+  }, []);
   const requiresInitialCredentialSetup = Boolean(
     auth
     && !isDocCollaborator
@@ -24587,6 +24679,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   button only: the login-screen setup stays in the toolbar. */}
               <DaemonRemoteDesktopControl
                 compact
+                onboardingId="remote-desktop"
                 offerLoginScreenSetup={false}
                 ws={matchingWs}
                 serverId={selectedServerId}
@@ -24599,6 +24692,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <button
                 class="btn desktop-cloud-docs-marquee-btn"
                 data-testid="desktop-cloud-docs-btn"
+                data-onboarding="cloud-docs"
                 onClick={() => setShowCloudDocs((prev) => !prev)}
                 title={trans('cloud_docs.title', 'Cloud Docs')}
                 aria-label={trans('cloud_docs.title', 'Cloud Docs')}
@@ -25002,6 +25096,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 <div class="mobile-remote-desktop-group" data-testid="mobile-remote-desktop-group">
                   <DaemonRemoteDesktopControl
                     compact
+                    onboardingId="remote-desktop"
                     offerLoginScreenSetup={false}
                     ws={matchingWs}
                     serverId={selectedServerId}
@@ -25056,6 +25151,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 <button
                   class="view-toggle mobile-cloud-docs-marquee-btn"
                   data-testid="mobile-cloud-docs-btn"
+                  data-onboarding="cloud-docs"
                   title={trans('cloud_docs.title', 'Cloud Docs')}
                   aria-label={trans('cloud_docs.title', 'Cloud Docs')}
                   onClick={() => setShowCloudDocs((prev) => !prev)}
@@ -25857,6 +25953,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 </button>
                 <button
                   class="mobile-sidebar-hdr-btn"
+                  data-onboarding="settings-page"
                   onClick={() => { openSettingsPage(); closeSidebar(); }}
                   title="Settings"
                 >⚙</button>
@@ -26266,6 +26363,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               setShowSettingsPage(false);
               setSettingsFocusTarget(null);
             }}
+            onReplayNewUserGuide={handleReplayNewUserGuide}
             onDisplayNameChanged={(name) => setUserDisplayName(name)}
             onUserAuthUpdated={(next) => {
               setUsername(next.username);
@@ -26748,58 +26846,38 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </div>
       )}
 
-      {showNewUserGuidePrompt && (
-        <div class="ask-dialog-overlay" onClick={() => { setShowNewUserGuidePrompt(false); setGuidePromptSnoozed(true); }}>
-          <div class="ask-dialog onboarding-choice-dialog" onClick={(e) => e.stopPropagation()}>
-            <div class="onboarding-choice-title">{trans('onboarding.prompt.title')}</div>
-            <div class="onboarding-choice-body">
-              <div>{trans('onboarding.prompt.body_1')}</div>
-              <div>{trans('onboarding.prompt.body_2')}</div>
-            </div>
-            <div class="ask-actions onboarding-choice-actions">
-              <button
-                class="ask-btn-submit"
-                onClick={() => {
-                  setShowNewUserGuidePrompt(false);
-                  setGuidePromptSnoozed(false);
-                  setShowNewUserGuide(true);
-                }}
-              >
-                {trans('onboarding.prompt.beginner')}
-              </button>
-              <button
-                class="ask-btn-cancel"
-                onClick={() => {
-                  setNewUserGuidePref((prev) => ({ ...prev, pending: false, disabled: true }));
-                  setShowNewUserGuidePrompt(false);
-                  setGuidePromptSnoozed(true);
-                }}
-              >
-                {trans('onboarding.prompt.expert')}
-              </button>
-              <button
-                class="ask-btn-cancel"
-                onClick={() => {
-                  setShowNewUserGuidePrompt(false);
-                  setGuidePromptSnoozed(true);
-                }}
-              >
-                {trans('onboarding.prompt.later')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <NewUserRolePrompt
+        open={showNewUserGuidePrompt}
+        onSelectRole={handleSelectOnboardingRole}
+        onDisable={() => {
+          setNewUserGuidePref((prev) => ({ ...prev, pending: false, disabled: true }));
+          setShowNewUserGuidePrompt(false);
+          setGuideReplayActive(false);
+          setGuideTargetMode(null);
+          setGuidePromptSnoozed(true);
+        }}
+        onLater={() => {
+          setShowNewUserGuidePrompt(false);
+          setGuideReplayActive(false);
+          setGuideTargetMode(null);
+          setGuidePromptSnoozed(true);
+        }}
+      />
 
       <NewUserGuide
         open={showNewUserGuide}
+        mode={guideTargetMode ?? (nonDeveloperMode ? NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER : NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER)}
         steps={newUserGuideSteps}
         onClose={() => {
           setShowNewUserGuide(false);
+          setGuideReplayActive(false);
+          setGuideTargetMode(null);
           setGuidePromptSnoozed(true);
         }}
         onComplete={() => {
           setShowNewUserGuide(false);
+          setGuideReplayActive(false);
+          setGuideTargetMode(null);
           setGuidePromptSnoozed(true);
           setNewUserGuidePref((prev) => ({ ...prev, pending: false, completed: true }));
         }}

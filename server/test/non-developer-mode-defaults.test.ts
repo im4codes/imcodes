@@ -10,6 +10,7 @@ import {
   buildUserUiModeTurnContext,
   NON_DEVELOPER_MODE_PREF_KEY,
   NON_DEVELOPER_MODE_PREF_VALUES,
+  USER_PREF_CHANGED_WS_TYPE,
   parseNonDeveloperModePref,
   parseStoredNonDeveloperModePref,
   resolveUserUiMode,
@@ -219,6 +220,7 @@ describe('Non-Developer Mode shared contract, new-user seeding & server->daemon 
     });
     app.route('/api/preferences', preferencesRoutes);
 
+    const browserSpy = vi.spyOn(WsBridge, 'broadcastToUserBrowsers');
     const putRes = await app.request(`/api/preferences/${NON_DEVELOPER_MODE_PREF_KEY}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -236,15 +238,32 @@ describe('Non-Developer Mode shared contract, new-user seeding & server->daemon 
       nonDeveloperMode: true,
       defaults: expect.objectContaining({ backend: 'claude-code-sdk', model: 'opus' }),
     });
+    expect(browserSpy).toHaveBeenCalledWith(
+      'owner-1',
+      expect.objectContaining({
+        type: USER_PREF_CHANGED_WS_TYPE,
+        key: NON_DEVELOPER_MODE_PREF_KEY,
+        value: NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER,
+      }),
+    );
 
     dInherited.sent = [];
     dOverridden.sent = [];
+    browserSpy.mockClear();
     const delRes = await app.request(`/api/preferences/${NON_DEVELOPER_MODE_PREF_KEY}`, { method: 'DELETE' });
     expect(delRes.status).toBe(200);
     expect(dInherited.sentJson().find((m) => m.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED)).toMatchObject({
       nonDeveloperMode: false,
       defaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-luna' }),
     });
+    expect(browserSpy).toHaveBeenCalledWith(
+      'owner-1',
+      expect.objectContaining({
+        type: USER_PREF_CHANGED_WS_TYPE,
+        key: NON_DEVELOPER_MODE_PREF_KEY,
+        value: NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER,
+      }),
+    );
   });
 
   it('readEffectiveServerSupervisionDefaults, GET daemon route, and cross-pod delivery propagate nonDeveloperMode even with device overrides', async () => {

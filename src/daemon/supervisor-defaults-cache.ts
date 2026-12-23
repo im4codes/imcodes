@@ -190,6 +190,7 @@ export interface SupervisorDefaultsMetadata {
 export interface SupervisorDefaultsUpdateResult {
   defaults: SupervisorDefaultConfig;
   effectiveDefaults?: SupervisorDefaultConfig;
+  nonDeveloperMode?: boolean;
   scope?: SupervisorDefaultsEffectiveScope;
   savedScope?: SupervisorDefaultsWritableScope;
   deviceOverrideEnabled?: boolean;
@@ -218,6 +219,7 @@ interface DaemonSupervisorDefaultsGetBody {
   defaults?: Partial<SupervisorDefaultConfig> | null;
   accountDefaults?: Partial<SupervisorDefaultConfig> | null;
   deviceDefaults?: Partial<SupervisorDefaultConfig> | null;
+  nonDeveloperModeWriteSupported?: unknown;
   deviceOverrideEnabled?: unknown;
   revision?: unknown;
   scope?: unknown;
@@ -367,6 +369,10 @@ export interface SupervisorDefaultsRequestOptions {
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   scope?: SupervisorDefaultsWritableScope;
   auditSource?: SupervisionDefaultsAuditSource;
+  /** Optional account-level Non-Developer UI Mode update (owner-only on server). */
+  nonDeveloperMode?: boolean;
+  /** When true and mutate leaves the defaults snapshot unchanged, omit `defaults` from the PUT payload. */
+  omitDefaultsWhenUnchanged?: boolean;
   /** When true and a mutation callback returns the exact same base reference, skip PUT/audit/push. */
   skipPutIfUnchanged?: boolean;
 }
@@ -591,6 +597,7 @@ export async function updateSupervisorDefaultsCacheWithResult(
       let expectedRevision: number | null = null;
       let expectedScope: 'account' | 'device' | null = null;
       let attemptScope = effectiveRequestScope;
+      let shouldOmitDefaults = false;
       if (typeof update === 'function' || attemptScope !== undefined) {
         const getResponse = await withSharedMachineAuthorityRetry(
           {
@@ -622,11 +629,29 @@ export async function updateSupervisorDefaultsCacheWithResult(
         }
         expectedRevision = parseRevision(body.revision);
         expectedScope = body.scope === 'account' || body.scope === 'device' ? body.scope : null;
+        if (options.nonDeveloperMode !== undefined) {
+          if (body.nonDeveloperModeWriteSupported !== true) {
+            throw new SupervisorDefaultsUnsupportedScopeError(
+              'server does not support updating nonDeveloperMode via supervision defaults; upgrade the server first',
+            );
+          }
+          const supportedScopes = parseSupportedWritableScopes(body.supportedScopes);
+          if (supportedScopes && !supportedScopes.includes(SUPERVISION_DEFAULTS_SCOPE.ACCOUNT)) {
+            throw new SupervisorDefaultsAuthorityError(
+              'nonDeveloperMode requires owner account authority (shared host or participant cannot change UI mode)',
+            );
+          }
+        }
         if (typeof update === 'function') {
           const mergeBase = selectSupervisorDefaultsBaseForScope(body, attemptScope);
           const normalizedBase = normalizeSupervisorDefaultConfig(mergeBase);
           value = update(normalizedBase);
-          if (options.skipPutIfUnchanged && value === normalizedBase) {
+          shouldOmitDefaults = Boolean(
+            options.omitDefaultsWhenUnchanged
+            && value === normalizedBase
+            && options.nonDeveloperMode !== undefined,
+          );
+          if (options.skipPutIfUnchanged && value === normalizedBase && options.nonDeveloperMode === undefined) {
             const getMeta = parseSupervisorDefaultsMetadata(body);
             const downgradedFromAccount = Boolean(
               options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
@@ -661,10 +686,14 @@ export async function updateSupervisorDefaultsCacheWithResult(
         ? await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority)
         : currentAuthority;
       const seqBeforePut = pushedDefaultsSeq;
-      const putPayload: Record<string, unknown> = { defaults: value };
+      const shouldOmitDefaultsInPayload = shouldOmitDefaults;
+      const putPayload: Record<string, unknown> = shouldOmitDefaultsInPayload
+        ? {}
+        : { defaults: value };
+      if (options.nonDeveloperMode !== undefined) putPayload.nonDeveloperMode = options.nonDeveloperMode;
       if (expectedRevision !== null) putPayload.expectedRevision = expectedRevision;
       if (expectedScope !== null) putPayload.expectedScope = expectedScope;
-      if (attemptScope !== undefined) putPayload.scope = attemptScope;
+      if (!shouldOmitDefaultsInPayload && attemptScope !== undefined) putPayload.scope = attemptScope;
       const sanitizedAuditSource = sanitizeSupervisionDefaultsAuditSource(options.auditSource);
       if (sanitizedAuditSource) putPayload.auditSource = sanitizedAuditSource;
       let response = await withSharedMachineAuthorityRetry(
@@ -690,7 +719,12 @@ export async function updateSupervisorDefaultsCacheWithResult(
           };
         },
       );
-      if (response.status === 403 && !fallback403Retried && attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
+      if (
+        response.status === 403
+        && !fallback403Retried
+        && attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+        && options.nonDeveloperMode === undefined
+      ) {
         const errBody = await response.clone().json().catch(() => null) as { reason?: unknown } | null;
         if (isSupervisionAccountDefaultsRestrictionReason(errBody?.reason)) {
           fallback403Retried = true;
@@ -732,6 +766,11 @@ export async function updateSupervisorDefaultsCacheWithResult(
         }
       }
       rejectScopeRefusal(response);
+      if (response.status === 400 && options.nonDeveloperMode !== undefined && shouldOmitDefaultsInPayload) {
+        throw new SupervisorDefaultsUnsupportedScopeError(
+          'server does not support updating nonDeveloperMode via supervision defaults; upgrade the server first',
+        );
+      }
       if (response.status === 409 && typeof update === 'function') {
         lastConflictBody = await response.json().catch(() => null) as {
           defaults?: Partial<SupervisorDefaultConfig> | null;
@@ -744,7 +783,10 @@ export async function updateSupervisorDefaultsCacheWithResult(
         const conflictRev = parseRevision(lastConflictBody?.revision);
         if (lastConflictBody && 'defaults' in lastConflictBody && (conflictRev === null || lastAppliedRevision === null || conflictRev >= lastAppliedRevision)) {
           commitCachedSupervisorDefaults(normalizeSupervisorDefaultConfig(lastConflictBody.defaults ?? null), conflictRev);
-          commitCachedNonDeveloperMode((lastConflictBody as { nonDeveloperMode?: unknown }).nonDeveloperMode === true);
+          const conflictNonDev = (lastConflictBody as { nonDeveloperMode?: unknown }).nonDeveloperMode;
+          if (typeof conflictNonDev === 'boolean' || options.nonDeveloperMode === undefined) {
+            commitCachedNonDeveloperMode(conflictNonDev === true);
+          }
         }
         return null;
       }
@@ -807,16 +849,44 @@ export async function updateSupervisorDefaultsCacheWithResult(
           || (putRev === null && deferred.seq > seqBeforePut && JSON.stringify(deferred.defaults) !== JSON.stringify(nextEffective))
         ),
       );
+      const confirmedServerNonDev = typeof body.nonDeveloperMode === 'boolean'
+        ? body.nonDeveloperMode
+        : undefined;
+      // Validate that PUT actually applied the requested nonDeveloperMode BEFORE letting
+      // a newer deferred WS push mask an unapplied or ignored write.
+      if (options.nonDeveloperMode !== undefined && confirmedServerNonDev !== options.nonDeveloperMode) {
+        if (deferredWins && deferred) {
+          deferredPushedDefaults = null;
+          commitCachedSupervisorDefaults(deferred.defaults, deferred.revision, putMeta);
+          commitCachedNonDeveloperMode(
+            deferred.nonDeveloperMode !== undefined ? deferred.nonDeveloperMode : (confirmedServerNonDev ?? false),
+          );
+        } else {
+          if (!shouldOmitDefaultsInPayload) {
+            commitCachedSupervisorDefaults(nextEffective, putRev, putMeta);
+          }
+          if (confirmedServerNonDev !== undefined) {
+            commitCachedNonDeveloperMode(confirmedServerNonDev);
+          }
+        }
+        throw new SupervisorDefaultsUnsupportedScopeError(
+          confirmedServerNonDev === undefined
+            ? 'server did not confirm nonDeveloperMode update; upgrade the server first'
+            : 'server did not apply the requested nonDeveloperMode update',
+        );
+      }
       if (deferredWins && deferred) {
         deferredPushedDefaults = null;
         commitCachedSupervisorDefaults(deferred.defaults, deferred.revision, putMeta);
-        commitCachedNonDeveloperMode(
-          deferred.nonDeveloperMode !== undefined ? deferred.nonDeveloperMode : body.nonDeveloperMode === true,
-        );
+        const resolvedNonDev = deferred.nonDeveloperMode !== undefined
+          ? deferred.nonDeveloperMode
+          : confirmedServerNonDev === true;
+        commitCachedNonDeveloperMode(resolvedNonDev);
         if (attemptScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled === true && !downgradedFromAccount) {
           return {
             defaults: savedResult,
             effectiveDefaults: deferred.defaults,
+            ...(confirmedServerNonDev !== undefined || deferred.nonDeveloperMode !== undefined ? { nonDeveloperMode: resolvedNonDev } : {}),
             ...(putMeta ?? {}),
             ...downgradeFields,
           };
@@ -824,16 +894,19 @@ export async function updateSupervisorDefaultsCacheWithResult(
         return {
           defaults: deferred.defaults,
           effectiveDefaults: deferred.defaults,
+          ...(confirmedServerNonDev !== undefined || deferred.nonDeveloperMode !== undefined ? { nonDeveloperMode: resolvedNonDev } : {}),
           ...(putMeta ?? {}),
           ...downgradeFields,
         };
       }
       deferredPushedDefaults = null;
       commitCachedSupervisorDefaults(nextEffective, putRev, putMeta);
-      commitCachedNonDeveloperMode(body.nonDeveloperMode === true);
+      const nextNonDev = confirmedServerNonDev ?? false;
+      commitCachedNonDeveloperMode(nextNonDev);
       return {
         defaults: savedResult,
         effectiveDefaults: nextEffective,
+        ...(confirmedServerNonDev !== undefined ? { nonDeveloperMode: confirmedServerNonDev } : {}),
         ...(putMeta ?? {}),
         ...downgradeFields,
       };

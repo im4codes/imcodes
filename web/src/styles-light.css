@@ -6441,6 +6441,8 @@ html[data-theme="light"] .guide-block-summary,
 html[data-theme="light"] .guide-tips-list,
 html[data-theme="light"] .onboarding-body,
 html[data-theme="light"] .onboarding-choice-body,
+html[data-theme="light"] .onboarding-role-note,
+html[data-theme="light"] .settings-replay-guide-desc,
 html[data-theme="light"] .client-downloads-subtitle,
 html[data-theme="light"] .client-downloads-section-desc,
 html[data-theme="light"] .client-downloads-os-sub,
@@ -7092,6 +7094,41 @@ html[data-theme="light"] .daemon-guide-pending-hint {
 
 html[data-theme="light"] .onboarding-overlay {
   background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .onboarding-role-card {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .onboarding-role-card:hover,
+html[data-theme="light"] .onboarding-role-card:focus-visible {
+  background: #eff6ff;
+  border-color: #3b82f6;
+}
+
+html[data-theme="light"] .onboarding-role-card-icon {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .onboarding-role-card-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .onboarding-role-card-desc {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .onboarding-role-card-badge {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .onboarding-role-card-cta {
+  color: #1d4ed8;
 }
 
 html[data-theme="light"] .feature-announcement {

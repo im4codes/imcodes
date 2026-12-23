@@ -11,11 +11,32 @@ import {
   type AskQuestionSessionVisibilityState,
 } from '../src/ask-question-visibility.js';
 
+const showToolCallsPref = vi.hoisted(() => ({
+  value: true as boolean | null,
+}));
+
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) =>
       typeof opts?.defaultValue === 'string' ? opts.defaultValue : key,
     i18n: { language: 'en' },
+  }),
+}));
+
+// Opt timeline suites that assert ordinary tool-row markup alongside ask_question
+// cards into show_tool_calls=true explicitly now that unset defaults OFF.
+vi.mock('../src/hooks/usePref.js', () => ({
+  parseBooleanish: (raw: unknown) => (raw === true || raw === 'true' ? true : raw === false || raw === 'false' ? false : null),
+  usePref: () => ({
+    value: showToolCallsPref.value,
+    rawValue: showToolCallsPref.value,
+    loaded: true,
+    loading: false,
+    stale: false,
+    error: null,
+    save: async () => undefined,
+    set: () => undefined,
+    reload: async () => showToolCallsPref.value,
   }),
 }));
 
@@ -31,6 +52,7 @@ import {
 } from '../src/ask-question-dismiss.js';
 
 afterEach(() => {
+  showToolCallsPref.value = true;
   cleanup();
 });
 
@@ -372,6 +394,7 @@ describe('ask.question timeline card in ChatView', () => {
   });
 
   it('normalizes canonical ask.question with string[] options and is_multi_select and renders raw ask_question tool.call as interactive card even in Simple view', () => {
+    showToolCallsPref.value = false;
     localStorage.setItem('imcodes_chat_show_tool_calls', 'false');
     const onAskAnswer = vi.fn(() => true);
     const events: TimelineEvent[] = [
@@ -521,6 +544,7 @@ describe('ask.question timeline card in ChatView', () => {
   });
 
   it('renders raw "Run ask_question" and inline-JSON tool.call as AskQuestionTimelineCard outside tool groups, while keeping "Run echo ask_question" in tool rows', () => {
+    showToolCallsPref.value = false;
     localStorage.setItem('imcodes_chat_show_tool_calls', 'false');
     const onAskAnswer = vi.fn(() => true);
     const events: TimelineEvent[] = [

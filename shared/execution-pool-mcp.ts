@@ -37,6 +37,7 @@ export const EXECUTION_POOL_MCP_TOOLS = {
 } as const;
 export const EXECUTION_POOL_DAEMON_INTERNAL_TOOLS = {
   SET_SCOPED: 'execution_pool_set_scoped',
+  SET_SCOPED_WITH_MODE: 'execution_pool_set_scoped_with_mode',
   SWITCH_MODELS_SCOPED: 'execution_pool_switch_models_scoped',
 } as const;
 export const EXECUTION_POOL_SWITCH_MODELS_MSG = {
@@ -60,6 +61,7 @@ export const EXECUTION_POOL_DAEMON_RPC_TOOL_NAMES = [
   EXECUTION_POOL_MCP_TOOLS.SET,
   EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS,
   EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED,
+  EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED_WITH_MODE,
   EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SWITCH_MODELS_SCOPED,
 ] as const;
 export type ExecutionPoolDaemonRpcToolName = typeof EXECUTION_POOL_DAEMON_RPC_TOOL_NAMES[number];
@@ -75,6 +77,7 @@ export const EXECUTION_POOL_MCP_LIMITS = Object.freeze({
   MAX_BATCH_SWITCH_RULES: 50,
   MAX_BATCH_SWITCH_SESSIONS: 100,
 });
+export const NON_DEVELOPER_MODE_CONFIRMED_FIELD = 'nonDeveloperModeConfirmed' as const;
 export const EXECUTION_POOL_SWITCH_POOL_TARGETS = ['primary', 'economy', 'all'] as const;
 export type ExecutionPoolSwitchPoolTarget = typeof EXECUTION_POOL_SWITCH_POOL_TARGETS[number];
 export const EXECUTION_POOL_SWITCH_ROLE_FILTERS = ['executor', 'auditor', 'both', 'any'] as const;
@@ -117,6 +120,7 @@ export interface ExecutionPoolMcpPatch {
   learnedModelTiers?: ExecutionPoolMcpLearnedModelTier[];
   autoPairingEnabled?: boolean;
   auditByDefault?: boolean;
+  nonDeveloperMode?: boolean;
   concurrencyCap?: number;
   scope?: SupervisorDefaultsWritableScope;
 }
@@ -262,7 +266,7 @@ export function validateExecutionPoolMcpPatch(input: unknown): ExecutionPoolMcpP
     if (value.pool !== 'primary' && value.pool !== 'economy') return { error: 'pool must be primary or economy' };
     patch.pool = value.pool;
   }
-  for (const key of ['autoPairingEnabled', 'auditByDefault'] as const) {
+  for (const key of ['autoPairingEnabled', 'auditByDefault', 'nonDeveloperMode'] as const) {
     if (value[key] !== undefined) {
       if (typeof value[key] !== 'boolean') return { error: `${key} must be boolean` };
       patch[key] = value[key];

@@ -195,10 +195,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+      - name: Cache Zig ARMv7 musl toolchain
+        if: matrix.target == 'linux-armv7'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/imcodes-zig-arm-musl
+          key: zig-arm-musl-0.13.0-d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
       - name: Setup Zig ARMv7 musl toolchain
         if: matrix.target == 'linux-armv7'
         shell: bash
-        run: ./scripts/ci-setup-zig-arm-musl.sh
+        run: ZIG_CACHE_DIR="$HOME/.cache/imcodes-zig-arm-musl" ./scripts/ci-setup-zig-arm-musl.sh
       - name: Resolve build version
         id: ver
         shell: bash
