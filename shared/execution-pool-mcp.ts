@@ -117,6 +117,7 @@ export interface ExecutionPoolMcpPatch {
   learnedModelTiers?: ExecutionPoolMcpLearnedModelTier[];
   autoPairingEnabled?: boolean;
   auditByDefault?: boolean;
+  nonDeveloperMode?: boolean;
   concurrencyCap?: number;
   scope?: SupervisorDefaultsWritableScope;
 }
@@ -262,7 +263,7 @@ export function validateExecutionPoolMcpPatch(input: unknown): ExecutionPoolMcpP
     if (value.pool !== 'primary' && value.pool !== 'economy') return { error: 'pool must be primary or economy' };
     patch.pool = value.pool;
   }
-  for (const key of ['autoPairingEnabled', 'auditByDefault'] as const) {
+  for (const key of ['autoPairingEnabled', 'auditByDefault', 'nonDeveloperMode'] as const) {
     if (value[key] !== undefined) {
       if (typeof value[key] !== 'boolean') return { error: `${key} must be boolean` };
       patch[key] = value[key];

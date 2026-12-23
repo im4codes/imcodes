@@ -91,12 +91,24 @@ export interface ExecutionPoolMcpToolDeps {
   setDefaults?: (
     caller: McpRuntimeCaller,
     mutate: SupervisorDefaultsMutation,
-    options?: { scope?: SupervisorDefaultsWritableScope; auditSource?: SupervisionDefaultsAuditSource; skipPutIfUnchanged?: boolean },
+    options?: {
+      scope?: SupervisorDefaultsWritableScope;
+      auditSource?: SupervisionDefaultsAuditSource;
+      nonDeveloperMode?: boolean;
+      omitDefaultsWhenUnchanged?: boolean;
+      skipPutIfUnchanged?: boolean;
+    },
   ) => Promise<SupervisorDefaultConfig | null> | SupervisorDefaultConfig | null;
   setDefaultsWithResult?: (
     caller: McpRuntimeCaller,
     mutate: SupervisorDefaultsMutation,
-    options?: { scope?: SupervisorDefaultsWritableScope; auditSource?: SupervisionDefaultsAuditSource; skipPutIfUnchanged?: boolean },
+    options?: {
+      scope?: SupervisorDefaultsWritableScope;
+      auditSource?: SupervisionDefaultsAuditSource;
+      nonDeveloperMode?: boolean;
+      omitDefaultsWhenUnchanged?: boolean;
+      skipPutIfUnchanged?: boolean;
+    },
   ) => Promise<SupervisorDefaultsUpdateResult | null> | SupervisorDefaultsUpdateResult | null;
   isProjectBrain?: (caller: McpRuntimeCaller) => boolean;
   probeSdks?: (caller: McpRuntimeCaller) => Promise<ExecutionPoolSdkProbeResult> | ExecutionPoolSdkProbeResult;
@@ -159,6 +171,7 @@ const schemas = {
     })).max(EXECUTION_POOL_MCP_LIMITS.MAX_LEARNED_MODEL_TIERS).optional(),
     autoPairingEnabled: z.boolean().optional(),
     auditByDefault: z.boolean().optional(),
+    nonDeveloperMode: z.boolean().optional(),
     concurrencyCap: z.number().int().min(1).max(EXECUTION_POOL_MCP_LIMITS.MAX_CONCURRENCY).optional(),
     scope: z.enum(SUPERVISION_WRITABLE_SCOPES).optional(),
   }),
@@ -355,12 +368,16 @@ export function createSupervisorDefaultsExecutionPoolDeps(
       ...defaultsOptions,
       ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
       ...(patchOpts?.auditSource ? { auditSource: patchOpts.auditSource } : {}),
+      ...(patchOpts?.nonDeveloperMode !== undefined ? { nonDeveloperMode: patchOpts.nonDeveloperMode } : {}),
+      ...(patchOpts?.omitDefaultsWhenUnchanged ? { omitDefaultsWhenUnchanged: true } : {}),
       ...(patchOpts?.skipPutIfUnchanged ? { skipPutIfUnchanged: true } : {}),
     }),
     setDefaultsWithResult: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCacheWithResult(mutate, {
       ...defaultsOptions,
       ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
       ...(patchOpts?.auditSource ? { auditSource: patchOpts.auditSource } : {}),
+      ...(patchOpts?.nonDeveloperMode !== undefined ? { nonDeveloperMode: patchOpts.nonDeveloperMode } : {}),
+      ...(patchOpts?.omitDefaultsWhenUnchanged ? { omitDefaultsWhenUnchanged: true } : {}),
       ...(patchOpts?.skipPutIfUnchanged ? { skipPutIfUnchanged: true } : {}),
     }),
   };
@@ -561,6 +578,12 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     }
     const parsed = validateExecutionPoolMcpPatch(input);
     if ('error' in parsed) return error(parsed.error);
+    if (parsed.nonDeveloperMode !== undefined) {
+      const turnAccess = await resolveTurnAccess();
+      if (turnAccess.kind !== 'owner') {
+        return error('nonDeveloperMode can only be changed by the owner session', MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
+      }
+    }
     return invokeScopedDaemonWrite(EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED, input, parsed.scope, localFallback);
   };
 
@@ -635,12 +658,18 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     const parsed = validateExecutionPoolMcpPatch(input);
     if ('error' in parsed) return error(parsed.error);
 
+    if (parsed.nonDeveloperMode !== undefined && turnAccess.kind !== 'owner') {
+      return error('nonDeveloperMode can only be changed by the owner session', MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
+    }
+
     const hasPoolOrPolicyChange = parsed.entries !== undefined
       || parsed.primaryEntries !== undefined
       || parsed.economyEntries !== undefined
       || parsed.autoPairingEnabled !== undefined
       || parsed.auditByDefault !== undefined
       || parsed.concurrencyCap !== undefined;
+    const hasNonDeveloperModeChange = parsed.nonDeveloperMode !== undefined;
+    const shouldPersist = hasPoolOrPolicyChange || hasNonDeveloperModeChange;
 
     const preMeta = deps.getDefaultsMeta?.(caller) ?? null;
     const participantDowngradedFromAccount = turnAccess.kind === 'participant'
@@ -652,18 +681,23 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     let targetDefaults: SupervisorDefaultConfig | null;
     let resultMeta: SupervisorDefaultsMetadata | null = null;
     let writeResult: SupervisorDefaultsUpdateResult | null = null;
-    if (hasPoolOrPolicyChange) {
+    if (shouldPersist) {
       const auditSource = sanitizeSupervisionDefaultsAuditSource({
         toolName: SUPERVISION_AUDIT_SOURCE_TOOL_NAMES.EXECUTION_POOL_SET,
         ...(caller.sessionName ? { sourceSessionName: caller.sessionName } : {}),
         ...(caller.projectName ? { sourceProjectName: caller.projectName } : {}),
       });
       const writeOpts = {
-        scope: targetScope,
+        ...(hasPoolOrPolicyChange ? { scope: targetScope } : {}),
+        ...(hasNonDeveloperModeChange ? { nonDeveloperMode: parsed.nonDeveloperMode } : {}),
+        ...(hasNonDeveloperModeChange && !hasPoolOrPolicyChange ? { omitDefaultsWhenUnchanged: true } : {}),
         ...(auditSource ? { auditSource } : {}),
       };
+      const mutate: SupervisorDefaultsMutation = hasPoolOrPolicyChange
+        ? (current) => applyPatch(current, parsed)
+        : (current) => current;
       if (deps.setDefaultsWithResult) {
-        writeResult = await deps.setDefaultsWithResult(caller, (current) => applyPatch(current, parsed), writeOpts);
+        writeResult = await deps.setDefaultsWithResult(caller, mutate, writeOpts);
         targetDefaults = writeResult?.defaults ?? null;
         if (writeResult) {
           resultMeta = {
@@ -675,13 +709,16 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
         }
       } else {
         // The persistence boundary must read + merge inside its shared queue.
-        targetDefaults = await setDefaults(caller, (current) => applyPatch(current, parsed), writeOpts);
+        targetDefaults = await setDefaults(caller, mutate, writeOpts);
         if (!targetScope) {
           resultMeta = deps.getDefaultsMeta?.(caller) ?? null;
         }
       }
       if (!targetDefaults) {
         return error('execution pool persistence could not be confirmed; read the current preferences before retrying', MCP_ERROR_REASONS.INTERNAL_ERROR);
+      }
+      if (hasNonDeveloperModeChange && writeResult !== null && typeof writeResult.nonDeveloperMode !== 'boolean') {
+        return error('server did not confirm nonDeveloperMode update; upgrade the server first', MCP_ERROR_REASONS.FEATURE_DISABLED);
       }
     } else {
       targetDefaults = await getDefaults(caller);
@@ -696,7 +733,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     ]);
     const savedScope = writeResult?.savedScope
       ?? resultMeta?.savedScope
-      ?? (hasPoolOrPolicyChange ? targetScope : resultMeta?.scope);
+      ?? (hasPoolOrPolicyChange ? targetScope : (hasNonDeveloperModeChange ? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT : resultMeta?.scope));
     const effectiveScope = resultMeta?.scope ?? savedScope;
     const effectiveDeviceOverrideEnabled = resultMeta?.deviceOverrideEnabled
       ?? (hasPoolOrPolicyChange && savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
@@ -726,16 +763,29 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       notice = writeResult?.notice ?? formatAccountDefaultsDowngradeNotice(accountUpdateFailureReason);
     } else if (hasPoolOrPolicyChange) {
       if (turnAccess.kind === 'participant' || savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
-        notice = 'Updated device-local override (scope="device") for this machine only; account-wide defaults were not modified.';
+        notice = hasNonDeveloperModeChange
+          ? 'Updated device-local execution pool override (scope="device") and account UI mode (nonDeveloperMode); account-wide execution pool defaults were not modified.'
+          : 'Updated device-local override (scope="device") for this machine only; account-wide defaults were not modified.';
       } else if (savedScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && effectiveDeviceOverrideEnabled === true) {
         notice = 'Updated account-wide defaults (scope="account"); this machine retains its active device-local override.';
       }
+    } else if (hasNonDeveloperModeChange) {
+      notice = 'Updated account UI mode (nonDeveloperMode); execution pool defaults were not modified.';
     }
+    const confirmedNonDeveloperMode = typeof writeResult?.nonDeveloperMode === 'boolean'
+      ? writeResult.nonDeveloperMode
+      : undefined;
     return poolOutput(
       targetDefaults,
       probe,
       loadedKnowledge,
       {
+        ...(confirmedNonDeveloperMode !== undefined
+          ? {
+              nonDeveloperMode: confirmedNonDeveloperMode,
+              userUiMode: resolveUserUiMode(confirmedNonDeveloperMode),
+            }
+          : {}),
         ...(latestKnowledge !== undefined ? { learnedModelsUpdated: learnedTiers.length } : {}),
         ...(savedScope ? { scope: savedScope, savedScope } : {}),
         ...(effectiveScope ? { effectiveScope } : {}),
@@ -983,7 +1033,7 @@ export function registerExecutionPoolMcpTools(server: McpServer, caller: McpRunt
   const handlers = createExecutionPoolMcpToolHandlers(caller, deps);
   const descriptions = {
     [EXECUTION_POOL_MCP_TOOLS.GET]: 'Read execution pool, policy, SDKs, unknown models, and presets.',
-    [EXECUTION_POOL_MCP_TOOLS.SET]: 'Update execution pool, policy, scope, or learnedModelTiers.',
+    [EXECUTION_POOL_MCP_TOOLS.SET]: 'Update execution pool, policy, scope, learnedModelTiers, or nonDeveloperMode.',
     [EXECUTION_POOL_MCP_TOOLS.SWITCH_MODELS]: 'Batch-switch execution pool entry models and optionally switch matching live sub-sessions.',
   };
   const registered = new Map<string, RegisteredTool>();

@@ -12,6 +12,10 @@ import {
   supervisorServerOverridePrefKey,
 } from '../../shared/supervision-config.js';
 import { buildSupervisionExecutionCapabilityId } from '../../shared/supervision-execution-pool.js';
+import {
+  NON_DEVELOPER_MODE_PREF_KEY,
+  NON_DEVELOPER_MODE_PREF_VALUES,
+} from '../../shared/non-developer-mode.js';
 import { __resetSupervisionDefaultsSyncForTests } from '../src/util/supervision-defaults-sync.js';
 
 const mockResolveSharedMachineAuthority = vi.fn();
@@ -682,5 +686,151 @@ describe('daemon supervision defaults participant device-override routes', () =>
       enabled: true,
       defaults: { model: 'gpt-6-sol' },
     });
+  });
+
+  it('persists and broadcasts nonDeveloperMode on PUT daemon route for owner, rejects non-boolean and shared/participant callers', async () => {
+    mockIsSharedOrContributedServer.mockResolvedValue(false);
+    mockResolveSharedMachineAuthority.mockResolvedValue({ kind: 'owner', actorUserId: 'owner-1' });
+    const initialAccount = makeConfig('gpt-6-luna', 'both');
+    const overrideConfig = makeConfig('gpt-6-sol', 'both');
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(initialAccount));
+    prefsStore.set(`owner-1:${supervisorServerOverridePrefKey('srv-other')}`, JSON.stringify({
+      enabled: true,
+      defaults: overrideConfig,
+    }));
+    const otherBridgeSend = vi.fn(() => true);
+    mockBridges.set('srv-other', {
+      isFullDaemonConnected: () => true,
+      isDaemonConnected: () => true,
+      sendToDaemon: otherBridgeSend,
+    });
+    const app = await buildTestApp();
+
+    // 1. Standalone nonDeveloperMode=true persists canonical pref, leaves defaults & override untouched, and broadcasts to device-override server
+    const onRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nonDeveloperMode: true }),
+    });
+    expect(onRes.status).toBe(200);
+    expect(await onRes.json()).toMatchObject({
+      ok: true,
+      nonDeveloperMode: true,
+      userUiMode: 'non_developer',
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+    });
+    expect(prefsStore.get(`owner-1:${NON_DEVELOPER_MODE_PREF_KEY}`)).toBe(
+      JSON.stringify(NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER),
+    );
+    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(initialAccount);
+    expect(otherBridgeSend).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(otherBridgeSend.mock.calls[0]?.[0]))).toMatchObject({
+      nonDeveloperMode: true,
+      defaults: { model: 'gpt-6-sol' },
+    });
+
+    // 2. Standalone nonDeveloperMode=false persists 'developer'
+    otherBridgeSend.mockClear();
+    const offRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nonDeveloperMode: false }),
+    });
+    expect(offRes.status).toBe(200);
+    expect(await offRes.json()).toMatchObject({
+      ok: true,
+      nonDeveloperMode: false,
+      userUiMode: 'developer',
+    });
+    expect(prefsStore.get(`owner-1:${NON_DEVELOPER_MODE_PREF_KEY}`)).toBe(
+      JSON.stringify(NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER),
+    );
+    expect(otherBridgeSend).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(otherBridgeSend.mock.calls[0]?.[0]))).toMatchObject({
+      nonDeveloperMode: false,
+    });
+
+    // 3. Combined update persists both account defaults and nonDeveloperMode
+    const combinedRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        defaults: makeConfig('gpt-6-sol', 'both'),
+        scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+        nonDeveloperMode: true,
+      }),
+    });
+    expect(combinedRes.status).toBe(200);
+    expect(await combinedRes.json()).toMatchObject({
+      ok: true,
+      nonDeveloperMode: true,
+      userUiMode: 'non_developer',
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+    });
+    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toMatchObject({
+      model: 'gpt-6-sol',
+    });
+    expect(prefsStore.get(`owner-1:${NON_DEVELOPER_MODE_PREF_KEY}`)).toBe(
+      JSON.stringify(NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER),
+    );
+
+    // 4. Omitting nonDeveloperMode leaves existing pref untouched (backwards compatible)
+    const omitRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaults: makeConfig('gpt-6-luna', 'both'), scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT }),
+    });
+    expect(omitRes.status).toBe(200);
+    expect(prefsStore.get(`owner-1:${NON_DEVELOPER_MODE_PREF_KEY}`)).toBe(
+      JSON.stringify(NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER),
+    );
+
+    // 5. Non-boolean nonDeveloperMode is rejected with 400 and leaves pref untouched
+    for (const bad of ['true', 1, null]) {
+      const badRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+        method: 'PUT',
+        headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nonDeveloperMode: bad }),
+      });
+      expect(badRes.status).toBe(400);
+      expect(await badRes.json()).toEqual({ error: 'invalid_non_developer_mode' });
+    }
+    expect(prefsStore.get(`owner-1:${NON_DEVELOPER_MODE_PREF_KEY}`)).toBe(
+      JSON.stringify(NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER),
+    );
+
+    // 6. Shared host fails closed with 403 and leaves both pref and defaults untouched
+    mockIsSharedOrContributedServer.mockResolvedValue(true);
+    const sharedRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nonDeveloperMode: false, defaults: makeConfig('bad-change', 'both') }),
+    });
+    expect(sharedRes.status).toBe(403);
+    expect(await sharedRes.json()).toMatchObject({
+      error: 'forbidden',
+      reason: SHARED_HOST_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+    });
+    expect(prefsStore.get(`owner-1:${NON_DEVELOPER_MODE_PREF_KEY}`)).toBe(
+      JSON.stringify(NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER),
+    );
+    expect(prefsStore.get(`owner-1:${supervisorServerOverridePrefKey('srv-shared')}`)).toBeUndefined();
+
+    // 7. Shared participant fails closed with 403 and leaves pref untouched
+    mockIsSharedOrContributedServer.mockResolvedValue(false);
+    mockResolveSharedMachineAuthority.mockResolvedValue({ kind: 'participant', actorUserId: 'guest-1' });
+    const partRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_guest', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nonDeveloperMode: false }),
+    });
+    expect(partRes.status).toBe(403);
+    expect(await partRes.json()).toMatchObject({
+      error: 'forbidden',
+      reason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+    });
+    expect(prefsStore.get(`owner-1:${NON_DEVELOPER_MODE_PREF_KEY}`)).toBe(
+      JSON.stringify(NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER),
+    );
   });
 });

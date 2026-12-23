@@ -6948,7 +6948,7 @@
     },
     {
       "name": "execution_pool_set",
-      "description": "Update execution pool, policy, scope, or learnedModelTiers.",
+      "description": "Update execution pool, policy, scope, learnedModelTiers, or nonDeveloperMode.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7095,6 +7095,9 @@
             "type": "boolean"
           },
           "auditByDefault": {
+            "type": "boolean"
+          },
+          "nonDeveloperMode": {
             "type": "boolean"
           },
           "concurrencyCap": {
