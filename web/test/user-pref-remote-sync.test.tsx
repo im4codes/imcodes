@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, waitFor } from '@testing-library/preact';
+import { cleanup, render, waitFor } from '@testing-library/preact';
 import {
   NON_DEVELOPER_MODE_PREF_KEY,
   NON_DEVELOPER_MODE_PREF_VALUES,
@@ -13,6 +13,7 @@ import {
   applyRemoteUserPrefChanged,
   configureExpectedUserId,
   onUserPrefChanged,
+  saveUserPref,
 } from '../src/api.js';
 import { useNonDeveloperMode } from '../src/hooks/useNonDeveloperMode.js';
 import { __resetPrefCacheForTests } from '../src/hooks/usePref.js';
@@ -34,6 +35,7 @@ describe('user_pref.changed live WebSocket sync & account isolation', () => {
   });
 
   afterEach(() => {
+    cleanup();
     __resetPrefCacheForTests();
     __resetRemotePrefRevisionsForTests();
     configureExpectedUserId(null);
@@ -110,6 +112,67 @@ describe('user_pref.changed live WebSocket sync & account isolation', () => {
         revision: 99,
       })).toBe(false);
       expect(getByTestId('mode').textContent).toBe('non_developer');
+    } finally {
+      unsub();
+    }
+  });
+
+  it('prevents a delayed older saveUserPref HTTP response from rolling back a newer WS push', async () => {
+    let resolvePut!: (res: Response) => void;
+    vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => {
+      if ((init?.method ?? 'GET') === 'PUT') {
+        return new Promise<Response>((resolve) => { resolvePut = resolve; });
+      }
+      return Promise.resolve(new Response(JSON.stringify({
+        value: NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    }));
+
+    const events: Array<{ key: string; value: unknown; source: string }> = [];
+    const unsub = onUserPrefChanged((key, value, meta) => {
+      events.push({ key, value, source: meta.source });
+    });
+    try {
+      const { getByTestId } = render(<ModeProbe />);
+      await waitFor(() => expect(getByTestId('mode').getAttribute('data-loaded')).toBe('true'));
+      expect(getByTestId('mode').textContent).toBe('developer');
+
+      // Start an earlier Web save (will resolve with revision 11, 'developer')
+      const pendingSave = saveUserPref(NON_DEVELOPER_MODE_PREF_KEY, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
+      await waitFor(() => expect(typeof resolvePut).toBe('function'));
+
+      // Meanwhile, a newer MCP write arrives via WS push (revision 12, 'non_developer')
+      expect(applyRemoteUserPrefChanged(NON_DEVELOPER_MODE_PREF_KEY, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER, {
+        accountUserId: 'user-a',
+        revision: 12,
+      })).toBe(true);
+      await waitFor(() => expect(getByTestId('mode').textContent).toBe('non_developer'));
+      const countAfterPush = events.length;
+
+      // Older HTTP save resolves with revision 11 — MUST NOT emit stale 'developer' or roll back UI!
+      resolvePut(new Response(JSON.stringify({ ok: true, revision: 11 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+      await pendingSave;
+      expect(events).toHaveLength(countAfterPush);
+      expect(getByTestId('mode').textContent).toBe('non_developer');
+
+      // A newer HTTP save (revision 13) without revision conflict still emits and updates normally.
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: true, revision: 13 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })));
+      await saveUserPref(NON_DEVELOPER_MODE_PREF_KEY, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
+      await waitFor(() => expect(getByTestId('mode').textContent).toBe('developer'));
+
+      // Older server omitting revision retains compatibility and still emits.
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })));
+      await saveUserPref(NON_DEVELOPER_MODE_PREF_KEY, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+      await waitFor(() => expect(getByTestId('mode').textContent).toBe('non_developer'));
     } finally {
       unsub();
     }

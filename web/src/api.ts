@@ -4119,17 +4119,24 @@ function acceptRemotePrefRevision(accountUserId: string | null, key: string, rev
 function emitUserPrefChanged(
   key: string,
   value: unknown,
-  options: { source?: UserPrefChangedMeta['source']; accountUserId?: string | null; revision?: number } = {},
+  options: {
+    source?: UserPrefChangedMeta['source'];
+    accountUserId?: string | null;
+    revision?: number;
+    dispatchLocal?: boolean;
+  } = {},
 ): void {
   const source = options.source ?? 'local';
   const accountUserId = options.accountUserId !== undefined
     ? normalizePrefAccountId(options.accountUserId)
     : _expectedUserId;
-  try {
-    window.dispatchEvent(new CustomEvent(USER_PREF_CHANGED_EVENT, {
-      detail: { key, value, source },
-    }));
-  } catch { /* window may be unavailable */ }
+  if (options.dispatchLocal !== false) {
+    try {
+      window.dispatchEvent(new CustomEvent(USER_PREF_CHANGED_EVENT, {
+        detail: { key, value, source },
+      }));
+    } catch { /* window may be unavailable */ }
+  }
   try {
     userPrefChannel?.postMessage({
       key,
@@ -4200,13 +4207,23 @@ export function onUserPrefChanged(cb: (key: string, value: unknown, meta: UserPr
 }
 
 export async function saveUserPref(key: string, value: unknown, options: { signal?: AbortSignal } = {}): Promise<void> {
-  await apiFetch(`/api/preferences/${key}`, {
+  const startAccount = normalizePrefAccountId(_expectedUserId);
+  const res = await apiFetch<{ revision?: unknown } | undefined>(`/api/preferences/${key}`, {
     signal: options.signal,
-    headers: _expectedUserId ? { [EXPECTED_USER_ID_HEADER]: _expectedUserId } : undefined,
+    headers: startAccount ? { [EXPECTED_USER_ID_HEADER]: startAccount } : undefined,
     method: 'PUT',
     body: JSON.stringify({ value }),
   });
-  emitUserPrefChanged(key, value);
+  const revision = typeof res?.revision === 'number' && Number.isFinite(res.revision)
+    ? res.revision
+    : undefined;
+  if (!acceptRemotePrefRevision(startAccount, key, revision)) return;
+  emitUserPrefChanged(key, value, {
+    source: 'local',
+    accountUserId: startAccount,
+    revision,
+    dispatchLocal: normalizePrefAccountId(_expectedUserId) === startAccount,
+  });
 }
 
 export async function fetchVoiceHotwords(
