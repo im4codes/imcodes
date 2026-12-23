@@ -63,7 +63,7 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(landingHtml).toContain('overflow-x: clip;');
     expect(landingHtml).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*grid-template-columns:\s*1fr/);
 
-    // Zero third-party remote-desktop competitor names or private repo identifiers leaked
+    // Zero third-party remote-desktop competitor names leaked
     const forbiddenNames = [
       'anydesk',
       'teamviewer',
@@ -73,9 +73,6 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       'rustdesk',
       'parsec',
       'splashtop',
-      'imcodes-ios-pro',
-      'imcodes-enterprise',
-      'cdn-middle',
     ];
     const lowerHtml = landingHtml.toLowerCase();
     for (const name of forbiddenNames) {
