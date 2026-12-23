@@ -2492,6 +2492,7 @@ export async function startRemoteVoiceSession(
   let opusEncoder: RemoteVoiceOpusEncoder | null = null;
   let opusEncoderSettled = !wantsOpus;
   let opusStartSent = false;
+  let opusLookaheadFlushed = false;
   const opusPendingPackets: string[] = [];
   const releaseOpusEncoder = () => {
     const enc = opusEncoder;
@@ -2838,11 +2839,12 @@ export async function startRemoteVoiceSession(
             if (!checkWsSendBackpressure(Date.now())) return;
           }
         }
-        if (forceRemainder) {
+        if (forceRemainder && !opusLookaheadFlushed) {
           const tail = pcmQueue.length > 0 ? Int16Array.from(pcmQueue.splice(0, pcmQueue.length)) : new Int16Array(0);
           const flushedPackets = typeof opusEncoder.flushWithLookahead === 'function'
             ? opusEncoder.flushWithLookahead(tail)
             : (tail.length > 0 ? [opusEncoder.encodePaddedTail(tail)] : []);
+          opusLookaheadFlushed = true;
           for (let i = 0; i < flushedPackets.length; i += 1) {
             const pkt = flushedPackets[i]!;
             if (pkt.byteLength > 0) {
@@ -3691,7 +3693,9 @@ export async function startRemoteVoiceSession(
         }
         readyReceived = true;
         clearProviderOfflineCooldown(opts.targetDeviceId);
-        flushPcmChunks(negotiatedCodec === REMOTE_VOICE_AUDIO_CODEC_OPUS ? stoppedByCaller : true);
+        // For Opus, stop() exclusively owns final tail/lookahead flushing so stop-before-ready
+        // never emits duplicate lookahead packets.
+        flushPcmChunks(negotiatedCodec === REMOTE_VOICE_AUDIO_CODEC_OPUS ? false : true);
         if (terminated || cancelled) return;
         settleReady({ ok: true });
         startPostReadyLiveness();

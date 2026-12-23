@@ -320,6 +320,45 @@ describe('web/src/remote-voice Opus codec, client, and PC App provider', () => {
       expect(startNoOpus.supportedCodecs).toEqual(['pcm16']);
       wsNoOpus.emitMessage({ type: 'voice.session.error', sessionId: startNoOpus.sessionId, code: 'provider_offline' });
       await noOpusP;
+
+      // 4. Stop BEFORE voice.session.ready emits lookahead flush EXACTLY ONCE for both short-tail and frame-aligned inputs
+      for (const sampleCount of [1_737, 1_600]) {
+        FakeSocket.instances.length = 0;
+        let earlyHandle: ActiveRemoteVoiceSessionHandle | null = null;
+        const earlyP = startRemoteVoiceSession({
+          targetDeviceId: `dev-early-stop-${sampleCount}`,
+          onResult: () => {},
+          onSessionCreated: (h) => { earlyHandle = h; },
+          fetchTicket: async () => ({ ticket: `t-early-${sampleCount}` }),
+          getWsBaseUrl: () => 'https://relay.example',
+          createSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
+        });
+        await flush();
+        // Capture samples BEFORE ready arrives, then release (stop(false)) BEFORE ready!
+        const earlySamples = new Float32Array(sampleCount);
+        for (let i = 0; i < earlySamples.length; i += 1) {
+          earlySamples[i] = Math.sin((2 * Math.PI * 260 * i) / 16_000) * 0.4;
+        }
+        fakeCtx!.emitSamples(earlySamples);
+        const earlyStopP = earlyHandle!.stop(false);
+
+        const wsEarly = FakeSocket.instances[0]!;
+        wsEarly.emitOpen();
+        const startEarly = JSON.parse(wsEarly.sent[0]!) as Record<string, unknown>;
+        expect(startEarly.supportedCodecs).toEqual(['opus', 'pcm16']);
+        wsEarly.emitMessage({ type: 'voice.session.ready', sessionId: startEarly.sessionId, codec: 'opus' });
+        await expect(earlyP).resolves.toMatchObject({ ok: true });
+        await flush();
+        wsEarly.emitMessage({ type: 'voice.session.end', sessionId: startEarly.sessionId });
+        await earlyStopP;
+
+        const earlyAudioFrames = wsEarly.sent
+          .map((s) => JSON.parse(s) as { type: string; codec?: string; opusPacketsBase64?: string[] })
+          .filter((f) => f.type === 'voice.session.audio');
+        const totalPackets = earlyAudioFrames.reduce((sum, f) => sum + (f.opusPacketsBase64?.length ?? 0), 0);
+        // 5 full frames + EXACTLY 1 tail+lookahead packet (137+104=241<=320, 0+104=104<=320) -> 6 packets, NEVER 7!
+        expect(totalPackets).toBe(6);
+      }
     } finally {
       Object.defineProperty(globalThis, 'AudioContext', { configurable: true, value: origAC });
       Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
