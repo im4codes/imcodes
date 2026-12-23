@@ -7814,7 +7814,33 @@ describe('WsBridge', () => {
             discussion_id: 'disc-1',
             mode_key: 'audit',
             status: 'running',
-            progress_snapshot: { current_round: 1 },
+            current_round: 1,
+            rawPrompt: 'SECRET_PROMPT',
+            rawScriptOutput: 'SECRET_SCRIPT_OUTPUT',
+            progress_snapshot: { current_round: 1, rawPrompt: 'SECRET_SNAP_PROMPT', completedNodeIds: ['r1'] },
+            sharedActor: {
+              actorUserId: 'user-r',
+              actorDisplayName: 'R',
+              actionId: 'act-r',
+              origin: 'shared-tab',
+              effectiveActorRole: 'participant',
+              authorizedAt: 1_500,
+              snapshot: {
+                target: { kind: 'main', serverId: 'srv-r', sessionName: 'deck_proj_brain' },
+                effectiveRole: 'participant',
+                historyCutoffAt: 1_000,
+                nextCoverageRecheckAt: null,
+                coveringShareIds: ['share-r'],
+                primaryShareId: 'share-r',
+                authorizedAt: 1_500,
+              },
+            },
+            shareScope: {
+              target: { kind: 'main', serverId: 'srv-r', sessionName: 'deck_proj_brain' },
+              historyCutoffAt: 1_000,
+              primaryShareId: 'share-r',
+              coveringShareIds: ['share-r'],
+            },
           },
         }));
         // Version-skew: legacy p2p_workflow.* frames from older peers are dropped cleanly.
@@ -7827,12 +7853,27 @@ describe('WsBridge', () => {
           id: string;
           discussion_id: string;
           mode_key: string;
+          scope_kind?: string;
+          scope_server_id?: string;
+          scope_session_name?: string;
+          visible_after_ms?: number;
+          created_by_user_id?: string;
           progress_snapshot: string;
         };
         expect(persistedArg.id).toBe('run-parity');
         expect(persistedArg.discussion_id).toBe('disc-1');
         expect(persistedArg.mode_key).toBe('audit');
-        expect(JSON.parse(persistedArg.progress_snapshot)).toEqual({ current_round: 1 });
+        expect(persistedArg.scope_kind).toBe('main');
+        expect(persistedArg.scope_server_id).toBe('srv-r');
+        expect(persistedArg.scope_session_name).toBe('deck_proj_brain');
+        expect(persistedArg.visible_after_ms).toBe(0);
+        expect(persistedArg.created_by_user_id).toBe('user-r');
+        expect(persistedArg.progress_snapshot).not.toContain('SECRET_SNAP_PROMPT');
+        expect(JSON.parse(persistedArg.progress_snapshot)).toMatchObject({
+          projectionVersion: 1,
+          runId: 'run-parity',
+          completedNodeIds: ['r1'],
+        });
 
         const broadcasts = browserWs.sentStrings
           .map((raw) => JSON.parse(raw))
@@ -7840,6 +7881,9 @@ describe('WsBridge', () => {
         expect(broadcasts).toHaveLength(1);
         expect(broadcasts[0].run.id).toBe('run-parity');
         expect(broadcasts[0].run.mode_key).toBe('audit');
+        expect(broadcasts[0].run.current_round).toBe(1);
+        expect(broadcasts[0].run).not.toHaveProperty('rawPrompt');
+        expect(broadcasts[0].run).not.toHaveProperty('rawScriptOutput');
       } finally {
         upsertSpy.mockRestore();
       }

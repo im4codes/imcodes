@@ -532,7 +532,7 @@ import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js'
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { mapWithConcurrency } from '../util/concurrency.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type DbOrchestrationRun, type SessionQuotaPersistItem } from '../db/queries.js';
+import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
@@ -763,6 +763,7 @@ import {
   type ShareSubSessionRecordLookup,
   type ShareTarget,
 } from './share-policy.js';
+import { projectP2pRunForPersistAndBroadcast } from '../p2p-run-public-projection.js';
 import {
   OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE,
 } from '../../../shared/openspec-auto-deliver.js';
@@ -1656,75 +1657,6 @@ type PendingP2pWorkflowRequest = {
   expectedResponseType: P2pMessageType;
   createdAt: number;
 };
-
-function normalizeP2pRunJsonField(value: unknown): string {
-  if (typeof value === 'string') {
-    try {
-      return JSON.stringify(JSON.parse(value));
-    } catch {
-      return '{}';
-    }
-  }
-  if (value && typeof value === 'object') {
-    try {
-      return JSON.stringify(value);
-    } catch {
-      return '{}';
-    }
-  }
-  return '{}';
-}
-
-function normalizeP2pRunForBridge(
-  raw: unknown,
-  overrides: { serverId: string; status?: string; completedAt?: string | null; updatedAt?: string },
-): { persisted: DbOrchestrationRun; broadcast: Record<string, unknown> } {
-  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
-  const str = (v: unknown, fallback = ''): string => (typeof v === 'string' && v.trim() ? v : fallback);
-  const optStr = (v: unknown): string | null => (typeof v === 'string' ? v : null);
-  const nowIso = new Date().toISOString();
-  const updatedAt = overrides.updatedAt ?? str(source.updated_at ?? source.updatedAt, nowIso);
-  const persisted: DbOrchestrationRun = {
-    id: str(source.id ?? source.runId, 'unknown'),
-    discussion_id: str(source.discussion_id, ''),
-    server_id: overrides.serverId,
-    main_session: str(source.main_session, ''),
-    initiator_session: str(source.initiator_session, ''),
-    current_target_session: optStr(source.current_target_session),
-    final_return_session: str(source.final_return_session, ''),
-    remaining_targets: normalizeP2pRunJsonField(source.remaining_targets),
-    mode_key: str(source.mode_key, 'discuss'),
-    status: overrides.status ?? str(source.status, 'running'),
-    request_message_id: optStr(source.request_message_id),
-    callback_message_id: optStr(source.callback_message_id),
-    context_ref: normalizeP2pRunJsonField(source.context_ref),
-    timeout_ms: typeof source.timeout_ms === 'number' && Number.isFinite(source.timeout_ms) ? source.timeout_ms : 0,
-    result_summary: optStr(source.result_summary),
-    error: optStr(source.error),
-    progress_snapshot: normalizeP2pRunJsonField(source.progress_snapshot),
-    created_at: str(source.created_at, updatedAt),
-    updated_at: updatedAt,
-    completed_at: overrides.completedAt === undefined ? optStr(source.completed_at) : overrides.completedAt,
-    ...(typeof source.scope_kind === 'string' ? { scope_kind: source.scope_kind as ShareTarget['kind'] } : {}),
-    ...(typeof source.scope_server_id === 'string' ? { scope_server_id: source.scope_server_id } : {}),
-    ...(typeof source.scope_session_name === 'string' || source.scope_session_name === null ? { scope_session_name: source.scope_session_name as string | null } : {}),
-    ...(typeof source.scope_sub_session_id === 'string' || source.scope_sub_session_id === null ? { scope_sub_session_id: source.scope_sub_session_id as string | null } : {}),
-    ...(typeof source.created_by_user_id === 'string' || source.created_by_user_id === null ? { created_by_user_id: source.created_by_user_id as string | null } : {}),
-    ...(source.authorization_snapshot !== undefined ? { authorization_snapshot: source.authorization_snapshot as DbOrchestrationRun['authorization_snapshot'] } : {}),
-    ...(typeof source.primary_share_id === 'string' || source.primary_share_id === null ? { primary_share_id: source.primary_share_id as string | null } : {}),
-    ...(source.covering_share_ids !== undefined ? { covering_share_ids: source.covering_share_ids as DbOrchestrationRun['covering_share_ids'] } : {}),
-    ...(typeof source.visible_after_ms === 'number' || source.visible_after_ms === null ? { visible_after_ms: source.visible_after_ms as number | null } : {}),
-    ...(typeof source.history_cutoff_at_ms === 'number' || source.history_cutoff_at_ms === null ? { history_cutoff_at_ms: source.history_cutoff_at_ms as number | null } : {}),
-    ...(source.share_target_snapshot !== undefined ? { share_target_snapshot: source.share_target_snapshot as DbOrchestrationRun['share_target_snapshot'] } : {}),
-  };
-  const broadcast: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(source)) {
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    broadcast[k] = v;
-  }
-  Object.assign(broadcast, persisted);
-  return { persisted, broadcast };
-}
 
 interface SessionGroupCloneOperationContext {
   userId: string;
@@ -15036,7 +14968,7 @@ export class WsBridge {
 
     // ── P2P orchestration run persistence + broadcast ────────────────────────
     if (type === P2P_MSG.RUN_SAVE) {
-      const { persisted, broadcast } = normalizeP2pRunForBridge(msg.run, { serverId: this.serverId });
+      const { persisted, broadcast } = projectP2pRunForPersistAndBroadcast(msg.run, { serverId: this.serverId });
       if (this.db) void upsertOrchestrationRun(this.db, persisted).catch(() => {});
       this.broadcastToBrowsers(JSON.stringify({
         type: P2P_MSG.RUN_UPDATE,
@@ -15046,7 +14978,7 @@ export class WsBridge {
     }
     if (type === P2P_MSG.RUN_COMPLETE) {
       const completedAt = new Date().toISOString();
-      const { persisted, broadcast } = normalizeP2pRunForBridge(msg.run, {
+      const { persisted, broadcast } = projectP2pRunForPersistAndBroadcast(msg.run, {
         serverId: this.serverId,
         status: 'completed',
         completedAt,
@@ -15061,7 +14993,7 @@ export class WsBridge {
     }
     if (type === P2P_MSG.RUN_ERROR) {
       const updatedAt = new Date().toISOString();
-      const { persisted, broadcast } = normalizeP2pRunForBridge(msg.run, {
+      const { persisted, broadcast } = projectP2pRunForPersistAndBroadcast(msg.run, {
         serverId: this.serverId,
         updatedAt,
       });
@@ -15073,7 +15005,7 @@ export class WsBridge {
       return;
     }
     if (type === P2P_MSG.RUN_UPDATE) {
-      const { broadcast } = normalizeP2pRunForBridge(msg.run, { serverId: this.serverId });
+      const { broadcast } = projectP2pRunForPersistAndBroadcast(msg.run, { serverId: this.serverId });
       this.broadcastToBrowsers(JSON.stringify({ type: P2P_MSG.RUN_UPDATE, run: broadcast }));
       return;
     }

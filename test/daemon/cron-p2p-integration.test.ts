@@ -326,4 +326,39 @@ describe('Cron → P2P integration', () => {
     );
     expect(sendKeysDelayedEnterMock).not.toHaveBeenCalled();
   });
+
+  it('gracefully rejects legacy workflowLaunchEnvelope cron P2P actions without crashing', async () => {
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === 'deck_myapp_brain') return { agentType: 'claude-code', projectDir: tempProjectDir };
+      if (name === 'deck_myapp_w1') return { agentType: 'codex', projectDir: tempProjectDir };
+      return null;
+    });
+    const beforeCount = listP2pRuns().length;
+    const msg = makeMsg({
+      jobId: 'cron-p2p-legacy-env',
+      executionId: 'exec-legacy-1',
+      action: {
+        type: 'p2p',
+        topic: 'legacy workflow cron',
+        mode: 'audit',
+        rounds: 1,
+        participants: ['w1'],
+        workflowLaunchEnvelope: {
+          workflowSchemaVersion: 1,
+          workflowKind: 'advanced',
+        },
+      } as any,
+    });
+
+    await executeCronJob(msg, serverLinkMock as any);
+
+    expect(listP2pRuns().length).toBe(beforeCount);
+    expect(serverLinkMock.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: CRON_MSG.COMMAND_RESULT,
+      jobId: 'cron-p2p-legacy-env',
+      executionId: 'exec-legacy-1',
+      status: 'error',
+      detail: expect.stringContaining('legacy workflowLaunchEnvelope'),
+    }));
+  });
 });
