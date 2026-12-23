@@ -3126,9 +3126,9 @@ afterEach(() => {
     fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
     expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
 
-    // Outer close (outside mousedown) bypasses launcher's own onClose
+    // Outer close (outside mousedown) bypasses launcher's own onClose.
+    // Settle HTTP immediately after DOM commit without flushing passive effects first.
     fireEvent.mouseDown(document.body);
-    await flushAsync();
     expect(screen.queryByTestId('openspec-auto-launcher')).toBeNull();
 
     resolveHttp();

@@ -4963,7 +4963,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     openSpecAutoDispatchPendingRef.current = false;
     setOpenSpecAutoDispatching(false);
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     cancelOpenSpecAutoDispatch();
     return () => {
       cancelOpenSpecAutoDispatch();
@@ -7337,6 +7337,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         && !openSpecSubmenuRef.current?.contains(target)
       ) {
         setOpenSpecOpen(false);
+        cancelOpenSpecAutoDispatch();
         setOpenSpecAuditMenu(null);
         setOpenSpecProposeMenuOpen(false);
         setOpenSpecExecuteMenu(null);
