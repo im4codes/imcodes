@@ -1,5 +1,5 @@
 import { serve } from '@hono/node-server';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import {
   REMOTE_VOICE_ENV_ASR_DEVICE_ID,
@@ -45,6 +45,18 @@ import {
   markHttpAsrServiceOggUnsupported,
   normalizeAsrLanguage,
 } from '../src/services/remote-voice-asr.js';
+import { encodePcm16MonoToOggOpus } from '../src/services/remote-voice-opus.js';
+
+async function waitForCondition(cond: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+beforeAll(async () => {
+  await encodePcm16MonoToOggOpus(Buffer.alloc(640), REMOTE_VOICE_SAMPLE_RATE);
+});
 import {
   RemoteVoiceHub,
   remoteVoiceHub,
@@ -1291,7 +1303,11 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       proto.handleRawMessage(wsB, 'u2', JSON.stringify({ type: 'voice.session.stop', sessionId: 'http-b' })),
     ]);
 
-    await new Promise((r) => setTimeout(r, 150));
+    await waitForCondition(() =>
+      fetchCalls.length >= 2
+      && sentA.some((f) => f.type === 'voice.session.end')
+      && sentB.some((f) => f.type === 'voice.session.end'),
+    );
     expect(fetchCalls).toHaveLength(2);
     expect(fetchCalls[0]!.url).toBe('https://secret-asr.internal/v1/audio/transcriptions');
     expect(fetchCalls[0]!.headers.Authorization).toBe('Bearer sk-asr-secret-token');
@@ -1454,7 +1470,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     await proto.handleRawMessage(httpWsA, 'u-http-1', JSON.stringify({ type: 'voice.session.start', sessionId: 'http-loop-1', targetDeviceId: 'asr_loop', sampleRate: 16_000 }));
     await proto.handleRawMessage(httpWsA, 'u-http-1', JSON.stringify({ type: 'voice.session.audio', sessionId: 'http-loop-1', pcmBase64: pcm }));
     await proto.handleRawMessage(httpWsA, 'u-http-1', JSON.stringify({ type: 'voice.session.stop', sessionId: 'http-loop-1' }));
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForCondition(() => httpSentA.some((f) => f.type === 'voice.session.end'));
     expect(httpSentA).toContainEqual({ type: 'voice.session.result', sessionId: 'http-loop-1', text: '明天开会，', isFinal: true });
 
     upstreamText = '想，他'.repeat(60);
@@ -1464,7 +1480,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     await proto.handleRawMessage(httpWsB, 'u-http-2', JSON.stringify({ type: 'voice.session.start', sessionId: 'http-loop-2', targetDeviceId: 'asr_loop', sampleRate: 16_000 }));
     await proto.handleRawMessage(httpWsB, 'u-http-2', JSON.stringify({ type: 'voice.session.audio', sessionId: 'http-loop-2', pcmBase64: pcm }));
     await proto.handleRawMessage(httpWsB, 'u-http-2', JSON.stringify({ type: 'voice.session.stop', sessionId: 'http-loop-2' }));
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForCondition(() => httpSentB.some((f) => f.type === 'voice.session.end'));
     expect(httpSentB.some((f) => f.type === 'voice.session.result')).toBe(false);
 
     // 3. Legacy helper tag-only final preserves prior non-empty partial and new sessions start clean
