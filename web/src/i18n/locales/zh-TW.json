@@ -2643,7 +2643,11 @@
       "auto_commit_push": "審計通過後自動提交並推送",
       "auto_commit_push_help": "會儲存為你的偏好。審計通過後會讓 agent 執行 commit&push。",
       "continue": "繼續",
-      "continuing": "繼續中..."
+      "continuing": "繼續中...",
+      "task_handoff_desc": "主會話（Brain）將讀取 proposal.md、design.md、tasks.md 與 specs/，使用 pair_create 拆解任務（需要時使用 dependsOn），透過 cron_create_self 建立保活排程（>= 20 分鐘、until_complete），在任務台追蹤並核對最終結果，完成後關閉任務並取消排程。",
+      "dispatch_to_tasks": "派發到任務系統",
+      "dispatched_toast": "已派發 {{changeName}} 給 Brain，請在任務台追蹤進度",
+      "invalid_change_name": "無效的 OpenSpec 變更名稱。"
     },
     "propose_from_discussion_action": "根據最近討論生成",
     "propose_from_description_action": "根據下面的描述生成",

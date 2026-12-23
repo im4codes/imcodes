@@ -324,7 +324,6 @@ function evalPrSafeMacRunsOn(
     }
     for (const mustKeep of [
       'test/setup/office-setup.test.ts',
-      'test/daemon/openspec-auto-deliver-orchestrator.test.ts',
       'test/daemon/jsonl-watcher.test.ts',
       'test/daemon/jsonl-watcher.worker.test.ts',
       'test/daemon/codex-watcher-retrack.test.ts',

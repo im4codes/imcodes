@@ -47,7 +47,6 @@ import {
 import { decodeSessionIdentityDirectHandle } from '../../../shared/session-identity.js';
 import { SESSION_IDENTITY_WS } from '../../../shared/session-identity-ws.js';
 import { TRANSPORT_QUEUE_COMMANDS } from '../../../shared/transport-queue-types.js';
-import { OPENSPEC_AUTO_DELIVER_MSG } from '../../../shared/openspec-auto-deliver-constants.js';
 import { CC_PRESET_MSG } from '../../../shared/cc-presets.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../../shared/supervision-task-console.js';
 import { SESSION_GROUP_CLONE_MSG, mainSessionNameForProjectSlug } from '../../../shared/session-group-clone.js';
@@ -207,10 +206,6 @@ export const SHARE_WS_COMMAND_POLICY_INVENTORY: readonly ShareBridgeCommandInven
   { bridgeCommand: TIMELINE_MESSAGES.PAGE_REQUEST, sharedCommand: SHARE_BROWSER_COMMANDS.CHAT_HISTORY, policy: { kind: 'allow-covered-read', requireTarget: true } },
   { bridgeCommand: TIMELINE_MESSAGES.DETAIL_REQUEST, sharedCommand: SHARE_BROWSER_COMMANDS.CHAT_HISTORY, policy: { kind: 'allow-covered-read', requireTarget: true } },
   { bridgeCommand: 'discussion.start', sharedCommand: SHARE_BROWSER_COMMANDS.DISCUSSION_START, policy: { kind: 'participant-discussion-start' } },
-  { bridgeCommand: OPENSPEC_AUTO_DELIVER_MSG.STATUS_REQUEST, sharedCommand: SHARE_BROWSER_COMMANDS.OPENSPEC_VIEW, policy: { kind: 'allow-covered-read', requireTarget: true } },
-  { bridgeCommand: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST, sharedCommand: SHARE_BROWSER_COMMANDS.OPENSPEC_VIEW, policy: { kind: 'allow-covered-read', requireTarget: true } },
-  { bridgeCommand: OPENSPEC_AUTO_DELIVER_MSG.LAUNCH, sharedCommand: SHARE_BROWSER_COMMANDS.OPENSPEC_CONTROL, policy: { kind: 'participant-covered-action' } },
-  { bridgeCommand: OPENSPEC_AUTO_DELIVER_MSG.STOP, sharedCommand: SHARE_BROWSER_COMMANDS.OPENSPEC_CONTROL, policy: { kind: 'participant-covered-action' } },
   { bridgeCommand: 'session.send', sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_SEND, policy: { kind: 'participant-send' } },
   { bridgeCommand: ASK_ANSWER_COMMAND, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_SEND, policy: { kind: 'deny', reason: SHARE_REASONS.DIRECT_SURFACE_DENIED } },
   { bridgeCommand: ASK_CANCEL_COMMAND, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_SEND, policy: { kind: 'deny', reason: SHARE_REASONS.DIRECT_SURFACE_DENIED } },

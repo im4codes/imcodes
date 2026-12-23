@@ -184,6 +184,10 @@ export interface SessionPaneProps {
   canManageFileShares?: boolean;
   /** Non-blocking error toast callback from App shell. */
   onErrorToast?: (message: string) => void;
+  /** Non-blocking success toast callback from App shell. */
+  onSuccessToast?: (message: string) => void;
+  /** Open/focus the Task Console from session controls. */
+  onOpenTaskConsole?: () => void;
 }
 
 export function SessionPane({
@@ -246,6 +250,8 @@ export function SessionPane({
   onPendingCollapseConsumed,
   canManageFileShares = true,
   onErrorToast,
+  onSuccessToast,
+  onOpenTaskConsole,
 }: SessionPaneProps) {
   recordPerfRender(isActive ? 'SessionPane:active' : 'SessionPane:hidden');
   const effectiveCanManageFileShares = canManageFileShares && !isShareScopedState(session.sharedState);
@@ -752,6 +758,8 @@ export function SessionPane({
           onComposerTextChange={setComposerText}
           canManageFileShares={effectiveCanManageFileShares}
           onErrorToast={onErrorToast}
+          onSuccessToast={onSuccessToast}
+          onOpenTaskConsole={onOpenTaskConsole}
         />
       )}
     </div>

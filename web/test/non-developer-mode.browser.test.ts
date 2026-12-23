@@ -222,18 +222,8 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                     onCloseAllOpen={() => {}}
                     onRestoreQuickClosed={() => {}}
                     onRestart={() => {}}
-                    onViewAutoDeliver={() => {}}
                     onViewDiscussions={() => {}}
                     onViewRepo={() => {}}
-                    openSpecAutoProjection={{
-                      runId: 'run-1',
-                      changeName: 'demo',
-                      phase: 'implementing',
-                      completedCount: 1,
-                      totalCount: 2,
-                      visibility: 'bar',
-                    }}
-                    onOpenSpecAutoStop={() => {}}
                     discussions={[{
                       id: 'disc-1',
                       topic: 'Review',

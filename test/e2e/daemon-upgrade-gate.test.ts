@@ -58,12 +58,10 @@ const mocks = vi.hoisted(() => {
   const writeCalls: Array<{ path: string; data: string }> = [];
   const upgradeBlockedReport = vi.fn(async () => false);
   let compressionState = { active: false, activeCount: 0, queued: 0, idle: true };
-  // The other busy gates: P2P runs and OpenSpec Auto Deliver runs.
+  // The other busy gate: P2P runs.
   const p2pRuns: Array<{ id: string; status: string }> = [];
-  const autoDeliverRuns: Array<Record<string, unknown>> = [];
   return {
     p2pRuns,
-    autoDeliverRuns,
     store,
     runtimes,
     spawnCalls,
@@ -293,14 +291,6 @@ vi.mock('../../src/context/summary-compressor.js', async (importOriginal) => {
 vi.mock('../../src/daemon/p2p-orchestrator.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/daemon/p2p-orchestrator.js')>();
   return { ...actual, listP2pRuns: vi.fn(() => mocks.p2pRuns) };
-});
-
-vi.mock('../../src/daemon/openspec-auto-deliver-orchestrator.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/daemon/openspec-auto-deliver-orchestrator.js')>();
-  return {
-    ...actual,
-    getActiveOpenSpecAutoDeliverRunsBlockingDaemonUpgrade: vi.fn(() => mocks.autoDeliverRuns),
-  };
 });
 
 import { join } from 'node:path';
@@ -670,16 +660,6 @@ describe('daemon.upgrade: forced manual upgrade skips only the busy gates', () =
       arrange: () => { mocks.p2pRuns.push({ id: 'run-1', status: 'running' }); },
     },
     {
-      name: 'an active OpenSpec Auto Deliver run',
-      reason: DAEMON_UPGRADE_BLOCK_REASON.AUTO_DELIVER_ACTIVE,
-      arrange: () => {
-        mocks.autoDeliverRuns.push({
-          runId: 'ad-1', changeName: 'c', status: 'running', stage: 'implementation',
-          owningMainSessionName: 'deck_a_brain', launchedFromSessionName: 'deck_a_brain', targetImplementationSessionName: 'deck_a_w1',
-        });
-      },
-    },
-    {
       name: 'a master compaction in flight',
       reason: DAEMON_UPGRADE_BLOCK_REASON.MASTER_COMPACTION_ACTIVE,
       arrange: () => {
@@ -699,7 +679,6 @@ describe('daemon.upgrade: forced manual upgrade skips only the busy gates', () =
     mocks.spawnCalls.length = 0;
     mocks.spawnedChildren.length = 0;
     mocks.p2pRuns.length = 0;
-    mocks.autoDeliverRuns.length = 0;
     mocks.setCompressionState({ active: false, activeCount: 0, queued: 0, idle: true });
     cleanups = [];
   });
@@ -1113,7 +1092,6 @@ describe('daemon.upgrade: a freshly started or crash-recovered daemon takes no a
     mocks.spawnCalls.length = 0;
     mocks.spawnedChildren.length = 0;
     mocks.p2pRuns.length = 0;
-    mocks.autoDeliverRuns.length = 0;
     mocks.setCompressionState({ active: false, activeCount: 0, queued: 0, idle: true });
     __resetUpgradeReadinessForTests();
   });

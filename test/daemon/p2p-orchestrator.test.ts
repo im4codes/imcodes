@@ -79,7 +79,6 @@ import {
   listP2pRunsWithRecent,
   notifySessionIdle,
   serializeP2pRun,
-  extractOpenSpecAutoDeliverStrictSegment,
   __resetRecentTerminalP2pRunsForTests,
   _setFileSettleCycles,
   _setGracePeriodMs,
@@ -97,11 +96,6 @@ import { TaskPairStore, setTaskPairStoreForTests } from '../../src/daemon/task-p
 import { resetIntegrationDriftCachesForTests, setIntegrationDriftDepsForTests } from '../../src/daemon/task-pairs/integration-drift.js';
 import { EXECUTION_ROUTING_APPENDIX_MARKER } from '../../src/daemon/execution-routing-appendix.js';
 import { embedSessionSupervisionSnapshot } from '../../shared/supervision-config.js';
-import {
-  clearAutoDeliverP2pLocksForTests,
-  registerAutoDeliverP2pLock,
-  releaseAutoDeliverP2pLock,
-} from '../../src/daemon/p2p-launch-admission.js';
 
 let tempProjectDir: string;
 let autoWriteExecutionMarkers = true;
@@ -249,7 +243,6 @@ async function waitForNoRoundHopArtifacts(projectDir: string, runId: string, max
 beforeEach(async () => {
   installTestTimerTracking();
   vi.clearAllMocks();
-  clearAutoDeliverP2pLocksForTests();
   _setIdlePollMs(20);
   _setGracePeriodMs(80);
   _setMarkerPromptRetryAfterMs(0);
@@ -311,58 +304,9 @@ afterEach(async () => {
   _setQueuedPromptStopAfterMs(20000);
   _setRoundHopCleanupDelayMs(0);
   await rm(tempProjectDir, { recursive: true, force: true }).catch(() => {});
-  clearAutoDeliverP2pLocksForTests();
 });
 
 describe('P2P orchestrator — parallel rounds', () => {
-
-  it('extracts the generic strict JSON segment from the final summary instead of prior transcript fences', () => {
-    const finalJson = {
-      auto_deliver: { runId: 'auto-1' },
-      verdict: 'PASS',
-      module_scores: [],
-      unchecked_tasks: [],
-      required_changes: [],
-      repairs_applied: [],
-      evidence: [],
-    };
-    const discussion = [
-      '## Earlier Spec Section',
-      '```json',
-      '{"example":true}',
-      '```',
-      '```ts',
-      'const example = 1;',
-      '```',
-      '## brain:codex-sdk:implementation_audit — Final Summary',
-      '```json',
-      JSON.stringify(finalJson, null, 2),
-      '```',
-      '## P2P Original Request Execution Confirmed',
-      'Marker file: .imc/discussions/run.cycle1.execution-marker.json',
-    ].join('\n');
-
-    const segment = extractOpenSpecAutoDeliverStrictSegment(discussion);
-    expect(segment).toContain('"runId": "auto-1"');
-    expect(segment).not.toContain('"example":true');
-  });
-
-  it('fails closed when the final summary contains multiple strict JSON candidates', () => {
-    const discussion = [
-      '```json',
-      '{"earlier":true}',
-      '```',
-      '## brain:codex-sdk:implementation_audit — Final Summary',
-      '```json',
-      '{"verdict":"PASS"}',
-      '```',
-      '```json',
-      '{"verdict":"REWORK"}',
-      '```',
-    ].join('\n');
-
-    expect(extractOpenSpecAutoDeliverStrictSegment(discussion)).toBeNull();
-  });
 
   it('creates round-scoped hop artifact names with run id, round, and hop index', async () => {
     const run = await startP2pRun(
@@ -676,155 +620,6 @@ describe('P2P orchestrator — parallel rounds', () => {
     expect(serializeP2pRun(run)).toMatchObject({
       sharedActor,
       shareScope,
-    });
-  });
-
-  it('blocks manual P2P launch while the owning main session has an Auto Deliver lock', async () => {
-    registerAutoDeliverP2pLock({
-      runId: 'auto-run-1',
-      owningMainSessionName: 'deck_proj',
-      generation: 3,
-      selectedTeamComboId: 'audit>review>plan',
-    });
-
-    await expect(startP2pRun({
-      initiatorSession: 'deck_proj_brain',
-      targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
-      userText: 'manual while auto deliver is active',
-      fileContents: [],
-      serverLink: serverLinkMock as any,
-      launchOrigin: { kind: 'manual', commandId: 'manual-1' },
-    })).rejects.toThrow('p2p_launch_blocked:auto_deliver_active:auto-run-1');
-  });
-
-  it('blocks force-like manual and OpenSpec preset launches while Auto Deliver owns the Team lane', async () => {
-    registerAutoDeliverP2pLock({
-      runId: 'auto-run-force',
-      owningMainSessionName: 'deck_proj',
-      generation: 3,
-      selectedTeamComboId: 'audit>review>plan',
-    });
-
-    await expect(startP2pRun({
-      initiatorSession: 'deck_proj_brain',
-      targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
-      userText: 'manual force while auto deliver is active',
-      fileContents: [],
-      serverLink: serverLinkMock as any,
-      launchOrigin: { kind: 'manual', commandId: 'manual-force-command' },
-    })).rejects.toThrow('p2p_launch_blocked:auto_deliver_active:auto-run-force');
-
-    await expect(startP2pRun({
-      initiatorSession: 'deck_proj_brain',
-      targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
-      userText: 'manual openspec preset while auto deliver is active',
-      fileContents: [],
-      serverLink: serverLinkMock as any,
-      advancedPresetKey: 'openspec',
-      launchOrigin: { kind: 'manual', commandId: 'manual-openspec-preset' },
-    })).rejects.toThrow('p2p_launch_blocked:auto_deliver_active:auto-run-force');
-  });
-
-  it('blocks manual P2P launched from a sub-session when the owning main session is locked', async () => {
-    registerAutoDeliverP2pLock({
-      runId: 'auto-run-sub',
-      owningMainSessionName: 'deck_proj',
-      generation: 5,
-      selectedTeamComboId: 'audit>review>plan',
-    });
-
-    await expect(startP2pRun({
-      initiatorSession: 'deck_sub_worker',
-      targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
-      userText: 'manual sub-session launch while auto deliver is active',
-      fileContents: [],
-      serverLink: serverLinkMock as any,
-      launchOrigin: { kind: 'manual', commandId: 'manual-sub-1' },
-    })).rejects.toThrow('p2p_launch_blocked:auto_deliver_active:auto-run-sub');
-  });
-
-  it('restores normal manual Team launch behavior after the Auto Deliver lock is released', async () => {
-    registerAutoDeliverP2pLock({
-      runId: 'auto-run-release',
-      owningMainSessionName: 'deck_proj',
-      generation: 1,
-      selectedTeamComboId: 'audit>review>plan',
-    });
-
-    await expect(startP2pRun({
-      initiatorSession: 'deck_proj_brain',
-      targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
-      userText: 'manual launch before release',
-      fileContents: [],
-      serverLink: serverLinkMock as any,
-      launchOrigin: { kind: 'manual', commandId: 'manual-before-release' },
-    })).rejects.toThrow('p2p_launch_blocked:auto_deliver_active:auto-run-release');
-
-    expect(releaseAutoDeliverP2pLock('deck_proj', 'auto-run-release')).toBe(true);
-
-    const run = await startP2pRun({
-      initiatorSession: 'deck_proj_brain',
-      targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
-      userText: 'manual launch after release',
-      fileContents: [],
-      serverLink: serverLinkMock as any,
-      launchOrigin: { kind: 'manual', commandId: 'manual-after-release' },
-    });
-
-    expect(run.launchOrigin).toEqual({ kind: 'manual', commandId: 'manual-after-release' });
-    expect(run.mainSession).toBe('deck_proj');
-  });
-
-  it('allows Auto Deliver-owned P2P launch when metadata matches the active lock', async () => {
-    registerAutoDeliverP2pLock({
-      runId: 'auto-run-2',
-      owningMainSessionName: 'deck_proj',
-      generation: 7,
-      stage: 'spec_audit_repair',
-      roundIndex: 1,
-      selectedTeamComboId: 'audit>review>plan',
-      activeOpenSpecPromptId: 'proposal_audit',
-    });
-
-    const run = await startP2pRun({
-      initiatorSession: 'deck_proj_brain',
-      targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
-      userText: 'auto deliver audit-repair',
-      fileContents: [],
-      serverLink: serverLinkMock as any,
-      launchOrigin: {
-        kind: 'openspec_auto_deliver',
-        commandId: 'auto-command-1',
-        autoDeliver: {
-          runId: 'auto-run-2',
-          changeName: 'openspec-auto-delivery',
-          owningMainSessionName: 'deck_proj',
-          generation: 7,
-          stage: 'spec_audit_repair',
-          roundIndex: 1,
-          attemptId: 'attempt-1',
-          selectedTeamComboId: 'audit>review>plan',
-          activeOpenSpecPromptId: 'proposal_audit',
-        },
-      },
-    });
-
-    expect(serializeP2pRun(run)).toMatchObject({
-      launch_origin: {
-        kind: 'openspec_auto_deliver',
-        commandId: 'auto-command-1',
-        autoDeliver: {
-          runId: 'auto-run-2',
-          changeName: 'openspec-auto-delivery',
-          owningMainSessionName: 'deck_proj',
-          generation: 7,
-          stage: 'spec_audit_repair',
-          roundIndex: 1,
-          attemptId: 'attempt-1',
-          selectedTeamComboId: 'audit>review>plan',
-          activeOpenSpecPromptId: 'proposal_audit',
-        },
-      },
     });
   });
 
@@ -1309,79 +1104,6 @@ describe('P2P orchestrator — parallel rounds', () => {
     expect(confirmationPrompts).toHaveLength(1);
     expect(confirmationPrompts[0].prompt).toContain('Team execution follow-up verification');
     expect(confirmationPrompts[0].prompt).toContain('Do not just say it is done');
-  });
-
-  it('skips the post-summary execution gate for Auto Deliver-launched audit discussions', async () => {
-    // Auto Deliver audit discussions are analysis-only: the repair turn (with
-    // the must-fix checklist) and the acceptance scoring are dispatched by the
-    // auto-deliver orchestrator AFTER this run completes. The generic
-    // "execute the original request" gate would burn an extra execution turn
-    // plus a follow-up confirmation turn on an audit-only request.
-    const prompts: Array<{ session: string; prompt: string }> = [];
-
-    sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
-      prompts.push({ session, prompt });
-      if (prompt.includes('[P2P Discussion Task')) {
-        const filePath = pathFromPrompt(prompt);
-        const heading = headingFromPrompt(prompt);
-        await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
-        await writeExecutionMarkerFromPrompt(prompt);
-        setTimeout(() => notifySessionIdle(session), 20);
-        return;
-      }
-      if (await writeExecutionMarkerFromPrompt(prompt)) {
-        setTimeout(() => notifySessionIdle(session), 20);
-      }
-    });
-
-    registerAutoDeliverP2pLock({
-      runId: 'auto-run-gate-skip',
-      owningMainSessionName: 'deck_proj',
-      generation: 1,
-      stage: 'spec_audit_repair',
-      roundIndex: 1,
-      selectedTeamComboId: 'audit',
-      activeOpenSpecPromptId: 'proposal_audit',
-    });
-    const run = await startP2pRun({
-      initiatorSession: 'deck_proj_brain',
-      targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
-      userText: 'auto deliver audit discussion — analysis only',
-      fileContents: [],
-      serverLink: serverLinkMock as any,
-      // With the gate gone there is no full request restatement on the final
-      // summary turn — output contracts (e.g. the repair scorecard section)
-      // must be restated here and MUST land in the final summary prompt.
-      finalSummaryExtraInstruction: 'include the exact heading "repair scorecard" with per-module baselines',
-      launchOrigin: {
-        kind: 'openspec_auto_deliver',
-        commandId: 'auto-command-gate-skip',
-        autoDeliver: {
-          runId: 'auto-run-gate-skip',
-          changeName: 'demo-change',
-          owningMainSessionName: 'deck_proj',
-          generation: 1,
-          stage: 'spec_audit_repair',
-          roundIndex: 1,
-          attemptId: 'attempt-gate-skip',
-          selectedTeamComboId: 'audit',
-          activeOpenSpecPromptId: 'proposal_audit',
-        },
-      },
-    });
-
-    const done = await waitForStatus(run.id, ['completed']);
-    expect(done.status).toBe('completed');
-
-    const finalSummaryPrompt = prompts.find((entry) => entry.session === 'deck_proj_brain' && entry.prompt.includes('Final Summary'));
-    expect(finalSummaryPrompt).toBeDefined();
-    // No inline execution block in the final summary…
-    expect(finalSummaryPrompt?.prompt).not.toContain('Execution proof required');
-    expect(finalSummaryPrompt?.prompt).not.toContain('directly execute the user');
-    // …and no follow-up verification turn at all.
-    expect(prompts.some((entry) => entry.prompt.includes('Team execution follow-up verification'))).toBe(false);
-    // The caller-supplied output contract IS restated on the final summary.
-    expect(finalSummaryPrompt?.prompt).toContain('include the exact heading "repair scorecard" with per-module baselines');
   });
 
   it('appends finalSummaryExtraInstruction to the legacy final summary alongside the inline execution block', async () => {
@@ -3820,10 +3542,6 @@ describe('P2P orchestrator — parallel rounds', () => {
       setTaskPairStoreForTests(store);
 
       expect(shouldUsePairExecutionForP2pRun({ initiatorSession: 'deck_proj_brain' })).toBe(true);
-      expect(shouldUsePairExecutionForP2pRun({
-        initiatorSession: 'deck_proj_brain',
-        launchOrigin: { kind: 'openspec_auto_deliver' },
-      })).toBe(false);
       expect(shouldUsePairExecutionForP2pRun({ initiatorSession: 'deck_proj_w1' })).toBe(false);
 
       // Precedence counterexample: Brain snapshot pairEngine='pairs' MUST override lower-priority stored 'legacy'.

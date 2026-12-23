@@ -1,7 +1,6 @@
 import { captureNavDebugStack, isNavDebugEnabled, recordNavDebug } from './nav-debug.js';
 import { holdNativeStartupRequests } from './native-startup-requests.js';
 import { R2RelayToggle } from './components/R2RelayToggle.js';
-import { OpenSpecAutoStopConfirmDialog } from './components/OpenSpecAutoStopConfirmDialog.js';
 import { isPresetCompatibleCrossSdkSwitch } from './components/quick-sdk-model.js';
 import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '@shared/cc-presets.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
@@ -335,17 +334,6 @@ import {
   type TeamDiscussionLayout,
 } from './team-discussion-layout-preference.js';
 import { StableSubSessionWindow as SubSessionWindow } from './components/StableSubSessionWindow.js';
-import { OpenSpecAutoDeliverDetailsPanel } from './components/OpenSpecAutoDeliver.js';
-import { useOpenSpecAutoDeliver } from './hooks/useOpenSpecAutoDeliver.js';
-import {
-  OPENSPEC_AUTO_DELIVER_MSG,
-  isOpenSpecAutoDeliverActiveProjection,
-  isOpenSpecAutoDeliverTerminalStatus,
-} from './openspec-auto-deliver.js';
-import {
-  normalizeOpenSpecAutoDeliverListRow,
-  normalizeOpenSpecAutoDeliverProjection,
-} from './openspec-auto-deliver-normalize.js';
 import { DesktopWindowMaximizeButton } from './components/DesktopWindowMaximizeButton.js';
 import { useSharedGitChangesCount, requestSharedChangesCount, clearSharedChangesCache } from './git-status-store.js';
 import { clearFileBrowserCache } from './file-browser-cache.js';
@@ -1154,7 +1142,6 @@ const DAEMON_ONLINE_WS_RECOVERY_INTERVAL_MS = 5_000;
 // can drag on. If the daemon never reconnects (failed install), clear the badge
 // after this so it doesn't stick forever. Reconnect/online clears it sooner.
 const DAEMON_UPGRADING_MAX_MS = 5 * 60 * 1_000;
-const OPENSPEC_AUTO_RUNBAR_COMPACT_STORAGE_KEY = 'rcc_openspec_auto_runbar_compact';
 const MAX_PERSISTED_MAXIMIZED_SUBSESSION_IDS = 128;
 
 /**
@@ -1181,14 +1168,6 @@ function loadPersistedMaximizedSubSessionIds(serverId: string | null, sessionNam
     );
   } catch {
     return new Set();
-  }
-}
-
-function readOpenSpecAutoRunbarCompactPreference(): boolean {
-  try {
-    return localStorage.getItem(OPENSPEC_AUTO_RUNBAR_COMPACT_STORAGE_KEY) === '1';
-  } catch {
-    return false;
   }
 }
 
@@ -2618,6 +2597,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const preferences = loadSupervisionTaskConsolePreferences(bounds);
     saveSupervisionTaskConsolePreferences({ ...preferences, open: false }, bounds);
     setShowSupervisionTaskConsole(false);
+  }, []);
+  const openSupervisionTaskConsole = useCallback(() => {
+    if (nonDeveloperModeRef.current) return;
+    const bounds = supervisionTaskConsolePreferenceBounds();
+    const preferences = loadSupervisionTaskConsolePreferences(bounds);
+    saveSupervisionTaskConsolePreferences({ ...preferences, open: true }, bounds);
+    setShowSupervisionTaskConsole(true);
   }, []);
   const [shareDialogTarget, setShareDialogTarget] = useState<ShareDialogTarget | null>(null);
   const [selectedShareTarget, setSelectedShareTarget] = useState<ShareTarget | null>(null);
@@ -7829,7 +7815,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // ── Discussions ─────────────────────────────────────────────────────────────
   const [showDiscussionsPage, setShowDiscussionsPage] = useState(false);
   const [discussionInitialId, setDiscussionInitialId] = useState<string | null>(null);
-  const [discussionInitialTab, setDiscussionInitialTab] = useState<'auto' | 'team'>('team');
   // Swipe back for discussions is handled by FloatingPanel on mobile
   const [showDiscussionDialog, setShowDiscussionDialog] = useState(false);
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -10179,105 +10164,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, [sessions, subSessions]);
 
-  const appOpenSpecAutoScopedSubSessionName = useMemo(() => {
-    if (!isMobileRef.current) return null;
-    const visibleById = new Map(visibleSubSessions.map((sub) => [sub.id, sub]));
-    const focusedSub = focusedSubId ? (visibleById.get(focusedSubId) ?? subSessions.find((sub) => sub.id === focusedSubId) ?? null) : null;
-    if (focusedSub?.sessionName) return focusedSub.sessionName;
-    const openIds = Array.from(openSubIds);
-    const activeOpenSubId = openIds.length > 0 ? openIds[openIds.length - 1] : null;
-    if (!activeOpenSubId) return null;
-    return (visibleById.get(activeOpenSubId) ?? subSessions.find((sub) => sub.id === activeOpenSubId))?.sessionName ?? null;
-  }, [focusedSubId, openSubIds, subSessions, visibleSubSessions]);
-  const appOpenSpecAutoSessionName = appOpenSpecAutoScopedSubSessionName ?? activeSession ?? visibleMainSessions[0]?.name ?? null;
-  const appOpenSpecAutoDeliver = useOpenSpecAutoDeliver({
-    ws: wsRef.current,
-    serverId: selectedServerId ?? undefined,
-    sessionName: appOpenSpecAutoSessionName,
-  });
-  const appOpenSpecAutoProjection = appOpenSpecAutoDeliver.projection;
-  const appOpenSpecAutoRequestStatusRef = useRef<() => string | null>(() => null);
-  appOpenSpecAutoRequestStatusRef.current = appOpenSpecAutoDeliver.requestStatus;
-  type OpenSpecAutoStopConfirmTarget = {
-    ws: WsClient;
-    serverId: string;
-    sessionName: string;
-    runId: string;
-    targetImplementationSessionName: string | null;
-    launchedFromSessionName: string | null;
-    owningMainSessionName: string | null;
-  };
-  const [openSpecAutoStopConfirmTarget, setOpenSpecAutoStopConfirmTarget] = useState<OpenSpecAutoStopConfirmTarget | null>(null);
-  const latestOpenSpecAutoStopContextRef = useRef<{
-    ws: WsClient | null;
-    serverId: string | null;
-    sessionName: string | null;
-    projection: typeof appOpenSpecAutoProjection;
-  }>({
-    ws: wsRef.current,
-    serverId: selectedServerId ?? null,
-    sessionName: appOpenSpecAutoSessionName,
-    projection: appOpenSpecAutoProjection,
-  });
-  latestOpenSpecAutoStopContextRef.current = {
-    ws: wsRef.current,
-    serverId: selectedServerId ?? null,
-    sessionName: appOpenSpecAutoSessionName,
-    projection: appOpenSpecAutoProjection,
-  };
-  const matchesOpenSpecAutoStopTarget = useCallback((
-    target: OpenSpecAutoStopConfirmTarget | null,
-    live: typeof latestOpenSpecAutoStopContextRef.current,
-  ): target is OpenSpecAutoStopConfirmTarget => {
-    if (!target || !live.ws || live.ws !== target.ws) return false;
-    if (!live.serverId || live.serverId !== target.serverId) return false;
-    if (!live.sessionName || live.sessionName !== target.sessionName) return false;
-    const proj = live.projection;
-    if (!proj || !proj.runId || proj.runId !== target.runId) return false;
-    if (proj.visibility === 'conflict' || proj.canStop === false || !isOpenSpecAutoDeliverActiveProjection(proj)) {
-      return false;
-    }
-    if ((proj.targetImplementationSessionName ?? null) !== target.targetImplementationSessionName) return false;
-    if ((proj.launchedFromSessionName ?? null) !== target.launchedFromSessionName) return false;
-    if ((proj.owningMainSessionName ?? null) !== target.owningMainSessionName) return false;
-    return true;
-  }, []);
-  const confirmOpenSpecAutoStop = useCallback(() => {
-    const live = latestOpenSpecAutoStopContextRef.current;
-    const proj = live.projection;
-    if (!live.ws || !live.serverId || !live.sessionName || !proj?.runId) return;
-    if (proj.visibility === 'conflict' || proj.canStop === false || !isOpenSpecAutoDeliverActiveProjection(proj)) {
-      return;
-    }
-    setOpenSpecAutoStopConfirmTarget({
-      ws: live.ws,
-      serverId: live.serverId,
-      sessionName: live.sessionName,
-      runId: proj.runId,
-      targetImplementationSessionName: proj.targetImplementationSessionName ?? null,
-      launchedFromSessionName: proj.launchedFromSessionName ?? null,
-      owningMainSessionName: proj.owningMainSessionName ?? null,
-    });
-  }, []);
-  useEffect(() => {
-    if (!openSpecAutoStopConfirmTarget) return;
-    if (!matchesOpenSpecAutoStopTarget(openSpecAutoStopConfirmTarget, latestOpenSpecAutoStopContextRef.current)) {
-      setOpenSpecAutoStopConfirmTarget(null);
-    }
-  }, [
-    appOpenSpecAutoProjection,
-    appOpenSpecAutoSessionName,
-    connected,
-    matchesOpenSpecAutoStopTarget,
-    openSpecAutoStopConfirmTarget,
-    selectedServerId,
-  ]);
-  const handleConfirmOpenSpecAutoStop = useCallback(() => {
-    const target = openSpecAutoStopConfirmTarget;
-    setOpenSpecAutoStopConfirmTarget(null);
-    if (!matchesOpenSpecAutoStopTarget(target, latestOpenSpecAutoStopContextRef.current)) return;
-    appOpenSpecAutoDeliver.stop(target.runId);
-  }, [appOpenSpecAutoDeliver.stop, matchesOpenSpecAutoStopTarget, openSpecAutoStopConfirmTarget]);
   const requestP2pStatusWithCachedRunConfirmation = useCallback((ws: WsClient, scope?: P2pWorkflowRequestScope) => {
     ws.p2pStatus(scope);
     const seen = new Set<string>();
@@ -10289,29 +10175,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ws.p2pStatus(runId, scope);
     }
   }, []);
-  const [appOpenSpecAutoDetailsOpen, setAppOpenSpecAutoDetailsOpen] = useState(false);
-  const [appOpenSpecAutoRunbarCompact, setAppOpenSpecAutoRunbarCompact] = useState(readOpenSpecAutoRunbarCompactPreference);
-  const [appOpenSpecAutoRunbarHiddenRunId, setAppOpenSpecAutoRunbarHiddenRunId] = useState<string | null>(null);
-  const appOpenSpecAutoRunbarHidden = appOpenSpecAutoRunbarHiddenRunId === appOpenSpecAutoProjection?.runId;
-  const appOpenSpecAutoHasActiveRun = !!appOpenSpecAutoProjection
-    && appOpenSpecAutoProjection.visibility !== 'conflict'
-    && isOpenSpecAutoDeliverActiveProjection(appOpenSpecAutoProjection);
-  const appOpenSpecAutoRunbarVisible = appOpenSpecAutoHasActiveRun
-    && !appOpenSpecAutoRunbarHidden;
-
-  type MachineAutoDeliverEntry = {
-    runId: string;
-    sessionName: string | null;
-    owningMainSessionName?: string | null;
-    launchedFromSessionName?: string | null;
-    canStop: boolean;
-    stopPending: boolean;
-    failed: boolean;
-    stopRequestId: string | null;
-  };
-  const [machineAutoDeliverRuns, setMachineAutoDeliverRuns] = useState<Map<string, MachineAutoDeliverEntry>>(() => new Map());
-  const machineAutoDeliverStopTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const machineAutoDeliverListRequestsRef = useRef<Map<string, { sessionName: string | null; allowScopedFallback?: boolean }>>(new Map());
   const [nonDevStoppingDiscussionIds, setNonDevStoppingDiscussionIds] = useState<Set<string>>(() => new Set());
   const [nonDevFailedStopDiscussionIds, setNonDevFailedStopDiscussionIds] = useState<Set<string>>(() => new Set());
   const discussionStopTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -10319,10 +10182,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   nonDeveloperModeRef.current = nonDeveloperMode;
 
   useEffect(() => {
-    setMachineAutoDeliverRuns(new Map());
-    for (const timer of machineAutoDeliverStopTimersRef.current.values()) clearTimeout(timer);
-    machineAutoDeliverStopTimersRef.current.clear();
-    machineAutoDeliverListRequestsRef.current.clear();
     setNonDevStoppingDiscussionIds(new Set());
     setNonDevFailedStopDiscussionIds(new Set());
     for (const timer of discussionStopTimersRef.current.values()) clearTimeout(timer);
@@ -10330,193 +10189,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [selectedServerId]);
 
   useEffect(() => () => {
-    for (const timer of machineAutoDeliverStopTimersRef.current.values()) clearTimeout(timer);
-    machineAutoDeliverStopTimersRef.current.clear();
     for (const timer of discussionStopTimersRef.current.values()) clearTimeout(timer);
     discussionStopTimersRef.current.clear();
   }, []);
 
   useEffect(() => {
     if (!nonDeveloperMode) return;
-    setAppOpenSpecAutoDetailsOpen(false);
     setShowDiscussionsPage(false);
     closeSupervisionTaskConsole();
     setShowRepoPage(false);
   }, [nonDeveloperMode, closeSupervisionTaskConsole]);
 
-  const sendParticipantScopedAutoDeliverListRequests = useCallback((ws: WsClient) => {
-    const shareTarget = selectedShareTargetRef.current;
-    const shareRole = selectedShareCoverageRoleRef.current;
-    const candidateSessions = new Set<string>();
-    if (shareTarget?.kind === 'main' && shareRole === 'participant') {
-      candidateSessions.add(shareTarget.sessionName);
-    } else if (shareTarget?.kind === 'subsession' && shareRole === 'participant') {
-      candidateSessions.add(`deck_sub_${shareTarget.subSessionId}`);
-    }
-    for (const session of mergedMainSessionsRef.current) {
-      if (
-        session.sharedState?.effectiveRole === 'participant'
-        || (shareTarget?.kind === 'server' && shareRole === 'participant' && !session.sharedState?.effectiveRole)
-      ) {
-        candidateSessions.add(session.name);
-      }
-    }
-    for (const sub of mergedSubSessionsRef.current) {
-      if (shareTarget?.kind === 'server' && shareRole === 'participant') {
-        candidateSessions.add(sub.sessionName ?? `deck_sub_${sub.id}`);
-      }
-    }
-    for (const entry of sharedEntriesRef.current) {
-      if (entry.serverId !== selectedServerIdRef.current || entry.role !== 'participant') continue;
-      if (entry.target.kind === 'main') {
-        candidateSessions.add(entry.target.sessionName);
-      } else if (entry.target.kind === 'subsession') {
-        candidateSessions.add(`deck_sub_${entry.target.subSessionId}`);
-      }
-    }
-    for (const sessionName of candidateSessions) {
-      const requestId = `openspec-auto-list-nd-scoped-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      machineAutoDeliverListRequestsRef.current.set(requestId, { sessionName, allowScopedFallback: false });
-      ws.send({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-        requestId,
-        sessionName,
-      });
-    }
-  }, []);
-
-  const sendScopedAutoDeliverListRequests = useCallback((ws: WsClient) => {
-    const shareTarget = selectedShareTargetRef.current;
-    if (!shareTarget || shareTarget.kind === 'server') {
-      const requestId = `openspec-auto-list-nd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      machineAutoDeliverListRequestsRef.current.set(requestId, {
-        sessionName: null,
-        allowScopedFallback: shareTarget?.kind === 'server',
-      });
-      ws.send({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-        requestId,
-      });
-      return;
-    }
-    sendParticipantScopedAutoDeliverListRequests(ws);
-  }, [sendParticipantScopedAutoDeliverListRequests]);
-
-  useEffect(() => {
-    if (!nonDeveloperMode || !connected || !wsRef.current || !selectedServerId) return;
-    try {
-      sendScopedAutoDeliverListRequests(wsRef.current);
-    } catch {
-      // Ignore send errors; user retries or reconnect refreshes.
-    }
-  }, [connected, nonDeveloperMode, selectedServerId, selectedShareTarget, sendScopedAutoDeliverListRequests]);
-
-  const stopMachineAutoDeliverRun = useCallback((runId: string) => {
-    const ws = wsRef.current;
-    const entry = machineAutoDeliverRuns.get(runId);
-    const targetSession = entry?.sessionName
-      ?? appOpenSpecAutoProjection?.targetImplementationSessionName
-      ?? appOpenSpecAutoProjection?.launchedFromSessionName
-      ?? appOpenSpecAutoProjection?.owningMainSessionName
-      ?? appOpenSpecAutoSessionName;
-    if (!ws || !ws.connected || !targetSession) {
-      setMachineAutoDeliverRuns((prev) => {
-        const next = new Map(prev);
-        const cur = next.get(runId) ?? { runId, sessionName: targetSession ?? null, canStop: true, stopPending: false, failed: true, stopRequestId: null };
-        next.set(runId, { ...cur, stopPending: false, failed: true, stopRequestId: null });
-        return next;
-      });
-      const id = Date.now() + Math.random();
-      setToasts((prev) => [...prev, {
-        id,
-        sessionName: targetSession ?? '',
-        project: '',
-        kind: 'notification',
-        title: transRef.current('openspec.auto.stop'),
-        message: transRef.current('openspec.auto.error.daemon_offline'),
-      }]);
-      setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== id)), 8000);
-      return;
-    }
-    const requestId = `openspec-auto-stop-nd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const existingTimer = machineAutoDeliverStopTimersRef.current.get(runId);
-    if (existingTimer) clearTimeout(existingTimer);
-    setMachineAutoDeliverRuns((prev) => {
-      const next = new Map(prev);
-      const cur = next.get(runId) ?? { runId, sessionName: targetSession, canStop: true, stopPending: false, failed: false, stopRequestId: null };
-      next.set(runId, { ...cur, stopPending: true, failed: false, stopRequestId: requestId });
-      return next;
-    });
-    const timer = setTimeout(() => {
-      machineAutoDeliverStopTimersRef.current.delete(runId);
-      setMachineAutoDeliverRuns((prev) => {
-        const cur = prev.get(runId);
-        if (!cur || cur.stopRequestId !== requestId) return prev;
-        const next = new Map(prev);
-        next.set(runId, { ...cur, stopPending: false, failed: true, stopRequestId: null });
-        return next;
-      });
-    }, 15_000);
-    machineAutoDeliverStopTimersRef.current.set(runId, timer);
-    try {
-      const payload = {
-        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
-        requestId,
-        serverId: selectedServerId ?? undefined,
-        sessionName: targetSession,
-        runId,
-      };
-      const sendUrgent = (ws as { sendUrgent?: (msg: object) => void }).sendUrgent;
-      if (sendUrgent) sendUrgent.call(ws, payload);
-      else ws.send(payload);
-    } catch {
-      clearTimeout(timer);
-      machineAutoDeliverStopTimersRef.current.delete(runId);
-      setMachineAutoDeliverRuns((prev) => {
-        const cur = prev.get(runId);
-        if (!cur) return prev;
-        const next = new Map(prev);
-        next.set(runId, { ...cur, stopPending: false, failed: true, stopRequestId: null });
-        return next;
-      });
-    }
-  }, [appOpenSpecAutoProjection, appOpenSpecAutoSessionName, machineAutoDeliverRuns, selectedServerId]);
-
-  const nonDevActiveAutoDeliverList = useMemo(() => {
-    if (!nonDeveloperMode) return undefined;
-    if (selectedShareTarget && selectedShareCoverageRole !== 'participant') return [];
-    const merged = new Map(machineAutoDeliverRuns);
-    if (
-      appOpenSpecAutoProjection
-      && appOpenSpecAutoProjection.visibility !== 'conflict'
-      && isOpenSpecAutoDeliverActiveProjection(appOpenSpecAutoProjection)
-      && appOpenSpecAutoProjection.canStop !== false
-      && !merged.has(appOpenSpecAutoProjection.runId)
-    ) {
-      merged.set(appOpenSpecAutoProjection.runId, {
-        runId: appOpenSpecAutoProjection.runId,
-        sessionName: appOpenSpecAutoProjection.targetImplementationSessionName
-          ?? appOpenSpecAutoProjection.launchedFromSessionName
-          ?? appOpenSpecAutoProjection.owningMainSessionName
-          ?? null,
-        owningMainSessionName: appOpenSpecAutoProjection.owningMainSessionName ?? null,
-        launchedFromSessionName: appOpenSpecAutoProjection.launchedFromSessionName ?? null,
-        canStop: true,
-        stopPending: appOpenSpecAutoDeliver.stopPending,
-        failed: false,
-        stopRequestId: null,
-      });
-    }
-    return Array.from(merged.values()).filter((entry) => entry.canStop);
-  }, [appOpenSpecAutoDeliver.stopPending, appOpenSpecAutoProjection, machineAutoDeliverRuns, nonDeveloperMode, selectedShareCoverageRole, selectedShareTarget]);
-  useEffect(() => {
-    setAppOpenSpecAutoRunbarHiddenRunId(null);
-  }, [appOpenSpecAutoProjection?.runId]);
-  useEffect(() => {
-    try {
-      localStorage.setItem(OPENSPEC_AUTO_RUNBAR_COMPACT_STORAGE_KEY, appOpenSpecAutoRunbarCompact ? '1' : '0');
-    } catch { /* ignore */ }
-  }, [appOpenSpecAutoRunbarCompact]);
   const managedSharedSubSessionBaseStates = useMemo(() => {
     const states = new Map<string, SharedStateSummary>();
     if (!selectedServerId) return states;
@@ -10598,7 +10281,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowCcPresetManager(false);
     setShowDiscussionsPage(false);
     setDiscussionInitialId(null);
-    setDiscussionInitialTab('team');
     setShowSharedContextManagement(false);
     setSharedContextManagementProps({});
     setShowSharedContextDiagnostics(false);
@@ -10613,7 +10295,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowSubDialog(false);
     setPoolAddTarget(null);
     setShowDiscussionDialog(false);
-    setAppOpenSpecAutoDetailsOpen(false);
     setRenameRequest(null);
     setRenameServerTarget(null);
     setDeleteTarget(null);
@@ -13767,7 +13448,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             const initialScope = initialActive ? { sessionName: initialActive } : undefined;
             ws.p2pListDiscussions(initialScope);
             requestP2pStatusWithCachedRunConfirmation(ws, initialScope);
-            appOpenSpecAutoRequestStatusRef.current();
             // Re-sync classic discussions too (not just the P2P path) so a run
             // that finished while backgrounded is reconciled out of the bar.
             ws.discussionList();
@@ -14823,162 +14503,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(discId));
         }
       }
-      const msgType = String((msg as { type?: unknown }).type ?? '');
-      if (msgType === OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE) {
-        const respRequestId = typeof (msg as { requestId?: unknown }).requestId === 'string'
-          ? (msg as { requestId: string }).requestId
-          : '';
-        const reqMeta = respRequestId
-          ? machineAutoDeliverListRequestsRef.current.get(respRequestId)
-          : undefined;
-        if (respRequestId) machineAutoDeliverListRequestsRef.current.delete(respRequestId);
-        const rawRows = Array.isArray((msg as { rows?: unknown }).rows)
-          ? (msg as unknown as { rows: unknown[] }).rows
-          : [];
-        const rows = rawRows
-          .map(normalizeOpenSpecAutoDeliverListRow)
-          .filter((row): row is NonNullable<ReturnType<typeof normalizeOpenSpecAutoDeliverListRow>> => row !== null);
-        const activeShareTarget = selectedShareTargetRef.current;
-        const activeShareRole = selectedShareCoverageRoleRef.current;
-        const canStopFromShare = !activeShareTarget || activeShareRole === 'participant';
-        const isAuthoritativeList = (msg as { authoritative?: unknown }).authoritative === true;
-        const hasListError = typeof (msg as { error?: unknown }).error === 'string'
-          && Boolean((msg as { error: string }).error.trim());
-        const scopedSession = reqMeta?.sessionName ?? null;
-        if (hasListError) {
-          return;
-        }
-        // On shared connections (including whole-server shares talking to an older
-        // server that rejects targetless LIST_REQUEST with rows=[] and no
-        // `authoritative: true`), an unconfirmed empty targetless response must
-        // never clear already-projected runs. Preserve active runs and issue
-        // participant-scoped session queries when on a whole-server share.
-        if (scopedSession === null && activeShareTarget && rows.length === 0 && !isAuthoritativeList) {
-          if (activeShareTarget.kind === 'server' && reqMeta?.allowScopedFallback && wsRef.current?.connected) {
-            try {
-              sendParticipantScopedAutoDeliverListRequests(wsRef.current);
-            } catch {
-              // Ignore send errors; keep preserved runs.
-            }
-          }
-          return;
-        }
-        const replaceWholeList = scopedSession === null && (!activeShareTarget || isAuthoritativeList);
-        setMachineAutoDeliverRuns((prev) => {
-          const next = replaceWholeList ? new Map<string, MachineAutoDeliverEntry>() : new Map(prev);
-          if (scopedSession) {
-            const activeRunIdsInResponse = new Set(
-              rows
-                .filter((r) => !isOpenSpecAutoDeliverTerminalStatus(r.status) && r.visibility !== 'conflict')
-                .map((r) => r.runId),
-            );
-            for (const [existingRunId, existingEntry] of prev) {
-              const belongsToScopedSession = existingEntry.sessionName === scopedSession
-                || existingEntry.owningMainSessionName === scopedSession
-                || existingEntry.launchedFromSessionName === scopedSession;
-              if (belongsToScopedSession && !activeRunIdsInResponse.has(existingRunId)) {
-                next.delete(existingRunId);
-              }
-            }
-          }
-          for (const row of rows) {
-            if (isOpenSpecAutoDeliverTerminalStatus(row.status)) continue;
-            if (row.visibility === 'conflict') continue;
-            const existing = prev.get(row.runId);
-            const rowSessionName = row.targetImplementationSessionName
-              ?? row.launchedFromSessionName
-              ?? row.owningMainSessionName
-              ?? null;
-            next.set(row.runId, {
-              runId: row.runId,
-              sessionName: rowSessionName,
-              owningMainSessionName: row.owningMainSessionName ?? null,
-              launchedFromSessionName: row.launchedFromSessionName ?? null,
-              canStop: canStopFromShare,
-              stopPending: existing?.stopPending ?? false,
-              failed: existing?.failed ?? false,
-              stopRequestId: existing?.stopRequestId ?? null,
-            });
-          }
-          return next;
-        });
-      }
-      if (
-        msgType === OPENSPEC_AUTO_DELIVER_MSG.LAUNCH_ACK
-        || msgType === OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION
-        || msgType === OPENSPEC_AUTO_DELIVER_MSG.PROJECTION
-        || msgType === OPENSPEC_AUTO_DELIVER_MSG.CONFLICT_SUMMARY
-        || msgType === OPENSPEC_AUTO_DELIVER_MSG.TERMINAL
-      ) {
-        const proj = normalizeOpenSpecAutoDeliverProjection((msg as { projection?: unknown; run?: unknown }).projection ?? (msg as { run?: unknown }).run);
-        if (proj && proj.runId) {
-          const terminal = proj.terminal === true || isOpenSpecAutoDeliverTerminalStatus(proj.status);
-          if (terminal) {
-            const timer = machineAutoDeliverStopTimersRef.current.get(proj.runId);
-            if (timer) {
-              clearTimeout(timer);
-              machineAutoDeliverStopTimersRef.current.delete(proj.runId);
-            }
-            setMachineAutoDeliverRuns((prev) => {
-              if (!prev.has(proj.runId)) return prev;
-              const next = new Map(prev);
-              next.delete(proj.runId);
-              return next;
-            });
-          } else if (proj.visibility !== 'conflict' && proj.canStop !== false) {
-            setMachineAutoDeliverRuns((prev) => {
-              const next = new Map(prev);
-              const existing = prev.get(proj.runId);
-              const canStopFromShare = !selectedShareTargetRef.current || selectedShareCoverageRoleRef.current === 'participant';
-              next.set(proj.runId, {
-                runId: proj.runId,
-                sessionName: proj.targetImplementationSessionName ?? proj.launchedFromSessionName ?? proj.owningMainSessionName ?? null,
-                owningMainSessionName: proj.owningMainSessionName ?? null,
-                launchedFromSessionName: proj.launchedFromSessionName ?? null,
-                canStop: canStopFromShare,
-                stopPending: existing?.stopPending ?? false,
-                failed: existing?.failed ?? false,
-                stopRequestId: existing?.stopRequestId ?? null,
-              });
-              return next;
-            });
-          }
-        }
-      }
-      if (msgType === OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK) {
-        const ackRaw = msg as { ok?: unknown; requestId?: unknown; projection?: unknown; runId?: unknown };
-        const ackReqId = typeof ackRaw.requestId === 'string' ? ackRaw.requestId : null;
-        const ackProj = normalizeOpenSpecAutoDeliverProjection(ackRaw.projection);
-        const matchedRunId = ackProj?.runId ?? (typeof ackRaw.runId === 'string' ? ackRaw.runId : null);
-        if (ackProj && (ackProj.terminal === true || isOpenSpecAutoDeliverTerminalStatus(ackProj.status))) {
-          const timer = machineAutoDeliverStopTimersRef.current.get(ackProj.runId);
-          if (timer) { clearTimeout(timer); machineAutoDeliverStopTimersRef.current.delete(ackProj.runId); }
-          setMachineAutoDeliverRuns((prev) => {
-            if (!prev.has(ackProj.runId)) return prev;
-            const next = new Map(prev);
-            next.delete(ackProj.runId);
-            return next;
-          });
-        } else {
-          setMachineAutoDeliverRuns((prev) => {
-            let changed = false;
-            const next = new Map(prev);
-            for (const [id, entry] of prev.entries()) {
-              if ((matchedRunId && id === matchedRunId) || (ackReqId && entry.stopRequestId === ackReqId)) {
-                const timer = machineAutoDeliverStopTimersRef.current.get(id);
-                if (timer) { clearTimeout(timer); machineAutoDeliverStopTimersRef.current.delete(id); }
-                if (ackRaw.ok === false) {
-                  next.set(id, { ...entry, stopPending: false, failed: true, stopRequestId: null });
-                } else {
-                  next.set(id, { ...entry, stopPending: false, failed: false, stopRequestId: null });
-                }
-                changed = true;
-              }
-            }
-            return changed ? next : prev;
-          });
-        }
-      }
       if (msg.type === P2P_WORKFLOW_MSG.STATUS_RESPONSE) {
         const runs = Array.isArray(msg.runs)
           ? msg.runs
@@ -15319,7 +14843,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           const reconnectScope = reconnectActive ? { sessionName: reconnectActive } : undefined;
           ws.p2pListDiscussions(reconnectScope);
           requestP2pStatusWithCachedRunConfirmation(ws, reconnectScope);
-          appOpenSpecAutoRequestStatusRef.current();
         }
       }
     });
@@ -15401,7 +14924,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const scope = session ? { sessionName: session } : undefined;
         ws.discussionList();
         requestP2pStatusWithCachedRunConfirmation(ws, scope);
-        appOpenSpecAutoRequestStatusRef.current();
       }
       if (refreshTimeline) requestActiveTimelineRefresh({ resetCooldowns: true });
       return true;
@@ -19811,12 +19333,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ],
     },
     {
-      selector: '[data-onboarding="auto-deliver"]',
-      titleKey: 'onboarding.steps.auto_deliver.title',
-      bodyKeys: ['onboarding.steps.auto_deliver.body_1'],
-      modes: [NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER],
-    },
-    {
       selector: '[data-onboarding="discussion-history"]',
       titleKey: 'onboarding.steps.discussions.title',
       bodyKeys: ['onboarding.steps.discussions.body_1'],
@@ -20286,7 +19802,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowDesktopLocalWebPreview(false);
     setShowDiscussionsPage(false);
     setDiscussionInitialId(null);
-    setDiscussionInitialTab('team');
     setShowRepoPage(false);
     setPreviewFileRequest(null);
     setShowCronManager(false);
@@ -25379,6 +24894,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onHistory={(apply) => registerHistoryApplyer(s.name, apply)}
                 onStopProject={handleStopProject}
                 onErrorToast={showErrorToast}
+                onSuccessToast={showSuccessToast}
+                onOpenTaskConsole={openSupervisionTaskConsole}
                 onRestart={() => handleRestartProject(s.project)}
                 onRenameSession={() => setRenameRequest(s.name)}
                 onSettings={(openIntent) => setSettingsTarget({ sessionName: s.name, sessionInstanceId: s.sessionInstanceId, runtimeEpoch: s.runtimeEpoch, activeModel: s.activeModel, requestedModel: s.requestedModel, modelDisplay: s.modelDisplay, providerId: s.providerId, label: s.label || '', description: s.description || '', cwd: s.projectDir || '', type: s.agentType || '', parentSession: null, transportConfig: s.transportConfig ?? null, supervisionMode: s.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: canSharedActorControlSession(s.sharedState) && canSessionRoleOwnAutomaticSupervision(s.role) })}
@@ -25713,17 +25230,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               </FloatingPanel>
             )}
 
-            {!nonDeveloperMode && appOpenSpecAutoDetailsOpen && (
-              <OpenSpecAutoDeliverDetailsPanel
-                projection={appOpenSpecAutoProjection}
-                stopPending={appOpenSpecAutoDeliver.stopPending}
-                continuePending={appOpenSpecAutoDeliver.continuePending}
-                onClose={() => setAppOpenSpecAutoDetailsOpen(false)}
-                onStop={confirmOpenSpecAutoStop}
-                onContinue={() => { appOpenSpecAutoDeliver.continueRun(); }}
-              />
-            )}
-
             {/* Sub-session bar — hidden on desktop when sidebar is expanded (SessionTree shows sub-sessions there) */}
             {selectedServerId && (
               <SubSessionBar
@@ -25759,20 +25265,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 pinnedSubSessionIds={pinnedSubSessionIds}
                 onToggleSubSessionPin={togglePinnedSubSession}
                 onNew={canCreateSubSession ? () => setShowSubDialog(true) : undefined}
-                onViewAutoDeliver={() => runVersionSensitiveAction(trans('openspec.auto.list_title'), () => { setDiscussionInitialId(null); setDiscussionInitialTab('auto'); setShowDiscussionsPage(true); })}
-                openSpecAutoProjection={(nonDeveloperMode ? appOpenSpecAutoHasActiveRun : appOpenSpecAutoRunbarVisible) ? appOpenSpecAutoProjection : null}
-                openSpecAutoStopPending={appOpenSpecAutoDeliver.stopPending}
-                openSpecAutoCompact={appOpenSpecAutoRunbarCompact}
-                onOpenSpecAutoView={() => setAppOpenSpecAutoDetailsOpen(true)}
-                onOpenSpecAutoStop={confirmOpenSpecAutoStop}
-                onOpenSpecAutoToggleCompact={() => setAppOpenSpecAutoRunbarCompact((value) => !value)}
-                onOpenSpecAutoHide={() => {
-                  if (appOpenSpecAutoProjection) setAppOpenSpecAutoRunbarHiddenRunId(appOpenSpecAutoProjection.runId);
-                }}
-                nonDevActiveAutoDeliverRuns={nonDevActiveAutoDeliverList}
-                onStopAutoDeliverRun={stopMachineAutoDeliverRun}
-                onViewDiscussions={() => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(null); setDiscussionInitialTab('team'); setShowDiscussionsPage(true); })}
-                onViewDiscussion={(fileId) => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(fileId); setDiscussionInitialTab('team'); setShowDiscussionsPage(true); })}
+                onViewDiscussions={() => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(null); setShowDiscussionsPage(true); })}
+                onViewDiscussion={(fileId) => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(fileId); setShowDiscussionsPage(true); })}
                 discussions={visibleTeamDiscussions}
                 nonDevActiveDiscussions={nonDevActiveMachineDiscussions}
                 nonDevStoppingDiscussionIds={nonDevStoppingDiscussionIds}
@@ -26173,7 +25667,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         <FloatingPanel
           id="discussions"
           title={trans('p2p.discussions.title')}
-          onClose={() => { setShowDiscussionsPage(false); setDiscussionInitialId(null); setDiscussionInitialTab('team'); }}
+          onClose={() => { setShowDiscussionsPage(false); setDiscussionInitialId(null); }}
           defaultW={800}
           defaultH={600}
           zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.discussions, isMobile ? 6500 : 5040)}
@@ -26183,9 +25677,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             <DiscussionsPage
               ws={wsRef.current}
               serverId={selectedServerId}
-              onBack={() => { setShowDiscussionsPage(false); setDiscussionInitialId(null); setDiscussionInitialTab('team'); }}
+              onBack={() => { setShowDiscussionsPage(false); setDiscussionInitialId(null); }}
               initialSelectedId={discussionInitialId}
-              initialTab={discussionInitialTab}
               liveDiscussions={discussions}
               // Audit fix (e940d73f-a8e / M7-A) — wire the active session
               // into requestScope. Without this, multi-project daemons fail
@@ -27742,15 +27235,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }}
         />
       )}
-
-      <OpenSpecAutoStopConfirmDialog
-        open={openSpecAutoStopConfirmTarget !== null}
-        message={trans('openspec.auto.confirm_stop')}
-        cancelLabel={trans('common.cancel')}
-        confirmLabel={trans('common.confirm')}
-        onClose={() => setOpenSpecAutoStopConfirmTarget(null)}
-        onConfirm={handleConfirmOpenSpecAutoStop}
-      />
 
       <SecurityAlertBanner />
 

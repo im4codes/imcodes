@@ -433,7 +433,10 @@ import {
   type MemoryMcpToolFamilyGateView,
 } from '../../shared/memory-ws.js';
 import { buildMemoryProjectionFallbackSource } from '../../shared/memory-projection-source-fallback.js';
-import { parseOpenSpecTasksMarkdown } from '../../shared/openspec-auto-deliver-validators.js';
+import {
+  OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE,
+  parseOpenSpecTasksMarkdown,
+} from '../../shared/openspec-auto-deliver.js';
 import { capFsGitStatusFiles, FS_SESSION_ROOT_PATH, FS_WRITE_ERROR, mergeFsGitStatusWithIgnored, type FsReadResponse } from '../shared/transport/fs.js';
 import { P2P_CONFIG_ERROR, P2P_CONFIG_MSG, MAX_P2P_PARTICIPANTS } from '../../shared/p2p-config-events.js';
 import { P2P_PRESET_DEFAULT_SUMMARY_PROMPT, P2P_WORKFLOW_SCHEMA_VERSION } from '../../shared/p2p-workflow-constants.js';
@@ -441,11 +444,6 @@ import { makeP2pWorkflowDiagnostic, type P2pWorkflowDiagnostic } from '../../sha
 import { compileP2pWorkflowDraft } from '../../shared/p2p-workflow-compiler.js';
 import { materializeOldAdvancedConfigToWorkflowDraft } from '../../shared/p2p-workflow-materialize.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
-import { OPENSPEC_AUTO_DELIVER_MSG } from '../../shared/openspec-auto-deliver-constants.js';
-import {
-  getActiveOpenSpecAutoDeliverRunsBlockingDaemonUpgrade,
-  handleOpenSpecAutoDeliverCommand,
-} from './openspec-auto-deliver-orchestrator.js';
 import { SESSION_GROUP_CLONE_MSG } from '../../shared/session-group-clone.js';
 import {
   EXECUTION_CLONE_KIND,
@@ -3433,12 +3431,6 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     case P2P_WORKFLOW_MSG.STATUS:
       void traceCommandAsync(cmd, 'web_command.p2p_status', () => handleP2pStatus(cmd, serverLink));
       break;
-    case OPENSPEC_AUTO_DELIVER_MSG.LAUNCH:
-    case OPENSPEC_AUTO_DELIVER_MSG.CONTINUE:
-    case OPENSPEC_AUTO_DELIVER_MSG.STOP:
-    case OPENSPEC_AUTO_DELIVER_MSG.STATUS_REQUEST:
-      void traceCommandAsync(cmd, 'web_command.openspec_auto_deliver', () => handleOpenSpecAutoDeliverCommand(cmd, serverLink));
-      break;
     case CC_PRESET_MSG.LIST:
       void handleCcPresetsList(cmd, serverLink);
       break;
@@ -3604,7 +3596,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
         .catch((err) => { logger.debug({ err }, 'repo callback command failed'); });
       break;
     default:
-      if (typeof cmd.type === 'string') {
+      if (typeof cmd.type === 'string' && cmd.type.startsWith(`${OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE}.`)) {
+        logger.debug({ type: cmd.type }, 'Ignoring retired legacy openspec_auto_deliver command');
+      } else if (typeof cmd.type === 'string') {
         logger.warn({ type: cmd.type }, 'Unknown web command type');
       }
   }
@@ -12476,7 +12470,6 @@ async function handleDaemonUpgrade(
   if (force) {
     const skippedBusy = {
       p2pRunIds: getActiveP2pRunsBlockingDaemonUpgrade().map((run) => run.id),
-      autoDeliverRunIds: getActiveOpenSpecAutoDeliverRunsBlockingDaemonUpgrade().map((run) => run.runId),
       activeMasterCompactions: getInflightMasterCompactionCount(),
       activeRemoteDesktop: hasActiveDaemonRemoteDesktopConnections(),
       activeSessions: getActiveSessionsBlockingDaemonUpgrade().map((reason) => reason.name),
@@ -12495,25 +12488,6 @@ async function handleDaemonUpgrade(
         type: DAEMON_MSG.UPGRADE_BLOCKED,
         reason: DAEMON_UPGRADE_BLOCK_REASON.P2P_ACTIVE,
         activeRunIds: activeRuns.map((run) => run.id),
-      });
-    } catch { /* ignore */ }
-    return;
-  }
-
-  const activeOpenSpecAutoDeliverRuns = force ? [] : getActiveOpenSpecAutoDeliverRunsBlockingDaemonUpgrade();
-  if (activeOpenSpecAutoDeliverRuns.length > 0) {
-    logger.warn({
-      targetVersion,
-      activeRunIds: activeOpenSpecAutoDeliverRuns.map((run) => run.runId),
-      activeRunStatuses: activeOpenSpecAutoDeliverRuns.map((run) => run.status),
-      activeRunStages: activeOpenSpecAutoDeliverRuns.map((run) => run.stage),
-    }, 'daemon.upgrade: blocked because OpenSpec Auto Deliver is active');
-    try {
-      serverLink?.send({
-        type: DAEMON_MSG.UPGRADE_BLOCKED,
-        reason: DAEMON_UPGRADE_BLOCK_REASON.AUTO_DELIVER_ACTIVE,
-        activeRunIds: activeOpenSpecAutoDeliverRuns.map((run) => run.runId),
-        activeOpenSpecAutoDeliverRuns,
       });
     } catch { /* ignore */ }
     return;

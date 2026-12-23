@@ -2643,7 +2643,11 @@
       "auto_commit_push": "감사 통과 후 자동 commit & push",
       "auto_commit_push_help": "사용자 기본값으로 저장됩니다. 감사 통과 후 agent에게 commit&push를 실행하게 합니다.",
       "continue": "계속",
-      "continuing": "계속하는 중..."
+      "continuing": "계속하는 중...",
+      "task_handoff_desc": "Brain이 proposal.md, design.md, tasks.md, specs/를 읽고 pair_create(필요 시 dependsOn)로 작업을 분해한 뒤 cron_create_self(>= 20분, until_complete)로 감시 크론을 생성합니다. 작업 콘솔에서 진행 상황을 추적·검증하고 완료 후 작업 종료 및 크론을 취소합니다.",
+      "dispatch_to_tasks": "작업 시스템으로 전달",
+      "dispatched_toast": "{{changeName}}을(를) Brain에 전달했습니다. 작업 콘솔에서 진행 상황을 확인하세요",
+      "invalid_change_name": "잘못된 OpenSpec 변경 이름입니다."
     },
     "propose_from_discussion_action": "최근 논의에서 생성",
     "propose_from_description_action": "아래 설명에서 생성",

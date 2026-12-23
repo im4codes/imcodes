@@ -35,7 +35,6 @@ import {
 } from '../../shared/direct-file-transfer.js';
 import { MSG_COMMAND_ACK } from '../../shared/ack-protocol.js';
 import { TRANSPORT_QUEUE_COMMANDS } from '../../shared/transport-queue-types.js';
-import { OPENSPEC_AUTO_DELIVER_MSG } from '../../shared/openspec-auto-deliver-constants.js';
 import { CC_PRESET_MSG } from '../../shared/cc-presets.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../shared/supervision-task-console.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
@@ -44,6 +43,7 @@ import { SESSION_INCOGNITO_CAPABILITY } from '../../shared/session-incognito-typ
 import { encodeSessionIdentityDirectHandle } from '../../shared/session-identity.js';
 import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
 import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
+import { OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE } from '../../shared/openspec-auto-deliver.js';
 
 function emitTurnAuthorityHello(daemon: MockWs, serverId: string, sentAt = Date.now(), extraCaps: string[] = []): void {
   daemon.emit('message', JSON.stringify({
@@ -1387,7 +1387,7 @@ describe('WsBridge share-scoped sockets', () => {
     expect(daemon.sentJson.some((msg) => msg.type === ASK_CANCEL_COMMAND)).toBe(false);
   });
 
-  it('allows a participant to start a covered sub-session and OpenSpec run while denying viewers', async () => {
+  it('allows a participant to start a covered sub-session while denying viewers and retiring legacy OpenSpec auto-deliver commands', async () => {
     const bridge = WsBridge.get(serverId);
     const target: ShareTarget = { kind: 'main', serverId, sessionName: 'deck_proj_brain' };
     const daemon = new MockWs();
@@ -1396,6 +1396,7 @@ describe('WsBridge share-scoped sockets', () => {
     await flushAsync();
     daemon.sent.length = 0;
 
+    const legacyLaunchType = `${OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE}.launch`;
     bridge.setShareCoverageResolverForTests(async () => coverage(target, 'participant', now));
     const participant = new MockWs();
     bridge.handleShareBrowserConnection(participant as never, 'participant-user', makeDb(), {
@@ -1410,7 +1411,7 @@ describe('WsBridge share-scoped sockets', () => {
       parentSession: 'deck_proj_brain',
     }));
     participant.emit('message', JSON.stringify({
-      type: OPENSPEC_AUTO_DELIVER_MSG.LAUNCH,
+      type: legacyLaunchType,
       requestId: 'openspec-launch-participant',
       sessionName: 'deck_proj_brain',
       changeName: 'participant-change',
@@ -1419,12 +1420,10 @@ describe('WsBridge share-scoped sockets', () => {
 
     expect(daemon.sentJson).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: 'subsession.start', id: 'new-child', parentSession: 'deck_proj_brain' }),
-      expect.objectContaining({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LAUNCH,
-        requestId: 'openspec-launch-participant',
-        sessionName: 'deck_proj_brain',
-        serverId,
-      }),
+    ]));
+    expect(daemon.sentJson.some((msg) => msg.type === legacyLaunchType)).toBe(false);
+    expect(participant.sentJson).toEqual(expect.arrayContaining([
+      expect.objectContaining({ originalType: legacyLaunchType, code: SHARE_REASONS.DIRECT_SURFACE_DENIED }),
     ]));
 
     bridge.setShareCoverageResolverForTests(async () => coverage(target, 'viewer', now));
@@ -1442,7 +1441,7 @@ describe('WsBridge share-scoped sockets', () => {
       parentSession: 'deck_proj_brain',
     }));
     viewer.emit('message', JSON.stringify({
-      type: OPENSPEC_AUTO_DELIVER_MSG.LAUNCH,
+      type: legacyLaunchType,
       requestId: 'openspec-launch-viewer',
       sessionName: 'deck_proj_brain',
       changeName: 'blocked-change',
@@ -1452,8 +1451,8 @@ describe('WsBridge share-scoped sockets', () => {
     expect(daemon.sentJson.some((msg) => msg.id === 'blocked-child' || msg.requestId === 'openspec-launch-viewer')).toBe(false);
     expect(viewer.sentJson).toEqual(expect.arrayContaining([
       expect.objectContaining({ originalType: 'subsession.start', code: SHARE_REASONS.ROLE_DENIED }),
-      expect.objectContaining({ originalType: OPENSPEC_AUTO_DELIVER_MSG.LAUNCH, code: SHARE_REASONS.ROLE_DENIED }),
     ]));
+    expect(viewer.sentJson.some((msg) => msg.originalType === legacyLaunchType)).toBe(true);
   });
 
   it('keeps the bridge command policy inventory aligned with the shared share policy', () => {
@@ -4526,94 +4525,4 @@ describe('WsBridge share-scoped sockets', () => {
     expect(daemon.sentJson.some((m) => m.type === TRANSPORT_MSG.LIST_MODELS)).toBe(false);
   });
 
-  it('allows targetless LIST_REQUEST for whole-server shares and restricts covered rows, while requiring sessionName on concrete shares', async () => {
-    const now = 1_800_000_000_000;
-    const bridge = WsBridge.get(serverId);
-    const db = makeDb();
-    const daemon = new MockWs();
-    bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-ws-openspec-list-key' } as never);
-    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
-    await flushAsync();
-
-    bridge.rememberOpenSpecAutoDeliverProjectionForTests({
-      runId: 'run-covered-a',
-      changeName: 'change-a',
-      owningMainSessionName: 'deck_app_brain',
-      targetImplementationSessionName: 'deck_app_brain',
-      projectionVersion: 1,
-      generation: 1,
-      status: 'implementation_task_loop',
-      stage: 'implementation_task_loop',
-    });
-    bridge.rememberOpenSpecAutoDeliverProjectionForTests({
-      runId: 'run-uncovered-b',
-      changeName: 'change-b',
-      owningMainSessionName: 'deck_other_brain',
-      targetImplementationSessionName: 'deck_other_brain',
-      projectionVersion: 1,
-      generation: 1,
-      status: 'implementation_task_loop',
-      stage: 'implementation_task_loop',
-    });
-
-    const serverTarget: ShareTarget = { kind: 'server', serverId };
-    const serverCov = { ...coverage(serverTarget, 'participant', now), serverParticipantAuthority: true };
-    bridge.setShareCoverageResolverForTests(async () => serverCov);
-    const serverSock = new MockWs();
-    bridge.handleShareBrowserConnection(serverSock as never, 'srv-part', db, {
-      ticketId: 'ticket-srv-part',
-      target: serverTarget,
-      snapshot: serverCov,
-    });
-    serverSock.sent.length = 0;
-
-    serverSock.emit('message', JSON.stringify({
-      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-      requestId: 'req-srv-list',
-    }));
-    await flushAsync();
-
-    const srvResp = serverSock.sentJson.find((m) => m.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE);
-    expect(srvResp).toMatchObject({
-      requestId: 'req-srv-list',
-      rows: expect.arrayContaining([
-        expect.objectContaining({ runId: 'run-covered-a' }),
-        expect.objectContaining({ runId: 'run-uncovered-b' }),
-      ]),
-    });
-
-    const mainTarget: ShareTarget = { kind: 'main', serverId, sessionName: 'deck_app_brain' };
-    const mainCov = coverage(mainTarget, 'participant', now);
-    bridge.setShareCoverageResolverForTests(async () => mainCov);
-    const mainSock = new MockWs();
-    bridge.handleShareBrowserConnection(mainSock as never, 'main-part', db, {
-      ticketId: 'ticket-main-part',
-      target: mainTarget,
-      snapshot: mainCov,
-    });
-    mainSock.sent.length = 0;
-
-    mainSock.emit('message', JSON.stringify({
-      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-      requestId: 'req-main-covered',
-      sessionName: 'deck_app_brain',
-    }));
-    mainSock.emit('message', JSON.stringify({
-      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-      requestId: 'req-main-uncovered',
-      sessionName: 'deck_other_brain',
-    }));
-    await flushAsync();
-
-    expect(mainSock.sentJson).toContainEqual(expect.objectContaining({
-      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
-      requestId: 'req-main-covered',
-      rows: [expect.objectContaining({ runId: 'run-covered-a' })],
-    }));
-    expect(mainSock.sentJson).toContainEqual(expect.objectContaining({
-      type: 'error',
-      code: SHARE_REASONS.DIRECT_SURFACE_DENIED,
-      originalType: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-    }));
-  });
 });

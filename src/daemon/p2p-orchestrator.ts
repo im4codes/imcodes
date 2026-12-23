@@ -73,7 +73,6 @@ import {
 import { makeP2pWorkflowDiagnostic, type P2pWorkflowDiagnostic } from '../../shared/p2p-workflow-diagnostics.js';
 import { evaluateP2pLogic } from '../../shared/p2p-workflow-logic-evaluator.js';
 import type { P2pWorkflowVariableValue } from '../../shared/p2p-workflow-types.js';
-import { OPENSPEC_AUTO_DELIVER_VERDICT_JSON_MAX_BYTES } from '../../shared/openspec-auto-deliver-constants.js';
 import {
   P2P_ROUTING_HISTORY_RETENTION_COUNT,
   P2P_SCRIPT_RETRIABLE_DIAGNOSTIC_CODES,
@@ -497,15 +496,6 @@ function extractFinalSummarySection(content: string): string {
   return finalSummaryIndex >= 0 ? content.slice(finalSummaryIndex) : content;
 }
 
-export function extractOpenSpecAutoDeliverStrictSegment(content: string): string | null {
-  const authoritativeSection = extractFinalSummarySection(content);
-  if (byteLength(authoritativeSection) > OPENSPEC_AUTO_DELIVER_VERDICT_JSON_MAX_BYTES) return null;
-  const matches = [...authoritativeSection.matchAll(/```json\s*([\s\S]*?)```/g)];
-  if (matches.length !== 1) return null;
-  const segment = matches[0]?.[0] ?? '';
-  return byteLength(segment) <= OPENSPEC_AUTO_DELIVER_VERDICT_JSON_MAX_BYTES ? segment : null;
-}
-
 /**
  * Audit fix (94b9b837-822 / N1) — module-level registry of "currently
  * running script aborter" per active P2P run. Lets `cancelP2pRun` and the
@@ -545,7 +535,6 @@ export function _setPairExecutionWaitTimingForTests(options: { timeoutMs?: numbe
 export function shouldUsePairExecutionForP2pRun(
   run: Partial<Pick<P2pRun, 'launchOrigin' | 'initiatorSession' | 'pairExecutionPolicy' | 'projectName'>>,
 ): boolean {
-  if (run.launchOrigin?.kind === 'openspec_auto_deliver') return false;
   if (typeof run.pairExecutionPolicy === 'boolean') return run.pairExecutionPolicy;
   const initiatorSession = run.initiatorSession?.trim();
   if (!initiatorSession) return false;
@@ -1553,14 +1542,11 @@ export async function startP2pRun(...args:
     initiatorSession,
     projectName: frozenProjectName,
   });
-  const admission = evaluateP2pLaunchAdmission({
+  evaluateP2pLaunchAdmission({
     mainSession,
     origin: opts.launchOrigin,
     activeRuns: listP2pRuns(),
   });
-  if (!admission.ok) {
-    throw new Error(`p2p_launch_blocked:${admission.reason}:${admission.activeAutoDeliverRunId}`);
-  }
   for (const t of targets) {
     if (resolveP2pSessionDomain(t.session) !== mainSession) {
       throw new Error(`Cross-domain P2P not supported: ${t.session} is not in ${mainSession}`);
@@ -3062,14 +3048,7 @@ async function executeChain(run: P2pRun, modeConfig: P2pMode | undefined, server
       const isFlowCycleEnd = (run.currentRound % pipelineLength) === 0;
       // OpenSpec Auto Deliver audit discussions are analysis-only by contract:
       // the repair is a SEPARATE dedicated dispatch (with the must-fix
-      // checklist) and the score comes from the acceptance audit. Running the
-      // generic "execute the original request" gate here just burns an extra
-      // execution turn + a follow-up confirmation turn on an audit-only
-      // request — and its single-hop marker deadline routinely failed on large
-      // repairs (handleAuditPoll tolerates that failure for exactly this
-      // reason). Skip the gate entirely for these runs.
-      const skipExecutionGate = run.launchOrigin?.kind === 'openspec_auto_deliver';
-      const shouldRunExecutionGate = (isFlowCycleEnd || isLastRound) && !skipExecutionGate;
+      const shouldRunExecutionGate = isFlowCycleEnd || isLastRound;
       const inlineExecutionSpec = shouldRunExecutionGate
         ? createPostSummaryExecutionSpec(run, {
           cycleIndex: Math.ceil(run.currentRound / pipelineLength),
@@ -4328,10 +4307,6 @@ async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null):
       }
     }
 
-    if (run.launchOrigin?.kind === 'openspec_auto_deliver' && authoritativeSegment.trim()) {
-      run.strictAuthoritativeResult = authoritativeSegment;
-    }
-
     await validateArtifactOutputsForRound(run, round, artifactBaseline).catch((err) => {
       failRun(run, 'failed', err instanceof Error ? err.message : String(err), serverLink);
     });
@@ -4658,15 +4633,10 @@ async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null):
   const resolvedFinalSummaryPrompt = finalRoundSummaryPrompt
     ?? legacyModeSummaryPrompt
     ?? 'Synthesize a final summary that captures the consensus, key decisions, and any remaining disagreements across all rounds.';
-  // Same Auto Deliver exemption as the legacy combo path above: audit
-  // discussions are analysis-only; the repair + scoring turns are dispatched
-  // by the auto-deliver orchestrator after this run completes.
-  const inlineExecutionSpec = run.launchOrigin?.kind === 'openspec_auto_deliver'
-    ? null
-    : createPostSummaryExecutionSpec(run, {
-      cycleIndex: 1,
-      cycleTotal: 1,
-    });
+  const inlineExecutionSpec = createPostSummaryExecutionSpec(run, {
+    cycleIndex: 1,
+    cycleTotal: 1,
+  });
   const workflowFinalSummaryExtra = run.finalSummaryExtraInstruction?.trim()
     ? `\n${run.finalSummaryExtraInstruction.trim()}`
     : '';
@@ -4716,9 +4686,6 @@ async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null):
   try {
     fullContent = await readFile(run.contextFilePath, 'utf8');
     run.resultSummary = fullContent.slice(-2000);
-    if (run.launchOrigin?.kind === 'openspec_auto_deliver') {
-      run.strictAuthoritativeResult = extractOpenSpecAutoDeliverStrictSegment(fullContent);
-    }
   } catch { /* ignore */ }
   run.completedAt = new Date().toISOString();
   transition(run, 'completed', serverLink);

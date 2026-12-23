@@ -679,10 +679,9 @@ describe('Global Non-Developer UI Mode', () => {
     });
   });
 
-  it('hides OpenSpec / Discussions / Repo in SubSessionBar and retains a safe Stop control only for active automation runs', async () => {
+  it('hides OpenSpec / Discussions / Repo in SubSessionBar and retains a safe Stop control only for active Team discussions', async () => {
     prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, true);
     const onStopDiscussion = vi.fn();
-    const onOpenSpecAutoStop = vi.fn();
     const ws = makeWs();
 
     const { container } = render(
@@ -697,18 +696,8 @@ describe('Global Non-Developer UI Mode', () => {
         onRestoreQuickClosed={vi.fn()}
         onRestart={vi.fn()}
         onNew={vi.fn()}
-        onViewAutoDeliver={vi.fn()}
         onViewDiscussions={vi.fn()}
         onViewRepo={vi.fn()}
-        openSpecAutoProjection={{
-          runId: 'run-1',
-          changeName: 'demo-change',
-          phase: 'implementing',
-          completedCount: 1,
-          totalCount: 3,
-          visibility: 'bar',
-        } as never}
-        onOpenSpecAutoStop={onOpenSpecAutoStop}
         discussions={[
           { id: 'disc-running', topic: 'Active', state: 'discussing', currentRound: 1, maxRounds: 2, completedHops: 0, totalHops: 2, activeAgent: 'codex', participants: [] },
           { id: 'disc-done', topic: 'Old', state: 'done', currentRound: 1, maxRounds: 1, completedHops: 2, totalHops: 2, activeAgent: null, participants: [] },
@@ -729,12 +718,10 @@ describe('Global Non-Developer UI Mode', () => {
       expect(container.querySelector('[data-onboarding="repo-page"]')).toBeNull();
     });
 
-    const stopOpenSpec = screen.getByTestId('nondev-active-openspec-stop');
+    expect(screen.queryByTestId('nondev-active-openspec-stop')).toBeNull();
     const stopDiscButtons = screen.getAllByTestId('nondev-active-discussion-stop');
     expect(stopDiscButtons).toHaveLength(1);
-    fireEvent.click(stopOpenSpec);
     fireEvent.click(stopDiscButtons[0]!);
-    expect(onOpenSpecAutoStop).toHaveBeenCalledTimes(1);
     expect(onStopDiscussion).toHaveBeenCalledWith('disc-running');
   });
 
@@ -1185,15 +1172,6 @@ describe('Global Non-Developer UI Mode', () => {
         onCloseAllOpen={vi.fn()}
         onRestoreQuickClosed={vi.fn()}
         onRestart={vi.fn()}
-        openSpecAutoProjection={{
-          runId: 'run-hidden-prev',
-          changeName: 'demo-change',
-          phase: 'implementing',
-          completedCount: 1,
-          totalCount: 2,
-          visibility: 'bar',
-        } as never}
-        onOpenSpecAutoStop={vi.fn()}
         discussions={[
           { id: 'disc-run-2', topic: 'Active', state: 'discussing', currentRound: 1, maxRounds: 2, completedHops: 0, totalHops: 2, activeAgent: 'codex', participants: [] },
         ]}
@@ -1211,7 +1189,7 @@ describe('Global Non-Developer UI Mode', () => {
       expect(container.querySelector('[data-testid="p2p-desktop-compact-toggle"]')).toBeNull();
       expect(container.querySelector('[data-testid="p2p-compact-toggle"]')).toBeNull();
       expect(railHost.querySelector('[data-testid="team-discussion-rail"]')).toBeNull();
-      expect(screen.getByTestId('nondev-active-openspec-stop')).toBeTruthy();
+      expect(screen.queryByTestId('nondev-active-openspec-stop')).toBeNull();
       expect(screen.getByTestId('nondev-active-discussion-stop')).toBeTruthy();
     });
     unmount();
@@ -1853,65 +1831,13 @@ describe('Global Non-Developer UI Mode', () => {
     expect(devOffSnapshotArg.mode).toBe(SUPERVISION_MODE.OFF);
     expect(devOffSnapshotArg.pairEngine).toBe('pairs');
     expect(devOffSnapshotArg.nonDeveloperAutoCollaboration).toBeUndefined();
-    onClickView.unmount();
-
-    // Turning Non-Developer Mode ON closes SessionControls' own OpenSpecAutoDeliverDetailsPanel
-    __resetSharedResourcesForTests();
-    __resetPrefCacheForTests();
-    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
-    const detailHandlers = new Set<(msg: Record<string, unknown>) => void>();
-    const detailWs = {
-      ...ws,
-      onMessage: (cb: (msg: Record<string, unknown>) => void) => {
-        detailHandlers.add(cb);
-        return () => detailHandlers.delete(cb);
-      },
-      send: vi.fn(),
-    };
-    const controlsWithDetails = render(
-      <>
-        <SessionControls
-          ws={detailWs as never}
-          connected
-          serverId="srv-1"
-          activeSession={makeBrainSession({ transportConfig: null })}
-          quickData={quickData}
-        />
-        <UsageFooter
-          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
-          sessionName="deck_app_brain"
-          agentType="claude-code-sdk"
-        />
-      </>,
-    );
-    fireEvent.click(await screen.findByText('OpenSpec'));
-    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('@shared/openspec-auto-deliver-constants.js');
-    for (const h of detailHandlers) {
-      h({
-        type: OPENSPEC_AUTO_DELIVER_MSG.PROJECTION,
-        projection: {
-          visibility: 'full',
-          projectionVersion: 1,
-          runId: 'ad-details-1',
-          changeName: 'demo-change',
-          presetId: 'standard',
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          owningMainSessionName: 'deck_app_brain',
-        },
-      });
-    }
-    fireEvent.click(await screen.findByText('openspec.auto.view'));
-    expect(await screen.findByTestId('openspec-auto-details')).toBeTruthy();
-
     fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
     await waitFor(() => {
-      expect(screen.queryByTestId('openspec-auto-details')).toBeNull();
+      expect(screen.getByTestId('nondev-supervision-toggle')).toBeTruthy();
     });
-    controlsWithDetails.unmount();
+    onClickView.unmount();
 
-    // 4) SubSessionBar keeps machine-wide Team + Auto-Deliver stop buttons visible with failed retry state
-    const onStopRun = vi.fn();
+    // 4) SubSessionBar keeps machine-wide Team stop buttons visible with failed retry state
     const stopBar = render(
       <SubSessionBar
         subSessions={[]}
@@ -1923,10 +1849,6 @@ describe('Global Non-Developer UI Mode', () => {
         onCloseAllOpen={vi.fn()}
         onRestoreQuickClosed={vi.fn()}
         onRestart={vi.fn()}
-        nonDevActiveAutoDeliverRuns={[
-          { runId: 'run-session-a', sessionName: 'deck_a_brain', stopPending: false, failed: true },
-        ]}
-        onStopAutoDeliverRun={onStopRun}
         nonDevActiveDiscussions={[
           { id: 'p2p_run-a', topic: 'Other session team', state: 'running', currentRound: 1, maxRounds: 2, completedHops: 0, totalHops: 2, participants: [] },
         ]}
@@ -1939,12 +1861,9 @@ describe('Global Non-Developer UI Mode', () => {
         serverId="srv-1"
       />,
     );
-    const autoStopBtn = screen.getByTestId('nondev-active-openspec-stop');
+    expect(screen.queryByTestId('nondev-active-openspec-stop')).toBeNull();
     const teamStopBtn = screen.getByTestId('nondev-active-discussion-stop');
-    expect(autoStopBtn.getAttribute('data-stop-failed')).toBe('true');
     expect(teamStopBtn.getAttribute('data-stop-failed')).toBe('true');
-    fireEvent.click(autoStopBtn);
-    expect(onStopRun).toHaveBeenCalledWith('run-session-a');
     stopBar.unmount();
   });
 });

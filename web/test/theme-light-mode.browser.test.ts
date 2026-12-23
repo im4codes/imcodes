@@ -1270,8 +1270,6 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   id: msg.id || 'disc-1',
                   content: '## Light Mode Convergence\\n\\n- Verified Desktop & Mobile surfaces\\n- Verified WCAG AA >= 4.5:1 across all state pills.',
                 });
-              } else if (type === 'openspec.auto_deliver.list') {
-                ws.emit({ type: 'openspec.auto_deliver.list_response', requestId: reqId, rows: [] });
               } else if (type === MEMORY_WS.PERSONAL_QUERY) {
                 ws.emit({
                   type: MEMORY_WS.PERSONAL_RESPONSE,

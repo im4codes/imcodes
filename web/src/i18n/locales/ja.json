@@ -2643,7 +2643,11 @@
       "auto_commit_push": "監査通過後に自動で commit & push",
       "auto_commit_push_help": "ユーザー設定として保存されます。監査通過後、agent に commit&push を実行させます。",
       "continue": "続行",
-      "continuing": "続行中..."
+      "continuing": "続行中...",
+      "task_handoff_desc": "Brain が proposal.md・design.md・tasks.md・specs/ を読み、pair_create（必要に応じて dependsOn）でタスク分解し、cron_create_self（>= 20分・until_complete）で監視ジョブを作成します。タスクコンソールで進捗確認と最終検証を行い、完了後にタスクを閉じて cron を解除します。",
+      "dispatch_to_tasks": "タスクシステムへ送信",
+      "dispatched_toast": "{{changeName}} を Brain に送信しました。進捗はタスクコンソールで確認できます",
+      "invalid_change_name": "無効な OpenSpec 変更名です。"
     },
     "propose_from_discussion_action": "直近の議論から生成",
     "propose_from_description_action": "下の説明から生成",

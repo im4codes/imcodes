@@ -175,18 +175,12 @@ import { boundedVisualViewportHeight, createSettledViewportUpdater } from '../vi
 import { getMobileKeyboardState, measureMobileKeyboardShrink } from '../mobile-keyboard.js';
 import { buildExecutionTemplateLabel } from '../execution-template-label.js';
 import { formatLabel, formatSessionTabLabel } from '../format-label.js';
-import {
-  OpenSpecAutoDeliverCurrentRunEntry,
-  OpenSpecAutoDeliverDetailsPanel,
-  OpenSpecAutoDeliverLauncher,
-} from './OpenSpecAutoDeliver.js';
+import { buildOpenSpecTaskDeliveryPrompt, validateOpenSpecChangeSlug } from '@shared/openspec-auto-deliver.js';
+import { OpenSpecAutoDeliverLauncher } from './OpenSpecAutoDeliver.js';
 import { OpenSpecChangeRow } from './OpenSpecChangeRow.js';
-import { useOpenSpecAutoDeliver } from '../hooks/useOpenSpecAutoDeliver.js';
 import { requestActiveTimelineRefreshAfterUserAction } from '../hooks/useTimeline.js';
 import { isIncognitoTimelineSession } from '../incognito-session-registry.js';
 import { isIncognitoSession } from '@shared/session-incognito-types.js';
-import { isOpenSpecAutoDeliverActiveProjection } from '../openspec-auto-deliver.js';
-import type { OpenSpecAutoDeliverMaterializedLimits, OpenSpecAutoDeliverPresetId } from '../openspec-auto-deliver.js';
 import { isFutureWorkflowSchema } from '@shared/p2p-workflow-validators.js';
 import {
   P2P_CAPABILITY_FRESHNESS_TTL_MS,
@@ -1059,6 +1053,10 @@ interface Props {
   onAfterAction?: () => void;
   /** Non-blocking error toast callback from parent shell. */
   onErrorToast?: (message: string) => void;
+  /** Non-blocking success toast callback from parent shell. */
+  onSuccessToast?: (message: string) => void;
+  /** Open/focus the Task Console (e.g. after dispatching an OpenSpec delivery to Brain). */
+  onOpenTaskConsole?: () => void;
   /** Called when stop is confirmed — immediately removes tab from state. */
   onStopProject?: (project: string) => void;
   /** Called when Rename is selected in the menu. */
@@ -4101,7 +4099,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   );
 });
 
-export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
   const latestActiveSessionRef = useRef<SessionInfo | null | undefined>(activeSession);
   latestActiveSessionRef.current = activeSession;
   const resolveLiveSession = useCallback(
@@ -4957,8 +4955,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [openSpecExpandedChange, setOpenSpecExpandedChange] = useState<string | null>(null);
   const [openSpecFolderPath, setOpenSpecFolderPath] = useState<string | null>(null);
   const [openSpecAutoLauncherChange, setOpenSpecAutoLauncherChange] = useState<string | null>(null);
-  const [openSpecAutoLaunchingChange, setOpenSpecAutoLaunchingChange] = useState<string | null>(null);
-  const [openSpecAutoDetailsOpen, setOpenSpecAutoDetailsOpen] = useState(false);
   const [openSpecLayoutTick, setOpenSpecLayoutTick] = useState(0);
   const [model, setModel] = useState<ModelChoice | null>(loadModel);
   const [codexModel, setCodexModel] = useState<CodexModelChoice | null>(loadCodexModelPreference);
@@ -5076,15 +5072,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     isAgentless: activeSession?.agentType === 'shell' || activeSession?.agentType === 'script',
   });
   const showRunningSweep = !compact && activeSessionLiveStatus.sweep;
-  const openSpecAutoDeliver = useOpenSpecAutoDeliver({
-    ws,
-    serverId,
-    sessionName: activeSession?.name,
-    openSpecOpen,
-  });
-  const openSpecAutoProjection = openSpecAutoDeliver.projection;
-  const openSpecAutoActive = isOpenSpecAutoDeliverActiveProjection(openSpecAutoProjection);
-  const openSpecAutoActionLockReason = openSpecAutoActive ? t('openspec.auto.lock_manual_actions') : undefined;
   const effectiveRuntimeType = activeSession ? resolveSessionInfoRuntimeType(activeSession) : undefined;
   const transportSendShouldQueue = effectiveRuntimeType === 'transport'
     && !!activeSession
@@ -6377,7 +6364,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   useEffect(() => {
     if (!nonDeveloperMode) return;
-    setOpenSpecAutoDetailsOpen(false);
     setOpenSpecOpen(false);
     setOpenSpecAutoLauncherChange(null);
     setAutoOpen(false);
@@ -7291,7 +7277,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setOpenSpecExpandedChange(null);
     setOpenSpecFolderPath(null);
     setOpenSpecAutoLauncherChange(null);
-    setOpenSpecAutoDetailsOpen(false);
     openSpecRequestIdRef.current = null;
     openSpecTaskStatsRequestIdRef.current = null;
   }, [activeSession?.projectDir, clearOpenSpecRequestTimer]);
@@ -8977,26 +8962,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setOpenSpecExecuteMenu(null);
     setOpenSpecAutoLauncherChange(changeName);
   }, []);
-
-  const launchOpenSpecAutoDeliver = useCallback((changeName: string, presetId: OpenSpecAutoDeliverPresetId, options?: {
-    selectedTeamComboId: string;
-    materializedLimits: OpenSpecAutoDeliverMaterializedLimits;
-    locale?: string;
-    autoCommitPush: boolean;
-  }) => {
-    const requestId = openSpecAutoDeliver.launch({ changeName, presetId, ...options });
-    if (!requestId) return;
-    setOpenSpecAutoLaunchingChange(changeName);
-  }, [openSpecAutoDeliver]);
-
-  useEffect(() => {
-    if (!openSpecAutoLaunchingChange || !openSpecAutoProjection) return;
-    if (openSpecAutoProjection.changeName !== openSpecAutoLaunchingChange) return;
-    setOpenSpecAutoLaunchingChange(null);
-    setOpenSpecAutoLauncherChange(null);
-    setOpenSpecOpen(false);
-    setOpenSpecAutoDetailsOpen(true);
-  }, [openSpecAutoLaunchingChange, openSpecAutoProjection]);
 
   const openP2pConfigPanel = useCallback((tab: P2pConfigTab = 'participants') => {
     const open = () => {
@@ -11026,6 +10991,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const sendOpenSpecPrompt = useCallback((text: string) => {
     finalizeSend({ text, extra: {} }, { clearComposer: false });
   }, [finalizeSend]);
+
+  const launchOpenSpecAutoDeliver = useCallback((changeName: string, options: { autoCommitPush: boolean }) => {
+    const slugResult = validateOpenSpecChangeSlug(changeName);
+    if (!slugResult.ok) {
+      onErrorToast?.(t('openspec.auto.invalid_change_name'));
+      return;
+    }
+    const prompt = buildOpenSpecTaskDeliveryPrompt({
+      changeName: slugResult.value,
+      autoCommitPush: options.autoCommitPush,
+      locale: i18n.language,
+    });
+    sendOpenSpecPrompt(prompt);
+    setOpenSpecAutoLauncherChange(null);
+    setOpenSpecOpen(false);
+    onOpenTaskConsole?.();
+    onSuccessToast?.(t('openspec.auto.dispatched_toast', { changeName: slugResult.value }));
+  }, [i18n.language, onErrorToast, onOpenTaskConsole, onSuccessToast, sendOpenSpecPrompt, t]);
 
   // Voice is an alternate editor for the same composer, not a separate send
   // lane. Reuse the ordinary payload builder so the current attachment/quote/
@@ -16073,16 +16056,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         </div>,
         document.body,
       )}
-      {!nonDeveloperMode && openSpecAutoDetailsOpen && (
-        <OpenSpecAutoDeliverDetailsPanel
-          projection={openSpecAutoProjection}
-          stopPending={openSpecAutoDeliver.stopPending}
-          continuePending={openSpecAutoDeliver.continuePending}
-          onClose={() => setOpenSpecAutoDetailsOpen(false)}
-          onStop={() => { openSpecAutoDeliver.stop(); }}
-          onContinue={() => { openSpecAutoDeliver.continueRun(); }}
-        />
-      )}
       {/* Header control row — compact mode keeps meta controls and Stop + Target Machine
           adjacent, while hiding terminal shortcut keys cleanly. */}
       {!hideShortcuts && (!compact || showCompactMetaControls || isTransport || isShellLike) && (() => {
@@ -16703,12 +16676,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             {openSpecOpen && renderOpenSpecDropdown(
               <>
                 <div class="openspec-dropdown-scroll">
-                {openSpecAutoProjection && (
-                  <OpenSpecAutoDeliverCurrentRunEntry
-                    projection={openSpecAutoProjection}
-                    onView={() => setOpenSpecAutoDetailsOpen(true)}
-                  />
-                )}
                 <div class="p2p-menu-section-label openspec-section-label">{t('openspec.changes')}</div>
                 {openSpecLoading && (
                   <div class="p2p-menu-section-label openspec-section-meta">{t('common.loading')}</div>
@@ -16731,8 +16698,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     mobile={isOpenSpecMobile}
                     expanded={openSpecExpandedChange === changeName}
                     auditMenuOpen={openSpecAuditMenu === changeName}
-                    actionsDisabled={openSpecAutoActive}
-                    disabledReason={openSpecAutoActionLockReason}
                     onAppendReference={() => {
                       if (!openSpecChangesPath) return;
                       appendToInput([toComposerReference(`${openSpecChangesPath}/${changeName}`)]);
@@ -16819,16 +16784,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 <OpenSpecAutoDeliverLauncher
                   open={!!openSpecAutoLauncherChange}
                   changeName={openSpecAutoLauncherChange}
-                  conflictProjection={openSpecAutoProjection}
-                  launchPending={openSpecAutoDeliver.launchPending}
-                  error={openSpecAutoDeliver.lastError}
                   onClose={() => {
-                    openSpecAutoDeliver.clearError();
-                    setOpenSpecAutoLaunchingChange(null);
                     setOpenSpecAutoLauncherChange(null);
                   }}
                   onLaunch={launchOpenSpecAutoDeliver}
-                  onViewCurrent={() => setOpenSpecAutoDetailsOpen(true)}
                 />
                 <div class="openspec-dropdown-footer">
                   <div class="openspec-change-action-wrap openspec-footer-action-wrap">
@@ -16838,10 +16797,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                       ref={(el) => {
                         openSpecProposeButtonRef.current = el;
                       }}
-                      disabled={openSpecAutoActive}
-                      title={openSpecAutoActionLockReason}
                       onClick={() => {
-                        if (openSpecAutoActive) return;
                         setOpenSpecAuditMenu(null);
                         setOpenSpecAutoLauncherChange(null);
                         setOpenSpecExecuteMenu(null);
@@ -17162,11 +17118,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             class={`shortcut-btn p2p-mode-btn${p2pMode === 'solo' ? ' p2p-mode-btn-solo' : ''}`}
             data-onboarding="p2p-mode"
             onClick={() => {
-              if (openSpecAutoActive) return;
               setP2pOpen((o) => !o);
             }}
-            disabled={participantControlDisabled || openSpecAutoActive}
-            title={openSpecAutoActionLockReason ?? (p2pMode === 'solo' ? getP2pModeLabel('solo', t) : `${t('p2p.team_button', 'Team')}: ${getP2pModeLabel(p2pMode, t)}`)}
+            disabled={participantControlDisabled}
+            title={p2pMode === 'solo' ? getP2pModeLabel('solo', t) : `${t('p2p.team_button', 'Team')}: ${getP2pModeLabel(p2pMode, t)}`}
             style={{ color: getP2pModeColor(p2pMode), fontSize: 10, fontWeight: p2pMode === 'solo' ? 600 : 700 }}
           >
             {p2pMode === 'solo' ? getP2pModeLabel('solo', t) : `${t('p2p.team_button', 'Team')}:${getP2pModeLabel(p2pMode, t)}`}
@@ -17174,8 +17129,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <button
             class="shortcut-btn p2p-settings-btn"
             onClick={() => { setP2pOpen(false); openP2pConfigPanel('participants'); }}
-            disabled={participantControlDisabled || openSpecAutoActive}
-            title={openSpecAutoActionLockReason ?? t('p2p.settings_title')}
+            disabled={participantControlDisabled}
+            title={t('p2p.settings_title')}
             aria-label={t('p2p.settings_button')}
           >
             <span class="p2p-settings-icon" aria-hidden="true">⚙</span>

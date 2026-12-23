@@ -159,7 +159,6 @@ export const MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE = [
   'test/shared/memory-noise-patterns.test.ts',
   'test/shared/metrics.test.ts',
   'test/shared/models-options.test.ts',
-  'test/shared/openspec-auto-deliver.test.ts',
   'test/shared/openspec-prompt-templates.test.ts',
   'test/shared/p2p-advanced.test.ts',
   'test/shared/p2p-execution-marker.test.ts',

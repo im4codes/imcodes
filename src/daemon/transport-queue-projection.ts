@@ -201,7 +201,6 @@ export type TransportQueueSnapshotSource =
   | 'lifecycle'
   | 'send_tool'
   | 'p2p_orchestrator'
-  | 'openspec_auto_deliver'
   | 'timeline_emitter'
   | 'server_bridge'
   | 'test'

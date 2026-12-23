@@ -2643,7 +2643,11 @@
       "auto_commit_push": "Confirmar y enviar automáticamente tras aprobar la auditoría",
       "auto_commit_push_help": "Se guarda como tu preferencia. Tras aprobar la auditoría, el agente recibe commit&push.",
       "continue": "Continuar",
-      "continuing": "Continuando..."
+      "continuing": "Continuando...",
+      "task_handoff_desc": "Brain leerá proposal.md, design.md, tasks.md y specs/, dividirá el cambio en tareas con pair_create (y dependsOn si hace falta), creará un cron de supervisión con cron_create_self (>= 20m, until_complete), seguirá y verificará todo en la consola de tareas, cerrará las tareas y cancelará el cron.",
+      "dispatch_to_tasks": "Enviar al sistema de tareas",
+      "dispatched_toast": "Se envió {{changeName}} a Brain — sigue el progreso en la consola de tareas",
+      "invalid_change_name": "Nombre de cambio OpenSpec no válido."
     },
     "propose_from_discussion_action": "Desde la discusión reciente",
     "propose_from_description_action": "Desde la descripción de abajo",
