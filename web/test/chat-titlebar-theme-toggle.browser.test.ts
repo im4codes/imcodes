@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { APP_THEME_MODE, APP_THEME_STORAGE_KEY } from '../../shared/theme.js';
 import { TASK_PAIR_TIMELINE_EVENT } from '../../shared/task-pair.js';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 function resolveChromiumExecutable(chromiumPkg: typeof import('playwright').chromium): string | null {
   const override = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
@@ -168,6 +169,7 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
 

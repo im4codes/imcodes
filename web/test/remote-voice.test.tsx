@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
@@ -109,9 +109,17 @@ import {
   startRemoteVoiceSession,
 } from '../src/remote-voice-client.js';
 import { getNativeRawPcmCapture } from '../src/voice-recognition-backend.js';
+import { createRemoteVoiceOpusEncoder } from '../src/remote-voice-opus.js';
 import type { PcAppRemoteVoiceEvent, PcAppRemoteVoiceProviderInfo } from '../src/native-platform.js';
 
 import { FakeWebSocket } from './helpers/remote-voice-websocket.js';
+
+beforeAll(async () => {
+  // Warm up lazy libopus-wasm initialization under real timers so fake-timer
+  // remote voice tests do not race cold WASM compilation before WS creation.
+  const encoder = await createRemoteVoiceOpusEncoder();
+  encoder?.free();
+});
 
 function resetBridge(b: typeof streamingBridge) {
   b.listeners = {};
@@ -325,7 +333,12 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     await waitFor(() => expect(stopRemoteSessionMock).toHaveBeenCalledWith({ sessionId: 's1', abort: false }));
     ipcListener?.({ type: 'voice.session.end', sessionId: 's1' });
 
-    const sentFrames = ws.sent.slice(2).map((s) => JSON.parse(s));
+    const rawAfterRegister = ws.sent.slice(2).map((s) => JSON.parse(s));
+    const opusRegisters = rawAfterRegister.filter((frame) => frame.type === 'voice.provider.register');
+    for (const frame of opusRegisters) {
+      expect(frame).toMatchObject({ deviceId: 'dev-mac-1', supportedCodecs: ['opus', 'pcm16'] });
+    }
+    const sentFrames = rawAfterRegister.filter((frame) => frame.type !== 'voice.provider.register');
     expect(sentFrames).toEqual([
       { type: 'voice.session.ready', sessionId: 's1' },
       { type: 'voice.session.result', sessionId: 's1', text: '绝密语音文本', isFinal: true },

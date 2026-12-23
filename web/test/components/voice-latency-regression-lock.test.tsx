@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render } from '@testing-library/preact';
 import { FakeWebSocket } from '../helpers/remote-voice-websocket.js';
 import type { RemoteVoiceProviderInfo } from '@shared/remote-voice.js';
@@ -67,6 +67,7 @@ import {
   hasRemoteVoiceCapturePrime,
   resetRemoteVoiceClientForTesting,
 } from '../../src/remote-voice-client.js';
+import { createRemoteVoiceOpusEncoder } from '../../src/remote-voice-opus.js';
 import type { SessionInfo } from '../../src/types.js';
 
 const SLOW_IPC_MS = 400;
@@ -159,6 +160,13 @@ describe('hold-to-talk latency regression lock (real composer, overlay and voice
     resetRemoteVoiceClientForTesting({ ...snapshot, fetchedAt: Date.now() });
     api.fetchRemoteVoiceProviders.mockResolvedValue(snapshot);
   }
+
+  beforeAll(async () => {
+    // Warm up lazy libopus-wasm initialization under real timers so cold CI workers
+    // cannot stall startRemoteVoiceSession's fake-timer WS connect window.
+    const encoder = await createRemoteVoiceOpusEncoder();
+    encoder?.free();
+  });
 
   beforeEach(async () => {
     vi.useFakeTimers();

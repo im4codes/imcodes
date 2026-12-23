@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -155,7 +156,9 @@ describe('ask.question multi-card deck & multi-question layout + mobile touch sw
             loader: 'js',
           }));
         },
-      }],
+      },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
     });
 
     const browser = await chromium.launch({ headless: true });

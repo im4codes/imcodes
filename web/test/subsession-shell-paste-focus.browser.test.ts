@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 describe('SubSessionWindow shell focus & paste real Chromium verification', () => {
   it('restores xterm focus when reactivated over another composer, accepts paste events, and sends clipboard via terminal-paste-btn on desktop and mobile', { timeout: 45000 }, async () => {
@@ -18,7 +19,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
       return;
     }
 
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '..');
     const subWinPath = resolve(webDir, 'src/components/SubSessionWindow.tsx');
@@ -112,7 +113,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
       };
     `;
 
-    const bundle = buildSync({
+    const bundle = (await build({
       absWorkingDir: webDir,
       stdin: { contents: harnessEntry, resolveDir: webDir, loader: 'tsx' },
       define: {
@@ -120,6 +121,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       loader: { '.css': 'empty' },
       jsx: 'automatic',
       jsxImportSource: 'preact',
@@ -130,7 +132,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
         react: require.resolve('preact/compat'),
         'react-dom': require.resolve('preact/compat'),
       },
-    }).outputFiles[0].text;
+    })).outputFiles[0].text;
 
     const browser = await chromium.launch({
       executablePath,
@@ -331,7 +333,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
       return;
     }
 
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '..');
     const subWinPath = resolve(webDir, 'src/components/SubSessionWindow.tsx');
@@ -406,7 +408,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
       };
     `;
 
-    const bundle = buildSync({
+    const bundle = (await build({
       absWorkingDir: webDir,
       stdin: { contents: harnessEntry, resolveDir: webDir, loader: 'tsx' },
       define: {
@@ -414,6 +416,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       loader: { '.css': 'empty' },
       jsx: 'automatic',
       jsxImportSource: 'preact',
@@ -424,7 +427,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
         react: require.resolve('preact/compat'),
         'react-dom': require.resolve('preact/compat'),
       },
-    }).outputFiles[0].text;
+    })).outputFiles[0].text;
 
     const browser = await chromium.launch({
       executablePath,

@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
 
 const TEST_VIEWPORTS = [
   { width: 320, height: 568 },
@@ -22,14 +23,14 @@ describe('MobileSwipeHud real Chromium geometry & responsive wrapping', () => {
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '../..');
     const componentPath = resolve(webDir, 'src/components/MobileSwipeHud.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
     const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
 
-    const compiled = buildSync({
+    const compiled = await build({
       absWorkingDir: webDir,
       stdin: {
         contents: `
@@ -46,6 +47,7 @@ describe('MobileSwipeHud real Chromium geometry & responsive wrapping', () => {
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       jsx: 'automatic',
       jsxImportSource: 'preact',
       platform: 'browser',
@@ -332,14 +334,14 @@ describe('MobileSwipeHud real Chromium geometry & responsive wrapping', () => {
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '../..');
     const componentPath = resolve(webDir, 'src/components/MobileSwipeHud.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
     const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
 
-    const compiled = buildSync({
+    const compiled = await build({
       absWorkingDir: webDir,
       stdin: {
         contents: `
@@ -356,6 +358,7 @@ describe('MobileSwipeHud real Chromium geometry & responsive wrapping', () => {
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       jsx: 'automatic',
       jsxImportSource: 'preact',
       platform: 'browser',

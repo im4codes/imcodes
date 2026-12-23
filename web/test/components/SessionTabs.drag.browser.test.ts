@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -114,7 +115,9 @@ describe('SessionTabs real-Chromium mouse drag-to-reorder', () => {
             loader: 'js',
           }));
         },
-      }],
+      },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
     });
     const bundleCode = compiled.outputFiles[0].text;
 

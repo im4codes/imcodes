@@ -8,6 +8,7 @@ import { createUser, createServer, upsertDbSession, createSubSession } from '../
 import { createOrUpdateShare, updateShare } from '../src/db/tab-sharing.js';
 import { tabSharingRoutes } from '../src/routes/tab-sharing.js';
 import { signJwt } from '../src/security/crypto.js';
+import { acquireServerShareBoundaryLockTx } from '../src/security/server-share-boundary.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import type { ShareTarget } from '../../shared/tab-sharing.js';
 
@@ -102,6 +103,9 @@ it('concurrent role-only and grant-only PATCHes validate against the locked curr
   let entered!: () => void, release!: () => void;
   const ready = new Promise<void>((r) => { entered = r; }), gate = new Promise<void>((r) => { release = r; });
   const downgrade = db.transaction(async (tx) => {
+    // Match updateShare's canonical lock order (boundary advisory lock -> share row lock)
+    // so the concurrent grant blocks cleanly instead of deadlocking (AB/BA).
+    await acquireServerShareBoundaryLockTx(tx, s.serverId);
     await tx.queryOne('SELECT id FROM server_shares WHERE id=$1 FOR UPDATE', [s.shareId]);
     entered(); await gate;
     return updateShare(tx, { shareId: s.shareId, serverId: s.serverId, role: 'viewer', now: Date.now() });

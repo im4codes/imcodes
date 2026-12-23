@@ -16,6 +16,7 @@ import {
   type UnifiedServerItem,
 } from '../src/unified-server-projection.js';
 import type { SharedEntrySummary } from '../src/api.js';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const require = createRequire(import.meta.url);
 const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
@@ -552,6 +553,7 @@ describe('Chromium responsive layout and interaction verification', () => {
             }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
     clientBundle = bundleResult.outputFiles[0].text;

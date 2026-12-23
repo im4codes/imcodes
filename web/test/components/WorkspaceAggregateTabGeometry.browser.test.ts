@@ -7,6 +7,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { encodeWorkspaceAggregateTabId, type ResolvedWorkspaceAggregateTab } from '../../src/workspace-aggregate.js';
+import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -162,6 +163,7 @@ describe('Workspace aggregate tab server badge geometry in Chromium', () => {
             }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
 

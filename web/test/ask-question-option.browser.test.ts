@@ -7,6 +7,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -186,7 +187,9 @@ describe('ask.question option clickability & real computed styles in Chromium', 
             loader: 'js',
           }));
         },
-      }],
+      },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
     });
 
     const browser = await chromium.launch({ headless: true, executablePath });
@@ -833,7 +836,9 @@ describe('ask.question option clickability & real computed styles in Chromium', 
             loader: 'js',
           }));
         },
-      }],
+      },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
     });
 
     const browser = await chromium.launch({ headless: true, executablePath });
@@ -1032,7 +1037,9 @@ describe('ask.question option clickability & real computed styles in Chromium', 
             loader: 'js',
           }));
         },
-      }],
+      },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
     });
 
     const browser = await chromium.launch({ headless: true, executablePath });

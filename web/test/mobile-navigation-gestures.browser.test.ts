@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 describe('mobile-navigation-gestures real Chromium touch & unmount recovery', () => {
   it('supports consecutive 1-finger long-press multi-step drags across DOM unmount in Chromium CDP', { timeout: 45000 }, async () => {
@@ -14,11 +15,11 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const gesturesPath = resolve(here, '../src/mobile-navigation-gestures.ts');
 
-    const compiled = buildSync({
+    const compiled = await build({
       stdin: {
         contents: `
           import { attachMobileNavigationGestures } from ${JSON.stringify(gesturesPath)};
@@ -50,6 +51,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       platform: 'browser',
     });
 
@@ -112,11 +114,11 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const gesturesPath = resolve(here, '../src/mobile-navigation-gestures.ts');
 
-    const compiled = buildSync({
+    const compiled = await build({
       stdin: {
         contents: `
           import { attachMobileNavigationGestures } from ${JSON.stringify(gesturesPath)};
@@ -135,6 +137,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       platform: 'browser',
     });
 
@@ -181,11 +184,11 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const gesturesPath = resolve(here, '../src/mobile-navigation-gestures.ts');
 
-    const compiled = buildSync({
+    const compiled = await build({
       stdin: {
         contents: `
           import { attachMobileNavigationGestures } from ${JSON.stringify(gesturesPath)};
@@ -206,6 +209,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       platform: 'browser',
     });
 

@@ -10,6 +10,7 @@ import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE } from '../src/workspace-aggregate-colors.js';
 import { APP_THEME_MODE, APP_THEME_STORAGE_KEY } from '../../shared/theme.js';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 function decodePngPixels(pngBuffer: Buffer): { width: number; height: number; getRgb: (x: number, y: number) => [number, number, number] } {
   const ihdrLen = pngBuffer.readUInt32BE(8);
@@ -367,6 +368,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
     const bundleCode = compiled.outputFiles[0].text;
@@ -3026,7 +3028,9 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             loader: 'js',
           }));
         },
-      }],
+      },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
     });
 
     const bundleJs = bundleResult.outputFiles[0].text;
