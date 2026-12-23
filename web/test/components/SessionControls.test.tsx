@@ -3012,6 +3012,133 @@ afterEach(() => {
     expect(onErrorToast).not.toHaveBeenCalled();
   });
 
+  it.each(['resolve', 'reject'] as const)(
+    'ignores delayed OpenSpec HTTP fallback %s after unmounting session A and mounting session B',
+    async (settlement) => {
+      const ws = makeWs();
+      ws.sendSessionCommandUrgent.mockImplementation(() => {
+        throw new Error('socket closed');
+      });
+      let resolveHttp!: () => void;
+      let rejectHttp!: (err: Error) => void;
+      sendSessionViaHttpMock.mockImplementationOnce(
+        () => new Promise<void>((resolve, reject) => {
+          resolveHttp = resolve;
+          rejectHttp = reject;
+        }),
+      );
+      const onOpenTaskConsole = vi.fn();
+      const onSuccessToast = vi.fn();
+      const onErrorToast = vi.fn();
+
+      const viewA = render(
+        <SessionControls
+          ws={ws as any}
+          activeSession={makeSession({ name: 'deck_a_brain', projectDir: '/repo-a', agentType: 'codex' })}
+          quickData={makeQuickData() as any}
+          serverId="srv-1"
+          onOpenTaskConsole={onOpenTaskConsole}
+          onSuccessToast={onSuccessToast}
+          onErrorToast={onErrorToast}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
+      ws.emit({
+        type: 'fs.ls_response',
+        requestId: 'openspec-request',
+        status: 'ok',
+        resolvedPath: '/repo-a/openspec/changes',
+        entries: [
+          { name: 'change-a', path: '/repo-a/openspec/changes/change-a', isDir: true, hidden: false },
+        ],
+      });
+      await flushAsync();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
+      fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
+      expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+
+      // Simulate SessionPane unmounting session A and mounting session B
+      viewA.unmount();
+      render(
+        <SessionControls
+          ws={ws as any}
+          activeSession={makeSession({ name: 'deck_b_brain', projectDir: '/repo-b', agentType: 'codex' })}
+          quickData={makeQuickData() as any}
+          serverId="srv-1"
+          onOpenTaskConsole={onOpenTaskConsole}
+          onSuccessToast={onSuccessToast}
+          onErrorToast={onErrorToast}
+        />,
+      );
+
+      if (settlement === 'resolve') resolveHttp();
+      else rejectHttp(new Error('http 503'));
+      await flushAsync();
+
+      expect(onOpenTaskConsole).not.toHaveBeenCalled();
+      expect(onSuccessToast).not.toHaveBeenCalled();
+      expect(onErrorToast).not.toHaveBeenCalled();
+    },
+  );
+
+  it('invalidates a pending OpenSpec HTTP fallback when the outer OpenSpec dropdown closes', async () => {
+    const ws = makeWs();
+    ws.sendSessionCommandUrgent.mockImplementation(() => {
+      throw new Error('socket closed');
+    });
+    let resolveHttp!: () => void;
+    sendSessionViaHttpMock.mockImplementationOnce(
+      () => new Promise<void>((resolve) => {
+        resolveHttp = resolve;
+      }),
+    );
+    const onOpenTaskConsole = vi.fn();
+    const onSuccessToast = vi.fn();
+    const onErrorToast = vi.fn();
+
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
+        quickData={makeQuickData() as any}
+        serverId="srv-1"
+        onOpenTaskConsole={onOpenTaskConsole}
+        onSuccessToast={onSuccessToast}
+        onErrorToast={onErrorToast}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
+    ws.emit({
+      type: 'fs.ls_response',
+      requestId: 'openspec-request',
+      status: 'ok',
+      resolvedPath: '/repo/openspec/changes',
+      entries: [
+        { name: 'change-a', path: '/repo/openspec/changes/change-a', isDir: true, hidden: false },
+      ],
+    });
+    await flushAsync();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
+    fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
+    expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+
+    // Outer close (outside mousedown) bypasses launcher's own onClose
+    fireEvent.mouseDown(document.body);
+    await flushAsync();
+    expect(screen.queryByTestId('openspec-auto-launcher')).toBeNull();
+
+    resolveHttp();
+    await flushAsync();
+
+    expect(onOpenTaskConsole).not.toHaveBeenCalled();
+    expect(onSuccessToast).not.toHaveBeenCalled();
+    expect(onErrorToast).not.toHaveBeenCalled();
+  });
+
     it('opens an openspec change folder in the file browser and can insert files from it', async () => {
     const ws = makeWs();
     render(

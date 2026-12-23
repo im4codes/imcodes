@@ -4958,11 +4958,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [openSpecAutoDispatching, setOpenSpecAutoDispatching] = useState(false);
   const openSpecAutoDispatchPendingRef = useRef(false);
   const openSpecAutoDispatchGenRef = useRef(0);
-  useEffect(() => {
+  const cancelOpenSpecAutoDispatch = useCallback(() => {
     openSpecAutoDispatchGenRef.current += 1;
     openSpecAutoDispatchPendingRef.current = false;
     setOpenSpecAutoDispatching(false);
-  }, [activeSession?.name, serverId]);
+  }, []);
+  useEffect(() => {
+    cancelOpenSpecAutoDispatch();
+    return () => {
+      cancelOpenSpecAutoDispatch();
+    };
+  }, [activeSession?.name, serverId, openSpecOpen, openSpecAutoLauncherChange, cancelOpenSpecAutoDispatch]);
   const [openSpecLayoutTick, setOpenSpecLayoutTick] = useState(0);
   const [model, setModel] = useState<ModelChoice | null>(loadModel);
   const [codexModel, setCodexModel] = useState<CodexModelChoice | null>(loadCodexModelPreference);
@@ -8965,11 +8971,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [openSpecChangesPath]);
 
   const openOpenSpecAutoLauncher = useCallback((changeName: string) => {
+    cancelOpenSpecAutoDispatch();
     setOpenSpecAuditMenu(null);
     setOpenSpecProposeMenuOpen(false);
     setOpenSpecExecuteMenu(null);
     setOpenSpecAutoLauncherChange(changeName);
-  }, []);
+  }, [cancelOpenSpecAutoDispatch]);
 
   const openP2pConfigPanel = useCallback((tab: P2pConfigTab = 'participants') => {
     const open = () => {
@@ -16856,9 +16863,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   changeName={openSpecAutoLauncherChange}
                   dispatching={openSpecAutoDispatching}
                   onClose={() => {
-                    openSpecAutoDispatchGenRef.current += 1;
-                    openSpecAutoDispatchPendingRef.current = false;
-                    setOpenSpecAutoDispatching(false);
+                    cancelOpenSpecAutoDispatch();
                     setOpenSpecAutoLauncherChange(null);
                   }}
                   onLaunch={launchOpenSpecAutoDeliver}
