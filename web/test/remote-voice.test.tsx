@@ -3851,6 +3851,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
 
     // Delayed rejection AFTER readyTimeoutMs terminates startRemoteVoiceSession -> must NOT trigger { audio: true } retry
     audio.getUserMedia.mockClear();
+    FakeWebSocket.instances.length = 0;
     let rejectDelayedTimeoutSession!: (err: unknown) => void;
     audio.getUserMedia.mockImplementationOnce(
       () => new Promise<MediaStream>((_res, rej) => { rejectDelayedTimeoutSession = rej; }),
