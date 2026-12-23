@@ -147,6 +147,7 @@ export default defineConfig(({ mode }) => ({
           }
 
           if (id.includes('/@capacitor/') || id.includes('/@capgo/')) return 'native';
+          if (id.includes('/libopus-wasm/')) return 'opus-codec';
 
           return 'vendor';
         },

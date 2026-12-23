@@ -1,3 +1,4 @@
+import { captureNavDebugStack, isNavDebugEnabled, recordNavDebug } from './nav-debug.js';
 import { holdNativeStartupRequests } from './native-startup-requests.js';
 import { R2RelayToggle } from './components/R2RelayToggle.js';
 import { OpenSpecAutoStopConfirmDialog } from './components/OpenSpecAutoStopConfirmDialog.js';
@@ -472,6 +473,8 @@ import { NewUserGuide, type NewUserGuideStep } from './components/NewUserGuide.j
 import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
 import { FeatureAnnouncementHost } from './components/FeatureAnnouncement.js';
 import { PcAppUpdateBanner } from './components/PcAppUpdateBanner.js';
+import { SecurityAlertBanner } from './components/SecurityAlertBanner.js';
+import { useDesktopAndSecurityNotifications } from './hooks/useDesktopAndSecurityNotifications.js';
 import { AndroidUpdateBanner } from './components/AndroidUpdateBanner.js';
 import { ServerSwitchWatermark } from './components/ServerSwitchWatermark.js';
 import { MobileSwipeHudOverlay, resolveMobileSwipeTargets, type MobileSwipeHudOverlayHandle } from './components/MobileSwipeHud.js';
@@ -711,11 +714,6 @@ import {
   hasUnsyncedPushNotificationEdits,
   hasUnsyncedPushEnabledServerEdits,
 } from './push-notifications.js';
-import {
-  canReceiveDesktopNotifications,
-  DESKTOP_NOTIFICATION_PREFS_CHANGED_EVENT,
-  showDesktopNotification,
-} from './desktop-notifications.js';
 import { syncTtsConfigFromServer } from './tts.js';
 import {
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
@@ -4407,42 +4405,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       remoteVoiceProvider.stop();
     };
   }, [voiceAuthIdentityKey]);
-
-  // Desktop / pc-app: keep GlobalTaskHub notification stream active when OS notifications
-  // are permitted & enabled, and dispatch native Notification banners across all servers.
-  useEffect(() => {
-    if (!auth || isNative()) return;
-    let releaseStream: (() => void) | null = null;
-    const syncStream = () => {
-      const shouldListen = canReceiveDesktopNotifications();
-      if (shouldListen && !releaseStream) {
-        releaseStream = globalTaskModeStore.acquire();
-      } else if (!shouldListen && releaseStream) {
-        const rel = releaseStream;
-        releaseStream = null;
-        rel();
-      }
-    };
-    syncStream();
-    window.addEventListener(DESKTOP_NOTIFICATION_PREFS_CHANGED_EVENT, syncStream);
-    const unsubscribeNotifications = globalTaskModeStore.subscribeNotifications((event) => {
-      const hubServers = globalTaskModeStore.getState().servers.map((s) => s.id);
-      const accessible = new Set<string>([...hubServers, ...serversRef.current.map((s) => s.id)]);
-      showDesktopNotification(event, {
-        activeServerId: selectedServerIdRef.current,
-        activeSession: activeSessionRef.current,
-        accessibleServerIds: [...accessible],
-      });
-    });
-    return () => {
-      window.removeEventListener(DESKTOP_NOTIFICATION_PREFS_CHANGED_EVENT, syncStream);
-      unsubscribeNotifications();
-      if (releaseStream) {
-        releaseStream();
-        releaseStream = null;
-      }
-    };
-  }, [auth]);
 
   // When session expires mid-session (refresh failed), clear auth and show login.
   // Registered once so any apiFetch 401 after refresh failure lands here.
@@ -8667,6 +8629,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const navigableMainSessionsRef = useRef(navigableMainSessions);
   navigableMainSessionsRef.current = navigableMainSessions;
 
+  // Desktop / pc-app: keep GlobalTaskHub notification stream active for all authenticated
+  // sessions so in-app security alerts always arrive even when OS notification permission is
+  // denied/default/unsupported or desktop notifications are disabled.
+  useDesktopAndSecurityNotifications({
+    enabled: Boolean(auth && !isNative()),
+    selectedServerIdRef,
+    activeSessionRef,
+    serversRef,
+  });
+
   const closeAllSubSessionWindows = useCallback(() => {
     setMaximizedSubIds(new Set());
     // This is a presentation collapse (active-tab click / toolbar arrow), not
@@ -10712,11 +10684,50 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     entry: SharedEntrySummary,
     options?: HandleOpenSharedEntryOptions,
   ): Promise<SharedOpenResultStatus> => {
+    const navStartStack = isNavDebugEnabled() ? captureNavDebugStack() : undefined;
     if (options?.workspaceReqSeq !== undefined && workspaceOpenSeqRef.current !== options.workspaceReqSeq) {
+      if (isNavDebugEnabled()) {
+        recordNavDebug({
+          event: 'handleOpenSharedEntry:superseded',
+          source: options?.source ?? (options?.restoreFromHash ? 'startup' : 'ui'),
+          fromServerId: selectedServerIdRef.current,
+          fromSession: activeSessionRef.current,
+          toServerId: entry.serverId,
+          toSession: options?.preferredSessionName ?? (entry.target.kind === 'main' ? entry.target.sessionName : null),
+          shareTargetKind: entry.target.kind,
+          sharedEntryId: entry.id,
+          sharedOpenGen: sharedOpenGenerationRef.current,
+          workspaceOpenSeq: options?.workspaceReqSeq,
+          note: 'workspaceReqSeq_mismatch_pre',
+          stack: navStartStack,
+        });
+      }
       return 'superseded';
     }
     const wasAggregateView = aggregateViewActiveRef.current;
     const source = options?.source ?? (options?.restoreFromHash ? 'startup' : 'ui');
+    const explicitSharedOpen = source === 'ui'
+      && !options?.isFallbackRecovery
+      && !options?.isDowngradedFallback
+      && !options?.isDowngradedRecoveryRetry;
+    if (isNavDebugEnabled()) {
+      recordNavDebug({
+        event: 'handleOpenSharedEntry:start',
+        source,
+        fromServerId: selectedServerIdRef.current,
+        fromSession: activeSessionRef.current,
+        toServerId: entry.serverId,
+        toSession: options?.preferredSessionName ?? (entry.target.kind === 'main' ? entry.target.sessionName : null),
+        shareTargetKind: entry.target.kind,
+        sharedEntryId: entry.id,
+        sharedOpenGen: sharedOpenGenerationRef.current,
+        workspaceOpenSeq: options?.workspaceReqSeq,
+        externalGen: options?.externalGeneration,
+        explicit: explicitSharedOpen,
+        note: options?.isFallbackRecovery ? 'fallback_recovery' : (options?.isDowngradedRecoveryRetry ? 'downgraded_retry' : (options?.isDowngradedFallback ? 'downgraded_fallback' : (options?.restoreFromHash ? 'restore_from_hash' : (options?.preserveAggregateView ? 'preserve_agg' : null)))),
+        stack: navStartStack,
+      });
+    }
     const keepAggregateDuringOpen = Boolean(
       options?.preserveAggregateView
       || options?.preserveAggregateViewOnMatch
@@ -10833,11 +10844,49 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         signal: abortController.signal,
         ...(entry.accountUserId ? { accountUserId: entry.accountUserId } : {}),
       });
-      if (openGeneration !== sharedOpenGenerationRef.current) return 'superseded';
+      if (openGeneration !== sharedOpenGenerationRef.current) {
+        recordNavDebug({
+          event: 'handleOpenSharedEntry:superseded',
+          source,
+          fromServerId: selectedServerIdRef.current,
+          fromSession: activeSessionRef.current,
+          toServerId: entry.serverId,
+          toSession: preferredSession,
+          shareTargetKind: entry.target.kind,
+          sharedEntryId: entry.id,
+          sharedOpenGen: openGeneration,
+          workspaceOpenSeq: options?.workspaceReqSeq,
+          note: `openGen_mismatch_current_${sharedOpenGenerationRef.current}`,
+          stack: navStartStack,
+        });
+        return 'superseded';
+      }
       if (options?.externalGeneration !== undefined && options.externalGeneration !== externalRouteGenerationRef.current) {
+        recordNavDebug({
+          event: 'handleOpenSharedEntry:superseded',
+          source,
+          fromServerId: selectedServerIdRef.current,
+          toServerId: entry.serverId,
+          sharedEntryId: entry.id,
+          sharedOpenGen: openGeneration,
+          externalGen: options.externalGeneration,
+          note: `externalGen_mismatch_current_${externalRouteGenerationRef.current}`,
+          stack: navStartStack,
+        });
         return 'superseded';
       }
       if (options?.workspaceReqSeq !== undefined && workspaceOpenSeqRef.current !== options.workspaceReqSeq) {
+        recordNavDebug({
+          event: 'handleOpenSharedEntry:superseded',
+          source,
+          fromServerId: selectedServerIdRef.current,
+          toServerId: entry.serverId,
+          sharedEntryId: entry.id,
+          sharedOpenGen: openGeneration,
+          workspaceOpenSeq: options.workspaceReqSeq,
+          note: `workspaceSeq_mismatch_current_${workspaceOpenSeqRef.current}`,
+          stack: navStartStack,
+        });
         return 'superseded';
       }
       const openedHeartbeat = typeof opened.server.lastHeartbeatAt === 'number'
@@ -10925,6 +10974,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       ownedServerEpochRef.current += 1;
       wsAuthoritativeServerEpochRef.current = null;
+      if (isNavDebugEnabled()) {
+        recordNavDebug({
+          event: 'handleOpenSharedEntry:commit',
+          source,
+          fromServerId: leavingServerId,
+          fromSession: activeSessionRef.current,
+          toServerId: opened.server.id,
+          toSession: preferredSession,
+          shareTargetKind: opened.target.kind,
+          sharedEntryId: entry.id,
+          sharedOpenGen: openGeneration,
+          workspaceOpenSeq: options?.workspaceReqSeq,
+          externalGen: options?.externalGeneration,
+          explicit: explicitSharedOpen,
+          note: returnServer ? 'with_return_server' : 'no_return_server',
+          stack: navStartStack,
+        });
+      }
       selectedShareTargetRef.current = opened.target;
       setSelectedShareTarget(opened.target);
       setSelectedShareCoverageRole(opened.coverage.effectiveRole);
@@ -16539,6 +16606,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       .map((session) => session.name);
     const explicitTarget = options?.targetSessionName;
     const preserveAgg = Boolean(options?.preserveAggregateView);
+    if (isNavDebugEnabled()) {
+      recordNavDebug({
+        event: 'commitOwnedServerSwitch',
+        source: preserveAgg ? 'aggregate' : 'owned',
+        fromServerId: prevServer,
+        fromSession: currentSession,
+        toServerId: serverId,
+        toSession: explicitTarget ?? null,
+        shareTargetKind: null,
+        sharedOpenGen: sharedOpenGenerationRef.current,
+        workspaceOpenSeq: workspaceOpenSeqRef.current,
+        note: `navigable=${navigableSwitchNames.length}`,
+      });
+    }
     const isPendingAggTarget = Boolean(
       explicitTarget
       && pendingAggregateTargetRef.current?.serverId === serverId
@@ -16614,6 +16695,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || sharedOpenIntentRef.current
       || externalRouteInFlightKeyRef.current,
     );
+    if (isNavDebugEnabled()) {
+      recordNavDebug({
+        event: 'handleSelectServer',
+        source: options?.preserveAggregateView ? 'aggregate' : 'owned',
+        fromServerId: selectedServerIdRef.current,
+        fromSession: activeSessionRef.current,
+        toServerId: serverId,
+        toSession: options?.targetSessionName ?? null,
+        shareTargetKind: selectedShareTargetRef.current?.kind ?? null,
+        sharedEntryId: selectedSharedEntryIdRef.current,
+        sharedOpenGen: sharedOpenGenerationRef.current,
+        workspaceOpenSeq: workspaceOpenSeqRef.current,
+        explicit: true,
+        note: hadPendingSharedNavigation ? 'abort_pending_shared' : null,
+      });
+    }
     sharedOpenAbortRef.current?.abort();
     sharedOpenAbortRef.current = null;
     sharedOpenGenerationRef.current += 1;
@@ -16929,6 +17026,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // Same route: nothing to do. Also makes duplicate/coalesced events
       // (hashchange + popstate fire together for one user action) idempotent.
       const routeKey = `${route.serverId ?? ''}|${route.sessionName ?? ''}|${route.sharedEntryId ?? ''}`;
+      if (isNavDebugEnabled()) {
+        recordNavDebug({
+          event: 'consumeExternalRoute',
+          source: 'hash_or_popstate',
+          fromServerId: selectedServerIdRef.current,
+          fromSession: activeSessionRef.current,
+          toServerId: route.serverId,
+          toSession: route.sessionName,
+          sharedEntryId: route.sharedEntryId,
+          sharedOpenGen: sharedOpenGenerationRef.current,
+          workspaceOpenSeq: workspaceOpenSeqRef.current,
+          externalGen: externalRouteGenerationRef.current,
+          note: externalRouteInFlightKeyRef.current === routeKey ? 'inflight_dup' : null,
+        });
+      }
       if (externalRouteInFlightKeyRef.current === routeKey) return;
       if (route.serverId === selectedServerId
         && route.sessionName === (activeSession ?? null)
@@ -16985,7 +17097,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // Using `servers.find` here meant that once a share had been opened its
       // server was permanently treated as owned, so revisiting that route
       // skipped /api/shares/open and a revoked or expired share still rendered.
-      const ownedServer = ownedServerIdsRef.current.has(route.serverId)
+      const ownedServer = (ownedServerIdsRef.current.has(route.serverId) || companionServerIdsRef.current.has(route.serverId))
         ? servers.find((server) => server.id === route.serverId)
         : undefined;
       if (ownedServer) {
@@ -17056,7 +17168,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             sessionName: keepOwnedInAggregate ? null : route.sessionName,
             sharedEntryId: null,
           };
-          const nextScope = { serverId: ownedServer.id, accountUserId: null };
+          const targetAccountUserId = ownedServerIdsRef.current.has(ownedServer.id)
+            ? null
+            : (ownedServer.accountUserId ?? null);
+          const nextScope = { serverId: ownedServer.id, accountUserId: targetAccountUserId };
           setSelectedServerAccountScopeState(nextScope);
           setSelectedServerAccountScope(nextScope);
           selectedServerIdRef.current = ownedServer.id;
@@ -17731,6 +17846,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const wasAggregateView = aggregateViewActiveRef.current;
     const sid = typeof targetServerId === 'string' && targetServerId.trim() ? targetServerId.trim() : null;
     const session = typeof targetSession === 'string' && targetSession.trim() ? targetSession.trim() : null;
+    if (isNavDebugEnabled()) {
+      recordNavDebug({
+        event: 'navigateToTargetServerAndSession',
+        source: nativeProOrigin?.kind ?? 'external_or_event',
+        fromServerId: selectedServerIdRef.current,
+        fromSession: activeSessionRef.current,
+        toServerId: sid,
+        toSession: session,
+        shareTargetKind: selectedShareTargetRef.current?.kind ?? null,
+        sharedEntryId: selectedSharedEntryIdRef.current,
+        sharedOpenGen: sharedOpenGenerationRef.current,
+        workspaceOpenSeq: workspaceOpenSeqRef.current,
+        note: options?.preferWorkspaceAggregate ? 'prefer_agg' : null,
+      });
+    }
     const preferWorkspaceAggregate = Boolean(options?.preferWorkspaceAggregate);
     const needsServerSwitch = Boolean(sid) && (
       sid !== selectedServerIdRef.current
@@ -20326,6 +20456,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     const reqSeq = ++workspaceOpenSeqRef.current;
+    if (isNavDebugEnabled()) {
+      recordNavDebug({
+        event: 'openWorkspaceSharedTarget',
+        source: options?.isFallbackRecovery ? 'fallback_recovery' : 'workspace_open',
+        fromServerId: selectedServerIdRef.current,
+        fromSession: activeSessionRef.current,
+        toServerId: serverId,
+        toSession: sessionName,
+        shareTargetKind: entry.target.kind,
+        sharedEntryId: entry.id,
+        sharedOpenGen: sharedOpenGenerationRef.current,
+        workspaceOpenSeq: reqSeq,
+      });
+    }
     workspaceOpenInFlightRef.current = {
       reqSeq,
       serverId,
@@ -20443,6 +20587,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     options?: { preserveAutoFocusState?: boolean; fromStartupRestore?: boolean; preserveOverlays?: boolean },
   ) => {
     const isSharedServer = tab.isSharedIn || isWorkspaceSharedServer(tab.serverId);
+    if (isNavDebugEnabled()) {
+      recordNavDebug({
+        event: 'selectAggregateTab',
+        source: options?.fromStartupRestore ? 'startup_restore' : 'ui',
+        fromServerId: selectedServerIdRef.current,
+        fromSession: activeSessionRef.current,
+        toServerId: tab.serverId,
+        toSession: tab.sessionName,
+        shareTargetKind: isSharedServer ? 'shared' : null,
+        sharedOpenGen: sharedOpenGenerationRef.current,
+        workspaceOpenSeq: workspaceOpenSeqRef.current,
+        explicit: !options?.fromStartupRestore,
+        note: tab.serverMissing ? 'server_missing' : (isSharedServer ? 'shared_target' : 'owned_target'),
+      });
+    }
     const resolvedSharedEntry = !tab.serverMissing && isSharedServer
       ? resolveSharedEntryForWorkspaceSession(
           sharedEntriesRef.current,
@@ -27514,6 +27673,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         onClose={() => setOpenSpecAutoStopConfirmTarget(null)}
         onConfirm={handleConfirmOpenSpecAutoStop}
       />
+
+      <SecurityAlertBanner />
 
       {/* Toasts: idle completions + CC notifications */}
       {toasts.length > 0 && (

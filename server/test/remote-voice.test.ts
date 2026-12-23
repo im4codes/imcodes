@@ -1,5 +1,5 @@
 import { serve } from '@hono/node-server';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import {
   REMOTE_VOICE_ENV_ASR_DEVICE_ID,
@@ -39,7 +39,24 @@ import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { buildApp, setupWebSocketUpgrade } from '../src/index.js';
 import { sha256Hex, signJwt } from '../src/security/crypto.js';
-import { encodePcm16MonoToWav, normalizeAsrLanguage } from '../src/services/remote-voice-asr.js';
+import {
+  clearHttpAsrOggUnsupportedCacheForTesting,
+  encodePcm16MonoToWav,
+  markHttpAsrServiceOggUnsupported,
+  normalizeAsrLanguage,
+} from '../src/services/remote-voice-asr.js';
+import { encodePcm16MonoToOggOpus } from '../src/services/remote-voice-opus.js';
+
+async function waitForCondition(cond: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+beforeAll(async () => {
+  await encodePcm16MonoToOggOpus(Buffer.alloc(640), REMOTE_VOICE_SAMPLE_RATE);
+});
 import {
   RemoteVoiceHub,
   remoteVoiceHub,
@@ -1286,13 +1303,16 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       proto.handleRawMessage(wsB, 'u2', JSON.stringify({ type: 'voice.session.stop', sessionId: 'http-b' })),
     ]);
 
-    await new Promise((r) => setTimeout(r, 150));
+    await waitForCondition(() =>
+      fetchCalls.length >= 2
+      && sentA.some((f) => f.type === 'voice.session.end')
+      && sentB.some((f) => f.type === 'voice.session.end'),
+    );
     expect(fetchCalls).toHaveLength(2);
     expect(fetchCalls[0]!.url).toBe('https://secret-asr.internal/v1/audio/transcriptions');
     expect(fetchCalls[0]!.headers.Authorization).toBe('Bearer sk-asr-secret-token');
     expect(fetchCalls[0]!.redirect).toBe('error');
-    expect(fetchCalls[0]!.wavMagic).toBe('RIFF');
-    expect(fetchCalls[0]!.wavDataBytes).toBe(640);
+    expect(fetchCalls[0]!.wavMagic).toBe('OggS');
     expect(fetchCalls[0]!.language).toBe('zh');
     expect(fetchCalls[1]!.language).toBe('en');
     expect(sentA).toContainEqual({ type: 'voice.session.result', sessionId: 'http-a', text: 'Concurrent ASR OK', isFinal: true });
@@ -1450,7 +1470,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     await proto.handleRawMessage(httpWsA, 'u-http-1', JSON.stringify({ type: 'voice.session.start', sessionId: 'http-loop-1', targetDeviceId: 'asr_loop', sampleRate: 16_000 }));
     await proto.handleRawMessage(httpWsA, 'u-http-1', JSON.stringify({ type: 'voice.session.audio', sessionId: 'http-loop-1', pcmBase64: pcm }));
     await proto.handleRawMessage(httpWsA, 'u-http-1', JSON.stringify({ type: 'voice.session.stop', sessionId: 'http-loop-1' }));
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForCondition(() => httpSentA.some((f) => f.type === 'voice.session.end'));
     expect(httpSentA).toContainEqual({ type: 'voice.session.result', sessionId: 'http-loop-1', text: '明天开会，', isFinal: true });
 
     upstreamText = '想，他'.repeat(60);
@@ -1460,7 +1480,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     await proto.handleRawMessage(httpWsB, 'u-http-2', JSON.stringify({ type: 'voice.session.start', sessionId: 'http-loop-2', targetDeviceId: 'asr_loop', sampleRate: 16_000 }));
     await proto.handleRawMessage(httpWsB, 'u-http-2', JSON.stringify({ type: 'voice.session.audio', sessionId: 'http-loop-2', pcmBase64: pcm }));
     await proto.handleRawMessage(httpWsB, 'u-http-2', JSON.stringify({ type: 'voice.session.stop', sessionId: 'http-loop-2' }));
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForCondition(() => httpSentB.some((f) => f.type === 'voice.session.end'));
     expect(httpSentB.some((f) => f.type === 'voice.session.result')).toBe(false);
 
     // 3. Legacy helper tag-only final preserves prior non-empty partial and new sessions start clean
@@ -3108,6 +3128,10 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
 });
 
 describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () => {
+  afterEach(() => {
+    clearHttpAsrOggUnsupportedCacheForTesting();
+  });
+
   function makeAudiblePcm(sampleCount: number, amplitude = 2400): Buffer {
     const buf = Buffer.alloc(sampleCount * 2);
     for (let i = 0; i < sampleCount; i += 1) {
@@ -3168,6 +3192,8 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       httpAsrTimeoutMs: 1_000,
       fetchFn: mockFetch as unknown as typeof fetch,
     });
+    // Mark mock service as WAV-only so exact PCM byte-stride assertions remain verifiable.
+    markHttpAsrServiceOggUnsupported('asr_stream');
     hub.setServerAsrServices([
       { id: 'asr_stream', name: 'Stream ASR', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
     ], false);
@@ -3262,6 +3288,7 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       httpAsrStrideMs: 200,
       fetchFn: mockFetch as unknown as typeof fetch,
     });
+    markHttpAsrServiceOggUnsupported('asr_sf');
     hub.setServerAsrServices([
       { id: 'asr_sf', name: 'SF', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
     ], false);
@@ -3334,6 +3361,7 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       httpAsrMaxSegmentMs: 400, // 400ms @ 16kHz = 6,400 samples = 12,800 bytes
       fetchFn: mockFetch as unknown as typeof fetch,
     });
+    markHttpAsrServiceOggUnsupported('asr_roll');
     hub.setServerAsrServices([
       { id: 'asr_roll', name: 'Roll', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'qwen3-1.7b', enabled: true, source: 'admin' },
     ], false);
@@ -3527,6 +3555,8 @@ describe('joinRemoteVoiceTranscriptSegments & HTTP ASR segmented streaming', () 
       httpAsrStrideMs: 500,
       fetchFn: mockFetch as unknown as typeof fetch,
     });
+    markHttpAsrServiceOggUnsupported('asr_a');
+    markHttpAsrServiceOggUnsupported('asr_b');
     hub.setServerAsrServices([
       { id: 'asr_hang', name: 'Hang', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'hang-model', enabled: true, source: 'admin' },
       { id: 'asr_hw', name: 'HW', baseUrl: 'https://asr.internal/v1', apiKey: '', model: 'hotword-model', enabled: true, source: 'admin' },

@@ -66,6 +66,7 @@
     "i18next": "^25.8.18",
     "jsqr": "^1.4.0",
     "katex": "^0.19.1",
+    "libopus-wasm": "^0.5.2",
     "linkify-it": "^5.0.0",
     "marked": "^17.0.4",
     "pdfjs-dist": "^6.2.108",

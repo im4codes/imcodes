@@ -11,6 +11,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
 
 describe('ChatView — pinned last-sent banner real Chromium boundary geometry', () => {
   it('shows and hides .chat-pinned-last-sent reliably for tall rows across 1px top-boundary steps in real Chromium', { timeout: 45000 }, async () => {
@@ -19,14 +20,14 @@ describe('ChatView — pinned last-sent banner real Chromium boundary geometry',
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '../..');
     const chatViewPath = resolve(webDir, 'src/components/ChatView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
     const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
 
-    const compiled = buildSync({
+    const compiled = await build({
       absWorkingDir: webDir,
       stdin: {
         contents: `
@@ -52,6 +53,7 @@ describe('ChatView — pinned last-sent banner real Chromium boundary geometry',
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       jsx: 'automatic',
       jsxImportSource: 'preact',
       platform: 'browser',
@@ -173,14 +175,14 @@ describe('ChatView — pinned last-sent banner real Chromium boundary geometry',
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '../..');
     const chatViewPath = resolve(webDir, 'src/components/ChatView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
     const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
 
-    const compiled = buildSync({
+    const compiled = await build({
       absWorkingDir: webDir,
       stdin: {
         contents: `
@@ -206,6 +208,7 @@ describe('ChatView — pinned last-sent banner real Chromium boundary geometry',
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       jsx: 'automatic',
       jsxImportSource: 'preact',
       platform: 'browser',

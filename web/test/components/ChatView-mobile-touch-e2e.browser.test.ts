@@ -15,6 +15,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
 
 describe('ChatView — mobile touch (390x844) real Chromium end-to-end verification', () => {
   it('stays smooth across streaming, same-touch reversal, slow upward drag, banner transitions, virtualizer remount, and bottom re-engage', { timeout: 60000 }, async () => {
@@ -23,14 +24,14 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '../..');
     const chatViewPath = resolve(webDir, 'src/components/ChatView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
     const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
 
-    const compiled = buildSync({
+    const compiled = await build({
       absWorkingDir: webDir,
       stdin: {
         contents: `
@@ -56,6 +57,7 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       jsx: 'automatic',
       jsxImportSource: 'preact',
       platform: 'browser',
@@ -422,14 +424,14 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
     if (!existsSync(chromium.executablePath())) {
       return null;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '../..');
     const chatViewPath = resolve(webDir, 'src/components/ChatView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
     const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
 
-    const compiled = buildSync({
+    const compiled = await build({
       absWorkingDir: webDir,
       stdin: {
         contents: `
@@ -457,6 +459,7 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       jsx: 'automatic',
       jsxImportSource: 'preact',
       platform: 'browser',

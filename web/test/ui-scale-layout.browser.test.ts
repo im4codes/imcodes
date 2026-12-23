@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const LAYOUT_HTML = `<!doctype html>
 <html>
@@ -206,7 +207,9 @@ describe('UI scale layout geometry in real Chromium', () => {
             loader: 'js',
           }));
         },
-      }],
+      },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
     });
     const bundleCode = compiled.outputFiles[0].text;
 
@@ -597,7 +600,9 @@ describe('UI scale layout geometry in real Chromium', () => {
             loader: 'js',
           }));
         },
-      }],
+      },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
     });
     const bundleCode = compiled.outputFiles[0].text;
 
@@ -901,6 +906,7 @@ describe('UI scale layout geometry in real Chromium', () => {
       platform: 'browser',
       jsx: 'automatic',
       jsxImportSource: 'preact',
+      plugins: [nodeBuiltinBrowserStubPlugin()],
     });
 
     const bundleJs = compiled.outputFiles[0]!.text;
@@ -1303,6 +1309,7 @@ Gtk.main()
             }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
     const bundleCode = bundleResult.outputFiles[0].text;
@@ -1500,6 +1507,7 @@ Gtk.main()
             }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
     const bundleCode = bundleResult.outputFiles[0].text;
@@ -1659,6 +1667,7 @@ Gtk.main()
             }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
     const bundleCode = compiled.outputFiles[0]!.text;

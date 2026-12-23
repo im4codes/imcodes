@@ -16,6 +16,7 @@ import { describe, expect, it } from 'vitest';
 import { buildCollabInboundMessageText } from '../../shared/cross-server-collab.js';
 import { transformCssFontSizes } from '../src/global-font-css.js';
 import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -327,6 +328,7 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
             }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
 

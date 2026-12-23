@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
 
 // Compact desktop actions deliberately changed the running-meta row's font, gap
 // and wrapping; compare against the approved bottom-aligned desktop layout.
@@ -115,7 +116,8 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
               }
             },
           },
-        ],
+        nodeBuiltinBrowserStubPlugin(),
+      ],
       });
       return result.outputFiles.find((f) => f.path.endsWith('.js'))!.text;
     };
@@ -414,6 +416,7 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
             pluginBuild.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'css' }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
     const bundle = buildResult.outputFiles.find((f) => f.path.endsWith('.js'))!.text;
@@ -638,6 +641,7 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
             pluginBuild.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'css' }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
     const bundle = buildResult.outputFiles.find((f) => f.path.endsWith('.js'))!.text;

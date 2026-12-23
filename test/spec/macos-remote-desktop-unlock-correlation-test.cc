@@ -199,12 +199,44 @@ void TestApplyConfiguredDoesNotDisturbPendingUnlock() {
   assert(state.pending_input_epoch == std::optional<int>(4));
 }
 
+void TestRecordTypedUnlockResultLockVsUnlockedDesktop() {
+  // Lock screen: arms ObserveTypedUnlock() without emitting immediately.
+  RouteUnlockState locked_state;
+  assert(!locked_state.RecordTypedUnlockResult(/*on_lock_screen=*/true,
+                                               /*active_unlocked=*/false,
+                                               1'234));
+  assert(locked_state.typed);
+  assert(locked_state.typed_at_ms == 1'234);
+  assert(!locked_state.typed_succeeded);
+
+  // Inactive / sleeping console: must NOT report unlocked success.
+  RouteUnlockState inactive_state;
+  assert(!inactive_state.RecordTypedUnlockResult(/*on_lock_screen=*/false,
+                                                 /*active_unlocked=*/false,
+                                                 1'500));
+  assert(!inactive_state.typed);
+  assert(!inactive_state.typed_succeeded);
+
+  // Active unlocked desktop (sudo/Keychain/permission prompt): reports success once immediately.
+  RouteUnlockState unlocked_state;
+  assert(unlocked_state.RecordTypedUnlockResult(/*on_lock_screen=*/false,
+                                                /*active_unlocked=*/true,
+                                                2'345));
+  assert(!unlocked_state.typed);
+  assert(unlocked_state.typed_succeeded);
+  assert(!unlocked_state.RecordTypedUnlockResult(/*on_lock_screen=*/false,
+                                                 /*active_unlocked=*/true,
+                                                 3'456));
+  assert(unlocked_state.typed_succeeded);
+}
+
 }  // namespace
 
 int main() {
   TestConfigRefreshDoesNotSwallowPendingManualUnlock();
   TestAuthorityLossAndLockScreenLossRefuseTyping();
   TestApplyConfiguredDoesNotDisturbPendingUnlock();
+  TestRecordTypedUnlockResultLockVsUnlockedDesktop();
   std::cout << "macos unlock reply correlation ok\n";
   return 0;
 }

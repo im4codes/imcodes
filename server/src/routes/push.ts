@@ -13,7 +13,7 @@
  * via POST /api/push/relay back to the central server.
  */
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
@@ -40,6 +40,7 @@ import {
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   PUSH_DATA_TYPE_ASK_QUESTION,
+  PUSH_DATA_TYPE_DEVICE_BIND,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
@@ -71,6 +72,7 @@ import {
   type PushPlatform,
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
+import { REMOTE_DESKTOP_AUDIT_EVENT } from '../../../shared/remote-desktop.js';
 import {
   MAX_LIVE_ACTIVITY_ACTIVE_ITEMS,
   MAX_LIVE_ACTIVITY_LABEL_LENGTH,
@@ -943,6 +945,7 @@ pushRoutes.post('/relay', async (c) => {
     kind?: string;
     token?: string;
     platform?: string;
+    eventId?: string;
     title?: string;
     body?: string;
     badge?: number;
@@ -1024,12 +1027,19 @@ pushRoutes.post('/relay', async (c) => {
     const relayType = isPushNotificationType(body.type)
       ? body.type
       : (body.type === PUSH_NOTIFICATION_TYPE_DEVICE_BIND ? PUSH_NOTIFICATION_TYPE_DEVICE_BIND : undefined);
+    const relayEventId = typeof body.eventId === 'string' && body.eventId.trim()
+      ? body.eventId.trim()
+      : (typeof body.data?.eventId === 'string' && body.data.eventId.trim() ? body.data.eventId.trim() : undefined);
+    const relayData = relayEventId && !body.data?.eventId
+      ? { ...(body.data ?? {}), eventId: relayEventId }
+      : body.data;
     const relayPayload: PushPayload = {
       userId: '',
+      ...(relayEventId ? { eventId: relayEventId } : {}),
       title: body.title,
       body: body.body ?? '',
       badge: body.badge,
-      data: body.data,
+      data: relayData,
       type: relayType,
       mandatory: body.mandatory === true || relayType === PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
     };
@@ -1127,11 +1137,21 @@ export async function getAccessiblePushServerIds(db: Database, userId: string): 
 }
 
 function resolvePushEventId(payload: PushPayload, targetServerId: string | null): string {
-  const explicit = typeof payload.eventId === 'string' ? payload.eventId.trim() : '';
+  const explicit = typeof payload.eventId === 'string' && payload.eventId.trim()
+    ? payload.eventId.trim()
+    : (typeof payload.data?.eventId === 'string' && payload.data.eventId.trim() ? payload.data.eventId.trim() : '');
   if (explicit) {
     return Buffer.byteLength(explicit, 'utf8') <= 128
       ? explicit
       : `evt_${sha256Hex(explicit).slice(0, 32)}`;
+  }
+  const isSecurityEvent = shouldBypassServerPushMute(payload.type, payload.mandatory)
+    || payload.data?.type === REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED
+    || payload.data?.type === PUSH_DATA_TYPE_DEVICE_BIND;
+  if (isSecurityEvent) {
+    // Each real security alert gets a unique eventId so repeated identical unlocks
+    // are never collapsed by Hub or banner deduplication.
+    return `evt_${randomUUID()}`;
   }
   const scope = payload.data?.session ?? payload.data?.taskId ?? '';
   const eventType = payload.data?.type ?? payload.type ?? 'push';
@@ -1276,9 +1296,16 @@ export async function dispatchPush(
 
   if (!wantsTokenMobile && !wantsStreamMobile && !wantsLiveActivity) return;
 
-  let effectivePayload = payload;
-  if (payload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION) {
-    const nextData: Record<string, string> = { ...payload.data, userId: payload.userId };
+  let effectivePayload: PushPayload = {
+    ...payload,
+    eventId,
+    data: {
+      ...(payload.data ?? {}),
+      ...(payload.data?.eventId ? {} : { eventId }),
+    },
+  };
+  if (effectivePayload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION) {
+    const nextData: Record<string, string> = { ...effectivePayload.data, userId: payload.userId };
     const serverOrigin = nextData.serverOrigin || normalizeOriginUrl(env.SERVER_URL) || '';
     if (serverOrigin) {
       nextData.serverOrigin = serverOrigin;
@@ -1301,7 +1328,7 @@ export async function dispatchPush(
       delete nextData.recommendedAnswer;
       delete nextData.recommendedLabel;
     }
-    effectivePayload = { ...payload, data: nextData };
+    effectivePayload = { ...effectivePayload, data: nextData };
   }
 
   const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
@@ -1605,6 +1632,7 @@ async function relayPush(
     {
       token,
       platform,
+      ...(payload.eventId ? { eventId: payload.eventId } : {}),
       title: payload.title,
       body: payload.body,
       badge: payload.badge,
@@ -1717,7 +1745,10 @@ export function buildApnsPayload(payload: PushPayload): Record<string, unknown> 
   const isAskQuestion =
     payload.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
     || payload.data?.type === PUSH_DATA_TYPE_ASK_QUESTION;
-  const isTimeSensitive = isAskQuestion || isMandatorySecurityPush(payload);
+  const isTimeSensitive = isAskQuestion
+    || shouldBypassServerPushMute(payload.type, payload.mandatory)
+    || payload.data?.type === REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED
+    || payload.data?.type === PUSH_DATA_TYPE_DEVICE_BIND;
   const rawData: Record<string, string> = { ...(payload.data ?? {}) };
   const hasToolUseId = typeof rawData.toolUseId === 'string' && rawData.toolUseId.trim().length > 0;
 
@@ -2236,25 +2267,35 @@ async function sendApnsRawToHost(
   });
 }
 
-async function sendApnsWithSandboxFallback(
+export async function sendApnsWithSandboxFallback(
   token: string,
   sendToHost: (host: string) => Promise<{ status: number; body: string }>,
 ): Promise<void> {
   // Try production first, fallback to sandbox for development tokens (Xcode builds).
-  // APNs returns 400 BadDeviceToken when environment doesn't match.
+  // APNs returns 400 BadDeviceToken on environment mismatch, or 410 Unregistered
+  // when a dev device previously registered a Production/TestFlight token on the same bundle.
   const hosts = ['api.push.apple.com', 'api.sandbox.push.apple.com'];
+  let prodUnregistered = false;
 
   for (let i = 0; i < hosts.length; i++) {
     const res = await sendToHost(hosts[i]!);
     if (res.status === 200) return;
 
-    const unregistered = res.status === 410 || res.body.includes('Unregistered');
+    const isUnregistered = res.status === 410 || res.body.includes('Unregistered');
+    const isBadDeviceToken = res.status === 400 && res.body.includes('BadDeviceToken');
 
-    if (i === 0 && res.status === 400 && res.body.includes('BadDeviceToken')) {
+    if (i === 0 && isBadDeviceToken) {
       logger.info({ token: token.slice(0, 10) }, 'APNs production rejected token, trying sandbox');
       continue;
     }
 
+    if (i === 0 && isUnregistered) {
+      prodUnregistered = true;
+      logger.info({ token: token.slice(0, 10) }, 'APNs production returned Unregistered, trying sandbox');
+      continue;
+    }
+
+    const unregistered = isUnregistered || (i === 1 && prodUnregistered && isBadDeviceToken);
     throw new PushError(`APNs ${res.status}: ${res.body}`, unregistered);
   }
 }

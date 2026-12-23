@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
 
 async function startHtmlServer(html: string): Promise<{ url: string; close: () => Promise<void> }> {
   const srv = createServer((_req, res) => {
@@ -32,7 +33,7 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
       if (!existsSync(chromium.executablePath())) {
         return;
       }
-      const { buildSync } = require('esbuild') as typeof import('esbuild');
+      const { build } = require('esbuild') as typeof import('esbuild');
       const here = dirname(fileURLToPath(import.meta.url));
       const webDir = resolve(here, '../..');
       const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
@@ -121,7 +122,7 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
         };
       `;
 
-      const bundle = buildSync({
+      const bundle = (await build({
         absWorkingDir: webDir,
         stdin: { contents: harnessEntry, resolveDir: webDir, loader: 'tsx' },
         define: {
@@ -129,6 +130,7 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
         },
         bundle: true,
         write: false,
+        plugins: [nodeBuiltinBrowserStubPlugin()],
         loader: { '.css': 'empty' },
         jsx: 'automatic',
         jsxImportSource: 'preact',
@@ -137,7 +139,7 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
           react: 'preact/compat',
           'react-dom': 'preact/compat',
         },
-      }).outputFiles[0].text;
+      })).outputFiles[0].text;
 
       const html = `<!doctype html>
 <html>

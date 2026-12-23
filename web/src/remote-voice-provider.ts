@@ -1,7 +1,10 @@
 import {
+  REMOTE_VOICE_AUDIO_CODEC_OPUS,
+  REMOTE_VOICE_AUDIO_CODEC_PCM16,
   REMOTE_VOICE_WS_PATH,
   isValidRemoteVoiceModelRegistration,
   sanitizeRemoteVoiceProviderErrorCode,
+  type RemoteVoiceAudioCodec,
   type RemoteVoiceInboundFrame,
   type RemoteVoiceProviderRegisterFrame,
   type RemoteVoiceServerFrame,
@@ -14,6 +17,14 @@ import {
   type PcAppRemoteVoiceEvent,
   type PcAppRemoteVoiceProviderInfo,
 } from './native-platform.js';
+import {
+  concatInt16Arrays,
+  createRemoteVoiceOpusDecoder,
+  decodeBase64ToBytes,
+  encodeBytesToBase64,
+  probeRemoteVoiceOpusAvailable,
+  type RemoteVoiceOpusDecoder,
+} from './remote-voice-opus.js';
 
 const RECONNECT_INITIAL_MS = 1_000;
 const RECONNECT_MAX_MS = 15_000;
@@ -28,6 +39,8 @@ export interface RemoteVoiceProviderDeps {
   createSocket?: (url: string) => WebSocket;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
+  probeOpusAvailable?: () => Promise<boolean>;
+  createOpusDecoder?: () => Promise<RemoteVoiceOpusDecoder | null>;
 }
 
 let _localPcAppDeviceId: string | null = null;
@@ -57,6 +70,10 @@ export class RemoteVoiceProviderController {
   private removeWakeListeners: (() => void) | null = null;
   private currentInfo: PcAppRemoteVoiceProviderInfo | null = null;
   private activeSessionId: string | null = null;
+  private activeSessionCodec: RemoteVoiceAudioCodec = REMOTE_VOICE_AUDIO_CODEC_PCM16;
+  private activeSessionDecoder: RemoteVoiceOpusDecoder | null = null;
+  private opusAvailable = false;
+  private opusProbeInFlight = false;
   private lastActivityAt = 0;
   private frameQueueState: { queue: Promise<void>; depth: number } = { queue: Promise.resolve(), depth: 0 };
   private frameEnqueueSeq = 0;
@@ -87,7 +104,37 @@ export class RemoteVoiceProviderController {
     }
   }
 
+  private releaseActiveDecoder(): void {
+    const dec = this.activeSessionDecoder;
+    this.activeSessionDecoder = null;
+    this.activeSessionCodec = REMOTE_VOICE_AUDIO_CODEC_PCM16;
+    if (dec) {
+      dec.free();
+    }
+  }
+
+  private ensureOpusProbed(): void {
+    if (this.opusAvailable || this.opusProbeInFlight) return;
+    this.opusProbeInFlight = true;
+    const probe = this.deps.probeOpusAvailable ?? probeRemoteVoiceOpusAvailable;
+    void probe()
+      .then((available) => {
+        if (!available) return;
+        this.opusAvailable = true;
+        if (this.running && this.ws && this.ws.readyState === WebSocket.OPEN && this.currentInfo?.ready) {
+          this.sendRegistration();
+        }
+      })
+      .catch(() => {
+        // Stay on pcm16 when Opus probe fails.
+      })
+      .finally(() => {
+        this.opusProbeInFlight = false;
+      });
+  }
+
   private abortActiveSession(): void {
+    this.releaseActiveDecoder();
     if (!this.activeSessionId) return;
     const sid = this.activeSessionId;
     this.activeSessionId = null;
@@ -129,6 +176,9 @@ export class RemoteVoiceProviderController {
     const info = this.currentInfo;
     if (!info || !info.ready) return;
     if (!isValidRemoteVoiceModelRegistration(info.model, info.modelLabel)) return;
+    const supportedCodecs: RemoteVoiceAudioCodec[] | undefined = this.opusAvailable
+      ? [REMOTE_VOICE_AUDIO_CODEC_OPUS, REMOTE_VOICE_AUDIO_CODEC_PCM16]
+      : undefined;
     const frame: RemoteVoiceProviderRegisterFrame = {
       type: 'voice.provider.register',
       deviceId: info.deviceId,
@@ -139,6 +189,7 @@ export class RemoteVoiceProviderController {
       modelLabel: info.modelLabel,
       ready: info.ready,
       busy: info.busy,
+      ...(supportedCodecs ? { supportedCodecs } : {}),
     };
     this.safeSend(frame);
   }
@@ -173,7 +224,13 @@ export class RemoteVoiceProviderController {
     if (!this.activeSessionId || ev.sessionId !== this.activeSessionId) return;
 
     if (ev.type === 'voice.session.ready') {
-      this.safeSend({ type: 'voice.session.ready', sessionId: ev.sessionId });
+      this.safeSend({
+        type: 'voice.session.ready',
+        sessionId: ev.sessionId,
+        ...(this.activeSessionCodec === REMOTE_VOICE_AUDIO_CODEC_OPUS
+          ? { codec: REMOTE_VOICE_AUDIO_CODEC_OPUS }
+          : {}),
+      });
       return;
     }
     if (ev.type === 'voice.session.result') {
@@ -188,11 +245,13 @@ export class RemoteVoiceProviderController {
     }
     if (ev.type === 'voice.session.end') {
       this.activeSessionId = null;
+      this.releaseActiveDecoder();
       this.safeSend({ type: 'voice.session.end', sessionId: ev.sessionId });
       return;
     }
     if (ev.type === 'voice.session.error') {
       this.activeSessionId = null;
+      this.releaseActiveDecoder();
       this.safeSend({
         type: 'voice.session.error',
         sessionId: ev.sessionId,
@@ -223,10 +282,12 @@ export class RemoteVoiceProviderController {
       if (sid === '*') {
         this.abortedAllUntilSeq = seq;
         this.activeSessionId = null;
+        this.releaseActiveDecoder();
       } else if (sid) {
         this.abortedUntilSeqBySession.set(sid, seq);
         if (this.activeSessionId === sid) {
           this.activeSessionId = null;
+          this.releaseActiveDecoder();
         }
       }
       // Wake any in-flight startRemoteSession / stopRemoteSession(abort=false) that may be
@@ -283,7 +344,27 @@ export class RemoteVoiceProviderController {
     }
 
     if (parsed.type === 'voice.session.start') {
+      this.releaseActiveDecoder();
       this.activeSessionId = parsed.sessionId;
+      let sessionDecoder: RemoteVoiceOpusDecoder | null = null;
+      let negotiatedCodec: RemoteVoiceAudioCodec = REMOTE_VOICE_AUDIO_CODEC_PCM16;
+      if (parsed.codec === REMOTE_VOICE_AUDIO_CODEC_OPUS) {
+        const createDec = this.deps.createOpusDecoder ?? createRemoteVoiceOpusDecoder;
+        sessionDecoder = await createDec().catch(() => null);
+        const stillValidAfterDec = this.running
+          && this.ws === expectedWs
+          && expectedGen === this.connectionGen
+          && this.activeSessionId === parsed.sessionId;
+        if (!stillValidAfterDec) {
+          sessionDecoder?.free();
+          return;
+        }
+        if (sessionDecoder) {
+          negotiatedCodec = REMOTE_VOICE_AUDIO_CODEC_OPUS;
+          this.activeSessionDecoder = sessionDecoder;
+          this.activeSessionCodec = REMOTE_VOICE_AUDIO_CODEC_OPUS;
+        }
+      }
       const res = await voice.startRemoteSession?.({
         sessionId: parsed.sessionId,
         ...(parsed.locale ? { locale: parsed.locale } : {}),
@@ -294,6 +375,11 @@ export class RemoteVoiceProviderController {
         && expectedGen === this.connectionGen
         && this.activeSessionId === parsed.sessionId;
       if (!stillValid) {
+        if (this.activeSessionDecoder === sessionDecoder) {
+          this.releaseActiveDecoder();
+        } else {
+          sessionDecoder?.free();
+        }
         if (res?.ok) {
           void voice.stopRemoteSession?.({ sessionId: parsed.sessionId, abort: true }).catch(() => {});
         }
@@ -301,17 +387,50 @@ export class RemoteVoiceProviderController {
       }
       if (!res || !res.ok) {
         this.activeSessionId = null;
+        this.releaseActiveDecoder();
         const code = res?.error === 'busy' ? 'provider_busy' : 'provider_not_ready';
         this.safeSend({ type: 'voice.session.error', sessionId: parsed.sessionId, code });
+        return;
       }
+      this.activeSessionCodec = negotiatedCodec;
       return;
     }
 
     if (parsed.type === 'voice.session.audio') {
       if (this.activeSessionId !== parsed.sessionId) return;
+      let pcmBase64: string;
+      if (parsed.codec === REMOTE_VOICE_AUDIO_CODEC_OPUS) {
+        const decoder = this.activeSessionDecoder;
+        if (!decoder) {
+          this.safeSend({
+            type: 'voice.session.error',
+            sessionId: parsed.sessionId,
+            code: 'invalid_frame',
+          });
+          return;
+        }
+        const decodedChunks: Int16Array[] = [];
+        try {
+          for (let i = 0; i < parsed.opusPacketsBase64.length; i += 1) {
+            const rawBytes = decodeBase64ToBytes(parsed.opusPacketsBase64[i]!);
+            const pcm = decoder.decodePacket(rawBytes);
+            if (pcm.length > 0) {
+              decodedChunks.push(pcm);
+            }
+          }
+        } catch {
+          return;
+        }
+        if (decodedChunks.length === 0) return;
+        const merged = concatInt16Arrays(decodedChunks);
+        const bytes = new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
+        pcmBase64 = encodeBytesToBase64(bytes);
+      } else {
+        pcmBase64 = parsed.pcmBase64;
+      }
       const res = await voice.pushRemotePcm?.({
         sessionId: parsed.sessionId,
-        pcmBase64: parsed.pcmBase64,
+        pcmBase64,
       }).catch(() => ({ ok: false, error: 'worker_write_failed' }));
       if (!this.running || this.ws !== expectedWs || expectedGen !== this.connectionGen) return;
       if (res && !res.ok && res.error === 'session_not_found') {
@@ -335,6 +454,7 @@ export class RemoteVoiceProviderController {
       }
       if (parsed.sessionId === '*' || this.activeSessionId === parsed.sessionId) {
         this.activeSessionId = null;
+        this.releaseActiveDecoder();
       }
       await voice.stopRemoteSession?.({ sessionId: parsed.sessionId, abort: true }).catch(() => {});
     }
@@ -428,6 +548,7 @@ export class RemoteVoiceProviderController {
       this.reconnectAttempt = 0;
       this.lastActivityAt = Date.now();
       this.sendRegistration();
+      this.ensureOpusProbed();
       if (this.pingTimer !== null) clearInterval(this.pingTimer);
       this.pingTimer = setInterval(() => {
         if (!this.running || this.ws !== ws || gen !== this.connectionGen) {

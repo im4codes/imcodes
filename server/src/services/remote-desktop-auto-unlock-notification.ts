@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import type { Env } from '../env.js';
 import type { PushPayload } from '../routes/push.js';
@@ -61,6 +62,7 @@ async function sendCriticalAutoUnlockPush(
     logMeta?: Record<string, string>;
     logFailureMessage: string;
     build: () => Promise<{
+      eventId: string;
       title: string;
       body: string;
       data: Record<string, string>;
@@ -81,10 +83,14 @@ async function sendCriticalAutoUnlockPush(
     await dispatch({
       userId: server.user_id,
       serverId: input.serverId,
+      eventId: message.eventId,
       title: message.title,
       body: message.body.replace('{{machine}}', machine),
       type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
-      data: message.data,
+      data: {
+        ...message.data,
+        eventId: message.eventId,
+      },
     }, db, env);
     return true;
   } catch (error) {
@@ -117,10 +123,12 @@ export async function notifyRemoteDesktopAutoUnlock(
       logFailureMessage: 'remote desktop auto-unlock notification failed',
       build: async () => {
         const actor = await actorLabel(db, event);
+        const eventId = `rd_unlock_${randomUUID()}`;
         return {
+          eventId,
           title: `${REMOTE_DESKTOP_ALERT_PREFIX}远程桌面自动解锁`,
           body: `[🚨 最高安全警示] {{machine}} was unlocked by auto unlock for ${actor}.`,
-          data: { serverId: event.serverId, type: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED },
+          data: { serverId: event.serverId, type: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED, eventId },
         };
       },
     },
@@ -152,7 +160,9 @@ export async function notifyMcpAutoUnlock(
         );
         const sourceLabel = bounded(sourceRow?.name) ?? bounded(event.sourceServerId) ?? 'controlling host';
         const actor = await resolveUserLabel(db, event.delegatedActorUserId ?? event.userId);
+        const eventId = `mcp_unlock_${randomUUID()}`;
         return {
+          eventId,
           title: `${REMOTE_DESKTOP_ALERT_PREFIX}MCP 自动解锁`,
           body: `[🚨 最高安全警示] {{machine}} was unlocked via MCP unlock_screen from ${sourceLabel} by ${actor}.`,
           data: {
@@ -160,6 +170,7 @@ export async function notifyMcpAutoUnlock(
             sourceServerId: event.sourceServerId,
             type: REMOTE_DESKTOP_AUDIT_EVENT.AUTO_UNLOCK_SUCCEEDED,
             trigger: 'mcp_unlock_screen',
+            eventId,
           },
         };
       },

@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const webRoot = resolve(here, '..');
@@ -128,7 +129,7 @@ describe('QuickInputPanel real-browser viewport containment and narrow-screen la
         'window.localStorage': '__qpTestLocalStorage',
         'globalThis.localStorage': '__qpTestLocalStorage',
       },
-      plugins: [stubFileBrowserPlugin],
+      plugins: [stubFileBrowserPlugin, nodeBuiltinBrowserStubPlugin()],
       alias: {
         '@shared': resolve(webRoot, '../shared'),
         '@enterprise': resolve(webRoot, 'src/enterprise/noop.ts'),

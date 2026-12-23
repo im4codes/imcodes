@@ -16281,11 +16281,14 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(desktopCloudBtn.nextElementSibling).toBe(desktopTaskBtn);
     expect(mobileTaskBtn.nextElementSibling).toBe(mobileCloudBtn);
 
-    // Closed by default: GlobalTaskModeView is not mounted, no /api/global-tasks/ws-ticket call, and background SessionPane is active
+    // Closed by default: GlobalTaskModeView overlay is not mounted and background SessionPane stays active,
+    // while desktop useDesktopAndSecurityNotifications acquires /api/global-tasks/ws-ticket once for in-app security alerts.
     expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
-    expect(apiFetchMock.mock.calls.some((c) => String(c[0]).includes('/api/global-tasks/ws-ticket'))).toBe(false);
     const pane = await screen.findByTestId('session-pane-deck_alpha_brain');
     expect(pane.getAttribute('data-is-active')).toBe('true');
+    await waitFor(() => {
+      expect(apiFetchMock.mock.calls.filter((c) => String(c[0]).includes('/api/global-tasks/ws-ticket'))).toHaveLength(1);
+    });
 
     // Open Task Mode -> mounts overlay and marks background SessionPane inactive to prevent duplicate TTS
     fireEvent.click(desktopTaskBtn);

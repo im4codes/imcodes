@@ -7180,5 +7180,10 @@
     "target_os_prompt_label": "選擇被控機作業系統",
     "target_os_prompt_title": "請選擇被控機系統以對齊鍵盤快速鍵：",
     "target_os_prompt_later": "稍後"
+  },
+  "securityAlert": {
+    "badge": "安全警示",
+    "dismiss": "關閉安全警示",
+    "regionLabel": "安全警示"
   }
 }

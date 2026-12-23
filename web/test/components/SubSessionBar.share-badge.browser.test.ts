@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
 
 describe('SubSessionBar share badge real Chromium geometry', () => {
   it('straddles the top-right corner outside card bounds with positive unclipped clearance across rail, desktop bar, mobile bar, and Android bar including tall open cards', { timeout: 45000 }, async () => {
@@ -14,7 +15,7 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '../..');
     const componentPath = resolve(webDir, 'src/components/SubSessionBar.tsx');
@@ -76,7 +77,7 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
       };
     `;
 
-    const bundle = buildSync({
+    const bundle = (await build({
       absWorkingDir: webDir,
       stdin: { contents: harnessEntry, resolveDir: webDir, loader: 'tsx' },
       define: {
@@ -84,6 +85,7 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
       },
       bundle: true,
       write: false,
+      plugins: [nodeBuiltinBrowserStubPlugin()],
       loader: { '.css': 'empty' },
       jsx: 'automatic',
       jsxImportSource: 'preact',
@@ -92,7 +94,7 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
         react: 'preact/compat',
         'react-dom': 'preact/compat',
       },
-    }).outputFiles[0].text;
+    })).outputFiles[0].text;
 
     const subs = Array.from({ length: 12 }, (_, idx) => ({
       id: `sub-${idx + 1}`,

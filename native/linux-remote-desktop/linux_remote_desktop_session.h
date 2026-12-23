@@ -186,6 +186,9 @@ class LinuxRemoteDesktopSession final
   [[nodiscard]] bool unlock_available() const noexcept {
     return unlock_state_.configured;
   }
+  [[nodiscard]] bool auto_unlock_succeeded() const noexcept {
+    return unlock_state_.auto_unlock_succeeded;
+  }
   [[nodiscard]] std::optional<std::uint64_t> pending_unlock_request_id()
       const noexcept {
     return unlock_state_.pending_request_id;

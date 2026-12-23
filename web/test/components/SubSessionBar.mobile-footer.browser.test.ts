@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
 
 const BASE_REF = 'e6414393dfc7b9e5d7c9d91cab2acd5208190d8a';
 
@@ -34,7 +35,7 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { build, buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '../..');
     const repoRoot = resolve(webDir, '..');
@@ -95,7 +96,7 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
       },
     };
 
-    const headBundle = buildSync(buildCommon).outputFiles[0].text;
+    const headBundle = (await build({ ...buildCommon, plugins: [nodeBuiltinBrowserStubPlugin()] })).outputFiles[0].text;
     const baseBundle = (baseBarSrc && baseCardSrc && baseCss)
       ? (await build({
           ...buildCommon,
@@ -113,7 +114,9 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
                 resolveDir: resolve(webDir, 'src/components'),
               }));
             },
-          }],
+          },
+        nodeBuiltinBrowserStubPlugin(),
+      ],
         })).outputFiles[0].text
       : null;
 

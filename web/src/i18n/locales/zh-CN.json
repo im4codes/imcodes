@@ -7180,5 +7180,10 @@
     "target_os_prompt_label": "选择被控机操作系统",
     "target_os_prompt_title": "请选择被控机系统以对齐键盘快捷键：",
     "target_os_prompt_later": "稍后"
+  },
+  "securityAlert": {
+    "badge": "安全告警",
+    "dismiss": "关闭安全告警",
+    "regionLabel": "安全告警"
   }
 }

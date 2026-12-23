@@ -2132,4 +2132,270 @@ describe('clearDeliveredAskQuestionNotifications', () => {
     pushGetDeliveredNotificationsMock.mockRejectedValueOnce(new Error('UNUserNotificationCenter unavailable'));
     await expect(clearDeliveredAskQuestionNotifications({ serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-1' })).resolves.toBe(0);
   });
+
+  it('attaches registration, registrationError, received, and action listeners BEFORE register() so immediate cached tokens are not dropped', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const listenerOrder: string[] = [];
+    const removeFns = new Map<string, ReturnType<typeof vi.fn>>();
+
+    pushAddListenerMock.mockImplementation(async (eventName: string, handler: (payload: unknown) => unknown) => {
+      listenerOrder.push(`addListener:${eventName}`);
+      pushListeners[eventName] = handler;
+      const remove = vi.fn(async () => {});
+      removeFns.set(eventName, remove);
+      return { remove };
+    });
+    pushRegisterMock.mockImplementation(async () => {
+      listenerOrder.push('register');
+      // Simulate iOS APNs firing cached device token immediately during register().
+      await pushListeners.registration?.({ value: 'apns-cached-token-123' });
+    });
+
+    const { initPushNotifications } = await import('../src/push-notifications.js');
+    const { subscribeSecurityAlerts, resetSecurityAlertsForTests } = await import('../src/security-alert-events.js');
+    resetSecurityAlertsForTests();
+
+    await initPushNotifications('api-key-ios', 'https://app.im.codes');
+
+    expect(listenerOrder.slice(0, 5)).toEqual([
+      'addListener:registration',
+      'addListener:registrationError',
+      'addListener:pushNotificationReceived',
+      'addListener:pushNotificationActionPerformed',
+      'register',
+    ]);
+    const registerCall = fetchSpy.mock.calls.find(([url]) => String(url).includes('/api/push/register'));
+    expect(registerCall).toBeDefined();
+    expect(JSON.parse(String((registerCall?.[1] as RequestInit).body))).toMatchObject({
+      token: 'apns-cached-token-123',
+      platform: 'ios',
+    });
+
+    // registrationError logs cleanly without throwing.
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    pushListeners.registrationError?.({ error: 'apns_disabled' });
+    expect(warnSpy).toHaveBeenCalled();
+
+    // Foreground native security alerts emit in-app banner events; non-security pushes do not.
+    const receivedAlerts: Array<{ eventId: string; title: string; body: string }> = [];
+    const unsub = subscribeSecurityAlerts((a) => receivedAlerts.push(a));
+    pushListeners.pushNotificationReceived?.({
+      id: 'sec-1',
+      title: 'Screen Unlocked',
+      body: 'Mac unlocked via remote desktop',
+      data: { type: 'remote_desktop.auto_unlock_succeeded', serverId: 'srv-1' },
+    });
+    pushListeners.pushNotificationReceived?.({
+      id: 'sec-2',
+      title: 'Device Bound',
+      body: 'New host bound',
+      data: { type: 'security.device_bind', serverId: 'srv-2' },
+    });
+    pushListeners.pushNotificationReceived?.({
+      id: 'non-sec-1',
+      title: 'Task Complete',
+      body: 'Done',
+      data: { type: 'session.idle', notificationType: 'task_complete' },
+    });
+    unsub();
+    expect(receivedAlerts).toHaveLength(2);
+    expect(receivedAlerts.map((a) => a.eventId)).toEqual(['sec-1', 'sec-2']);
+
+    fetchSpy.mockRestore();
+    warnSpy.mockRestore();
+    resetSecurityAlertsForTests();
+  });
+
+  it('cleans up attached listeners and suppresses stale registration when generation is superseded during register()', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const removes: Array<ReturnType<typeof vi.fn>> = [];
+    let releaseFirstRegister!: () => void;
+    let firstHandler!: (payload: unknown) => unknown;
+    let regCallCount = 0;
+
+    pushAddListenerMock.mockImplementation(async (eventName: string, handler: (payload: unknown) => unknown) => {
+      if (eventName === 'registration' && !firstHandler) firstHandler = handler;
+      pushListeners[eventName] = handler;
+      const remove = vi.fn(async () => {});
+      removes.push(remove);
+      return { remove };
+    });
+    pushRegisterMock.mockImplementation(async () => {
+      regCallCount += 1;
+      if (regCallCount === 1) {
+        await new Promise<void>((r) => { releaseFirstRegister = r; });
+      }
+    });
+
+    const { initPushNotifications } = await import('../src/push-notifications.js');
+    const first = initPushNotifications('old-key', 'https://app.im.codes');
+    await vi.waitFor(() => expect(regCallCount).toBe(1));
+    // Supersede generation while first register() is still pending.
+    const second = initPushNotifications('new-key', 'https://app.im.codes');
+    await second;
+    releaseFirstRegister();
+    await first;
+
+    // First generation's 4 listeners were removed cleanly (no leak).
+    expect(removes.slice(0, 4).every((fn) => fn.mock.calls.length >= 1)).toBe(true);
+    // Late callback from superseded generation must NOT register stale token.
+    await firstHandler({ value: 'stale-apns-token' });
+    expect(fetchSpy.mock.calls.some(([url]) => String(url).includes('/api/push/register'))).toBe(false);
+    fetchSpy.mockRestore();
+  });
+
+  it('cleans up partially installed listeners when a later addListener rejects or is cancelled mid-install', async () => {
+    const { initPushNotifications, resetAndroidBackgroundPushStateForTesting } = await import('../src/push-notifications.js');
+
+    // Case A: 3rd addListener rejects -> handles 1 & 2 MUST be removed, register() never called.
+    resetAndroidBackgroundPushStateForTesting();
+    const removedA: string[] = [];
+    let callA = 0;
+    pushAddListenerMock.mockReset().mockImplementation(async (eventName: string, handler: (payload: unknown) => unknown) => {
+      callA += 1;
+      pushListeners[eventName] = handler;
+      if (callA === 3) {
+        throw new Error('listener_install_failed');
+      }
+      return { remove: vi.fn(async () => { removedA.push(eventName); }) };
+    });
+    pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    await expect(initPushNotifications('api-key-a', 'https://app.im.codes')).rejects.toThrow('listener_install_failed');
+    expect(removedA).toEqual(['registration', 'registrationError']);
+    expect(pushRegisterMock).not.toHaveBeenCalled();
+
+    // Case B: superseded while awaiting 2nd addListener -> handles 1 & 2 removed, 3rd/4th & register() skipped, newer gen untouched.
+    resetAndroidBackgroundPushStateForTesting();
+    const removedB: string[] = [];
+    const removedNewer: string[] = [];
+    let callB = 0;
+    let releaseSecond!: () => void;
+    let gen2Call = 0;
+    pushAddListenerMock.mockReset().mockImplementation(async (eventName: string, handler: (payload: unknown) => unknown) => {
+      callB += 1;
+      pushListeners[eventName] = handler;
+      if (callB === 2) {
+        await new Promise<void>((r) => { releaseSecond = r; });
+        return { remove: vi.fn(async () => { removedB.push(`${eventName}-g1`); }) };
+      }
+      if (callB === 1) {
+        return { remove: vi.fn(async () => { removedB.push(`${eventName}-g1`); }) };
+      }
+      gen2Call += 1;
+      return { remove: vi.fn(async () => { removedNewer.push(`${eventName}-g2`); }) };
+    });
+    const first = initPushNotifications('api-key-b1', 'https://app.im.codes');
+    await vi.waitFor(() => expect(callB).toBe(2));
+    const second = initPushNotifications('api-key-b2', 'https://app.im.codes');
+    await second;
+    releaseSecond();
+    await first;
+
+    expect(removedB.sort()).toEqual(['registration-g1', 'registrationError-g1']);
+    expect(removedNewer).toEqual([]);
+    expect(gen2Call).toBe(4);
+    expect(pushRegisterMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not publish listeners, flip pushSupported, or call register() after logout in any final-listener microtask gap', async () => {
+    pushCheckPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    };
+    const {
+      initPushNotifications,
+      stopAndroidBackgroundPushOnLogout,
+      isPushSupported,
+      resetAndroidBackgroundPushStateForTesting,
+    } = await import('../src/push-notifications.js');
+
+    // Case 1: Logout runs immediately before initApnsOrFcm resumes from the 4th addListener().
+    resetAndroidBackgroundPushStateForTesting();
+    const removed1: string[] = [];
+    let logout1: Promise<void> | undefined;
+    pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    pushAddListenerMock.mockReset().mockImplementation((eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      const p = Promise.resolve({ remove: vi.fn(async () => { removed1.push(eventName); }) });
+      if (eventName === 'pushNotificationActionPerformed') {
+        void p.then(() => {
+          logout1 = stopAndroidBackgroundPushOnLogout();
+        });
+      }
+      return p;
+    });
+    await initPushNotifications('api-key-logout-1', 'https://app.im.codes');
+    await logout1;
+    expect(pushRegisterMock).not.toHaveBeenCalled();
+    expect(isPushSupported()).toBe(false);
+    expect(removed1.sort()).toEqual([
+      'pushNotificationActionPerformed',
+      'pushNotificationReceived',
+      'registration',
+      'registrationError',
+    ]);
+
+    // Case 2: Logout queued one microtask after the 4th addListener resolves (exact gap exposed
+    // when handle tracking was async): register() must NEVER fire after logout starts, and
+    // logout must leave isPushSupported() === false with all 4 handles cleaned up.
+    resetAndroidBackgroundPushStateForTesting();
+    const removed2: string[] = [];
+    let logoutStarted = false;
+    let registerCallsAfterLogout = 0;
+    let logout2: Promise<void> | undefined;
+    pushRegisterMock.mockReset().mockImplementation(async () => {
+      if (logoutStarted) registerCallsAfterLogout += 1;
+    });
+    pushAddListenerMock.mockReset().mockImplementation((eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      const p = Promise.resolve({ remove: vi.fn(async () => { removed2.push(eventName); }) });
+      if (eventName === 'pushNotificationActionPerformed') {
+        // Defer logout by one microtask after the 4th addListener resolves.
+        void p.then(() => Promise.resolve().then(() => {
+          logoutStarted = true;
+          logout2 = stopAndroidBackgroundPushOnLogout();
+        }));
+      }
+      return p;
+    });
+    await initPushNotifications('api-key-logout-2', 'https://app.im.codes');
+    await logout2;
+    expect(registerCallsAfterLogout).toBe(0);
+    expect(isPushSupported()).toBe(false);
+    expect(removed2.sort()).toEqual([
+      'pushNotificationActionPerformed',
+      'pushNotificationReceived',
+      'registration',
+      'registrationError',
+    ]);
+
+    // Case 3: Logout while register() is pending/never settles cleans up all 4 handles immediately.
+    resetAndroidBackgroundPushStateForTesting();
+    const removed3: string[] = [];
+    let releaseHungRegister!: () => void;
+    let registerEntered!: () => void;
+    const registerStarted = new Promise<void>((r) => { registerEntered = r; });
+    pushRegisterMock.mockReset().mockImplementation(() => {
+      registerEntered();
+      return new Promise<void>((r) => { releaseHungRegister = r; });
+    });
+    pushAddListenerMock.mockReset().mockImplementation(async (eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      return { remove: vi.fn(async () => { removed3.push(eventName); }) };
+    });
+    const init3 = initPushNotifications('api-key-logout-3', 'https://app.im.codes');
+    await registerStarted;
+    await stopAndroidBackgroundPushOnLogout();
+    expect(isPushSupported()).toBe(false);
+    expect(removed3.sort()).toEqual([
+      'pushNotificationActionPerformed',
+      'pushNotificationReceived',
+      'registration',
+      'registrationError',
+    ]);
+    releaseHungRegister();
+    await init3;
+    expect(isPushSupported()).toBe(false);
+  });
 });

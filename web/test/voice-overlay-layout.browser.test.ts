@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const webRoot = resolve(here, '..');
@@ -415,6 +416,7 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
             });
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
 

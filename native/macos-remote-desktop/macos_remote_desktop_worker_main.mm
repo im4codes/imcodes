@@ -649,38 +649,49 @@ class SessionControlServer {
 // so no keyboard layout is assumed and any character a password may contain
 // arrives as typed. A modifier tap first raises the password field on a lock
 // screen that is only showing the clock. Every copy is wiped by the caller.
-void TypeSignIn(const std::string& utf8) {
+bool TypeSignIn(const std::string& utf8) {
   @autoreleasepool {
     NSString* value = [[NSString alloc] initWithBytes:utf8.data()
                                                length:utf8.size()
                                              encoding:NSUTF8StringEncoding];
     if (value == nil || value.length == 0)
-      return;
-    const auto post = [](CGEventRef event) {
+      return false;
+    const auto post = [](CGEventRef event) -> bool {
       if (event == nullptr)
-        return;
+        return false;
       CGEventPost(kCGHIDEventTap, event);
       CFRelease(event);
+      return true;
     };
     constexpr CGKeyCode kShift = 56;
     constexpr CGKeyCode kReturn = 36;
-    post(CGEventCreateKeyboardEvent(nullptr, kShift, true));
-    post(CGEventCreateKeyboardEvent(nullptr, kShift, false));
+    bool ok = true;
+    if (!post(CGEventCreateKeyboardEvent(nullptr, kShift, true)))
+      ok = false;
+    if (!post(CGEventCreateKeyboardEvent(nullptr, kShift, false)))
+      ok = false;
     ::usleep(400'000);
     const NSUInteger length = value.length;
     for (NSUInteger index = 0; index < length; ++index) {
       UniChar unit = [value characterAtIndex:index];
       for (const bool down : {true, false}) {
         CGEventRef event = CGEventCreateKeyboardEvent(nullptr, 0, down);
-        if (event != nullptr)
-          CGEventKeyboardSetUnicodeString(event, 1, &unit);
-        post(event);
+        if (event == nullptr) {
+          ok = false;
+          continue;
+        }
+        CGEventKeyboardSetUnicodeString(event, 1, &unit);
+        if (!post(event))
+          ok = false;
       }
       unit = 0;
       ::usleep(12'000);
     }
-    post(CGEventCreateKeyboardEvent(nullptr, kReturn, true));
-    post(CGEventCreateKeyboardEvent(nullptr, kReturn, false));
+    if (!post(CGEventCreateKeyboardEvent(nullptr, kReturn, true)))
+      ok = false;
+    if (!post(CGEventCreateKeyboardEvent(nullptr, kReturn, false)))
+      ok = false;
+    return ok;
   }
 }
 
@@ -2017,9 +2028,11 @@ void WorkerTransportSink::OnUnlockReply(std::uint64_t request_id,
   if (terminal()) {
     unlock_state_.CancelPending();
   }
+  const char* console_state = WorkerReadinessProbe::ProbeConsoleSessionState();
   const bool on_lock_screen =
-      std::strcmp(WorkerReadinessProbe::ProbeConsoleSessionState(),
-                  macos::kNativeSessionStateLocked) == 0;
+      std::strcmp(console_state, macos::kNativeSessionStateLocked) == 0;
+  const bool active_unlocked =
+      std::strcmp(console_state, macos::kNativeSessionStateActiveUnlocked) == 0;
   bool changed = false;
   const macos::UnlockReplyResolution resolution =
       unlock_state_.ResolveUnlockReply(
@@ -2030,12 +2043,11 @@ void WorkerTransportSink::OnUnlockReply(std::uint64_t request_id,
   // unlocked-desktop prompt such as sudo, Keychain, or system permission UI).
   if (resolution == macos::UnlockReplyResolution::kTypeSecret) {
     std::string decoded;
-    if (macos::DecodeBase64Url(sign_in, &decoded)) {
-      TypeSignIn(decoded);
+    if (macos::DecodeBase64Url(sign_in, &decoded) && TypeSignIn(decoded)) {
       std::cerr << "macos_remote_desktop_worker_unlock_typed\n";
-      if (on_lock_screen) {
-        unlock_state_.typed = true;
-        unlock_state_.typed_at_ms = now.monotonic_ms;
+      if (unlock_state_.RecordTypedUnlockResult(on_lock_screen, active_unlocked,
+                                                now.monotonic_ms)) {
+        changed = true;
       }
     }
     WipeString(&decoded);

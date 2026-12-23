@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const CHROME_MAC_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -102,6 +103,7 @@ describe('RemoteDesktop zoom coordinates in real Chromium', () => {
       bundle: true,
       write: false,
       platform: 'browser',
+      plugins: [nodeBuiltinBrowserStubPlugin()],
     });
 
     const browser = await chromium.launch(executablePath ? { executablePath, headless: true } : { headless: true });

@@ -457,6 +457,15 @@ const char* SessionExpiryReason(int64_t now_ms,
                                 int64_t lease_expires_at_ms,
                                 bool idle_expired);
 
+// Returns true when typing the stored secret should immediately emit
+// autoUnlockSucceeded (unlocked-desktop prompts such as UAC / credential UI).
+// Locked-session typing continues to wait for IsTypedUnlockSuccess() to verify
+// the actual lock -> unlocked transition.
+bool ShouldMarkUnlockedSecretSuccess(bool session_locked,
+                                     bool typed_ok,
+                                     bool enter_down_ok,
+                                     bool enter_up_ok) noexcept;
+
 }  // namespace imcodes::rd
 
 #endif  // IMCODES_REMOTE_DESKTOP_WORKER_POLICY_H_

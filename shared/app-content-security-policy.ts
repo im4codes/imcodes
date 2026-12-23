@@ -10,7 +10,8 @@
 export const APP_CSP_DIRECTIVES: Readonly<Record<string, readonly string[]>> = Object.freeze({
   'default-src': ["'self'"],
   // Vite bundles an inline runtime; tighten with hashes in future.
-  'script-src': ["'self'", "'unsafe-inline'"],
+  // 'wasm-unsafe-eval' allows WebAssembly compilation only (for the lazy-loaded Opus codec), never JS eval().
+  'script-src': ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'"],
   'style-src': ["'self'", "'unsafe-inline'"],
   'connect-src': ["'self'", 'wss:', 'ws:', 'https://api.github.com', 'https://dl.im.codes', 'blob:'],
   'worker-src': ["'self'", 'blob:'],

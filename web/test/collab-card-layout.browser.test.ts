@@ -7,6 +7,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildCollabInboundMessageText } from '../../shared/cross-server-collab.js';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -123,6 +124,7 @@ describe('CollabMessageCard mobile 390px & desktop layout in Chromium', () => {
             }));
           },
         },
+        nodeBuiltinBrowserStubPlugin(),
       ],
     });
 

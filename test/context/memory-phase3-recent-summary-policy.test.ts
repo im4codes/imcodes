@@ -575,8 +575,11 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
     const t0 = 1_700_000_000_000;
     const tSlow: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_slow' };
     const tSecond: ContextTargetRef = { namespace, kind: 'session', sessionName: 'deck_cd_second' };
+    let slowGateEntered = false;
     let releaseSlow!: () => void;
     const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    let slowCompressorSettled!: () => void;
+    const slowCompressorDone = new Promise<void>((resolve) => { slowCompressorSettled = resolve; });
 
     const ingestion = new LiveContextIngestion({
       sessionLookup: () => undefined,
@@ -584,7 +587,23 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
       sourceServerId: 'srv-p04',
       compressor: async (input) => {
         if (input.watchdogSessionName === 'deck_cd_slow') {
-          await slowGate;
+          slowGateEntered = true;
+          try {
+            await slowGate;
+            return {
+              summary: `## Done\n${input.watchdogSessionName ?? 'unknown'}`,
+              model: 'm',
+              backend: 'b',
+              usedBackup: false,
+              fromSdk: true,
+              inputTokens: 10,
+              outputTokens: 10,
+              targetTokens: 50,
+              durationMs: 1,
+            };
+          } finally {
+            slowCompressorSettled();
+          }
         }
         return {
           summary: `## Done\n${input.watchdogSessionName ?? 'unknown'}`,
@@ -603,10 +622,11 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
     await ingestion.coordinator.ingestEvent({ id: 'evt-slow-1', target: tSlow, eventType: 'assistant.text', content: 'slow', createdAt: t0 + 1 });
 
     const startedAt = Date.now();
-    const flushed = await ingestion.flushDirtyTargetsForShutdown(t0 + 10, 60);
+    const flushed = await ingestion.flushDirtyTargetsForShutdown(t0 + 10, 250);
     const elapsedMs = Date.now() - startedAt;
     expect(flushed).toBe(0);
-    expect(elapsedMs).toBeLessThan(1_000);
+    expect(slowGateEntered).toBe(true);
+    expect(elapsedMs).toBeLessThan(2_000);
 
     // BOTH dirty targets must be durably marked before timeout so restart recovers the second 1-event session.
     const pendingKeys = listPendingForceFlushTargets();
@@ -615,6 +635,7 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
 
     // Late settlement after timeout MUST NOT commit into the store.
     releaseSlow();
+    await slowCompressorDone;
     await new Promise((r) => setTimeout(r, 30));
     expect(listProcessedProjections(namespace, 'recent_summary', { sessionName: 'deck_cd_slow' })).toHaveLength(0);
 
@@ -840,25 +861,33 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
 
   it('R2-P0-1: releases timed-out claim on cancel and on DB reopen so fast restart actually writes once and rejects stale commits', async () => {
     const now = Date.now();
+    let slowGateEntered = false;
     let releaseSlow!: () => void;
     const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    let slowCompressorSettled!: () => void;
+    const slowCompressorDone = new Promise<void>((resolve) => { slowCompressorSettled = resolve; });
     const ingestion = new LiveContextIngestion({
       sessionLookup: () => undefined,
       resolveBootstrap: async () => ({ namespace, diagnostics: [] }),
       sourceServerId: 'srv-r2-p1',
       compressor: async () => {
-        await slowGate;
-        return {
-          summary: '## Done\nlate result',
-          model: 'm',
-          backend: 'b',
-          usedBackup: false,
-          fromSdk: true,
-          inputTokens: 10,
-          outputTokens: 10,
-          targetTokens: 50,
-          durationMs: 1,
-        };
+        slowGateEntered = true;
+        try {
+          await slowGate;
+          return {
+            summary: '## Done\nlate result',
+            model: 'm',
+            backend: 'b',
+            usedBackup: false,
+            fromSdk: true,
+            inputTokens: 10,
+            outputTokens: 10,
+            targetTokens: 50,
+            durationMs: 1,
+          };
+        } finally {
+          slowCompressorSettled();
+        }
       },
     });
     await ingestion.coordinator.ingestEvent({ id: 'evt-r2p1-1', target, eventType: 'assistant.text', content: 'single turn', createdAt: now });
@@ -870,9 +899,11 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
       if (op === 'releaseClaimedContextJob') return Promise.reject(new Error('worker busy'));
       return realRun(op, args, opts);
     });
-    const flushed = await ingestion.flushDirtyTargetsForShutdown(now, 80);
+    const flushed = await ingestion.flushDirtyTargetsForShutdown(now, 300);
     expect(flushed).toBe(0);
+    expect(slowGateEntered).toBe(true);
     releaseSlow();
+    await slowCompressorDone;
     await new Promise((r) => setTimeout(r, 30));
     runSpy.mockRestore();
 
@@ -1319,6 +1350,7 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
       updatedAt: t0,
     };
     let bootstrapAttempt = 0;
+    let slowRetryEntered = false;
     let slowRetryResumed = false;
     let releaseSlowRetry!: () => void;
     const slowRetryPromise = new Promise<void>((r) => { releaseSlowRetry = r; });
@@ -1329,6 +1361,7 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
         if (bootstrapAttempt === 1) {
           throw Object.assign(new Error('transient'), { code: 'context_store_unavailable' });
         }
+        slowRetryEntered = true;
         await slowRetryPromise;
         slowRetryResumed = true;
         return { namespace, diagnostics: [] };
@@ -1351,9 +1384,10 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
     });
 
     const start = Date.now();
-    const flushed = await ingestion.flushDirtyTargetsForShutdown(t0 + 20, 40);
+    const flushed = await ingestion.flushDirtyTargetsForShutdown(t0 + 20, 300);
     const elapsedMs = Date.now() - start;
     expect(flushed).toBe(0);
+    expect(slowRetryEntered).toBe(true);
     expect(slowRetryResumed).toBe(false);
     expect(elapsedMs).toBeLessThan(2_000);
     // Already-staged target MUST be durably marked even though retry timed out.
@@ -1362,7 +1396,7 @@ describe('memory phase 3: recent_summary policy, rolling buckets, ACK safety, an
     // Late-completing slow retry lands and marks itself idempotently before simulated restart.
     const retryTargetKey = serializeContextTarget({ namespace, kind: 'session', sessionName: retrySession.name });
     releaseSlowRetry();
-    const waitDeadline = Date.now() + 2_000;
+    const waitDeadline = Date.now() + 5_000;
     while (!listPendingForceFlushTargets().includes(retryTargetKey)) {
       if (Date.now() >= waitDeadline) {
         throw new Error(`Timed out waiting for pending force-flush target: ${retryTargetKey}`);

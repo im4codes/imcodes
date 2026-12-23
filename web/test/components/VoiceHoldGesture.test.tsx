@@ -157,6 +157,7 @@ import {
 } from '../../src/components/SessionControls.js';
 import { focusComposerElement } from '../../src/util/composer-focus.js';
 import { applyUiScale } from '../../src/ui-scale.js';
+import { getNodeBuiltinBrowserStubSubprocessSource } from '../helpers/esbuild-browser-stubs.js';
 import type { SessionInfo } from '../../src/types.js';
 
 const uploadFileMock = vi.mocked(uploadFile);
@@ -2135,7 +2136,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
           jsx: 'automatic',
           jsxImportSource: 'preact',
           tsconfig: require('path').resolve(process.cwd(), 'tsconfig.json'),
-          plugins: [stubPlugin],
+          plugins: [stubPlugin, ${getNodeBuiltinBrowserStubSubprocessSource()}],
         }).then((built) => {
           process.stdout.write(built.outputFiles[0].text);
         }).catch((err) => {
@@ -5600,7 +5601,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
           jsx: 'automatic',
           jsxImportSource: 'preact',
           tsconfig: require('path').resolve(process.cwd(), 'tsconfig.json'),
-          plugins: [stubPlugin],
+          plugins: [stubPlugin, ${getNodeBuiltinBrowserStubSubprocessSource()}],
         }).then((built) => {
           process.stdout.write(built.outputFiles[0].text);
         }).catch((err) => {
@@ -5742,7 +5743,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
           jsx: 'automatic',
           jsxImportSource: 'preact',
           tsconfig: require('path').resolve(process.cwd(), 'tsconfig.json'),
-          plugins: [stubPlugin],
+          plugins: [stubPlugin, ${getNodeBuiltinBrowserStubSubprocessSource()}],
         }).then((built) => {
           process.stdout.write(built.outputFiles[0].text);
         }).catch((err) => {
@@ -6025,7 +6026,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
           jsx: 'automatic',
           jsxImportSource: 'preact',
           tsconfig: require('path').resolve(process.cwd(), 'tsconfig.json'),
-          plugins: [stubPlugin],
+          plugins: [stubPlugin, ${getNodeBuiltinBrowserStubSubprocessSource()}],
         }).then((built) => {
           process.stdout.write(built.outputFiles[0].text);
         }).catch((err) => {

@@ -8,6 +8,7 @@ import { createUser, createServer, upsertDbSession, createSubSession } from '../
 import { createOrUpdateShare, updateShare } from '../src/db/tab-sharing.js';
 import { tabSharingRoutes } from '../src/routes/tab-sharing.js';
 import { signJwt } from '../src/security/crypto.js';
+import { acquireServerShareBoundaryLockTx } from '../src/security/server-share-boundary.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import type { ShareTarget } from '../../shared/tab-sharing.js';
 
@@ -102,6 +103,9 @@ it('concurrent role-only and grant-only PATCHes validate against the locked curr
   let entered!: () => void, release!: () => void;
   const ready = new Promise<void>((r) => { entered = r; }), gate = new Promise<void>((r) => { release = r; });
   const downgrade = db.transaction(async (tx) => {
+    // Match updateShare's canonical lock order (boundary advisory lock -> share row lock)
+    // so the concurrent grant blocks cleanly instead of deadlocking (AB/BA).
+    await acquireServerShareBoundaryLockTx(tx, s.serverId);
     await tx.queryOne('SELECT id FROM server_shares WHERE id=$1 FOR UPDATE', [s.shareId]);
     entered(); await gate;
     return updateShare(tx, { shareId: s.shareId, serverId: s.serverId, role: 'viewer', now: Date.now() });
@@ -110,7 +114,33 @@ it('concurrent role-only and grant-only PATCHes validate against the locked curr
   const grant = updateShare(db, { shareId: s.shareId, serverId: s.serverId, execGranted: true, now: Date.now() });
   // Attach rejection handler before releasing the lock; no unhandled promise failures.
   const checked = expect(grant).rejects.toThrow('exec_grant_requires_controlled_device_participant');
-  release(); await downgrade; await checked;
+  let grantBlockedOnAdvisoryLock = false;
+  try {
+    // Deterministically prove `grant` is actively waiting on `server-share-boundary`
+    // advisory lock held by `downgrade` before releasing `gate` (never a serial race).
+    const lockKey = JSON.stringify(['server-share-boundary', s.serverId]);
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const row = await db.queryOne<{ n: number }>(
+        `SELECT count(*)::int AS n FROM pg_locks
+          WHERE locktype = 'advisory'
+            AND objsubid = 1
+            AND NOT granted
+            AND ((classid::bigint << 32) | objid::bigint) = hashtextextended($1, 0)`,
+        [lockKey],
+      );
+      if ((row?.n ?? 0) > 0) {
+        grantBlockedOnAdvisoryLock = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  } finally {
+    release();
+  }
+  await downgrade;
+  await checked;
+  expect(grantBlockedOnAdvisoryLock).toBe(true);
   expect(await s.row()).toMatchObject({ role: 'viewer', exec_granted: false });
 });
 

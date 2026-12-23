@@ -32,6 +32,7 @@ import {
   type PushNotificationType,
 } from '@shared/push-notifications.js';
 import { isCodexAsyncQuestionId } from '@shared/codex-user-input.js';
+import { emitSecurityAlertFromNativePush } from './security-alert-events.js';
 
 export type AndroidBackgroundPushConnectionState =
   | 'disabled'
@@ -539,7 +540,7 @@ async function removeApnsFcmListeners(): Promise<void> {
   } catch {
     // Ignore cleanup errors
   }
-  const handles = apnsFcmListenerHandles;
+  const handles = apnsFcmListenerHandles.splice(0, apnsFcmListenerHandles.length);
   apnsFcmListenerHandles = [];
   await Promise.allSettled(handles.map((h) => h.remove?.().catch(() => {})));
 }
@@ -614,35 +615,77 @@ async function initApnsOrFcm(apiKey: string, cfWorkerUrl: string, explicitUserId
   await removeApnsFcmListeners();
   if (myGen !== nativePushGeneration) return;
 
-  pushSupported = true;
-  await PushNotifications.register();
-  if (myGen !== nativePushGeneration) return;
+  // Attach listeners BEFORE calling PushNotifications.register(): on iOS, APNs can
+  // invoke the 'registration' callback synchronously/immediately when a token is cached.
+  // Track every installed handle inside one ownership scope so a partial addListener
+  // failure, register() failure, or mid-setup cancellation cleans up every handle.
+  const ownHandles: Array<{ remove?: () => Promise<void> }> = [];
+  const cleanupOwnHandles = async (): Promise<void> => {
+    if (apnsFcmListenerHandles === ownHandles) {
+      apnsFcmListenerHandles = [];
+    }
+    const toRemove = ownHandles.splice(0, ownHandles.length);
+    await Promise.allSettled(toRemove.map((h) => h?.remove?.().catch(() => {})));
+  };
+  const trackHandleSync = (handle: { remove?: () => Promise<void> } | undefined): boolean => {
+    if (handle) ownHandles.push(handle);
+    return myGen === nativePushGeneration;
+  };
+  try {
+    if (!trackHandleSync(await PushNotifications.addListener('registration', async (token) => {
+      if (myGen !== nativePushGeneration) return;
+      const platform: PushPlatform =
+        getPlatform() === 'ios' ? PUSH_PLATFORM_IOS : PUSH_PLATFORM_ANDROID_FCM;
+      await registerDeviceToken(token.value, platform, apiKey, cfWorkerUrl, myGen);
+    }))) {
+      await cleanupOwnHandles();
+      return;
+    }
+    if (!trackHandleSync(await PushNotifications.addListener('registrationError', (error) => {
+      if (myGen !== nativePushGeneration) return;
+      console.warn('Push registration error:', error);
+    }))) {
+      await cleanupOwnHandles();
+      return;
+    }
+    if (!trackHandleSync(await PushNotifications.addListener('pushNotificationReceived', (notification) => {
+      if (myGen !== nativePushGeneration) return;
+      console.log('Push received:', notification);
+      emitSecurityAlertFromNativePush(notification);
+    }))) {
+      await cleanupOwnHandles();
+      return;
+    }
+    if (!trackHandleSync(await PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
+      if (myGen !== nativePushGeneration) return;
+      console.log('Push action:', action);
+      const data = action.notification.data as Record<string, string> | undefined;
+      handleNotificationOpen(data);
+    }))) {
+      await cleanupOwnHandles();
+      return;
+    }
 
-  const regHandle = await PushNotifications.addListener('registration', async (token: { value: string }) => {
-    if (myGen !== nativePushGeneration) return;
-    const platform: PushPlatform =
-      getPlatform() === 'ios' ? PUSH_PLATFORM_IOS : PUSH_PLATFORM_ANDROID_FCM;
-    await registerDeviceToken(token.value, platform, apiKey, cfWorkerUrl, myGen);
-  });
-  const recvHandle = await PushNotifications.addListener('pushNotificationReceived', (notification: unknown) => {
-    if (myGen !== nativePushGeneration) return;
-    console.log('Push received:', notification);
-  });
-  const actHandle = await PushNotifications.addListener('pushNotificationActionPerformed', (action: { notification: { data: unknown } }) => {
-    if (myGen !== nativePushGeneration) return;
-    console.log('Push action:', action);
-    const data = action.notification.data as Record<string, string> | undefined;
-    handleNotificationOpen(data);
-  });
-  if (myGen !== nativePushGeneration) {
-    await Promise.allSettled([
-      regHandle?.remove?.().catch(() => {}),
-      recvHandle?.remove?.().catch(() => {}),
-      actHandle?.remove?.().catch(() => {}),
-    ]);
+    // Re-check generation synchronously immediately before publishing handles,
+    // flipping pushSupported, and invoking PushNotifications.register() (zero await gap).
+    if (myGen !== nativePushGeneration) {
+      await cleanupOwnHandles();
+      return;
+    }
+    apnsFcmListenerHandles = ownHandles;
+    pushSupported = true;
+    await PushNotifications.register();
+    if (myGen !== nativePushGeneration) {
+      await cleanupOwnHandles();
+      return;
+    }
+  } catch (err) {
+    await cleanupOwnHandles();
+    if (myGen === nativePushGeneration) {
+      throw err;
+    }
     return;
   }
-  apnsFcmListenerHandles = [regHandle, recvHandle, actHandle].filter(Boolean);
 
   // Run optional ImcodesPro Live Activity sync on an independent bounded path so a slow/hung
   // optional plugin getter or endpoint never delays APNs/FCM registration.
