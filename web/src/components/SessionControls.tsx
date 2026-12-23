@@ -169,7 +169,7 @@ import {
 export { computeModelDropdownStyle, resolveQuickSdkDropdownOptions };
 import { isHttpFileRelayDisabledError, isInsufficientCapacityError } from '../upload-error.js';
 import { MobileDpad, DPAD_ARROW_SEQUENCES } from './MobileDpad.js';
-import { P2pConfigPanel, buildP2pWorkflowLaunchEnvelopeFromConfig } from './P2pConfigPanel.js';
+import { P2pConfigPanel } from './P2pConfigPanel.js';
 import { useExecutionRouting } from '../hooks/useExecutionRouting.js';
 import { boundedVisualViewportHeight, createSettledViewportUpdater } from '../visual-viewport.js';
 import { getMobileKeyboardState, measureMobileKeyboardShrink } from '../mobile-keyboard.js';
@@ -181,17 +181,12 @@ import { OpenSpecChangeRow } from './OpenSpecChangeRow.js';
 import { requestActiveTimelineRefreshAfterUserAction } from '../hooks/useTimeline.js';
 import { isIncognitoTimelineSession } from '../incognito-session-registry.js';
 import { isIncognitoSession } from '@shared/session-incognito-types.js';
-import { isFutureWorkflowSchema } from '@shared/p2p-workflow-validators.js';
-import {
-  P2P_CAPABILITY_FRESHNESS_TTL_MS,
-  P2P_WORKFLOW_CAPABILITY_V1,
-} from '@shared/p2p-workflow-constants.js';
 import { isRecommendedCombo, useP2pCustomCombos } from './p2p-combos.js';
 import { parseBooleanish, usePref } from '../hooks/usePref.js';
 import { useSupervisorDefaults } from '../hooks/useSupervisorDefaults.js';
 import { useNonDeveloperMode, useNonDevSupervisionDisabledSessions } from '../hooks/useNonDeveloperMode.js';
 import { SUPERVISION_AUTO_RESOLVE_ERROR } from '@shared/supervision-auto-resolve.js';
-import { PREF_KEY_AUTO_DICTATE_ON_FOCUS, PREF_KEY_P2P_COMBO_CONFIRM_SKIP, PREF_KEY_P2P_DROPDOWN_TAB, p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from '../constants/prefs.js';
+import { PREF_KEY_AUTO_DICTATE_ON_FOCUS, PREF_KEY_P2P_COMBO_CONFIRM_SKIP, p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from '../constants/prefs.js';
 import { VoiceMicIcon, type VoiceMicVisualMode } from './ActionIcons.js';
 import { parseP2pSavedConfig, serializeP2pSavedConfig } from '../preferences/p2p-config-pref.js';
 import { cancelSessionViaHttp, deleteAttachment, listCloudDocsApi } from '../api.js';
@@ -260,8 +255,6 @@ import {
 import { P2P_CONFIG_ERROR, P2P_CONFIG_MSG } from '@shared/p2p-config-events.js';
 import { TRANSPORT_MSG } from '@shared/transport-events.js';
 import type { P2pSavedConfig } from '@shared/p2p-modes.js';
-import { migrateLegacyWorkflowDraft, normalizeWorkflowLibrary } from '@shared/p2p-workflow-library.js';
-import type { P2pWorkflowDraft } from '@shared/p2p-workflow-types.js';
 import { getQwenAuthTier, QWEN_AUTH_TIERS, QWEN_AUTH_TYPES } from '@shared/qwen-auth.js';
 import { getKnownQwenModelDescription, getKnownQwenModelOptions } from '@shared/qwen-models.js';
 import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, mergeModelSuggestions, normalizeClaudeCodeModelId } from '../../../src/shared/models/options.js';
@@ -3616,7 +3609,7 @@ type ManualP2pResolveResult = {
   cleanText: string;
 };
 
-type P2pConfigTab = 'participants' | 'combos' | 'advanced' | 'execution';
+type P2pConfigTab = 'participants' | 'combos' | 'execution';
 
 type P2pConfigPersistResult = { ok: boolean; error?: string };
 
@@ -3635,58 +3628,6 @@ type PendingTransportApproval = {
   providerToolUseId?: string;
   inputPreview?: string;
 };
-
-/** Compute the launch-time capability gate from the live WS client + saved
- *  config. Returns `stale=true` when no daemon.hello has been observed (or the
- *  cached snapshot has aged past `P2P_CAPABILITY_FRESHNESS_TTL_MS`),
- *  `missing` is the set of required capabilities not present, and
- *  `futureSchema=true` if the saved draft/envelope encodes a workflow schema
- *  this client cannot speak. The launch path uses these to decide whether to
- *  attach the envelope. */
-function computeAdvancedLaunchCapabilityGate(
-  ws: WsClient | null,
-  config: P2pSavedConfig,
-): { stale: boolean; missing: string[]; futureSchema: boolean } {
-  const futureSchema = (config.workflowLaunchEnvelope && isFutureWorkflowSchema(config.workflowLaunchEnvelope))
-    || (config.workflowDraft && isFutureWorkflowSchema(config.workflowDraft))
-    || false;
-  const snapshot = ws?.getDaemonCapabilitySnapshot() ?? null;
-  const stale = !snapshot
-    || (Date.now() - snapshot.observedAt) > P2P_CAPABILITY_FRESHNESS_TTL_MS;
-  const required = new Set<string>([P2P_WORKFLOW_CAPABILITY_V1]);
-  const envelopeCaps = config.workflowLaunchEnvelope?.requiredDaemonCapabilities;
-  if (Array.isArray(envelopeCaps)) {
-    for (const cap of envelopeCaps) if (typeof cap === 'string' && cap) required.add(cap);
-  }
-  const have = stale ? new Set<string>() : new Set(snapshot?.capabilities ?? []);
-  const missing = stale ? [...required] : [...required].filter((cap) => !have.has(cap));
-  return { stale, missing, futureSchema };
-}
-
-function appendOptionalAdvancedP2pConfig(
-  extra: Record<string, unknown>,
-  config: P2pSavedConfig,
-  launchContext?: { sessionName?: string; projectDir?: string; cwd?: string; userText?: string; locale?: string },
-  capabilityGate?: { stale: boolean; missing: string[]; futureSchema: boolean },
-): void {
-  const hasNewWorkflowConfig = Boolean(config.workflowDraft || config.workflowLaunchEnvelope);
-  const hasLegacyAdvancedConfig = Boolean(
-    config.advancedPresetKey ||
-    config.advancedRounds?.length ||
-    config.advancedRunTimeoutMinutes != null ||
-    config.contextReducer,
-  );
-  if (!hasNewWorkflowConfig && !hasLegacyAdvancedConfig) return;
-  // smart-p2p-upgrade 9.5–9.7: refuse to attach the launch envelope when the
-  // daemon's capability state is stale, the required capability is missing,
-  // or the saved config encodes a future schema this client cannot speak.
-  // The panel surfaces the matching diagnostic banner; here we just no-op so
-  // the daemon never receives an unsupported launch.
-  if (capabilityGate?.stale || capabilityGate?.futureSchema) return;
-  if ((capabilityGate?.missing.length ?? 0) > 0) return;
-  const envelope = buildP2pWorkflowLaunchEnvelopeFromConfig(config, launchContext);
-  if (envelope) extra.p2pWorkflowLaunchEnvelope = envelope;
-}
 
 // Enter moved after ↓ arrow
 const SHORTCUTS: Array<{ label: string; title: string; data: string; wide?: boolean }> = [
@@ -6717,27 +6658,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     [allCombos],
   );
 
-  // R3 v2 PR-κ — Workflow library list available for the active session.
-  // Normalised + migrated from legacy single-draft on read so the dropdown
-  // never sees malformed entries even when an older client wrote the
-  // saved config.
-  const workflowLibraryItems = useMemo(() => {
-    if (!p2pSavedConfig) return [] as P2pWorkflowDraft[];
-    const migrated = migrateLegacyWorkflowDraft(p2pSavedConfig);
-    return normalizeWorkflowLibrary(migrated.workflowLibrary ?? []);
-  }, [p2pSavedConfig]);
-
-  // R3 v2 PR-κ — Persist the dropdown's active tab globally so the user's
-  // choice ("combos" vs. "workflows") follows them across sessions and
-  // survives a page reload. Default falls back to the safer "combos" tab
-  // because that's what the dropdown shipped with for years.
-  const dropdownTabPref = usePref<string>(PREF_KEY_P2P_DROPDOWN_TAB);
-  type P2pDropdownTab = 'combos' | 'workflows';
-  const dropdownActiveTab: P2pDropdownTab = dropdownTabPref.value === 'workflows' ? 'workflows' : 'combos';
-  const setDropdownActiveTab = useCallback((tab: P2pDropdownTab) => {
-    void dropdownTabPref.save(tab).catch(() => {});
-  }, [dropdownTabPref]);
-
   const comboSkipPref = usePref<boolean>(PREF_KEY_P2P_COMBO_CONFIRM_SKIP, { parse: parseBooleanish });
   useEffect(() => {
     if (comboSkipPref.value === true) setSkipComboSendConfirm(true);
@@ -9699,19 +9619,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return { orderedTargets, cleanText };
   };
 
-  const applySavedP2pConfigSelection = useCallback((extra: Record<string, unknown>, mode: string, userText?: string) => {
+  const applySavedP2pConfigSelection = useCallback((extra: Record<string, unknown>, mode: string, _userText?: string) => {
     if (!p2pSavedConfig || (mode !== P2P_CONFIG_MODE && !isComboMode(mode))) return;
     const selection = buildP2pConfigSelection(sanitizeP2pSavedConfig(p2pSavedConfig, { scopeSession: rootSession }), mode);
     extra.p2pSessionConfig = selection.config.sessions;
     extra.p2pRounds = selection.rounds;
     if (selection.config.extraPrompt) extra.p2pExtraPrompt = selection.config.extraPrompt;
     if (selection.config.hopTimeoutMinutes != null) extra.p2pHopTimeoutMs = Math.min(selection.config.hopTimeoutMinutes * 60_000, 600_000);
-    if (mode === P2P_CONFIG_MODE) appendOptionalAdvancedP2pConfig(extra, selection.config, {
-      sessionName: activeSession?.name,
-      projectDir: activeSession?.projectDir,
-      userText,
-      locale: i18n?.language ?? 'en',
-    }, computeAdvancedLaunchCapabilityGate(ws, selection.config));
   }, [activeSession?.name, activeSession?.projectDir, i18n?.language, p2pSavedConfig, rootSession, ws]);
 
   const buildSendPayload = useCallback((options?: string | BuildSendPayloadOptions): PendingSendPayload | null => {
@@ -9783,12 +9697,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           extra.p2pRounds = override?.rounds ?? cfg.rounds ?? 1;
           if (cfg.extraPrompt) extra.p2pExtraPrompt = cfg.extraPrompt;
           if (cfg.hopTimeoutMinutes != null) extra.p2pHopTimeoutMs = Math.min(cfg.hopTimeoutMinutes * 60_000, 600_000);
-          if (!override?.modeOverride || override.modeOverride === P2P_CONFIG_MODE) appendOptionalAdvancedP2pConfig(extra, cfg, {
-            sessionName: activeSession?.name,
-            projectDir: activeSession?.projectDir,
-            userText: text,
-            locale: i18n?.language ?? 'en',
-          }, computeAdvancedLaunchCapabilityGate(ws, cfg));
         }
         // For non-config mode overrides (single or combo), send as p2pMode so the daemon uses it
         if (override?.modeOverride && override.modeOverride !== 'config') {
@@ -10964,40 +10872,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       : { modeOverride: mode };
     requestSend(buildSendPayload(payloadOptions), { clearComposer: true });
   }, [buildSendPayload, isCurrentSessionP2pMember, p2pSavedConfig, requestSend, rootSession, showSendWarning, t]);
-
-  /*
-   * R3 v2 PR-κ — Click-to-launch a saved workflow from the P2P dropdown.
-   * Builds a config snapshot with the chosen workflow as active so the
-   * launch envelope (built downstream by `appendOptionalAdvancedP2pConfig`
-   * via `getActiveWorkflowFromConfig`) carries the user-picked entry. We
-   * pass the snapshot through `syntheticConfigOverride` so the picked
-   * workflow takes effect for THIS turn even if the saved config still
-   * names a different active id (the user did not commit the picked id
-   * via the panel — they just one-shot launched it).
-   */
-  const handleDirectWorkflowSelect = useCallback((workflowId: string) => {
-    setP2pOpen(false);
-    if (isCurrentSessionP2pMember) {
-      showSendWarning(t('p2p.member_cannot_initiate_discussion'));
-      return;
-    }
-    if (!p2pSavedConfig || workflowLibraryItems.length === 0) return;
-    const target = workflowLibraryItems.find((entry) => entry.id === workflowId);
-    if (!target) return;
-    const chosenConfig: P2pSavedConfig = sanitizeP2pSavedConfig({ ...p2pSavedConfig, activeWorkflowId: workflowId }, { scopeSession: rootSession });
-    const selection = buildP2pConfigSelection(chosenConfig, P2P_CONFIG_MODE);
-    const titleLabel = (target.title?.trim() || workflowId).slice(0, 40);
-    const payloadOptions: BuildSendPayloadOptions = {
-      modeOverride: P2P_CONFIG_MODE,
-      syntheticAtTargets: [{
-        session: '__all__',
-        mode: 'config',
-        label: `@@all(workflow:${titleLabel})`,
-      }],
-      syntheticConfigOverride: selection,
-    };
-    requestSend(buildSendPayload(payloadOptions), { clearComposer: true });
-  }, [buildSendPayload, isCurrentSessionP2pMember, p2pSavedConfig, requestSend, rootSession, showSendWarning, t, workflowLibraryItems]);
 
   const handleComboSendCancel = useCallback(() => {
     const pending = pendingComboSendConfirmRef.current;
@@ -17271,135 +17145,43 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 {p2pMode === 'solo' ? '● ' : '○ '}{t('p2p.dropdown.solo_hint', 'Select a flow below to start a workflow')}
               </button>
               <div class="menu-divider" />
-              {/*
-               * R3 v2 PR-κ — Tab switcher between the original combo
-               * presets list and the saved advanced workflow library.
-               * Tab choice persists globally via PREF_KEY_P2P_DROPDOWN_TAB
-               * so the user's preference follows them across sessions.
-               */}
-              <div
-                class="p2p-dropdown-tabs"
-                data-testid="p2p-dropdown-tabs"
-              >
-                <button
-                  type="button"
-                  class={`menu-item p2p-dropdown-tab ${dropdownActiveTab === 'combos' ? 'menu-item-active' : ''}`}
-                  data-testid="p2p-dropdown-tab-combos"
-                  data-active={dropdownActiveTab === 'combos' ? 'true' : 'false'}
-                  onClick={() => setDropdownActiveTab('combos')}
-                >
-                  {t('p2p.dropdown.tab_combos', t('p2p.combo_label', 'Combos'))}
-                </button>
-                <button
-                  type="button"
-                  class={`menu-item p2p-dropdown-tab ${dropdownActiveTab === 'workflows' ? 'menu-item-active' : ''}`}
-                  data-testid="p2p-dropdown-tab-workflows"
-                  data-active={dropdownActiveTab === 'workflows' ? 'true' : 'false'}
-                  onClick={() => setDropdownActiveTab('workflows')}
-                >
-                  <span>{t('p2p.dropdown.tab_workflows', 'Workflows')}</span>
-                  <span class="p2p-alpha-badge" title={t('p2p.alpha_hint', 'Experimental capability; not formally validated yet.')}>
-                    {t('p2p.alpha_badge', 'Alpha')}
-                  </span>
-                </button>
-              </div>
-              {dropdownActiveTab === 'combos' ? (
-                <>
-                  {!hasConfiguredP2pParticipants && (
-                    <div class="p2p-menu-section-label" style={{ textTransform: 'none', letterSpacing: 'normal', color: 'var(--light-warn, #fbbf24)', marginTop: 4 }}>
-                      {t('p2p.combo_requires_participants_hint')}
-                    </div>
-                  )}
-                  {comboMenuItems.map((key) => (
-                    <button
-                      key={key}
-                      class={`menu-item p2p-dropdown-combo-item ${isRecommendedCombo(key) ? 'p2p-dropdown-combo-recommended' : ''}`}
-                      onClick={() => {
-                        if (!hasConfiguredP2pParticipants) return;
-                        handleDirectComboSelect(key);
-                      }}
-                      disabled={!hasConfiguredP2pParticipants}
-                      title={!hasConfiguredP2pParticipants
-                        ? t('p2p.combo_requires_participants_hint')
-                        : isRecommendedCombo(key)
-                          ? t('p2p.combo_recommended_hint', 'Recommended for most audit tasks.')
-                          : undefined}
-                      style={{ color: getP2pModeColor(key), fontSize: 12, opacity: hasConfiguredP2pParticipants ? 1 : 0.45, cursor: hasConfiguredP2pParticipants ? 'pointer' : 'not-allowed' }}
-                    >
-                      <span class="p2p-dropdown-combo-name">○ {getP2pModeLabel(key, t)}</span>
-                      {isRecommendedCombo(key) && (
-                        <span class="p2p-recommended-icon" aria-hidden="true">★</span>
-                      )}
-                    </button>
-                  ))}
-                  <div class="menu-divider" />
-                  <button
-                    class="menu-item"
-                    onClick={() => {
-                      setP2pOpen(false);
-                      openP2pConfigPanel('combos');
-                    }}
-                  >
-                    {t('p2p.settings_button')}
-                  </button>
-                </>
-              ) : (
-                <div data-testid="p2p-dropdown-workflows-body">
-                  {!hasConfiguredP2pParticipants && (
-                    <div class="p2p-menu-section-label" style={{ textTransform: 'none', letterSpacing: 'normal', color: 'var(--light-warn, #fbbf24)', marginTop: 4 }}>
-                      {t('p2p.combo_requires_participants_hint')}
-                    </div>
-                  )}
-                  {workflowLibraryItems.length === 0 ? (
-                    <div
-                      class="p2p-menu-section-label"
-                      style={{ textTransform: 'none', letterSpacing: 'normal', color: 'var(--light-text-muted, #94a3b8)', padding: '8px 12px', whiteSpace: 'normal' }}
-                      data-testid="p2p-dropdown-workflows-empty"
-                    >
-                      {t('p2p.dropdown.workflows_empty', 'No saved workflows yet. Open Settings → Advanced Workflow to design one.')}
-                    </div>
-                  ) : (
-                    workflowLibraryItems.map((entry) => {
-                      const isActive = entry.id === p2pSavedConfig?.activeWorkflowId;
-                      const titleText = entry.title?.trim() ? entry.title : t('p2p.tab.advanced_workflow_starter_title', 'Untitled workflow');
-                      return (
-                        <button
-                          key={entry.id}
-                          class="menu-item"
-                          data-testid={`p2p-dropdown-workflow-${entry.id}`}
-                          data-active={isActive ? 'true' : 'false'}
-                          onClick={() => {
-                            if (!hasConfiguredP2pParticipants) return;
-                            handleDirectWorkflowSelect(entry.id);
-                          }}
-                          disabled={!hasConfiguredP2pParticipants}
-                          title={!hasConfiguredP2pParticipants ? t('p2p.combo_requires_participants_hint') : titleText}
-                          style={{
-                            fontSize: 12,
-                            opacity: hasConfiguredP2pParticipants ? 1 : 0.45,
-                            cursor: hasConfiguredP2pParticipants ? 'pointer' : 'not-allowed',
-                            color: isActive ? 'var(--light-info, #bfdbfe)' : 'var(--light-text, #e2e8f0)',
-                            fontWeight: isActive ? 600 : 500,
-                          }}
-                        >
-                          {isActive ? '● ' : '○ '}{titleText}
-                        </button>
-                      );
-                    })
-                  )}
-                  <div class="menu-divider" />
-                  <button
-                    class="menu-item"
-                    data-testid="p2p-dropdown-workflows-manage"
-                    onClick={() => {
-                      setP2pOpen(false);
-                      openP2pConfigPanel('advanced');
-                    }}
-                  >
-                    {t('p2p.dropdown.workflows_manage', 'Manage workflows')}
-                  </button>
+              {!hasConfiguredP2pParticipants && (
+                <div class="p2p-menu-section-label" style={{ textTransform: 'none', letterSpacing: 'normal', color: 'var(--light-warn, #fbbf24)', marginTop: 4 }}>
+                  {t('p2p.combo_requires_participants_hint')}
                 </div>
               )}
+              {comboMenuItems.map((key) => (
+                <button
+                  key={key}
+                  class={`menu-item p2p-dropdown-combo-item ${isRecommendedCombo(key) ? 'p2p-dropdown-combo-recommended' : ''}`}
+                  onClick={() => {
+                    if (!hasConfiguredP2pParticipants) return;
+                    handleDirectComboSelect(key);
+                  }}
+                  disabled={!hasConfiguredP2pParticipants}
+                  title={!hasConfiguredP2pParticipants
+                    ? t('p2p.combo_requires_participants_hint')
+                    : isRecommendedCombo(key)
+                      ? t('p2p.combo_recommended_hint', 'Recommended for most audit tasks.')
+                      : undefined}
+                  style={{ color: getP2pModeColor(key), fontSize: 12, opacity: hasConfiguredP2pParticipants ? 1 : 0.45, cursor: hasConfiguredP2pParticipants ? 'pointer' : 'not-allowed' }}
+                >
+                  <span class="p2p-dropdown-combo-name">○ {getP2pModeLabel(key, t)}</span>
+                  {isRecommendedCombo(key) && (
+                    <span class="p2p-recommended-icon" aria-hidden="true">★</span>
+                  )}
+                </button>
+              ))}
+              <div class="menu-divider" />
+              <button
+                class="menu-item"
+                onClick={() => {
+                  setP2pOpen(false);
+                  openP2pConfigPanel('combos');
+                }}
+              >
+                {t('p2p.settings_button')}
+              </button>
               {p2pMode !== 'solo' && (
                 <>
                   <div class="menu-divider" />

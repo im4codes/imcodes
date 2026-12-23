@@ -18,7 +18,7 @@ import {
   TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
   TURN_AUTHORITY_TOKEN_PREFIX,
 } from '../../shared/shared-machine-authority.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { resolveSharedMachineAuthority } from '../src/share/shared-machine-authority.js';
 
 class MockWs extends EventEmitter {
@@ -82,7 +82,7 @@ async function connect(serverId: string, db: never, opts: { userId?: string; rol
   daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
   await flush();
   daemon.emit('message', JSON.stringify({
-    type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+    type: P2P_MSG.DAEMON_HELLO,
     daemonId: serverId,
     helloEpoch: 1,
     sentAt: Date.now(),

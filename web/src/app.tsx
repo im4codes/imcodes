@@ -85,7 +85,7 @@ import { AUTH_IDENTITY_ERRORS } from '@shared/auth-identity.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
 import { REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/remote-desktop.js';
 import { FS_SESSION_ROOT_PATH } from '../../src/shared/transport/fs.js';
-import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '@shared/p2p-messages.js';
 import { RECONNECT_GRACE_MS } from '@shared/ack-protocol.js';
 import type { UsageContextWindowSource } from '@shared/usage-context-window.js';
 import type { MessagePin } from '@shared/message-pins.js';
@@ -14455,14 +14455,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ));
       }
       // ── P2P Quick Discussion progress → map to discussions state ──────────
-      if (msg.type === P2P_WORKFLOW_MSG.CONFLICT) {
+      if (msg.type === P2P_MSG.CONFLICT) {
         // Active P2P run exists — notify user
         showErrorToast(
           trans('p2p.conflict_alert') ||
           'A P2P discussion is already running. Your message was sent as a regular message instead. Wait for the current discussion to finish, or stop it first.',
         );
       }
-      if ((msg.type === P2P_WORKFLOW_MSG.RUN_UPDATE || msg.type === P2P_WORKFLOW_MSG.RUN_SAVE) && msg.run) {
+      if ((msg.type === P2P_MSG.RUN_UPDATE || msg.type === P2P_MSG.RUN_SAVE) && msg.run) {
         const entry = mapP2pRunToDiscussion(msg.run as Record<string, any>);
         setDiscussions((prev) => {
           const existing = prev.find((d) => d.id === entry.id);
@@ -14478,7 +14478,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }, 120_000);
         }
       }
-      if (msg.type === P2P_WORKFLOW_MSG.CANCEL_RESPONSE && msg.runId) {
+      if (msg.type === P2P_MSG.CANCEL_RESPONSE && msg.runId) {
         const discId = `p2p_${msg.runId}`;
         const stopTimer = discussionStopTimersRef.current.get(discId);
         if (stopTimer) {
@@ -14503,7 +14503,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(discId));
         }
       }
-      if (msg.type === P2P_WORKFLOW_MSG.STATUS_RESPONSE) {
+      if (msg.type === P2P_MSG.STATUS_RESPONSE) {
         const runs = Array.isArray(msg.runs)
           ? msg.runs
           : msg.run
@@ -25313,7 +25313,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         }, 15_000);
                         discussionStopTimersRef.current.set(id, timer);
                         try {
-                          ws.send({ type: P2P_WORKFLOW_MSG.CANCEL, runId: id.slice(4) });
+                          ws.send({ type: P2P_MSG.CANCEL, runId: id.slice(4) });
                         } catch {
                           clearTimeout(timer);
                           discussionStopTimersRef.current.delete(id);
@@ -25327,7 +25327,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         break;
                       }
                       // P2P runs use p2p.cancel with the actual run ID (strip p2p_ prefix)
-                      wsRef.current?.send({ type: P2P_WORKFLOW_MSG.CANCEL, runId: id.slice(4) });
+                      wsRef.current?.send({ type: P2P_MSG.CANCEL, runId: id.slice(4) });
                       setDiscussions((prev) => prev.filter((d) => d.id !== id));
                       break;
                     case 'daemon-stop':
@@ -25695,7 +25695,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               requestScope={discussionsRequestScope}
               onStopDiscussion={(id) => {
                 if (id.startsWith('p2p_')) {
-                  wsRef.current?.send({ type: P2P_WORKFLOW_MSG.CANCEL, runId: id.slice(4) });
+                  wsRef.current?.send({ type: P2P_MSG.CANCEL, runId: id.slice(4) });
                   setDiscussions((prev) => prev.filter((d) => d.id !== id));
                 } else {
                   wsRef.current?.discussionStop(id);

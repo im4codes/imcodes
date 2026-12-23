@@ -4,7 +4,7 @@ import type { WsClient, ServerMessage, P2pWorkflowRequestScope } from '../ws-cli
 import { P2pProgressCard } from '../components/P2pProgressCard.js';
 import type { P2pProgressDiscussion } from '../components/P2pProgressCard.js';
 import { FilePreviewPane } from '../components/FilePreviewPane.js';
-import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '@shared/p2p-messages.js';
 import { loadFsLocalImagePreview } from '../fs-local-image-preview.js';
 import { useCoalescedFrame } from '../hooks/useCoalescedFrame.js';
 import {
@@ -280,12 +280,12 @@ export function DiscussionsPage({ ws, initialSelectedId, requestScope, serverId,
       const messageType = typeof (msg as { type?: unknown }).type === 'string'
         ? (msg as { type: string }).type
         : '';
-      if (messageType === P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE) {
+      if (messageType === P2P_MSG.LIST_DISCUSSIONS_RESPONSE) {
         const response = msg as { discussions?: unknown };
         setDiscussions((Array.isArray(response.discussions) ? response.discussions : []) as P2pDiscussion[]);
         setLoading(false);
       }
-      if (messageType === P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE) {
+      if (messageType === P2P_MSG.READ_DISCUSSION_RESPONSE) {
         const response = msg as { requestId?: string; error?: unknown; content?: unknown; id?: unknown };
         const responseRequestId = response.requestId;
         const pendingCopy = pendingCopyRef.current;
@@ -309,7 +309,7 @@ export function DiscussionsPage({ ws, initialSelectedId, requestScope, serverId,
         }
       }
       // Auto-refresh: when a P2P run updates and we're viewing that discussion, reload content
-      if (messageType === P2P_WORKFLOW_MSG.RUN_UPDATE) {
+      if (messageType === P2P_MSG.RUN_UPDATE) {
         const run = (msg as { run?: { id?: string; discussion_id?: unknown } }).run;
         if (!run) return;
         // Refresh list to pick up new/updated discussions — debounced

@@ -164,15 +164,15 @@ function evalPrSafeMacRunsOn(
     const crossPlatformExcludedFiles = [...MACOS_CORE_CROSS_PLATFORM_LINUX_COVERED_EXCLUDE].sort();
 
     expect(nonMacExcludedFiles.length).toBeGreaterThanOrEqual(18);
-    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(440);
-    expect(crossPlatformExcludedFiles.length).toBeGreaterThanOrEqual(47);
+    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(420);
+    expect(crossPlatformExcludedFiles.length).toBeGreaterThanOrEqual(45);
     const nonMacSet = new Set(nonMacExcludedFiles);
     const agnosticSet = new Set(agnosticExcludedFiles);
     expect(agnosticExcludedFiles.filter((f) => nonMacSet.has(f))).toEqual([]);
     expect(crossPlatformExcludedFiles.filter((f) => nonMacSet.has(f) || agnosticSet.has(f))).toEqual([]);
 
     const excludedFiles = [...new Set([...nonMacExcludedFiles, ...agnosticExcludedFiles, ...crossPlatformExcludedFiles])].sort();
-    expect(excludedFiles.length).toBeGreaterThanOrEqual(503);
+    expect(excludedFiles.length).toBeGreaterThanOrEqual(489);
     expect(excludedFiles.filter((f) => coreSet.has(f) || rdSet.has(f))).toEqual([]);
     expect([...coreFiles, ...rdFiles, ...excludedFiles].sort()).toEqual(daemonFiles);
 
@@ -254,8 +254,6 @@ function evalPrSafeMacRunsOn(
       'test/daemon/lifecycle-context-store-startup-order.test.ts',
       'test/daemon/oc-streaming-integration.test.ts',
       'test/daemon/p2p-behavioral.test.ts',
-      'test/daemon/p2p-script-runner-sandbox.test.ts',
-      'test/daemon/p2p-workflow-launch-wiring.test.ts',
       'test/daemon/remote-desktop-consent-ipc.test.ts',
       'test/daemon/remote-desktop-consent-provider.test.ts',
       'test/daemon/remote-desktop-privacy-barrier.test.ts',

@@ -12,7 +12,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { evaluateShareCommand, filterShareDaemonMessage } from '../src/ws/share-policy.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import type { EffectiveCoverage, ShareTarget } from '../../shared/tab-sharing.js';
 
 const serverId = 'srv-scope-1';
@@ -61,10 +61,10 @@ describe('server-targeted messages vs a narrower share', () => {
   });
 
   it.each([
-    [P2P_WORKFLOW_MSG.RUN_STARTED],
-    [P2P_WORKFLOW_MSG.RUN_UPDATE],
-    [P2P_WORKFLOW_MSG.RUN_COMPLETE],
-    [P2P_WORKFLOW_MSG.RUN_ERROR],
+    [P2P_MSG.RUN_STARTED],
+    [P2P_MSG.RUN_UPDATE],
+    [P2P_MSG.RUN_COMPLETE],
+    [P2P_MSG.RUN_ERROR],
   ])('drops %s carrying a server-wide scope', (type) => {
     const delivered = filterShareDaemonMessage(
       { type, run: { shareScope: { target: serverScoped }, hops: [{ output_path: '/Users/host/secret' }] } },

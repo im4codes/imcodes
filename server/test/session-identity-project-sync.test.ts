@@ -12,7 +12,7 @@ import {
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { signJwt } from '../src/security/crypto.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import {
   SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1,
   SESSION_IDENTITY_NOTIFY_CHANNEL,
@@ -512,7 +512,7 @@ async function connectDaemon(
   await flushAsync();
 
   daemon.emit('message', Buffer.from(JSON.stringify({
-    type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+    type: P2P_MSG.DAEMON_HELLO,
     daemonId: serverId,
     helloEpoch: 1,
     sentAt: Date.now(),

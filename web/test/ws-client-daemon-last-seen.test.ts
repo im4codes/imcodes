@@ -13,9 +13,8 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { WsClient } from '../src/ws-client.js';
-import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
+import { P2P_CAPABILITY_FRESHNESS_TTL_MS, P2P_MSG } from '@shared/p2p-messages.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
-import { P2P_CAPABILITY_FRESHNESS_TTL_MS } from '@shared/p2p-workflow-constants.js';
 import { REPO_MSG } from '@shared/repo-types.js';
 import { TIMELINE_PROTOCOL_CAPABILITY, TIMELINE_PROTOCOL_REVISION } from '@shared/timeline-protocol.js';
 
@@ -54,7 +53,7 @@ let lastWs: MockWebSocket | null = null;
 const seedHello = (ws: MockWebSocket) => {
   ws.emit('message', {
     data: JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: 'daemon-1',
       capabilities: ['p2p_workflow_v1', TIMELINE_PROTOCOL_CAPABILITY],
       timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
@@ -112,7 +111,7 @@ describe('WsClient daemonLastSeenAt freshness whitelist (N4)', () => {
     const { client, ws } = await connect();
     ws.emit('message', {
       data: JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: 'daemon-no-timeline',
         capabilities: ['p2p_workflow_v1'],
         timelineProtocolRevision: TIMELINE_PROTOCOL_REVISION,

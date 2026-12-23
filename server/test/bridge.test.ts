@@ -22,7 +22,7 @@ import { pushStreamHub } from '../src/services/push-stream-hub.js';
 import { globalTaskHub } from '../src/services/global-task-hub.js';
 import { REMOTE_DESKTOP_LOGIN_SCREEN_MSG } from '../../shared/remote-desktop-login-screen.js';
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
 import { P2P_CONFIG_MSG } from '../../shared/p2p-config-events.js';
 import {
@@ -30,10 +30,9 @@ import {
   P2P_BRIDGE_PENDING_REQUESTS_GLOBAL,
   P2P_BRIDGE_PENDING_REQUESTS_PER_SOCKET,
   P2P_CAPABILITY_FRESHNESS_TTL_MS,
-  P2P_SANITIZE_MAX_STRING_BYTES,
-  P2P_WORKFLOW_CAPABILITY_V1,
-  P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1,
-} from '../../shared/p2p-workflow-constants.js';
+} from '../../shared/p2p-messages.js';
+const P2P_WORKFLOW_CAPABILITY_V1 = 'p2p.workflow.v1';
+const P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1 = 'p2p.workflow.script.argv.v1';
 import { DIRECT_FILE_TRANSFER_LEASE_CAPABILITY } from '../../shared/direct-file-transfer.js';
 import { REPO_MSG } from '../../shared/repo-types.js';
 import { FS_TRANSPORT_MSG } from '../../shared/fs-transport-messages.js';
@@ -1535,7 +1534,7 @@ describe('WsBridge', () => {
       // second message handler runs.
       ws.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'my-token' }));
       ws.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1],
         helloEpoch: 1,
@@ -1559,7 +1558,7 @@ describe('WsBridge', () => {
       expect(ws.closed).toBe(false);
       const browserTypes = browserWs.sentStrings.map((raw) => JSON.parse(raw).type as string);
       const reconnectedIndex = browserTypes.indexOf(DAEMON_MSG.RECONNECTED);
-      const helloIndex = browserTypes.indexOf(P2P_WORKFLOW_MSG.DAEMON_HELLO);
+      const helloIndex = browserTypes.indexOf(P2P_MSG.DAEMON_HELLO);
       expect(reconnectedIndex).toBeGreaterThanOrEqual(0);
       expect(helloIndex).toBeGreaterThan(reconnectedIndex);
     });
@@ -4106,7 +4105,7 @@ describe('WsBridge', () => {
         daemonVersion: '2026.7.3157-dev.3556',
       }));
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         helloEpoch: 1,
         sentAt: Date.now(),
@@ -4328,7 +4327,7 @@ describe('WsBridge', () => {
         daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'my-token' }));
         await vi.advanceTimersByTimeAsync(0);
         daemonWs.emit('message', JSON.stringify({
-          type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+          type: P2P_MSG.DAEMON_HELLO,
           daemonId: serverId,
           capabilities: [TIMELINE_HISTORY_CANCEL_CAPABILITY],
           helloEpoch: 1,
@@ -4361,7 +4360,7 @@ describe('WsBridge', () => {
         daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'my-token' }));
         await vi.advanceTimersByTimeAsync(0);
         daemonWs.emit('message', JSON.stringify({
-          type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+          type: P2P_MSG.DAEMON_HELLO,
           daemonId: serverId,
           capabilities: [],
           helloEpoch: 1,
@@ -4645,7 +4644,7 @@ describe('WsBridge', () => {
         token: 'my-token',
       }));
       replacementWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         helloEpoch: 1,
         sentAt: Date.now(),
@@ -7573,12 +7572,12 @@ describe('WsBridge', () => {
       daemonWs.sent.length = 0;
 
       browserWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId: 'é',
       }));
       await flushAsync();
 
-      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_WORKFLOW_MSG.STATUS)).toBe(false);
+      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_MSG.STATUS)).toBe(false);
       expect(browserWs.sentStrings.some((raw) => JSON.parse(raw).code === P2P_BRIDGE_ERROR_CODES.INVALID_REQUEST_ID)).toBe(true);
     });
 
@@ -7587,18 +7586,18 @@ describe('WsBridge', () => {
       daemonWs.sent.length = 0;
 
       browserWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: { rawPrompt: 'do not forward' },
       }));
       browserWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+        type: P2P_MSG.STATUS_RESPONSE,
         requestId: 'p2p-response-from-browser',
         runs: [],
       }));
       await flushAsync();
 
-      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_WORKFLOW_MSG.RUN_UPDATE)).toBe(false);
-      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_WORKFLOW_MSG.STATUS_RESPONSE)).toBe(false);
+      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_MSG.RUN_UPDATE)).toBe(false);
+      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_MSG.STATUS_RESPONSE)).toBe(false);
       expect(browserWs.sentStrings.filter((raw) => JSON.parse(raw).code === P2P_BRIDGE_ERROR_CODES.WRONG_PEER)).toHaveLength(2);
     });
 
@@ -7615,7 +7614,7 @@ describe('WsBridge', () => {
       bridge.handleBrowserConnection(browser2 as never, 'user-2', makeDb('valid-hash'));
 
       browser1.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.READ_DISCUSSION,
+        type: P2P_MSG.READ_DISCUSSION,
         requestId: 'p2p-read-1',
         id: 'discussion-1',
       }));
@@ -7624,7 +7623,7 @@ describe('WsBridge', () => {
       browser2.sent.length = 0;
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE,
+        type: P2P_MSG.READ_DISCUSSION_RESPONSE,
         requestId: 'p2p-read-1',
         id: 'discussion-1',
         content: 'private discussion',
@@ -7634,7 +7633,7 @@ describe('WsBridge', () => {
       expect(browser1.sentStrings).toHaveLength(1);
       expect(browser2.sentStrings).toHaveLength(0);
       expect(JSON.parse(browser1.sentStrings[0])).toMatchObject({
-        type: P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE,
+        type: P2P_MSG.READ_DISCUSSION_RESPONSE,
         requestId: 'p2p-read-1',
       });
     });
@@ -7643,14 +7642,14 @@ describe('WsBridge', () => {
       const { daemonWs, browserWs } = await setupAuthBridge();
 
       browserWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId: 'p2p-status-1',
       }));
       await flushAsync();
       browserWs.sent.length = 0;
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE,
+        type: P2P_MSG.LIST_DISCUSSIONS_RESPONSE,
         requestId: 'p2p-status-1',
         discussions: [],
       }));
@@ -7659,14 +7658,14 @@ describe('WsBridge', () => {
       expect(browserWs.sentStrings).toHaveLength(0);
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+        type: P2P_MSG.STATUS_RESPONSE,
         requestId: 'p2p-status-1',
         runs: [],
       }));
       await flushAsync();
 
       expect(browserWs.sentStrings).toHaveLength(1);
-      expect(JSON.parse(browserWs.sentStrings[0]).type).toBe(P2P_WORKFLOW_MSG.STATUS_RESPONSE);
+      expect(JSON.parse(browserWs.sentStrings[0]).type).toBe(P2P_MSG.STATUS_RESPONSE);
     });
 
     it('rejects duplicate active p2p requestIds without replacing the original requester', async () => {
@@ -7682,11 +7681,11 @@ describe('WsBridge', () => {
       bridge.handleBrowserConnection(browser2 as never, 'user-2', makeDb('valid-hash'));
 
       browser1.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId: 'p2p-duplicate-1',
       }));
       browser2.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId: 'p2p-duplicate-1',
       }));
       await flushAsync();
@@ -7696,7 +7695,7 @@ describe('WsBridge', () => {
       browser2.sent.length = 0;
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+        type: P2P_MSG.STATUS_RESPONSE,
         requestId: 'p2p-duplicate-1',
         runs: [],
       }));
@@ -7711,7 +7710,7 @@ describe('WsBridge', () => {
       browserWs.sent.length = 0;
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE,
+        type: P2P_MSG.LIST_DISCUSSIONS_RESPONSE,
         requestId: 'p2p-missing',
         discussions: [],
       }));
@@ -7726,7 +7725,7 @@ describe('WsBridge', () => {
 
       for (let i = 0; i < P2P_BRIDGE_PENDING_REQUESTS_PER_SOCKET + 1; i += 1) {
         browserWs.emit('message', JSON.stringify({
-          type: P2P_WORKFLOW_MSG.STATUS,
+          type: P2P_MSG.STATUS,
           requestId: `p2p-cap-${i}`,
         }));
       }
@@ -7734,7 +7733,7 @@ describe('WsBridge', () => {
 
       const forwarded = daemonWs.sentStrings
         .map((raw) => JSON.parse(raw))
-        .filter((msg) => msg.type === P2P_WORKFLOW_MSG.STATUS);
+        .filter((msg) => msg.type === P2P_MSG.STATUS);
       expect(forwarded).toHaveLength(P2P_BRIDGE_PENDING_REQUESTS_PER_SOCKET);
       expect(browserWs.sentStrings.some((raw) => JSON.parse(raw).code === P2P_BRIDGE_ERROR_CODES.PENDING_LIMIT_EXCEEDED)).toBe(true);
     });
@@ -7754,7 +7753,7 @@ describe('WsBridge', () => {
         browserWs.sent.length = 0;
         for (let requestIndex = 0; requestIndex < P2P_BRIDGE_PENDING_REQUESTS_PER_SOCKET; requestIndex += 1) {
           browserWs.emit('message', JSON.stringify({
-            type: P2P_WORKFLOW_MSG.STATUS,
+            type: P2P_MSG.STATUS,
             requestId: `p2p-global-${socketIndex}-${requestIndex}`,
           }));
         }
@@ -7765,14 +7764,14 @@ describe('WsBridge', () => {
       bridge.handleBrowserConnection(extraBrowser as never, 'user-extra', makeDb('valid-hash'));
       extraBrowser.sent.length = 0;
       extraBrowser.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId: 'p2p-global-overflow',
       }));
       await flushAsync();
 
       const forwarded = daemonWs.sentStrings
         .map((raw) => JSON.parse(raw))
-        .filter((msg) => msg.type === P2P_WORKFLOW_MSG.STATUS);
+        .filter((msg) => msg.type === P2P_MSG.STATUS);
       expect(forwarded).toHaveLength(P2P_BRIDGE_PENDING_REQUESTS_GLOBAL);
       expect(extraBrowser.sentStrings.some((raw) => {
         const msg = JSON.parse(raw);
@@ -7784,17 +7783,17 @@ describe('WsBridge', () => {
       const { daemonWs, browserWs } = await setupAuthBridge();
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_COMPLETE,
+        type: P2P_MSG.RUN_COMPLETE,
         run: { id: 'run-complete', status: 'running', mode_key: 'audit' },
       }));
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_ERROR,
+        type: P2P_MSG.RUN_ERROR,
         run: { id: 'run-error', status: 'failed', mode_key: 'audit', error: 'failed' },
       }));
       await flushAsync();
 
       const updates = browserWs.sentStrings.map((raw) => JSON.parse(raw));
-      expect(updates.filter((msg) => msg.type === P2P_WORKFLOW_MSG.RUN_UPDATE)).toHaveLength(2);
+      expect(updates.filter((msg) => msg.type === P2P_MSG.RUN_UPDATE)).toHaveLength(2);
       expect(updates.find((msg) => msg.run.id === 'run-complete')?.run.status).toBe('completed');
       expect(updates.find((msg) => msg.run.id === 'run-error')?.run.error).toBe('failed');
     });
@@ -7802,57 +7801,45 @@ describe('WsBridge', () => {
     it('writes the same diagnostic code set to DB upsert and to the browser broadcast', async () => {
       // Regression for PR-D: the canonical sanitize result must be shared
       // between the DB-bound `upsertOrchestrationRun` payload and the
-      // broadcast payload so the diagnostic code set the browser sees is
-      // byte-identical to what the DB row records.
+      // After Advanced Workflow removal, RUN_SAVE persists normalized fields
+      // and broadcasts RUN_UPDATE without throwing or leaking prototype keys.
       const upsertSpy = vi.spyOn(dbQueries, 'upsertOrchestrationRun').mockResolvedValue();
       try {
         const { daemonWs, browserWs } = await setupAuthBridge();
 
-        // Force the bridge into the truncation branch via oversized routing_history.
-        const oversized = 'x'.repeat(P2P_SANITIZE_MAX_STRING_BYTES + 100);
         daemonWs.emit('message', JSON.stringify({
-          type: P2P_WORKFLOW_MSG.RUN_SAVE,
+          type: P2P_MSG.RUN_SAVE,
           run: {
             id: 'run-parity',
             discussion_id: 'disc-1',
             mode_key: 'audit',
             status: 'running',
-            diagnostics: [
-              { code: 'daemon_busy', phase: 'bind', severity: 'error', summary: 'busy' },
-              { code: 'missing_required_capability', phase: 'execute', summary: 'missing cap' },
-            ],
-            routing_history: Array.from({ length: 80 }, (_, idx) => ({
-              step: idx,
-              nested: { value: oversized },
-            })),
+            progress_snapshot: { current_round: 1 },
           },
         }));
+        // Version-skew: legacy p2p_workflow.* frames from older peers are dropped cleanly.
+        browserWs.emit('message', JSON.stringify({ type: 'p2p_workflow.legacy_ping', requestId: 'wf-1' }));
+        daemonWs.emit('message', JSON.stringify({ type: 'p2p_workflow.legacy_event' }));
         await flushAsync();
 
         expect(upsertSpy).toHaveBeenCalledTimes(1);
         const persistedArg = upsertSpy.mock.calls[0]?.[1] as {
+          id: string;
+          discussion_id: string;
+          mode_key: string;
           progress_snapshot: string;
-          workflow_projection: { diagnostics: Array<{ code: string }> };
         };
-        const persistedSnap = JSON.parse(persistedArg.progress_snapshot) as {
-          diagnostics: Array<{ code: string }>;
-        };
+        expect(persistedArg.id).toBe('run-parity');
+        expect(persistedArg.discussion_id).toBe('disc-1');
+        expect(persistedArg.mode_key).toBe('audit');
+        expect(JSON.parse(persistedArg.progress_snapshot)).toEqual({ current_round: 1 });
 
         const broadcasts = browserWs.sentStrings
           .map((raw) => JSON.parse(raw))
-          .filter((msg) => msg.type === P2P_WORKFLOW_MSG.RUN_UPDATE);
+          .filter((msg) => msg.type === P2P_MSG.RUN_UPDATE);
         expect(broadcasts).toHaveLength(1);
-        const broadcastDiagnostics = broadcasts[0].run.workflow_projection.diagnostics as Array<{ code: string }>;
-
-        const persistedCodes = [...persistedArg.workflow_projection.diagnostics.map((d) => d.code)].sort();
-        const persistedSnapCodes = [...persistedSnap.diagnostics.map((d) => d.code)].sort();
-        const broadcastCodes = [...broadcastDiagnostics.map((d) => d.code)].sort();
-
-        expect(broadcastCodes).toEqual(persistedCodes);
-        expect(broadcastCodes).toEqual(persistedSnapCodes);
-        expect(broadcastCodes).toContain('daemon_busy');
-        expect(broadcastCodes).toContain('missing_required_capability');
-        expect(broadcastCodes).toContain('private_projection_field_dropped');
+        expect(broadcasts[0].run.id).toBe('run-parity');
+        expect(broadcasts[0].run.mode_key).toBe('audit');
       } finally {
         upsertSpy.mockRestore();
       }
@@ -7866,7 +7853,7 @@ describe('WsBridge', () => {
       await flushAsync();
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1, P2P_WORKFLOW_CAPABILITY_V1, TIMELINE_PROTOCOL_CAPABILITY],
         timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
@@ -7911,7 +7898,7 @@ describe('WsBridge', () => {
 
       // Daemon publishes capabilities BEFORE any browser connects.
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1, TIMELINE_PROTOCOL_CAPABILITY],
         timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
@@ -7929,10 +7916,10 @@ describe('WsBridge', () => {
 
       const helloMessages = browserWs.sentStrings
         .map((raw) => JSON.parse(raw))
-        .filter((msg) => msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO);
+        .filter((msg) => msg.type === P2P_MSG.DAEMON_HELLO);
       expect(helloMessages).toHaveLength(1);
       expect(helloMessages[0]).toMatchObject({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1, TIMELINE_PROTOCOL_CAPABILITY].sort(),
         timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
@@ -7960,7 +7947,7 @@ describe('WsBridge', () => {
       await flushAsync();
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1, DIRECT_FILE_TRANSFER_LEASE_CAPABILITY],
         helloEpoch: 1,
@@ -7988,7 +7975,7 @@ describe('WsBridge', () => {
 
       const helloMessages = participant.sentStrings
         .map((raw) => JSON.parse(raw))
-        .filter((msg) => msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO);
+        .filter((msg) => msg.type === P2P_MSG.DAEMON_HELLO);
       expect(helloMessages).toHaveLength(1);
       expect(helloMessages[0]).toMatchObject({
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1, DIRECT_FILE_TRANSFER_LEASE_CAPABILITY].sort(),
@@ -8002,7 +7989,7 @@ describe('WsBridge', () => {
       daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
       await flushAsync();
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1],
         helloEpoch: 1,
@@ -8028,7 +8015,7 @@ describe('WsBridge', () => {
       });
       await flushAsync();
 
-      expect(viewer.sentStrings.some((raw) => JSON.parse(raw).type === P2P_WORKFLOW_MSG.DAEMON_HELLO)).toBe(false);
+      expect(viewer.sentStrings.some((raw) => JSON.parse(raw).type === P2P_MSG.DAEMON_HELLO)).toBe(false);
     });
 
     it('accepts a replacement daemon process whose hello epoch restarts while the old socket closes asynchronously', async () => {
@@ -8038,7 +8025,7 @@ describe('WsBridge', () => {
       firstDaemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
       await flushAsync();
       firstDaemon.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: ['old-capability'],
         helloEpoch: 9,
@@ -8057,7 +8044,7 @@ describe('WsBridge', () => {
       bridge.handleDaemonConnection(replacement as never, makeDb('valid-hash'), {} as never);
       replacement.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
       replacement.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: ['new-capability'],
         helloEpoch: 1,
@@ -8082,7 +8069,7 @@ describe('WsBridge', () => {
 
       const helloMessages = browserWs.sentStrings
         .map((raw) => JSON.parse(raw))
-        .filter((msg) => msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO);
+        .filter((msg) => msg.type === P2P_MSG.DAEMON_HELLO);
       expect(helloMessages).toHaveLength(0);
     });
 
@@ -10976,7 +10963,7 @@ describe('WsBridge', () => {
       daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
       await flushAsync();
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [...DIRECT_FILE_TRANSFER_REQUIRED_CAPABILITIES],
         helloEpoch: 1,

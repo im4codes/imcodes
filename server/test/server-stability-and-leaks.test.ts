@@ -5,7 +5,7 @@ import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
 import { encryptBotConfig, sha256Hex, signJwt } from '../src/security/crypto.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { TIMELINE_HISTORY_LIMITS } from '../../shared/timeline-history-limits.js';
 import { TIMELINE_HISTORY_CANCEL_CAPABILITY, TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 import { activeUserAnswer } from './helpers/user-status.js';
@@ -319,7 +319,7 @@ describe('WsBridge timeline deduplication alias disconnect and cancellation', ()
     bridge.handleDaemonConnection(daemonWs as never, db, {} as never);
     daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'tok-br' }));
     daemonWs.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: serverId,
       capabilities: [TIMELINE_HISTORY_CANCEL_CAPABILITY],
       helloEpoch: 1,

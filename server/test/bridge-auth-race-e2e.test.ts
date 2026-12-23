@@ -38,8 +38,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { AddressInfo } from 'node:net';
 import { SERVER_WS_MAX_PAYLOAD_BYTES, WsBridge } from '../src/ws/bridge.js';
 import { dispatchPush } from '../src/routes/push.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
-import { P2P_WORKFLOW_CAPABILITY_V1 } from '../../shared/p2p-workflow-constants.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import {
   cancelPendingExec,
@@ -145,9 +144,9 @@ async function driveDaemonHandshake(
   // auth's DB query resolves — this is the race window.
   ws.send(JSON.stringify({ type: 'auth', serverId, token, daemonVersion: 'test-version' }));
   ws.send(JSON.stringify({
-    type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+    type: P2P_MSG.DAEMON_HELLO,
     daemonId: serverId,
-    capabilities: [P2P_WORKFLOW_CAPABILITY_V1],
+    capabilities: ['p2p.workflow.v1'],
     helloEpoch: 1,
     sentAt: Date.now(),
   }));

@@ -20,7 +20,7 @@ import {
 import { TRANSPORT_MSG } from '../../shared/transport-events.js';
 import { TRANSPORT_SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
 import { FS_TRANSPORT_MSG } from '../../shared/fs-transport-messages.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { P2P_CONFIG_MSG } from '../../shared/p2p-config-events.js';
 import { getShareScopedCommandPolicy } from '../../shared/tab-sharing.js';
 import { REPO_MSG } from '../../shared/repo-types.js';
@@ -47,7 +47,7 @@ import { OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE } from '../../shared/openspec-
 
 function emitTurnAuthorityHello(daemon: MockWs, serverId: string, sentAt = Date.now(), extraCaps: string[] = []): void {
   daemon.emit('message', JSON.stringify({
-    type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+    type: P2P_MSG.DAEMON_HELLO,
     daemonId: serverId,
     helloEpoch: 1,
     sentAt,
@@ -2340,27 +2340,27 @@ describe('WsBridge share-scoped sockets', () => {
 
     tabShare.sent.length = 0;
     daemon.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.RUN_STARTED,
+      type: P2P_MSG.RUN_STARTED,
       runId: 'run-covered',
       session: 'deck_proj_brain',
     }));
     await flushAsync();
     expect(tabShare.sentJson).toEqual(expect.arrayContaining([
-      expect.objectContaining({ type: P2P_WORKFLOW_MSG.RUN_STARTED, runId: 'run-covered' }),
+      expect.objectContaining({ type: P2P_MSG.RUN_STARTED, runId: 'run-covered' }),
     ]));
 
     tabShare.sent.length = 0;
     daemon.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.RUN_STARTED,
+      type: P2P_MSG.RUN_STARTED,
       runId: 'run-outside',
       session: 'deck_other_brain',
     }));
     await flushAsync();
-    expect(tabShare.sentJson.some((msg) => msg.type === P2P_WORKFLOW_MSG.RUN_STARTED)).toBe(false);
+    expect(tabShare.sentJson.some((msg) => msg.type === P2P_MSG.RUN_STARTED)).toBe(false);
 
     tabShare.sent.length = 0;
     daemon.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+      type: P2P_MSG.RUN_UPDATE,
       run: {
         id: 'run-update-covered',
         shareScope: { target: tabTarget },
@@ -2368,19 +2368,19 @@ describe('WsBridge share-scoped sockets', () => {
     }));
     await flushAsync();
     expect(tabShare.sentJson).toEqual(expect.arrayContaining([
-      expect.objectContaining({ type: P2P_WORKFLOW_MSG.RUN_UPDATE }),
+      expect.objectContaining({ type: P2P_MSG.RUN_UPDATE }),
     ]));
 
     tabShare.sent.length = 0;
     daemon.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+      type: P2P_MSG.RUN_UPDATE,
       run: {
         id: 'run-update-outside',
         shareScope: { target: { kind: 'main', serverId, sessionName: 'deck_other_brain' } },
       },
     }));
     await flushAsync();
-    expect(tabShare.sentJson.some((msg) => msg.type === P2P_WORKFLOW_MSG.RUN_UPDATE)).toBe(false);
+    expect(tabShare.sentJson.some((msg) => msg.type === P2P_MSG.RUN_UPDATE)).toBe(false);
   });
 
   it('allows share participants to start scoped Team discussions and filters scoped discussion broadcasts', async () => {
@@ -3938,7 +3938,7 @@ describe('WsBridge share-scoped sockets', () => {
     daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
     await flushAsync();
     daemon.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: serverId,
       capabilities: [SESSION_INCOGNITO_CAPABILITY],
       helloEpoch: 1,
@@ -4182,7 +4182,7 @@ describe('WsBridge share-scoped sockets', () => {
     daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
     await flushAsync();
     daemon.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: serverId,
       capabilities: [SESSION_GROUP_CLONE_CAPABILITY_V1, TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
       helloEpoch: 1,
@@ -4327,7 +4327,7 @@ describe('WsBridge share-scoped sockets', () => {
     daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
     await flushAsync();
     daemon.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: serverId,
       capabilities: [SESSION_GROUP_CLONE_CAPABILITY_V1, TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
       helloEpoch: 1,

@@ -532,7 +532,7 @@ import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js'
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { mapWithConcurrency } from '../util/concurrency.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
+import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type DbOrchestrationRun, type SessionQuotaPersistItem } from '../db/queries.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
@@ -711,19 +711,17 @@ import {
   type ControlledNodeWorkerRefreshStatusMessage,
 } from '../../../shared/controlled-node-worker-refresh.js';
 import {
-  P2P_WORKFLOW_MSG,
-  isP2pWorkflowRequestId,
-  parseP2pWorkflowMessageType,
-  type P2pWorkflowMessageDescriptor,
-  type P2pWorkflowMessageType,
-} from '../../../shared/p2p-workflow-messages.js';
-import {
   P2P_BRIDGE_ERROR_CODES,
   P2P_BRIDGE_PENDING_REQUEST_TIMEOUT_MS,
   P2P_BRIDGE_PENDING_REQUESTS_GLOBAL,
   P2P_BRIDGE_PENDING_REQUESTS_PER_SOCKET,
   P2P_CAPABILITY_FRESHNESS_TTL_MS,
-} from '../../../shared/p2p-workflow-constants.js';
+  P2P_MSG,
+  isP2pRequestId,
+  parseP2pMessageType,
+  type P2pMessageDescriptor,
+  type P2pMessageType,
+} from '../../../shared/p2p-messages.js';
 import { DaemonUpgradeCoordinator, type RequestDaemonUpgradeResult } from './daemon-upgrade-coordinator.js';
 import {
   resolveControlledNodeRemoteDesktopWorkerTarget,
@@ -765,10 +763,6 @@ import {
   type ShareSubSessionRecordLookup,
   type ShareTarget,
 } from './share-policy.js';
-import {
-  sanitizeP2pRunForPersistAndBroadcast,
-  sanitizeP2pRunUpdateForBroadcast,
-} from '../p2p-workflow-sanitize.js';
 import {
   OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE,
 } from '../../../shared/openspec-auto-deliver.js';
@@ -1658,10 +1652,79 @@ interface DaemonP2pWorkflowCapabilities {
 type PendingP2pWorkflowRequest = {
   socket: WebSocket;
   timer: ReturnType<typeof setTimeout>;
-  requestType: P2pWorkflowMessageType;
-  expectedResponseType: P2pWorkflowMessageType;
+  requestType: P2pMessageType;
+  expectedResponseType: P2pMessageType;
   createdAt: number;
 };
+
+function normalizeP2pRunJsonField(value: unknown): string {
+  if (typeof value === 'string') {
+    try {
+      return JSON.stringify(JSON.parse(value));
+    } catch {
+      return '{}';
+    }
+  }
+  if (value && typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return '{}';
+    }
+  }
+  return '{}';
+}
+
+function normalizeP2pRunForBridge(
+  raw: unknown,
+  overrides: { serverId: string; status?: string; completedAt?: string | null; updatedAt?: string },
+): { persisted: DbOrchestrationRun; broadcast: Record<string, unknown> } {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const str = (v: unknown, fallback = ''): string => (typeof v === 'string' && v.trim() ? v : fallback);
+  const optStr = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+  const nowIso = new Date().toISOString();
+  const updatedAt = overrides.updatedAt ?? str(source.updated_at ?? source.updatedAt, nowIso);
+  const persisted: DbOrchestrationRun = {
+    id: str(source.id ?? source.runId, 'unknown'),
+    discussion_id: str(source.discussion_id, ''),
+    server_id: overrides.serverId,
+    main_session: str(source.main_session, ''),
+    initiator_session: str(source.initiator_session, ''),
+    current_target_session: optStr(source.current_target_session),
+    final_return_session: str(source.final_return_session, ''),
+    remaining_targets: normalizeP2pRunJsonField(source.remaining_targets),
+    mode_key: str(source.mode_key, 'discuss'),
+    status: overrides.status ?? str(source.status, 'running'),
+    request_message_id: optStr(source.request_message_id),
+    callback_message_id: optStr(source.callback_message_id),
+    context_ref: normalizeP2pRunJsonField(source.context_ref),
+    timeout_ms: typeof source.timeout_ms === 'number' && Number.isFinite(source.timeout_ms) ? source.timeout_ms : 0,
+    result_summary: optStr(source.result_summary),
+    error: optStr(source.error),
+    progress_snapshot: normalizeP2pRunJsonField(source.progress_snapshot),
+    created_at: str(source.created_at, updatedAt),
+    updated_at: updatedAt,
+    completed_at: overrides.completedAt === undefined ? optStr(source.completed_at) : overrides.completedAt,
+    ...(typeof source.scope_kind === 'string' ? { scope_kind: source.scope_kind as ShareTarget['kind'] } : {}),
+    ...(typeof source.scope_server_id === 'string' ? { scope_server_id: source.scope_server_id } : {}),
+    ...(typeof source.scope_session_name === 'string' || source.scope_session_name === null ? { scope_session_name: source.scope_session_name as string | null } : {}),
+    ...(typeof source.scope_sub_session_id === 'string' || source.scope_sub_session_id === null ? { scope_sub_session_id: source.scope_sub_session_id as string | null } : {}),
+    ...(typeof source.created_by_user_id === 'string' || source.created_by_user_id === null ? { created_by_user_id: source.created_by_user_id as string | null } : {}),
+    ...(source.authorization_snapshot !== undefined ? { authorization_snapshot: source.authorization_snapshot as DbOrchestrationRun['authorization_snapshot'] } : {}),
+    ...(typeof source.primary_share_id === 'string' || source.primary_share_id === null ? { primary_share_id: source.primary_share_id as string | null } : {}),
+    ...(source.covering_share_ids !== undefined ? { covering_share_ids: source.covering_share_ids as DbOrchestrationRun['covering_share_ids'] } : {}),
+    ...(typeof source.visible_after_ms === 'number' || source.visible_after_ms === null ? { visible_after_ms: source.visible_after_ms as number | null } : {}),
+    ...(typeof source.history_cutoff_at_ms === 'number' || source.history_cutoff_at_ms === null ? { history_cutoff_at_ms: source.history_cutoff_at_ms as number | null } : {}),
+    ...(source.share_target_snapshot !== undefined ? { share_target_snapshot: source.share_target_snapshot as DbOrchestrationRun['share_target_snapshot'] } : {}),
+  };
+  const broadcast: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(source)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    broadcast[k] = v;
+  }
+  Object.assign(broadcast, persisted);
+  return { persisted, broadcast };
+}
 
 interface SessionGroupCloneOperationContext {
   userId: string;
@@ -8236,7 +8299,7 @@ export class WsBridge {
         }
       }
       if (
-        msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO
+        msg.type === P2P_MSG.DAEMON_HELLO
         && this.authPromise
         && !this.authenticated
       ) {
@@ -9444,7 +9507,7 @@ export class WsBridge {
       // file transfer, session, capability, port-forward, or browser broadcast
       // message is dropped before reaching any privileged router.
       if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
-        if (msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO && this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
+        if (msg.type === P2P_MSG.DAEMON_HELLO && this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
           this.handleDaemonP2pWorkflowHello(msg);
           return;
         }
@@ -9686,7 +9749,7 @@ export class WsBridge {
         return;
       }
 
-      if (msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO) {
+      if (msg.type === P2P_MSG.DAEMON_HELLO) {
         this.handleDaemonP2pWorkflowHello(msg);
         this.sendToDaemon(JSON.stringify({ type: SESSION_INCOGNITO_SERVER_READY }));
         return;
@@ -10636,7 +10699,7 @@ export class WsBridge {
      */
     if ((!shareState || shareState.snapshot.effectiveRole === 'participant') && this.daemonP2pWorkflowCapabilities) {
       sendInitial(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: this.daemonP2pWorkflowCapabilities.daemonId,
         capabilities: this.daemonP2pWorkflowCapabilities.capabilities,
         ...(this.daemonP2pWorkflowCapabilities.timelineProtocolRevision !== undefined
@@ -10923,7 +10986,7 @@ export class WsBridge {
         return;
       }
 
-      const p2pBrowserMessage = parseP2pWorkflowMessageType(browserMessageType);
+      const p2pBrowserMessage = parseP2pMessageType(browserMessageType);
       if (p2pBrowserMessage.kind === 'drop' && p2pBrowserMessage.reason === 'unknown_p2p_message') {
         incrementCounter('p2p.bridge.unknown_message_drop', { direction: 'browser_to_daemon' });
         logger.warn({ serverId: this.serverId, type: browserMessageType }, 'unknown browser p2p message — dropped');
@@ -13742,9 +13805,9 @@ export class WsBridge {
   private registerP2pWorkflowRequest(
     ws: WebSocket,
     msg: Record<string, unknown>,
-    descriptor: P2pWorkflowMessageDescriptor,
+    descriptor: P2pMessageDescriptor,
   ): boolean {
-    if (!isP2pWorkflowRequestId(msg.requestId)) {
+    if (!isP2pRequestId(msg.requestId)) {
       incrementCounter('p2p.bridge.invalid_request_id_drop', { type: descriptor.type });
       logger.warn({ serverId: this.serverId, type: descriptor.type }, 'p2p request missing valid requestId — dropped');
       safeSend(ws, JSON.stringify({
@@ -13855,7 +13918,7 @@ export class WsBridge {
       return;
     }
 
-    const p2pDaemonMessage = parseP2pWorkflowMessageType(type);
+    const p2pDaemonMessage = parseP2pMessageType(type);
     if (p2pDaemonMessage.kind === 'known' && !p2pDaemonMessage.descriptor.allowedIngress.includes('daemon')) {
       incrementCounter('p2p.bridge.wrong_peer_drop', { direction: 'daemon_to_browser', type });
       logger.warn({ serverId: this.serverId, type }, 'daemon attempted disallowed p2p route — dropped');
@@ -13863,7 +13926,7 @@ export class WsBridge {
     }
     if (p2pDaemonMessage.kind === 'known' && p2pDaemonMessage.descriptor.response && p2pDaemonMessage.descriptor.requestScoped) {
       const requestId = msg.requestId;
-      if (!isP2pWorkflowRequestId(requestId)) {
+      if (!isP2pRequestId(requestId)) {
         incrementCounter('p2p.bridge.unrouted_response_drop', { type });
         logger.warn({ serverId: this.serverId, type, requestId }, 'p2p response missing valid requestId — dropped');
         return;
@@ -14928,7 +14991,7 @@ export class WsBridge {
     }
 
     // ── P2P conflict → broadcast to browsers ────────────────────────────────
-    if (type === P2P_WORKFLOW_MSG.CONFLICT) {
+    if (type === P2P_MSG.CONFLICT) {
       this.broadcastToBrowsers(JSON.stringify(msg));
       return;
     }
@@ -14972,52 +15035,46 @@ export class WsBridge {
     }
 
     // ── P2P orchestration run persistence + broadcast ────────────────────────
-    // For RUN_SAVE/RUN_COMPLETE/RUN_ERROR we sanitize ONCE and reuse the same
-    // workflow_projection (and the same JSON progress_snapshot bytes) for both
-    // the DB upsert and the browser broadcast. This guarantees the diagnostic
-    // code set the browser sees matches what gets persisted.
-    if (type === P2P_WORKFLOW_MSG.RUN_SAVE) {
-      const { persisted, broadcast } = sanitizeP2pRunForPersistAndBroadcast(msg.run, { serverId: this.serverId });
+    if (type === P2P_MSG.RUN_SAVE) {
+      const { persisted, broadcast } = normalizeP2pRunForBridge(msg.run, { serverId: this.serverId });
       if (this.db) void upsertOrchestrationRun(this.db, persisted).catch(() => {});
       this.broadcastToBrowsers(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: broadcast,
       }));
       return;
     }
-    if (type === P2P_WORKFLOW_MSG.RUN_COMPLETE) {
+    if (type === P2P_MSG.RUN_COMPLETE) {
       const completedAt = new Date().toISOString();
-      const overrides = {
+      const { persisted, broadcast } = normalizeP2pRunForBridge(msg.run, {
         serverId: this.serverId,
         status: 'completed',
         completedAt,
         updatedAt: completedAt,
-      };
-      const { persisted, broadcast } = sanitizeP2pRunForPersistAndBroadcast(msg.run, overrides);
+      });
       if (this.db) void upsertOrchestrationRun(this.db, persisted).catch(() => {});
       this.broadcastToBrowsers(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: broadcast,
       }));
       return;
     }
-    if (type === P2P_WORKFLOW_MSG.RUN_ERROR) {
+    if (type === P2P_MSG.RUN_ERROR) {
       const updatedAt = new Date().toISOString();
-      const overrides = {
+      const { persisted, broadcast } = normalizeP2pRunForBridge(msg.run, {
         serverId: this.serverId,
         updatedAt,
-      };
-      const { persisted, broadcast } = sanitizeP2pRunForPersistAndBroadcast(msg.run, overrides);
+      });
       if (this.db) void upsertOrchestrationRun(this.db, persisted).catch(() => {});
       this.broadcastToBrowsers(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: broadcast,
       }));
       return;
     }
-    if (type === P2P_WORKFLOW_MSG.RUN_UPDATE) {
-      const run = sanitizeP2pRunUpdateForBroadcast(msg.run, { serverId: this.serverId });
-      this.broadcastToBrowsers(JSON.stringify({ type: P2P_WORKFLOW_MSG.RUN_UPDATE, run }));
+    if (type === P2P_MSG.RUN_UPDATE) {
+      const { broadcast } = normalizeP2pRunForBridge(msg.run, { serverId: this.serverId });
+      this.broadcastToBrowsers(JSON.stringify({ type: P2P_MSG.RUN_UPDATE, run: broadcast }));
       return;
     }
     if (
@@ -15264,7 +15321,7 @@ export class WsBridge {
     // so the web capability gate can react to missing/stale/downgraded caps.
     // Per the message registry this is `browserDelivery: 'broadcast'`.
     this.broadcastToBrowsers(JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId,
       capabilities: sortedCapabilities,
       ...(timelineProtocolRevision !== undefined

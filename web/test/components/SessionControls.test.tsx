@@ -2308,16 +2308,7 @@ afterEach(() => {
       p2pLocale: 'en',
     });
     const sent = gatherSendCalls(ws).at(-1)!;
-    expect(sent.p2pWorkflowLaunchEnvelope).toEqual(expect.objectContaining({
-      workflowSchemaVersion: 1,
-      workflowKind: 'advanced',
-      launchContext: expect.objectContaining({
-        sessionName: 'my-session',
-        userText: 'ship it',
-        locale: 'en',
-      }),
-    }));
-    expect(JSON.stringify(sent.p2pWorkflowLaunchEnvelope)).not.toMatch(/compiledWorkflow|privateRuntimeState|rawPrompt|rawScriptOutput|artifactBaselines|token|env/i);
+    expect(sent).not.toHaveProperty('p2pWorkflowLaunchEnvelope');
     expect(sent).not.toHaveProperty('p2pAdvancedPresetKey');
     expect(sent).not.toHaveProperty('p2pAdvancedRounds');
     expect(sent).not.toHaveProperty('p2pAdvancedRunTimeoutMinutes');
@@ -2527,7 +2518,7 @@ afterEach(() => {
     expect(screen.queryByText(/^mode_audit→mode_plan$/i)).toBeNull();
     expect(screen.queryByText(/^mode_review→mode_plan$/i)).toBeNull();
     expect(screen.getByText(/mode_audit→mode_review→mode_plan/i)).toBeDefined();
-    expect(within(screen.getByTestId('p2p-dropdown-tab-workflows')).getByText('alpha_badge')).toBeDefined();
+    expect(screen.queryByTestId('p2p-dropdown-tab-workflows')).toBeNull();
   });
 
   it('puts the global rounds selector at the top of the P2P dropdown and saves changes', async () => {
@@ -10072,8 +10063,8 @@ afterEach(() => {
     fireEvent.input(input);
     // The @@ trigger is stripped; the preceding text is kept as the discussion topic.
     expect(input.textContent).toBe('audit this module ');
-    // The Team dropdown (combos/workflows) opens — not the single-agent picker.
-    expect(screen.getByTestId('p2p-dropdown-tab-combos')).toBeDefined();
+    // The Team dropdown (combos) opens — not the single-agent picker.
+    expect(screen.getByText(/mode_audit→mode_review→mode_plan/i)).toBeDefined();
   });
 
   it('selecting agents from the picker asks the current session to orchestrate delegation instead of direct target dispatch', () => {
@@ -16825,25 +16816,6 @@ afterEach(() => {
       const comboSent = gatherSendCalls(ws).at(-1)!;
       expect(comboSent.text).toBe('$$(review@team/review) check auth');
       expect(comboSent.text.match(/\$\$\(review@team\/review\)/g)).toHaveLength(1);
-      expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
-      expect(sessionStorage.getItem('rcc_draft_skills_srv-combo-del:session:deck_proj_brain')).toBeNull();
-
-      // 2. Mount skill + select @ delegate target, then launch saved Workflow directly -> merges skill ONCE & clears chip/storage
-      fireEvent.click(screen.getByTestId('quick-skills-btn'));
-      fireEvent.click(screen.getByTestId('mock-qp-skill-review'));
-      input.textContent = '@';
-      fireEvent.input(input);
-      fireEvent.click(screen.getByText('agents'));
-      fireEvent.click(screen.getByText('Reviewer'));
-      input.textContent = 'check workflow';
-      fireEvent.input(input);
-
-      fireEvent.click(screen.getByRole('button', { name: /^team$/i }));
-      fireEvent.click(screen.getByTestId('p2p-dropdown-tab-workflows'));
-      fireEvent.click(screen.getByTestId('p2p-dropdown-workflow-wf_skill'));
-      const wfSent = gatherSendCalls(ws).at(-1)!;
-      expect(wfSent.text).toBe('$$(review@team/review) check workflow');
-      expect(wfSent.text.match(/\$\$\(review@team\/review\)/g)).toHaveLength(1);
       expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
       expect(sessionStorage.getItem('rcc_draft_skills_srv-combo-del:session:deck_proj_brain')).toBeNull();
     });

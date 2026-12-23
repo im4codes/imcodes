@@ -17,7 +17,7 @@ import { TRANSPORT_SESSION_AGENT_TYPES } from '../../../shared/agent-types.js';
 import { SHARED_MACHINE_AUTHORITY_FIELD, SHARE_PROCESS_INPUT_COMMANDS } from '../../../shared/shared-machine-authority.js';
 import { TRANSPORT_MSG } from '../../../shared/transport-events.js';
 import { FS_TRANSPORT_MSG } from '../../../shared/fs-transport-messages.js';
-import { P2P_WORKFLOW_MSG } from '../../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../../shared/p2p-messages.js';
 import { P2P_CONFIG_MSG } from '../../../shared/p2p-config-events.js';
 import { isP2pSavedConfig, sanitizeP2pSavedConfig } from '../../../shared/p2p-modes.js';
 import { collectRoutedSessionNames } from '../../../shared/p2p-routing-fields.js';
@@ -423,10 +423,10 @@ export const SHARE_SCOPED_DAEMON_MESSAGE_POLICY = new Map<string, DaemonMessageP
   ['discussion.done', { target: sharedActorTarget }],
   ['discussion.error', { target: sharedActorTarget }],
   ['discussion.list', { target: sharedActorTarget }],
-  [P2P_WORKFLOW_MSG.RUN_STARTED, { target: p2pRunStartedTarget }],
-  [P2P_WORKFLOW_MSG.RUN_UPDATE, { target: p2pRunScopedTarget }],
-  [P2P_WORKFLOW_MSG.RUN_COMPLETE, { target: p2pRunScopedTarget }],
-  [P2P_WORKFLOW_MSG.RUN_ERROR, { target: p2pRunScopedTarget }],
+  [P2P_MSG.RUN_STARTED, { target: p2pRunStartedTarget }],
+  [P2P_MSG.RUN_UPDATE, { target: p2pRunScopedTarget }],
+  [P2P_MSG.RUN_COMPLETE, { target: p2pRunScopedTarget }],
+  [P2P_MSG.RUN_ERROR, { target: p2pRunScopedTarget }],
   ['session_list', {
     target: serverFieldTarget,
     redact: redactSessionList,

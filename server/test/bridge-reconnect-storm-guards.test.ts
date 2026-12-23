@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CAPABILITY_SYNC_MSG } from '../../shared/capability-management.js';
 import { DAEMON_UPGRADE_DELIVERY_STATUS } from '../../shared/daemon-upgrade.js';
 import { GLOBAL_TASK_MODE_MSG } from '../../shared/global-task-mode.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { SUBSESSION_SYNC_BATCH_MSG } from '../../shared/scale-limits.js';
 import { mapWithConcurrency } from '../src/util/concurrency.js';
 
@@ -343,11 +343,11 @@ describe('reconnect-storm crash-loop safeguards', () => {
       throw new Error('unexpected handler crash');
     });
 
-    daemon.emit('message', JSON.stringify({ type: P2P_WORKFLOW_MSG.DAEMON_HELLO }));
+    daemon.emit('message', JSON.stringify({ type: P2P_MSG.DAEMON_HELLO }));
     await flushMicrotasks();
 
     expect(loggerMock.error).toHaveBeenCalledWith(
-      expect.objectContaining({ serverId, msgType: P2P_WORKFLOW_MSG.DAEMON_HELLO }),
+      expect.objectContaining({ serverId, msgType: P2P_MSG.DAEMON_HELLO }),
       'Unhandled error in daemon WebSocket message handler',
     );
   });

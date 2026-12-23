@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '@shared/p2p-messages.js';
 import { DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
 import { PROVIDER_AUTH_MSG, PROVIDER_AUTH_STATUS } from '@shared/provider-auth.js';
 import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
@@ -3840,7 +3840,7 @@ describe('App shell', () => {
       const ws = await getActiveWsClient();
       await act(async () => {
         ws.emit({
-          type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+          type: P2P_MSG.RUN_UPDATE,
           run: {
             id: 'run-team-rail',
             status: 'running',
@@ -3879,7 +3879,7 @@ describe('App shell', () => {
       const refreshedWs = await getActiveWsClient();
       await act(async () => {
         refreshedWs.emit({
-          type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+          type: P2P_MSG.RUN_UPDATE,
           run: {
             id: 'run-team-rail-refresh',
             status: 'running',
@@ -7543,7 +7543,7 @@ describe('App shell', () => {
 
     await act(async () => {
       ws.emit({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: {
           id: 'run-status-bar',
           status: 'running',
@@ -7568,7 +7568,7 @@ describe('App shell', () => {
 
     await act(async () => {
       ws.emit({
-        type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+        type: P2P_MSG.STATUS_RESPONSE,
         requestId: 'p2p-status-empty',
         runs: [],
       });
@@ -7581,7 +7581,7 @@ describe('App shell', () => {
 
     await act(async () => {
       ws.emit({
-        type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+        type: P2P_MSG.STATUS_RESPONSE,
         requestId: 'p2p-status-missing',
         runId: 'run-status-bar',
         run: null,
@@ -7648,7 +7648,7 @@ describe('App shell', () => {
     await act(async () => {
       ws.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
       ws.emit({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: {
           id: 'run-alpha-sub-only',
           status: 'running',
@@ -23030,7 +23030,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     // Session alpha runs a P2P team discussion while UI is on session beta.
     await act(async () => {
       ws.emit({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: {
           id: 'run-alpha',
           initiatorSession: 'deck_alpha_brain',
@@ -23066,7 +23066,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
     // Failure on stop ACK re-enables for retry and keeps the stop button present
     await act(async () => {
-      ws.emit({ type: P2P_WORKFLOW_MSG.CANCEL_RESPONSE, ok: false, runId: 'run-alpha' });
+      ws.emit({ type: P2P_MSG.CANCEL_RESPONSE, ok: false, runId: 'run-alpha' });
     });
     await waitFor(() => {
       expect(screen.getByTestId('mock-nd-stop-disc-p2p_run-alpha').getAttribute('data-stop-failed')).toBe('true');
@@ -23074,7 +23074,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
     // Terminal event removes the Stop button cleanly
     await act(async () => {
-      ws.emit({ type: P2P_WORKFLOW_MSG.CANCEL_RESPONSE, ok: true, runId: 'run-alpha' });
+      ws.emit({ type: P2P_MSG.CANCEL_RESPONSE, ok: true, runId: 'run-alpha' });
     });
     await waitFor(() => {
       expect(screen.queryByTestId('mock-nd-stop-disc-p2p_run-alpha')).toBeNull();
