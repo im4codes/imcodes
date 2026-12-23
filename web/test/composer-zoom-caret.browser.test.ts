@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const require = createRequire(import.meta.url);
 
@@ -46,6 +47,7 @@ describe('composer caret positioning under UI zoom (real Chromium)', () => {
       format: 'iife',
       platform: 'browser',
       nodePaths: [resolve(hereDir, '../node_modules')],
+      plugins: [nodeBuiltinBrowserStubPlugin()],
     });
     const bundleCode = bundleResult.outputFiles[0].text;
 

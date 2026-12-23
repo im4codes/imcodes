@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { APP_CSP_DIRECTIVES, buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
 import { resolveCollaboraExternalCspOrigin } from '../../shared/office-engine.js';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 describe('Collabora external-origin CSP & OfficePreview real Chromium lifecycle', () => {
   it('blocks unpermitted cross-origin Collabora frame under base CSP and allows + loads + recovers under dynamic frame-src CSP', { timeout: 60000 }, async () => {
@@ -72,6 +73,7 @@ describe('Collabora external-origin CSP & OfficePreview real Chromium lifecycle'
         'react-dom': 'preact/compat',
         'react/jsx-runtime': 'preact/jsx-runtime',
       },
+      plugins: [nodeBuiltinBrowserStubPlugin()],
     });
     const bundleJs = compiled.outputFiles[0]!.text;
 

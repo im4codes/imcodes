@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const CHROME_MAC_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -95,6 +96,7 @@ describe('RemoteDesktop Opus stereo SDP offer in real Chromium', () => {
       bundle: true,
       write: false,
       format: 'iife',
+      plugins: [nodeBuiltinBrowserStubPlugin()],
     });
 
     for (const extraArgs of [[], ['--force-fieldtrials=WebRTC-NoSdpMangleReject/Enabled,68/']]) {

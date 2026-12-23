@@ -906,6 +906,7 @@ describe('UI scale layout geometry in real Chromium', () => {
       platform: 'browser',
       jsx: 'automatic',
       jsxImportSource: 'preact',
+      plugins: [nodeBuiltinBrowserStubPlugin()],
     });
 
     const bundleJs = compiled.outputFiles[0]!.text;

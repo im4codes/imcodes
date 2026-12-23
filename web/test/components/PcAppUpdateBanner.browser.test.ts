@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
 
 const TEST_VIEWPORTS = [
   { name: 'narrow', width: 390, height: 844 },
@@ -19,7 +20,7 @@ describe('PcAppUpdateBanner real Chromium layout & overlay non-overlap', () => {
     if (!existsSync(chromium.executablePath())) {
       return;
     }
-    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '../..');
     const bannerPath = resolve(webDir, 'src/components/PcAppUpdateBanner.tsx');
@@ -28,7 +29,7 @@ describe('PcAppUpdateBanner real Chromium layout & overlay non-overlap', () => {
     const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
 
     const lightCss = readFileSync(resolve(webDir, 'src/styles-light.css'), 'utf8');
-    const compiled = buildSync({
+    const compiled = await build({
       absWorkingDir: webDir,
       stdin: {
         contents: `
@@ -104,6 +105,7 @@ describe('PcAppUpdateBanner real Chromium layout & overlay non-overlap', () => {
         react: 'preact/compat',
         'react-dom': 'preact/compat',
       },
+      plugins: [nodeBuiltinBrowserStubPlugin()],
     });
     const bundleCode = compiled.outputFiles[0].text;
 

@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 describe('MachineTerminalPanel mobile virtual keyboard real Chromium layout regression', () => {
   it(
@@ -24,7 +25,7 @@ describe('MachineTerminalPanel mobile virtual keyboard real Chromium layout regr
         return;
       }
 
-      const { buildSync } = require('esbuild') as typeof import('esbuild');
+      const { build } = require('esbuild') as typeof import('esbuild');
       const here = dirname(fileURLToPath(import.meta.url));
       const webDir = resolve(here, '..');
       const panelPath = resolve(webDir, 'src/components/MachineTerminalPanel.tsx');
@@ -112,7 +113,7 @@ describe('MachineTerminalPanel mobile virtual keyboard real Chromium layout regr
         };
       `;
 
-      const built = buildSync({
+      const built = await build({
         absWorkingDir: webDir,
         stdin: {
           contents: harnessEntry,
@@ -136,6 +137,7 @@ describe('MachineTerminalPanel mobile virtual keyboard real Chromium layout regr
           'process.env.NODE_ENV': '"test"',
           __BUILD_TIME__: JSON.stringify(new Date(2026, 10, 14, 22, 10, 0).toISOString()),
         },
+        plugins: [nodeBuiltinBrowserStubPlugin()],
       });
 
       const browser = await chromium.launch({

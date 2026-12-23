@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
 import { appendLoopbackFrameSrcToCsp } from '../../apps/pc-app/src/tcp-tunnel-ipc.js';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 describe('LocalWebPreviewPanel cross-origin Chromium lifecycle & back/forward + drop recovery', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -158,6 +159,7 @@ describe('LocalWebPreviewPanel cross-origin Chromium lifecycle & back/forward + 
         'react-dom': 'preact/compat',
         'react/jsx-runtime': 'preact/jsx-runtime',
       },
+      plugins: [nodeBuiltinBrowserStubPlugin()],
     });
     bundleJs = compiled.outputFiles[0]!.text;
 

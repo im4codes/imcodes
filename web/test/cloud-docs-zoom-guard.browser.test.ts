@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
 
 describe('cloud-docs-zoom-guard Chromium cross-origin navigation lifecycle', () => {
   it('rebinds cleanly across same-origin -> cross-origin -> same-origin navigation and unmount without SecurityError', { timeout: 60000 }, async () => {
@@ -29,6 +30,7 @@ describe('cloud-docs-zoom-guard Chromium cross-origin navigation lifecycle', () 
       write: false,
       format: 'iife',
       platform: 'browser',
+      plugins: [nodeBuiltinBrowserStubPlugin()],
     });
     const bundleJs = compiled.outputFiles[0]!.text;
 

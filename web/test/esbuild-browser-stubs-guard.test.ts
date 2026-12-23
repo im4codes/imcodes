@@ -23,6 +23,63 @@ function collectTestFiles(dir: string): string[] {
   return out;
 }
 
+interface EsbuildCallSite {
+  kind: 'build' | 'buildSync';
+  line: number;
+  hasStub: boolean;
+}
+
+function findEsbuildCallSites(src: string): EsbuildCallSite[] {
+  const calls: EsbuildCallSite[] = [];
+  const re = /\b(?:esbuild\.)?(build|buildSync)\s*\(\s*\{/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(src)) !== null) {
+    let i = match.index + match[0].length - 1;
+    let depth = 0;
+    let inStr: string | null = null;
+    for (; i < src.length; i++) {
+      const ch = src[i];
+      if (inStr) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === inStr) inStr = null;
+        continue;
+      }
+      if (ch === '/' && src[i + 1] === '/') {
+        while (i < src.length && src[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '/' && src[i + 1] === '*') {
+        i += 2;
+        while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+        i++;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') { inStr = ch; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) break;
+      }
+    }
+    const line = src.slice(0, match.index).split('\n').length;
+    const body = src.slice(match.index, i + 1);
+    const hasStub = body.includes('nodeBuiltinBrowserStubPlugin')
+      || body.includes('getNodeBuiltinBrowserStubSubprocessSource');
+    calls.push({ kind: match[1] as 'build' | 'buildSync', line, hasStub });
+  }
+  return calls;
+}
+
+function findEsbuildStubViolations(rel: string, src: string): {
+  duplicateInline: boolean;
+  missingCalls: EsbuildCallSite[];
+} {
+  const duplicateInline = src.includes("'node-module-stub'") || src.includes('"node-module-stub"');
+  if (!/esbuild/.test(src)) return { duplicateInline, missingCalls: [] };
+  const missingCalls = findEsbuildCallSites(src).filter((call) => !call.hasStub);
+  return { duplicateInline, missingCalls };
+}
+
 describe('esbuild browser stub helper & guard', () => {
   it('exports the shared node:module stub plugin and matching subprocess snippet', () => {
     const plugin = nodeBuiltinBrowserStubPlugin();
@@ -50,10 +107,34 @@ describe('esbuild browser stub helper & guard', () => {
     expect(evalPlugin.name).toBe('node-builtin-browser-stub');
   });
 
-  it('prevents inline node-module-stub duplication and missing shared stub plugin in esbuild browser tests', () => {
+  it('flags missing plugins, unstubbed secondary calls in multi-build files, buildSync, and inline duplicates', () => {
+    expect(findEsbuildStubViolations('sample.browser.test.ts', `
+      const { build } = require('esbuild');
+      await build({ bundle: true, platform: 'browser' });
+    `).missingCalls).toHaveLength(1);
+
+    expect(findEsbuildStubViolations('multi.browser.test.ts', `
+      const { build } = require('esbuild');
+      await build({ bundle: true, plugins: [nodeBuiltinBrowserStubPlugin()] });
+      await build({ bundle: true, platform: 'browser' });
+    `).missingCalls).toEqual([{ kind: 'build', line: 4, hasStub: false }]);
+
+    expect(findEsbuildStubViolations('sync.browser.test.ts', `
+      const { buildSync } = require('esbuild');
+      buildSync({ bundle: true, platform: 'browser' });
+    `).missingCalls).toEqual([{ kind: 'buildSync', line: 3, hasStub: false }]);
+
+    expect(findEsbuildStubViolations('dup.browser.test.ts', `
+      const { build } = require('esbuild');
+      const p = { path: 'node-module-stub' };
+      await build({ bundle: true, plugins: [nodeBuiltinBrowserStubPlugin()] });
+    `).duplicateInline).toBe(true);
+  });
+
+  it('enforces the shared stub plugin on every esbuild build/buildSync call site across web/test', () => {
     const files = collectTestFiles(testDir);
     const duplicateInline: string[] = [];
-    const missingPluginInArray: string[] = [];
+    const missingCallSites: string[] = [];
 
     for (const file of files) {
       const rel = relative(testDir, file).replace(/\\/g, '/');
@@ -61,19 +142,14 @@ describe('esbuild browser stub helper & guard', () => {
         continue;
       }
       const src = readFileSync(file, 'utf8');
-      if (src.includes("'node-module-stub'") || src.includes('"node-module-stub"')) {
-        duplicateInline.push(rel);
-      }
-      if (!/esbuild/.test(src) || !/\bplugins\s*:/.test(src)) continue;
-      if (
-        !src.includes('nodeBuiltinBrowserStubPlugin')
-        && !src.includes('getNodeBuiltinBrowserStubSubprocessSource')
-      ) {
-        missingPluginInArray.push(rel);
+      const result = findEsbuildStubViolations(rel, src);
+      if (result.duplicateInline) duplicateInline.push(rel);
+      for (const call of result.missingCalls) {
+        missingCallSites.push(`${rel}:${call.line} (${call.kind})`);
       }
     }
 
     expect(duplicateInline).toEqual([]);
-    expect(missingPluginInArray).toEqual([]);
+    expect(missingCallSites).toEqual([]);
   });
 });
