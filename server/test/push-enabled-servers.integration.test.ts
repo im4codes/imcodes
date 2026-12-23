@@ -371,7 +371,9 @@ describe('per-server push notification allowlist (PostgreSQL)', () => {
       expect(sent.notification.android.extras).toEqual({
         serverId: serverB,
         type: 'auto_unlock_succeeded',
+        eventId: expect.any(String),
       });
+      expect(sent.notification.android.extras.eventId.length).toBeGreaterThan(0);
 
       // Global toggle off suppresses remote_desktop even though serverId is set
       await app.request('/api/push/preferences', {

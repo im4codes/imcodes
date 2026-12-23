@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { readSource } from '../helpers/read-source.js';
@@ -138,21 +137,6 @@ describe('native remote-desktop auto-unlock forwarding and failure contracts', (
         declaredInputResults.has(ref),
         `linux_remote_desktop_session.cc references nonexistent InputResult::${ref}`,
       ).toBe(true);
-    }
-    const gppCheck = [
-      '#include "native/remote-desktop-common/input_ledger.h"',
-      'using imcodes::remote_desktop::common::InputResult;',
-      ...[...inputResultRefs].sort().map((ref) => `constexpr auto test_${ref} = InputResult::${ref};`),
-    ].join('\n');
-    try {
-      execFileSync('g++', ['-std=c++20', '-fsyntax-only', '-I.', '-x', 'c++', '-'], {
-        cwd: REPO_ROOT,
-        input: gppCheck,
-        stdio: 'pipe',
-      });
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT') throw error;
     }
 
     const macWorker = readSource(

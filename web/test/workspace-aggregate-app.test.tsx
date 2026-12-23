@@ -645,12 +645,15 @@ describe('App Workspace Aggregate integration', () => {
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
     });
-    // Notifications are off & Task Mode is closed before entering Workspace
-    expect(acquireSpy).not.toHaveBeenCalled();
+    // Desktop useDesktopAndSecurityNotifications holds 1 acquisition on mount even with notifications off;
+    // entering Workspace acquires its own ref (2 total).
+    await waitFor(() => {
+      expect(acquireSpy).toHaveBeenCalledTimes(1);
+    });
 
     fireEvent.click(await screen.findByTestId('server-icon-workspace'));
     await waitFor(() => {
-      expect(acquireSpy).toHaveBeenCalledTimes(1);
+      expect(acquireSpy).toHaveBeenCalledTimes(2);
     });
 
     // Simulate live SSE brain status update ('running') overriding idle state on non-active srv-2
