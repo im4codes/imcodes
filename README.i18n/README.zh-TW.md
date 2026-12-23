@@ -2,29 +2,44 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-**自託管、源碼可用、零廠商綁定的 AI Force 工作台：跨廠商 Task Pairs 與執行池、內網穿透受控節點與 Computer Use、內建 4K 遠端桌面、雲端文件 + ONLYOFFICE，以及電腦/桌面即時團隊協作。**
+**別再只跟一個 AI 聊天了。指揮一支 AI 軍團。**
 
-> 別再只和一個 AI 對話，指揮一整支 AI Force。<br>
-> 一座工作台，調遣所有模型與機器。<br>
+> 別再只跟一個 AI 聊天了。指揮一支 AI 軍團。<br>
+> 一個工作台，所有模型與機器盡在掌握。<br>
 > — IM.codes
 
-IM.codes 將 AI Agent、遠端電腦與團隊文件統一至同一座即時工作台。**自託管、源碼可用（[BSL 1.1](#授權條款)）、零廠商綁定** —— 記憶、程式碼、文件與工具都在自己手裡，任何模型與供應商隨時自由切換（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等）。
+IM.codes 是一座自託管、源碼可用（[BSL 1.1](#授權條款)）、零廠商綁定的 **AI Agent IM** 工作台，專為同時推進 5–10 個並行專案、管理多台機器的工程師打造——這可能是你需要的最後一個 AI 工作台。記憶、程式碼、文件與工具全部留在你自己的基礎設施中，全面採用 **SDK 原生接入**（零 `tmux` 依賴），自由混用或隨時切換 18+ 供應商（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等）。
 
 > **說明：** 本文件是繁體中文翻譯版。**英文 README（`../README.md`）是規範版本。** 若內容有出入，以英文版為準。
 
-## 核心支柱總覽
+> **免責聲明：** 這是一個持續快速迭代的個人源碼可用專案。不提供任何擔保、SLA，也不保證穩定性、安全性或向後相容性。請自行承擔使用風險。
 
-| 核心支柱 | 解決什麼問題 |
-|---|---|
-| **Task Pairs 與跨廠商執行池（Pair）** | 旗艦 Brain 拆解需求為相依 Brief 與編號清單，從跨廠商執行池調度隔離的 `Executor × Auditor` 配對（原生 Split View），消除單一模型盲點，跨供應商分散使用量、遇限額依執行池設定切換，透過結構化 `PASS` / `REWORK` 收斂。 |
-| **受控節點與 AI Computer Use（OCU）** | 無需公網 IP、VPN 或連接埠轉發，將內網 Linux、Windows、macOS 機器接入為 AI 可操作節點；支援有作用域的 `exec_remote`、直連/中繼檔案傳輸及 `computer_use_call` 型別化 GUI/CDP 瀏覽器自動化（`^^(nodeId)`）。 |
-| **內建 4K 遠端桌面（`AIDesk`）× `AIKVM`** | 直接內建於 IM.codes，在授權範圍內免費使用。瀏覽器或手機隨時連線 Windows、macOS、Linux 桌面（多機桌面牆最多 **16** 台），並配合 **AIKVM（~$15 AIKVMbox）** 覆蓋 BIOS→OS 全鏈路控機。 |
-| **AIKVM（約 $15 AIKVMbox IP-KVM）** | 基於約 $15 **AIKVMbox**（參考硬體：二手玩客雲 + MS2109 擷取卡）與 `imcodes-edge` 的 BIOS 級 AI 與人工 IP-KVM：支援 `V4L2 M2M` H.264 硬編及 MJPEG 回退、Virtual Media (MSD)、ATX GPIO、免驅 CDC-ACM `imcodes-aikvm-bridge` 及多後端相容。官網：[AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · 獨立倉：[aikvm](https://github.com/im4codes/aikvm) · [aidesk](https://github.com/im4codes/aidesk)。 |
-| **雲端文件與協作編輯（ONLYOFFICE）** | 內建雲端文件 + ONLYOFFICE + DocBuilder。統一存放規範、Runbook 與 AI Skills，以 `&` 選擇器直接注入對話，協作建立、轉換、編輯與分享 DOCX/XLSX/PPTX/Markdown。 |
-| **電腦/桌面即時協作** | 依個人或群組在團隊開發機、受控節點、即時會話/子會話與雲端文件上即時協作（`viewer` 或 `participant`），支援一鍵撤銷；私有群組可將個人與家庭設備徹底隔離。 |
-| **三螢幕協同與 iPhone Duo** | 桌面、平板、**iPhone Duo / 摺疊螢幕雙螢幕**、手機與 Apple Watch 無縫銜接，標籤與面板跨端同步。 |
+## 為什麼選擇 IM.codes：解決 7 個每天都會遇到的工程痛點
 
-## 截圖展示
+每天同時維護多個儲存庫、伺服器與 AI 編程 Agent 時，一般聊天套殼和 SSH 終端很快就會失控。以下 7 個高頻工程痛點，IM.codes 在同一座工作台一次解決：
+
+### 1. 並行 5–10 個專案，變成 30 個混亂的終端與聊天視窗
+**解法：** 類 Discord 多伺服器 IM 側欄將所有機器、專案與 Agent 整合進統一階層樹，支援未讀角標、空閒閃爍提醒與執行緒化子會話。可拖曳分頁、原生 **Split View 分割畫面**（同螢幕即時指揮 Executor 與 Auditor），以及跨端同步的**可固定側欄面板**（檔案瀏覽器、Git Diff、Issues/PR/CI 專案看板、子會話視窗），讓所有專案井然有序。
+
+### 2. 記憶孤島、壓縮失憶與跨機交接痛苦
+**解法：** IM.codes 只將最終 `assistant.text` 提煉為結構化 **問題 → 解決方案** 記憶（拒絕噪音日誌），搭配本地多語言向量與伺服器端 `pgvector` 自動召回，並以可見記憶卡片（召回原因、相關度、召回次數、最近使用時間）自動同步至**跨視窗、跨專案、跨伺服器與跨模型供應商**——可選個人雲端同步與工作區級共享上下文。**四層抗壓縮持久身份**確保長對話壓縮後鐵律絕不遺失。Agent 還能直接讀取**跨機聊天紀錄**（支援同專案或跨專案）實現秒級同步與無縫交接，搭配訊息釘選鎖定關鍵決策。
+
+### 3. 伺服器、Agent 彼此孤立，7 天額度分配不均
+**解法：** 原生跨服 Agent 通訊（跨服 `collab_send`、同服 `imcodes send` / `send_im_message`）內建熔斷保護，讓不同機器上的 Agent 直接互派評審、建置與修復任務。**7 天額度自動均衡**與可設定的**執行池故障切換**會在觸發限額時自動把任務分流至 18+ CLI/SDK 接入中的其他帳號與模型——徹底告別廠商鎖定。透過 **Script 會話**與內建時區感知 **Cron** 排程任務（`cron_create` / `cron_list` / `cron_update` / `cron_delete` 及 `cron_*_self`），將日誌、Webhook 與 CI 失敗直接接進 Agent。
+
+### 4. AI 自己批改自己作業，以及多任務在共享測試機上互相踩踏
+**解法：** 旗艦 Brain 將目標拆解為有相依關係的簡報與編號 `[ ][ ]` 清單（`pair_create`、`pair_task_update`），在隔離的 **git worktree** 中派發跨廠商 **`Executor × Auditor`** 配對循環，依結構化 `PASS` / `REWORK` 裁決（`pair_verdict`）收斂至測試與 CI 全綠。**共享資源鎖**（`pair_resource_claim`）徹底避免多任務搶佔同一台測試機、GPU 或目錄。需要更強把關時，可啟用多 Agent **Team 討論**（`audit` / `review` / `discuss` / `brainstorm`，`@@all(config)`）及輪次級**監督執行**（`off` / `supervised` / `supervised_audit`，支援全域 + 單會話雙層自訂指令）。
+
+### 5. 跨機甚至跨太平洋同時控制 AI 與電腦
+**解法：** 桌面、Web、iPad、**iPhone Duo / 摺疊螢幕**雙螢幕跨展、原生 iOS/Android App（生物辨識登入、鎖定畫面即時進度、支援自訂熱詞的串流語音）與 **Apple Watch**（未讀數、推播提醒、抬手語音派活）全端即時同步。內網 Linux、Windows、macOS 機器透過輕量級 Rust 邊緣端（`imcodes-edge`）註冊為**受控節點**——無需公網 IP、VPN 或連接埠轉發。在任意對話輸入 `^` / `^^(nodeId)` 即可執行受限 `exec_remote`、直連/中繼檔案傳輸、**AI 桌面自動化** `computer_use_call`（整合 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)，MIT 授權）以及迴環 CDP 瀏覽器自動化。瀏覽器或手機端直接開啟內建免費 **4K 遠端桌面（`AIDesk` / `AIDesk.to`）**，支援觸控手勢、虛擬滑鼠與**最多 16 台**多機桌面牆（截圖展示 4 宮格）。`NAT1–NAT3` 優先直連 P2P，`NAT4` 自動回退中繼。
+
+### 6. 離開電腦後沒法看程式碼、Git Diff 和 `localhost` 即時預覽
+**解法：** 手機與 Web 端內建完整**檔案瀏覽器與 Git 變更**，支援目錄樹、上傳/下載、聊天內本地圖片縮圖與全螢幕燈箱、彩色 `+新增`/`-刪除` Git Diff、語法高亮預覽、HTML 安全渲染預覽及 5 秒自動更新。透過 **WebSocket 通道 `localhost` 即時預覽**（支援 HMR 熱重載）在任意裝置直接預覽本地開發伺服器——無需公網網域或第三方穿透工具。內建 **TCP 連接埠轉發**（`port_forward_*`）與**一鍵全群 OTA 守護行程升級**。
+
+### 7. 記不住伺服器 IP、維運手冊散落各處、團隊協作不敢放權
+**解法：** 儲存私有**主機別名**並在輸入框透過 `;` / `;;(name)` 引用——跨裝置同步並在頻外解析，再也不用死記一堆 IP。內建 **雲端文件 + ONLYOFFICE + DocBuilder**，在程式碼旁統一管理規範、維運手冊與 AI Skills，輸入 `&` 即可注入對話，也可讓 Agent 透過 `cloud_docs` MCP 協作建立、轉換與編輯 DOCX/XLSX/PPTX/Markdown。支援依個人或群組對團隊開發機、受控節點、即時會話/子會話與雲端文件進行細粒度 **`viewer` / `participant`** 即時協作（操作者標籤清晰、支援一鍵撤銷），私有群組將個人與家庭裝置嚴格隔離。
+
+## 介面截圖
 
 ### 桌面端
 
@@ -74,319 +89,17 @@ IM.codes 將 AI Agent、遠端電腦與團隊文件統一至同一座即時工�
 <a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-watch2.png"><img src="../landing/imcodes-watch2.png" width="31%" /></a>
 </p>
 
-手錶支援會話快速檢視、未讀計數、推播通知，以及直接在手腕上快捷回覆。
-
-## Task Pairs 與跨廠商執行池
-
-不再把希望寄託在單一對話視窗的單一模型輸出，而是像工程團隊一樣調度一整支 AI Force。
-
-- **Brain 拆解與相依管理。** 旗艦 Brain 將需求拆解為帶相依關係的 Brief 與編號 `[ ][ ]` 清單（`pair_create`、`pair_task_update`），在隔離的 git worktree 或任務目錄中並行推進。
-- **跨廠商執行池。** 在 Claude Code、Codex、Antigravity CLI、Qwen 等之間混編旗艦與次主力模型，交叉補齊單一模型盲點，並跨供應商分散使用量、遇限額依執行池設定切換。
-- **原生 Split View（Executor × Auditor）。** 左側實作、右側稽核即時同螢幕可見，配合即時清單勾選與結構化 `PASS` / `REWORK` 收斂（`pair_verdict`）。
-- **Global Task Mode 與零綁定。** 跨伺服器編排多階段任務流水線，隨時自由切換模型與供應商。
-
-## 受控節點與內建 4K 遠端桌面（`AIDesk` × `AIKVM`）
-
-把內網 Linux、Windows 和 macOS 電腦變成 AI 可直接操作、人類隨時可接管的節點——無需公網 IP、VPN 或連接埠轉發。**AIDesk**（OS 層 4K 遠桌）與緊接在後的 **AIKVM**（BIOS 層 `~$15 AIKVMbox`）配合，覆蓋從 BIOS 救援到桌面自動化的全鏈路控機。
-
-- **一支 AI Force，掌控多台機器。** 輸入 `^`（或 `^^(nodeId)`）即可在對話中指定目標機器，執行有作用域的 `exec_remote` 命令、直連/中繼傳輸檔案，並透過 `computer_use_call` 與 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)（Leo, MIT）操作桌面軟體或 CDP 瀏覽器。
-- **內建 4K 遠端桌面。** 從瀏覽器或手機直接開啟 Windows、macOS、Linux 遠端桌面，支援觸控手勢、虛擬滑鼠與畫質切換。
-- **多主機桌面牆（最多 16 台）。** 同螢幕並發監看與切換多達 16 台主機畫面（截圖示範 4 機分屏），關鍵時刻人類始終握有最高控制權。
-- **權限隔離，隨時撤銷。** 每台節點使用獨立憑證，不混入一般會話清單，權限可一鍵關閉或撤銷。
-
-## AIKVM — BIOS 級 IP-KVM（約 $15 AIKVMbox）
-
-將約 $15 的 **AIKVMbox**（參考硬體：二手 Amlogic S805 + MS2109 HDMI 擷取卡）變為由 `imcodes-edge` 管理的 BIOS 級 AI 與人工 IP-KVM 節點（**Powered by IM.codes**）。官網：[AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · 獨立展示倉庫：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
-
-- **WebRTC P2P/TURN 與最高 60Hz 擷取：** 宣告 `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1`，零 HTTP/WS 視訊或鍵鼠中轉，複用標準畫質選單、幀率偏好與 `relayBitrateCapBps` 中轉頻寬控流（附 MJPEG 自動回退與退避恢復）。擷取卡原生支援最高 **60Hz**（`1080p`/`720p`）：直連不設人為幀率上限，中轉按頻寬控流。
-- **USB OTG HID、虛擬媒體 (MSD) 與 ATX：** 支援 USB OTG HID / CH9329 鍵鼠、映像上傳或遠端 URL 拉取掛載，原生 `/dev/gpiochipN` ATX 電源控制並自動相容讀取既有 One-KVM SQLite 設定，支援 **7 級硬體序號自動命名綁定**以區分多台 `AIKVMbox`。
-- **免驅 AI 序列橋與跨系統鍵位：** `crates/imcodes-aikvm-bridge/` 透過 Windows CDC-ACM 序列埠提供 UI 樹擷取與繞過中文輸入法的 `OP_TYPE_TEXT`（無橋接自動回退 USB HID），並支援被控機系統自動偵測 / 手動按機記憶及 `macOS ↔ Windows/macOS/Linux` 鍵位對齊。
-- **維運與主控台體驗：** 終端跳過首次設密精靈直接進 root Shell（唯讀識別 Armbian 鉤子），固定單行狀態列不擠佔畫面高度；相容 One-KVM v2、PiKVM（`kvmd`）、NanoKVM 與 JetKVM 介面卡，附 `scripts/aikvm-lan-provision.mjs`。
-
-### 核心亮點（`AIKVMbox`）
-
-| 規格 | 亮點 |
-|---|---|
-| **解析度與幀率** | **`1080p · 最高 60 FPS`** — WebRTC P2P 直連不設人為幀率上限，中轉依頻寬自適應控流 |
-| **視訊編碼與畫質** | **`硬體 H.264`** — 低延遲流暢畫面，異常自動回退 MJPEG 並自動復原 |
-| **參考硬體成本** | **`約 $15 AIKVMbox`** — BIOS 級控機、虛擬光碟 ISO、ATX 電源與 USB HID |
-| **程式體積** | **`7.5 MB`** — 單一靜態檔案，零系統相依，隨插即用 |
-
-*說明：擷取卡原生支援最高 **60Hz**（`1080p`/`720p`），實際幀率隨硬體效能變化（ARMv7 / ARM64 / x86）。*
-
-<p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M 控制畫面" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-virtual-media.png"><img src="../landing/aikvm-virtual-media.png" width="49%" alt="Virtual Media MSD 映像掛載介面" /></a>
-</p>
-
-<p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-topology.svg"><img src="../landing/aikvm-topology.svg" width="100%" alt="AIKVM 拓撲圖" /></a>
-</p>
-
-### 參考硬體清單（約 $15，二手參考價）
-
-| 元件 | 規格 / 用途 | 參考價 |
-|---|---|---|
-| 玩客雲（OneCloud） | Amlogic S805 · 1GB RAM · 8GB eMMC · Gigabit 網路埠 | 約 $4–8 |
-| MS2109 HDMI→USB | 1080p HDMI 視訊擷取棒 | 約 $5–6 |
-| 線材與 ATX（選配） | USB 雙公線 OTG、HDMI 線、網路線、選配 GPIO ATX 電源線 | 約 $3–5 |
-
-### 開源 KVM 引用與授權聲明
-
-| 專案 | Stars | 授權 | 說明 |
-|---|---:|---|---|
-| [mofeng-git/One-KVM](https://github.com/mofeng-git/One-KVM) | 2,676 | AGPL-3.0 | 玩客雲改造 IP-KVM 標竿（`docs.one-kvm.cn`） |
-| [pikvm/pikvm](https://github.com/pikvm/pikvm) | 10,652 | GPL-3.0 | 樹莓派 IP-KVM 生態（`kvmd`, `pikvm.org`） |
-| [sipeed/NanoKVM](https://github.com/sipeed/NanoKVM) | 6,667 | GPL-3.0 | 低價 RISC-V SG2002 IP-KVM（`wiki.sipeed.com/nanokvm`） |
-| [jetkvm/kvm](https://github.com/jetkvm/kvm) | 5,596 | GPL-2.0 | Go + WebRTC H.264 現代 IP-KVM（`jetkvm.com`） |
-
-> **授權合規聲明：** IM.codes 採用 **BSL 1.1** 授權。上述開源專案僅用於生態致謝、方案比較與協定相容對接，**IM.codes 未拷貝任何 GPL/AGPL 原始碼**。
-
-## 雲端文件與協作編輯
-
-用內建雲端文件（ONLYOFFICE + DocBuilder）把專案規範、Runbook、架構說明和 AI Skills 與程式碼管理在一起。
-
-- **`&` 選擇器一鍵注入對話。** 在輸入框輸入 `&` 即可選擇並注入任何雲端文件，SDK Agent 也能透過託管 `cloud_docs` MCP 工具列表、讀取、編輯、轉換與分享文件。
-- **ONLYOFFICE + DocBuilder。** 線上協作編輯 DOCX、XLSX、PPTX 與 Markdown，支援格式轉換與團隊權限共享。
-
-## 電腦、伺服器與桌面即時團隊協作
-
-依個人或群組在團隊開發電腦、受控節點、即時會話、子會話與雲端文件上展開即時協作——如同在同一個專案上使用遠端桌面與結對程式設計——同時守住基礎設施控制權。
-
-- **分級角色。** `viewer` 適合唯讀旁觀與審閱；`participant` 可在授權團隊開發機上即時結對協作、向覆蓋會話送出 prompt 或操作節點，協作訊息自動標註真人 actor。
-- **一鍵撤銷與私有群組。** 隨時降級或撤銷協作權限，並透過私有群組將個人與家庭電腦與團隊協作工作空間徹底隔離。
+手錶端支援快速查看會話狀態、未讀數、推播通知以及抬手語音快捷回覆。
 
 ## 下載
 
 <a href="https://apps.apple.com/us/app/im-codes/id6761014424"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="40" alt="Download on the App Store" /></a>
 
-- **iOS、iPadOS 與 Apple Watch：** [App Store](https://apps.apple.com/us/app/im-codes/id6761014424)（支援手腕檢視會話列表、未讀計數與快捷回覆）
-- **網頁版：** [app.im.codes](https://app.im.codes)
-- **Android 最新版（R2 CDN）：** [APK（Google Play）](https://im.codes/api/downloads/latest/android-with-fcm) · [APK（無 Google 獨立版）](https://im.codes/api/downloads/latest/android-without-fcm)
-- **桌面端安裝包最新版（R2 CDN）：** [macOS Apple Silicon (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac) · [macOS Intel (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac-intel) · [Windows (`.exe`)](https://im.codes/api/downloads/latest/desktop-win) · [Linux (`.deb`)](https://im.codes/api/downloads/latest/desktop-linux-deb) · [Linux (`.sh`)](https://im.codes/api/downloads/latest/desktop-linux-sh)
+- **iOS、iPadOS 與 Apple Watch：** [App Store](https://apps.apple.com/us/app/im-codes/id6761014424)（會話列表、未讀數、推播通知與腕上快捷回覆）
+- **Web 版：** [app.im.codes](https://app.im.codes)
+- **Android（最新 · R2 CDN）：** [APK（Google Play 版）](https://im.codes/api/downloads/latest/android-with-fcm) · [APK（無 Google 版）](https://im.codes/api/downloads/latest/android-without-fcm)
+- **桌面端安裝檔（最新 · R2 CDN）：** [macOS Apple Silicon (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac) · [macOS Intel (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac-intel) · [Windows (`.exe`)](https://im.codes/api/downloads/latest/desktop-win) · [Linux (`.deb`)](https://im.codes/api/downloads/latest/desktop-linux-deb) · [Linux (`.sh`)](https://im.codes/api/downloads/latest/desktop-linux-sh)
 - **歷史版本：** [GitHub Releases](https://github.com/im4codes/imcodes/releases)
-
-## 為什麼做這個
-
-當你離開電腦時，大多數 coding-agent 工作流都會斷掉。agent 仍然在終端機裡運行，但繼續工作通常意味著 SSH、tmux attach、遠端桌面，或者只能等你回到電腦前。
-
-這只是問題的一半。複雜 coding-agent 工作還需要更穩的判斷：單一模型容易陷入固定模式、漏掉問題，在困難任務上的輸出也可能不穩定。切換 provider 可以帶來新視角，但如果沒有共享上下文，也容易丟失前文和專案記憶。
-
-[IM.codes](https://im.codes) 同時解決這兩類問題。它讓這些 session 在手機或網頁上始終可達：打開終端機、檢查檔案和 Git 變更、在其他裝置上預覽 localhost、在任務完成時收到通知、邀請另一個人進入同一 session 或 server，並繼續調度多個 agent。它也把下文的「共享代理上下文與記憶」和「跨模型稽核與團隊討論」連在一起：可持久召回的是已完成工作的摘要記憶，團隊討論則是在程式碼落地前進行的結構化跨模型審閱。它不能讓輸出完美，但能減少單一模型盲點，讓複雜工作在更多審閱下更容易收斂。
-
-它不是另一個 AI IDE，也不是普通的遠端終端。它是圍繞終端型 coding agent 的訊息、記憶與審閱層。
-
-## OpenSpec 自動交付
-
-對於基於 OpenSpec 的變更，Auto Deliver 會把一個 change 目錄變成端到端的受監督交付執行：提案/規格審計、實作、驗證、團隊審計、自動模組打分、返工門控和可見的最終交接。
-
-- **一鍵啟動變更流水線。** 從 transport 型 coding session 上啟動，IM.codes 會解析所屬主 session、鎖定 Team 通道防止衝突執行、讀取 `tasks.md`，並在 UI 中保持即時執行狀態。
-- **實作前先做規格審計。** 可選的提案/規格 audit-repair 使用常規 Team 流程（預設 `audit>review>plan`），並讀取權威 JSON，而不是盲信聊天摘要。
-- **按任務驅動實作循環。** daemon 會把聚焦的實作 prompt 送回同一 session，只處理該 OpenSpec 變更，追蹤 checked/unchecked 任務，並展示從專案 manifest 中發現的安全驗證命令候選。
-- **自動模組打分。** 每輪審計都會對 `spec`、`tasks`、`implementation`、`tests`、`risk` 給出結構化評分，證據和摘要顯示在執行詳情裡，而不是埋在聊天文字中。
-- **實作審計與返工門控。** 最終帶評分的 `PASS`、`REWORK` 或 `BLOCKED` 判定會決定執行是通過、在限制內繼續修復，還是需要人工決策。
-- **失敗即回退，使用者保留最終控制權。** 審計輸出無效、時間/次數耗盡、人工干預、Team 狀態不相容或任務不可讀時，Auto Deliver 會要求人工輸入。它不會 stage、commit 或 push 程式碼。
-
-## 協作編程
-
-邀請協作者加入目前標籤頁、子 session 或團隊開發伺服器展開即時協作。`viewer` 適合唯讀 review；`participant` 可以在覆蓋範圍內的 session 中即時結對協作並送出 prompt。協作訊息會標註真人 actor，權限可在 UI 中降級或撤銷。
-
-## 共享代理上下文與記憶
-
-IM.codes 會持續把已完成的代理工作沉澱成可重用記憶，並在後續工作階段中自動回灌這些上下文。
-
-- **保存的是問題 → 解決方案，不是日誌噪音。** 只有最終 `assistant.text` 會進入記憶；串流 delta、tool call、tool result 和中間噪音都會被排除。
-- **個人記憶支援可選雲端同步。** 原始與處理後的記憶始終保留在本地；處理後的摘要可以按需同步到使用者級雲端池，在多台裝置之間共享。
-- **企業共享上下文可查詢、可檢視。** 團隊可以把經驗發佈到 workspace/project 範圍，在 UI 中查詢、查看統計，而不是把上下文藏在不可見的 prompt 裡。這部分仍在持續開發中，還沒有經過完整的生產級測試。
-- **多語言召回。** 本地語意搜尋與基於 pgvector 的伺服器召回使用多語言 embedding，可以跨中英日韓西俄等語言找到相關修復經驗。
-- **按訊息與按工作階段啟動自動注入。** 相關歷史會在送出訊息前和 session 啟動時自動注入，並透過 timeline 卡片顯示召回內容、原因、相關性分數、召回次數和最後使用時間。
-- **使用者可見、可控。** Shared Context UI 分離 raw events、processed summaries、cloud memory 和 enterprise memory，並提供查詢、預覽、archive/restore 與處理設定控制。
-
-## 託管 MCP 工具
-
-IM.codes 會向支援的 SDK 型 provider 暴露由 daemon 管理的 stdio MCP server。Agent 可以使用同一個執行時作用域內的工具面完成記憶、Task Pairs 與執行池編排、受控節點與 Computer Use（OCU）、雲端文件、agent 間訊息、定時調度、Capabilities 管理、私有別名、訊息置頂、語音熱詞及 P2P 連接埠轉發，而不需要接觸原始認證 token 或臨時 shell 命令。
-
-- **記憶召回、來源與寫入。** `search_memory` 與 `list_memory_summaries` 在綁定命名空間中搜尋過往工作與緊湊摘要，`get_memory_sources` 將命中展開成來源片段；`save_observation` 與 `save_preference` 保存事實、決策與使用者偏好。
-- **Task Pairs 與執行池。** `pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update` 以及 `execution_pool_get` / `execution_pool_set` 跨供應商協同獨立的 Executor × Auditor 配對流程。
-- **受控節點與 AI Computer Use。** `list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs` 和 `computer_use_call` 安全操作內網機器與桌面/瀏覽器自動化。
-- **雲端文件與協同工具。** `cloud_docs` 支援列表、讀取、建立、轉換、編輯與分享 ONLYOFFICE / DocBuilder 文件，並配套私有別名（`resolve_alias`、`save_alias`）、Capability 管理（`capability_*`）、訊息置頂、語音熱詞與 P2P 連接埠轉發（`p2p_*`、`port_forward_*`）。
-- **Agent 訊息與 Cron 調度。** `send_list_targets` 與 `send_im_message`（`send_message`）透過受保護的 `imcodes send` 管線協同兄弟會話；`cron_create`、`cron_list`、`cron_update`、`cron_delete`（及 `cron_*_self`）管理帶目標、過期時間與時區欄位的結構化排程任務。
-- **執行時身份與維運可見性。** 工具呼叫在執行時綁定到目前 session、project、user 和 server，無法偽造路由或命名空間欄位；Shared Context UI 按託管 provider 展示就緒狀態、工具族閘門、降級原因與脫敏呼叫紀錄。
-
-## 受監督執行與 Auto Audit
-
-IM.codes 可用你自己的 supervisor 提示詞對支援的 agent session 做逐輪驅動 —— 每一輪 idle 邊界上結構化判定是 auto-continue、交還給你，還是觸發一次 audit 閉環，而不是讓你每輪手動打 "continue"。
-
-- **按 session 設定 Auto 模式。** 可以為每個 session 單獨設定 `off`、`supervised` 或 `supervised_audit`，而不是對所有會話強制使用同一套策略。
-- **在 idle 邊界做完成判定。** 當一輪完成後，IM.codes 會把結果判成 `complete`、`continue` 或 `ask_human`，並把後續 continue prompt 直接送回同一 session。
-- **失敗即回退的自動化。** Auto supervision 會保持在 timeline/footer 中可見，使用結構化判定，並在逾時、輸出無效或配置錯誤時把控制權還給你，而不是默默猜測。
-- **可選的 audit → rework 閉環。** 在 `supervised_audit` 中，已完成的回合可自動進入審計流程，並在交還控制權前把返工 brief 送回同一 session。
-- **全域預設值 + 單 session 覆蓋。** 你可以先設定預設的 supervisor backend/model/timeout，再按需在某個 session 上覆蓋 backend/model/timeout、審計模式和自訂提示詞。
-- **理解 IM.codes 原生工作流。** Auto supervision 會把 OpenSpec 工作流、團隊討論/評審流程，以及 `imcodes send` 式的 agent 協作視為正常下一步，而不是立即停下來要求人工介入。
-
-## 功能
-
-### 私有別名
-
-儲存目前使用者專屬的可重用文字片段，在輸入框鍵入 `;` 搜尋，或直接插入 `;;(name)` 標記。訊息會保留可見標記，IM.codes 則在帶外解析並把實際值交給 agent。Agent 也能透過託管 MCP 工具建立、搜尋、編輯與解析別名；批次清單只公開中繼資料，避免一次呼叫把所有別名值送進模型上下文。
-
-### 受控節點
-
-註冊一台或多台電腦，輸入 `^` 選擇目標（或直接插入 `^^(name)`），獲授權的 agent 就能在選定的機器上執行任務。它可以執行有作用域的命令、傳輸單一檔案，並呼叫型別化 Computer Use 工具，適合在同一段對話中操作與協調一組電腦。執行能力由擁有者啟用並可隨時撤銷，每台節點使用獨立憑證，也不會混入一般 server/session 清單。下載連結會過期，但已下載的安裝套件可以保留並重複用來註冊多台機器。
-
-### 內建 4K 遠端桌面
-
-受支援的 **Windows、macOS 與 Linux** 受控節點與伺服器可直接向獲授權的擁有者與參與者提供瀏覽器及行動端即時 4K 遠端桌面——還支援多主機桌面牆，最多同時監看並切換 16 台主機（截圖示範 4 機分屏）。支援控制/觀看模式、顯示器與解析度/清晰度切換，也允許多名獲授權使用者協同檢視或操作；行動端提供觸控導覽與虛擬滑鼠，方便從手機或平板完整控制桌面。
-
-遠端桌面會自動選擇最佳連線並在直連不可用時自動回退。權限可隨時撤銷，關鍵時刻人類始終擁有最終控制權。
-
-### Computer Use 與瀏覽器自動化
-
-受支援的 SDK agent 可透過型別化 Computer Use 工具控制桌面應用程式。跨平台桌面應用程式控制整合了 Leo（[iFurySt](https://github.com/iFurySt)）開發、採用 [MIT 授權](https://github.com/iFurySt/open-codex-computer-use/blob/main/LICENSE)的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use)；在此明確感謝該專案提供的這項整合能力。
-
-瀏覽器自動化則是 IM.codes 獨立實作的功能，直接使用 Chrome DevTools Protocol（CDP）：agent 可開啟、檢查、導覽、點擊、填寫及執行頁面指令碼，預設回傳結構化文字，只在要求時附上螢幕截圖。託管瀏覽器也會公開僅限本機回環存取的 CDP 端點，讓本機 Python 或 Node 指令碼重用同一個瀏覽器實例處理複雜工作，不必再啟動另一個瀏覽器。
-
-### 遠端終端機
-
-可以從任意瀏覽器完整存取 agent 會話終端機——無需 SSH、VPN 或連接埠轉發。支援原始終端機模式（原生 CLI 體驗）與結構化聊天檢視（解析工具呼叫、thinking block 和串流輸出）之間切換。即時 PTY 串流以 12fps 更新，沒有訊息則數限制。
-
-### 檔案瀏覽與 Git 變更
-
-用樹狀結構瀏覽專案檔案。可以從任意裝置上傳檔案、圖片和照片，也可以直接從伺服器下載檔案。Changes 標籤頁顯示 git status，並給出每個檔案彩色的 `+新增` / `-刪除` 行數。點擊檔案可開啟懸浮預覽視窗，支援語法高亮、diff 檢視、HTML 快速渲染預覽和每 5 秒自動重新整理。聊天裡解析到的本地檔案連結也有快捷操作：HTML 檔案可開啟安全渲染預覽，本地圖片路徑會直接原地顯示縮圖，點擊後懸浮放大。檔案瀏覽器還可以固定到側邊欄，並自動跟隨目前活動分頁的專案目錄。
-
-### 本地 Web 預覽
-
-可以在手機、平板或遠端瀏覽器上預覽你本機的開發伺服器，而無需部署。daemon 會透過安全的 WebSocket 隧道把 `localhost` 流量代理到伺服器。HTML 重寫和執行時修補會處理 URL 對映，使連結、fetch 和 WebSocket 都能正常運作。支援透過 WebSocket 隧道實現 HMR / 熱更新。不需要公開 URL，也不依賴第三方隧道——流量只在你自己的 IM.codes 伺服器中轉。
-
-### 行動端、手錶與通知
-
-完整支援行動端，包含生物辨識認證與推播通知。Shell 會話在手機上也支援互動式鍵盤輸入（類似 SSH）。子會話預覽卡始終顯示最新訊息。Toast 通知可直接跳轉到對應會話。Apple Watch 支援會話快速檢視、未讀計數和快捷回覆。
-
-### OpenSpec 自動交付
-
-用結構化流水線交付一個規格驅動變更：提案/規格審計、實作 prompt、manifest 感知的驗證建議、團隊審計/返工、對 spec/tasks/implementation/tests/risk 的自動模組打分，以及失敗即回退的最終交接。執行條會顯示階段進度、任務數、審計輪次、證據和終止原因，避免自動化變成不可見的後台代理。
-
-### 協作編程
-
-在即時 session 中與隊友一起進行 pair programming 即時協作，或邀請多人進入有作用域的開發機/server 工作區，並用 viewer/participant 區分權限。
-
-### 跨模型稽核與團隊討論
-
-單一模型的輸出不應被盲目信任。團隊討論讓多個 agent——跨不同 provider 和思維風格——在寫程式之前就對同一程式碼庫進行協作分析。每輪遵循可自訂的多階段流程，每個 agent 讀取所有前序貢獻並在此基礎上輸出。不同模型捕獲不同類別的問題：一個發現競態條件，另一個指出遺漏的 migration，第三個質疑 API 設計。這種跨 provider 交叉審查能在實作前發現單一模型常漏掉的問題，減少返工。
-
-內建模式包括 `audit`（結構化 audit → review → plan 流水線）、`review`、`discuss` 和 `brainstorm`，也可以自訂階段序列。側邊欄中的環形進度條會顯示 round / hop 完成情況。支援 Claude Code、Codex、Antigravity CLI 和 Qwen，也相容帶 sandbox 的 agent。透過 `@@all(config)` 或 UI 設定參與者、輪次、模式和團隊設定。
-
-### 串流 Transport Agents
-
-為 15+ 種 CLI 與 SDK/transport 型 agent 提供原生串流輸出支援——涵蓋 [Claude Code SDK](https://github.com/anthropics/claude-agent-sdk-typescript)、[Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript)、Antigravity CLI（`agy-sdk`）、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes ACP、Pi、Muse Code 與 CodeBuddy。Transport 型 agent 透過網路協定、ACP 或本地 SDK 連線，而不是依賴終端機抓取，從而提供結構化事件流、即時 delta 更新、工具呼叫追蹤與會話恢復。
-
-> **OpenClaw 說明：** `imcodes connect openclaw` 目前只在 macOS 上驗證過。
-
-### 託管 MCP 工具面
-
-支援的 SDK 與 ACP provider 會自動獲得執行時作用域的 IM.codes 託管 MCP 工具面，涵蓋記憶（搜尋、摘要、來源展開、觀察與偏好寫入）、Task Pairs 與執行池、受控節點與 AI Computer Use（OCU）、雲端文件（`cloud_docs`）、Agent 訊息（`send_im_message` / `send_list_targets`）、Cron 排程（`cron_*`）、Capabilities、私有別名、訊息置頂、語音熱詞及 P2P 連接埠轉發。UI 會按 provider 回報 ready/degraded 狀態，讓你清楚每個模型實際可用的工具族。
-
-### Agent 到 Agent 通訊
-
-agent 可以透過 `imcodes send` 直接互相發送訊息。一個會話中的 agent 可以請求另一個兄弟會話去 review 程式碼、跑測試或協同處理任務——無需使用者手動中轉。支援按 label、session 名或 agent 類型解析目標。`--reply` 參數會要求對方自動把結果發回。內建防濫用保護：深度限制、速率限制與廣播上限。
-
-同一條通路也透過 MCP 暴露給 SDK 型 agent：`send_list_targets` 發現有效兄弟目標，`send_message` 發送有作用域的文字、檔案引用、回覆請求或廣播，同時不會暴露原始路由憑證。
-
-```bash
-imcodes send "Plan" "review the changes in src/api.ts"
-imcodes send "Cx" "run tests" --reply
-imcodes send --all "migration complete, check your end"
-```
-
-除了 agent-to-agent 聊天，你還可以使用 `script` 會話建構自訂自動化。一個執行在 script 會話中的 Python 指令碼可以呼叫 `imcodes send`，根據任意外部事件觸發 agent：
-
-```python
-# monitor.py — watch a log file, trigger agent when errors appear
-import subprocess, time
-
-while True:
-    with open("/var/log/app.log") as f:
-        for line in f:
-            if "ERROR" in line:
-                subprocess.run([
-                    "imcodes", "send", "Claude",
-                    f"Fix this error and write the patch to /tmp/fix.patch:
-{line}"
-                ])
-    time.sleep(30)
-```
-
-```bash
-# Webhook → agent: GitHub webhook handler triggers code review
-curl -X POST https://your-server/webhook -d '{"pr": 42}' \
-  && imcodes send "Gemini" "review PR #42, write summary to /tmp/review.md"
-
-# CI → agent: post-build trigger
-imcodes send "Claude" "tests failed on main, check CI log at /tmp/ci.log and fix" --reply
-```
-
-適用情境包括：日誌監控自動修復、Webhook 觸發程式碼審查、CI 失敗自動診斷、定時資料管線檢查，以及需要把結果寫入指定檔案供人工審批的自訂工作流。
-
-### @ 選擇器——智慧 Agent 與檔案選擇
-
-輸入 `@` 搜尋專案檔案，輸入 `@@` 選擇 agent 用於團隊分發。`@@all(config)` 會按照目前會話儲存的團隊設定（模式、輪數、參與者）發送給所有已設定 agent。透過 `@@all+` 可以自訂輪數。前端只負責選擇，具體展開由 daemon 透過結構化 WS 路由完成。
-
-### 多伺服器、多會話管理
-
-你可以把多台開發機接到同一個面板裡。每台機器執行一個輕量 daemon，透過 tmux 管理本地 agent 會話。你可以在一個介面裡檢視所有 server 和 session，並即時啟動、停止、重啟或切換。Sub-session 允許你在執行中的主會話內部再啟動更多 agent 來並行處理任務。支援可拖曳分頁、釘選與右鍵選單。
-
-### Discord 風格側邊欄
-
-支援 server 圖示列快速切換伺服器。階層式會話樹支援摺疊 sub-session、未讀訊息徽章，以及 agent 完成任務時的 idle 閃爍動畫。任意懸浮視窗（檔案瀏覽器、儲存庫頁、子會話聊天）都可以固定到側邊欄。語言切換器和建置資訊在底部。
-
-### 可固定面板
-
-任何懸浮視窗都可以拖到側邊欄並固定為常駐面板。支援檔案瀏覽器、儲存庫頁面、子會話聊天與終端機檢視。面板可調整大小、透過伺服器同步到多裝置，並在重連後自動恢復。底層是通用註冊機制，新面板類型只需在一個檔案裡註冊。
-
-### 儲存庫看板
-
-可以直接在應用裡檢視 issue、pull request、branch、commit 和 CI/CD 執行狀態。背景靜默重新整理，不會出現下拉重新整理抖動。CI 狀態自動輪詢（執行中每 10 秒，否則每 15 秒）。儲存庫頁面也可以固定到側邊欄常駐顯示。
-
-### 定時任務（Cron）
-
-支援以 cron 風格自動化重複性的 agent 工作流。你可以建立定時任務，依時間表向某個 session 發送命令，或觸發多 agent 的團隊討論。提供常見週期的視覺化 cron 選擇器、時區感知調度，以及用於除錯的「立即執行」。執行歷史支援展開檢視詳情，點擊任何紀錄都可以跳轉到目標會話並引用結果繼續跟進。還支援跨任務執行列表的 Latest / All 模式與多伺服器篩選。
-
-SDK 型 agent 也可以透過 MCP 使用同一個調度器：`cron_create`、`cron_list`、`cron_update` 和 `cron_delete` 可建立提醒、週期檢查、委託 review 或後續 follow-up 的結構化發送任務，並保持綁定在目前專案/session 身份內。
-
-### 跨裝置同步
-
-分頁順序、固定分頁和固定側邊欄面板會透過伺服器偏好 API 在多裝置之間同步。採用寫穿快取模式：本地 localStorage 用於即時渲染，伺服器端使用防抖 PUT 以保證跨裝置一致性。透過帶時間戳的 payload 解決衝突。裝置特有狀態（側邊欄寬度、面板高度、檢視模式）仍然保留在本地。
-
-### 國際化
-
-支援 7 種語言：English、簡體中文、繁體中文、Español、Русский、日本語、한국어。側邊欄底部有語言切換器。所有使用者可見字串都透過 i18n key 管理。
-
-### OTA 更新
-
-daemon 可以透過 npm 自我升級。也可以從 Web UI 為單台裝置或全部裝置觸發升級。
-
-## IM.codes 不是什麼
-
-- 不是另一個 AI IDE
-- 不是聊天外殼
-- 不只是遠端終端機用戶端
-- 不是 Claude Code、Codex、Antigravity CLI、OpenClaw 或 Qwen 的替代品
-- 它是圍繞這些工具的訊息與控制層
-
-## 架構
-
-```
-You (browser / mobile)
-        ↓ WebSocket
-Server (self-hosted)
-        ↓ WebSocket
-Daemon (your machine)
-        ↓ tmux / transport / managed MCP
-AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode 等)
-        ↔ imcodes send (agent-to-agent)
-```
-
-Daemon 執行在你的開發機與內網受控節點上，透過 tmux/ConPTY 管理行程型 agent，並透過網路協定、ACP 或本地 SDK 管理 transport 型 agent（包含 Claude Code SDK、Codex SDK、Antigravity CLI、OpenClaw gateway、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code 與 CodeBuddy）。它也負責託管 MCP server，向支援的 provider 暴露執行時作用域內的記憶、Task Pairs、受控節點/OCU、雲端文件、Send、Cron、Capabilities、別名、置頂、語音熱詞及 P2P 工具。Agent 之間可以用 `imcodes send` 互相通訊。自託管 Server 負責在多端裝置與 daemon 之間中轉連線、雲端文件和 4K 遠端桌面串流。所有資料都留在你自己的基礎設施裡。
 
 ## 安裝
 
@@ -397,51 +110,21 @@ curl -fsSL https://im.codes/install.sh | bash
 
 ## 快速開始
 
-> **強烈建議自行託管。** 共享實例 `app.im.codes` 只用於測試，沒有可用性保證，可能會被限流，也可能成為攻擊目標。這是個人專案，沒有商業支援。除了評估之外，建議部署到你自己的基礎設施。
+> **強烈建議自託管。** 共享實例 `app.im.codes` 僅用於測試——沒有在線率保證，可能會限流，也可能成為攻擊目標。這是一個個人專案，不提供商業支援。除評估體驗外，請部署到你自己的基礎設施上。
 
-你可以用 [app.im.codes](https://app.im.codes) 做體驗，或者在正式使用時自行部署。
+評估體驗可使用 [app.im.codes](https://app.im.codes)，正式使用請自託管。
 
 ```bash
 imcodes bind https://app.im.codes/bind/<api-key>
 ```
 
-這條命令會把你的機器綁定到 IM.codes，啟動 daemon，把它註冊成系統服務，並讓這台機器出現在網頁和行動端面板裡。
+該命令會綁定機器、啟動守護行程、註冊系統服務，並將機器接入 Web/行動端工作台。
 
-### OpenClaw 連線
-
-如果本機正在執行 OpenClaw，可以在 daemon 所在機器上把 IM.codes 接到 OpenClaw gateway：
-
-```bash
-imcodes connect openclaw
-```
-
-這條命令會做以下事情：
-
-- 預設連線到 `ws://127.0.0.1:18789`
-- 自動複用 `~/.openclaw/openclaw.json` 中的 OpenClaw gateway token
-- 把 OpenClaw 的主會話和子會話同步到 IM.codes，顯示為 transport-backed session / sub-session
-- 把 IM.codes 側的連線設定儲存到 `~/.imcodes/openclaw.json`
-- 重啟 daemon，使 OpenClaw transport 會話能自動重連
-
-常見變體：
-
-```bash
-imcodes connect openclaw --url ws://127.0.0.1:18789
-OPENCLAW_GATEWAY_TOKEN=... imcodes connect openclaw
-imcodes connect openclaw --url wss://gateway.example.com
-```
-
-注意：
-
-- 遠端的非 TLS `ws://` 位址需要加 `--insecure`
-- 可以透過 `imcodes disconnect openclaw` 刪除儲存的設定並中斷連線
-- 這條流程目前只在 macOS 上測試過
-
-## 自行託管
+## 自託管部署
 
 ### 一鍵部署
 
-在同一台機器上部署 server + daemon。需要 Docker，以及一個 DNS 已指向伺服器的網域。
+在單台機器上同時部署伺服器端與守護行程，需要 Docker 以及已解析到該伺服器的網域。
 
 ```bash
 curl -fsSL https://im.codes/install.sh | bash   # fallback: npm install -g imcodes
@@ -449,9 +132,9 @@ mkdir imcodes && cd imcodes
 imcodes setup --domain imc.example.com
 ```
 
-這條命令會自動產生全部設定，啟動 PostgreSQL + server + Caddy（自動 HTTPS），建立管理員帳戶，並綁定本機 daemon。最後會印出憑證。
+該命令會一步完成設定產生、啟動 PostgreSQL + 伺服器端 + Caddy 自動 HTTPS、建立管理員帳號並綁定本機守護行程，結束後會列印登入憑證。
 
-如果要連接更多機器：
+接入更多開發機：
 
 ```bash
 curl -fsSL https://im.codes/install.sh | bash   # fallback: npm install -g imcodes
@@ -460,21 +143,51 @@ imcodes bind https://imc.example.com/bind/<api-key>
 
 ### 手動部署
 
-如果你希望手動設定：
+如果需要手動設定：
 
 ```bash
 git clone https://github.com/im4codes/imcodes.git && cd imcodes
-./gen-env.sh imc.example.com        # generates .env with random secrets, prints admin password
+./gen-env.sh imc.example.com        # 產生帶隨機金鑰的 .env，並列印管理員密碼
 docker compose up -d
 ```
 
-產生的 `docker-compose.yml` 已經預設使用 `pgvector/pgvector:pg18` 作為 PostgreSQL 映像。
+產生的 `docker-compose.yml` 已預設使用 `pgvector/pgvector:pg18` 作為 PostgreSQL 映像檔。
 
-然後前往 `https://your-domain`，使用 `admin` 和印出來的密碼登入。之後使用 `imcodes bind` 綁定你的開發機。
+開啟 `https://your-domain`，使用 `admin` 和列印的密碼登入，再透過 `imcodes bind` 綁定你的開發機。
 
-## Windows（實驗性）
+## OpenClaw 連接
 
-Windows 透過 [ConPTY](https://devblogs.microsoft.com/commandline/windows-command-line-introducing-the-windows-pseudo-console-conpty/) 原生支援（Windows 10+ 內建），不需要 WSL。
+如果本機已執行 OpenClaw，可以將 IM.codes 接入守護行程所在機器上的 OpenClaw gateway：
+
+```bash
+imcodes connect openclaw
+```
+
+執行內容：
+
+- 預設連接 `ws://127.0.0.1:18789`
+- 自動從 `~/.openclaw/openclaw.json` 複用 OpenClaw gateway token
+- 將 OpenClaw 會話與子會話同步到 IM.codes（以傳輸層會話/子會話展示）
+- 將 IM.codes 側連線設定儲存至 `~/.imcodes/openclaw.json`
+- 重新啟動守護行程以自動重連 OpenClaw 會話
+
+常用參數：
+
+```bash
+imcodes connect openclaw --url ws://127.0.0.1:18789
+OPENCLAW_GATEWAY_TOKEN=... imcodes connect openclaw
+imcodes connect openclaw --url wss://gateway.example.com
+```
+
+說明：
+
+- 遠端非 TLS 的 `ws://` 位址需要加上 `--insecure`
+- 執行 `imcodes disconnect openclaw` 可移除已儲存設定並中斷連線
+- 目前該流程僅在 macOS 上完成測試
+
+## Windows
+
+Windows 提供原生支援，無需 WSL。SDK 會話直接原生執行、零終端多工器依賴；內建 [ConPTY](https://devblogs.microsoft.com/commandline/windows-command-line-introducing-the-windows-pseudo-console-conpty/)（Windows 10+）僅作為原始 Shell 或舊版 CLI 會話的可選後端。
 
 ### 安裝與綁定（Windows）
 
@@ -490,45 +203,144 @@ imcodes bind https://app.im.codes/bind/<api-key>
 imcodes upgrade
 ```
 
-你也可以從網頁面板遠端觸發升級（會向 daemon 發送 upgrade 命令）。
+也可以在 Web 工作台中發起遠端升級。
 
-### 疑難排解（Windows）
+### 故障排查（Windows）
 
-如果 daemon 在自動升級後停止執行，可以重建啟動鏈：
+如果自動升級後守護行程停止，請重建啟動鏈：
 
 ```cmd
 imcodes repair-watchdog
 ```
 
-這條命令會使用目前的 Node.js 和 imcodes 路徑重寫 watchdog 指令碼與排程工作。適用於 Node.js 版本切換（nvm、fnm）之後，或者 daemon 升級後無法重啟的情況。
+該命令會依目前 Node.js 與 imcodes 路徑重寫 watchdog 腳本與排程工作。切換 Node.js 版本（nvm、fnm）或升級後無法自啟時需要執行。
 
-如果升級後 `imcodes` 提示 “not recognized as internal or external command”，通常是 npm 全域目錄沒有加入 PATH。可以這樣修復：
+如果升級後提示 `imcodes` 不是內部或外部命令，可能是 npm 全域目錄不在 PATH 中。查看路徑：
 
 ```cmd
 npm prefix -g
 ```
 
-複製輸出路徑並把它加入 PATH：
+複製輸出路徑並加入 PATH：
 
 ```cmd
 setx PATH "<npm-prefix-path>;%PATH%"
 ```
 
-然後開啟一個**新的**終端機視窗。
+然後開啟一個**新的**終端視窗。
 
-檢查 daemon watchdog 日誌：
+查看守護行程 watchdog 錯誤日誌：
 
 ```
 %USERPROFILE%\.imcodes\watchdog.log
 ```
 
-## 系統需求
+## 架構與自動化參考
 
-- macOS 或 Linux（皆已驗證）
-- **Windows（實驗性）**：透過 ConPTY 原生支援（Windows 10+ 內建）。執行 `irm https://im.codes/install.ps1 | iex`（備援 `npm install -g imcodes`）即可，不需要額外軟體。WSL 也可用。
+```
+你（瀏覽器 / 桌面端 / 手機端 / Apple Watch）
+        ↓ WebSocket
+Server（自託管 + pgvector + 雲端文件）
+        ↓ WebSocket
+Daemon（開發機）  |  imcodes-edge（內網受控節點 / 可選 AIKVMbox）
+        ↓ 原生 SDK / ACP / 傳輸層 / 託管 MCP（tmux / ConPTY 僅用於原始 Shell 或舊版 CLI）
+AI Agent（Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode 等）
+        ↔ imcodes send / collab_send（Agent 間與跨服通訊）
+```
+
+- **守護行程與邊緣端：** 開發機執行輕量 Node.js 守護行程，以 **SDK 優先**的原生 ACP/網路/SDK 協定直連 Claude Code SDK、Codex SDK、Antigravity CLI `agy-sdk`、OpenClaw、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等 18+ 供應商（**零 `tmux` 依賴**）。`tmux`（Linux/macOS）與內建 ConPTY（Windows）僅作為原始 Shell 或舊版 CLI 會話的可選後端。內網受控節點執行 `imcodes-edge`，提供受限遠端執行、檔案傳輸、Computer Use 與 4K 遠端桌面。一切資料都留在你的基礎設施中。
+- **託管 MCP 工具面：** 向受支援的 SDK/ACP 供應商暴露執行期綁定作用域的 stdio MCP，Agent 無法偽造會話、專案、使用者或伺服器身份。涵蓋 **記憶**（`search_memory`、`list_memory_summaries`、`get_memory_sources`、`save_observation`、`save_preference`）、**Task Pairs 與執行池**（`pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update`、`pair_resource_claim`、`execution_pool_get` / `execution_pool_set`）、**受控節點與 Computer Use**（`list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs`、`computer_use_call`）、**雲端文件**（`cloud_docs`）、**通訊**（`send_list_targets`、`send_im_message` / `collab_send`）、**排程任務**（`cron_create`、`cron_list`、`cron_update`、`cron_delete`、`cron_*_self`）、**別名與釘選**（`resolve_alias`、`save_alias`、釘選、語音熱詞）、**能力管理**（`capability_*`）以及 **P2P 連接埠轉發**（`p2p_*`、`port_forward_*`）。UI 即時顯示各供應商就緒狀態與脫敏後的近期工具呼叫。
+- **Agent 間通訊與腳本自動化（`imcodes send`）：** 在任意 Agent 或 `script` 會話中呼叫 `imcodes send`，將日誌監控、Webhook 與 CI 告警直接接進 Agent（內建深度、頻率與廣播熔斷限制）。輸入框快捷符號：`@` 選專案檔案、`@@` 觸發 Team 討論（`@@all(config)` / `@@all+`）、`;` 插入私有別名、`^` 選受控節點、`&` 選雲端文件。
+
+```bash
+# Agent 間直連派活與 CI 告警觸發
+imcodes send "Plan" "review the changes in src/api.ts"
+imcodes send "Cx" "run tests" --reply
+imcodes send --all "migration complete, check your end"
+imcodes send "Claude" "tests failed on main, check CI log at /tmp/ci.log and fix" --reply
+```
+
+```python
+# monitor.py — 在 script 會話中監聽日誌，發現錯誤自動喚醒 Agent
+import subprocess, time
+
+while True:
+    with open("/var/log/app.log") as f:
+        for line in f:
+            if "ERROR" in line:
+                subprocess.run([
+                    "imcodes", "send", "Claude",
+                    f"Fix this error and write the patch to /tmp/fix.patch:\n{line}"
+                ])
+    time.sleep(30)
+```
+
+### 國際化
+
+支援 7 種語言：English、简体中文、繁體中文、Español、Русский、日本語、한국어。側欄底部隨時切換，所有使用者可見文案均使用 i18n 鍵管理。
+
+### IM.codes 不是什麼
+
+- 不是又一個 AI IDE
+- 不只是聊天套殼
+- 不只是遠端終端客戶端
+- 不是用來替代 Claude Code、Codex、Antigravity CLI、OpenClaw 或 Qwen 的
+- 它是圍繞它們的通訊、記憶、互審與控制層
+
+## 可選硬體擴充：AIKVM（約 $15 AIKVMbox）
+
+當目標電腦未開機、系統當機或需要進 BIOS 重灌系統，軟體 Agent 無法觸及作業系統時，可將 **AIKVMbox**（~$15 參考 DIY 硬體：二手玩客雲 Amlogic S805 + MS2109 HDMI 擷取卡）作為**可選硬體擴充**接入 `imcodes-edge`，變身 BIOS 級 AI 與人工 IP-KVM —— **Powered by IM.codes**。官網：[AIKVM.net](https://aikvm.net) · [AIDesk.to](https://aidesk.to) · 獨立展示倉：[im4codes/aikvm](https://github.com/im4codes/aikvm) · [im4codes/aidesk](https://github.com/im4codes/aidesk)。
+
+- **WebRTC P2P/TURN 與最高 60Hz 擷取：** 宣告 `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1`，視訊與鍵鼠零 HTTP/WS 中繼，支援 MJPEG 自動回退與恢復。擷取卡原生最高支援 **60Hz**（`1080p`/`720p`）：P2P 直連不設人為幀率上限，TURN 中繼依 `relayBitrateCapBps` 頻寬自適應。
+- **USB OTG HID、虛擬介質（MSD）與 ATX：** USB OTG HID / CH9329 鍵鼠模擬，支援本地上傳或遠端 URL 拉取掛載 ISO 實現 BIOS 級重灌系統；原生 `/dev/gpiochipN` ATX 開關機控制並自動相容 One-KVM SQLite 設定；支援 **7 級硬體序號自動命名**以區分多台 `AIKVMbox`。
+- **免驅 AI 橋接與跨系統鍵位對應：** `crates/imcodes-aikvm-bridge/` 走 Windows CDC-ACM 序列埠，暴露 UI 樹讀取與繞過輸入法的 `OP_TYPE_TEXT`（自動回退 USB HID），支援目標系統自動識別與依機記憶 `macOS ↔ Windows/macOS/Linux` 鍵位對應。
+- **維運與控制台體驗：** 終端自動跳過首次開機改密精靈直達 root shell，固定單行狀態列完整保留畫面高度，相容 One-KVM v2、PiKVM `kvmd`、NanoKVM、JetKVM 等多後端，提供 `scripts/aikvm-lan-provision.mjs` 區域網路一鍵配網腳本。
+
+### 核心規格一覽（`AIKVMbox`）
+
+| 規格項 | 亮點 |
+|---|---|
+| **解析度與幀率** | **`1080p · Up to 60 FPS`** — WebRTC P2P 直連不限幀，中繼依頻寬自適應 |
+| **視訊串流** | **`Hardware H.264`** — 低延遲硬體編碼，支援 MJPEG 自動回退與恢復 |
+| **參考硬體** | **`~$15 AIKVMbox`** — BIOS 級控制、虛擬 ISO 介質、ATX 電源與 USB HID |
+| **二進位體積** | **`7.5 MB`** — 單一靜態可執行檔，零系統依賴，隨插即用 |
+
+*說明：擷取卡原生最高支援 **60Hz**（`1080p`/`720p`）；實際幀率因硬體平台（ARMv7 / ARM64 / x86）而異。*
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-control-h264.png"><img src="../landing/aikvm-control-h264.png" width="49%" alt="AIKVMbox 1920x1080 H.264 V4L2 M2M 控制畫面" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-virtual-media.png"><img src="../landing/aikvm-virtual-media.png" width="49%" alt="虛擬介質 MSD ISO 掛載介面" /></a>
+</p>
+
+<p>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/aikvm-topology.svg"><img src="../landing/aikvm-topology.svg" width="100%" alt="AIKVM 拓撲圖" /></a>
+</p>
+
+### 參考硬體清單 BOM（約 $15，二手參考價）
+
+| 部件 | 規格 / 作用 | 預估成本 |
+|---|---|---|
+| OneCloud（玩客雲） | Amlogic S805 · 1GB 記憶體 · 8GB eMMC · GbE | ~$4–8（¥20–50） |
+| MS2109 HDMI→USB | 1080p HDMI 視訊擷取棒 | ~$5–6（¥30–40） |
+| 線材與 ATX（可選） | USB-A 雙公頭 OTG、HDMI、網路線、可選 GPIO ATX | ~$3–5 |
+
+### 開源 KVM 參考專案與合規聲明
+
+| 專案 | Stars | 授權 | 角色說明 |
+|---|---:|---|---|
+| [mofeng-git/One-KVM](https://github.com/mofeng-git/One-KVM) | 2,676 | AGPL-3.0 | 玩客雲 IP-KVM 生態標竿（`docs.one-kvm.cn`） |
+| [pikvm/pikvm](https://github.com/pikvm/pikvm) | 10,652 | GPL-3.0 | 樹莓派 IP-KVM 生態（`kvmd`，`pikvm.org`） |
+| [sipeed/NanoKVM](https://github.com/sipeed/NanoKVM) | 6,667 | GPL-3.0 | 低成本 RISC-V SG2002 IP-KVM（`wiki.sipeed.com/nanokvm`） |
+| [jetkvm/kvm](https://github.com/jetkvm/kvm) | 5,596 | GPL-2.0 | Go + WebRTC H.264 IP-KVM（`jetkvm.com`） |
+
+> **授權合規聲明：** IM.codes 採用 **BSL 1.1** 授權。上述專案僅用於生態致敬、方案對比與協定互操作說明，**未將任何 GPL/AGPL 原始碼複製進入 IM.codes**。
+
+## 環境需求
+
+- macOS、Linux 或 Windows（無需 WSL；執行 `irm https://im.codes/install.ps1 | iex`，備選 `npm install -g imcodes`）
 - Node.js >= 22
-- 終端機多工器：[tmux](https://github.com/tmux/tmux)（Linux/macOS）。Windows 使用 ConPTY（自動偵測，系統內建）。
-- 至少安裝一個 AI coding agent：[Claude Code](https://github.com/anthropics/claude-code)（CLI 或 SDK）、[Codex](https://github.com/openai/codex)（CLI 或 SDK）、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code 或 CodeBuddy
+- **SDK 原生會話零 `tmux` 依賴。** 僅原始 Shell 或舊版 CLI 會話可選終端多工器：Linux/macOS 用 [tmux](https://github.com/tmux/tmux)，Windows 10+ 自動使用內建 ConPTY。
+- 至少安裝一個 AI coding agent（推薦 SDK 原生）：[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code 或 CodeBuddy
 
 ## 關於
 
@@ -542,9 +354,10 @@ IM.codes 是一個獨立源碼可用（source-available）專案，與 Anthropic
 
 [Business Source License 1.1 (BSL 1.1)](../LICENSE) — [商業授權說明](../COMMERCIAL-LICENSE.md) | [第三方元件聲明](../THIRD_PARTY_NOTICES.md)
 
-- **非生產使用與個人生產使用：** 在保留版權/授權聲明並遵守商標限制的前提下，非生產環境評估/測試、複製、修改與合規再分發對任意規模組織均免費；自然人在個人裝置/伺服器上用於個人開發、學習、研究或個人自託管的個人使用永久免費（非組織集中部署或跨團隊共享，且不用於第三方託管/SaaS/白標商業服務），不受雇主規模限制。
+- **非生產使用與個人生產使用：** 在保留版權/授權聲明並遵守商標限制的前提下，非生產環境評估/測試/開發、複製、修改與合規再分發對任意規模組織均免費；自然人在個人裝置/伺服器上用於個人開發、學習、研究或個人自託管的個人使用永久免費（非組織集中部署或跨團隊共享，且不用於第三方託管/SaaS/白標商業服務），不受雇主規模限制。
 - **小型團隊內部生產使用：** 僅當按法律實體、所有關聯企業/子公司及所有部署實例**合併計算**同時滿足活躍使用者/席位 **<= 5 人**且組織總人數 **<= 50 人**時，內部生產使用才屬於附加使用授權的免費範圍。
 - **超出附加授權範圍（需商業授權）：** 在開源轉換日前，合計超過任一門檻（如 `6/50` 或 `5/51`）的內部生產使用，或向第三方提供託管服務、多租戶 SaaS、白標轉售的生產使用（即使僅有 1 人），均**不屬於**附加生產使用授權範圍，請聯繫 `support@im.codes` 取得商業授權。
 - **開源轉換：** 每個版本公開發布滿 4 年後自動轉為 [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)（本版本轉換日期為 `2030-11-26`）。
+- **歷史版本：** 在採用 Business Source License 1.1 之前發布的 IM.codes 版本，就那些特定的歷史提交而言仍適用 MIT 授權。
 
 © 2026 [IM.codes](https://im.codes)
