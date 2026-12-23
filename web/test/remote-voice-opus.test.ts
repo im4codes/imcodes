@@ -233,10 +233,9 @@ describe('web/src/remote-voice Opus codec, client, and PC App provider', () => {
         getWsBaseUrl: () => 'https://relay.example',
         createSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
       });
-      await flush();
+      await flush(12);
       const wsCold = FakeSocket.instances[0]!;
       wsCold.emitOpen();
-      await flush(12);
       const startCold = JSON.parse(wsCold.sent[0]!) as Record<string, unknown>;
       expect(startCold.supportedCodecs).toEqual(['opus', 'pcm16']);
       wsCold.emitMessage({ type: 'voice.session.error', sessionId: startCold.sessionId, code: 'provider_offline' });
@@ -255,10 +254,9 @@ describe('web/src/remote-voice Opus codec, client, and PC App provider', () => {
         createSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
         createOpusEncoder: () => new Promise((resolve) => { resolveLateEnc = resolve; }),
       });
-      await flush();
+      await new Promise((r) => setTimeout(r, 60));
       const wsSlow = FakeSocket.instances[0]!;
       wsSlow.emitOpen();
-      await new Promise((r) => setTimeout(r, 60));
       const startSlow = JSON.parse(wsSlow.sent[0]!) as Record<string, unknown>;
       expect(startSlow.supportedCodecs).toEqual(['pcm16']);
       const realEnc = (await createRemoteVoiceOpusEncoder())!;
