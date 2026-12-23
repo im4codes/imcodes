@@ -293,6 +293,9 @@ bool LinuxRemoteDesktopSession::OnUnlockReply(std::uint64_t request_id,
           const InputResult down = ApplyKey({stamp(), "Enter", true});
           if (down == InputResult::kApplied) {
             (void)ApplyKey({stamp(), "Enter", false});
+            if (unlock_state_.RecordAutoUnlockSucceeded()) {
+              changed = true;
+            }
           }
         }
       }

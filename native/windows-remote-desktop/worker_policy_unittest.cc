@@ -789,5 +789,14 @@ TEST(WorkerPolicyTest, ScalesDynamicMftMeanBitrateWithinSafeBounds) {
             87'500u);
 }
 
+TEST(WorkerPolicyTest, MarksUnlockedDesktopSecretSuccessImmediatelyWhileGatingLockScreen) {
+  // Unlocked desktop (UAC / credential prompt): mark success only when typing succeeded.
+  EXPECT_TRUE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/false, /*typed_ok=*/true));
+  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/false, /*typed_ok=*/false));
+  // Lock screen: keep waiting for IsTypedUnlockSuccess() lock -> unlocked transition.
+  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/true, /*typed_ok=*/true));
+  EXPECT_FALSE(ShouldMarkUnlockedSecretSuccess(/*session_locked=*/true, /*typed_ok=*/false));
+}
+
 }  // namespace
 }  // namespace imcodes::rd

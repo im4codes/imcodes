@@ -649,13 +649,13 @@ class SessionControlServer {
 // so no keyboard layout is assumed and any character a password may contain
 // arrives as typed. A modifier tap first raises the password field on a lock
 // screen that is only showing the clock. Every copy is wiped by the caller.
-void TypeSignIn(const std::string& utf8) {
+bool TypeSignIn(const std::string& utf8) {
   @autoreleasepool {
     NSString* value = [[NSString alloc] initWithBytes:utf8.data()
                                                length:utf8.size()
                                              encoding:NSUTF8StringEncoding];
     if (value == nil || value.length == 0)
-      return;
+      return false;
     const auto post = [](CGEventRef event) {
       if (event == nullptr)
         return;
@@ -681,6 +681,7 @@ void TypeSignIn(const std::string& utf8) {
     }
     post(CGEventCreateKeyboardEvent(nullptr, kReturn, true));
     post(CGEventCreateKeyboardEvent(nullptr, kReturn, false));
+    return true;
   }
 }
 
@@ -2030,12 +2031,11 @@ void WorkerTransportSink::OnUnlockReply(std::uint64_t request_id,
   // unlocked-desktop prompt such as sudo, Keychain, or system permission UI).
   if (resolution == macos::UnlockReplyResolution::kTypeSecret) {
     std::string decoded;
-    if (macos::DecodeBase64Url(sign_in, &decoded)) {
-      TypeSignIn(decoded);
+    if (macos::DecodeBase64Url(sign_in, &decoded) && TypeSignIn(decoded)) {
       std::cerr << "macos_remote_desktop_worker_unlock_typed\n";
-      if (on_lock_screen) {
-        unlock_state_.typed = true;
-        unlock_state_.typed_at_ms = now.monotonic_ms;
+      if (unlock_state_.RecordTypedSecretResult(on_lock_screen,
+                                                now.monotonic_ms)) {
+        changed = true;
       }
     }
     WipeString(&decoded);

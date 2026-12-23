@@ -1472,7 +1472,7 @@ class WorkerRuntime {
         RaiseCredentialUiOnSignaling();
         return true;
       }
-      return TypeStoredSecretOnSignaling();
+      return TypeStoredSecretOnSignaling(session_id);
     }
     if (ShouldQueuePendingUnlockRequest(secret_configured, true,
                                         session_locked_) &&
@@ -1502,13 +1502,14 @@ class WorkerRuntime {
         expires_at, lease_expires_at, g_input_desktop_ready.load(),
         session_locked_);
     if (decision == PendingUnlockDecision::kWait) return;
+    const std::string pending_session_id = pending_manual_unlock_.session_id;
     pending_manual_unlock_.clear();
     if (decision != PendingUnlockDecision::kExecute) return;
     if (input_desktop != kSignInDesktop) {
       RaiseCredentialUiOnSignaling();
       return;
     }
-    (void)TypeStoredSecretOnSignaling();
+    (void)TypeStoredSecretOnSignaling(pending_session_id);
   }
 
   void RaiseCredentialUiOnSignaling() {
@@ -1516,9 +1517,26 @@ class WorkerRuntime {
     input_.KeyUp(kAutoUnlockOwner, "Space");
   }
 
+  void MarkUnlockedSecretTypedSuccess(const std::string& trigger_session_id) {
+    if (!trigger_session_id.empty()) {
+      const auto found = sessions_.find(trigger_session_id);
+      if (found != sessions_.end() && !found->second->closed() &&
+          found->second->controlling()) {
+        found->second->MarkAutoUnlockSucceeded();
+      }
+      return;
+    }
+    for (const auto& [id, session] : sessions_) {
+      if (!session->closed() && session->controlling()) {
+        session->MarkAutoUnlockSucceeded();
+      }
+    }
+  }
+
   // The secret is decrypted for the length of this call and wiped immediately;
   // it is never logged, echoed, or sent anywhere.
-  bool TypeStoredSecretOnSignaling() {
+  bool TypeStoredSecretOnSignaling(
+      const std::string& trigger_session_id = {}) {
     std::wstring secret;
     if (!UnlockSecret::Load(&secret)) return false;
     std::u16string typed(secret.begin(), secret.end());
@@ -1533,6 +1551,8 @@ class WorkerRuntime {
     if (session_locked_) {
       secret_typed_this_lock_ = true;
       secret_typed_at_ms_ = static_cast<int64_t>(GetTickCount64());
+    } else if (ShouldMarkUnlockedSecretSuccess(session_locked_, typed_ok)) {
+      MarkUnlockedSecretTypedSuccess(trigger_session_id);
     }
     writer_->Emit(AutoUnlockAttemptEnvelope());
     return true;

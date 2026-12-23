@@ -527,6 +527,9 @@ class Worker {
     // ...and uncapped FPS (0/120/240) + uncapped direct P2P bitrate.
     status["qualityFpsUncapped"] = true;
     status["unlockAvailable"] = session.unlock_available();
+    if (session.auto_unlock_succeeded()) {
+      status["autoUnlockSucceeded"] = true;
+    }
     status["mediaStarted"] = diagnostics.last_outbound_video_bytes > 0;
     // The fourth fact the Server requires before it disarms
     // NEGOTIATION_TIMEOUT_MS and calls the session connected -- see

@@ -226,6 +226,7 @@ struct ActiveKvmSession {
     held_buttons: Arc<StdMutex<HashSet<String>>>,
     unlock_secret_dir: Option<PathBuf>,
     unlock_in_flight: Arc<AtomicBool>,
+    auto_unlock_succeeded: Arc<AtomicBool>,
     #[cfg(test)]
     sent_control_msgs: Arc<StdMutex<Vec<Value>>>,
 }
@@ -272,6 +273,7 @@ impl ActiveKvmSession {
             held_buttons: Arc::new(StdMutex::new(HashSet::new())),
             unlock_secret_dir: None,
             unlock_in_flight: Arc::new(AtomicBool::new(false)),
+            auto_unlock_succeeded: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             sent_control_msgs: Arc::new(StdMutex::new(Vec::new())),
         }
@@ -403,6 +405,9 @@ impl ActiveKvmSession {
                 json!(is_unlock_secret_configured(self.unlock_secret_dir.as_deref())),
             );
         }
+        if self.auto_unlock_succeeded.load(Ordering::Acquire) {
+            obj.insert("autoUnlockSucceeded".to_string(), json!(true));
+        }
         if !input_enabled {
             let blocked = if !can_control {
                 "no_control"
@@ -434,7 +439,7 @@ impl ActiveKvmSession {
     }
 
     async fn shutdown(&self, kvm: &KvmPlugin) {
-        let _ = self.stop_tx.send(true);
+        let _ = self.stop_tx.send_replace(true);
         let tasks = {
             let mut g = self.tasks.lock().await;
             std::mem::take(&mut *g)
@@ -1656,7 +1661,7 @@ async fn handle_data_channel_message(
                     apply_video_constraints(kvm, sess).await;
                 }
                 "unlock" => {
-                    handle_unlock_control(kvm, sess, can_control, seq).await;
+                    handle_unlock_control(kvm, sess, event_tx, can_control, seq).await;
                 }
                 _ => {}
             }
@@ -1889,6 +1894,7 @@ async fn type_hid_char(
 async fn handle_unlock_control(
     kvm: &Arc<KvmPlugin>,
     sess: &Arc<ActiveKvmSession>,
+    event_tx: &mpsc::UnboundedSender<WorkerEvent>,
     can_control: bool,
     seq: Option<u64>,
 ) {
@@ -1926,7 +1932,7 @@ async fn handle_unlock_control(
 
     let all_mappable = std::str::from_utf8(secret_bytes.as_bytes())
         .ok()
-        .is_some_and(|s| s.chars().all(|c| super::hid::char_to_hid_key(c).is_some()));
+        .is_some_and(|s| !s.is_empty() && s.chars().all(|c| super::hid::char_to_hid_key(c).is_some()));
     if !all_mappable {
         drop(secret_bytes);
         drop(guard);
@@ -1939,6 +1945,8 @@ async fn handle_unlock_control(
     }
 
     let task_kvm = Arc::clone(kvm);
+    let task_sess = Arc::clone(sess);
+    let task_event_tx = event_tx.clone();
     let stop_rx = sess.stop_tx.subscribe();
     let handle = tokio::spawn(async move {
         let _guard = guard;
@@ -1973,7 +1981,14 @@ async fn handle_unlock_control(
             return;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
-        let _ = tap_hid_key(hid, "Enter", 25).await;
+        if tap_hid_key(hid, "Enter", 25).await.is_err() {
+            return;
+        }
+        if *stop_rx.borrow() {
+            return;
+        }
+        task_sess.auto_unlock_succeeded.store(true, Ordering::Release);
+        emit_worker_msg(&task_event_tx, &task_sess.status_payload(&task_kvm, None));
     });
     sess.push_task(handle).await;
 }
@@ -3375,7 +3390,7 @@ mod tests {
         assert!(advertised.contains(&REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY.to_string()));
         assert!(advertised.len() <= 24);
 
-        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let make_msg = |text: String| DataChannelMessage {
             is_string: true,
             data: Bytes::from(text),
@@ -3528,9 +3543,80 @@ mod tests {
         let (keys, btns) = kvm.hid_controller().pressed_state().await;
         assert!(keys.is_empty() && btns.is_empty());
 
+        // 6b. Successful unlock emitted a STATUS frame with autoUnlockSucceeded=true and no secret.
+        let mut emitted_auto_unlock = false;
+        while let Ok(WorkerEvent::Line(line)) = event_rx.try_recv() {
+            assert!(!line.contains(test_secret));
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                if val.get("type").and_then(|v| v.as_str()) == Some(REMOTE_DESKTOP_MSG_STATUS)
+                    && val.get("autoUnlockSucceeded") == Some(&json!(true))
+                {
+                    emitted_auto_unlock = true;
+                }
+            }
+        }
+        assert!(emitted_auto_unlock, "successful KVM unlock must emit STATUS with autoUnlockSucceeded=true");
+        assert_eq!(sess_ctrl.status_payload(&kvm, None)["autoUnlockSucceeded"], json!(true));
+
         // 7. Clearing secret flips STATUS back to unlockAvailable=false.
         assert!(clear_macos_unlock_secret(&unlock_dir));
         assert_eq!(sess_ctrl.status_payload(&kvm, None)["unlockAvailable"], json!(false));
+
+        // 8. Aborted unlock (stop_rx set before typing completes) must NOT set autoUnlockSucceeded.
+        assert!(store_macos_unlock_secret(&unlock_dir, test_secret));
+        let events_before_abort = events.lock().unwrap().len();
+        let sess_aborted = Arc::new(
+            ActiveKvmSession::new(
+                "sess-unlock-abort".to_string(),
+                "req-unlock-abort".to_string(),
+                REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+                "control".to_string(),
+                1,
+                Vec::new(),
+                None,
+            )
+            .with_unlock_secret_dir(Some(unlock_dir.clone())),
+        );
+        let unlock_abort_msg = make_msg(
+            json!({
+                "type": "remote_desktop.data.control",
+                "sessionId": "sess-unlock-abort",
+                "sequence": 9,
+                "inputEpoch": 1,
+                "kind": "unlock",
+            })
+            .to_string(),
+        );
+        let (abort_tx, mut abort_rx) = mpsc::unbounded_channel();
+        sess_aborted.shutdown(&kvm).await;
+        handle_data_channel_message(&kvm, &sess_aborted, &abort_tx, RD_CHANNEL_CONTROL, &unlock_abort_msg).await;
+        assert!(
+            sess_aborted
+                .sent_control_msgs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m["kind"] == "input_ack" && m["acknowledgedSequence"] == json!(9)),
+            "aborted unlock request must match sessionId and reach unlock task spawn"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !sess_aborted.unlock_in_flight.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("aborted unlock task should exit");
+        assert_eq!(events.lock().unwrap().len(), events_before_abort);
+        assert!(sess_aborted.status_payload(&kvm, None).get("autoUnlockSucceeded").is_none());
+        while let Ok(WorkerEvent::Line(line)) = abort_rx.try_recv() {
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                assert!(val.get("autoUnlockSucceeded").is_none());
+            }
+        }
+        assert!(clear_macos_unlock_secret(&unlock_dir));
 
         let _ = std::fs::remove_dir_all(&unlock_dir);
     }

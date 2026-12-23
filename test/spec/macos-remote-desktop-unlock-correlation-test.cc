@@ -199,12 +199,30 @@ void TestApplyConfiguredDoesNotDisturbPendingUnlock() {
   assert(state.pending_input_epoch == std::optional<int>(4));
 }
 
+void TestRecordTypedSecretResultLockVsUnlockedDesktop() {
+  // Lock screen: arms ObserveTypedUnlock() without emitting immediately.
+  RouteUnlockState locked_state;
+  assert(!locked_state.RecordTypedSecretResult(/*on_lock_screen=*/true, 1'234));
+  assert(locked_state.typed);
+  assert(locked_state.typed_at_ms == 1'234);
+  assert(!locked_state.typed_succeeded);
+
+  // Unlocked desktop (sudo/Keychain/permission prompt): reports success once immediately.
+  RouteUnlockState unlocked_state;
+  assert(unlocked_state.RecordTypedSecretResult(/*on_lock_screen=*/false, 2'345));
+  assert(!unlocked_state.typed);
+  assert(unlocked_state.typed_succeeded);
+  assert(!unlocked_state.RecordTypedSecretResult(/*on_lock_screen=*/false, 3'456));
+  assert(unlocked_state.typed_succeeded);
+}
+
 }  // namespace
 
 int main() {
   TestConfigRefreshDoesNotSwallowPendingManualUnlock();
   TestAuthorityLossAndLockScreenLossRefuseTyping();
   TestApplyConfiguredDoesNotDisturbPendingUnlock();
+  TestRecordTypedSecretResultLockVsUnlockedDesktop();
   std::cout << "macos unlock reply correlation ok\n";
   return 0;
 }

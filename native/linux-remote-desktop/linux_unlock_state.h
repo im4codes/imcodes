@@ -74,6 +74,7 @@ enum class LinuxUnlockReplyResolution {
 
 struct LinuxUnlockState {
   bool configured = false;
+  bool auto_unlock_succeeded = false;
   std::optional<std::uint64_t> pending_request_id;
   std::optional<std::uint64_t> pending_input_epoch;
   std::vector<std::int64_t> attempts_ms;
@@ -82,6 +83,12 @@ struct LinuxUnlockState {
     const bool changed = configured != next_configured;
     configured = next_configured;
     return changed;
+  }
+
+  bool RecordAutoUnlockSucceeded() noexcept {
+    if (auto_unlock_succeeded) return false;
+    auto_unlock_succeeded = true;
+    return true;
   }
 
   void PruneAttempts(std::int64_t now_monotonic_ms) noexcept {
