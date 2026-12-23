@@ -49,7 +49,7 @@ function sha256File(filePath: string): string {
 function buildIsolatedPosixBin(root: string): string {
   const isoDir = join(root, 'posix-bin');
   mkdirSync(isoDir, { recursive: true });
-  const tools = ['bash', 'cat', 'chmod', 'mktemp', 'mkdir', 'mv', 'rm', 'rmdir', 'sleep', 'tar', 'xz', 'true', 'sha256sum'];
+  const tools = ['bash', 'cat', 'chmod', 'mktemp', 'mkdir', 'mv', 'python3', 'rm', 'rmdir', 'sleep', 'tar', 'xz', 'true', 'sha256sum'];
   const pathDirs = (process.env.PATH ?? '/usr/bin:/bin').split(delimiter).filter(Boolean);
   for (const tool of tools) {
     let linked = false;
@@ -646,5 +646,152 @@ fs.copyFileSync(${JSON.stringify(goodArchive.archivePath)}, outPath);
     expect(existsSync(join(zigDir, 'zig'))).toBe(true);
     expect(existsSync(join(zigDir, `zig-linux-x86_64-${ZIG_VERSION}`))).toBe(false);
     expect(readdirSync(zigDir)).toEqual(['zig']);
+  });
+
+  it('recovers immediately after SIGTERM/SIGKILL cancellation during publish and leaves no persistent lock artifacts', async () => {
+    const root = makeTempDir('imcodes-zig-flock-cancel-');
+    const posixDir = buildIsolatedPosixBin(root);
+    const mockBin = join(root, 'mock-bin');
+    const sharedCache = join(root, 'shared-cache');
+    const runnerTemp1 = join(root, 'runner-temp-1');
+    const runnerTemp2 = join(root, 'runner-temp-2');
+    const logFile = join(root, 'curl.log');
+    mkdirSync(sharedCache, { recursive: true });
+    mkdirSync(runnerTemp1, { recursive: true });
+    mkdirSync(runnerTemp2, { recursive: true });
+
+    const goodArchive = createFakeZigArchive(root, 'cancel-good', ZIG_VERSION);
+    installMockCurl({
+      binDir: mockBin,
+      logFile,
+      responses: {
+        [`https://cancel-src.example/${TARBALL_NAME}`]: {
+          type: 'file',
+          path: goodArchive.archivePath,
+        },
+      },
+    });
+
+    // 1. Hold an actual OS flock(LOCK_EX) on sharedCache, launch script with ZIG_LOCK_TIMEOUT=1 -> times out cleanly.
+    const readyFile = join(root, 'lock-ready');
+    const holder = spawn('python3', [
+      '-c',
+      `import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").write("locked")
+time.sleep(30)
+`,
+      sharedCache,
+      readyFile,
+    ]);
+    try {
+      const waitDeadline = Date.now() + 3000;
+      while (!existsSync(readyFile) && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(existsSync(readyFile)).toBe(true);
+
+      // Process 1 waits on flock while holder holds it; verify lock timeout leaves zero lock dirs/files.
+      const timeoutRes = runScript({
+        PATH: `${mockBin}:${posixDir}`,
+        RUNNER_TEMP: runnerTemp1,
+        ZIG_CACHE_DIR: sharedCache,
+        ZIG_SHA256: goodArchive.sha256,
+        ZIG_LOCK_TIMEOUT: '1',
+        ZIG_MIRROR_URLS: 'https://cancel-src.example',
+        ZIG_COMMUNITY_MIRRORS_URL: '',
+      });
+      expect(timeoutRes.status).not.toBe(0);
+      expect(timeoutRes.stderr).toContain('timed out waiting for Zig cache lock');
+      expect(readdirSync(sharedCache)).toEqual([]);
+
+      // Simulate hard cancellation (SIGKILL) of the lock holder itself -> kernel releases flock immediately.
+      holder.kill('SIGKILL');
+      await new Promise((resolveExit) => holder.once('close', resolveExit));
+    } finally {
+      try { holder.kill('SIGKILL'); } catch { /* already dead */ }
+    }
+
+    // Immediate retry with ZIG_LOCK_TIMEOUT=1 succeeds with zero manual cleanup and single-layer cache.
+    const retryRes = runScript({
+      PATH: `${mockBin}:${posixDir}`,
+      RUNNER_TEMP: runnerTemp2,
+      ZIG_CACHE_DIR: sharedCache,
+      ZIG_SHA256: goodArchive.sha256,
+      ZIG_LOCK_TIMEOUT: '1',
+      ZIG_MIRROR_URLS: 'https://cancel-src.example',
+      ZIG_COMMUNITY_MIRRORS_URL: '',
+    });
+    expect(retryRes.status, retryRes.stderr).toBe(0);
+    expect(readdirSync(sharedCache)).toEqual([`zig-linux-x86_64-${ZIG_VERSION}`]);
+    expect(existsSync(join(sharedCache, `zig-linux-x86_64-${ZIG_VERSION}`, 'zig'))).toBe(true);
+
+    // 2. SIGTERM sent right as Process A enters publish/flock leaves no lock artifact, and Process B succeeds immediately.
+    const sharedCache2 = join(root, 'shared-cache-2');
+    const runnerTemp3 = join(root, 'runner-temp-3');
+    const runnerTemp4 = join(root, 'runner-temp-4');
+    const lockEntered = join(root, 'lock-entered');
+    const shimBin = join(root, 'shim-bin');
+    mkdirSync(sharedCache2, { recursive: true });
+    mkdirSync(runnerTemp3, { recursive: true });
+    mkdirSync(runnerTemp4, { recursive: true });
+    mkdirSync(shimBin, { recursive: true });
+
+    // Wrap python3 only for Process A so it signals lock-entered right after invoking the lock helper and stalls before releasing.
+    const realPython = execFileSync('bash', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim();
+    const pyShimJs = join(shimBin, 'py-shim.cjs');
+    const pyShim = join(shimBin, 'python3');
+    writeFileSync(
+      pyShimJs,
+      `const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args[1] === 'publish') {
+  fs.writeFileSync(${JSON.stringify(lockEntered)}, 'entered');
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+}
+const res = spawnSync(${JSON.stringify(realPython)}, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);
+`,
+    );
+    writeFileSync(pyShim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(pyShimJs)} "$@"\n`);
+    chmodSync(pyShim, 0o755);
+
+    const killedProc = spawn('bash', [SCRIPT_PATH], {
+      env: {
+        PATH: `${shimBin}:${mockBin}:${posixDir}`,
+        RUNNER_TEMP: runnerTemp3,
+        ZIG_CACHE_DIR: sharedCache2,
+        ZIG_SHA256: goodArchive.sha256,
+        ZIG_LOCK_TIMEOUT: '1',
+        ZIG_MIRROR_URLS: 'https://cancel-src.example',
+        ZIG_COMMUNITY_MIRRORS_URL: '',
+      },
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const waitEntered = Date.now() + 5000;
+    while (!existsSync(lockEntered) && Date.now() < waitEntered) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(existsSync(lockEntered)).toBe(true);
+    process.kill(-killedProc.pid!, 'SIGTERM');
+    await new Promise((resolveExit) => killedProc.once('close', resolveExit));
+
+    // Zero lock artifacts exist in sharedCache2; immediate retry recovers cleanly.
+    expect(readdirSync(sharedCache2).some((name) => name.includes('lock'))).toBe(false);
+    const recoverRes = runScript({
+      PATH: `${mockBin}:${posixDir}`,
+      RUNNER_TEMP: runnerTemp4,
+      ZIG_CACHE_DIR: sharedCache2,
+      ZIG_SHA256: goodArchive.sha256,
+      ZIG_LOCK_TIMEOUT: '1',
+      ZIG_MIRROR_URLS: 'https://cancel-src.example',
+      ZIG_COMMUNITY_MIRRORS_URL: '',
+    });
+    expect(recoverRes.status, recoverRes.stderr).toBe(0);
+    expect(readdirSync(sharedCache2)).toEqual([`zig-linux-x86_64-${ZIG_VERSION}`]);
+    expect(existsSync(join(sharedCache2, `zig-linux-x86_64-${ZIG_VERSION}`, 'zig'))).toBe(true);
   });
 });

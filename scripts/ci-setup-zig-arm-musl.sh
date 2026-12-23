@@ -21,29 +21,7 @@ ZIG_COMMUNITY_MIRRORS_URL="${ZIG_COMMUNITY_MIRRORS_URL-https://ziglang.org/downl
 
 TMP_ARCHIVE=""
 STAGE_DIR=""
-LOCK_DIR=""
-LOCK_HELD=0
-acquire_lock() {
-  local max_attempts=$(( ZIG_LOCK_TIMEOUT * 10 ))
-  local attempt=0
-  while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
-    attempt=$(( attempt + 1 ))
-    if [ "${attempt}" -ge "${max_attempts}" ]; then
-      echo "Error: timed out waiting for Zig cache lock at ${LOCK_DIR}" >&2
-      return 1
-    fi
-    sleep 0.1
-  done
-  LOCK_HELD=1
-}
-release_lock() {
-  if [ "${LOCK_HELD}" -eq 1 ] && [ -n "${LOCK_DIR}" ]; then
-    rmdir "${LOCK_DIR}" 2>/dev/null || rm -rf "${LOCK_DIR}"
-    LOCK_HELD=0
-  fi
-}
 cleanup_tmp() {
-  release_lock
   if [ -n "${TMP_ARCHIVE}" ]; then
     rm -f "${TMP_ARCHIVE}"
   fi
@@ -58,14 +36,82 @@ is_valid_zig_dir() {
   [ -x "${dir}/zig" ] && [ "$("${dir}/zig" version 2>/dev/null || true)" = "${ZIG_VERSION}" ]
 }
 
-remove_cache_entry() {
-  local target="$1"
-  if [ -L "${target}" ]; then
-    # Remove only the symlink entry without following it.
-    rm -f "${target}"
-  elif [ -e "${target}" ]; then
-    rm -rf "${target}"
-  fi
+# Serialize cache validation, invalid/dangling/file removal, and atomic rename under an
+# OS kernel flock(2) on the ZIG_CACHE_DIR directory fd. No lock file or directory is ever
+# created inside ZIG_CACHE_DIR, and the kernel releases the lock immediately on any exit
+# including SIGTERM/SIGKILL.
+run_with_cache_lock() {
+  local mode="$1"
+  local cache_dir="$2"
+  local target_dir="$3"
+  local staged_dir="${4:-}"
+  python3 - "$mode" "$cache_dir" "$target_dir" "$staged_dir" "$ZIG_VERSION" "$ZIG_LOCK_TIMEOUT" <<'PY'
+import errno
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+mode, cache_dir, target_dir, staged_dir, zig_version, timeout_raw = sys.argv[1:7]
+timeout_s = max(0.0, float(timeout_raw))
+
+def is_valid(path: str) -> bool:
+    zig_bin = os.path.join(path, "zig")
+    if not (os.path.isfile(zig_bin) and os.access(zig_bin, os.X_OK)):
+        return False
+    try:
+        proc = subprocess.run([zig_bin, "version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and proc.stdout.strip() == zig_version
+
+def remove_entry(path: str) -> None:
+    if os.path.islink(path):
+        # Remove only the symlink entry without following it.
+        os.unlink(path)
+    elif os.path.lexists(path):
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+lock_fd = os.open(cache_dir, dir_flags)
+try:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise
+            if time.monotonic() >= deadline:
+                sys.stderr.write(f"Error: timed out waiting for Zig cache lock on {cache_dir}\n")
+                sys.exit(1)
+            time.sleep(0.05)
+
+    if is_valid(target_dir):
+        print("reused")
+        sys.exit(0)
+
+    if os.path.islink(target_dir) or os.path.lexists(target_dir):
+        sys.stderr.write(f"Removing invalid or mismatched Zig cache entry {target_dir}\n")
+        remove_entry(target_dir)
+
+    if mode == "publish":
+        os.rename(staged_dir, target_dir)
+        print("installed")
+    elif mode == "cleanup-or-reuse":
+        print("cleaned")
+    else:
+        sys.stderr.write(f"Error: unknown cache lock mode: {mode}\n")
+        sys.exit(2)
+finally:
+    os.close(lock_fd)
+PY
 }
 
 ZIG_BIN="$(command -v zig || true)"
@@ -73,7 +119,6 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
   mkdir -p "${ZIG_CACHE_DIR}"
   TARBALL_NAME="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
   ZIG_DIR="${ZIG_CACHE_DIR}/zig-linux-x86_64-${ZIG_VERSION}"
-  LOCK_DIR="${ZIG_CACHE_DIR}/.zig-lock-${ZIG_VERSION}"
 
   if is_valid_zig_dir "${ZIG_DIR}"; then
     echo "Reusing cached Zig ${ZIG_VERSION} from ${ZIG_DIR}"
@@ -198,17 +243,10 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
         continue
       fi
 
-      acquire_lock
-      if is_valid_zig_dir "${ZIG_DIR}"; then
-        release_lock
+      PUBLISH_OUT="$(run_with_cache_lock publish "${ZIG_CACHE_DIR}" "${ZIG_DIR}" "${STAGED_ZIG_DIR}")"
+      if [ "${PUBLISH_OUT}" = "reused" ]; then
         echo "Reusing concurrently installed Zig ${ZIG_VERSION} from ${ZIG_DIR}"
       else
-        if [ -L "${ZIG_DIR}" ] || [ -e "${ZIG_DIR}" ]; then
-          echo "Removing invalid or mismatched Zig cache entry ${ZIG_DIR}" >&2
-          remove_cache_entry "${ZIG_DIR}"
-        fi
-        mv "${STAGED_ZIG_DIR}" "${ZIG_DIR}"
-        release_lock
         echo "Installed Zig ${ZIG_VERSION} from ${url} into ${ZIG_DIR}"
       fi
       rm -rf "${STAGE_DIR}"
@@ -220,17 +258,10 @@ if [ -z "${ZIG_BIN}" ] || [ "$("${ZIG_BIN}" version 2>/dev/null || true)" != "${
     done
 
     if [ "${DOWNLOAD_SUCCEEDED}" -ne 1 ]; then
-      if acquire_lock; then
-        if is_valid_zig_dir "${ZIG_DIR}"; then
-          release_lock
-          DOWNLOAD_SUCCEEDED=1
-          echo "Reusing concurrently installed Zig ${ZIG_VERSION} from ${ZIG_DIR}"
-        else
-          if [ -L "${ZIG_DIR}" ] || [ -e "${ZIG_DIR}" ]; then
-            remove_cache_entry "${ZIG_DIR}"
-          fi
-          release_lock
-        fi
+      CLEANUP_OUT="$(run_with_cache_lock cleanup-or-reuse "${ZIG_CACHE_DIR}" "${ZIG_DIR}" || true)"
+      if [ "${CLEANUP_OUT}" = "reused" ]; then
+        DOWNLOAD_SUCCEEDED=1
+        echo "Reusing concurrently installed Zig ${ZIG_VERSION} from ${ZIG_DIR}"
       fi
     fi
 
