@@ -612,7 +612,6 @@ import {
   type TeamDiscussionGuidePref,
 } from './onboarding.js';
 import { NON_DEVELOPER_MODE_PREF_VALUES } from '@shared/non-developer-mode.js';
-import { SUPERVISION_USER_DEFAULT_PREF_KEY } from '@shared/supervision-config.js';
 // useSwipeBack now handled inside FloatingPanel for discussion/repo pages
 import { WsClient, type P2pWorkflowRequestScope } from './ws-client.js';
 import {
@@ -6739,6 +6738,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [guideReplayActive, setGuideReplayActive] = useState(false);
   const [guideTargetMode, setGuideTargetMode] = useState<OnboardingRole | null>(null);
   const [guidePromptSnoozed, setGuidePromptSnoozed] = useState(false);
+  const onboardingRoleOpGenRef = useRef(0);
   const sawLoadedEmptySessionsRef = useRef(false);
 
   // Per-panel heights (device-local, not synced)
@@ -17350,6 +17350,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowNewUserGuide(false);
     setGuideReplayActive(false);
     setGuideTargetMode(null);
+    onboardingRoleOpGenRef.current += 1;
     setShowDesktopFileBrowser(false);
     setPreviewFileRequest(null);
     setRemoteDesktopWorkspaceMinimized((prev) => (remoteDesktopWorkspaceRef.current.open && !prev ? true : prev));
@@ -19859,24 +19860,54 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     },
   ], []);
   const handleSelectOnboardingRole = useCallback((role: OnboardingRole) => {
-    setNonDeveloperMode(role === NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    void Promise.resolve(
+      setNonDeveloperMode(role === NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER),
+    ).catch(() => undefined);
     setGuideTargetMode(role);
     setShowNewUserGuidePrompt(false);
     setGuidePromptSnoozed(false);
     setShowNewUserGuide(true);
-    if (!authRef.current || isDocCollaborator) return;
+
+    const startAuth = authRef.current;
+    const startUserId = startAuth?.userId ?? null;
+    const startBaseUrl = startAuth?.baseUrl ?? null;
+    const startServerId = selectedServerIdRef.current ?? null;
+    const startSessionName = activeSessionRef.current ?? null;
+    const opGen = ++onboardingRoleOpGenRef.current;
+    if (!startUserId || !startServerId || !startSessionName || isDocCollaborator || selectedShareTargetRef.current) {
+      return;
+    }
+
+    const isBindingCurrent = () => (
+      onboardingRoleOpGenRef.current === opGen
+      && authRef.current?.userId === startUserId
+      && authRef.current?.baseUrl === startBaseUrl
+      && selectedServerIdRef.current === startServerId
+      && activeSessionRef.current === startSessionName
+      && !selectedShareTargetRef.current
+    );
+    const endpoint = `/api/server/${encodeURIComponent(startServerId)}/sessions/${encodeURIComponent(startSessionName)}/supervision/defaults`;
+
     void applyRoleRecommendedSupervisorDefaults(role, {
+      isCurrent: isBindingCurrent,
       read: async () => {
-        const res = await apiFetch<{ value: unknown }>(`/api/preferences/${SUPERVISION_USER_DEFAULT_PREF_KEY}`);
-        if (!res || typeof res !== 'object' || !('value' in res)) {
+        const res = await apiFetch<Record<string, unknown>>(endpoint, {
+          expectedUserId: startUserId,
+        });
+        if (!res || typeof res !== 'object' || Array.isArray(res) || !('effectiveScope' in res)) {
           return { ok: false as const };
         }
-        return { ok: true as const, value: res.value };
+        return { ok: true as const, value: res };
       },
-      save: async (next) => {
-        await apiFetch(`/api/preferences/${SUPERVISION_USER_DEFAULT_PREF_KEY}`, {
+      save: async (target, next) => {
+        await apiFetch(endpoint, {
           method: 'PUT',
-          body: JSON.stringify({ value: next }),
+          expectedUserId: startUserId,
+          body: JSON.stringify({
+            defaults: next,
+            scope: target.scope,
+            ...(target.deviceOverrideEnabled ? { deviceOverrideEnabled: true } : {}),
+          }),
         });
       },
     });
@@ -24789,7 +24820,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               >&#x1f6e1;</button>
             )}
             <button
-              data-onboarding="settings-page"
               onClick={openSettingsPage}
               title="Settings"
               style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '14px', padding: '2px 4px', color: 'var(--light-text-muted, #94a3b8)' }}
@@ -25915,6 +25945,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 </button>
                 <button
                   class="mobile-sidebar-hdr-btn"
+                  data-onboarding="settings-page"
                   onClick={() => { openSettingsPage(); closeSidebar(); }}
                   title="Settings"
                 >⚙</button>

@@ -69,7 +69,7 @@ describe('onboarding UI & i18n contracts', () => {
     expect(onLater).toHaveBeenCalledTimes(2);
   });
 
-  it('NewUserGuide skips missing/hidden selectors, updates on mode switch, and clamps to 390px mobile viewport', async () => {
+  it('NewUserGuide skips missing/hidden selectors, updates on mode switch, and clamps to 390px mobile and 1280px desktop viewports', async () => {
     const origWidth = window.innerWidth;
     const origHeight = window.innerHeight;
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
@@ -108,9 +108,39 @@ describe('onboarding UI & i18n contracts', () => {
         const card = screen.getByTestId('new-user-guide-dialog');
         const left = parseFloat(card.style.left);
         const width = parseFloat(card.style.width);
+        const top = parseFloat(card.style.top);
+        const hl = screen.getByTestId('onboarding-highlight');
         expect(left).toBeGreaterThanOrEqual(16);
         expect(left + width).toBeLessThanOrEqual(390 - 16 + 0.5);
-        expect(screen.getByTestId('onboarding-highlight')).toBeTruthy();
+        expect(top).toBeGreaterThanOrEqual(16);
+        expect(top).toBeLessThanOrEqual(844 - 16);
+        expect(parseFloat(hl.style.left) + parseFloat(hl.style.width)).toBeLessThanOrEqual(390);
+      });
+
+      // Verify desktop clamping too (1280x800, button near bottom-right corner).
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+      devBtn.getBoundingClientRect = () => ({
+        top: 740,
+        left: 1180,
+        width: 80,
+        height: 40,
+        bottom: 780,
+        right: 1260,
+        x: 1180,
+        y: 740,
+        toJSON: () => ({}),
+      });
+      fireEvent(window, new Event('resize'));
+      await waitFor(() => {
+        const card = screen.getByTestId('new-user-guide-dialog');
+        const left = parseFloat(card.style.left);
+        const width = parseFloat(card.style.width);
+        const top = parseFloat(card.style.top);
+        expect(left).toBeGreaterThanOrEqual(16);
+        expect(left + width).toBeLessThanOrEqual(1280 - 16 + 0.5);
+        expect(top).toBeGreaterThanOrEqual(16);
+        expect(top + 230).toBeLessThanOrEqual(800 - 16 + 0.5);
       });
 
       rerender(
@@ -134,6 +164,49 @@ describe('onboarding UI & i18n contracts', () => {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
       Object.defineProperty(window, 'innerHeight', { configurable: true, value: origHeight });
     }
+  });
+
+  it('NewUserGuide skips an active target removed from the DOM without resize or scroll and never flashes stale highlight', async () => {
+    const first = makeEl('first-btn', { top: 40, left: 40, width: 80, height: 36 });
+    const second = makeEl('second-btn', { top: 240, left: 160, width: 90, height: 36 });
+    document.body.append(first, second);
+    const onClose = vi.fn();
+    const onComplete = vi.fn();
+
+    render(
+      <NewUserGuide
+        open
+        mode={NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER}
+        steps={[
+          { selector: '[data-onboarding="first-btn"]', titleKey: 'step.first', bodyKeys: ['b1'] },
+          { selector: '[data-onboarding="second-btn"]', titleKey: 'step.second', bodyKeys: ['b2'] },
+        ]}
+        onClose={onClose}
+        onComplete={onComplete}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('step.first')).toBeTruthy();
+      expect(parseFloat(screen.getByTestId('onboarding-highlight').style.top)).toBeCloseTo(34, 0);
+    });
+
+    // Remove the active target without firing scroll or resize.
+    first.remove();
+
+    await waitFor(() => {
+      expect(screen.queryByText('step.first')).toBeNull();
+      expect(screen.getByText('step.second')).toBeTruthy();
+      expect(parseFloat(screen.getByTestId('onboarding-highlight').style.top)).toBeCloseTo(234, 0);
+    });
+
+    // Remove the last remaining target too -> closes cleanly instead of leaving an orphan box.
+    second.remove();
+    await waitFor(() => {
+      expect(screen.queryByTestId('new-user-guide-dialog')).toBeNull();
+      expect(screen.queryByTestId('onboarding-highlight')).toBeNull();
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('NewUserGuide gracefully closes without rendering an orphan card when zero targets are visible', async () => {

@@ -2561,16 +2561,19 @@ async function apiFetchInner<T = unknown>(
     throw new ApiError(res.status, body);
   }
 
-  assertCookieEpoch(cookieEpoch);
-  if (
-    (opts.expectedUserId === undefined && startExpectedUserId !== null)
-    || (typeof opts.expectedUserId === 'string' && _authIdentityEpoch !== startAuthEpoch)
-  ) {
-    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
-  }
+  const assertBindingStillCurrent = () => {
+    assertCookieEpoch(cookieEpoch);
+    if (
+      (opts.expectedUserId === undefined && startExpectedUserId !== null)
+      || (typeof opts.expectedUserId === 'string' && _authIdentityEpoch !== startAuthEpoch)
+    ) {
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+    }
+  };
+  assertBindingStillCurrent();
 
   const json = await readResponseJsonWithSignal<T>(res, opts.signal, deadlineAt, timeoutAbort);
-  assertCookieEpoch(cookieEpoch);
+  assertBindingStillCurrent();
   return json;
 }
 

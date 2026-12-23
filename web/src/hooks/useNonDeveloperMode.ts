@@ -39,8 +39,10 @@ export function useNonDeveloperMode() {
   // unit tests that mock `usePref()` unconditionally with `{ value: true }` (without running `parse`)
   // keep running in Developer Mode instead of inadvertently enabling Non-Developer Mode.
   const enabled = pref.value === NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER;
-  const setEnabled = useCallback((next: boolean) => {
-    void pref.save(next ? NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER : NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
+  const setEnabled = useCallback((next: boolean): Promise<void> => {
+    return Promise.resolve(
+      pref.save(next ? NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER : NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER),
+    );
   }, [pref]);
   const toggle = useCallback(() => {
     void pref.save(

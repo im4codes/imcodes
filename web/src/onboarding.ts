@@ -3,10 +3,12 @@ import {
   type NonDeveloperModePrefValue,
 } from '@shared/non-developer-mode.js';
 import {
+  SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_MODE,
   normalizeSupervisorDefaultConfig,
   parseSupervisorDefaultConfig,
   type SupervisorDefaultConfig,
+  type SupervisorDefaultsEffectiveScope,
 } from '@shared/supervision-config.js';
 
 export type OnboardingRole = NonDeveloperModePrefValue;
@@ -130,26 +132,78 @@ export function filterGuideStepsForMode<T extends { selector?: string; modes?: r
   });
 }
 
+export interface ScopedOnboardingDefaultsState {
+  accountDefaults?: unknown;
+  deviceDefaults?: unknown;
+  deviceOverrideEnabled?: unknown;
+  effectiveScope?: unknown;
+  canEditAccountDefaults?: unknown;
+}
+
+export interface ScopedOnboardingDefaultsTarget {
+  scope: typeof SUPERVISION_DEFAULTS_SCOPE.ACCOUNT | typeof SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+  deviceOverrideEnabled?: true;
+  current: SupervisorDefaultConfig;
+}
+
 /**
- * Compute updated account supervisor defaults for an onboarding role choice
- * while preserving every already-configured field (execution pool entries,
- * models, backend, presets, backups, custom instructions, concurrency cap).
+ * Resolve the single writable effective supervisor-defaults scope from a
+ * scoped `/supervision/defaults` response. Returns `null` when unconfigured,
+ * unloaded, read-only, or malformed so onboarding never creates empty shell
+ * defaults or mutates a shadowed account preset.
+ */
+export function resolveScopedOnboardingDefaultsTarget(
+  rawState: unknown,
+): ScopedOnboardingDefaultsTarget | null {
+  if (!rawState || typeof rawState !== 'object' || Array.isArray(rawState)) {
+    return null;
+  }
+  const state = rawState as ScopedOnboardingDefaultsState;
+  const effectiveScope = state.effectiveScope as SupervisorDefaultsEffectiveScope | undefined;
+  const deviceOverrideEnabled = state.deviceOverrideEnabled === true;
+
+  if (deviceOverrideEnabled) {
+    const parsedDevice = parseSupervisorDefaultConfig(state.deviceDefaults);
+    if (!parsedDevice) return null;
+    return {
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      deviceOverrideEnabled: true,
+      current: parsedDevice,
+    };
+  }
+
+  if (effectiveScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
+    if (state.canEditAccountDefaults !== true) return null;
+    const parsedAccount = parseSupervisorDefaultConfig(state.accountDefaults);
+    if (!parsedAccount) return null;
+    return {
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      current: parsedAccount,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Compute updated supervisor defaults for an onboarding role choice while
+ * preserving every already-configured field (execution pool entries, models,
+ * backend, presets, backups, custom instructions, concurrency cap).
  *
  * Returns `changed: false` when the recommended setting is already applied.
  */
 export function buildRoleRecommendedSupervisorDefaults(
-  current: SupervisorDefaultConfig | null,
+  current: SupervisorDefaultConfig,
   role: OnboardingRole,
 ): { next: SupervisorDefaultConfig; changed: boolean } {
   const isDeveloper = role === NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER;
   const desiredMode = isDeveloper ? SUPERVISION_MODE.SUPERVISED_AUDIT : SUPERVISION_MODE.OFF;
-  const currentMode = current?.mode ?? SUPERVISION_MODE.OFF;
-  const desiredPairEngine = isDeveloper ? 'pairs' : (current?.pairEngine ?? 'pairs');
-  const changed = current === null
-    || currentMode !== desiredMode
+  const currentMode = current.mode ?? SUPERVISION_MODE.OFF;
+  const desiredPairEngine = isDeveloper ? 'pairs' : (current.pairEngine ?? 'pairs');
+  const changed = currentMode !== desiredMode
     || (isDeveloper && current.pairEngine !== 'pairs');
   const next = normalizeSupervisorDefaultConfig({
-    ...(current ?? {}),
+    ...current,
     pairEngine: desiredPairEngine,
     mode: desiredMode,
   });
@@ -158,45 +212,35 @@ export function buildRoleRecommendedSupervisorDefaults(
 
 /**
  * Safely read and apply the role-recommended `auditByDefault` setting to the
- * account supervisor defaults preference without overwriting existing pool
- * entries or throwing when offline/unavailable/read-only.
+ * active writable supervisor-defaults scope without overwriting existing pool
+ * entries, leaking across account/server/session switches, or throwing when
+ * offline/unavailable/read-only.
  */
 export async function applyRoleRecommendedSupervisorDefaults(
   role: OnboardingRole,
   deps: {
+    isCurrent?: () => boolean;
     read: () => Promise<{ ok: true; value: unknown } | { ok: false }>;
-    save: (next: SupervisorDefaultConfig) => Promise<void>;
+    save: (target: ScopedOnboardingDefaultsTarget, next: SupervisorDefaultConfig) => Promise<void>;
   },
-): Promise<'updated' | 'unchanged' | 'skipped'> {
+): Promise<'updated' | 'unchanged' | 'skipped' | 'stale'> {
+  const isCurrent = deps.isCurrent ?? (() => true);
+  if (!isCurrent()) return 'stale';
   let readResult: { ok: true; value: unknown } | { ok: false };
   try {
     readResult = await deps.read();
   } catch {
     return 'skipped';
   }
+  if (!isCurrent()) return 'stale';
   if (!readResult.ok) return 'skipped';
-  let candidate: unknown = readResult.value;
-  if (typeof candidate === 'string') {
-    const trimmed = candidate.trim();
-    if (!trimmed) {
-      candidate = null;
-    } else {
-      try {
-        candidate = JSON.parse(trimmed);
-      } catch {
-        return 'skipped';
-      }
-    }
-  }
-  let parsed: SupervisorDefaultConfig | null = null;
-  if (candidate !== null && candidate !== undefined) {
-    parsed = parseSupervisorDefaultConfig(candidate);
-    if (!parsed) return 'skipped';
-  }
-  const { next, changed } = buildRoleRecommendedSupervisorDefaults(parsed, role);
+  const target = resolveScopedOnboardingDefaultsTarget(readResult.value);
+  if (!target) return 'skipped';
+  const { next, changed } = buildRoleRecommendedSupervisorDefaults(target.current, role);
   if (!changed) return 'unchanged';
+  if (!isCurrent()) return 'stale';
   try {
-    await deps.save(next);
+    await deps.save(target, next);
     return 'updated';
   } catch {
     return 'skipped';

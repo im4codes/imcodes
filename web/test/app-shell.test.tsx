@@ -576,6 +576,7 @@ vi.mock('../src/hooks/useUnreadCounts.js', () => ({
 const nonDevMockState = vi.hoisted(() => ({
   value: 'developer',
   listeners: new Set<(val: string) => void>(),
+  onSave: null as null | ((next: string) => Promise<void> | void),
   set(next: string) {
     this.value = next;
     for (const l of this.listeners) l(next);
@@ -599,7 +600,10 @@ vi.mock('../src/hooks/usePref.js', async () => {
         return {
           loaded: true,
           value: nonDevVal,
-          save: async (next: string) => { nonDevMockState.set(next); },
+          save: async (next: string) => {
+            nonDevMockState.set(next);
+            if (nonDevMockState.onSave) await nonDevMockState.onSave(next);
+          },
         };
       }
       return { loaded: true, value: '/bin/bash' };
@@ -788,9 +792,14 @@ vi.mock('../src/pages/RepoPage.js', () => ({
   ),
 }));
 vi.mock('../src/pages/SettingsPage.js', () => ({
-  SettingsPage: ({ onBack, onOpenSidebar, onDisplayNameChanged, onUserAuthUpdated, onChangeShortcutOverrides }: any) => (
+  SettingsPage: ({ onBack, onReplayNewUserGuide, onOpenSidebar, onDisplayNameChanged, onUserAuthUpdated, onChangeShortcutOverrides }: any) => (
     <div>
       settings-page
+      {onReplayNewUserGuide && (
+        <button type="button" data-testid="settings-replay-guide-btn" onClick={onReplayNewUserGuide}>
+          settings-replay-guide
+        </button>
+      )}
       {onOpenSidebar && (
         <button type="button" data-testid="settings-sidebar-toggle" onClick={onOpenSidebar}>
           settings-sidebar
@@ -1903,8 +1912,8 @@ vi.mock('../src/components/ContextDiagnosticsPanel.js', () => ({
   ),
 }));
 vi.mock('../src/components/NewUserGuide.js', () => ({
-  NewUserGuide: ({ onClose, onComplete, open }: any) => (
-    <div>
+  NewUserGuide: ({ onClose, onComplete, open, mode }: any) => (
+    <div data-testid="mock-new-user-guide" data-open={String(Boolean(open))} data-mode={mode ?? ''}>
       new-user-guide:{String(open)}
       <button onClick={onClose}>guide-close</button>
       <button onClick={onComplete}>guide-complete</button>
@@ -31783,4 +31792,206 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       view.unmount();
     }
   }, 35_000);
+
+  it('replays role onboarding from Settings and applies scoped supervisor defaults safely (device override, account scope, read-only, mode save rejection, and stale switch)', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    const now = Date.now();
+    const srv1Sessions = [
+      { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+    ];
+    const srv2Sessions = [
+      { name: 'deck_gamma_brain', project_name: 'gamma', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+    ];
+    const devicePool = {
+      state: 'configured',
+      primaryDevelopmentPool: {
+        configs: [{
+          capabilityId: 'supervision-exec-v1:transport:codex-sdk:openai:gpt-5',
+          agentType: 'codex-sdk',
+          providerFamily: 'openai',
+          runtimeType: 'transport',
+          model: 'gpt-5',
+          role: 'executor',
+        }],
+        controls: { maxConcurrency: 2, maxSpawned: 4, leaseMs: 60_000, changeBudget: 2, auditHeadroomPerProviderFamily: 1 },
+      },
+      economyTaskPool: {
+        configs: [],
+        controls: { maxConcurrency: 1, maxSpawned: 2, leaseMs: 60_000, changeBudget: 1, auditHeadroomPerProviderFamily: 0 },
+      },
+    };
+    const accountDefaults = {
+      backend: 'codex-sdk',
+      model: 'gpt-5',
+      timeoutMs: 30_000,
+      promptVersion: 'supervision_decision_v1',
+      maxAutoContinueStreak: 2,
+      maxAutoContinueTotal: 0,
+      pairEngine: 'pairs',
+      mode: 'supervised_audit',
+      executionPools: devicePool,
+    };
+    const deviceDefaults = {
+      ...accountDefaults,
+      mode: undefined,
+    };
+
+    const getCalls: string[] = [];
+    const putCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    let currentDefaultsResponse: Record<string, unknown> = {
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+    };
+    let delayedResolve: ((value: Record<string, unknown>) => void) | null = null;
+    let delayNextGet = false;
+
+    apiFetchMock.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1', userId: 'user-1', username: 'alice', displayName: 'Alice', hasPassword: true };
+      if (path === '/api/server') {
+        const base = serverList().servers[0];
+        return {
+          servers: [
+            { ...base, id: 'srv-1', name: 'Alpha Server', status: 'online', lastHeartbeatAt: now },
+            { ...base, id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: now },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') return { sessions: srv1Sessions };
+      if (path === '/api/server/srv-2/sessions') return { sessions: srv2Sessions };
+      if (path === '/api/server/srv-1/sessions/deck_alpha_brain/supervision/defaults') {
+        if (init?.method === 'PUT') {
+          putCalls.push({ path, body: JSON.parse(init.body ?? '{}') as Record<string, unknown> });
+          return { ok: true };
+        }
+        getCalls.push(path);
+        if (delayNextGet) {
+          delayNextGet = false;
+          return await new Promise((resolve) => { delayedResolve = resolve; });
+        }
+        return currentDefaultsResponse;
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    nonDevMockState.set('developer');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await screen.findByTestId('pane-composer-deck_alpha_brain');
+
+      // 1. Device override active + Coding role -> updates device scope only, preserves pools.
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByTestId('settings-replay-guide-btn'));
+      expect(await screen.findByTestId('onboarding-role-prompt')).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId('onboarding-role-developer'));
+      await waitFor(() => {
+        const guide = screen.getByTestId('mock-new-user-guide');
+        expect(guide.getAttribute('data-open')).toBe('true');
+        expect(guide.getAttribute('data-mode')).toBe('developer');
+      });
+      await waitFor(() => expect(putCalls).toHaveLength(1));
+      expect(putCalls[0]!.path).toBe('/api/server/srv-1/sessions/deck_alpha_brain/supervision/defaults');
+      expect(putCalls[0]!.body).toMatchObject({
+        scope: 'device',
+        deviceOverrideEnabled: true,
+        defaults: {
+          mode: 'supervised_audit',
+          pairEngine: 'pairs',
+          executionPools: {
+            state: 'configured',
+            primaryDevelopmentPool: { configs: devicePool.primaryDevelopmentPool.configs },
+          },
+        },
+      });
+      fireEvent.click(screen.getByText('guide-close'));
+
+      // 2. Account scope writable + Daily Office + rejected non_developer_mode save ->
+      //    still switches local mode & opens guide, zero unhandled rejections, account PUT omits deviceOverrideEnabled.
+      putCalls.length = 0;
+      currentDefaultsResponse = {
+        defaults: accountDefaults,
+        accountDefaults,
+        deviceDefaults: null,
+        deviceOverrideEnabled: false,
+        effectiveScope: 'account',
+        canEditAccountDefaults: true,
+      };
+      nonDevMockState.onSave = async () => { throw new Error('offline_pref_save'); };
+
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByTestId('settings-replay-guide-btn'));
+      fireEvent.click(await screen.findByTestId('onboarding-role-non-developer'));
+
+      await waitFor(() => {
+        const guide = screen.getByTestId('mock-new-user-guide');
+        expect(guide.getAttribute('data-open')).toBe('true');
+        expect(guide.getAttribute('data-mode')).toBe('non_developer');
+      });
+      await waitFor(() => expect(putCalls).toHaveLength(1));
+      expect(putCalls[0]!.body.scope).toBe('account');
+      expect(putCalls[0]!.body.deviceOverrideEnabled).toBeUndefined();
+      expect((putCalls[0]!.body.defaults as Record<string, unknown>).mode).toBeUndefined();
+      expect(unhandled).toHaveLength(0);
+      nonDevMockState.onSave = null;
+      fireEvent.click(screen.getByText('guide-close'));
+
+      // 3. Read-only account scope -> skips PUT cleanly.
+      putCalls.length = 0;
+      currentDefaultsResponse = {
+        defaults: accountDefaults,
+        accountDefaults,
+        deviceDefaults: null,
+        deviceOverrideEnabled: false,
+        effectiveScope: 'account',
+        canEditAccountDefaults: false,
+      };
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByTestId('settings-replay-guide-btn'));
+      fireEvent.click(await screen.findByTestId('onboarding-role-developer'));
+      await new Promise((r) => setTimeout(r, 80));
+      expect(putCalls).toHaveLength(0);
+      fireEvent.click(screen.getByText('guide-close'));
+
+      // 4. Slow GET resolves after switching server -> stale, skips PUT cleanly.
+      currentDefaultsResponse = {
+        defaults: deviceDefaults,
+        accountDefaults,
+        deviceDefaults,
+        deviceOverrideEnabled: true,
+        effectiveScope: 'device',
+        canEditAccountDefaults: true,
+      };
+      delayNextGet = true;
+      delayedResolve = null;
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByTestId('settings-replay-guide-btn'));
+      fireEvent.click(await screen.findByTestId('onboarding-role-developer'));
+      await waitFor(() => expect(delayedResolve).toBeTypeOf('function'));
+      // Switch server via the server rail while the delayed GET is still in flight.
+      fireEvent.click(screen.getByTestId('server-icon-srv-2'));
+      await screen.findByTestId('pane-composer-deck_gamma_brain');
+      await act(async () => {
+        delayedResolve!(currentDefaultsResponse);
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(putCalls).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      nonDevMockState.onSave = null;
+      nonDevMockState.set('developer');
+      view.unmount();
+    }
+  }, 20_000);
 });

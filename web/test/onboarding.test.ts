@@ -6,6 +6,7 @@ import {
   buildRoleRecommendedSupervisorDefaults,
   filterGuideStepsForMode,
   findVisibleOnboardingElement,
+  resolveScopedOnboardingDefaultsTarget,
   shouldMarkNewUserGuidePending,
   shouldShowNewUserGuidePrompt,
   shouldShowTeamDiscussionGuide,
@@ -13,7 +14,8 @@ import {
   type NewUserGuideStepDef,
 } from '../src/onboarding.js';
 import { NON_DEVELOPER_MODE_PREF_VALUES } from '@shared/non-developer-mode.js';
-import { SUPERVISION_MODE, normalizeSupervisorDefaultConfig } from '@shared/supervision-config.js';
+import { SUPERVISION_DEFAULTS_SCOPE, SUPERVISION_MODE, normalizeSupervisorDefaultConfig } from '@shared/supervision-config.js';
+import { buildSupervisionExecutionCapabilityId } from '@shared/supervision-execution-pool.js';
 
 describe('new user onboarding gating', () => {
   it('marks guide pending only after first main session appears following an empty loaded state', () => {
@@ -158,8 +160,15 @@ describe('new user onboarding gating', () => {
         state: 'configured',
         primaryDevelopmentPool: {
           configs: [{
-            id: 'exec-1',
-            backend: 'codex-sdk',
+            capabilityId: buildSupervisionExecutionCapabilityId({
+              agentType: 'codex-sdk',
+              providerFamily: 'openai',
+              runtimeType: 'transport',
+              model: 'gpt-5',
+            }),
+            agentType: 'codex-sdk',
+            providerFamily: 'openai',
+            runtimeType: 'transport',
             model: 'gpt-5',
             role: 'executor',
           }],
@@ -173,8 +182,15 @@ describe('new user onboarding gating', () => {
         },
         economyTaskPool: {
           configs: [{
-            id: 'econ-1',
-            backend: 'agy-sdk',
+            capabilityId: buildSupervisionExecutionCapabilityId({
+              agentType: 'agy-sdk',
+              providerFamily: 'google',
+              runtimeType: 'transport',
+              model: 'gemini-2.5-flash',
+            }),
+            agentType: 'agy-sdk',
+            providerFamily: 'google',
+            runtimeType: 'transport',
             model: 'gemini-2.5-flash',
             role: 'executor',
           }],
@@ -188,6 +204,8 @@ describe('new user onboarding gating', () => {
         },
       },
     });
+    expect(configured.executionPools.primaryDevelopmentPool.configs).toHaveLength(1);
+    expect(configured.executionPools.economyTaskPool.configs).toHaveLength(1);
 
     const devRes = buildRoleRecommendedSupervisorDefaults(configured, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
     expect(devRes.changed).toBe(true);
@@ -210,8 +228,77 @@ describe('new user onboarding gating', () => {
     expect(unchangedOffice.changed).toBe(false);
   });
 
-  it('skips saving supervisor defaults when read fails, returns ok:false, or has corrupted payload', async () => {
+  it('resolves only the active writable supervisor-defaults scope', () => {
+    const account = normalizeSupervisorDefaultConfig({
+      backend: 'codex-sdk',
+      model: 'gpt-5',
+    });
+    const device = normalizeSupervisorDefaultConfig({
+      backend: 'claude-code-sdk',
+      model: 'claude-sonnet-4-6',
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+    });
+
+    // Active device override always wins over shadowed account defaults.
+    expect(resolveScopedOnboardingDefaultsTarget({
+      defaults: device,
+      accountDefaults: account,
+      deviceDefaults: device,
+      deviceOverrideEnabled: true,
+      effectiveScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      canEditAccountDefaults: true,
+    })).toEqual({
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      deviceOverrideEnabled: true,
+      current: device,
+    });
+
+    // Account scope requires explicit write permission.
+    expect(resolveScopedOnboardingDefaultsTarget({
+      defaults: account,
+      accountDefaults: account,
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      canEditAccountDefaults: true,
+    })).toEqual({
+      scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      current: account,
+    });
+    expect(resolveScopedOnboardingDefaultsTarget({
+      defaults: account,
+      accountDefaults: account,
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      canEditAccountDefaults: false,
+    })).toBeNull();
+
+    // Unconfigured / none / malformed payloads must skip cleanly.
+    expect(resolveScopedOnboardingDefaultsTarget({
+      defaults: null,
+      accountDefaults: null,
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: SUPERVISION_DEFAULTS_SCOPE.NONE,
+      canEditAccountDefaults: true,
+    })).toBeNull();
+    expect(resolveScopedOnboardingDefaultsTarget({
+      deviceOverrideEnabled: true,
+      deviceDefaults: null,
+      effectiveScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+    })).toBeNull();
+    expect(resolveScopedOnboardingDefaultsTarget(null)).toBeNull();
+  });
+
+  it('skips saving supervisor defaults on error, read-only, unconfigured, or stale binding', async () => {
     const save = vi.fn(async () => {});
+    const configured = normalizeSupervisorDefaultConfig({
+      backend: 'codex-sdk',
+      model: 'gpt-5',
+      mode: SUPERVISION_MODE.OFF,
+    });
+
     expect(await applyRoleRecommendedSupervisorDefaults(NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER, {
       read: async () => { throw new Error('offline'); },
       save,
@@ -221,17 +308,73 @@ describe('new user onboarding gating', () => {
       save,
     })).toBe('skipped');
     expect(await applyRoleRecommendedSupervisorDefaults(NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER, {
-      read: async () => ({ ok: true, value: '{not-json' }),
+      read: async () => ({
+        ok: true,
+        value: {
+          effectiveScope: SUPERVISION_DEFAULTS_SCOPE.NONE,
+          accountDefaults: null,
+          deviceDefaults: null,
+          deviceOverrideEnabled: false,
+          canEditAccountDefaults: true,
+        },
+      }),
       save,
     })).toBe('skipped');
+    expect(await applyRoleRecommendedSupervisorDefaults(NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER, {
+      read: async () => ({
+        ok: true,
+        value: {
+          effectiveScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+          accountDefaults: configured,
+          deviceDefaults: null,
+          deviceOverrideEnabled: false,
+          canEditAccountDefaults: false,
+        },
+      }),
+      save,
+    })).toBe('skipped');
+
+    // Account/session/generation changed while GET was in flight -> stale, never save.
+    let current = true;
+    expect(await applyRoleRecommendedSupervisorDefaults(NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER, {
+      isCurrent: () => current,
+      read: async () => {
+        current = false;
+        return {
+          ok: true,
+          value: {
+            effectiveScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+            accountDefaults: configured,
+            deviceDefaults: null,
+            deviceOverrideEnabled: false,
+            canEditAccountDefaults: true,
+          },
+        };
+      },
+      save,
+    })).toBe('stale');
     expect(save).not.toHaveBeenCalled();
 
+    // Writable device override updates device scope only.
     expect(await applyRoleRecommendedSupervisorDefaults(NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER, {
-      read: async () => ({ ok: true, value: null }),
+      read: async () => ({
+        ok: true,
+        value: {
+          effectiveScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+          accountDefaults: null,
+          deviceDefaults: configured,
+          deviceOverrideEnabled: true,
+          canEditAccountDefaults: false,
+        },
+      }),
       save,
     })).toBe('updated');
     expect(save).toHaveBeenCalledTimes(1);
     expect(save.mock.calls[0]![0]).toMatchObject({
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      deviceOverrideEnabled: true,
+    });
+    expect(save.mock.calls[0]![1]).toMatchObject({
       pairEngine: 'pairs',
       mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
     });
