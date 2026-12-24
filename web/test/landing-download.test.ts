@@ -112,6 +112,7 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     for (const card of pillars) {
       expect(card.querySelector('.pain-line')).toBeTruthy();
     }
+    expect(pillars[0].textContent).toContain('Aggregated Workbench');
     expect(pillars[0].textContent).toContain('Split View');
     expect(pillars[1].textContent).toContain('windows, projects, servers, and model providers');
     expect(pillars[1].textContent).toContain('Cross-machine chat history');

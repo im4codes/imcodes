@@ -1205,7 +1205,7 @@ footer {
       <div class="pain-line" data-i18n="p1_pain"><strong>Pain:</strong> Running 5–10 projects across servers scatters dozens of terminal tabs and AI chats — you constantly lose track of what is blocked, finished, or still waiting on you.</div>
       <p class="pillar-desc" data-i18n="p1_desc">IM.codes replaces window chaos with a single Discord-style multi-server IM workspace built for parallel AI execution.</p>
       <ul class="pillar-points">
-        <li data-i18n="p1_1">Multi-server icon sidebar, session tree, unread badges, and idle flash show every live project and agent at a glance.</li>
+        <li data-i18n="p1_1"><strong>Cross-server Aggregated Workbench:</strong> pull your active projects and task windows from any number of servers into one unified view for instant switching and task dispatch, backed by a multi-server sidebar, unread badges, and idle flash.</li>
         <li data-i18n="p1_2">Spawn threaded sub-sessions on the fly and use native Split View to steer Executor &amp; Auditor live side by side.</li>
         <li data-i18n="p1_3">Pin Files, Git Diffs, Repo Issues/PRs/CI, or any window to the sidebar — synced across desktop, web, tablet, and phone.</li>
       </ul>
@@ -1834,7 +1834,7 @@ const I18N = {
     "p1_badge": "统一 AI Agent IM 工作台",
     "p1_pain": "<strong>痛点：</strong>多机并行 5–10 个项目时，几十个终端标签和聊天窗散落各处，根本分不清谁卡住了、谁做完了、谁在等你。",
     "p1_desc": "IM.codes 用类 Discord 的多服务器 IM 工作台取代混乱窗口，让多项目并行一目了然。",
-    "p1_1": "多服务器图标侧栏、会话树、未读角标与空闲闪烁，所有项目与智能体状态一眼掌控。",
+    "p1_1": "<strong>跨服务器聚合工作台</strong>：不管连着多少台服务器，把所有常用项目与任务窗口直接聚合到同一视图秒切派活，配合多服侧栏、未读角标与空闲闪烁一眼掌控全局。",
     "p1_2": "随时拉起子会话，原生<strong>并列查看</strong>左右实时指挥执行者与审计者。",
     "p1_3": "文件树、Git Diff、仓库 Issue/PR/CI 或任意窗口可钉选到侧栏，桌面/网页/平板/手机实时同步。",
     "p2_title": "记忆割裂、压缩失忆、跨机交接痛苦",
@@ -2004,7 +2004,7 @@ const I18N = {
     "p1_badge": "統一 AI Agent IM 工作台",
     "p1_pain": "<strong>痛點：</strong>多機並行 5–10 個專案時，幾十個終端分頁與聊天窗散落各處，分不清誰卡住了、誰完成了、誰在等你。",
     "p1_desc": "IM.codes 用類 Discord 的多伺服器 IM 工作台取代混亂視窗，讓多專案並行一目了然。",
-    "p1_1": "多伺服器圖示側欄、會話樹、未讀角標與閒置閃爍，所有專案與代理狀態一眼掌控。",
+    "p1_1": "<strong>跨伺服器聚合工作台</strong>：不管連著多少台伺服器，把所有常用專案與任務視窗直接聚合到同一檢視秒切派活，搭配多服側欄、未讀角標與閒置閃爍一眼掌控全局。",
     "p1_2": "隨時開啟子會話，原生<strong>並列檢視</strong>左右即時指揮執行者與稽核者。",
     "p1_3": "檔案樹、Git Diff、儲存庫 Issue/PR/CI 或任意視窗皆可釘選到側欄，桌面/網頁/平板/手機即時同步。",
     "p2_title": "記憶割裂、壓縮失憶、跨機交接痛苦",
@@ -2174,7 +2174,7 @@ const I18N = {
     "p1_badge": "統合 AI Agent IM ワークベンチ",
     "p1_pain": "<strong>課題：</strong>複数サーバーで 5〜10 プロジェクトを同時に回すと端末タブとチャット窓が増殖し、何が詰まり何が終わったか見失います。",
     "p1_desc": "Discord 風のマルチサーバー IM 画面で、すべての並列プロジェクトを一望できます。",
-    "p1_1": "サーバー切替サイドバー、セッションツリー、未読バッジ、アイドル点滅で状態を即座に把握。",
+    "p1_1": "<strong>サーバー横断アグリゲートワークベンチ</strong>：接続台数に関係なくよく使うプロジェクトとタスク窓口を 1 画面に集約して即切替・即指示。サイドバー・未読バッジ・アイドル点滅も完備。",
     "p1_2": "サブセッションを即起動し、ネイティブ分割ビューで Executor と Auditor を左右に並べてリアルタイム操縦。",
     "p1_3": "ファイル・Git Diff・Issue/PR/CI・任意パネルをサイドバーにピン留めし、全端末で同期。",
     "p2_title": "記憶の分断、圧縮による忘却、マシン引継ぎの手間",
@@ -2344,7 +2344,7 @@ const I18N = {
     "p1_badge": "통합 AI Agent IM 워크벤치",
     "p1_pain": "<strong>문제:</strong> 여러 서버에서 5–10개 프로젝트를 동시에 돌리면 수십 개의 터미널 탭과 AI 채팅이 흩어져 무엇이 막혔고 끝났는지 놓치게 됩니다.",
     "p1_desc": "Discord 스타일 멀티 서버 IM 워크스페이스로 모든 병렬 작업을 한눈에 관리합니다.",
-    "p1_1": "멀티 서버 아이콘 사이드바, 세션 트리, 읽지 않은 배지, 유휴 깜박임으로 모든 에이전트 상태를 즉시 파악.",
+    "p1_1": "<strong>크로스 서버 통합 워크벤치</strong>: 연결된 서버 수와 무관하게 자주 쓰는 프로젝트와 작업 창을 한 화면에 모아 즉시 전환·작업 지시하며 사이드바·미읽음 배지·유휴 알림을 제공합니다.",
     "p1_2": "하위 세션을 즉시 생성하고 기본 분할 뷰에서 Executor와 Auditor를 나란히 실시간 조종.",
     "p1_3": "파일, Git Diff, Issue/PR/CI 및 원하는 창을 사이드바에 고정해 모든 기기에서 동기화.",
     "p2_title": "분절된 메모리, 압축 망각, 번거로운 머신 인수인계",
@@ -2514,7 +2514,7 @@ const I18N = {
     "p1_badge": "Workbench IM Unificado",
     "p1_pain": "<strong>Problema:</strong> Ejecutar 5–10 proyectos entre servidores dispersa decenas de pestañas y chats — pierdes de vista qué está bloqueado, terminado o esperándote.",
     "p1_desc": "IM.codes sustituye el caos por un espacio IM multiservidor estilo Discord diseñado para ejecución paralela.",
-    "p1_1": "Barra lateral de servidores, árbol de sesiones, contadores de no leídos y aviso de inactividad en tiempo real.",
+    "p1_1": "<strong>Espacio de trabajo agregado multiservidor</strong>: reúne tus proyectos y ventanas de tareas frecuentes desde cualquier número de servidores en una sola vista para cambiar y asignar tareas al instante, junto con barra lateral, contadores y avisos.",
     "p1_2": "Crea subsesiones al instante y usa Vista Dividida nativa para dirigir Executor y Auditor lado a lado.",
     "p1_3": "Fija Archivos, Git Diffs, Issues/PRs/CI o cualquier ventana en la barra lateral, sincronizada en todos tus dispositivos.",
     "p2_title": "Memoria aislada, amnesia al compactar y traspasos dolorosos",
@@ -2684,7 +2684,7 @@ const I18N = {
     "p1_badge": "Единый AI Agent IM",
     "p1_pain": "<strong>Боль:</strong> При ведении 5–10 проектов на серверах десятки вкладок терминала и чатов распадаются — вы теряете из виду, что заблокировано, готово или ждёт вас.",
     "p1_desc": "IM.codes заменяет хаос единым многосерверным IM-воркбенчем в стиле Discord для параллельной работы.",
-    "p1_1": "Иконочный сайдбар серверов, дерево сессий, счётчики непрочитанных и подсветка простоя показывают статус всех проектов.",
+    "p1_1": "<strong>Единое агрегированное рабочее пространство</strong>: соберите активные проекты и окна задач со всех серверов в одном окне для мгновенного переключения и постановки задач, дополненном сайдбаром, счётчиками и уведомлениями.",
     "p1_2": "Мгновенно запускайте подсессии и используйте нативный Split View для управления Executor и Auditor бок о бок.",
     "p1_3": "Закрепляйте файлы, Git Diff, Issues/PRs/CI и любые окна в сайдбаре с синхронизацией на всех устройствах.",
     "p2_title": "Разорванная память, амнезия при сжатии и тяжёлые передачи",
