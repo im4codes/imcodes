@@ -169,7 +169,7 @@ let liveActivityTransportTimeoutMsOverridden = false;
 let liveActivityRotationIntervalMs = DEFAULT_LIVE_ACTIVITY_ROTATION_INTERVAL_MS;
 let liveActivityGlobalEpoch = 0;
 let bridgeProvider: LiveActivityBridgeProvider | null = null;
-export type LiveActivityUpdateReason = 'event' | 'preferences' | 'state' | 'internal' | 'rotation' | 'handoff';
+export type LiveActivityUpdateReason = 'event' | 'preferences' | 'state' | 'internal' | 'rotation' | 'handoff' | 'token_register';
 
 const pendingDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const pendingDebounceReasons = new Map<string, LiveActivityUpdateReason>();
@@ -289,7 +289,7 @@ export function onLiveActivityUpdateTokenRegistered(
   db: Database,
   env: Env,
   userId: string,
-  options?: { transport?: LiveActivityTransport },
+  options?: { transport?: LiveActivityTransport; reason?: LiveActivityUpdateReason },
 ): void {
   const cleanUserId = userId.trim();
   if (!cleanUserId) return;
@@ -297,7 +297,10 @@ export function onLiveActivityUpdateTokenRegistered(
   if (bridgeProvider?.hasActiveMobileSocketForUser(cleanUserId)) {
     return;
   }
-  scheduleLiveActivityStateUpdate(db, env, cleanUserId, options);
+  scheduleLiveActivityStateUpdate(db, env, cleanUserId, {
+    ...options,
+    reason: options?.reason ?? 'token_register',
+  });
 }
 
 export function recordPendingLiveActivityWait(
@@ -1013,6 +1016,7 @@ async function dispatchLiveActivityForUserSerialized(
   const myRotationEpoch = input.rotationEpoch ?? (rotationEpochByUser.get(userId) ?? 0);
   const isRotationDispatch = input.reason === 'rotation';
   const isPureHandoff = input.reason === 'handoff' && !input.pushEvent;
+  const isTokenRegisterCatchUp = input.reason === 'token_register' && !input.pushEvent;
   const isInternalStateSync = input.reason === 'internal' && !input.pushEvent;
   const isAutonomousSeedOrRotation = isRotationDispatch || isPureHandoff;
   const isHandoffSeed = Boolean(input.handoffSeed) || isPureHandoff;
@@ -1142,10 +1146,15 @@ async function dispatchLiveActivityForUserSerialized(
     return { dispatched: 0, alertDelivered: false, skipped: 'access_error' };
   }
 
-  // Preference-save refreshes AND autonomous background handoff/rotation ticks defer when lacking
-  // relevant local bridge authority so non-holding pods / partial multi-pod observations never
-  // send destructive `end` or competing partial snapshots.
-  if (input.reason === 'preferences' || isAutonomousSeedOrRotation) {
+  // Preference-save refreshes, token-register catch-ups (when a bridge provider is attached),
+  // AND autonomous background handoff/rotation ticks defer when lacking relevant local bridge
+  // authority so non-holding pods / partial multi-pod observations never send destructive `end`
+  // or competing partial snapshots.
+  if (
+    input.reason === 'preferences'
+    || isAutonomousSeedOrRotation
+    || (isTokenRegisterCatchUp && bridgeProvider !== null)
+  ) {
     if (onlineEnabledServerCount > 0 && localBridgeCount === 0) {
       if (isAutonomousSeedOrRotation && isCurrentRotationChain()) clearRotationStateForUser(userId);
       return { dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' };
@@ -1174,6 +1183,17 @@ async function dispatchLiveActivityForUserSerialized(
 
   if (!isActive) {
     pendingStartFlightByUser.delete(userId);
+    if (isTokenRegisterCatchUp) {
+      return { dispatched: 0, alertDelivered: false, skipped: 'token_register_idle' };
+    }
+    if (bridgeProvider !== null) {
+      if (onlineEnabledServerCount > 0 && localBridgeCount === 0) {
+        return { dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' };
+      }
+      if (includeSubSessionsInLiveActivity && hasUnobservedOnlineServer) {
+        return { dispatched: 0, alertDelivered: false, skipped: 'remote_bridge_unobservable' };
+      }
+    }
   }
   if (!isMultiItemActive) {
     // Clear cursor/timer/ticks now without bumping rotationEpoch mid-dispatch so a rotation
@@ -1482,7 +1502,9 @@ export function scheduleLiveActivityStateUpdate(
           ? 'internal'
           : incomingReason === 'event' || prevReason === 'event'
             ? 'event'
-            : 'handoff';
+            : incomingReason === 'token_register' || prevReason === 'token_register'
+              ? 'token_register'
+              : 'handoff';
   pendingDebounceReasons.set(cleanUserId, nextReason);
   if (incomingReason === 'handoff') {
     pendingDebounceHandoffSeed.add(cleanUserId);

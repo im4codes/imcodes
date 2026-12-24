@@ -98,6 +98,7 @@ import {
   clearPendingLiveActivityWait,
   dispatchLiveActivityForUser,
   dispatchLiveActivityForPushEvent,
+  onLiveActivityUpdateTokenRegistered,
   recordPendingLiveActivityWait,
   registerLiveActivityBridgeProvider,
   resetLiveActivityPushForTesting,
@@ -9043,5 +9044,277 @@ describe('Live Activity remote push & registration', () => {
       'https://api.push.apple.com',
       'https://api.sandbox.push.apple.com',
     ]);
+  });
+
+  it('guards multi-pod token_register catch-ups and blind destructive end dispatches without losing update tokens', async () => {
+    setLiveActivityDebounceMsForTesting(5);
+    const apnsEnv = {
+      DB: mockDb as unknown as Database,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+      APNS_BUNDLE_ID: 'com.im.codes',
+    };
+    const tokenRow = (overrides: Record<string, unknown> = {}) => [{
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      push_token_notification_type_lists: [],
+      token: VALID_TOKEN_64,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'en',
+      ...overrides,
+    }];
+    const makeTransport = () => {
+      const events: string[] = [];
+      const transport = {
+        sendApnsLiveActivity: vi.fn(async (_t: string, _b: string, payload: Record<string, unknown>) => {
+          events.push(String((payload.aps as Record<string, unknown>).event));
+        }),
+        relayLiveActivityPush: vi.fn(async () => undefined),
+      };
+      return { events, transport };
+    };
+    const deleteUpdateTokenSql = 'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2 AND token_kind = $3';
+
+    mockDb.execute.mockResolvedValue({ changes: 1 });
+
+    // CE1: POST /api/push/live-activity/register (token_kind='update') hitting a non-holding Pod
+    //      (bridgeProvider attached, onlineEnabledServerCount > 0, localBridgeCount === 0)
+    //      MUST NOT emit event:'end' or delete the freshly registered update token.
+    const ce1Calls = makeFakeHttp2Client([]);
+    currentEnv = {
+      APNS_TEAM_ID: apnsEnv.APNS_TEAM_ID,
+      APNS_KEY_ID: apnsEnv.APNS_KEY_ID,
+      APNS_KEY: apnsEnv.APNS_KEY,
+      APNS_BUNDLE_ID: apnsEnv.APNS_BUNDLE_ID,
+    };
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    mockDb.execute.mockClear();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const regResp = await testApp.request('/api/push/live-activity/register', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-user-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        token: VALID_TOKEN_64,
+        tokenKind: 'update',
+        bundleId: 'com.im.codes',
+      }),
+    });
+    expect(regResp.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(ce1Calls).toHaveLength(0);
+    expect(mockDb.execute).not.toHaveBeenCalledWith(deleteUpdateTokenSql, expect.anything());
+
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const ce1Direct = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce1',
+      reason: 'token_register',
+      transport: makeTransport().transport,
+    });
+    expect(ce1Direct).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' });
+
+    // CE2: onLiveActivityUpdateTokenRegistered (reason:'token_register') with a local bridge:
+    //      - idle (!isActive) MUST skip 'token_register_idle' (never 'end' or delete token)
+    //      - active (isActive) MUST catch up with event:'update'
+    let ce2MainState: 'idle' | 'running' = 'idle';
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [{ name: 'deck_proj_brain', label: 'Main Brain', agentType: 'claude-code-sdk', state: ce2MainState }],
+        subSessions: [],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const ce2IdleTransport = makeTransport();
+    mockDb.execute.mockClear();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    onLiveActivityUpdateTokenRegistered(mockDb as unknown as Database, apnsEnv, 'user-ce2-idle', {
+      transport: ce2IdleTransport.transport,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(ce2IdleTransport.events).toEqual([]);
+    expect(mockDb.execute).not.toHaveBeenCalledWith(deleteUpdateTokenSql, expect.anything());
+
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const ce2IdleDirect = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce2-idle-direct',
+      reason: 'token_register',
+      transport: ce2IdleTransport.transport,
+    });
+    expect(ce2IdleDirect).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'token_register_idle' });
+
+    ce2MainState = 'running';
+    const ce2ActiveTransport = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    onLiveActivityUpdateTokenRegistered(mockDb as unknown as Database, apnsEnv, 'user-ce2-active', {
+      transport: ce2ActiveTransport.transport,
+    });
+    await vi.waitFor(() => expect(ce2ActiveTransport.events).toEqual(['update']), { timeout: 1000 });
+
+    // CE2 (null bridgeProvider boundary): token_register when idle still MUST NOT emit 'end'.
+    registerLiveActivityBridgeProvider(null);
+    const ce2NullBridge = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const ce2NullDirect = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce2-null',
+      reason: 'token_register',
+      transport: ce2NullBridge.transport,
+    });
+    expect(ce2NullDirect).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'token_register_idle' });
+    expect(ce2NullBridge.events).toEqual([]);
+
+    // CE3: Normal reason:'state' AND push-event completion when sub-session visibility is ON
+    //      and another enabled online server is unobserved MUST NOT emit 'end' or delete token.
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [{ name: 'deck_proj_brain', label: 'Main', agentType: 'claude-code-sdk', state: 'idle' }],
+        subSessions: [],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [
+        { server: { id: 'srv-1', name: 'Local', status: 'online' } },
+        { server: { id: 'srv-2', name: 'Remote', status: 'online' } },
+      ],
+      earliestExpiresAt: null,
+    });
+    const ce3Transport = makeTransport();
+    mockDb.execute.mockClear();
+    mockDb.query.mockResolvedValueOnce(tokenRow({
+      push_enabled_server_ids: ['srv-1', 'srv-2'],
+      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+    }));
+    const ce3State = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce3-state',
+      reason: 'state',
+      transport: ce3Transport.transport,
+    });
+    expect(ce3State).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'remote_bridge_unobservable' });
+
+    mockDb.query.mockResolvedValueOnce(tokenRow({
+      push_enabled_server_ids: ['srv-1', 'srv-2'],
+      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+    }));
+    const ce3PushEvent = await dispatchLiveActivityForPushEvent(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce3-event',
+      serverId: 'srv-1',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      title: 'Done',
+      body: 'Completed',
+      data: { session: 'deck_proj_brain' },
+    }, ce3Transport.transport);
+    expect(ce3PushEvent).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'remote_bridge_unobservable' });
+    expect(ce3Transport.events).toEqual([]);
+    expect(mockDb.execute).not.toHaveBeenCalledWith(deleteUpdateTokenSql, expect.anything());
+
+    // CE4: Normal reason:'state' AND push-event completion on non-holding Pod (onlineEnabledServerCount > 0, localBridgeCount === 0)
+    //      MUST NOT emit 'end' or delete token.
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const ce4Transport = makeTransport();
+    mockDb.execute.mockClear();
+    mockDb.query.mockResolvedValueOnce(tokenRow({ push_enabled_server_ids: ['srv-1', 'srv-2'] }));
+    const ce4State = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce4-state',
+      reason: 'state',
+      transport: ce4Transport.transport,
+    });
+    expect(ce4State).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' });
+
+    mockDb.query.mockResolvedValueOnce(tokenRow({ push_enabled_server_ids: ['srv-1', 'srv-2'] }));
+    const ce4PushEvent = await dispatchLiveActivityForPushEvent(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-ce4-event',
+      serverId: 'srv-1',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      title: 'Done',
+      body: 'Completed',
+      data: { session: 'deck_proj_brain' },
+    }, ce4Transport.transport);
+    expect(ce4PushEvent).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' });
+    expect(ce4Transport.events).toEqual([]);
+    expect(mockDb.execute).not.toHaveBeenCalledWith(deleteUpdateTokenSql, expect.anything());
+
+    // Boundary 1: onlineEnabledServerCount === 0 (all servers offline) with bridgeProvider attached MUST still emit 'end'.
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-1', name: 'Offline', status: 'offline' } }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      tasks: [],
+      brains: [],
+      servers: [{ id: 'srv-1', name: 'Offline', online: false }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+    const offlineTransport = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const offlineEnd = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-all-offline',
+      reason: 'state',
+      transport: offlineTransport.transport,
+    });
+    expect(offlineEnd).toEqual({ dispatched: 1, alertDelivered: false });
+    expect(offlineTransport.events).toEqual(['end']);
+
+    // Boundary 2: bridgeProvider === null with online server keeps existing 'state' idle end behavior.
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-1', name: 'Mac Studio', status: 'online' } }],
+      earliestExpiresAt: null,
+    });
+    registerLiveActivityBridgeProvider(null);
+    const nullBridgeTransport = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    const nullBridgeEnd = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+      userId: 'user-null-bridge-state',
+      reason: 'state',
+      transport: nullBridgeTransport.transport,
+    });
+    expect(nullBridgeEnd).toEqual({ dispatched: 1, alertDelivered: false });
+    expect(nullBridgeTransport.events).toEqual(['end']);
+
+    // Boundary 3: Debounce coalescing — 'state' arriving inside the debounce window after 'token_register'
+    //             upgrades the reason so a genuine local idle transition still emits 'end'.
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [{ name: 'deck_proj_brain', label: 'Main', agentType: 'claude-code-sdk', state: 'idle' }],
+        subSessions: [],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const coalesceTransport1 = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    onLiveActivityUpdateTokenRegistered(mockDb as unknown as Database, apnsEnv, 'user-coalesce-1', {
+      transport: coalesceTransport1.transport,
+    });
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, 'user-coalesce-1', {
+      transport: coalesceTransport1.transport,
+      reason: 'state',
+    });
+    await vi.waitFor(() => expect(coalesceTransport1.events).toEqual(['end']), { timeout: 1000 });
+
+    // And 'token_register' arriving after 'state' does NOT downgrade 'state'.
+    const coalesceTransport2 = makeTransport();
+    mockDb.query.mockResolvedValueOnce(tokenRow());
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, 'user-coalesce-2', {
+      transport: coalesceTransport2.transport,
+      reason: 'state',
+    });
+    onLiveActivityUpdateTokenRegistered(mockDb as unknown as Database, apnsEnv, 'user-coalesce-2', {
+      transport: coalesceTransport2.transport,
+    });
+    await vi.waitFor(() => expect(coalesceTransport2.events).toEqual(['end']), { timeout: 1000 });
   });
 });
