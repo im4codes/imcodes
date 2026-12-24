@@ -179,6 +179,89 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     remount.unmount();
   });
 
+  it('navigates live iframe in place on external controlled path change without reopening tunnel or hijacking onDraftChange typing echoes', async () => {
+    let ticketSeq = 0;
+    const fetchMock = vi.fn(async () => {
+      ticketSeq += 1;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          ticket: `t-path-${ticketSeq}`,
+          serverId: 'srv-path',
+          port: 18101,
+          wsPath: '/api/server/srv-path/tcp-tunnel',
+          expiresAt: Date.now() + 60_000,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const openMock = vi.fn(async () => ({ tunnelId: 'tun-path-1', localPort: 18101 }));
+    const closeMock = vi.fn(async () => true);
+    (window as unknown as { __IMCODES_PC_APP__: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      localTunnel: {
+        open: openMock,
+        close: closeMock,
+        closeAll: vi.fn(async () => true),
+        subscribeClosed: () => () => {},
+      },
+    };
+
+    const { configure } = await import('../src/api.js');
+    configure('https://app.im.codes');
+    const { useState } = await import('preact/hooks');
+    const { LocalWebPreviewPanel } = await import('../src/components/LocalWebPreviewPanel.js');
+
+    let pushExternalPath!: (next: string) => void;
+    function Harness() {
+      const [draftPort, setDraftPort] = useState('18101');
+      const [draftPath, setDraftPath] = useState('/');
+      pushExternalPath = setDraftPath;
+      return h(LocalWebPreviewPanel as never, {
+        serverId: 'srv-path',
+        port: draftPort,
+        path: draftPath,
+        onDraftChange: ({ port, path }: { port: string; path: string }) => {
+          setDraftPort(port);
+          setDraftPath(path);
+        },
+      });
+    }
+
+    const { container, unmount } = render(h(Harness, null));
+    await waitFor(() => {
+      expect(openMock).toHaveBeenCalledTimes(1);
+    });
+    expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:18101/');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 1. Typing in path input echoes back through onDraftChange -> MUST NOT navigate iframe yet
+    const pathInput = container.querySelectorAll('input')[1] as HTMLInputElement;
+    fireEvent.input(pathInput, { currentTarget: { value: '/draft-only' }, target: { value: '/draft-only' } });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:18101/');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(openMock).toHaveBeenCalledTimes(1);
+    expect(closeMock).not.toHaveBeenCalled();
+
+    // 2. External controlled path change on same port updates iframe in place with zero ticket/tunnel churn
+    await act(async () => {
+      pushExternalPath('/docs/en/');
+    });
+    await waitFor(() => {
+      expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:18101/docs/en/');
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(openMock).toHaveBeenCalledTimes(1);
+    expect(closeMock).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
   it('supports Capacitor LocalTcpTunnel native mobile plugin contract', async () => {
     const fetchMock = vi.fn(async () =>
       new Response(

@@ -560,7 +560,22 @@ private final class LocalTcpTunnelSession: NSObject {
         }
     }
 
+    private func resetListenerStateAndCancel(_ listener: NWListener?) {
+        self.listenerReady = false
+        self.boundPort = 0
+        if let listener = listener {
+            listener.stateUpdateHandler = nil
+            listener.newConnectionHandler = nil
+            listener.cancel()
+            if self.listener === listener {
+                self.listener = nil
+            }
+        }
+    }
+
     private func startNextCandidateListener(lastError: Error? = nil) {
+        self.listenerReady = false
+        self.boundPort = 0
         guard !self._isClosed, !self.openedSuccessfully else {
             return
         }
@@ -604,10 +619,7 @@ private final class LocalTcpTunnelSession: NSObject {
                     self.listenerReady = true
                     self.completePendingOpenIfReady()
                 } else if candidate != 0 && self.candidateIndex < self.candidatePorts.count {
-                    listener.stateUpdateHandler = nil
-                    listener.newConnectionHandler = nil
-                    listener.cancel()
-                    self.listener = nil
+                    self.resetListenerStateAndCancel(listener)
                     self.startNextCandidateListener(lastError: TunnelSessionError.message("loopback_port_unavailable"))
                 } else {
                     self.failPendingOpen(TunnelSessionError.message("loopback_port_unavailable"))
@@ -616,10 +628,7 @@ private final class LocalTcpTunnelSession: NSObject {
                 if self.openedSuccessfully {
                     self.closeOnQueue(reason: "loopback_server_error", notifyUnexpected: true)
                 } else if candidate != 0 && self.candidateIndex < self.candidatePorts.count {
-                    listener.stateUpdateHandler = nil
-                    listener.newConnectionHandler = nil
-                    listener.cancel()
-                    self.listener = nil
+                    self.resetListenerStateAndCancel(listener)
                     self.startNextCandidateListener(lastError: error)
                 } else {
                     self.failPendingOpen(error)
@@ -655,7 +664,7 @@ private final class LocalTcpTunnelSession: NSObject {
     }
 
     private func completePendingOpenIfReady() {
-        guard !self.isClosed, self.listenerReady, self.wsReady, self.boundPort > 0 else {
+        guard !self.isClosed, self.listener != nil, self.listenerReady, self.wsReady, self.boundPort > 0 else {
             return
         }
         guard let completion = self.openCompletion else {
@@ -1043,10 +1052,7 @@ private final class LocalTcpTunnelSession: NSObject {
         }
         streams.removeAll()
 
-        listener?.stateUpdateHandler = nil
-        listener?.newConnectionHandler = nil
-        listener?.cancel()
-        listener = nil
+        resetListenerStateAndCancel(listener)
 
         let task = wsTask
         wsTask = nil

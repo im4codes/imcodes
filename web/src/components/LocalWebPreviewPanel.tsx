@@ -244,6 +244,8 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
   const earlyClosedTunnelsRef = useRef<Set<string>>(new Set());
   const autoOpenAttemptedRef = useRef(false);
   const prevLaunchTokenRef = useRef(launchToken);
+  const lastEmittedPathRef = useRef<string | null>(null);
+  const lastAppliedPathPropRef = useRef<string | undefined>(path);
   const mountedRef = useRef(true);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
@@ -278,12 +280,33 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
   }, [port]);
 
   useEffect(() => {
-    if (path !== undefined) setPathText(path);
-  }, [path]);
+    if (path === undefined) {
+      lastAppliedPathPropRef.current = undefined;
+      return;
+    }
+    const prevPathProp = lastAppliedPathPropRef.current;
+    lastAppliedPathPropRef.current = path;
+    setPathText(path);
+    // Skip echoes from our own onDraftChange (user typing before Submit/Refresh)
+    // and defer when launchToken changed in the same commit so we reload once.
+    if (path === prevPathProp || path === lastEmittedPathRef.current) return;
+    if (launchToken !== prevLaunchTokenRef.current) return;
+    const active = currentPreviewRef.current;
+    const nextPortNum = parsePort(port !== undefined ? String(port) : portText);
+    if (!active || nextPortNum === null || nextPortNum !== active.targetPort) return;
+    const nextUrl = `http://127.0.0.1:${active.localPort}${normalizeLocalWebPreviewPath(path)}`;
+    if (nextUrl === active.previewUrl) return;
+    const updated: ActivePreview = { ...active, previewUrl: nextUrl };
+    currentPreviewRef.current = updated;
+    setPreview(updated);
+    setIframeLoaded(false);
+    setReloadNonce((n) => n + 1);
+  }, [path, port, portText, launchToken]);
 
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
   useEffect(() => {
+    lastEmittedPathRef.current = pathText;
     onDraftChangeRef.current?.({ port: portText, path: pathText });
   }, [portText, pathText]);
 
