@@ -5989,6 +5989,30 @@ export async function startListening(
         _activeRemoteSession = null;
         _generation++;
       }
+      if (isVoicePermissionErrorText(res.reason)) {
+        if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+        owner.resolvePreReadyWait?.();
+        const isReleased = Boolean(eager.releasedToSend || owner.normalStopRequested);
+        if (!isReleased && canUsePcAppRemotePermissionBridge()) {
+          return handlePcAppRemotePermissionError(res.reason || 'permission_denied', false);
+        }
+        const hadNotifiedListening = Boolean(eager.listeningNotified || owner.notifiedListening);
+        const msg = res.reason || 'permission_denied';
+        _listening = false;
+        syncTtsVoiceSuppression();
+        if (!eager.aborted) {
+          reportOwnerError(owner, msg);
+        }
+        if (hadNotifiedListening) {
+          setOwnerListening(owner, false);
+        }
+        if (!isReleased || (!captureStarted && !_pendingRemoteStop)) {
+          retireOwner(owner, true, false);
+        }
+        eager.resolveHandoff();
+        eager.resolveDone();
+        return false;
+      }
       if (eager.releasedToSend || owner.normalStopRequested) {
         _listening = false;
         syncTtsVoiceSuppression();
@@ -6042,22 +6066,6 @@ export async function startListening(
       if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
       owner.resolvePreReadyWait?.();
       const hadNotifiedListening = Boolean(eager.listeningNotified || owner.notifiedListening);
-      if (isVoicePermissionErrorText(res.reason)) {
-        if (canUsePcAppRemotePermissionBridge()) {
-          return handlePcAppRemotePermissionError(res.reason || 'permission_denied', false);
-        }
-        const msg = res.reason || 'permission_denied';
-        _lastError = msg;
-        (onError ?? _onError)?.(msg);
-        if (hadNotifiedListening) {
-          setOwnerListening(owner, false);
-        }
-        _listening = false;
-        retireOwner(owner, true, false);
-        eager.resolveHandoff();
-        eager.resolveDone();
-        return false;
-      }
       const localAvail = isLocalAvailable();
       const isHardwareCaptureFatal = /^native_raw_pcm_capture_failed:/i.test(res.reason ?? '');
       if (!isHardwareCaptureFatal) {

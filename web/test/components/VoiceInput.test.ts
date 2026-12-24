@@ -6043,5 +6043,123 @@ describe('Web Mobile final drain', () => {
         vi.restoreAllMocks();
       }
     });
+
+    it('never runs local PCM finalization on permission error after normal release (both without and with PC App bridge), while provider_offline still finalizes buffered PCM', async () => {
+      const origCap = (globalThis as any).Capacitor;
+      const origTranscribe = (streamingApi as any).transcribePcm;
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      try {
+        const buffered = new Int16Array([1200, -1200, 900, -900]);
+        seedRemoteProvider(remoteClient);
+
+        // Subcase 1: Capacitor iOS (no PC App bridge), normal release + buffered PCM + NotAllowedError -> 0 transcribePcm, reports original error
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = {
+          getPlatform: () => 'ios',
+          isNativePlatform: () => true,
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+          PluginHeaders: [{
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+              { name: 'transcribePcm', rtype: 'promise' },
+            ],
+          }],
+        };
+        VoiceInput.setVoiceRecognitionEngine('builtin');
+        const transcribeSpy = vi.fn(async () => ({ text: 'recovered text' }));
+        (streamingApi as any).transcribePcm = transcribeSpy;
+        speechApi.start.mockClear();
+        streamingApi.start.mockClear();
+
+        let resolveFail1!: (v: any) => void;
+        const spy1 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(
+          () => new Promise((res) => { resolveFail1 = res; }),
+        );
+        const onErr1 = vi.fn();
+        const sP1 = VoiceInput.startListening(vi.fn(), vi.fn(), onErr1);
+        await vi.waitFor(() => expect(spy1).toHaveBeenCalledTimes(1));
+        const stP1 = VoiceInput.stopListening({ abort: false });
+        resolveFail1({ ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied', bufferedPcm: buffered });
+        const [res1] = await Promise.all([sP1, stP1]);
+        expect(res1).toBe(false);
+        expect(transcribeSpy).not.toHaveBeenCalled();
+        expect(speechApi.start).not.toHaveBeenCalled();
+        expect(streamingApi.start).not.toHaveBeenCalled();
+        expect(onErr1).toHaveBeenCalledTimes(1);
+        expect(onErr1).toHaveBeenCalledWith('NotAllowedError: Permission denied');
+        expect(VoiceInput.getLastError()).toBe('NotAllowedError: Permission denied');
+        spy1.mockRestore();
+
+        // Subcase 2: PC App bridge present (mic granted), normal release + buffered PCM + NotAllowedError -> 0 native start, 0 requestPermissions, reports original error
+        delete (globalThis as any).Capacitor;
+        const pcApp = setupPcAppBridge({
+          supportsPcmFinalize: true,
+          finalizePcmListening: vi.fn(async () => ({ ok: true })),
+        });
+        let resolveFail2!: (v: any) => void;
+        const spy2 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(
+          () => new Promise((res) => { resolveFail2 = res; }),
+        );
+        const onErr2 = vi.fn();
+        const sP2 = VoiceInput.startListening(vi.fn(), vi.fn(), onErr2);
+        await vi.waitFor(() => expect(spy2).toHaveBeenCalledTimes(1));
+        const stP2 = VoiceInput.stopListening({ abort: false });
+        resolveFail2({ ok: false, cancelled: false, reason: 'NotAllowedError: Permission denied', bufferedPcm: buffered });
+        const [res2] = await Promise.all([sP2, stP2]);
+        expect(res2).toBe(false);
+        expect(pcApp.voice.requestPermissions).not.toHaveBeenCalled();
+        expect(pcApp.voice.startListening).not.toHaveBeenCalled();
+        expect(pcApp.voice.finalizePcmListening).not.toHaveBeenCalled();
+        expect(onErr2).toHaveBeenCalledTimes(1);
+        expect(onErr2).toHaveBeenCalledWith('NotAllowedError: Permission denied');
+        spy2.mockRestore();
+
+        // Positive control: non-permission provider_offline after normal release STILL finalizes buffered PCM
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = {
+          getPlatform: () => 'ios',
+          isNativePlatform: () => true,
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+          PluginHeaders: [{
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+              { name: 'transcribePcm', rtype: 'promise' },
+            ],
+          }],
+        };
+        transcribeSpy.mockClear();
+        let resolveFail3!: (v: any) => void;
+        const spy3 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(
+          () => new Promise((res) => { resolveFail3 = res; }),
+        );
+        const onRes3 = vi.fn();
+        const sP3 = VoiceInput.startListening(onRes3, vi.fn(), vi.fn());
+        await vi.waitFor(() => expect(spy3).toHaveBeenCalledTimes(1));
+        const stP3 = VoiceInput.stopListening({ abort: false });
+        resolveFail3({ ok: false, cancelled: false, reason: 'provider_offline', bufferedPcm: buffered });
+        await Promise.all([sP3, stP3]);
+        expect(transcribeSpy).toHaveBeenCalledTimes(1);
+        spy3.mockRestore();
+      } finally {
+        await VoiceInput.stopListening({ abort: true }).catch(() => {});
+        remoteClient.resetRemoteVoiceClientForTesting();
+        VoiceInput.clearPcAppPermissionDeniedTarget();
+        delete (globalThis as any).__IMCODES_PC_APP__;
+        (globalThis as any).Capacitor = origCap;
+        if (origTranscribe === undefined) delete (streamingApi as any).transcribePcm;
+        else (streamingApi as any).transcribePcm = origTranscribe;
+        vi.restoreAllMocks();
+      }
+    });
   });
 });
