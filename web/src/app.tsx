@@ -534,6 +534,14 @@ import {
   peekPendingMessagePinNavigation,
   subscribeMessagePinNavigation,
 } from './message-pin-navigation.js';
+import {
+  consumePendingDeliverableOpenRemote,
+  peekPendingDeliverableSourceJump,
+  subscribeDeliverableOpenRemote,
+  subscribeDeliverableSourceJump,
+  type DeliverableOpenRemoteRequest,
+  type DeliverableSourceJumpRequest,
+} from './deliverable-navigation.js';
 import { clearMessagePinsCache } from './hooks/useMessagePins.js';
 import type { ChatLocalWebPreviewOpenHandler } from './components/ChatLoopbackLink.js';
 import { formatDaemonVersionShort } from './util/format-version.js';
@@ -17036,6 +17044,63 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (pending) navigateToPinnedMessage(pending.pin, pending.sourceSessionName);
     return unsubscribe;
   }, [minimizeSubSessionWindow, navigateToSession, resolveNavigationSubSession, selectedServerId]);
+
+  // Cross-session and cross-server navigation for Deliverables (jump to source
+  // message and open/reveal/download files on another online machine).
+  useEffect(() => {
+    const handleSourceJump = (req: DeliverableSourceJumpRequest) => {
+      if (req.serverId && req.serverId !== selectedServerId) {
+        const dest = servers.find((s) => s.id === req.serverId);
+        if (!dest || dest.status === 'offline') return;
+        void handleSelectServer(dest.id, dest.name, { targetSessionName: req.sessionName });
+        return;
+      }
+      const target = resolveNavigationSubSession(req.sessionName, subSessionsRef.current);
+      navigateToSession(req.sessionName, undefined, { scrollToBottom: false });
+      if (!target.isSubSession && req.sourceSessionName) {
+        const sourceSub = subSessionsRef.current.find((candidate) => (
+          candidate.sessionName === req.sourceSessionName
+        ));
+        if (sourceSub) minimizeSubSessionWindow(sourceSub.id);
+      }
+    };
+    const unsubscribe = subscribeDeliverableSourceJump(handleSourceJump);
+    const pending = peekPendingDeliverableSourceJump();
+    if (pending && pending.serverId === selectedServerId) handleSourceJump(pending);
+    return unsubscribe;
+  }, [handleSelectServer, minimizeSubSessionWindow, navigateToSession, resolveNavigationSubSession, selectedServerId, servers]);
+
+  useEffect(() => {
+    const applyRemoteOpen = (req: DeliverableOpenRemoteRequest) => {
+      const targetPath = req.item.targetPath?.trim();
+      if (!targetPath) return;
+      if (req.mode === 'reveal' || req.item.kind === 'local_dir') {
+        setShowDesktopFileBrowser(true);
+        return;
+      }
+      handlePreviewFileRequest({
+        path: targetPath,
+        preview: { status: 'loading', path: targetPath },
+        sourcePreviewLive: false,
+      });
+    };
+    const handleOpenRemote = (req: DeliverableOpenRemoteRequest) => {
+      if (req.serverId && req.serverId !== selectedServerId) {
+        const dest = servers.find((s) => s.id === req.serverId);
+        if (!dest || dest.status === 'offline') return;
+        void handleSelectServer(dest.id, dest.name);
+        return;
+      }
+      consumePendingDeliverableOpenRemote(req.serverId);
+      applyRemoteOpen(req);
+    };
+    const unsubscribe = subscribeDeliverableOpenRemote(handleOpenRemote);
+    if (selectedServerId) {
+      const pending = consumePendingDeliverableOpenRemote(selectedServerId);
+      if (pending) applyRemoteOpen(pending);
+    }
+    return unsubscribe;
+  }, [handlePreviewFileRequest, handleSelectServer, selectedServerId, servers]);
 
   // Reactive: once destination server + sessions (and sub-sessions if needed) hydrate, apply pendingNav.
   useEffect(() => {

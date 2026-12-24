@@ -1,6 +1,10 @@
-import { h, type ComponentChildren } from 'preact';
+import { createContext, Fragment, h, type ComponentChildren } from 'preact';
 import { useContext, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
+import {
+  DELIVERABLE_ITEM_KINDS,
+  deliverableItemIdentityKey,
+} from '@shared/deliverables.js';
 import { ChatMachinePresenceContext } from './chat-machine-presence.js';
 import { resolveMachineReferenceMachine } from './remote-desktop-open.js';
 import { canOpenMachineTerminal } from './controlled-node-terminal.js';
@@ -45,6 +49,84 @@ import {
 } from './components/ChatLoopbackLink.js';
 
 export type ChatPathDownloadHandler = (path: string) => void | string | Promise<void | string>;
+
+export interface ChatDeliverableBookmarkTarget {
+  kind: typeof DELIVERABLE_ITEM_KINDS.LOCAL_FILE | typeof DELIVERABLE_ITEM_KINDS.LOCAL_DIR | typeof DELIVERABLE_ITEM_KINDS.CLOUD_DOC;
+  name: string;
+  targetPath?: string;
+  cloudDocId?: string;
+}
+
+export interface ChatDeliverableBookmarkContextValue {
+  serverId?: string | null;
+  savedItemKeys?: ReadonlySet<string>;
+  resolvePath?: (path: string) => string;
+  saveLabel: string;
+  savedLabel: string;
+  onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) => void | Promise<unknown>;
+}
+
+export const ChatDeliverableBookmarkContext = createContext<ChatDeliverableBookmarkContextValue | null>(null);
+
+function DeliverableSaveButton({
+  target,
+  saved,
+  saveLabel,
+  savedLabel,
+  onSave,
+}: {
+  target: ChatDeliverableBookmarkTarget;
+  saved: boolean;
+  saveLabel: string;
+  savedLabel: string;
+  onSave: (target: ChatDeliverableBookmarkTarget) => void | Promise<unknown>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const title = saved ? savedLabel : saveLabel;
+  return (
+    <button
+      type="button"
+      class={`chat-dl-btn chat-deliverable-save-btn${saved ? ' is-saved' : ''}${busy ? ' is-busy' : ''}`}
+      data-testid="chat-save-deliverable-btn"
+      data-copy-ignore="true"
+      title={title}
+      aria-label={title}
+      aria-pressed={saved}
+      disabled={busy}
+      onClick={(e: Event) => {
+        e.stopPropagation();
+        if (busy) return;
+        setBusy(true);
+        void Promise.resolve(onSave(target)).finally(() => setBusy(false));
+      }}
+    >
+      {busy ? '…' : saved ? '★' : '☆'}
+    </button>
+  );
+}
+
+function CloudDocSaveBookmarkButton({ docId, name }: { docId: string; name: string }) {
+  const ctx = useContext(ChatDeliverableBookmarkContext);
+  if (!ctx) return null;
+  const key = deliverableItemIdentityKey({
+    kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC,
+    cloudDocId: docId,
+  });
+  const saved = Boolean(ctx.savedItemKeys?.has(key));
+  return (
+    <DeliverableSaveButton
+      target={{
+        kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC,
+        cloudDocId: docId,
+        name,
+      }}
+      saved={saved}
+      saveLabel={ctx.saveLabel}
+      savedLabel={ctx.savedLabel}
+      onSave={ctx.onSaveDeliverable}
+    />
+  );
+}
 
 export interface ChatPathActionLabels {
   download: string;
@@ -135,6 +217,7 @@ function ChatPathActions({
   const [downloadState, setDownloadState] = useState<'idle' | 'busy' | 'error'>('idle');
   const [downloadError, setDownloadError] = useState('');
   const [downloadResult, setDownloadResult] = useState('');
+  const deliverableCtx = useContext(ChatDeliverableBookmarkContext);
   const resolvedHandlers = handlers ?? { onPathClick, onDownload, onHtmlPreview, onImagePreview };
   const resolvedLabels = labels ?? {
     download: downloadLabel ?? '',
@@ -220,6 +303,30 @@ function ChatPathActions({
             👁
           </button>
         )}
+        {deliverableCtx && isLocalChatPath(path) && (() => {
+          const itemKind = chatPathHasFileExtension(path)
+            ? DELIVERABLE_ITEM_KINDS.LOCAL_FILE
+            : DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
+          const resolvedPath = deliverableCtx.resolvePath ? deliverableCtx.resolvePath(path) : path;
+          const key = deliverableItemIdentityKey({
+            kind: itemKind,
+            serverId: deliverableCtx.serverId ?? undefined,
+            targetPath: resolvedPath,
+          });
+          return (
+            <DeliverableSaveButton
+              target={{
+                kind: itemKind,
+                name: chatPathBasename(path),
+                targetPath: path,
+              }}
+              saved={Boolean(deliverableCtx.savedItemKeys?.has(key))}
+              saveLabel={deliverableCtx.saveLabel}
+              savedLabel={deliverableCtx.savedLabel}
+              onSave={deliverableCtx.onSaveDeliverable}
+            />
+          );
+        })()}
       </span>
       {showImagePreview && resolvedHandlers.onImagePreview && (
         <ChatLocalImagePreview
@@ -277,36 +384,38 @@ export function renderCloudDocAction({
 
   if (kind === 'quote') {
     return (
-      <button
-        key={key}
-        type="button"
-        class="chat-cloud-doc-chip"
-        data-testid="chat-cloud-doc-link"
-        data-cloud-doc-id={docId}
-        data-cloud-doc-kind={kind}
-        title={title}
-        aria-label={title}
-        disabled={!onCloudDocClick}
-        onClick={handleActivate}
-      >
-        <svg class="chat-cloud-doc-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M5.5 3.5h7.25L16.5 7.25V19a1.5 1.5 0 0 1-1.5 1.5H5.5A1.5 1.5 0 0 1 4 19V5a1.5 1.5 0 0 1 1.5-1.5Z"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linejoin="round"
-          />
-          <path d="M12.5 3.75v3.5h3.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-          <path
-            d="M15.7 9.8h4.2a2.1 2.1 0 0 0 .25-4.18 2.85 2.85 0 0 0-5.4-.52A2.35 2.35 0 0 0 15.7 9.8Z"
-            fill="#38bdf8"
-            stroke="#0f172a"
-            stroke-width="1.2"
-            stroke-linejoin="round"
-          />
-        </svg>
-        <span class="chat-cloud-doc-label">{content}</span>
-      </button>
+      <Fragment key={key}>
+        <button
+          type="button"
+          class="chat-cloud-doc-chip"
+          data-testid="chat-cloud-doc-link"
+          data-cloud-doc-id={docId}
+          data-cloud-doc-kind={kind}
+          title={title}
+          aria-label={title}
+          disabled={!onCloudDocClick}
+          onClick={handleActivate}
+        >
+          <svg class="chat-cloud-doc-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M5.5 3.5h7.25L16.5 7.25V19a1.5 1.5 0 0 1-1.5 1.5H5.5A1.5 1.5 0 0 1 4 19V5a1.5 1.5 0 0 1 1.5-1.5Z"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linejoin="round"
+            />
+            <path d="M12.5 3.75v3.5h3.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            <path
+              d="M15.7 9.8h4.2a2.1 2.1 0 0 0 .25-4.18 2.85 2.85 0 0 0-5.4-.52A2.35 2.35 0 0 0 15.7 9.8Z"
+              fill="#38bdf8"
+              stroke="#0f172a"
+              stroke-width="1.2"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span class="chat-cloud-doc-label">{content}</span>
+        </button>
+        <CloudDocSaveBookmarkButton docId={docId} name={labelText} />
+      </Fragment>
     );
   }
 
@@ -316,8 +425,28 @@ export function renderCloudDocAction({
 
   if (code) {
     return (
-      <code
-        key={key}
+      <Fragment key={key}>
+        <code
+          role={onCloudDocClick ? 'button' : undefined}
+          tabIndex={onCloudDocClick ? 0 : undefined}
+          class={className}
+          data-testid="chat-cloud-doc-link"
+          data-cloud-doc-id={docId}
+          data-cloud-doc-kind={kind}
+          title={title}
+          onClick={handleActivate}
+          onKeyDown={handleKeyDown}
+        >
+          {content}
+        </code>
+        <CloudDocSaveBookmarkButton docId={docId} name={labelText} />
+      </Fragment>
+    );
+  }
+
+  return (
+    <Fragment key={key}>
+      <span
         role={onCloudDocClick ? 'button' : undefined}
         tabIndex={onCloudDocClick ? 0 : undefined}
         class={className}
@@ -329,25 +458,9 @@ export function renderCloudDocAction({
         onKeyDown={handleKeyDown}
       >
         {content}
-      </code>
-    );
-  }
-
-  return (
-    <span
-      key={key}
-      role={onCloudDocClick ? 'button' : undefined}
-      tabIndex={onCloudDocClick ? 0 : undefined}
-      class={className}
-      data-testid="chat-cloud-doc-link"
-      data-cloud-doc-id={docId}
-      data-cloud-doc-kind={kind}
-      title={title}
-      onClick={handleActivate}
-      onKeyDown={handleKeyDown}
-    >
-      {content}
-    </span>
+      </span>
+      <CloudDocSaveBookmarkButton docId={docId} name={labelText} />
+    </Fragment>
   );
 }
 
