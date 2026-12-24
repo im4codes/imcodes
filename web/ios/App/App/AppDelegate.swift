@@ -1878,24 +1878,24 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private static func localizedNotificationActionStrings() -> (approve: String, viewQuestion: String, voiceReply: String, reply: String, send: String, placeholder: String, failedTitle: String, failedBody: String) {
         let lang = (Locale.preferredLanguages.first ?? "en").lowercased()
         if lang.hasPrefix("zh-hant") || lang.hasPrefix("zh-tw") || lang.hasPrefix("zh-hk") || lang.hasPrefix("zh-mo") {
-            return ("批准推薦", "檢視完整問題", "語音回覆", "回覆", "傳送", "輸入回覆...", "回覆發送失敗", "請打開應用後重試。")
+            return ("批准推薦", "完整問題", "語音回覆", "回覆", "傳送", "輸入回覆...", "回覆發送失敗", "請打開應用後重試。")
         }
         if lang.hasPrefix("zh") {
-            return ("批准推荐", "查看完整问题", "语音回复", "回复", "发送", "输入回复...", "回复发送失败", "请打开应用后重试。")
+            return ("批准推荐", "完整问题", "语音回复", "回复", "发送", "输入回复...", "回复发送失败", "请打开应用后重试。")
         }
         if lang.hasPrefix("ja") {
-            return ("Approve Recommended", "全文を見る", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+            return ("Approve Recommended", "全文", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
         }
         if lang.hasPrefix("ko") {
-            return ("Approve Recommended", "전체 질문 보기", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+            return ("Approve Recommended", "전체 질문", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
         }
         if lang.hasPrefix("es") {
-            return ("Approve Recommended", "Ver pregunta completa", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+            return ("Approve Recommended", "Pregunta completa", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
         }
         if lang.hasPrefix("ru") {
-            return ("Approve Recommended", "Показать полностью", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+            return ("Approve Recommended", "Полный вопрос", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
         }
-        return ("Approve Recommended", "View Full Question", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+        return ("Approve Recommended", "Full Question", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
     }
 
     static func registerInteractiveNotificationCategories() {

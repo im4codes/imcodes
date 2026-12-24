@@ -7,7 +7,7 @@ const appDelegatePath = resolve(
   dirname(fileURLToPath(import.meta.url)),
   '../ios/App/App/AppDelegate.swift',
 );
-const appDelegate = readFileSync(appDelegatePath, 'utf8');
+const appDelegate = readFileSync(appDelegatePath, 'utf8').replace(/\r\n/g, '\n');
 
 function extractBlock(source: string, anchor: string): string {
   const start = source.indexOf(anchor);
@@ -72,13 +72,13 @@ describe('iOS ask-question interactive notification categories', () => {
     const fn = extractBlock(appDelegate, 'private static func localizedNotificationActionStrings()');
     expect(fn).toContain('viewQuestion: String');
     for (const label of [
-      '檢視完整問題',
-      '查看完整问题',
-      '全文を見る',
-      '전체 질문 보기',
-      'Ver pregunta completa',
-      'Показать полностью',
-      'View Full Question',
+      '完整問題',
+      '完整问题',
+      '全文',
+      '전체 질문',
+      'Pregunta completa',
+      'Полный вопрос',
+      'Full Question',
     ]) {
       expect(fn).toContain(`"${label}"`);
     }
