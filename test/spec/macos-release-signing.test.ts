@@ -2049,4 +2049,139 @@ describe('macOS AppleDouble/metadata defense and automatic notarytool log summar
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('redacts synthetic apiKeyPath, apiKeyId, apiIssuer, flag values, and PEM blocks across JSON, non-JSON, and log-failure diagnostics (sync + async)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-redact-'));
+    const synthKeyPath = '/tmp/synth-secrets/imcodes-synth-notary.p8';
+    const synthKeyId = 'SYNTHKEY99';
+    const synthIssuer = '11111111-2222-3333-4444-555555555555';
+    const synthPem = '-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH\n-----END PRIVATE KEY-----';
+    const binaryPath = join(dir, 'worker-redact');
+    writeFileSync(binaryPath, 'binary-bytes');
+
+    const assertNoSecrets = (text: string, label: string) => {
+      expect(text, label).not.toContain(synthKeyPath);
+      expect(text, label).not.toContain(synthKeyId);
+      expect(text, label).not.toContain(synthIssuer);
+      expect(text, label).not.toContain('MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH');
+      expect(text, label).not.toContain('/other/secret.p8');
+    };
+
+    const scenarios: Array<{
+      label: string;
+      logImpl: () => string;
+      expectMessageContains: string;
+    }> = [
+      {
+        label: 'JSON issue containing credentials and PEM',
+        logImpl: () => JSON.stringify({
+          status: 'Invalid',
+          statusSummary: `failed for ${synthKeyId} issuer=${synthIssuer} key=${synthKeyPath}`,
+          issues: [{
+            severity: 'error',
+            architecture: 'arm64',
+            path: `IM.codes.app/Contents/MacOS/IM.codes`,
+            message: `Invalid sig; key=${synthKeyPath} id=${synthKeyId} issuer=${synthIssuer} ${synthPem}`,
+          }],
+        }),
+        expectMessageContains: 'Invalid sig;',
+      },
+      {
+        label: 'non-JSON stdout containing credentials, CLI flags, and PEM',
+        logImpl: () => `error from --key /other/secret.p8 --key-id ${synthKeyId} --issuer ${synthIssuer} path=${synthKeyPath}\n${synthPem}`,
+        expectMessageContains: 'error from --key [REDACTED]',
+      },
+      {
+        label: 'log runner throws execFile Command failed error with argv and key path',
+        logImpl: () => {
+          const err = new Error(
+            `Command failed: /usr/bin/xcrun notarytool log sub-redact --key ${synthKeyPath} --key-id ${synthKeyId} --issuer ${synthIssuer}\nauth failed for ${synthKeyPath}`,
+          ) as Error & { status?: number; stderr?: string };
+          err.status = 1;
+          err.stderr = `unauthorized --key ${synthKeyPath} ${synthKeyId} ${synthIssuer}`;
+          throw err;
+        },
+        expectMessageContains: 'notarization was not accepted: status=Invalid submissionId=sub-redact',
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      // Async path
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      let thrown: Error | undefined;
+      try {
+        await notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: synthKeyPath,
+            apiKeyId: synthKeyId,
+            apiIssuer: synthIssuer,
+            submissionAttempts: 3,
+          },
+          {
+            runAsync: async (tool: string, args: string[]) => {
+              if (tool.endsWith('ditto')) return '';
+              if (args[0] === 'notarytool' && args[1] === 'log') return scenario.logImpl();
+              return JSON.stringify({ id: 'sub-redact', status: 'Invalid' });
+            },
+            rm: async () => {},
+          },
+        );
+      } catch (err) {
+        thrown = err as Error;
+      } finally {
+        const stderrText = stderrSpy.mock.calls.map(([c]) => String(c)).join('');
+        stderrSpy.mockRestore();
+        expect(thrown, scenario.label).toBeDefined();
+        expect(thrown!.message, scenario.label).toContain('notarization was not accepted: status=Invalid submissionId=sub-redact');
+        expect(thrown!.message, scenario.label).toContain(scenario.expectMessageContains.startsWith('notarization') ? 'sub-redact' : scenario.expectMessageContains);
+        assertNoSecrets(thrown!.message, `${scenario.label} (async error)`);
+        assertNoSecrets(stderrText, `${scenario.label} (async stderr)`);
+        if (scenario.label.includes('Command failed')) {
+          expect(stderrText).toContain('failed to fetch notarytool log for sub-redact');
+          expect(stderrText).not.toContain('Command failed:');
+        }
+      }
+
+      // Sync path
+      const syncStderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      let syncThrown: Error | undefined;
+      try {
+        const actualChildProcess = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+        vi.resetModules();
+        vi.doMock('node:child_process', () => ({
+          ...actualChildProcess,
+          execFileSync: (tool: string, args: string[]) => {
+            if (tool.endsWith('ditto')) return '';
+            if (args[0] === 'notarytool' && args[1] === 'log') return scenario.logImpl();
+            if (args[0] === 'notarytool' && args[1] === 'submit') {
+              return JSON.stringify({ id: 'sub-redact', status: 'Invalid' });
+            }
+            return '';
+          },
+        }));
+        const fresh = await import('../../scripts/macos-release-signing.mjs');
+        fresh.notarizeExecutable({
+          artifactPath: binaryPath,
+          apiKeyPath: synthKeyPath,
+          apiKeyId: synthKeyId,
+          apiIssuer: synthIssuer,
+          submissionAttempts: 3,
+        });
+      } catch (err) {
+        syncThrown = err as Error;
+      } finally {
+        const syncStderrText = syncStderrSpy.mock.calls.map(([c]) => String(c)).join('');
+        syncStderrSpy.mockRestore();
+        vi.doUnmock('node:child_process');
+        vi.resetModules();
+        expect(syncThrown, `${scenario.label} (sync)`).toBeDefined();
+        expect(syncThrown!.message, `${scenario.label} (sync)`).toContain('notarization was not accepted: status=Invalid submissionId=sub-redact');
+        assertNoSecrets(syncThrown!.message, `${scenario.label} (sync error)`);
+        assertNoSecrets(syncStderrText, `${scenario.label} (sync stderr)`);
+      }
+    }
+
+    rmSync(dir, { recursive: true, force: true });
+  });
 });
