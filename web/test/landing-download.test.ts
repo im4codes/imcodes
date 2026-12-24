@@ -61,6 +61,10 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(landingHtml).toContain('background: #dce2e8;');
     expect(landingHtml).toContain('border-radius: 999px;');
     expect(landingHtml).toContain('overflow-x: clip;');
+    expect(landingHtml).toContain('color-scheme: dark;');
+    expect(landingHtml).toContain('scrollbar-width: thin;');
+    expect(landingHtml).toContain('scrollbar-color: rgba(148, 163, 184, 0.28) transparent;');
+    expect(landingHtml).toMatch(/@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)[\s\S]*scrollbar-width:\s*none[\s\S]*display:\s*none;\s*width:\s*0;\s*height:\s*0;/);
     expect(landingHtml).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*grid-template-columns:\s*1fr/);
 
     // Zero third-party remote-desktop competitor names leaked
@@ -101,8 +105,13 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(heroText).toContain('AIDesk.to');
     expect(heroText).toContain('4K');
     expect(heroText).not.toMatch(/BSL/i);
+    expect(doc.querySelector('meta[name="color-scheme"]')?.getAttribute('content')).toBe('dark');
     const metaDesc = doc.querySelector('meta[name="description"]')?.getAttribute('content') ?? '';
     expect(metaDesc).not.toMatch(/BSL/i);
+    const bodyOutsideAllowedBsl = doc.body.cloneNode(true) as HTMLElement;
+    bodyOutsideAllowedBsl.querySelectorAll('script, style, #license-info, #aikvm').forEach((el) => el.remove());
+    expect(bodyOutsideAllowedBsl.textContent ?? '').not.toMatch(/BSL/i);
+    expect(doc.querySelector('footer')?.textContent ?? '').not.toMatch(/BSL/i);
     const heroCouplet = doc.querySelector('.hero-couplet')?.textContent ?? '';
     expect(heroCouplet.toLowerCase()).not.toContain('aikvm');
 
@@ -302,8 +311,29 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(desktopImgs.slice(0, 3)).toEqual(['imcodes-sidebar.png', 'imcodes0.png', 'imcodes1.png']);
     const stageLink = doc.getElementById('desktop-shot-stage');
     expect(stageLink?.getAttribute('onclick')).toContain('openLightbox(window.__desktopShotIdx || 0)');
-    (dom.window as unknown as { selectDesktopShot: (i: number) => void }).selectDesktopShot(2);
-    expect(doc.getElementById('desktop-shot-main-img')?.getAttribute('src')).toBe('imcodes1.png');
+    const shotWin = dom.window as unknown as {
+      selectDesktopShot: (i: number) => void;
+      __IMCODES_LANDING__: {
+        setLang: (lang: string) => void;
+        I18N: Record<string, Record<string, string>>;
+      };
+    };
+    shotWin.selectDesktopShot(2);
+    const mainImg = doc.getElementById('desktop-shot-main-img') as HTMLImageElement;
+    const mainCap = doc.getElementById('desktop-shot-main-cap')!;
+    expect(mainImg.getAttribute('src')).toBe('imcodes1.png');
+    expect(mainCap.textContent).toBe('Desktop · Global Task Mode (31 Tasks · 6 Servers)');
+    expect(mainImg.getAttribute('alt')).toBe('Desktop · Global Task Mode (31 Tasks · 6 Servers)');
+    shotWin.__IMCODES_LANDING__.setLang('zh-CN');
+    expect(mainImg.getAttribute('src')).toBe('imcodes1.png');
+    expect(mainCap.textContent).toBe(shotWin.__IMCODES_LANDING__.I18N['zh-CN'].dshot_cap_2);
+    expect(mainImg.getAttribute('alt')).toBe(shotWin.__IMCODES_LANDING__.I18N['zh-CN'].dshot_cap_2);
+    shotWin.__IMCODES_LANDING__.setLang('ja');
+    expect(mainCap.textContent).toBe(shotWin.__IMCODES_LANDING__.I18N.ja.dshot_cap_2);
+    expect(mainImg.getAttribute('alt')).toBe(shotWin.__IMCODES_LANDING__.I18N.ja.dshot_cap_2);
+    shotWin.__IMCODES_LANDING__.setLang('en');
+    expect(mainCap.textContent).toBe('Desktop · Global Task Mode (31 Tasks · 6 Servers)');
+    expect(mainImg.getAttribute('alt')).toBe('Desktop · Global Task Mode (31 Tasks · 6 Servers)');
 
     // BSL 1.1 & CLI install / npm fallback remain documented
     expect(doc.querySelector('#license-info')?.textContent).toContain('Business Source License 1.1 / BSL 1.1');
@@ -338,7 +368,17 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     );
     const uniqueDomKeys = Array.from(new Set(domKeys));
 
-    const dynamicDemoKeys = new Set(['demo2_desc', 'demo3_desc']);
+    const dynamicDemoKeys = new Set([
+      'demo2_desc',
+      'demo3_desc',
+      'dshot_cap_1',
+      'dshot_cap_2',
+      'dshot_cap_3',
+      'dshot_cap_4',
+      'dshot_cap_5',
+      'dshot_cap_6',
+    ]);
+    const allowedBslKeys = new Set(['license_note', 'aikvm_oss_note']);
     for (const lang of api.SUPPORTED.filter((l) => l !== 'en')) {
       const dict = api.I18N[lang];
       expect(dict, `missing I18N dictionary for ${lang}`).toBeTruthy();
@@ -346,8 +386,15 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       expect(dict.demo1_desc).toBeTruthy();
       expect(dict.demo2_desc).toBeTruthy();
       expect(dict.demo3_desc).toBeTruthy();
-      expect(dict.badge_lockin).not.toMatch(/BSL/i);
-      expect(dict.hero_intro).not.toMatch(/BSL/i);
+      expect(dict.footer_license).toBeTruthy();
+      for (let i = 0; i <= 6; i++) {
+        expect(dict[`dshot_cap_${i}`], `missing I18N["${lang}"]["dshot_cap_${i}"]`).toBeTruthy();
+      }
+      for (const [k, v] of Object.entries(dict)) {
+        if (!allowedBslKeys.has(k)) {
+          expect(v, `unexpected BSL mention in I18N["${lang}"]["${k}"]`).not.toMatch(/BSL/i);
+        }
+      }
       for (const key of uniqueDomKeys) {
         expect(dict[key], `missing I18N["${lang}"]["${key}"]`).toBeTruthy();
       }
