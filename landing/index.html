@@ -1237,7 +1237,7 @@ footer {
       </div>
       <div class="pain-line" data-i18n="p3_pain"><strong>Pain:</strong> One account hits its weekly cap while another sits idle, and agents on different machines cannot coordinate or react to alerts without manual copy-paste.</div>
       <ul class="pillar-points">
-        <li data-i18n="p3_1">Direct cross-server agent messaging (<code>collab_send</code> / <code>imcodes send</code>) and automatic <strong>7-day quota balancing</strong> across accounts with Execution Pool failover across 18+ native SDK/transport providers (zero vendor lock-in).</li>
+        <li data-i18n="p3_1">Direct cross-server agent messaging (<code>collab_send</code> / <code>imcodes send</code>) and automatic <strong>7-day quota balancing</strong> across accounts — even on a single machine, bind separate OS users signed into different accounts as independent server nodes to balance quotas seamlessly — with Execution Pool failover across 18+ native SDK/transport providers (zero vendor lock-in).</li>
         <li data-i18n="p3_2">Script sessions and built-in timezone-aware Cron automate alerts, webhooks, and CI follow-ups with execution history jump-to-session.</li>
       </ul>
     </article>
@@ -1846,7 +1846,7 @@ const I18N = {
     "p3_title": "多服务器与智能体各自孤岛、周额度冷热不均",
     "p3_badge": "跨服协作 · 7 天额度均衡",
     "p3_pain": "<strong>痛点：</strong>一个账号周额度刷爆，另一个却闲着；不同机器上的智能体互不通信，只能靠人肉复制粘贴传话。",
-    "p3_1": "跨服务器直发协作消息（<code>collab_send</code> / <code>imcodes send</code>），按 <strong>7 天额度</strong>跨账号自动均摊，执行池在 18+ 原生 SDK/传输间自动故障转移（零绑定）。",
+    "p3_1": "跨服务器直发协作消息（<code>collab_send</code> / <code>imcodes send</code>），按 <strong>7 天额度</strong>跨账号自动均摊——即使只有一台机器，也可以开多个系统用户登录不同账号，当作不同服务器节点自动平衡额度——执行池在 18+ 原生 SDK 间无缝切换（零绑定）。",
     "p3_2": "脚本会话与内置时区感知 Cron 自动承接告警、Webhook 与 CI 跟进，执行历史一键跳回会话。",
     "p4_title": "AI 自己批改自己作业、多任务在共享机器撞车",
     "p4_badge": "执行者 × 审计者 · Worktree",
@@ -2016,7 +2016,7 @@ const I18N = {
     "p3_title": "多伺服器與代理各自孤島、週額度冷熱不均",
     "p3_badge": "跨服協作 · 7 天額度均衡",
     "p3_pain": "<strong>痛點：</strong>一個帳號週額度用盡，另一個卻閒置；不同機器上的代理無法協作，只能靠手動複製貼上。",
-    "p3_1": "跨伺服器直發協作訊息（<code>collab_send</code> / <code>imcodes send</code>），依 <strong>7 天額度</strong>跨帳號自動均攤，執行池於 18+ 原生 SDK/傳輸間自動容錯轉移（零綁定）。",
+    "p3_1": "跨伺服器直發協作訊息（<code>collab_send</code> / <code>imcodes send</code>），依 <strong>7 天額度</strong>跨帳號自動均攤——即使只有一台機器，也可開多個系統使用者登入不同帳號，當作不同伺服器節點自動平衡額度——執行池於 18+ 原生 SDK 間無縫切換（零綁定）。",
     "p3_2": "腳本會話與內建時區感知 Cron 自動處理告警、Webhook 與 CI 追蹤，執行紀錄可一鍵跳回會話。",
     "p4_title": "AI 自己批改作業、多任務在共用機器撞車",
     "p4_badge": "執行者 × 稽核者 · Worktree",
@@ -2186,7 +2186,7 @@ const I18N = {
     "p3_title": "孤立したサーバー・エージェントと偏る週間クォータ",
     "p3_badge": "クロスサーバー · 7日枠バランス",
     "p3_pain": "<strong>課題：</strong>あるアカウントは週間上限に到達し別の枠は余るのに、別マシンのエージェント同士は連携できずコピペ中継に追われます。",
-    "p3_1": "サーバー間直接メッセージ（<code>collab_send</code> / <code>imcodes send</code>）と <strong>7 日クォータの自動平準化</strong>、18+ ネイティブ SDK/トランスポート間の Execution Pool フェイルオーバーを搭載。",
+    "p3_1": "サーバー間直接メッセージ（<code>collab_send</code> / <code>imcodes send</code>）と <strong>7 日クォータの自動平準化</strong>（1 台のマシンでも別 OS ユーザーで複数アカウントにログインすれば独立サーバーとして自動分散可能）、18+ ネイティブ SDK 間の Execution Pool フェイルオーバーを搭載。",
     "p3_2": "Script セッションとタイムゾーン対応 Cron でアラート・Webhook・CI フォローを自動化し、履歴からセッションへ即ジャンプ。",
     "p4_title": "AI の自己採点と共有テスト機での衝突",
     "p4_badge": "Executor × Auditor · Worktree",
@@ -2356,7 +2356,7 @@ const I18N = {
     "p3_title": "고립된 서버·에이전트와 불균형한 주간 할당량",
     "p3_badge": "크로스 서버 · 7일 할당량 균형",
     "p3_pain": "<strong>문제:</strong> 한 계정은 주간 한도에 도달했는데 다른 계정은 남아돌고, 다른 머신의 에이전트들은 서로 협업하지 못해 사람이 복붙해야 합니다.",
-    "p3_1": "서버 간 직접 메시징(<code>collab_send</code> / <code>imcodes send</code>), <strong>7일 할당량 자동 균형</strong>, 18+ 네이티브 SDK/트랜스포트 간 Execution Pool 자동 장애 조치.",
+    "p3_1": "서버 간 직접 메시징(<code>collab_send</code> / <code>imcodes send</code>), <strong>7일 할당량 자동 균형</strong>(머신 1대에서도 여러 OS 사용자로 다른 계정에 로그인해 별도 서버 노드처럼 쿼터를 자동 분산 가능), 18+ 네이티브 SDK 간 Execution Pool 자동 장애 조치.",
     "p3_2": "스크립트 세션과 시간대 인식 Cron으로 알림·웹훅·CI 후속 작업을 자동화하고 실행 기록에서 세션으로 즉시 이동.",
     "p4_title": "AI가 스스로 채점하고 공유 테스트 머신에서 충돌",
     "p4_badge": "Executor × Auditor · Worktree",
@@ -2526,7 +2526,7 @@ const I18N = {
     "p3_title": "Servidores y agentes aislados con cuotas semanales desiguales",
     "p3_badge": "Multiservidor · Cuota de 7 días",
     "p3_pain": "<strong>Problema:</strong> Una cuenta agota su límite semanal mientras otra sigue libre, y los agentes en distintas máquinas no se coordinan sin copiar y pegar.",
-    "p3_1": "Mensajería directa entre servidores (<code>collab_send</code> / <code>imcodes send</code>), <strong>balanceo automático de cuotas de 7 días</strong> y failover del Execution Pool entre 18+ transportes SDK nativos.",
+    "p3_1": "Mensajería directa entre servidores (<code>collab_send</code> / <code>imcodes send</code>), <strong>balanceo automático de cuotas de 7 días</strong> (incluso en una sola máquina usando distintos usuarios del SO con varias cuentas como nodos independientes) y failover del Execution Pool entre 18+ transportes SDK nativos.",
     "p3_2": "Sesiones Script y Cron con zona horaria para alertas, webhooks y seguimiento de CI con salto directo a cada sesión.",
     "p4_title": "La IA se califica sola y las tareas chocan en máquinas compartidas",
     "p4_badge": "Executor × Auditor · Worktrees",
@@ -2696,7 +2696,7 @@ const I18N = {
     "p3_title": "Изолированные серверы, агенты и перекос недельных квот",
     "p3_badge": "Кросс-сервер · Квоты за 7 дней",
     "p3_pain": "<strong>Боль:</strong> Один аккаунт упирается в недельный лимит, пока другой простаивает, а агенты на разных машинах не умеют координироваться без копипаста.",
-    "p3_1": "Прямые кросс-серверные сообщения (<code>collab_send</code> / <code>imcodes send</code>), автоматическая <strong>балансировка 7-дневных квот</strong> и failover Execution Pool между 18+ нативными SDK-транспортами.",
+    "p3_1": "Прямые кросс-серверные сообщения (<code>collab_send</code> / <code>imcodes send</code>), автоматическая <strong>балансировка 7-дневных квот</strong> (даже на одной машине через разных системных пользователей с разными аккаунтами как отдельные серверные узлы) и failover Execution Pool между 18+ нативными SDK-транспортами.",
     "p3_2": "Script-сессии и Cron с учётом часового пояса для алертов, вебхуков и CI-контроля с переходом в сессию из истории.",
     "p4_title": "ИИ сам проверяет свою работу, задачи сталкиваются на общих машинах",
     "p4_badge": "Executor × Auditor · Worktree",

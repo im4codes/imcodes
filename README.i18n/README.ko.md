@@ -25,7 +25,7 @@ IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하는
 **해결책:** 최종 `assistant.text`만 구조화된 **문제 → 해결책** 메모리로 추출하고(로그 스팸 제외), 로컬 다국어 임베딩과 서버 `pgvector`로 자동 회상하여 회상 이유·점수·횟수·최근 사용 시각을 카드로 표시합니다. **창·프로젝트·서버·모델 공급자 간 자동 동기화**(선택적 클라우드 동기화 및 워크스페이스 공유 컨텍스트)와 **4계층 압축 방지 영구 아이덴티티**로 규칙을 지키고, **크로스 머신 채팅 기록 열람**(동일/다른 프로젝트)과 메시지 고정으로 끊김 없이 인수인계합니다.
 
 ### 3. 고립된 서버와 에이전트, 불균형한 7일 쿼터
-**해결책:** 서킷 브레이커가 내장된 네이티브 서버 간 에이전트 메시징(서버 간 `collab_send`, 동일 서버 `imcodes send` / `send_im_message`)으로 에이전트끼리 리뷰·빌드·수정을 직접 위임합니다. **7일 쿼터 자동 분산**과 **Execution Pool 페일오버**가 한도 도달 시 18개 이상의 SDK/공급자로 작업을 자동 분산합니다. **Script 세션**과 시간대 지원 **Cron**(`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`)으로 로그·웹훅·CI 실패를 에이전트에 바로 연결합니다.
+**해결책:** 서킷 브레이커가 내장된 네이티브 서버 간 에이전트 메시징(서버 간 `collab_send`, 동일 서버 `imcodes send` / `send_im_message`)으로 에이전트끼리 리뷰·빌드·수정을 직접 위임합니다. **7일 쿼터 자동 분산**과 **Execution Pool 페일오버**가 한도 도달 시 18개 이상의 네이티브 SDK로 작업을 자동 분산합니다. **머신 1대**에서도 여러 OS 사용자로 서로 다른 계정에 로그인해 별도 서버 노드처럼 등록하면 쿼터를 자동 균형 분산할 수 있습니다. **Script 세션**과 시간대 지원 **Cron**(`cron_create` / `cron_list` / `cron_update` / `cron_delete`, `cron_*_self`)으로 로그·웹훅·CI 실패를 에이전트에 바로 연결합니다.
 
 ### 4. AI의 셀프 채점과 공유 테스트 머신 충돌
 **해결책:** 플래그십 Brain이 목표를 의존성 브리프와 번호 체크리스트(`[ ][ ]`, `pair_create`, `pair_task_update`)로 분해하고, 격리된 **git worktree**에서 크로스 벤더 **`Executor × Auditor`** 페어가 테스트와 CI가 통과할 때까지 구조화된 `PASS` / `REWORK`(`pair_verdict`)로 수렴합니다. **공유 리소스 락**(`pair_resource_claim`)으로 테스트 VM·GPU·디렉터리 충돌을 막으며, **Team 토론**(`audit` / `review` / `discuss` / `brainstorm`, `@@all(config)`) 및 턴 단위 **감독 실행**(`off` / `supervised` / `supervised_audit`)도 제공합니다.

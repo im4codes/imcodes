@@ -25,7 +25,7 @@ IM.codes 是一座自託管、源碼可用（[BSL 1.1](#授權條款)）、零�
 **解法：** IM.codes 只將最終 `assistant.text` 提煉為結構化 **問題 → 解決方案** 記憶（拒絕噪音日誌），搭配本地多語言向量與伺服器端 `pgvector` 自動召回，並以可見記憶卡片（召回原因、相關度、召回次數、最近使用時間）自動同步至**跨視窗、跨專案、跨伺服器與跨模型供應商**——可選個人雲端同步與工作區級共享上下文。**四層抗壓縮持久身份**確保長對話壓縮後鐵律絕不遺失。Agent 還能直接讀取**跨機聊天紀錄**（支援同專案或跨專案）實現秒級同步與無縫交接，搭配訊息釘選鎖定關鍵決策。
 
 ### 3. 伺服器、Agent 彼此孤立，7 天額度分配不均
-**解法：** 原生跨服 Agent 通訊（跨服 `collab_send`、同服 `imcodes send` / `send_im_message`）內建熔斷保護，讓不同機器上的 Agent 直接互派評審、建置與修復任務。**7 天額度自動均衡**與可設定的**執行池故障切換**會在觸發限額時自動把任務分流至 18+ CLI/SDK 接入中的其他帳號與模型——徹底告別廠商鎖定。透過 **Script 會話**與內建時區感知 **Cron** 排程任務（`cron_create` / `cron_list` / `cron_update` / `cron_delete` 及 `cron_*_self`），將日誌、Webhook 與 CI 失敗直接接進 Agent。
+**解法：** 原生跨服 Agent 通訊（跨服 `collab_send`、同服 `imcodes send` / `send_im_message`）內建熔斷保護，讓不同機器上的 Agent 直接互派評審、建置與修復任務。**7 天額度自動均衡**與可設定的**執行池故障切換**會在觸發限額時自動把任務分流至 18+ 原生 SDK 接入中的其他帳號與模型——徹底告別廠商鎖定；**即使只有一台機器**，也可以開多個系統使用者登入不同帳號，當作多個獨立伺服器節點自動平衡額度。透過 **Script 會話**與內建時區感知 **Cron** 排程任務（`cron_create` / `cron_list` / `cron_update` / `cron_delete` 及 `cron_*_self`），將日誌、Webhook 與 CI 失敗直接接進 Agent。
 
 ### 4. AI 自己批改自己作業，以及多任務在共享測試機上互相踩踏
 **解法：** 旗艦 Brain 將目標拆解為有相依關係的簡報與編號 `[ ][ ]` 清單（`pair_create`、`pair_task_update`），在隔離的 **git worktree** 中派發跨廠商 **`Executor × Auditor`** 配對循環，依結構化 `PASS` / `REWORK` 裁決（`pair_verdict`）收斂至測試與 CI 全綠。**共享資源鎖**（`pair_resource_claim`）徹底避免多任務搶佔同一台測試機、GPU 或目錄。需要更強把關時，可啟用多 Agent **Team 討論**（`audit` / `review` / `discuss` / `brainstorm`，`@@all(config)`）及輪次級**監督執行**（`off` / `supervised` / `supervised_audit`，支援全域 + 單會話雙層自訂指令）。

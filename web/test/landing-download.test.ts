@@ -117,6 +117,7 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(pillars[1].textContent).toContain('windows, projects, servers, and model providers');
     expect(pillars[1].textContent).toContain('Cross-machine chat history');
     expect(pillars[2].textContent).toContain('7-day quota');
+    expect(pillars[2].textContent).toContain('separate OS users');
     expect(pillars[2].textContent).toContain('Execution Pool');
     expect(pillars[3].textContent).toContain('Executor × Auditor');
     expect(pillars[3].textContent).toContain('pair_resource_claim');
