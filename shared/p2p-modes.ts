@@ -1,6 +1,5 @@
 /** P2P Quick Discussion mode configuration. */
 import type { P2pAdvancedPresetKey, P2pAdvancedRound, P2pContextReducerConfig } from './p2p-advanced.js';
-import type { P2pWorkflowDraft, P2pWorkflowLaunchEnvelope } from './p2p-workflow-types.js';
 
 /** The "config" meta-mode — each session uses its own saved default mode. */
 export const P2P_CONFIG_MODE = 'config' as const;
@@ -30,47 +29,6 @@ export interface P2pSavedConfig {
   advancedRunTimeoutMinutes?: number;
   /** Optional context compression/helper config for advanced workflows. */
   contextReducer?: P2pContextReducerConfig;
-  /**
-   * Versioned advanced workflow draft for smart P2P workflow v1+.
-   * **Legacy single-draft slot.** Retained for backwards compatibility with
-   * configs saved before the workflow-library refactor (R3 v2 PR-ι). New
-   * code should prefer `workflowLibrary` + `activeWorkflowId`. On load,
-   * `migrateLegacyWorkflowDraft` (in `shared/p2p-workflow-library.ts`) lifts
-   * a present `workflowDraft` into the library when no library exists yet.
-   */
-  workflowDraft?: P2pWorkflowDraft;
-  /** Optional saved launch envelope for scheduled/supervised advanced workflow launch. */
-  workflowLaunchEnvelope?: P2pWorkflowLaunchEnvelope;
-  /**
-   * R3 v2 PR-ι — Multi-workflow library. Each entry is an independently
-   * editable `P2pWorkflowDraft` with its own id + title. Users can name,
-   * duplicate, and delete entries through the `P2pConfigPanel` advanced
-   * tab. The currently active workflow (used by P2P launches) is selected
-   * via `activeWorkflowId`. Library size is capped by
-   * `P2P_WORKFLOW_LIBRARY_MAX_ENTRIES` to keep the saved-config payload
-   * bounded.
-   */
-  workflowLibrary?: P2pWorkflowDraft[];
-  /**
-   * R3 v2 PR-ι — Identifier (matching `P2pWorkflowDraft.id`) of the
-   * currently active workflow in `workflowLibrary`. When unset, the first
-   * library entry (or the legacy `workflowDraft`) is treated as active.
-   * Reading is centralised through `getActiveWorkflowFromConfig` so the
-   * resolution rules cannot drift between UI and launch envelope code.
-   */
-  activeWorkflowId?: string;
-  /**
-   * R3 PR-α follow-up — UI-managed allowlist of executable absolute paths
-   * (or `PATH`-relative basenames) that script nodes in this config's
-   * advanced workflow are permitted to spawn. Maintained in
-   * `P2pConfigPanel` → "Allowed executables" and round-tripped through
-   * the launch envelope (`P2pWorkflowLaunchEnvelope.allowedExecutables`).
-   *
-   * Empty list means script bind rejects every executable with
-   * `script_executable_denied`. Per-entry constraints (visible-ASCII,
-   * ≤256 bytes, ≤64 entries) live in `validateP2pWorkflowLaunchEnvelope`.
-   */
-  allowedExecutables?: string[];
 }
 
 

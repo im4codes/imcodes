@@ -704,7 +704,7 @@ describe('mobile-navigation-gestures', () => {
       'fb-conflict-overlay',
       'html-fullscreen-preview',
       'onboarding-overlay',
-      'openspec-auto-details-backdrop',
+      'openspec-auto-launcher-backdrop',
       'cloud-docs-modal-backdrop',
       'qp-backdrop',
       'controls-composer-backdrop',

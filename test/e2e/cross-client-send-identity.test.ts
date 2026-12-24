@@ -17,7 +17,7 @@ import { getProjectionDbPath } from '../../src/daemon/timeline-projection.js';
 import { replayTransportHistory } from '../../src/daemon/transport-history.js';
 import { isKnownTestSessionLike } from '../../shared/test-session-guard.js';
 import { TIMELINE_MESSAGES, TIMELINE_PROTOCOL_CAPABILITY, TIMELINE_PROTOCOL_REVISION } from '../../shared/timeline-protocol.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { TRANSPORT_MSG } from '../../shared/transport-events.js';
 import { SESSION_SEND_DELIVERY_MODES } from '../../shared/session-send-delivery.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
@@ -134,7 +134,7 @@ describe('one stable send across independent desktop and phone clients', () => {
       if (!url.pathname.startsWith('/api/server/')) return;
       wss.handleUpgrade(req, socket, head, (peer) => {
         peers.set(peer, url.searchParams.get('ticket') ?? 'receiver');
-        send(peer, { type: P2P_WORKFLOW_MSG.DAEMON_HELLO, daemonId: 'synthetic-daemon', helloEpoch: 1, sentAt: Date.now(),
+        send(peer, { type: P2P_MSG.DAEMON_HELLO, daemonId: 'synthetic-daemon', helloEpoch: 1, sentAt: Date.now(),
           capabilities: [TIMELINE_PROTOCOL_CAPABILITY], timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY, timelineProtocolRevision: TIMELINE_PROTOCOL_REVISION });
         peer.on('message', (bytes) => {
           const command = JSON.parse(bytes.toString());

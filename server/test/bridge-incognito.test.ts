@@ -19,7 +19,7 @@ import {
   TIMELINE_RESPONSE_STATUS,
 } from '../../shared/timeline-protocol.js';
 import { TIMELINE_REQUEST_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-types.js';
 import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '../../shared/cc-presets.js';
 import { dispatchPush } from '../src/routes/push.js';
@@ -289,7 +289,7 @@ describe('server WsBridge incognito privacy isolation (F3)', () => {
 
     // Daemon advertises capabilities WITHOUT session-incognito-v1 (stale daemon)
     daemonWs.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: serverId,
       capabilities: ['timeline.v1'],
       helloEpoch: 1,

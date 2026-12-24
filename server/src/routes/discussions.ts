@@ -16,7 +16,7 @@ import {
   insertDiscussionComment,
   type DbOrchestrationRun,
 } from '../db/queries.js';
-import { sanitizeLegacyP2pProgressSnapshot } from '../p2p-workflow-sanitize.js';
+import { projectPublicP2pProgressSnapshot } from '../p2p-run-public-projection.js';
 import { requireAuth, resolveServerMembershipRole, resolveServerRole } from '../security/authorization.js';
 import { randomHex } from '../security/crypto.js';
 import {
@@ -51,14 +51,16 @@ type SanitizedDbOrchestrationRun = DbOrchestrationRun & {
  * diagnostic codes (currently only `legacy_progress_snapshot_sanitized`).
  */
 function sanitizeRunRow(row: DbOrchestrationRun): SanitizedDbOrchestrationRun {
-  const result = sanitizeLegacyP2pProgressSnapshot(row.progress_snapshot ?? '', {
+  const projected = projectPublicP2pProgressSnapshot(row.progress_snapshot ?? '', {
     runId: row.id,
     workflowId: row.discussion_id,
+    status: row.status,
+    updatedAt: row.updated_at,
   });
   return {
     ...row,
-    progress_snapshot: JSON.stringify(result.snapshot),
-    progress_snapshot_diagnostics: result.diagnostic ? [result.diagnostic.code] : [],
+    progress_snapshot: JSON.stringify(projected),
+    progress_snapshot_diagnostics: [],
   };
 }
 

@@ -40,9 +40,6 @@ const mocks = vi.hoisted(() => {
     getP2pRun: vi.fn<(id: string) => { dedicatedExecutionRouting?: { limits?: unknown } } | undefined>(
       () => undefined,
     ),
-    getOpenSpecAutoDeliverRun: vi.fn<(id: string) => { dedicatedExecutionRouting?: { limits?: unknown } } | undefined>(
-      () => undefined,
-    ),
   };
 });
 
@@ -71,10 +68,6 @@ vi.mock('../../src/util/logger.js', () => ({
 
 vi.mock('../../src/daemon/p2p-orchestrator.js', () => ({
   getP2pRun: mocks.getP2pRun,
-}));
-
-vi.mock('../../src/daemon/openspec-auto-deliver-orchestrator.js', () => ({
-  getOpenSpecAutoDeliverRun: mocks.getOpenSpecAutoDeliverRun,
 }));
 
 import { createExecutionClone, type ExecutionCloneRequest } from '../../src/daemon/execution-clone.js';
@@ -145,7 +138,6 @@ beforeEach(() => {
   mocks.sessions.clear();
   vi.clearAllMocks();
   mocks.getP2pRun.mockReturnValue(undefined);
-  mocks.getOpenSpecAutoDeliverRun.mockReturnValue(undefined);
 });
 
 describe('execution-clone cap integrity (N2 — MCP cannot bypass a tighter per-run cap)', () => {

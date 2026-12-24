@@ -39,13 +39,7 @@ import { getDiskUsage, refreshDiskUsage } from './disk-usage.js';
 import { getMemoryShortRefHealth } from '../context/memory-short-ref.js';
 import type { MemoryShortRefHealth } from '../../shared/memory-short-ref-health.js';
 import { recordDaemonServerLinkStatus } from '../util/daemon-status.js';
-import {
-  P2P_WORKFLOW_IMPLEMENTATION_CAPABILITY_V1,
-  P2P_WORKFLOW_CAPABILITY_V1,
-  P2P_WORKFLOW_OPENSPEC_ARTIFACTS_CAPABILITY_V1,
-  type P2pWorkflowCapability,
-} from '../../shared/p2p-workflow-constants.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { SESSION_GROUP_CLONE_CAPABILITY_V1 } from '../../shared/session-group-clone.js';
 import {
   TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
@@ -637,11 +631,7 @@ export class ServerLink {
   private lastDataPlaneBackpressureLogAt = 0;
   private suppressedDataPlaneBackpressureLogs = 0;
   private dataPlaneQueueStartedAt: number | null = null;
-  private p2pWorkflowCapabilities: readonly string[] = [
-    P2P_WORKFLOW_CAPABILITY_V1,
-    P2P_WORKFLOW_OPENSPEC_ARTIFACTS_CAPABILITY_V1,
-    P2P_WORKFLOW_IMPLEMENTATION_CAPABILITY_V1,
-  ];
+  private p2pWorkflowCapabilities: readonly string[] = [];
   private lastRuntimeLinkStatusWriteAt = 0;
   private connectionGeneration = 0;
   private lastOpenGeneration = 0;
@@ -1688,7 +1678,7 @@ export class ServerLink {
     });
   }
 
-  updateP2pWorkflowCapabilities(capabilities: readonly (P2pWorkflowCapability | string)[]): void {
+  updateP2pWorkflowCapabilities(capabilities: readonly string[]): void {
     const next = [...new Set(capabilities)].sort();
     if (
       next.length === this.p2pWorkflowCapabilities.length &&
@@ -1746,7 +1736,7 @@ export class ServerLink {
     this.helloEpoch++;
     this.lastHelloSentAt = sentAt;
     this.send({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: this.serverId,
       capabilities: this.getDaemonCapabilities(),
       timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,

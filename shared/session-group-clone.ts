@@ -439,8 +439,9 @@ export function cloneP2pConfigWithSessionRemap(
     remapOptionalSessionName(config.contextReducer, 'templateSession', sessionNameMap, 'contextReducer.templateSession', remappedPaths);
   }
 
-  if (isRecord(config.workflowLaunchEnvelope)) {
-    const envelope = config.workflowLaunchEnvelope as Record<string, unknown>;
+  const legacyConfig = config as unknown as Record<string, unknown>;
+  if (isRecord(legacyConfig.workflowLaunchEnvelope)) {
+    const envelope = legacyConfig.workflowLaunchEnvelope as Record<string, unknown>;
     if (isRecord(envelope.launchContext)) {
       remapOptionalSessionName(
         envelope.launchContext,
@@ -476,8 +477,8 @@ export function cloneP2pConfigWithSessionRemap(
 
   scanWarningOnlyString(config.extraPrompt, 'extraPrompt', sourceSessionNames, warnings);
   scanWorkflowPromptWarnings(config.advancedRounds, 'advancedRounds', sourceSessionNames, warnings);
-  scanWorkflowPromptWarnings(config.workflowDraft, 'workflowDraft', sourceSessionNames, warnings);
-  scanWorkflowPromptWarnings(config.workflowLibrary, 'workflowLibrary', sourceSessionNames, warnings);
+  scanWorkflowPromptWarnings(legacyConfig.workflowDraft, 'workflowDraft', sourceSessionNames, warnings);
+  scanWorkflowPromptWarnings(legacyConfig.workflowLibrary, 'workflowLibrary', sourceSessionNames, warnings);
 
   config.updatedAt = now;
   return { config, warnings, remappedPaths };

@@ -16,12 +16,11 @@ import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { DAEMON_UPGRADE_BLOCK_REASON } from '@shared/daemon-upgrade.js';
 import type { ResourceChangedMessage } from '@shared/resource-events.js';
 import { P2P_CONFIG_MSG } from '@shared/p2p-config-events.js';
-import { P2P_WORKFLOW_MSG, isP2pWorkflowRequestId } from '@shared/p2p-workflow-messages.js';
+import { P2P_CAPABILITY_FRESHNESS_TTL_MS, P2P_MSG, isP2pRequestId } from '@shared/p2p-messages.js';
 import { TRANSPORT_EVENT } from '@shared/transport-events.js';
 import type { DiskUsage } from '@shared/disk-usage.js';
 import type { EmbeddingStatus } from '@shared/embedding-status.js';
 import type { MemoryShortRefHealth } from '@shared/memory-short-ref-health.js';
-import { P2P_CAPABILITY_FRESHNESS_TTL_MS } from '@shared/p2p-workflow-constants.js';
 import { TRANSPORT_MSG } from '@shared/transport-events.js';
 import { DAEMON_COMMAND_TYPES } from '@shared/daemon-command-types.js';
 import {
@@ -333,20 +332,20 @@ export type ServerMessage =
   | FsReadResponse
   | FsGitStatusResponse
   | { type: 'file.search_response'; requestId: string; results: string[]; error?: string }
-  | { type: typeof P2P_WORKFLOW_MSG.DAEMON_HELLO; daemonId: string; capabilities: string[]; helloEpoch: number; sentAt: number; timelineProtocolRevision?: number; timelineProtocolCapability?: string; buildInfo?: DaemonBuildInfo }
-  | { type: typeof P2P_WORKFLOW_MSG.RUN_UPDATE; run: any }
-  | { type: typeof P2P_WORKFLOW_MSG.RUN_SAVE; run: any }
+  | { type: typeof P2P_MSG.DAEMON_HELLO; daemonId: string; capabilities: string[]; helloEpoch: number; sentAt: number; timelineProtocolRevision?: number; timelineProtocolCapability?: string; buildInfo?: DaemonBuildInfo }
+  | { type: typeof P2P_MSG.RUN_UPDATE; run: any }
+  | { type: typeof P2P_MSG.RUN_SAVE; run: any }
   | { type: typeof P2P_CONFIG_MSG.SAVE_RESPONSE; requestId: string; scopeSession: string; ok: boolean; error?: string }
-  | { type: typeof P2P_WORKFLOW_MSG.CONFLICT; existingRunId: string; initiatorSession: string; commandId: string }
+  | { type: typeof P2P_MSG.CONFLICT; existingRunId: string; initiatorSession: string; commandId: string }
   | { type: 'subsession.created'; id: string; sessionName: string; sessionInstanceId?: string; runtimeEpoch?: string; activityGeneration?: import('../../shared/session-activity-types.js').ActivityGenerationLike; sessionType: string; cwd?: string; label?: string; parentSession?: string; state?: string; runtimeType?: 'process' | 'transport' | null; providerId?: string | null; providerSessionId?: string | null; ccPresetId?: string | null; requestedModel?: string | null; activeModel?: string | null; contextNamespace?: import('../../shared/session-context-bootstrap.js').SessionContextBootstrapState['contextNamespace'] | null; contextNamespaceDiagnostics?: string[] | null; contextRemoteProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness | null; contextLocalProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness | null; contextRetryExhausted?: boolean | null; contextSharedPolicyOverride?: import('../../shared/context-types.js').SharedScopePolicyOverride | null; transportConfig?: Record<string, unknown> | null; supervisionMode?: import('../../shared/supervision-config.js').SupervisionMode | null; supervisionHeartbeat?: import('../../shared/supervision-heartbeat.js').SupervisionHeartbeatSnapshot | null; qwenModel?: string | null; qwenAuthType?: string | null; qwenAvailableModels?: string[] | null; codexAvailableModels?: string[] | null; modelDisplay?: string | null; planLabel?: string | null; permissionLabel?: string | null; quotaLabel?: string | null; quotaUsageLabel?: string | null; quotaMeta?: import('../../shared/provider-quota.js').ProviderQuotaMeta | null; codexCreditsBalance?: string | null; codexCreditsHasCredits?: boolean | null; codexCreditsUnlimited?: boolean | null; effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null; transportPendingMessageEntries?: TransportPendingMessageEntry[]; queueEpoch?: string; queueAuthorityId?: string; failedMessageEntries?: TransportPendingMessageEntry[]; pendingMessageVersion?: number; transportPendingMessageVersion?: number }
   | { type: typeof SUBSESSION_CREATED_BATCH_MSG; items: Array<Extract<ServerMessage, { type: 'subsession.created' }>> }
   | { type: 'subsession.sync'; id: string; sessionName?: string; sessionInstanceId?: string; runtimeEpoch?: string; activityGeneration?: import('../../shared/session-activity-types.js').ActivityGenerationLike; state?: string; cwd?: string; label?: string; ccPresetId?: string | null; requestedModel?: string | null; activeModel?: string | null; providerId?: string | null; contextNamespace?: import('../../shared/session-context-bootstrap.js').SessionContextBootstrapState['contextNamespace'] | null; contextNamespaceDiagnostics?: string[] | null; contextRemoteProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness | null; contextLocalProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness | null; contextRetryExhausted?: boolean | null; contextSharedPolicyOverride?: import('../../shared/context-types.js').SharedScopePolicyOverride | null; transportConfig?: Record<string, unknown> | null; supervisionHeartbeat?: import('../../shared/supervision-heartbeat.js').SupervisionHeartbeatSnapshot | null; qwenModel?: string | null; codexAvailableModels?: string[] | null; modelDisplay?: string | null; planLabel?: string | null; permissionLabel?: string | null; quotaLabel?: string | null; quotaUsageLabel?: string | null; quotaMeta?: import('../../shared/provider-quota.js').ProviderQuotaMeta | null; codexCreditsBalance?: string | null; codexCreditsHasCredits?: boolean | null; codexCreditsUnlimited?: boolean | null; effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null; transportPendingMessageEntries?: TransportPendingMessageEntry[]; queueEpoch?: string; queueAuthorityId?: string; failedMessageEntries?: TransportPendingMessageEntry[]; pendingMessageVersion?: number; transportPendingMessageVersion?: number }
   | { type: 'subsession.removed'; id: string; sessionName: string }
-  | { type: typeof P2P_WORKFLOW_MSG.RUN_STARTED; runId: string; session: string }
-  | { type: typeof P2P_WORKFLOW_MSG.CANCEL_RESPONSE; runId: string; ok: boolean }
-  | { type: typeof P2P_WORKFLOW_MSG.STATUS_RESPONSE; requestId: string; runId?: string; run?: any; runs?: any[]; error?: string }
-  | { type: typeof P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE; requestId: string; discussions: Array<{ id: string; fileName: string; path?: string; preview: string; mtime: number }> }
-  | { type: typeof P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE; id?: string; requestId: string; content?: string; error?: string }
+  | { type: typeof P2P_MSG.RUN_STARTED; runId: string; session: string }
+  | { type: typeof P2P_MSG.CANCEL_RESPONSE; runId: string; ok: boolean }
+  | { type: typeof P2P_MSG.STATUS_RESPONSE; requestId: string; runId?: string; run?: any; runs?: any[]; error?: string }
+  | { type: typeof P2P_MSG.LIST_DISCUSSIONS_RESPONSE; requestId: string; discussions: Array<{ id: string; fileName: string; path?: string; preview: string; mtime: number }> }
+  | { type: typeof P2P_MSG.READ_DISCUSSION_RESPONSE; id?: string; requestId: string; content?: string; error?: string }
   | { type: typeof CC_PRESET_MSG.LIST_RESPONSE; requestId?: string; presets: CcPreset[]; version?: string }
   | { type: typeof CC_PRESET_MSG.SAVE_RESPONSE; requestId?: string; ok: boolean; version?: string; presets?: CcPreset[]; conflict?: boolean; error?: string }
   | { type: typeof CC_PRESET_MSG.DISCOVER_MODELS_RESPONSE; requestId?: string; presetName: string; ok: boolean; preset?: CcPreset; presets?: CcPreset[]; version?: string; models?: CcPresetModelInfo[]; endpoint?: string; error?: string }
@@ -548,7 +547,7 @@ const OWNED_DATA_REQUEST_RATE_LIMIT = 64;
 function createP2pWorkflowRequestId(): string {
   const requestId = globalThis.crypto?.randomUUID?.()
     ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-  if (!isP2pWorkflowRequestId(requestId)) {
+  if (!isP2pRequestId(requestId)) {
     throw new Error('Generated invalid P2P workflow requestId');
   }
   return requestId;
@@ -2190,12 +2189,12 @@ export class WsClient {
    * here too (PR review checklist item).
    */
   private static readonly DAEMON_ORIGIN_MESSAGE_TYPES: ReadonlySet<string> = new Set<string>([
-    P2P_WORKFLOW_MSG.DAEMON_HELLO,
-    P2P_WORKFLOW_MSG.RUN_UPDATE,
-    P2P_WORKFLOW_MSG.RUN_SAVE,
-    P2P_WORKFLOW_MSG.STATUS_RESPONSE,
-    P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE,
-    P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE,
+    P2P_MSG.DAEMON_HELLO,
+    P2P_MSG.RUN_UPDATE,
+    P2P_MSG.RUN_SAVE,
+    P2P_MSG.STATUS_RESPONSE,
+    P2P_MSG.LIST_DISCUSSIONS_RESPONSE,
+    P2P_MSG.READ_DISCUSSION_RESPONSE,
     DAEMON_STATS_MSG,
     // Link-worker liveness: the daemon's own process produced it moments ago.
     DAEMON_LIVENESS_MSG,
@@ -2267,7 +2266,7 @@ export class WsClient {
   }
 
   private handleDaemonHelloMessage(msg: ServerMessage): void {
-    if (msg.type !== P2P_WORKFLOW_MSG.DAEMON_HELLO) return;
+    if (msg.type !== P2P_MSG.DAEMON_HELLO) return;
     const daemonId = typeof msg.daemonId === 'string' ? msg.daemonId.trim() : '';
     const helloEpoch = typeof msg.helloEpoch === 'number' && Number.isFinite(msg.helloEpoch) ? msg.helloEpoch : null;
     const sentAt = typeof msg.sentAt === 'number' && Number.isFinite(msg.sentAt) ? msg.sentAt : null;
@@ -2313,22 +2312,22 @@ export class WsClient {
     const runId = typeof runIdOrScope === 'string' ? runIdOrScope : undefined;
     const requestScope = typeof runIdOrScope === 'object' ? runIdOrScope : scope;
     this.send(runId
-      ? { type: P2P_WORKFLOW_MSG.STATUS, requestId, runId, ...this.buildP2pWorkflowRequestPayload(requestScope) }
-      : { type: P2P_WORKFLOW_MSG.STATUS, requestId, ...this.buildP2pWorkflowRequestPayload(requestScope) });
+      ? { type: P2P_MSG.STATUS, requestId, runId, ...this.buildP2pWorkflowRequestPayload(requestScope) }
+      : { type: P2P_MSG.STATUS, requestId, ...this.buildP2pWorkflowRequestPayload(requestScope) });
     this.trackP2pWorkflowRequest(requestId);
     return requestId;
   }
 
   p2pListDiscussions(scope?: P2pWorkflowRequestScope): string {
     const requestId = createP2pWorkflowRequestId();
-    this.send({ type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS, requestId, ...this.buildP2pWorkflowRequestPayload(scope) });
+    this.send({ type: P2P_MSG.LIST_DISCUSSIONS, requestId, ...this.buildP2pWorkflowRequestPayload(scope) });
     this.trackP2pWorkflowRequest(requestId);
     return requestId;
   }
 
   p2pReadDiscussion(id: string, scope?: P2pWorkflowRequestScope): string {
     const requestId = createP2pWorkflowRequestId();
-    this.send({ type: P2P_WORKFLOW_MSG.READ_DISCUSSION, requestId, id, ...this.buildP2pWorkflowRequestPayload(scope) });
+    this.send({ type: P2P_MSG.READ_DISCUSSION, requestId, id, ...this.buildP2pWorkflowRequestPayload(scope) });
     this.trackP2pWorkflowRequest(requestId);
     return requestId;
   }
@@ -3668,7 +3667,7 @@ export class WsClient {
         this.taskPairEngineEnvDisabled = false;
       }
     }
-    if (msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO) {
+    if (msg.type === P2P_MSG.DAEMON_HELLO) {
       this.handleDaemonHelloMessage(msg);
     }
     if (
@@ -3845,9 +3844,9 @@ export class WsClient {
 
   private settleP2pWorkflowRequest(msg: ServerMessage): void {
     if (
-      msg.type === P2P_WORKFLOW_MSG.STATUS_RESPONSE ||
-      msg.type === P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE ||
-      msg.type === P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE
+      msg.type === P2P_MSG.STATUS_RESPONSE ||
+      msg.type === P2P_MSG.LIST_DISCUSSIONS_RESPONSE ||
+      msg.type === P2P_MSG.READ_DISCUSSION_RESPONSE
     ) {
       this.clearP2pWorkflowPendingRequest(msg.requestId);
     }

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '@shared/p2p-messages.js';
 import { DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
 import { PROVIDER_AUTH_MSG, PROVIDER_AUTH_STATUS } from '@shared/provider-auth.js';
 import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
@@ -1200,7 +1200,6 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
     onRestoreQuickClosed,
     onOpenMaximized,
     onVisualOrderChange,
-    onViewAutoDeliver,
     onViewCron,
     onViewDiscussions,
     onViewDiscussion,
@@ -1209,12 +1208,6 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
     subSessions,
     discussions = [],
     totalRunningDiscussions = 0,
-    openSpecAutoProjection,
-    openSpecAutoCompact,
-    onOpenSpecAutoView,
-    onOpenSpecAutoStop,
-    onOpenSpecAutoToggleCompact,
-    onOpenSpecAutoHide,
     desktopLayoutCapable,
     collapsed,
     desktopLayout,
@@ -1226,8 +1219,6 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
     onTeamDiscussionLayoutChange,
     teamDiscussionRailHost,
     daemonBadgeState,
-    nonDevActiveAutoDeliverRuns = [],
-    onStopAutoDeliverRun,
     nonDevActiveDiscussions = [],
     nonDevStoppingDiscussionIds,
     nonDevFailedStopDiscussionIds,
@@ -1236,7 +1227,6 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
       data-testid="app-shell-subsession-bar"
       data-running-discussions={String(totalRunningDiscussions)}
       data-nondev-discussions={JSON.stringify(nonDevActiveDiscussions.map((d: any) => d.id))}
-      data-nondev-auto-runs={JSON.stringify(nonDevActiveAutoDeliverRuns.map((r: any) => r.runId))}
       data-collapsed={String(collapsed)}
       data-desktop-layout={desktopLayout}
       data-desktop-dock-side={desktopDockSide}
@@ -1292,19 +1282,6 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
           >team-bottom</button>
         </>
       )}
-      {openSpecAutoProjection && (
-        <div
-          data-testid="app-shell-auto-deliver-runbar"
-          data-compact={String(openSpecAutoCompact)}
-          data-run-id={openSpecAutoProjection.runId}
-        >
-          {openSpecAutoProjection.changeName}
-          <button onClick={onOpenSpecAutoView}>subbar-auto-deliver-view</button>
-          <button onClick={onOpenSpecAutoStop}>subbar-auto-deliver-stop-run</button>
-          <button onClick={onOpenSpecAutoToggleCompact}>subbar-auto-deliver-compact-run</button>
-          <button onClick={onOpenSpecAutoHide}>subbar-auto-deliver-hide-run</button>
-        </div>
-      )}
       {discussions.map((discussion: any) => (
         <div
           key={discussion.id}
@@ -1332,7 +1309,6 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
       {subSessions?.map((sub: any) => (
         <button key={`max-${sub.id}`} onClick={() => onOpenMaximized?.(sub.id)}>subbar-open-max-{sub.id}</button>
       ))}
-      <button onClick={onViewAutoDeliver}>subbar-auto-deliver</button>
       <button onClick={onViewCron}>subbar-cron</button>
       <button onClick={onViewDiscussions}>subbar-discussions</button>
       <button onClick={() => onViewDiscussion?.('disc-1')}>subbar-discussion</button>
@@ -1348,17 +1324,6 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
           onClick={() => onStopDiscussion?.(d.id)}
         >
           stop-{d.id}
-        </button>
-      ))}
-      {nonDevActiveAutoDeliverRuns?.map((r: any) => (
-        <button
-          key={`nd-a-${r.runId}`}
-          data-testid={`mock-nd-stop-auto-${r.runId}`}
-          data-stop-failed={r.failed ? 'true' : undefined}
-          disabled={r.stopPending === true}
-          onClick={() => onStopAutoDeliverRun?.(r.runId)}
-        >
-          stop-{r.runId}
         </button>
       ))}
     </div>
@@ -3875,7 +3840,7 @@ describe('App shell', () => {
       const ws = await getActiveWsClient();
       await act(async () => {
         ws.emit({
-          type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+          type: P2P_MSG.RUN_UPDATE,
           run: {
             id: 'run-team-rail',
             status: 'running',
@@ -3914,7 +3879,7 @@ describe('App shell', () => {
       const refreshedWs = await getActiveWsClient();
       await act(async () => {
         refreshedWs.emit({
-          type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+          type: P2P_MSG.RUN_UPDATE,
           run: {
             id: 'run-team-rail-refresh',
             status: 'running',
@@ -7578,7 +7543,7 @@ describe('App shell', () => {
 
     await act(async () => {
       ws.emit({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: {
           id: 'run-status-bar',
           status: 'running',
@@ -7603,7 +7568,7 @@ describe('App shell', () => {
 
     await act(async () => {
       ws.emit({
-        type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+        type: P2P_MSG.STATUS_RESPONSE,
         requestId: 'p2p-status-empty',
         runs: [],
       });
@@ -7616,7 +7581,7 @@ describe('App shell', () => {
 
     await act(async () => {
       ws.emit({
-        type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+        type: P2P_MSG.STATUS_RESPONSE,
         requestId: 'p2p-status-missing',
         runId: 'run-status-bar',
         run: null,
@@ -7683,7 +7648,7 @@ describe('App shell', () => {
     await act(async () => {
       ws.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
       ws.emit({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: {
           id: 'run-alpha-sub-only',
           status: 'running',
@@ -8326,359 +8291,6 @@ describe('App shell', () => {
       await waitFor(() => {
         expect(Number((discussionsPanel as HTMLElement).style.zIndex)).toBeGreaterThan(Number((subWindow as HTMLElement).style.zIndex));
       });
-    } finally {
-      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
-    }
-  }, 20_000);
-
-  it('opens the Auto Deliver list from the sub-session toolbar status button', async () => {
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
-    localStorage.setItem('rcc_server', 'srv-1');
-    localStorage.setItem('rcc_session', 'deck_alpha_brain');
-
-    const { App } = await importApp();
-    render(<App />);
-
-    await waitFor(() => expect(wsInstances.length).toBe(1));
-    fireEvent.click(screen.getByText('subbar-auto-deliver'));
-
-    expect(await screen.findByText('discussions-page')).toBeTruthy();
-    expect(screen.getByTestId('discussions-initial-tab').textContent).toBe('auto');
-  }, 20_000);
-
-  it('renders the Auto Deliver runbar in the global sub-session toolbar and persists compact presentation locally', async () => {
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
-    localStorage.setItem('rcc_server', 'srv-1');
-    localStorage.setItem('rcc_session', 'deck_alpha_brain');
-
-    const { App } = await importApp();
-    render(<App />);
-
-    expect(await screen.findByText('session-tabs')).toBeTruthy();
-    const ws = await getActiveWsClient();
-
-    await act(async () => {
-      ws.emit({
-        type: 'openspec_auto_deliver.projection',
-        projection: {
-          runId: 'auto-global-1',
-          projectionVersion: 1,
-          visibility: 'full',
-          changeName: 'openspec-auto-delivery',
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          launchedFromSessionName: 'deck_alpha_brain',
-          targetImplementationSessionName: 'deck_alpha_brain',
-          taskStats: { total: 84, checked: 80, unchecked: 4 },
-          canStop: true,
-        },
-      });
-    });
-
-    const runbar = await screen.findByTestId('app-shell-auto-deliver-runbar');
-    expect(runbar.textContent).toContain('openspec-auto-delivery');
-    expect(runbar.getAttribute('data-compact')).toBe('false');
-
-    await act(async () => {
-      ws.emit({ type: 'p2p.status_response', runs: [] });
-    });
-    expect(screen.getByTestId('app-shell-auto-deliver-runbar').textContent).toContain('openspec-auto-delivery');
-
-    await act(async () => {
-      ws.emit({
-        type: 'openspec_auto_deliver.status_projection',
-        projection: {
-          runId: 'auto-global-1',
-          projectionVersion: 0,
-          visibility: 'full',
-          changeName: 'stale-change',
-          status: 'stopped',
-          stage: 'stopped',
-          terminal: true,
-          launchedFromSessionName: 'deck_alpha_brain',
-          targetImplementationSessionName: 'deck_alpha_brain',
-          taskStats: { total: 1, checked: 1, unchecked: 0 },
-          canStop: false,
-        },
-      });
-      ws.emit({
-        type: 'openspec_auto_deliver.list_response',
-        rows: [
-          {
-            runId: 'bad-list-row',
-            projectionVersion: Number.POSITIVE_INFINITY,
-            visibility: 'full',
-            changeName: 'bad-list-row-change',
-            status: 'active',
-            stage: 'implementation_task_loop',
-            owningMainSessionName: 'deck_alpha_brain',
-          },
-        ],
-      });
-    });
-    expect(screen.getByTestId('app-shell-auto-deliver-runbar').textContent).toContain('openspec-auto-delivery');
-    expect(screen.getByTestId('app-shell-auto-deliver-runbar').textContent).not.toContain('stale-change');
-    expect(screen.getByTestId('app-shell-auto-deliver-runbar').textContent).not.toContain('bad-list-row-change');
-
-    fireEvent.click(screen.getByText('subbar-auto-deliver-compact-run'));
-    expect(screen.getByTestId('app-shell-auto-deliver-runbar').getAttribute('data-compact')).toBe('true');
-    expect(localStorage.getItem('rcc_openspec_auto_runbar_compact')).toBe('1');
-
-    await act(async () => {
-      ws.emit({
-        type: 'openspec_auto_deliver.status_projection',
-        projection: {
-          runId: 'auto-global-1',
-          projectionVersion: 4,
-          visibility: 'full',
-          changeName: 'openspec-auto-delivery',
-          status: 'implementation_audit_repair',
-          stage: 'implementation_audit_repair',
-          launchedFromSessionName: 'deck_alpha_brain',
-          targetImplementationSessionName: 'deck_alpha_brain',
-          taskStats: { total: 84, checked: 82, unchecked: 2 },
-          canStop: true,
-        },
-      });
-    });
-    expect(screen.getByTestId('app-shell-auto-deliver-runbar').getAttribute('data-compact')).toBe('true');
-
-    fireEvent.click(screen.getByText('subbar-auto-deliver-view'));
-    expect(await screen.findByTestId('openspec-auto-details')).toBeTruthy();
-
-    const confirmSpy = vi.spyOn(window, 'confirm');
-    fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
-    expect(confirmSpy).not.toHaveBeenCalled();
-    expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'openspec_auto_deliver.stop' }));
-    fireEvent.click(await screen.findByTestId('openspec-auto-stop-confirm'));
-    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'openspec_auto_deliver.stop',
-      runId: 'auto-global-1',
-      sessionName: 'deck_alpha_brain',
-    }));
-    confirmSpy.mockRestore();
-
-    fireEvent.click(screen.getByText('subbar-auto-deliver-hide-run'));
-    expect(screen.queryByTestId('app-shell-auto-deliver-runbar')).toBeNull();
-
-    await act(async () => {
-      ws.emit({
-        type: 'openspec_auto_deliver.projection',
-        projection: {
-          runId: 'auto-global-2',
-          projectionVersion: 1,
-          visibility: 'full',
-          changeName: 'second-change',
-          status: 'spec_audit_repair',
-          stage: 'spec_audit_repair',
-          launchedFromSessionName: 'deck_alpha_brain',
-          targetImplementationSessionName: 'deck_alpha_brain',
-          taskStats: { total: 4, checked: 1, unchecked: 3 },
-          canStop: true,
-        },
-      });
-    });
-
-    const resetRunbar = await screen.findByTestId('app-shell-auto-deliver-runbar');
-    expect(resetRunbar.textContent).toContain('second-change');
-    expect(resetRunbar.getAttribute('data-compact')).toBe('true');
-  }, 20_000);
-
-  it('hides the global Auto Deliver runbar after the run reaches a terminal status', async () => {
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
-    localStorage.setItem('rcc_server', 'srv-1');
-    localStorage.setItem('rcc_session', 'deck_alpha_brain');
-
-    const { App } = await importApp();
-    render(<App />);
-
-    expect(await screen.findByText('session-tabs')).toBeTruthy();
-    const ws = await getActiveWsClient();
-
-    await act(async () => {
-      ws.emit({
-        type: 'openspec_auto_deliver.projection',
-        projection: {
-          runId: 'auto-terminal-hidden',
-          projectionVersion: 1,
-          visibility: 'full',
-          changeName: 'finished-change',
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          launchedFromSessionName: 'deck_alpha_brain',
-          targetImplementationSessionName: 'deck_alpha_brain',
-          taskStats: { total: 2, checked: 1, unchecked: 1 },
-          canStop: true,
-        },
-      });
-    });
-
-    expect(await screen.findByTestId('app-shell-auto-deliver-runbar')).toBeTruthy();
-
-    await act(async () => {
-      ws.emit({
-        type: 'openspec_auto_deliver.projection',
-        projection: {
-          runId: 'auto-terminal-hidden',
-          projectionVersion: 2,
-          visibility: 'full',
-          changeName: 'finished-change',
-          status: 'passed',
-          stage: 'passed',
-          terminal: true,
-          launchedFromSessionName: 'deck_alpha_brain',
-          targetImplementationSessionName: 'deck_alpha_brain',
-          taskStats: { total: 2, checked: 2, unchecked: 0 },
-          canStop: false,
-        },
-      });
-    });
-
-    expect(screen.queryByTestId('app-shell-auto-deliver-runbar')).toBeNull();
-  }, 20_000);
-
-  it('keeps the Auto Deliver runbar scoped to the main session when a desktop sub-session window is focused', async () => {
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
-    localStorage.setItem('rcc_server', 'srv-1');
-    localStorage.setItem('rcc_session', 'deck_alpha_brain');
-    useSubSessionsState.subSessions = [
-      {
-        id: 'sub-1',
-        sessionName: 'deck_sub_alpha_helper',
-        parentSession: 'deck_alpha_brain',
-        label: 'Helper',
-        description: 'Helper session',
-        cwd: '/work/alpha',
-        type: 'codex-sdk',
-        runtimeType: 'transport',
-        state: 'idle',
-        serverId: 'srv-1',
-      },
-    ];
-    useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
-
-    const { App } = await importApp();
-    render(<App />);
-
-    expect(await screen.findByText('session-tabs')).toBeTruthy();
-    const ws = await getActiveWsClient();
-
-    fireEvent.click(screen.getByText('subbar-open-sub-1'));
-    expect(await screen.findByTestId('sub-session-window-sub-1')).toBeTruthy();
-
-    await waitFor(() => {
-      expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
-        type: 'openspec_auto_deliver.status_request',
-        sessionName: 'deck_alpha_brain',
-      }));
-    });
-    expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({
-      type: 'openspec_auto_deliver.status_request',
-      sessionName: 'deck_sub_alpha_helper',
-    }));
-
-    await act(async () => {
-      ws.emit({
-        type: 'openspec_auto_deliver.projection',
-        projection: {
-          runId: 'auto-main-while-sub-focused',
-          projectionVersion: 1,
-          visibility: 'full',
-          changeName: 'openspec-auto-delivery',
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          owningMainSessionName: 'deck_alpha_brain',
-          launchedFromSessionName: 'deck_alpha_brain',
-          targetImplementationSessionName: 'deck_alpha_brain',
-          taskStats: { total: 4, checked: 2, unchecked: 2 },
-          canStop: true,
-        },
-      });
-    });
-
-    expect(await screen.findByTestId('app-shell-auto-deliver-runbar')).toBeTruthy();
-    const confirmSpy = vi.spyOn(window, 'confirm');
-    fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
-    expect(confirmSpy).not.toHaveBeenCalled();
-    fireEvent.click(await screen.findByTestId('openspec-auto-stop-confirm'));
-    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'openspec_auto_deliver.stop',
-      runId: 'auto-main-while-sub-focused',
-      sessionName: 'deck_alpha_brain',
-    }));
-    confirmSpy.mockRestore();
-  }, 20_000);
-
-  it('binds the global Auto Deliver runbar to the open sub-session UI scope on mobile', async () => {
-    const originalUserAgent = navigator.userAgent;
-    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'Android' });
-
-    try {
-      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
-      localStorage.setItem('rcc_server', 'srv-1');
-      localStorage.setItem('rcc_session', 'deck_alpha_brain');
-      useSubSessionsState.subSessions = [
-        {
-          id: 'sub-1',
-          sessionName: 'deck_sub_alpha_helper',
-          parentSession: 'deck_alpha_brain',
-          label: 'Helper',
-          description: 'Helper session',
-          cwd: '/work/alpha',
-          type: 'codex-sdk',
-          runtimeType: 'transport',
-          state: 'idle',
-          serverId: 'srv-1',
-        },
-      ];
-      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
-
-      const { App } = await importApp();
-      render(<App />);
-
-      expect(await screen.findByText('session-tabs')).toBeTruthy();
-      const ws = await getActiveWsClient();
-
-      fireEvent.click(screen.getByText('subbar-open-sub-1'));
-      expect(await screen.findByTestId('sub-session-window-sub-1')).toBeTruthy();
-
-      await waitFor(() => {
-        expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
-          type: 'openspec_auto_deliver.status_request',
-          sessionName: 'deck_sub_alpha_helper',
-        }));
-      });
-
-      await act(async () => {
-        ws.emit({
-          type: 'openspec_auto_deliver.projection',
-          projection: {
-            runId: 'auto-sub-mobile',
-            projectionVersion: 1,
-            visibility: 'full',
-            changeName: 'openspec-auto-delivery',
-            status: 'implementation_task_loop',
-            stage: 'implementation_task_loop',
-            owningMainSessionName: 'deck_alpha_brain',
-            launchedFromSessionName: 'deck_sub_alpha_helper',
-            targetImplementationSessionName: 'deck_sub_alpha_helper',
-            taskStats: { total: 4, checked: 2, unchecked: 2 },
-            canStop: true,
-          },
-        });
-      });
-
-      expect(await screen.findByTestId('app-shell-auto-deliver-runbar')).toBeTruthy();
-      const confirmSpy = vi.spyOn(window, 'confirm');
-      fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
-      expect(confirmSpy).not.toHaveBeenCalled();
-      fireEvent.click(await screen.findByTestId('openspec-auto-stop-confirm'));
-      expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
-        type: 'openspec_auto_deliver.stop',
-        runId: 'auto-sub-mobile',
-        sessionName: 'deck_sub_alpha_helper',
-      }));
-      confirmSpy.mockRestore();
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
     }
@@ -23394,8 +23006,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(vi.mocked(watchProjectionStore.pushDurableEvent)).not.toHaveBeenCalled();
   }, 15000);
 
-  it('closes open technical panels on entering Non-Developer Mode and exposes machine-wide cross-session stop buttons until terminal state', async () => {
-    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('../src/openspec-auto-deliver.js');
+  it('closes open technical panels on entering Non-Developer Mode and exposes machine-wide cross-session Team stop buttons until terminal state', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_beta_brain');
@@ -23416,10 +23027,10 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(await screen.findByText('session-tabs')).toBeTruthy();
     const ws = await getActiveWsClient();
 
-    // Session alpha runs both a P2P team discussion and an OpenSpec Auto-Deliver run, while UI is on session beta.
+    // Session alpha runs a P2P team discussion while UI is on session beta.
     await act(async () => {
       ws.emit({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: {
           id: 'run-alpha',
           initiatorSession: 'deck_alpha_brain',
@@ -23439,367 +23050,40 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     // Switch global Non-Developer Mode ON via UsageFooter toggle
     fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
 
-    // Open detail panels close immediately and App requests machine-wide active Auto-Deliver runs
+    // Open detail panels close immediately
     await waitFor(() => {
       expect(screen.queryByTestId('floating-panel-discussions')).toBeNull();
     });
 
-    await act(async () => {
-      ws.emit({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
-        rows: [
-          {
-            visibility: 'full',
-            projectionVersion: 1,
-            runId: 'ad-run-alpha',
-            changeName: 'alpha-change',
-            presetId: 'standard',
-            status: 'implementation_task_loop',
-            stage: 'implementation_task_loop',
-            owningMainSessionName: 'deck_alpha_brain',
-            launchedFromSessionName: 'deck_alpha_brain',
-            targetImplementationSessionName: 'deck_alpha_brain',
-            elapsedMs: 1200,
-          },
-        ],
-      });
-    });
-
-    // Session beta in Non-Developer Mode exposes concise Stop buttons for BOTH of session alpha's active workflows
+    // Session beta in Non-Developer Mode exposes concise Stop button for session alpha's active Team discussion
     const discStopBtn = await screen.findByTestId('mock-nd-stop-disc-p2p_run-alpha');
-    const autoStopBtn = await screen.findByTestId('mock-nd-stop-auto-ad-run-alpha');
 
-    // Stopping sends daemon commands and keeps buttons visible until terminal ack/state
+    // Stopping sends daemon command and keeps button visible until terminal ack/state
     fireEvent.click(discStopBtn);
-    fireEvent.click(autoStopBtn);
     await waitFor(() => {
       expect(discStopBtn.hasAttribute('disabled')).toBe(true);
-      expect(autoStopBtn.hasAttribute('disabled')).toBe(true);
     });
 
     // Failure on stop ACK re-enables for retry and keeps the stop button present
     await act(async () => {
-      ws.emit({ type: P2P_WORKFLOW_MSG.CANCEL_RESPONSE, ok: false, runId: 'run-alpha' });
-      ws.emit({ type: OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK, ok: false, runId: 'ad-run-alpha' });
+      ws.emit({ type: P2P_MSG.CANCEL_RESPONSE, ok: false, runId: 'run-alpha' });
     });
     await waitFor(() => {
       expect(screen.getByTestId('mock-nd-stop-disc-p2p_run-alpha').getAttribute('data-stop-failed')).toBe('true');
-      expect(screen.getByTestId('mock-nd-stop-auto-ad-run-alpha').getAttribute('data-stop-failed')).toBe('true');
     });
 
-    // Terminal events remove both Stop buttons cleanly
+    // Terminal event removes the Stop button cleanly
     await act(async () => {
-      ws.emit({ type: P2P_WORKFLOW_MSG.CANCEL_RESPONSE, ok: true, runId: 'run-alpha' });
-      ws.emit({
-        type: OPENSPEC_AUTO_DELIVER_MSG.TERMINAL,
-        projection: {
-          visibility: 'full',
-          projectionVersion: 2,
-          runId: 'ad-run-alpha',
-          changeName: 'alpha-change',
-          presetId: 'standard',
-          status: 'stopped',
-          stage: 'stopped',
-          terminal: true,
-          owningMainSessionName: 'deck_alpha_brain',
-        },
-      });
+      ws.emit({ type: P2P_MSG.CANCEL_RESPONSE, ok: true, runId: 'run-alpha' });
     });
     await waitFor(() => {
       expect(screen.queryByTestId('mock-nd-stop-disc-p2p_run-alpha')).toBeNull();
-      expect(screen.queryByTestId('mock-nd-stop-auto-ad-run-alpha')).toBeNull();
     });
 
     fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
     nonDevMockState.set('developer');
     view.unmount();
   }, 15000);
-
-  it('keeps cross-session Stop buttons for a shared participant switching into Non-Developer Mode on another session', async () => {
-    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('../src/openspec-auto-deliver.js');
-    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-tab-b');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
-
-    const shareBeta = {
-      id: 'share-tab-b',
-      serverId: 'srv-shared',
-      serverName: 'Shared Server',
-      role: 'participant' as const,
-      status: 'active' as const,
-      targetLabel: 'Beta',
-      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
-    };
-    const shareAlpha = {
-      id: 'share-tab-a',
-      serverId: 'srv-shared',
-      serverName: 'Shared Server',
-      role: 'participant' as const,
-      status: 'active' as const,
-      targetLabel: 'Alpha',
-      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_alpha_brain' },
-    };
-    discoverSharedEntriesMock.mockResolvedValue([shareBeta, shareAlpha]);
-    openSharedEntryMock.mockResolvedValue({
-      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
-      target: shareBeta.target,
-      coverage: {
-        effectiveRole: 'participant',
-        historyCutoffAt: 0,
-        nextCoverageRecheckAt: null,
-        coveringShareIds: ['share-tab-b', 'share-tab-a'],
-        primaryShareId: 'share-tab-b',
-        authorizedAt: Date.now(),
-      },
-      sessions: [
-        { sessionName: 'deck_beta_brain', title: 'Beta', state: 'idle', agentType: 'claude-code-sdk' },
-        { sessionName: 'deck_alpha_brain', title: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
-      ],
-      subSessions: [],
-    });
-
-    const { App } = await importApp();
-    const { UsageFooter } = await import('../src/components/UsageFooter.js');
-    const view = render(
-      <>
-        <App />
-        <UsageFooter
-          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
-          sessionName="deck_beta_brain"
-          agentType="claude-code-sdk"
-        />
-      </>,
-    );
-
-    await screen.findByTestId('session-pane-deck_beta_brain');
-    const sharedWs = await waitFor(() => {
-      const found = wsInstances.find((instance) => (instance.options?.shareTarget as { kind?: string } | undefined)?.kind === 'main');
-      if (!found) throw new Error('missing share ws');
-      return found;
-    });
-
-    // Participant receives active Auto-Deliver projection for authorized session alpha while viewing session beta
-    await act(async () => {
-      sharedWs.emit({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-        projection: {
-          visibility: 'full',
-          projectionVersion: 1,
-          runId: 'ad-shared-alpha',
-          changeName: 'alpha-shared-change',
-          presetId: 'standard',
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          owningMainSessionName: 'deck_alpha_brain',
-          launchedFromSessionName: 'deck_alpha_brain',
-          targetImplementationSessionName: 'deck_alpha_brain',
-        },
-      });
-    });
-
-    // Enter Non-Developer Mode -> scoped share must NOT send targetless LIST_REQUEST that wipes alpha's run
-    sharedWs.send.mockClear();
-    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
-
-    await waitFor(() => {
-      expect(screen.getByTestId('mock-nd-stop-auto-ad-shared-alpha')).toBeTruthy();
-    });
-    const listRequests = sharedWs.send.mock.calls
-      .map((c) => c[0] as { type?: string; sessionName?: string; requestId?: string })
-      .filter((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST);
-    expect(listRequests.every((r) => typeof r.sessionName === 'string' && r.sessionName.length > 0)).toBe(true);
-
-    // Even if a stale targetless empty LIST_RESPONSE arrives from an older server, alpha's Stop button stays intact
-    await act(async () => {
-      sharedWs.emit({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
-        requestId: 'legacy-targetless',
-        rows: [],
-      });
-    });
-    const alphaStopBtn = await screen.findByTestId('mock-nd-stop-auto-ad-shared-alpha');
-    fireEvent.click(alphaStopBtn);
-    await waitFor(() => {
-      expect(sharedWs.send).toHaveBeenCalledWith(expect.objectContaining({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
-        sessionName: 'deck_alpha_brain',
-        runId: 'ad-shared-alpha',
-      }));
-    });
-
-    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
-    nonDevMockState.set('developer');
-    view.unmount();
-  }, 20000);
-
-  it('preserves active cross-session Stop buttons and queries participant sessions when an older server rejects a whole-server share targetless LIST_REQUEST with empty rows', async () => {
-    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('../src/openspec-auto-deliver.js');
-    history.replaceState(null, '', '/#/srv-whole-old/deck_beta_brain?shared=share-srv-old');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
-
-    const serverShare = {
-      id: 'share-srv-old',
-      serverId: 'srv-whole-old',
-      serverName: 'Whole Shared Old Server',
-      role: 'participant' as const,
-      status: 'active' as const,
-      targetLabel: 'Server',
-      target: { kind: 'server' as const, serverId: 'srv-whole-old' },
-    };
-    discoverSharedEntriesMock.mockResolvedValue([serverShare]);
-    openSharedEntryMock.mockResolvedValue({
-      server: { id: 'srv-whole-old', name: 'Whole Shared Old Server', status: 'online', lastHeartbeatAt: Date.now() },
-      target: serverShare.target,
-      coverage: {
-        effectiveRole: 'participant',
-        historyCutoffAt: 0,
-        nextCoverageRecheckAt: null,
-        coveringShareIds: ['share-srv-old'],
-        primaryShareId: 'share-srv-old',
-        authorizedAt: Date.now(),
-      },
-      sessions: [
-        { sessionName: 'deck_beta_brain', title: 'Beta', state: 'idle', agentType: 'claude-code-sdk' },
-        { sessionName: 'deck_alpha_brain', title: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
-      ],
-      subSessions: [],
-    });
-
-    const { App } = await importApp();
-    const { UsageFooter } = await import('../src/components/UsageFooter.js');
-    const view = render(
-      <>
-        <App />
-        <UsageFooter
-          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
-          sessionName="deck_beta_brain"
-          agentType="claude-code-sdk"
-        />
-      </>,
-    );
-
-    await screen.findByTestId('session-pane-deck_beta_brain');
-    const serverWs = await waitFor(() => {
-      const found = wsInstances.find((instance) => (instance.options?.shareTarget as { kind?: string } | undefined)?.kind === 'server' && instance.messageHandlers.length > 0);
-      if (!found) throw new Error('missing whole-server share ws');
-      return found;
-    });
-    await act(async () => {
-      serverWs.emit({ type: 'session.event', event: 'connected' });
-    });
-
-    // 1) Whole-server participant receives active Auto-Deliver projection for session A while on session B
-    await act(async () => {
-      serverWs.emit({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-        projection: {
-          visibility: 'full',
-          projectionVersion: 1,
-          runId: 'ad-whole-old-alpha',
-          changeName: 'alpha-change',
-          presetId: 'standard',
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          owningMainSessionName: 'deck_alpha_brain',
-          launchedFromSessionName: 'deck_alpha_brain',
-          targetImplementationSessionName: 'deck_alpha_brain',
-        },
-      });
-    });
-
-    // 2) Switch mode on session B -> browser issues targetless LIST_REQUEST
-    serverWs.send.mockClear();
-    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
-
-    const targetlessListReq = await waitFor(() => {
-      const req = serverWs.send.mock.calls
-        .map((c) => c[0] as { type?: string; requestId?: string; sessionName?: string })
-        .find((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST && !m.sessionName);
-      if (!req?.requestId) throw new Error('missing targetless list request');
-      return req;
-    });
-
-    // 3) Simulate older bridge (fc79e41a) returning empty rows WITHOUT `authoritative: true`
-    serverWs.send.mockClear();
-    await act(async () => {
-      serverWs.emit({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
-        requestId: targetlessListReq.requestId,
-        rows: [],
-      });
-    });
-
-    // Active run A MUST stay visible, AND browser falls back to authorized participant-scoped LIST_REQUESTs
-    expect(await screen.findByTestId('mock-nd-stop-auto-ad-whole-old-alpha')).toBeTruthy();
-    const scopedReqs = await waitFor(() => {
-      const list = serverWs.send.mock.calls
-        .map((c) => c[0] as { type?: string; requestId?: string; sessionName?: string })
-        .filter((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST && typeof m.sessionName === 'string' && m.sessionName.length > 0);
-      if (!list.some((m) => m.sessionName === 'deck_alpha_brain') || !list.some((m) => m.sessionName === 'deck_beta_brain')) {
-        throw new Error('missing scoped fallback requests');
-      }
-      return list;
-    });
-
-    // 4) Scoped responses arrive: B has rows=[], A has [run-a]; A's Stop button stays interactive
-    const reqB = scopedReqs.find((r) => r.sessionName === 'deck_beta_brain')!;
-    const reqA = scopedReqs.find((r) => r.sessionName === 'deck_alpha_brain')!;
-    await act(async () => {
-      serverWs.emit({ type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE, requestId: reqB.requestId, rows: [] });
-      serverWs.emit({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
-        requestId: reqA.requestId,
-        rows: [{
-          visibility: 'full',
-          projectionVersion: 1,
-          runId: 'ad-whole-old-alpha',
-          changeName: 'alpha-change',
-          presetId: 'standard',
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          owningMainSessionName: 'deck_alpha_brain',
-          launchedFromSessionName: 'deck_alpha_brain',
-          targetImplementationSessionName: 'deck_alpha_brain',
-        }],
-      });
-    });
-
-    const alphaStopBtn = await screen.findByTestId('mock-nd-stop-auto-ad-whole-old-alpha');
-    fireEvent.click(alphaStopBtn);
-    await waitFor(() => {
-      expect(serverWs.send).toHaveBeenCalledWith(expect.objectContaining({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
-        sessionName: 'deck_alpha_brain',
-        runId: 'ad-whole-old-alpha',
-      }));
-    });
-
-    // 5) Conversely, an explicit `authoritative: true` empty full list from a new server clears completed runs
-    serverWs.send.mockClear();
-    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
-    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
-    const authTargetlessReq = await waitFor(() => {
-      const req = serverWs.send.mock.calls
-        .map((c) => c[0] as { type?: string; requestId?: string; sessionName?: string })
-        .find((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST && !m.sessionName);
-      if (!req?.requestId) throw new Error('missing second targetless list request');
-      return req;
-    });
-    await act(async () => {
-      serverWs.emit({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
-        requestId: authTargetlessReq.requestId,
-        rows: [],
-        authoritative: true,
-      });
-    });
-    await waitFor(() => {
-      expect(screen.queryByTestId('mock-nd-stop-auto-ad-whole-old-alpha')).toBeNull();
-    });
-
-    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
-    nonDevMockState.set('developer');
-    view.unmount();
-  }, 20000);
 
   it('routes proOpenSession and proOpenVoice strictly to the target server/session once without firing on stale sessions', async () => {
     nativeState.value = true;
@@ -29167,99 +28451,6 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: prevUa });
       Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: prevMaxTouch });
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
-    }
-  }, 15000);
-
-  it('binds OpenSpec auto-stop confirmation to original run/scope and invalidates when replaced or on session switch', async () => {
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
-    localStorage.setItem('rcc_server', 'srv-1');
-    localStorage.setItem('rcc_session', 'deck_alpha_brain');
-
-    const { App } = await importApp();
-    const view = render(<App />);
-    try {
-      expect(await screen.findByText('session-tabs')).toBeTruthy();
-      const ws = await getActiveWsClient();
-
-      await act(async () => {
-        ws.emit({
-          type: 'openspec_auto_deliver.projection',
-          projection: {
-            runId: 'auto-global-1',
-            projectionVersion: 1,
-            visibility: 'full',
-            changeName: 'change-one',
-            status: 'implementation_task_loop',
-            stage: 'implementation_task_loop',
-            launchedFromSessionName: 'deck_alpha_brain',
-            targetImplementationSessionName: 'deck_alpha_brain',
-            taskStats: { total: 4, checked: 1, unchecked: 3 },
-            canStop: true,
-          },
-        });
-      });
-      await screen.findByTestId('app-shell-auto-deliver-runbar');
-
-      // 1. Cancel / Escape closes without stopping
-      fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
-      const cancelDialog = screen.getByTestId('openspec-auto-stop-confirm-dialog');
-      expect(cancelDialog).toBeTruthy();
-      fireEvent.click(screen.getByTestId('openspec-auto-stop-cancel'));
-      expect(screen.queryByTestId('openspec-auto-stop-confirm-dialog')).toBeNull();
-      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'openspec_auto_deliver.stop' }));
-
-      // 2. Replacement run while modal is open invalidates modal and never retargets stop to replacement
-      fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
-      expect(screen.getByTestId('openspec-auto-stop-confirm-dialog')).toBeTruthy();
-      await act(async () => {
-        ws.emit({
-          type: 'openspec_auto_deliver.projection',
-          projection: {
-            runId: 'auto-global-replacement',
-            projectionVersion: 2,
-            visibility: 'full',
-            changeName: 'change-two',
-            status: 'implementation_task_loop',
-            stage: 'implementation_task_loop',
-            launchedFromSessionName: 'deck_alpha_brain',
-            targetImplementationSessionName: 'deck_alpha_brain',
-            taskStats: { total: 2, checked: 0, unchecked: 2 },
-            canStop: true,
-          },
-        });
-      });
-      await waitFor(() => expect(screen.queryByTestId('openspec-auto-stop-confirm-dialog')).toBeNull());
-      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'openspec_auto_deliver.stop' }));
-
-      // 3. Session switch while modal is open invalidates modal without stopping
-      fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
-      expect(screen.getByTestId('openspec-auto-stop-confirm-dialog')).toBeTruthy();
-      await act(async () => {
-        fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
-      });
-      await waitFor(() => expect(screen.queryByTestId('openspec-auto-stop-confirm-dialog')).toBeNull());
-      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'openspec_auto_deliver.stop' }));
-
-      // 4. Switch back and confirm the matching run -> sends stop for exact runId/scope
-      await act(async () => {
-        fireEvent.click(screen.getByText('tabs-select-deck_alpha_brain'));
-      });
-      await waitFor(() => {
-        expect(screen.getByTestId('app-shell-auto-deliver-runbar').getAttribute('data-run-id')).toBe('auto-global-replacement');
-      });
-      fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
-      expect(screen.getByTestId('openspec-auto-stop-confirm-dialog')).toBeTruthy();
-      fireEvent.click(screen.getByTestId('openspec-auto-stop-confirm'));
-      expect(screen.queryByTestId('openspec-auto-stop-confirm-dialog')).toBeNull();
-      expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
-        type: 'openspec_auto_deliver.stop',
-        runId: 'auto-global-replacement',
-        serverId: 'srv-1',
-        sessionName: 'deck_alpha_brain',
-      }));
-    } finally {
-      syncedPrefs.enabled = false;
-      view.unmount();
     }
   }, 15000);
 

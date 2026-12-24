@@ -651,8 +651,7 @@ describe('SubSessionBar', () => {
     expect(view.getByRole('dialog', { name: 'Daemon status' }).textContent).toContain('v2026.5.2161-dev.7');
   });
 
-  it('shows the Auto Deliver entry in the desktop sub-session toolbar', () => {
-    const onViewAutoDeliver = vi.fn();
+  it('omits the retired Auto Deliver entry in the desktop sub-session toolbar', () => {
     const view = render(
       <SubSessionBar
         subSessions={[makeSubSession()]}
@@ -663,32 +662,6 @@ describe('SubSessionBar', () => {
         onClose={vi.fn()}
         onRestart={vi.fn()}
         onNew={vi.fn()}
-        onViewAutoDeliver={onViewAutoDeliver}
-        ws={null}
-        connected={true}
-        onDiff={vi.fn()}
-        onHistory={vi.fn()}
-      />,
-    );
-
-    const button = view.getByTestId('subsession-auto-deliver-status');
-    fireEvent.click(button);
-
-    expect(onViewAutoDeliver).toHaveBeenCalledTimes(1);
-  });
-
-  it('hides the Auto Deliver entry in the mobile sub-session toolbar', () => {
-    const view = render(
-      <SubSessionBar
-        subSessions={[makeSubSession()]}
-        openIds={new Set()}
-        collapsed={true}
-        desktopLayoutCapable={false}
-        onOpen={vi.fn()}
-        onClose={vi.fn()}
-        onRestart={vi.fn()}
-        onNew={vi.fn()}
-        onViewAutoDeliver={vi.fn()}
         ws={null}
         connected={true}
         onDiff={vi.fn()}

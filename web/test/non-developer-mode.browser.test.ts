@@ -222,18 +222,8 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                     onCloseAllOpen={() => {}}
                     onRestoreQuickClosed={() => {}}
                     onRestart={() => {}}
-                    onViewAutoDeliver={() => {}}
                     onViewDiscussions={() => {}}
                     onViewRepo={() => {}}
-                    openSpecAutoProjection={{
-                      runId: 'run-1',
-                      changeName: 'demo',
-                      phase: 'implementing',
-                      completedCount: 1,
-                      totalCount: 2,
-                      visibility: 'bar',
-                    }}
-                    onOpenSpecAutoStop={() => {}}
                     discussions={[{
                       id: 'disc-1',
                       topic: 'Review',
@@ -365,7 +355,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       const developerScreenshot = screenshotPath ? await mobileToggle.screenshot() : null;
       await mobileToggle.tap();
       await mobilePage.waitForSelector('[data-testid="nondev-supervision-toggle"]');
-      await mobilePage.waitForSelector('[data-testid="nondev-active-openspec-stop"]');
+      expect(await mobilePage.locator('[data-testid="nondev-active-openspec-stop"]').count()).toBe(0);
       await mobilePage.waitForSelector('[data-testid="nondev-active-discussion-stop"]');
       await mobilePage.waitForSelector('[data-testid="session-model-trigger"]');
       expect(await mobileToggle.getAttribute('aria-pressed')).toBe('true');

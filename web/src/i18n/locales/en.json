@@ -2643,7 +2643,11 @@
       "auto_commit_push": "Commit and push automatically after audit passes",
       "auto_commit_push_help": "Saved as your preference. After the audit passes, the agent receives commit&push.",
       "continue": "Continue",
-      "continuing": "Continuing..."
+      "continuing": "Continuing...",
+      "task_handoff_desc": "Brain will read proposal.md, design.md, tasks.md, and specs/, split the change into tasks with pair_create (and dependsOn when needed), create one keepalive cron via cron_create_self (>= 20m, until_complete), track and verify everything in the Task Console, close completed tasks, and cancel the cron.",
+      "dispatch_to_tasks": "Dispatch to Task System",
+      "dispatched_toast": "Dispatched {{changeName}} to Brain — track progress in the Task Console",
+      "invalid_change_name": "Invalid OpenSpec change name."
     },
     "propose_from_discussion_action": "From Recent Discussion",
     "propose_from_description_action": "From Description Below",

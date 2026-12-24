@@ -30,34 +30,15 @@ import {
   type DedicatedExecutionRoutingGlobalPreference,
 } from '../../shared/execution-clone.js';
 import { getP2pRun } from './p2p-orchestrator.js';
-import { getOpenSpecAutoDeliverRun } from './openspec-auto-deliver-orchestrator.js';
 
 /**
  * Resolve the bounded clone routing limits to enforce for a clone-create on the
  * given parent run.
- *
- * - The run-authoritative limits are threaded onto a live P2P run, or — when no
- *   P2P run matches — onto a live OpenSpec auto-deliver run. The P2P run is
- *   consulted FIRST; the auto-deliver run is the fallback source.
- * - registry-PRESENT → `parseDedicatedExecutionRoutingPreference(run.limits)`:
- *   the run's config is run-authoritative within the parser bounds (tighter OR
- *   looser than the default). The parser also makes this NaN-safe (a partial or
- *   non-numeric field falls back to the field default; a finite out-of-bounds
- *   value clamps to `[MIN,MAX]`).
- * - registry-ABSENT → the canonical defaults. Registry-absence is NOT a terminal
- *   signal here — it just means "no run-authoritative limit known".
- *
- * NOTE (v1): the auto-deliver run shape does not currently carry a `limits`
- * field, so in practice its branch resolves to `undefined` and is a no-op in
- * v1. It is wired symmetrically so that adding `limits` to the auto-deliver run
- * later requires no change here. See `extractRunLimits`.
  */
 export function resolveExecutionCloneLimitsForParentRun(
   parentRunId: string,
 ): DedicatedExecutionRoutingGlobalPreference {
-  const raw =
-    extractRunLimits(getP2pRun(parentRunId)) ??
-    extractRunLimits(getOpenSpecAutoDeliverRun(parentRunId));
+  const raw = extractRunLimits(getP2pRun(parentRunId));
 
   // registry-present → parse(run.limits) (run-authoritative within parser
   // bounds, tighter OR looser than default; NaN-safe); absence → defaults.

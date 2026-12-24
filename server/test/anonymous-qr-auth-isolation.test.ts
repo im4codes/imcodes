@@ -13,7 +13,7 @@ import {
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { REMOTE_DESKTOP_ACCESS_MODE, REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
 import { REMOTE_DESKTOP_CONSENT_MSG, REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY } from '../../shared/remote-desktop-access.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import { sha256Hex } from '../src/security/crypto.js';
 import type { Database } from '../src/db/client.js';
@@ -235,7 +235,7 @@ describe('Shared QR payload helpers & WsBridge unclaimed isolation', () => {
 
     // Full-node daemon.hello records RD capabilities into controlled_capabilities without broadcasting to browsers
     daemonWs.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: 'd-1',
       helloEpoch: 1,
       sentAt: Date.now(),

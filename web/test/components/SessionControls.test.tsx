@@ -451,7 +451,6 @@ vi.mock('../../src/api.js', () => ({
   onUserPrefChanged: (...args: unknown[]) => onUserPrefChangedMock(...args as Parameters<typeof onUserPrefChangedMock>),
 }));
 
-import { OpenSpecAutoDeliverLauncher } from '../../src/components/OpenSpecAutoDeliver.js';
 import {
   COMPOSER_HEIGHT_STORAGE_KEY,
   OPENSPEC_LIST_REQUEST_TIMEOUT_MS,
@@ -2309,16 +2308,7 @@ afterEach(() => {
       p2pLocale: 'en',
     });
     const sent = gatherSendCalls(ws).at(-1)!;
-    expect(sent.p2pWorkflowLaunchEnvelope).toEqual(expect.objectContaining({
-      workflowSchemaVersion: 1,
-      workflowKind: 'advanced',
-      launchContext: expect.objectContaining({
-        sessionName: 'my-session',
-        userText: 'ship it',
-        locale: 'en',
-      }),
-    }));
-    expect(JSON.stringify(sent.p2pWorkflowLaunchEnvelope)).not.toMatch(/compiledWorkflow|privateRuntimeState|rawPrompt|rawScriptOutput|artifactBaselines|token|env/i);
+    expect(sent).not.toHaveProperty('p2pWorkflowLaunchEnvelope');
     expect(sent).not.toHaveProperty('p2pAdvancedPresetKey');
     expect(sent).not.toHaveProperty('p2pAdvancedRounds');
     expect(sent).not.toHaveProperty('p2pAdvancedRunTimeoutMinutes');
@@ -2528,7 +2518,7 @@ afterEach(() => {
     expect(screen.queryByText(/^mode_audit→mode_plan$/i)).toBeNull();
     expect(screen.queryByText(/^mode_review→mode_plan$/i)).toBeNull();
     expect(screen.getByText(/mode_audit→mode_review→mode_plan/i)).toBeDefined();
-    expect(within(screen.getByTestId('p2p-dropdown-tab-workflows')).getByText('alpha_badge')).toBeDefined();
+    expect(screen.queryByTestId('p2p-dropdown-tab-workflows')).toBeNull();
   });
 
   it('puts the global rounds selector at the top of the P2P dropdown and saves changes', async () => {
@@ -2786,14 +2776,18 @@ afterEach(() => {
     expect(ws.fsListDir).toHaveBeenLastCalledWith('/repo/openspec/changes', false, false, { includeOpenSpecTaskStats: true });
   });
 
-  it('opens Auto Deliver launcher from each openspec change row without inserting a prompt', async () => {
+  it('dispatches OpenSpec Auto Deliver prompt to Brain via session.send, opens Task Console, and shows toast', async () => {
     const ws = makeWs();
+    const onOpenTaskConsole = vi.fn();
+    const onSuccessToast = vi.fn();
     render(
       <SessionControls
         ws={ws as any}
         activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
         quickData={makeQuickData() as any}
         serverId="srv-1"
+        onOpenTaskConsole={onOpenTaskConsole}
+        onSuccessToast={onSuccessToast}
       />,
     );
 
@@ -2810,38 +2804,60 @@ afterEach(() => {
     await flushAsync();
 
     fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
-
     expect(screen.getByTestId('openspec-auto-launcher')).toBeDefined();
-    expect(screen.getByText('Standard')).toBeDefined();
     expect(screen.getByRole('textbox').textContent).toBe('');
 
-    fireEvent.click(screen.getByTestId('openspec-auto-preset-strict'));
-    fireEvent.click(screen.getByRole('button', { name: 'Start Auto Deliver' }));
+    fireEvent.click(screen.getByTestId('openspec-auto-commit-push-checkbox'));
+    fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
 
-    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'openspec_auto_deliver.launch',
-      serverId: 'srv-1',
-      sessionName: 'my-session',
-      changeName: 'change-a',
-      presetId: 'strict',
-      requestId: expect.any(String),
-    }));
-    expect(screen.getByRole('textbox').textContent).toBe('');
+    const sentCalls = gatherSendCalls(ws);
+    expect(sentCalls.length).toBeGreaterThanOrEqual(1);
+    const sentPrompt = String(sentCalls[0]?.text ?? '');
+    expect(sentPrompt).toContain('pair_create');
+    expect(sentPrompt).toContain('openspec/changes/change-a/');
+    expect(sentPrompt).toContain('dependsOn');
+    expect(sentPrompt).toContain('cron_create_self');
+    expect(sentPrompt).toContain('completionPolicy="until_complete"');
+    expect(sentPrompt).toContain('pair_close');
+    expect(sentPrompt).toContain('cron_cancel_self');
+    expect(sentPrompt).toContain('commit and push');
+    expect(sentPrompt).not.toContain('openspec_auto_deliver');
+    expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'openspec_auto_deliver.launch' }));
+    expect(onOpenTaskConsole).toHaveBeenCalledTimes(1);
+    expect(onSuccessToast).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('openspec-auto-launcher')).toBeNull();
   });
 
-  it('keeps Auto Deliver launch bound to OpenSpec changes while sending combo id and materialized limits', async () => {
+  it('dispatches OpenSpec Auto Deliver as an independent session.send while editing a queued transport message', async () => {
     const ws = makeWs();
+    const onOpenTaskConsole = vi.fn();
+    const onSuccessToast = vi.fn();
+    const runningSession = makeSession({
+      name: 'qwen-session',
+      projectDir: '/repo',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'running',
+      transportPendingMessages: ['queued send'],
+      transportPendingMessageEntries: [
+        { clientMessageId: 'msg-1', text: 'queued send' },
+      ],
+    });
     render(
       <SessionControls
         ws={ws as any}
-        activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
+        activeSession={runningSession}
         quickData={makeQuickData() as any}
         serverId="srv-1"
+        onOpenTaskConsole={onOpenTaskConsole}
+        onSuccessToast={onSuccessToast}
       />,
     );
 
-    const input = screen.getByRole('textbox');
-    input.textContent = 'raw requirement text should stay in chat and must not become an Auto Deliver launch source';
+    fireEvent.click(screen.getByRole('button', { name: /edit/i }));
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    expect(input.textContent).toBe('queued send');
+    input.textContent = 'draft edit in progress';
     fireEvent.input(input);
 
     fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
@@ -2857,183 +2873,82 @@ afterEach(() => {
     await flushAsync();
 
     fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
-    const launcher = screen.getByTestId('openspec-auto-launcher');
-    expect(within(launcher).getByTestId('openspec-auto-preset-fast')).toBeDefined();
-    expect(within(launcher).getByTestId('openspec-auto-preset-standard')).toBeDefined();
-    expect(within(launcher).getByTestId('openspec-auto-preset-strict')).toBeDefined();
-    expect(within(launcher).getByTestId('openspec-auto-preset-deep')).toBeDefined();
-    expect(within(launcher).queryByRole('textbox')).toBeNull();
-    expect(within(launcher).getAllByRole('spinbutton')).toHaveLength(2);
-    expect(within(launcher).getByRole('combobox')).toBeDefined();
-    expect(within(launcher).queryByDisplayValue(/openspec_auto_deliver/i)).toBeNull();
+    fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
 
-    fireEvent.click(within(launcher).getByRole('button', { name: 'Start Auto Deliver' }));
-
-    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'openspec_auto_deliver.launch',
-      serverId: 'srv-1',
-      sessionName: 'my-session',
-      changeName: 'change-a',
-      presetId: 'standard',
-      selectedTeamComboId: 'audit>review>plan',
-      materializedLimits: {
-        specAuditRepairRounds: 1,
-        implementationAuditRepairRounds: 2,
-        maxImplementationPrompts: 12,
-        maxElapsedMinutes: 480,
-      },
-      requestId: expect.any(String),
-    }));
     expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({
-      text: expect.stringContaining('raw requirement text'),
+      type: 'session.edit_queued_message',
     }));
-    expect(input.textContent).toBe('raw requirement text should stay in chat and must not become an Auto Deliver launch source');
+    const sentCalls = gatherSendCalls(ws);
+    expect(sentCalls).toHaveLength(1);
+    expect(String(sentCalls[0]?.text ?? '')).toContain('openspec/changes/change-a/');
+    expect(input.textContent).toBe('draft edit in progress');
+    expect(onOpenTaskConsole).toHaveBeenCalledTimes(1);
+    expect(onSuccessToast).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('openspec-auto-launcher')).toBeNull();
   });
 
-  it('defaults the Auto Deliver Team combo to the audit-review-plan machine id', () => {
-    const onLaunch = vi.fn();
-    render(
-      <OpenSpecAutoDeliverLauncher
-        open
-        changeName="change-a"
-        onClose={vi.fn()}
-        onLaunch={onLaunch}
-      />,
-    );
-
-    const comboSelect = screen.getByRole('combobox') as HTMLSelectElement;
-    expect(comboSelect.value).toBe('audit>review>plan');
-    expect(within(comboSelect).getByRole('option', { name: 'mode_audit→mode_review→mode_plan' })).toBeDefined();
-    expect(within(comboSelect).getByRole('option', { name: 'mode_brainstorm→mode_discuss→mode_plan' })).toBeDefined();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Start Auto Deliver' }));
-    expect(onLaunch).toHaveBeenCalledWith('change-a', 'standard', {
-      selectedTeamComboId: 'audit>review>plan',
-      autoCommitPush: false,
-      materializedLimits: {
-        specAuditRepairRounds: 1,
-        implementationAuditRepairRounds: 2,
-        maxImplementationPrompts: 12,
-        maxElapsedMinutes: 480,
-      },
-    });
-  });
-
-  it('sends the persisted auto commit/push preference when the launcher checkbox is enabled', () => {
-    const onLaunch = vi.fn();
-    render(
-      <OpenSpecAutoDeliverLauncher
-        open
-        changeName="change-a"
-        onClose={vi.fn()}
-        onLaunch={onLaunch}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Commit and push automatically after audit passes' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Start Auto Deliver' }));
-
-    expect(onLaunch).toHaveBeenCalledWith('change-a', 'standard', expect.objectContaining({
-      selectedTeamComboId: 'audit>review>plan',
-      autoCommitPush: true,
-    }));
-  });
-
-  it('keeps numeric controls editable after preset quick setters and launches custom exact limits', () => {
-    const onLaunch = vi.fn();
-    render(
-      <OpenSpecAutoDeliverLauncher
-        open
-        changeName="change-a"
-        onClose={vi.fn()}
-        onLaunch={onLaunch}
-      />,
-    );
-
-    fireEvent.click(screen.getByTestId('openspec-auto-preset-fast'));
-    expect(screen.getByText('Spec audit-repair 0 · Implementation audit-repair 1')).toBeDefined();
-
-    const [specRounds, implementationRounds] = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    fireEvent.input(specRounds!, { target: { value: '3' } });
-    fireEvent.input(implementationRounds!, { target: { value: '5' } });
-
-    expect((specRounds as HTMLInputElement).value).toBe('3');
-    expect((implementationRounds as HTMLInputElement).value).toBe('5');
-    expect(screen.getByText('Spec audit-repair 3 · Implementation audit-repair 5')).toBeDefined();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Start Auto Deliver' }));
-    expect(onLaunch).toHaveBeenCalledWith('change-a', 'custom', {
-      selectedTeamComboId: 'audit>review>plan',
-      autoCommitPush: false,
-      materializedLimits: {
-        specAuditRepairRounds: 3,
-        implementationAuditRepairRounds: 5,
-        maxImplementationPrompts: 12,
-        maxElapsedMinutes: 480,
-      },
-    });
-  });
-
-  it('lists saved custom Team combos and launches Auto Deliver with the selected flow', async () => {
-    const onLaunch = vi.fn();
-    render(
-      <OpenSpecAutoDeliverLauncher
-        open
-        changeName="change-a"
-        onClose={vi.fn()}
-        onLaunch={onLaunch}
-      />,
-    );
-
-    act(() => {
-      window.dispatchEvent(new CustomEvent('imcodes:user-pref-changed', {
-        detail: { key: 'p2p_custom_combos', value: JSON.stringify(['audit>plan']) },
-      }));
-    });
-
-    const comboSelect = screen.getByRole('combobox') as HTMLSelectElement;
-    await waitFor(() => expect(within(comboSelect).getByRole('option', { name: 'mode_audit→mode_plan (Custom)' })).toBeDefined());
-    expect(within(comboSelect).queryByRole('option', { name: 'audit>plan (Custom)' })).toBeNull();
-    fireEvent.change(comboSelect, { target: { value: 'audit>plan' } });
-
-    expect(screen.queryByTestId('openspec-auto-combo-warning')).toBeNull();
-    expect((screen.getByRole('button', { name: 'Start Auto Deliver' }) as HTMLButtonElement).disabled).toBe(false);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Start Auto Deliver' }));
-    expect(onLaunch).toHaveBeenCalledWith('change-a', 'standard', {
-      selectedTeamComboId: 'audit>plan',
-      autoCommitPush: false,
-      materializedLimits: {
-        specAuditRepairRounds: 1,
-        implementationAuditRepairRounds: 2,
-        maxImplementationPrompts: 12,
-        maxElapsedMinutes: 480,
-      },
-    });
-  });
-
-  it('shows local Auto Deliver launch validation when no change is selected', () => {
-    render(
-      <OpenSpecAutoDeliverLauncher
-        open
-        changeName={null}
-        onClose={vi.fn()}
-        onLaunch={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByTestId('openspec-auto-error').textContent).toBe('Select a change first');
-    expect((screen.getByRole('button', { name: 'Start Auto Deliver' }) as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it('keeps the Auto Deliver launcher open and renders Team-busy launch errors', async () => {
+  it('keeps OpenSpec Auto Deliver launcher open and reports error when local send is rejected', async () => {
     const ws = makeWs();
+    ws.sendSessionCommandUrgent.mockImplementation(() => {
+      throw new Error('socket closed');
+    });
+    const onOpenTaskConsole = vi.fn();
+    const onSuccessToast = vi.fn();
+    const onErrorToast = vi.fn();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
+        quickData={makeQuickData() as any}
+        onOpenTaskConsole={onOpenTaskConsole}
+        onSuccessToast={onSuccessToast}
+        onErrorToast={onErrorToast}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
+    ws.emit({
+      type: 'fs.ls_response',
+      requestId: 'openspec-request',
+      status: 'ok',
+      resolvedPath: '/repo/openspec/changes',
+      entries: [
+        { name: 'change-a', path: '/repo/openspec/changes/change-a', isDir: true, hidden: false },
+      ],
+    });
+    await flushAsync();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
+    fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
+
+    expect(screen.getByTestId('openspec-auto-launcher')).toBeTruthy();
+    expect(onOpenTaskConsole).not.toHaveBeenCalled();
+    expect(onSuccessToast).not.toHaveBeenCalled();
+    expect(onErrorToast).toHaveBeenCalledWith('Launch failed');
+  });
+
+  it('keeps launcher open while HTTP fallback is pending, keeps it retryable on 503, and closes only after HTTP succeeds', async () => {
+    const ws = makeWs();
+    ws.sendSessionCommandUrgent.mockImplementation(() => {
+      throw new Error('socket closed');
+    });
+    let rejectFirst!: (err: Error) => void;
+    let resolveSecond!: () => void;
+    sendSessionViaHttpMock
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject; }))
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveSecond = resolve; }));
+    const onOpenTaskConsole = vi.fn();
+    const onSuccessToast = vi.fn();
+    const onErrorToast = vi.fn();
     render(
       <SessionControls
         ws={ws as any}
         activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
         quickData={makeQuickData() as any}
         serverId="srv-1"
+        onOpenTaskConsole={onOpenTaskConsole}
+        onSuccessToast={onSuccessToast}
+        onErrorToast={onErrorToast}
       />,
     );
 
@@ -3050,31 +2965,139 @@ afterEach(() => {
     await flushAsync();
 
     fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Start Auto Deliver' }));
-    ws.emit({
-      type: 'openspec_auto_deliver.launch_error',
-      error: 'team_lane_busy',
-    });
-    await flushAsync();
+    const dispatchBtn = screen.getByTestId('openspec-auto-dispatch-btn') as HTMLButtonElement;
+    fireEvent.click(dispatchBtn);
 
-    expect(screen.getByTestId('openspec-auto-launcher')).toBeDefined();
-    expect(screen.getByText('Manual Team is busy')).toBeDefined();
-    expect(screen.queryByTestId('openspec-auto-details')).toBeNull();
+    // Pending: launcher remains open, button disabled, no premature success/jump/error
+    expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('openspec-auto-launcher')).toBeTruthy();
+    expect(dispatchBtn.disabled).toBe(true);
+    expect(onOpenTaskConsole).not.toHaveBeenCalled();
+    expect(onSuccessToast).not.toHaveBeenCalled();
+    expect(onErrorToast).not.toHaveBeenCalled();
+
+    // 503 failure: launcher stays open and re-enables for retry, error toast fires, no success/jump
+    rejectFirst(new Error('http 503'));
+    await flushAsync();
+    expect(screen.getByTestId('openspec-auto-launcher')).toBeTruthy();
+    expect(dispatchBtn.disabled).toBe(false);
+    expect(onOpenTaskConsole).not.toHaveBeenCalled();
+    expect(onSuccessToast).not.toHaveBeenCalled();
+    expect(onErrorToast).toHaveBeenCalledWith('Launch failed');
+
+    // Retry while pending -> still open and disabled
+    onErrorToast.mockClear();
+    fireEvent.click(dispatchBtn);
+    expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('openspec-auto-launcher')).toBeTruthy();
+    expect(dispatchBtn.disabled).toBe(true);
+    expect(onOpenTaskConsole).not.toHaveBeenCalled();
+    expect(onSuccessToast).not.toHaveBeenCalled();
+
+    // HTTP success -> closes launcher, opens Task Console, shows success toast
+    resolveSecond();
+    await flushAsync();
+    expect(screen.queryByTestId('openspec-auto-launcher')).toBeNull();
+    expect(onOpenTaskConsole).toHaveBeenCalledTimes(1);
+    expect(onSuccessToast).toHaveBeenCalledTimes(1);
+    expect(onErrorToast).not.toHaveBeenCalled();
   });
 
-  it('keeps the Auto Deliver launcher open and renders unsupported-runtime launch errors', async () => {
+  it.each(['resolve', 'reject'] as const)(
+    'ignores delayed OpenSpec HTTP fallback %s after unmounting session A and mounting session B',
+    async (settlement) => {
+      const ws = makeWs();
+      ws.sendSessionCommandUrgent.mockImplementation(() => {
+        throw new Error('socket closed');
+      });
+      let resolveHttp!: () => void;
+      let rejectHttp!: (err: Error) => void;
+      sendSessionViaHttpMock.mockImplementationOnce(
+        () => new Promise<void>((resolve, reject) => {
+          resolveHttp = resolve;
+          rejectHttp = reject;
+        }),
+      );
+      const onOpenTaskConsole = vi.fn();
+      const onSuccessToast = vi.fn();
+      const onErrorToast = vi.fn();
+
+      const viewA = render(
+        <SessionControls
+          ws={ws as any}
+          activeSession={makeSession({ name: 'deck_a_brain', projectDir: '/repo-a', agentType: 'codex' })}
+          quickData={makeQuickData() as any}
+          serverId="srv-1"
+          onOpenTaskConsole={onOpenTaskConsole}
+          onSuccessToast={onSuccessToast}
+          onErrorToast={onErrorToast}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
+      ws.emit({
+        type: 'fs.ls_response',
+        requestId: 'openspec-request',
+        status: 'ok',
+        resolvedPath: '/repo-a/openspec/changes',
+        entries: [
+          { name: 'change-a', path: '/repo-a/openspec/changes/change-a', isDir: true, hidden: false },
+        ],
+      });
+      await flushAsync();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
+      fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
+      expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+
+      // Simulate SessionPane unmounting session A and mounting session B
+      viewA.unmount();
+      render(
+        <SessionControls
+          ws={ws as any}
+          activeSession={makeSession({ name: 'deck_b_brain', projectDir: '/repo-b', agentType: 'codex' })}
+          quickData={makeQuickData() as any}
+          serverId="srv-1"
+          onOpenTaskConsole={onOpenTaskConsole}
+          onSuccessToast={onSuccessToast}
+          onErrorToast={onErrorToast}
+        />,
+      );
+
+      if (settlement === 'resolve') resolveHttp();
+      else rejectHttp(new Error('http 503'));
+      await flushAsync();
+
+      expect(onOpenTaskConsole).not.toHaveBeenCalled();
+      expect(onSuccessToast).not.toHaveBeenCalled();
+      expect(onErrorToast).not.toHaveBeenCalled();
+    },
+  );
+
+  it('invalidates a pending OpenSpec HTTP fallback when the outer OpenSpec dropdown closes', async () => {
     const ws = makeWs();
+    ws.sendSessionCommandUrgent.mockImplementation(() => {
+      throw new Error('socket closed');
+    });
+    let resolveHttp!: () => void;
+    sendSessionViaHttpMock.mockImplementationOnce(
+      () => new Promise<void>((resolve) => {
+        resolveHttp = resolve;
+      }),
+    );
+    const onOpenTaskConsole = vi.fn();
+    const onSuccessToast = vi.fn();
+    const onErrorToast = vi.fn();
+
     render(
       <SessionControls
         ws={ws as any}
-        activeSession={makeSession({
-          name: 'my-session',
-          projectDir: '/repo',
-          agentType: 'codex',
-          runtimeType: 'process',
-        })}
+        activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
         quickData={makeQuickData() as any}
         serverId="srv-1"
+        onOpenTaskConsole={onOpenTaskConsole}
+        onSuccessToast={onSuccessToast}
+        onErrorToast={onErrorToast}
       />,
     );
 
@@ -3091,272 +3114,23 @@ afterEach(() => {
     await flushAsync();
 
     fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Start Auto Deliver' }));
-    ws.emit({
-      type: 'openspec_auto_deliver.launch_error',
-      error: 'transport_runtime_required',
-    });
+    fireEvent.click(screen.getByTestId('openspec-auto-dispatch-btn'));
+    expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+
+    // Outer close (outside mousedown) bypasses launcher's own onClose.
+    // Settle HTTP immediately after DOM commit without flushing passive effects first.
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByTestId('openspec-auto-launcher')).toBeNull();
+
+    resolveHttp();
     await flushAsync();
 
-    expect(screen.getByTestId('openspec-auto-launcher')).toBeDefined();
-    expect(screen.getByText('Unsupported runtime')).toBeDefined();
-    expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'openspec_auto_deliver.launch',
-      changeName: 'change-a',
-      presetId: 'standard',
-    }));
+    expect(onOpenTaskConsole).not.toHaveBeenCalled();
+    expect(onSuccessToast).not.toHaveBeenCalled();
+    expect(onErrorToast).not.toHaveBeenCalled();
   });
 
-  it('opens Auto Deliver details after a matching launch ack projection', async () => {
-    const ws = makeWs();
-    render(
-      <SessionControls
-        ws={ws as any}
-        activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
-        quickData={makeQuickData() as any}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
-    ws.emit({
-      type: 'fs.ls_response',
-      requestId: 'openspec-request',
-      status: 'ok',
-      resolvedPath: '/repo/openspec/changes',
-      entries: [
-        { name: 'change-a', path: '/repo/openspec/changes/change-a', isDir: true, hidden: false },
-      ],
-    });
-    await flushAsync();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Start Auto Deliver' }));
-    ws.emit({
-      type: 'openspec_auto_deliver.launch_ack',
-      projection: {
-        runId: 'auto-ack',
-        projectionVersion: 1,
-        visibility: 'full',
-        changeName: 'change-a',
-        status: 'spec_audit_repair',
-        stage: 'spec_audit_repair',
-        taskStats: { total: 2, checked: 1, unchecked: 1 },
-      },
-    });
-    await flushAsync();
-
-    await waitFor(() => {
-      expect(screen.queryByTestId('openspec-auto-launcher')).toBeNull();
-      expect(screen.getByTestId('openspec-auto-details')).toBeDefined();
-    });
-  });
-
-  it('renders Auto Deliver projections, ignores stale updates, and locks manual Team/OpenSpec actions', async () => {
-    const ws = makeWs();
-    render(
-      <SessionControls
-        ws={ws as any}
-        activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
-        quickData={makeQuickData() as any}
-      />,
-    );
-
-    ws.emit({
-      type: 'openspec_auto_deliver.projection',
-      projection: {
-        runId: 'auto-1',
-        projectionVersion: 2,
-        visibility: 'full',
-        changeName: 'change-a',
-        launchedFromSessionName: 'my-session',
-        targetImplementationSessionName: 'my-session',
-        status: 'implementation_task_loop',
-        stage: 'implementation_task_loop',
-        selectedTeamComboId: 'audit>review>plan',
-        startedAt: Date.now() - 1000,
-        taskStats: { total: 4, checked: 2, unchecked: 2 },
-        implementationPromptCount: 3,
-        canStop: true,
-        recentFinding: 'fresh finding',
-      },
-    });
-    await flushAsync();
-
-    ws.emit({
-      type: 'openspec_auto_deliver.projection',
-      projection: {
-        runId: 'auto-1',
-        projectionVersion: 1,
-        visibility: 'full',
-        changeName: 'old-change',
-        status: 'spec_audit_repair',
-        stage: 'spec_audit_repair',
-        taskStats: { total: 1, checked: 0, unchecked: 1 },
-        recentFinding: 'stale finding',
-      },
-    });
-    await flushAsync();
-
-    expect(screen.queryByTestId('openspec-auto-runbar')).toBeNull();
-    expect(screen.queryByText('old-change')).toBeNull();
-
-    const teamButton = screen.getByRole('button', { name: /^team$/i });
-    expect((teamButton as HTMLButtonElement).disabled).toBe(true);
-    expect(teamButton.getAttribute('title')).toBe('Auto Deliver owns Team lane');
-
-    fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
-    ws.emit({
-      type: 'fs.ls_response',
-      requestId: 'openspec-request',
-      status: 'ok',
-      resolvedPath: '/repo/openspec/changes',
-      entries: [
-        { name: 'change-a', path: '/repo/openspec/changes/change-a', isDir: true, hidden: false },
-      ],
-    });
-    await flushAsync();
-
-    expect(screen.getByText('Current Auto Deliver')).toBeDefined();
-    const auditButton = screen.getByRole('button', { name: 'audit_action' }) as HTMLButtonElement;
-    const achieveButton = screen.getByRole('button', { name: 'achieve_action' }) as HTMLButtonElement;
-    expect(auditButton.disabled).toBe(true);
-    expect(auditButton.getAttribute('title')).toBe('Auto Deliver owns Team lane');
-    expect((screen.getByRole('button', { name: 'implement_action' }) as HTMLButtonElement).disabled).toBe(true);
-    expect(achieveButton.disabled).toBe(true);
-    expect(achieveButton.getAttribute('title')).toBe('Auto Deliver owns Team lane');
-    expect((screen.getByRole('button', { name: 'propose_action' }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(auditButton);
-    fireEvent.click(achieveButton);
-    expect(screen.queryByRole('button', { name: 'audit_implementation_action' })).toBeNull();
-    expect(gatherSendCalls(ws)).toEqual([]);
-    expect(screen.getByRole('textbox').textContent).toBe('');
-
-    fireEvent.click(screen.getAllByRole('button', { name: 'View' })[0]);
-    const details = screen.getByTestId('openspec-auto-details');
-    expect(details).toBeDefined();
-    expect(within(details).getByText('change-a')).toBeDefined();
-    expect(within(details).getByText('mode_audit→mode_review→mode_plan')).toBeDefined();
-    expect(within(details).queryByText('audit>review>plan')).toBeNull();
-    expect(within(details).getByText('fresh finding')).toBeDefined();
-  });
-
-  it('renders redacted Auto Deliver conflict entries without details actions', async () => {
-    const ws = makeWs();
-    render(
-      <SessionControls
-        ws={ws as any}
-        activeSession={makeSession({ name: 'sibling-session', projectDir: '/repo', agentType: 'codex' })}
-        quickData={makeQuickData() as any}
-      />,
-    );
-
-    ws.emit({
-      type: 'openspec_auto_deliver.projection',
-      projection: {
-        runId: 'auto-conflict',
-        projectionVersion: 1,
-        visibility: 'conflict',
-        changeName: 'change-a',
-        status: 'implementation_task_loop',
-        stage: 'implementation_task_loop',
-        owningMainSessionName: 'deck_main',
-        conflictReason: 'Owned by another visible session',
-      },
-    });
-    await flushAsync();
-
-    expect(screen.queryByTestId('openspec-auto-runbar')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
-    await flushAsync();
-
-    const entry = screen.getByTestId('openspec-auto-conflict-entry');
-    expect(within(entry).getByText('Owned by another visible session')).toBeDefined();
-    expect(within(entry).getByText('Details are visible only in participating sessions.')).toBeDefined();
-    expect(within(entry).queryByRole('button', { name: 'View' })).toBeNull();
-  });
-
-  it('renders Auto Deliver run state in a participating sub-session', async () => {
-    const ws = makeWs();
-    render(
-      <SessionControls
-        ws={ws as any}
-        activeSession={makeSession({
-          name: 'deck_sub_worker-alpha',
-          projectDir: '/repo',
-          agentType: 'codex',
-        })}
-        subSessions={[
-          { sessionName: 'deck_sub_worker-alpha', type: 'codex', label: 'Worker Alpha', state: 'idle', parentSession: 'deck_main' },
-        ]}
-        quickData={makeQuickData() as any}
-      />,
-    );
-
-    ws.emit({
-      type: 'openspec_auto_deliver.projection',
-      projection: {
-        runId: 'auto-sub',
-        projectionVersion: 1,
-        visibility: 'full',
-        changeName: 'change-sub',
-        status: 'implementation_task_loop',
-        stage: 'implementation_task_loop',
-        owningMainSessionName: 'deck_main',
-        targetImplementationSessionName: 'deck_sub_worker-alpha',
-        taskStats: { total: 3, checked: 2, unchecked: 1 },
-        canStop: true,
-      },
-    });
-    await flushAsync();
-
-    expect(screen.queryByTestId('openspec-auto-runbar')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
-    await flushAsync();
-
-    const entry = screen.getByTestId('openspec-auto-current-entry');
-    expect(within(entry).getByText('change-sub')).toBeDefined();
-    expect(within(entry).getByText('deck_main → deck_sub_worker-alpha')).toBeDefined();
-  });
-
-  it('translates Auto Deliver terminal reasons and evidence codes in details', async () => {
-    const ws = makeWs();
-    render(
-      <SessionControls
-        ws={ws as any}
-        activeSession={makeSession({ name: 'my-session', projectDir: '/repo', agentType: 'codex' })}
-        quickData={makeQuickData() as any}
-      />,
-    );
-
-    ws.emit({
-      type: 'openspec_auto_deliver.projection',
-      projection: {
-        runId: 'auto-i18n',
-        projectionVersion: 1,
-        visibility: 'full',
-        changeName: 'change-i18n',
-        launchedFromSessionName: 'my-session',
-        targetImplementationSessionName: 'my-session',
-        status: 'needs_human',
-        stage: 'needs_human',
-        terminalReason: 'missing_authoritative_json',
-        recentFinding: 'missing_authoritative_json',
-        evidence: [{ label: 'strict result', summary: 'missing_authoritative_json' }],
-        taskStats: { total: 84, checked: 84, unchecked: 0 },
-      },
-    });
-    await flushAsync();
-
-    fireEvent.click(screen.getByRole('button', { name: /openspec/i }));
-    await flushAsync();
-    fireEvent.click(within(screen.getByTestId('openspec-auto-current-entry')).getByRole('button', { name: 'View' }));
-    expect(screen.getByTestId('openspec-auto-details')).toBeDefined();
-    const translated = screen.getAllByText('The audit did not produce a final authoritative JSON result.');
-    expect(translated.length).toBeGreaterThanOrEqual(2);
-    expect(screen.queryByText('missing_authoritative_json')).toBeNull();
-  });
-
-  it('opens an openspec change folder in the file browser and can insert files from it', async () => {
+    it('opens an openspec change folder in the file browser and can insert files from it', async () => {
     const ws = makeWs();
     render(
       <SessionControls
@@ -10289,8 +10063,8 @@ afterEach(() => {
     fireEvent.input(input);
     // The @@ trigger is stripped; the preceding text is kept as the discussion topic.
     expect(input.textContent).toBe('audit this module ');
-    // The Team dropdown (combos/workflows) opens — not the single-agent picker.
-    expect(screen.getByTestId('p2p-dropdown-tab-combos')).toBeDefined();
+    // The Team dropdown (combos) opens — not the single-agent picker.
+    expect(screen.getByText(/mode_audit→mode_review→mode_plan/i)).toBeDefined();
   });
 
   it('selecting agents from the picker asks the current session to orchestrate delegation instead of direct target dispatch', () => {
@@ -17042,25 +16816,6 @@ afterEach(() => {
       const comboSent = gatherSendCalls(ws).at(-1)!;
       expect(comboSent.text).toBe('$$(review@team/review) check auth');
       expect(comboSent.text.match(/\$\$\(review@team\/review\)/g)).toHaveLength(1);
-      expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
-      expect(sessionStorage.getItem('rcc_draft_skills_srv-combo-del:session:deck_proj_brain')).toBeNull();
-
-      // 2. Mount skill + select @ delegate target, then launch saved Workflow directly -> merges skill ONCE & clears chip/storage
-      fireEvent.click(screen.getByTestId('quick-skills-btn'));
-      fireEvent.click(screen.getByTestId('mock-qp-skill-review'));
-      input.textContent = '@';
-      fireEvent.input(input);
-      fireEvent.click(screen.getByText('agents'));
-      fireEvent.click(screen.getByText('Reviewer'));
-      input.textContent = 'check workflow';
-      fireEvent.input(input);
-
-      fireEvent.click(screen.getByRole('button', { name: /^team$/i }));
-      fireEvent.click(screen.getByTestId('p2p-dropdown-tab-workflows'));
-      fireEvent.click(screen.getByTestId('p2p-dropdown-workflow-wf_skill'));
-      const wfSent = gatherSendCalls(ws).at(-1)!;
-      expect(wfSent.text).toBe('$$(review@team/review) check workflow');
-      expect(wfSent.text.match(/\$\$\(review@team\/review\)/g)).toHaveLength(1);
       expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
       expect(sessionStorage.getItem('rcc_draft_skills_srv-combo-del:session:deck_proj_brain')).toBeNull();
     });

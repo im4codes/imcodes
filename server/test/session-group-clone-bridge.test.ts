@@ -4,8 +4,7 @@ import { EventEmitter } from 'node:events';
 import { WsBridge } from '../src/ws/bridge.js';
 import { P2P_CONFIG_MSG } from '../../shared/p2p-config-events.js';
 import { p2pSessionConfigPrefKey } from '../../shared/p2p-config-scope.js';
-import { P2P_CAPABILITY_FRESHNESS_TTL_MS } from '../../shared/p2p-workflow-constants.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_CAPABILITY_FRESHNESS_TTL_MS, P2P_MSG } from '../../shared/p2p-messages.js';
 import {
   SESSION_GROUP_CLONE_CAPABILITY_V1,
   SESSION_GROUP_CLONE_MSG,
@@ -142,7 +141,7 @@ async function setup(
   daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'token' }));
   await flush();
   daemon.emit('message', JSON.stringify({
-    type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+    type: P2P_MSG.DAEMON_HELLO,
     daemonId: serverId,
     capabilities,
     helloEpoch: 1,
@@ -717,7 +716,7 @@ describe('WsBridge session group clone routing', () => {
     reconnectedDaemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'token' }));
     await flush();
     reconnectedDaemon.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: serverId,
       capabilities: [SESSION_GROUP_CLONE_CAPABILITY_V1],
       helloEpoch: 2,

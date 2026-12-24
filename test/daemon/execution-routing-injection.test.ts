@@ -23,10 +23,6 @@ import {
 import { RECENT_SUMMARY_MAX_CHARS } from '../../src/context/summary-compressor.js';
 import { buildPostSummaryExecutionPrompt } from '../../src/daemon/p2p-orchestrator.js';
 import type { P2pRun } from '../../src/daemon/p2p-orchestrator.js';
-import {
-  __executionRoutingTesting__,
-  type AutoDeliverRunForTests,
-} from '../../src/daemon/openspec-auto-deliver-orchestrator.js';
 
 const TEMPLATE_TARGET = 'deck_myapp_exec';
 
@@ -125,103 +121,6 @@ describe('Team final-execution prompt routing injection (5.3)', () => {
     // Enabled → recent-context heading present, appendix still once.
     expect(withSummaryEnabled).toContain(EXECUTION_ROUTING_RECENT_CONTEXT_HEADING);
     expect(countOccurrences(withSummaryEnabled, EXECUTION_ROUTING_APPENDIX_MARKER)).toBe(1);
-  });
-});
-
-// ── Auto Deliver implementation prompt (parentStage: auto_deliver_implementation)
-
-const {
-  AUTO_DELIVER_IMPLEMENTATION_STAGE,
-  buildImplementationPrompt,
-  buildImplementationMarkerReminderPrompt,
-  buildSpecRepairPrompt,
-} = __executionRoutingTesting__;
-
-function fakeAutoDeliverRun(
-  routing?: AutoDeliverRunForTests['dedicatedExecutionRouting'],
-): AutoDeliverRunForTests {
-  // The pure builders read only the fields below. Cast keeps the fake minimal;
-  // any field a builder touches is provided here.
-  return {
-    runId: 'auto_test123',
-    changeName: 'sample-change',
-    projectRoot: '/work/project',
-    changeRootIdentity: '/work/project/openspec/changes/sample-change',
-    generation: 1,
-    implementationPromptCount: 1,
-    materializedLimits: { maxImplementationPrompts: 5 },
-    taskStats: {
-      total: 2,
-      checked: 1,
-      unchecked: 1,
-      items: [
-        { label: '1.1 first task', checked: true },
-        { label: '1.2 second task', checked: false },
-      ],
-    },
-    evidence: [],
-    activeImplementationMarker: {
-      markerPath: '/work/project/.imc/marker.json',
-      spec: { runId: 'auto_test123', cycleIndex: 1, cycleTotal: 5, nonce: 'nonce-1' },
-      retryCount: 0,
-      createdAt: Date.now(),
-    },
-    specAuditDiscussionFilePath: '/work/project/.imc/spec-audit.md',
-    ...(routing ? { dedicatedExecutionRouting: routing } : {}),
-  } as unknown as AutoDeliverRunForTests;
-}
-
-// Auto Deliver dedicated-execution routing is DEFERRED post-v1: Auto Deliver is a
-// daemon-side state machine with NO launch-payload channel, so its routing config is
-// always undefined and no clone worker is ever created. The appendix injection is
-// therefore GATED OFF on the Auto-Deliver path (it would tell the model to delegate
-// to clones that never exist). These tests lock that no-op contract.
-describe('Auto Deliver implementation prompt routing injection is deferred (no appendix)', () => {
-  it('implementation prompt is BYTE-IDENTICAL whether routing is absent, disabled, or enabled', () => {
-    const noRouting = buildImplementationPrompt(fakeAutoDeliverRun());
-    const disabled = buildImplementationPrompt(
-      fakeAutoDeliverRun({ enabled: false, templateSessionName: TEMPLATE_TARGET }),
-    );
-    const enabledNoTarget = buildImplementationPrompt(
-      fakeAutoDeliverRun({ enabled: true, templateSessionName: null }),
-    );
-    const enabledWithTarget = buildImplementationPrompt(
-      fakeAutoDeliverRun({ enabled: true, templateSessionName: TEMPLATE_TARGET }),
-    );
-    // Routing is a no-op on the Auto-Deliver path: every variant equals the base prompt.
-    expect(disabled).toBe(noRouting);
-    expect(enabledNoTarget).toBe(noRouting);
-    expect(enabledWithTarget).toBe(noRouting);
-    expect(noRouting).not.toContain(EXECUTION_ROUTING_APPENDIX_MARKER);
-    // The stage constant still resolves (kept for tests / future re-enable).
-    expect(AUTO_DELIVER_IMPLEMENTATION_STAGE).toBe('auto_deliver_implementation');
-  });
-
-  it('implementation marker-reminder prompt never injects the appendix, even when enabled', () => {
-    const reminderDisabled = buildImplementationMarkerReminderPrompt(
-      fakeAutoDeliverRun(),
-      'still_incomplete',
-    );
-    const reminderEnabled = buildImplementationMarkerReminderPrompt(
-      fakeAutoDeliverRun({ enabled: true, templateSessionName: TEMPLATE_TARGET }),
-      'still_incomplete',
-    );
-    expect(reminderDisabled).not.toContain(EXECUTION_ROUTING_APPENDIX_MARKER);
-    expect(reminderEnabled).not.toContain(EXECUTION_ROUTING_APPENDIX_MARKER);
-    // Enabling routing changes nothing on the deferred Auto-Deliver path.
-    expect(reminderEnabled).toBe(reminderDisabled);
-  });
-});
-
-describe('Audit / review / plan prompts never get the appendix (5.5)', () => {
-  it('spec-repair (spec audit) prompt has no appendix even when routing is enabled', () => {
-    const enabledRouting = { enabled: true, templateSessionName: TEMPLATE_TARGET };
-    const specRepair = buildSpecRepairPrompt(
-      fakeAutoDeliverRun(enabledRouting),
-      'spec_audit_rework',
-    );
-    expect(specRepair).not.toContain(EXECUTION_ROUTING_APPENDIX_MARKER);
-    expect(specRepair).not.toContain(EXECUTION_ROUTING_RECENT_CONTEXT_HEADING);
   });
 });
 

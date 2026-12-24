@@ -2643,7 +2643,11 @@
       "auto_commit_push": "Автоматически коммитить и отправлять после успешного аудита",
       "auto_commit_push_help": "Сохраняется как ваша настройка. После успешного аудита agent получает commit&push.",
       "continue": "Продолжить",
-      "continuing": "Продолжается..."
+      "continuing": "Продолжается...",
+      "task_handoff_desc": "Brain прочитает proposal.md, design.md, tasks.md и specs/, разобьёт изменение на задачи через pair_create (с dependsOn при необходимости), создаст один cron-монитор через cron_create_self (>= 20 мин, until_complete), отследит и проверит итог в консоли задач, закроет задачи и отменит cron.",
+      "dispatch_to_tasks": "Отправить в систему задач",
+      "dispatched_toast": "{{changeName}} передано в Brain — отслеживайте прогресс в консоли задач",
+      "invalid_change_name": "Недопустимое имя изменения OpenSpec."
     },
     "propose_from_discussion_action": "Из недавнего обсуждения",
     "propose_from_description_action": "Из описания ниже",

@@ -11,7 +11,7 @@ import { appendFile, readdir, stat, writeFile, readFile, unlink, copyFile, open 
 import { existsSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { ensureImcDir } from '../util/imc-dir.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { detectStatusAsync } from '../agent/detect.js';
 import { getSession } from '../store/session-store.js';
 import type { SessionRecord } from '../store/session-store.js';
@@ -44,44 +44,6 @@ import type {
   ShareTarget,
   ShareAuthorizationSnapshot,
 } from '../../shared/tab-sharing.js';
-import type {
-  P2pBindRuntimeContext,
-  P2pBoundWorkflow,
-  StartP2pRunAdvancedSource,
-} from '../../shared/p2p-workflow-types.js';
-import { recheckDangerousNodeCapabilities } from './p2p-workflow-policy-recheck.js';
-import { loadDaemonP2pStaticPolicy, getCurrentDaemonWorkflowCapabilities } from './p2p-workflow-static-policy.js';
-// Audit:R2-N1 / N5 — script-node production wiring. `runP2pScriptNode` was
-// shipped in PR-§12.1 but had ZERO production callers. The orchestrator now
-// invokes it for every compiled node with `nodeKind === 'script'`. Reverse-
-// regression #32 locks this so a future refactor can't reopen the gap.
-import { runP2pScriptNode } from './p2p-workflow-script-runner.js';
-import { acquireScriptSlot, releaseScriptSlot } from './p2p-workflow-script-concurrency.js';
-// Audit:R2-N2 — artifact runtime production wiring. `freezeP2pArtifactIdentity`
-// + `captureP2pArtifactBaseline` + `verifyP2pArtifactBaselineDelta` were
-// shipped in PR-§12.2 but had ZERO production callers. envelope_compiled runs
-// with `openspec_convention` artifacts now flow through the new helpers.
-import {
-  clearPersistedFrozenP2pArtifactIdentity,
-  freezeP2pArtifactIdentity,
-  captureP2pArtifactBaseline,
-  verifyP2pArtifactBaselineDelta,
-  loadPersistedFrozenP2pArtifactIdentities,
-  type P2pArtifactBaseline,
-  type P2pFrozenArtifactIdentity,
-} from './p2p-workflow-artifact-runtime.js';
-import { makeP2pWorkflowDiagnostic, type P2pWorkflowDiagnostic } from '../../shared/p2p-workflow-diagnostics.js';
-import { evaluateP2pLogic } from '../../shared/p2p-workflow-logic-evaluator.js';
-import type { P2pWorkflowVariableValue } from '../../shared/p2p-workflow-types.js';
-import { OPENSPEC_AUTO_DELIVER_VERDICT_JSON_MAX_BYTES } from '../../shared/openspec-auto-deliver-constants.js';
-import {
-  P2P_ROUTING_HISTORY_RETENTION_COUNT,
-  P2P_SCRIPT_RETRIABLE_DIAGNOSTIC_CODES,
-  P2P_SCRIPT_RETRY_DEFAULT_ATTEMPTS,
-  P2P_WORKFLOW_VARIABLE_ARRAY_MAX_ELEMENTS,
-  P2P_WORKFLOW_VARIABLE_ARRAY_MAX_ELEMENT_BYTES,
-  P2P_WORKFLOW_VARIABLE_NAME_PATTERN,
-} from '../../shared/p2p-workflow-constants.js';
 import { dropP2pDiscussionWriteQueue, enqueueP2pDiscussionWrite, flushP2pDiscussionWriteQueue } from './p2p-discussion-writer.js';
 import { formatP2pParticipantIdentity, shortP2pSessionName } from '../../shared/p2p-participant.js';
 import {
@@ -122,7 +84,6 @@ import { timelineEmitter } from './timeline-emitter.js';
 import { removeResendEntries } from './transport-resend-queue.js';
 import { buildTransportQueueSnapshotPayload } from './transport-queue-projection.js';
 import {
-  evaluateP2pLaunchAdmission,
   sanitizeP2pLaunchOriginForProjection,
   type P2pLaunchOrigin,
 } from './p2p-launch-admission.js';
@@ -157,6 +118,8 @@ export interface P2pTarget {
   mode: string;    // mode key e.g. 'audit'
 }
 
+const P2P_ROUTING_HISTORY_RETENTION_COUNT = 500;
+
 export interface StartP2pRunOptions {
   initiatorSession: string;
   targets: P2pTarget[];
@@ -168,25 +131,9 @@ export interface StartP2pRunOptions {
   extraPrompt?: string;
   modeOverride?: string;
   hopTimeoutMs?: number;
-  /**
-   * Source of the advanced rounds (audit:V-1 / N-H1 / Q1). When supplied,
-   * `advanced.kind === 'envelope_compiled'` carries the bound workflow whose
-   * `bindContext.capabilitySnapshot` and `currentDaemonPolicy` are stored on
-   * the run state for downstream `recheckDangerousNodeCapabilities` calls.
-   * Pass `kind: 'supervision_internal'` to make the supervision escape hatch
-   * explicit in source review and reverse-regression checks.
-   *
-   * Older callers (cron / tests) may continue to pass the legacy
-   * `advancedPresetKey` / `advancedRounds` fields directly; v1b deletes them.
-   */
-  advanced?: StartP2pRunAdvancedSource;
-  /** @deprecated v1a passthrough — prefer `advanced` for new call sites. Removed in v1b. */
   advancedPresetKey?: string;
-  /** @deprecated v1a passthrough — prefer `advanced` for new call sites. Removed in v1b. */
   advancedRounds?: P2pAdvancedRound[];
-  /** @deprecated v1a passthrough — prefer `advanced` for new call sites. Removed in v1b. */
   advancedRunTimeoutMs?: number;
-  /** @deprecated v1a passthrough — prefer `advanced` for new call sites. Removed in v1b. */
   contextReducer?: P2pContextReducerConfig;
   sharedActor?: SharedActorEnvelope;
   shareScope?: SharedP2pRunScope;
@@ -299,47 +246,6 @@ export interface P2pRun {
   shareScope?: SharedP2pRunScope;
   contextReducer?: P2pContextReducerConfig;
   advancedRunTimeoutMs?: number;
-  /**
-   * Bind-time capability snapshot (audit:V-1 / N-H1). Present iff the run was
-   * started via `advanced: { kind: 'envelope_compiled', bound }` — i.e. the
-   * bound workflow flowed all the way through `prepareAdvancedWorkflowLaunch`.
-   * Stored on the run so dangerous-node executors can call
-   * `recheckDangerousNodeCapabilities` against the live daemon policy at
-   * execution time.
-   */
-  capabilitySnapshot?: P2pBindRuntimeContext['capabilitySnapshot'];
-  /**
-   * Bind-time daemon policy snapshot (audit:H3 / R3 PR-α). Full
-   * `P2pStaticPolicy` shape so `recheckDangerousNodeCapabilities` can compare
-   * `allowedExecutables` / `allowImplementationPermission` /
-   * `allowInterpreterScripts` field-for-field against the live daemon policy
-   * at executor time.
-   */
-  policySnapshot?: P2pBindRuntimeContext['policySnapshot'];
-  /**
-   * Full bound workflow (audit:R3 PR-α / N-M1). Holds
-   * `compiled.derivedRequiredCapabilities` plus the original bind context;
-   * required for v1b dangerous-node recheck because the helper must know what
-   * the run was bound for, not what the current draft would re-derive.
-   *
-   * MUST NOT be serialized to web/DB — `serializeP2pRun()` and
-   * `sanitizeP2pOrchestrationRunForBridge` allowlists exclude it. See
-   * reverse-regression #17 / #18.
-   */
-  boundWorkflow?: import('../../shared/p2p-workflow-types.js').P2pBoundWorkflow;
-  /**
-   * Discriminant of the advanced source used at start time. `'envelope_compiled'`
-   * marks runs that came from a validated workflow envelope; `'supervision_internal'`
-   * marks daemon-internal supervision audits (escape hatch); `undefined` is the
-   * legacy passthrough (cron / tests). Helps audit/projection code distinguish
-   * runs that obey the full v1 contract from legacy ones.
-   */
-  advancedSourceKind?: StartP2pRunAdvancedSource['kind'];
-  /**
-   * Admission/provenance metadata for the launch path that created this run.
-   * Kept daemon-local until the shared Auto Deliver contracts land; projection
-   * uses an allowlist sanitizer so raw prompts/provider internals never leak.
-   */
   launchOrigin?: P2pLaunchOrigin;
   /** See StartP2pRunOptions.finalSummaryExtraInstruction. */
   finalSummaryExtraInstruction?: string;
@@ -349,29 +255,6 @@ export interface P2pRun {
   currentRoundAttempt: number;
   roundAttemptCounts: Record<string, number>;
   roundJumpCounts: Record<string, number>;
-  /**
-   * R3 PR-β (Cx1-H2 / W4) — per-compiled-edge usage counter for envelope_compiled
-   * runs. Independent from `roundJumpCounts` because compiled edges have
-   * per-edge `loopBudgets` (vs the round-aggregated jump budget on the
-   * legacy adapter projection). Test-only reset: see `__resetP2pRunArtifactRootCacheForTests`.
-   */
-  compiledEdgeUseCounts?: Record<string, number>;
-  /**
-   * R3 v2 PR-ζ (M2) — Per-script-round retry counter, independent of
-   * `roundAttemptCounts`. Decoupling ensures: (1) jump-rebound to the
-   * same round.id does not consume the script retry budget meant for
-   * transient errors only; (2) reset on jump can target this map without
-   * touching the canonical attempt history. `dispatchScriptRoundOrFail`
-   * reads + increments this on each retriable failure.
-   */
-  scriptRetryCounts?: Record<string, number>;
-  /**
-   * R3 v1b follow-up — mutable run variable state. Initialised from
-   * `bound.compiled.variables` (declared defaults) and patched by script
-   * nodes via `result.machineOutput.finalFrame.variables`. Logic nodes
-   * read from this map to evaluate their declarative rules.
-   */
-  runVariables?: Record<string, unknown>;
   routingHistory: Array<{
     fromRoundId?: string | null;
     toRoundId?: string | null;
@@ -497,15 +380,6 @@ function extractFinalSummarySection(content: string): string {
   return finalSummaryIndex >= 0 ? content.slice(finalSummaryIndex) : content;
 }
 
-export function extractOpenSpecAutoDeliverStrictSegment(content: string): string | null {
-  const authoritativeSection = extractFinalSummarySection(content);
-  if (byteLength(authoritativeSection) > OPENSPEC_AUTO_DELIVER_VERDICT_JSON_MAX_BYTES) return null;
-  const matches = [...authoritativeSection.matchAll(/```json\s*([\s\S]*?)```/g)];
-  if (matches.length !== 1) return null;
-  const segment = matches[0]?.[0] ?? '';
-  return byteLength(segment) <= OPENSPEC_AUTO_DELIVER_VERDICT_JSON_MAX_BYTES ? segment : null;
-}
-
 /**
  * Audit fix (94b9b837-822 / N1) — module-level registry of "currently
  * running script aborter" per active P2P run. Lets `cancelP2pRun` and the
@@ -521,12 +395,10 @@ export function extractOpenSpecAutoDeliverStrictSegment(content: string): string
  * never scheduled, and the `P2pRun` object stayed reachable in
  * `activeRuns` until daemon restart (the underlying OOM trigger).
  */
-const currentScriptAborters = new Map<string, () => void>();
 const pairExecutionWaitAborters = new Map<string, () => void>();
 
 /** Test-only: clear the abort registry between runs. */
 export function __resetCurrentScriptAbortersForTests(): void {
-  currentScriptAborters.clear();
   pairExecutionWaitAborters.clear();
 }
 
@@ -545,7 +417,6 @@ export function _setPairExecutionWaitTimingForTests(options: { timeoutMs?: numbe
 export function shouldUsePairExecutionForP2pRun(
   run: Partial<Pick<P2pRun, 'launchOrigin' | 'initiatorSession' | 'pairExecutionPolicy' | 'projectName'>>,
 ): boolean {
-  if (run.launchOrigin?.kind === 'openspec_auto_deliver') return false;
   if (typeof run.pairExecutionPolicy === 'boolean') return run.pairExecutionPolicy;
   const initiatorSession = run.initiatorSession?.trim();
   if (!initiatorSession) return false;
@@ -1512,24 +1383,12 @@ export async function startP2pRun(...args:
   ]
 ): Promise<P2pRun> {
   const opts = normalizeStartP2pRunArgs(args);
-  // Audit:V-1 / N-H1 — when the caller supplies `advanced` (envelope-compiled
-  // or supervision-internal), unpack the rounds/preset/timeout from there.
-  // Otherwise fall back to the legacy `advancedPresetKey` / `advancedRounds`
-  // top-level fields. This keeps cron and existing test fixtures working
-  // while letting `prepareAdvancedWorkflowLaunch` and `supervision-automation`
-  // funnel through the typed discriminated union.
-  const advancedSource: StartP2pRunAdvancedSource | undefined = opts.advanced;
-  const advancedPresetKey = advancedSource?.kind === 'supervision_internal'
-    ? advancedSource.advancedPresetKey
-    : opts.advancedPresetKey;
-  const advancedRounds = advancedSource
-    ? advancedSource.advancedRounds
-    : opts.advancedRounds;
-  const advancedRunTimeoutMs = advancedSource?.advancedRunTimeoutMs
-    ?? opts.advancedRunTimeoutMs;
-  const contextReducer = advancedSource?.kind === 'envelope_compiled'
-    ? advancedSource.contextReducer
-    : opts.contextReducer;
+  const {
+    advancedPresetKey,
+    advancedRounds,
+    advancedRunTimeoutMs,
+    contextReducer,
+  } = opts;
   const {
     initiatorSession,
     targets,
@@ -1553,14 +1412,6 @@ export async function startP2pRun(...args:
     initiatorSession,
     projectName: frozenProjectName,
   });
-  const admission = evaluateP2pLaunchAdmission({
-    mainSession,
-    origin: opts.launchOrigin,
-    activeRuns: listP2pRuns(),
-  });
-  if (!admission.ok) {
-    throw new Error(`p2p_launch_blocked:${admission.reason}:${admission.activeAutoDeliverRunId}`);
-  }
   for (const t of targets) {
     if (resolveP2pSessionDomain(t.session) !== mainSession) {
       throw new Error(`Cross-domain P2P not supported: ${t.session} is not in ${mainSession}`);
@@ -1665,26 +1516,6 @@ export async function startP2pRun(...args:
     currentRoundAttempt: 1,
     roundAttemptCounts: {},
     roundJumpCounts: {},
-    // R3 v1b follow-up — initialise mutable variable state from the
-    // compiled workflow's declared variables so logic-node rules can read
-    // defaults even before any script node has patched the map. We store
-    // raw `value` because `P2pWorkflowVariableValue` widens to string |
-    // number | boolean | string[].
-    // R3 v2 PR-ζ (B1 / A5) — `runVariables` uses a null-prototype map so
-    // any later write of `__proto__` / `constructor` / `prototype` becomes
-    // a normal own property and does NOT touch the global Object.prototype
-    // chain. Defence-in-depth alongside the orchestrator's write-path name
-    // validation; even if the regex regresses, prototype pollution is
-    // structurally impossible.
-    runVariables: (() => {
-      const initial = Object.create(null) as Record<string, unknown>;
-      if (advancedSource?.kind === 'envelope_compiled') {
-        for (const variable of advancedSource.bound.compiled.variables ?? []) {
-          initial[variable.name] = variable.value;
-        }
-      }
-      return initial;
-    })(),
     routingHistory: [],
     helperDiagnostics: [],
     // Dedicated-execution routing (OFF by default). Threaded from the launch
@@ -1695,25 +1526,6 @@ export async function startP2pRun(...args:
     // tests) pass it explicitly. Absent → disabled.
     ...(opts.dedicatedExecutionRouting ? { dedicatedExecutionRouting: opts.dedicatedExecutionRouting } : {}),
     _cancelled: false,
-    // Audit:V-1 / N-H1 / N2 / R3 PR-α — store the bound workflow ON THE RUN
-    // so v1b dangerous-node executors can recheck against the live policy at
-    // execution time (`recheckDangerousNodeCapabilities`). The
-    // `capabilitySnapshot` and `policySnapshot` fields are convenience views;
-    // the full `boundWorkflow.bindContext` is the canonical source.
-    //
-    // For supervision-internal escapes (no bound) and legacy passthrough we
-    // leave these undefined; the recheck helper degrades to capability-string
-    // comparison only.
-    capabilitySnapshot: advancedSource?.kind === 'envelope_compiled'
-      ? advancedSource.bound.bindContext.capabilitySnapshot
-      : undefined,
-    policySnapshot: advancedSource?.kind === 'envelope_compiled'
-      ? advancedSource.bound.bindContext.policySnapshot
-      : undefined,
-    boundWorkflow: advancedSource?.kind === 'envelope_compiled'
-      ? advancedSource.bound
-      : undefined,
-    advancedSourceKind: advancedSource?.kind,
     launchOrigin: opts.launchOrigin,
     finalSummaryExtraInstruction: opts.finalSummaryExtraInstruction,
   };
@@ -1785,15 +1597,6 @@ export async function cancelP2pRun(runId: string, serverLink: ServerLink | null,
   run._cancelled = true;
   run.runPhase = 'cancelled';
 
-  // Audit fix (94b9b837-822 / N1) — abort any in-flight script-node child
-  // process. `_cancelled` is invisible to a blocking `await
-  // runP2pScriptNode(...)`; the AbortController sends SIGTERM (then
-  // SIGKILL after 5 s grace) to the child process group so the await
-  // settles instead of leaving the run stuck in `running` forever.
-  const aborter = currentScriptAborters.get(runId);
-  if (aborter) {
-    try { aborter(); } catch { /* ignore — best effort */ }
-  }
   const pairWaitAborter = pairExecutionWaitAborters.get(runId);
   if (pairWaitAborter) {
     try { pairWaitAborter(); } catch { /* ignore — best effort */ }
@@ -1841,18 +1644,6 @@ export async function cancelP2pRun(runId: string, serverLink: ServerLink | null,
 // ── Resume after daemon restart ───────────────────────────────────────────
 
 export async function resumePendingOrchestrations(serverLink: ServerLink | null): Promise<void> {
-  // R3 v1b follow-up — Always rehydrate persisted artifact identities at
-  // daemon startup, even when serverLink is null (test harness / disconnected
-  // daemon). This restores the spec invariant "identity preserved across
-  // retry/re-entry": an in-flight run picked up after restart finds its
-  // existing frozen identity and re-uses the same slug-N suffix instead of
-  // producing a fresh one.
-  try {
-    const loaded = await loadPersistedFrozenP2pArtifactIdentities();
-    if (loaded > 0) logger.info({ loaded }, 'P2P: rehydrated persisted artifact identities');
-  } catch (err) {
-    logger.warn({ err }, 'P2P: failed to rehydrate persisted artifact identities');
-  }
   if (!serverLink) return;
   try {
     // Query server for active runs — the server handles this via WS request/response
@@ -3062,14 +2853,7 @@ async function executeChain(run: P2pRun, modeConfig: P2pMode | undefined, server
       const isFlowCycleEnd = (run.currentRound % pipelineLength) === 0;
       // OpenSpec Auto Deliver audit discussions are analysis-only by contract:
       // the repair is a SEPARATE dedicated dispatch (with the must-fix
-      // checklist) and the score comes from the acceptance audit. Running the
-      // generic "execute the original request" gate here just burns an extra
-      // execution turn + a follow-up confirmation turn on an audit-only
-      // request — and its single-hop marker deadline routinely failed on large
-      // repairs (handleAuditPoll tolerates that failure for exactly this
-      // reason). Skip the gate entirely for these runs.
-      const skipExecutionGate = run.launchOrigin?.kind === 'openspec_auto_deliver';
-      const shouldRunExecutionGate = (isFlowCycleEnd || isLastRound) && !skipExecutionGate;
+      const shouldRunExecutionGate = isFlowCycleEnd || isLastRound;
       const inlineExecutionSpec = shouldRunExecutionGate
         ? createPostSummaryExecutionSpec(run, {
           cycleIndex: Math.ceil(run.currentRound / pipelineLength),
@@ -3444,26 +3228,51 @@ async function reduceAdvancedContext(
  * `explicit_paths` artifacts and oldAdvanced runs continue to use the
  * legacy per-file readFile baseline.
  */
+async function snapshotOpenspecChanges(rootDir: string): Promise<string | null> {
+  const entries: string[] = [];
+  async function walk(dir: string, rel: string): Promise<void> {
+    let items;
+    try {
+      items = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      const nextRel = rel ? `${rel}/${item.name}` : item.name;
+      const fullPath = join(dir, item.name);
+      if (item.isDirectory()) {
+        await walk(fullPath, nextRel);
+      } else if (item.isFile()) {
+        try {
+          const st = await stat(fullPath);
+          if (st.size <= 8 * 1024 * 1024) {
+            const hash = createHash('sha256').update(await readFile(fullPath)).digest('hex');
+            entries.push(`${nextRel}:${st.size}:${hash}`);
+          } else {
+            entries.push(`${nextRel}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+          }
+        } catch {
+          entries.push(`${nextRel}:missing`);
+        }
+      }
+    }
+  }
+  try {
+    await stat(rootDir);
+  } catch {
+    return null;
+  }
+  await walk(rootDir, '');
+  return JSON.stringify(entries.sort());
+}
+
 async function captureArtifactBaseline(run: P2pRun, round: P2pResolvedRound): Promise<Map<string, string | null>> {
   const baseline = new Map<string, string | null>();
   const record = getSession(run.initiatorSession);
   const projectDir = record?.projectDir ?? process.cwd();
   if (round.artifactConvention === 'openspec_convention') {
-    if (run.advancedSourceKind === 'envelope_compiled') {
-      // PR-γ — no legacy baseline; the new helper is the only authority.
-      return baseline;
-    }
     const target = 'openspec/changes';
-    try {
-      const capture = await captureP2pArtifactBaseline({
-        rootPath: target,
-        phase: 'baseline',
-        repoRoot: projectDir,
-      });
-      baseline.set(target, JSON.stringify(capture.baseline.files));
-    } catch {
-      baseline.set(target, null);
-    }
+    baseline.set(target, await snapshotOpenspecChanges(join(projectDir, target)));
     return baseline;
   }
   for (const output of round.artifactOutputs) {
@@ -3480,28 +3289,13 @@ async function captureArtifactBaseline(run: P2pRun, round: P2pResolvedRound): Pr
 async function validateArtifactOutputsForRound(run: P2pRun, round: P2pResolvedRound, baseline: Map<string, string | null>): Promise<void> {
   if (round.artifactConvention === 'none') return;
   if (round.artifactConvention === 'openspec_convention') {
-    if (run.advancedSourceKind === 'envelope_compiled') {
-      // PR-γ — envelope_compiled OpenSpec validation is owned by the new
-      // `verifyP2pArtifactBaselineDelta` gate (per-file sha256). The
-      // legacy `readdir().join()` heuristic is bypassed entirely.
-      return;
-    }
     const target = [...baseline.keys()][0];
     const before = baseline.get(target) ?? null;
-    try {
-      const record = getSession(run.initiatorSession);
-      const projectDir = record?.projectDir ?? process.cwd();
-      const capture = await captureP2pArtifactBaseline({
-        rootPath: target,
-        phase: 'validate',
-        repoRoot: projectDir,
-      });
-      const after = JSON.stringify(capture.baseline.files);
-      if (after === before) throw new Error('openspec_convention artifacts were not observably updated');
-      return;
-    } catch (err) {
-      throw new Error(err instanceof Error ? err.message : String(err));
-    }
+    const record = getSession(run.initiatorSession);
+    const projectDir = record?.projectDir ?? process.cwd();
+    const after = await snapshotOpenspecChanges(join(projectDir, target));
+    if (after === before) throw new Error('openspec_convention artifacts were not observably updated');
+    return;
   }
   for (const [absPath, before] of baseline.entries()) {
     let after: string | null = null;
@@ -3605,417 +3399,6 @@ function buildAdvancedSynthesisPrompt(
   );
 }
 
-/**
- * Audit:R3 / tasks 4.7b / 4.8b — a round is "dangerous" iff it asks the
- * dispatcher to extend write authority beyond `analysis_only`. The recheck
- * MUST run before every such round so a daemon policy/capability downgrade
- * mid-run fails the round closed instead of silently bypassing the change.
- */
-function isRoundDangerous(round: P2pResolvedRound): boolean {
-  if (round.permissionScope === 'implementation' || round.permissionScope === 'artifact_generation') return true;
-  // R3 PR-α (A4) — script-node rounds are dangerous regardless of
-  // permission scope, because script execution mutates the host environment
-  // (argv launch, env policy, file system writes, NDJSON parsing). spec
-  // "dangerous nodes SHALL recheck on policy downgrade" requires recheck on
-  // every script dispatch. The previous predicate only inspected
-  // permissionScope and silently let `analysis_only` script nodes bypass
-  // capability-downgrade detection.
-  if (round.nodeKind === 'script') return true;
-  // OpenSpec / explicit-paths artifact rounds are write-authoritative even
-  // under a permissive permissionScope; treat as dangerous when the resolved
-  // round carries an artifact convention beyond `none`.
-  if (round.artifactConvention && round.artifactConvention !== 'none') return true;
-  return false;
-}
-
-function recheckDangerousRoundOrFail(
-  run: P2pRun,
-  round: P2pResolvedRound,
-  serverLink: ServerLink | null,
-): 'ok' | 'fail_closed' {
-  const bound = run.boundWorkflow;
-  if (!bound) return 'ok';
-  // Source of truth: bound at compile/bind time, NOT recomputed from current draft.
-  const requiredCapabilities = bound.compiled.derivedRequiredCapabilities;
-  const bindCapabilitySnapshot = bound.bindContext.capabilitySnapshot.capabilities;
-  const boundPolicySnapshot = bound.bindContext.policySnapshot;
-
-  // Live state at execute time. When serverLink is null (test harness or
-  // disconnected daemon), degrade to bound snapshot — we can't observe a
-  // downgrade without a live source, so the recheck becomes a no-op rather
-  // than a false fail-closed.
-  const stubLink = { getP2pWorkflowCapabilities: () => bindCapabilitySnapshot } as unknown as ServerLink;
-  const link = serverLink ?? stubLink;
-  const currentDaemonCapabilities = getCurrentDaemonWorkflowCapabilities(link);
-  const currentDaemonPolicy = loadDaemonP2pStaticPolicy(link);
-
-  const result = recheckDangerousNodeCapabilities({
-    requiredCapabilities,
-    bindCapabilitySnapshot,
-    currentDaemonCapabilities,
-    boundPolicySnapshot,
-    currentDaemonPolicy,
-    runId: run.id,
-    nodeId: round.id,
-  });
-  if (result.ok) return 'ok';
-  // Fail the run closed; the helper diagnostic carries the precise downgrade
-  // metadata. Rely on the existing helper-diagnostic retention pipeline.
-  addHelperDiagnostic(run, {
-    code: 'P2P_DANGEROUS_NODE_RECHECK_FAILED',
-    message: result.diagnostic.summary ?? 'dangerous node recheck failed',
-    nodeId: round.id,
-    severity: 'error' as const,
-  } as unknown as Omit<P2pHelperDiagnostic, 'timestamp'>);
-  failRun(run, 'capability_downgraded_during_run', result.diagnostic.summary ?? 'recheck failed', serverLink);
-  return 'fail_closed';
-}
-
-/**
- * Audit:R2-N1 / R3 §12.1 production wiring — when the round's compiled node
- * is `nodeKind: 'script'` AND the run carries an envelope-compiled bound
- * workflow, dispatch via `runP2pScriptNode` instead of the legacy
- * `dispatchHop`. The script's stdout/stderr/machine-output are recorded into
- * the discussion file as a "Script execution" segment so the rest of the
- * round flow (verdict parsing, summary, etc.) sees authoritative content.
- *
- * Returns a synthetic "authoritative segment" string so the caller can keep
- * its existing structure (round verdict / artifact validation / loop
- * routing). On any failure the script-node round is marked failed via
- * `failRun` and the helper returns null.
- */
-async function dispatchScriptRoundOrFail(
-  run: P2pRun,
-  round: P2pResolvedRound,
-  serverLink: ServerLink | null,
-): Promise<
-  | { kind: 'ok'; authoritativeSegment: string; routingKey?: string; variables?: Record<string, unknown> }
-  | { kind: 'fail_closed' }
-  | { kind: 'retry' }
-  | { kind: 'not_a_script_round' }
-> {
-  const bound = run.boundWorkflow;
-  if (!bound) return { kind: 'not_a_script_round' };
-  // R3 PR-α (A1) — adapter now preserves `nodeKind` and `script` on the
-  // resolved round, so we read them from `round` first and fall back to the
-  // sidecar `bound.compiled.nodes.find(...)` only for old fixtures that
-  // pre-date the adapter widening. `script` may still live on `bound` even
-  // after A1 because compiled `P2pScriptNodeContract` is the authoritative
-  // shape.
-  const fallbackNode = bound.compiled.nodes.find((node) => node.id === round.id);
-  const isScript = round.nodeKind === 'script' || fallbackNode?.nodeKind === 'script';
-  const scriptContract = round.script ?? fallbackNode?.script;
-  if (!isScript || !scriptContract) {
-    return { kind: 'not_a_script_round' };
-  }
-  const policy = bound.bindContext.policySnapshot;
-  if (!policy) {
-    failRun(run, 'failed', 'Script-node round dispatch requires bound policySnapshot.', serverLink);
-    return { kind: 'fail_closed' };
-  }
-  // R3 PR-α (B3 / B5 / D-O4) — slot exhaustion now emits a structured
-  // workflow diagnostic via `helperDiagnostic.workflowDiagnostic` so web /
-  // monitoring can render the i18n key for `daemon_busy` instead of parsing
-  // free-form text.
-  const slot = acquireScriptSlot();
-  if (!slot.ok) {
-    const busyDiag = makeP2pWorkflowDiagnostic('daemon_busy', 'execute', {
-      nodeId: round.id,
-      summary: `Script slot pool exhausted (${slot.inUse}/${slot.capacity}).`,
-    });
-    addHelperDiagnostic(run, {
-      code: 'P2P_SCRIPT_SLOT_EXHAUSTED',
-      attempt: run.currentRoundAttempt,
-      sourceSession: run.initiatorSession,
-      message: busyDiag.summary ?? 'daemon_busy',
-      workflowDiagnostic: busyDiag,
-    });
-    failRun(run, 'failed', `Script slot pool exhausted (${slot.inUse}/${slot.capacity}); see daemon_busy.`, serverLink);
-    return { kind: 'fail_closed' };
-  }
-  // Audit fix (94b9b837-822 / N1) — wire an AbortController so the script
-  // child process can be terminated when (a) the user cancels the run,
-  // (b) the run's overall `deadlineAt` (default 30 min via the resolver,
-  // see `shared/p2p-advanced.ts`) expires while the script is blocked, or
-  // (c) the script's own `timeoutMs` is unset and would otherwise let
-  // `child.spawn(...)` run unbounded. Stored in the module-level
-  // `currentScriptAborters` so `cancelP2pRun` can reach in.
-  const ac = new AbortController();
-  currentScriptAborters.set(run.id, () => ac.abort());
-  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-  if (typeof run.deadlineAt === 'number' && Number.isFinite(run.deadlineAt)) {
-    const remainingMs = Math.max(0, run.deadlineAt - Date.now());
-    if (remainingMs === 0) {
-      // Already past deadline — abort before we even launch.
-      ac.abort();
-    } else {
-      deadlineTimer = setTimeout(() => ac.abort(), remainingMs);
-      try { (deadlineTimer as { unref?: () => void }).unref?.(); } catch { /* ignore */ }
-    }
-  }
-  if (run._cancelled) ac.abort();
-  try {
-    const result = await runP2pScriptNode({
-      script: scriptContract,
-      policy,
-      repoRoot: bound.bindContext.repoRoot,
-      runId: run.id,
-      nodeId: round.id,
-      signal: ac.signal,
-    });
-    // Append a discussion-file segment so downstream verdict parsing /
-    // summary generation still sees the round's authoritative output.
-    const sectionHeader = `Script: ${round.title} (attempt ${run.currentRoundAttempt})`;
-    let segment = `\n\n## ${sectionHeader}\n\n`;
-    segment += `Exit code: ${result.exitCode}, signal: ${result.signal}, ok: ${result.ok}\n`;
-    if (result.machineOutput?.ok) {
-      segment += `\n### Machine output (final frame)\n\n\`\`\`json\n${JSON.stringify(result.machineOutput.finalFrame, null, 2)}\n\`\`\`\n`;
-    }
-    if (result.diagnostics.length) {
-      const codes = result.diagnostics.map((d) => d.code).join(', ');
-      segment += `\nDiagnostics: ${codes}\n`;
-    }
-    // R3 PR-α (B4 / D-O3) + v1b (W2) — discussion file write is now
-    // non-blocking via the per-run queue. Spec D-O3: in-memory
-    // `authoritativeSegment` is the verdict source-of-truth so the write
-    // does NOT gate dispatch latency. Failures still surface via helper
-    // diagnostic + logger.warn so audit gaps are visible.
-    //
-    // Audit fix (94b9b837-822 / A4) — closures below capture `runId` /
-    // `contextFilePath` / `attempt` as primitives instead of the full
-    // `run` object. The discussion writer's per-file `RunQueue` retains
-    // these closures via `onWriteFailure` / `onSegmentDropped`; capturing
-    // primitives means a terminal-cleanup activeRuns delete can actually
-    // free the P2pRun even if the queue hasn't drained yet. Stale-run
-    // failures swallow gracefully (no helper diagnostic destination).
-    {
-      const runId = run.id;
-      const contextFilePath = run.contextFilePath;
-      const attemptAtEnqueue = run.currentRoundAttempt;
-      const initiatorAtEnqueue = run.initiatorSession;
-      enqueueP2pDiscussionWrite(
-        contextFilePath,
-        segment,
-        (error: unknown) => {
-          const live = getP2pRun(runId);
-          if (!live) return;
-          const message = error instanceof Error ? error.message : String(error);
-          addHelperDiagnostic(live, {
-            code: 'P2P_DISCUSSION_WRITE_FAILED',
-            attempt: attemptAtEnqueue,
-            sourceSession: initiatorAtEnqueue,
-            message: `Failed to append script segment to ${contextFilePath}: ${message}`,
-          });
-        },
-        // R3 v2 PR-ζ (M1) — surface backpressure drops as helper diagnostic.
-        (droppedBytes, queuedBytes) => {
-          const live = getP2pRun(runId);
-          if (!live) return;
-          addHelperDiagnostic(live, {
-            code: 'P2P_DISCUSSION_WRITE_FAILED',
-            attempt: attemptAtEnqueue,
-            sourceSession: initiatorAtEnqueue,
-            message: `Discussion writer dropped ${droppedBytes}B due to backpressure (queued=${queuedBytes}B)`,
-          });
-        },
-      );
-    }
-    if (!result.ok) {
-      // R3 PR-α (B1 / B5) + v1b follow-up (script retry) — script
-      // execution failure either fails the round closed OR triggers a
-      // retry when ALL diagnostics are transient (e.g. `script_timeout`,
-      // `daemon_busy`) AND the round attempt count is below
-      // `P2P_SCRIPT_RETRY_DEFAULT_ATTEMPTS`. The structured workflow
-      // diagnostic is preserved via `helperDiagnostic.workflowDiagnostic`.
-      const primaryDiag: P2pWorkflowDiagnostic | undefined = result.diagnostics[0];
-      const primaryCode = primaryDiag?.code ?? 'script_machine_output_invalid';
-      const retriable = result.diagnostics.length > 0
-        && result.diagnostics.every((d) => (P2P_SCRIPT_RETRIABLE_DIAGNOSTIC_CODES as readonly string[]).includes(d.code));
-      // R3 v2 PR-ζ (M2 / ζ-10) — retry budget uses an independent counter
-      // so jump-rebound (via routing/jumpRule) doesn't consume the
-      // script transient-failure retry budget. The counter is reset
-      // when a jump targets this round (see jump block below).
-      if (!run.scriptRetryCounts) run.scriptRetryCounts = {};
-      const scriptAttemptsSoFar = run.scriptRetryCounts[round.id] ?? 0;
-      const attemptsRemain = scriptAttemptsSoFar < P2P_SCRIPT_RETRY_DEFAULT_ATTEMPTS - 1;
-      // pre-increment so the first failure shows as 1 attempt consumed
-      run.scriptRetryCounts[round.id] = scriptAttemptsSoFar + 1;
-      const attemptsSoFar = scriptAttemptsSoFar + 1;
-      for (const wd of result.diagnostics) {
-        addHelperDiagnostic(run, {
-          code: 'P2P_HELPER_PRIMARY_FAILED',
-          attempt: run.currentRoundAttempt,
-          sourceSession: run.initiatorSession,
-          message: `script:${wd.code} ${wd.summary ?? ''}`.trim(),
-          workflowDiagnostic: wd,
-        });
-      }
-      if (retriable && attemptsRemain) {
-        // Surface the retry decision but do NOT fail the run; the executor
-        // re-enters the same round (attempt count increments at the top).
-        logger.warn(
-          { runId: run.id, nodeId: round.id, attempt: attemptsSoFar, max: P2P_SCRIPT_RETRY_DEFAULT_ATTEMPTS, primaryCode },
-          'P2P: script transient failure, retrying',
-        );
-        return { kind: 'retry' };
-      }
-      failRun(
-        run,
-        'failed',
-        `Script node ${round.id} failed (exit=${result.exitCode}, signal=${result.signal ?? 'none'}); primary=${primaryCode}; attempts=${attemptsSoFar}/${P2P_SCRIPT_RETRY_DEFAULT_ATTEMPTS}`,
-        serverLink,
-      );
-      return { kind: 'fail_closed' };
-    }
-    // R3 PR-β (Cx1-H2) — surface the structured routing key from the
-    // machine output frame so the executor can route on the authoritative
-    // value instead of parsing free-form discussion text. The frame is
-    // the spec's "machine output is authoritative" source.
-    //
-    // R3 v1b follow-up — also surface the structured `variables` patch so
-    // downstream logic nodes can evaluate against the latest run state.
-    const finalFrame = result.machineOutput?.ok
-      ? (result.machineOutput.finalFrame as { routingKey?: unknown; variables?: Record<string, unknown> } | undefined)
-      : undefined;
-    const routingKey = typeof finalFrame?.routingKey === 'string' && finalFrame.routingKey.length > 0
-      ? finalFrame.routingKey
-      : undefined;
-    const variables = finalFrame?.variables && typeof finalFrame.variables === 'object' && !Array.isArray(finalFrame.variables)
-      ? finalFrame.variables
-      : undefined;
-    return {
-      kind: 'ok',
-      authoritativeSegment: segment,
-      ...(routingKey ? { routingKey } : {}),
-      ...(variables ? { variables } : {}),
-    };
-  } catch (error) {
-    failRun(run, 'failed', error instanceof Error ? error.message : String(error), serverLink);
-    return { kind: 'fail_closed' };
-  } finally {
-    releaseScriptSlot();
-    // Audit fix (94b9b837-822 / N1) — drop the aborter handle and any
-    // deadline watchdog timer. Calling `ac.abort()` here is intentional:
-    // it tears down the runner's listener even if it already settled,
-    // which is a no-op but reduces the chance of dangling event-emitter
-    // references.
-    currentScriptAborters.delete(run.id);
-    if (deadlineTimer) clearTimeout(deadlineTimer);
-  }
-}
-
-/**
- * Audit:R2-N2 / R3 §12.2 production wiring — for envelope_compiled runs that
- * declare any `openspec_convention` artifact, lazily freeze the OpenSpec
- * identity once per run (deterministic slug-N collision suffix; identity
- * preserved across retry/re-entry in the in-memory map). Returns the frozen
- * artifact root path the new helpers should baseline against.
- *
- * For runs WITHOUT openspec_convention (or for legacy non-envelope runs),
- * returns null and the orchestrator falls back to the legacy
- * `captureArtifactBaseline` map.
- */
-/**
- * R3 PR-α (W1) + PR-β (Cx1-H4) — Narrowed return type with explicit
- * freeze-error signal. The caller no longer needs `!` to assert
- * `run.boundWorkflow` because the helper returns the bound workflow
- * alongside the resolved artifact root.
- *
- * PR-β change: when freeze attempt throws OR returns an identity with no
- * `openspecChangePath`, we now surface `freezeError` (with the helper
- * diagnostics from the freeze attempt when available). The orchestrator's
- * envelope_compiled OpenSpec branch fails closed; oldAdvanced flows still
- * fall back to the legacy baseline path so non-envelope runs are not
- * regressed. The frozen identity is exposed so the post-round delta gate
- * can use `identity.openspecArtifactPaths` (Cx1-H3) instead of the lossy
- * adapter-projected `round.artifactOutputs`.
- */
-interface RunArtifactRootResolution {
-  rootPath: string;
-  bound: P2pBoundWorkflow;
-  identity: P2pFrozenArtifactIdentity;
-  /**
-   * When set, freeze failed for this run's OpenSpec contract. envelope_compiled
-   * callers MUST `failRun` instead of silently falling back to legacy
-   * `readdir().join()` validation.
-   */
-  freezeError?: { reason: string; diagnostics: P2pWorkflowDiagnostic[] };
-}
-const runArtifactRootCache = new Map<string, RunArtifactRootResolution>();
-async function getOrFreezeRunArtifactRoot(run: P2pRun): Promise<RunArtifactRootResolution | null> {
-  const bound = run.boundWorkflow;
-  if (!bound) return null;
-  const cached = runArtifactRootCache.get(run.id);
-  if (cached) return cached;
-  // Pick the first OpenSpec convention artifact to drive identity freeze.
-  // The freeze operation is idempotent per `runId` so multiple OpenSpec
-  // nodes in the same run still freeze once.
-  let openSpecContract: { convention: 'openspec_convention'; paths: string[] } | null = null;
-  for (const node of bound.compiled.nodes) {
-    const found = node.artifacts?.find((artifact) => artifact.convention === 'openspec_convention');
-    if (found) { openSpecContract = found as { convention: 'openspec_convention'; paths: string[] }; break; }
-  }
-  if (!openSpecContract) return null;
-  // Suggest a slug derived from the run id so collision is rare in practice
-  // but `freezeP2pArtifactIdentity` still owns the slug-N collision suffix.
-  const inferredSlug = `p2p-run-${run.id.slice(0, 8)}`;
-  try {
-    const identity: P2pFrozenArtifactIdentity = await freezeP2pArtifactIdentity({
-      contract: openSpecContract,
-      runId: run.id,
-      repoRoot: bound.bindContext.repoRoot,
-      inferredSlug,
-    });
-    if (!identity.openspecChangePath) {
-      const resolution: RunArtifactRootResolution = {
-        rootPath: '',
-        bound,
-        identity,
-        freezeError: {
-          reason: 'artifact_identity_freeze_failed',
-          diagnostics: identity.diagnostics ?? [],
-        },
-      };
-      runArtifactRootCache.set(run.id, resolution);
-      return resolution;
-    }
-    const resolution: RunArtifactRootResolution = {
-      rootPath: identity.openspecChangePath,
-      bound,
-      identity,
-    };
-    runArtifactRootCache.set(run.id, resolution);
-    return resolution;
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    // Surface the freeze error via the resolution shape so envelope_compiled
-    // callers can fail closed. We deliberately cache the error so retries
-    // don't re-attempt mkdir storms; the run terminates after the first
-    // visit anyway. oldAdvanced callers continue to ignore the resolution
-    // entirely (they go through the legacy `captureArtifactBaseline` path).
-    const resolution: RunArtifactRootResolution = {
-      rootPath: '',
-      bound,
-      identity: {
-        convention: 'openspec_convention',
-        openspecArtifactPaths: [],
-        frozenAt: new Date().toISOString(),
-        collisionResolved: false,
-        diagnostics: [],
-      },
-      freezeError: { reason, diagnostics: [] },
-    };
-    runArtifactRootCache.set(run.id, resolution);
-    return resolution;
-  }
-}
-
-
-/** Test-only: clear the per-run artifact-root cache between e2e tests. */
-export function __resetP2pRunArtifactRootCacheForTests(): void {
-  runArtifactRootCache.clear();
-}
-
 async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null): Promise<void> {
   const rounds = run.resolvedRounds ?? [];
   let roundIndex = 0;
@@ -4034,244 +3417,13 @@ async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null):
     run.activePhase = round.dispatchStyle === 'initiator_only' ? 'initial' : 'hop';
     pushState(run, serverLink);
 
-    // Audit:R3 / tasks 4.7b / 4.8b — in-tree dangerous-node recheck.
-    // Before executing any round whose semantics extend write authority
-    // (`permissionScope === 'implementation'`, OpenSpec artifact-write,
-    // script execution), re-check current daemon capabilities + policy
-    // against the bound snapshot. A capability/policy downgrade between
-    // bind and execute MUST fail the run closed — capability upgrade does
-    // NOT broaden the frozen requirement set (helper enforces).
-    if (
-      run.advancedSourceKind === 'envelope_compiled'
-      && run.boundWorkflow
-      && isRoundDangerous(round)
-    ) {
-      const recheck = recheckDangerousRoundOrFail(run, round, serverLink);
-      if (recheck === 'fail_closed') return;
-    }
-
     const artifactBaseline = await captureArtifactBaseline(run, round);
-
-    // Audit:R2-N2 / R3 PR-α / PR-β — for envelope_compiled runs that
-    // declare OpenSpec artifacts, capture the new-style baseline
-    // (size + sha256 + caps) under the frozen artifact root. The narrowed
-    // `RunArtifactRootResolution` return removes the `!` non-null assertion
-    // (W1) so future refactors can't accidentally drop the bind context.
-    //
-    // PR-β (Cx1-H4): freeze failure on an envelope_compiled run with
-    // declared OpenSpec artifacts MUST fail the run closed. The legacy
-    // `readdir().join()` validator is too weak a fallback for the OpenSpec
-    // convention (spec "freeze failure SHALL fail the run").
-    const artifactRootResolution = await getOrFreezeRunArtifactRoot(run);
-    if (
-      artifactRootResolution?.freezeError
-      && run.advancedSourceKind === 'envelope_compiled'
-      && round.artifactConvention === 'openspec_convention'
-    ) {
-      addHelperDiagnostic(run, {
-        code: 'P2P_HELPER_PRIMARY_FAILED',
-        attempt: run.currentRoundAttempt,
-        sourceSession: run.initiatorSession,
-        message: `Artifact identity freeze failed: ${artifactRootResolution.freezeError.reason}`,
-        workflowDiagnostic: artifactRootResolution.freezeError.diagnostics[0],
-      });
-      failRun(
-        run,
-        'failed',
-        `Artifact identity freeze failed for OpenSpec run: ${artifactRootResolution.freezeError.reason}`,
-        serverLink,
-      );
-      return;
-    }
-    let newArtifactBaseline: P2pArtifactBaseline | null = null;
-    if (artifactRootResolution && !artifactRootResolution.freezeError) {
-      try {
-        const captureResult = await captureP2pArtifactBaseline({
-          rootPath: artifactRootResolution.rootPath,
-          phase: 'baseline',
-          repoRoot: artifactRootResolution.bound.bindContext.repoRoot,
-        });
-        // R3 v2 PR-ζ (Cx1-A2 / ζ-9) — capture diagnostics with error
-        // severity OR `truncated === true` MUST fail the round closed.
-        // Pre v2 these were silently ignored, so artifact cap-exceeded /
-        // unsafe-root were demoted to "declared path missing" symptoms by
-        // the downstream delta verifier.
-        const errorDiag = captureResult.diagnostics.find((d) => d.severity === 'error');
-        if (errorDiag || captureResult.baseline.truncated) {
-          if (errorDiag) {
-            addHelperDiagnostic(run, {
-              code: 'P2P_HELPER_PRIMARY_FAILED',
-              attempt: run.currentRoundAttempt,
-              sourceSession: run.initiatorSession,
-              message: `Pre-round artifact baseline capture failed: ${errorDiag.code} ${errorDiag.summary ?? ''}`.trim(),
-              workflowDiagnostic: errorDiag,
-            });
-          }
-          if (captureResult.baseline.truncated) {
-            const truncDiag = makeP2pWorkflowDiagnostic('artifact_baseline_too_large', 'execute', {
-              nodeId: round.id,
-              summary: 'Artifact baseline truncated due to size cap.',
-            });
-            addHelperDiagnostic(run, {
-              code: 'P2P_HELPER_PRIMARY_FAILED',
-              attempt: run.currentRoundAttempt,
-              sourceSession: run.initiatorSession,
-              message: 'Pre-round artifact baseline truncated (cap exceeded).',
-              workflowDiagnostic: truncDiag,
-            });
-          }
-          failRun(
-            run,
-            'failed',
-            `Pre-round artifact baseline capture failed: ${errorDiag?.code ?? 'artifact_baseline_too_large'}`,
-            serverLink,
-          );
-          return;
-        }
-        newArtifactBaseline = captureResult.baseline;
-      } catch {
-        // Baseline capture can fail if the frozen root doesn't exist yet
-        // (no prior round wrote anything). Treat as empty baseline so the
-        // post-round delta sees fresh files.
-        newArtifactBaseline = null;
-      }
-    }
 
     const reducerSummary = await reduceAdvancedContext(run, round, serverLink);
     if (run._cancelled || isTerminal(run.status)) return;
 
-    // Audit:R2-N1 — script-node dispatch. When the round corresponds to a
-    // compiled `nodeKind: 'script'` node, route through the daemon script
-    // runner instead of legacy dispatchHop.
-    const scriptDispatch = await dispatchScriptRoundOrFail(run, round, serverLink);
-    if (scriptDispatch.kind === 'fail_closed') return;
-    if (scriptDispatch.kind === 'retry') {
-      // R3 v1b follow-up — transient script failure. Re-enter the same
-      // round; `roundAttemptCounts[round.id]` will increment on the next
-      // iteration's prologue. The retry budget is enforced inside
-      // `dispatchScriptRoundOrFail` so we never loop indefinitely.
-      continue;
-    }
-
     let authoritativeSegment = '';
-    // R3 PR-β (Cx1-H2) — capture the structured routing key emitted by the
-    // script's machine output frame so the compiled-edge jump logic can
-    // route on it instead of parsing free-form discussion text.
-    let scriptRoutingKey: string | undefined;
-    // R3 v1b follow-up — capture the structured logic marker emitted by
-    // a logic node so `logic_marker_equals` edges route on its value.
-    let logicMarker: string | undefined;
-    if (scriptDispatch.kind === 'ok') {
-      authoritativeSegment = scriptDispatch.authoritativeSegment;
-      scriptRoutingKey = scriptDispatch.routingKey;
-      // R3 v2 PR-ζ (B1 / A5 / B5) — Apply the structured variables patch
-      // to the run state. The orchestrator is the SINGLE write path, so
-      // it does its own defence-in-depth even though
-      // `parseP2pScriptMachineOutput` already enforced the same shape:
-      //   * key MUST match `P2P_WORKFLOW_VARIABLE_NAME_PATTERN`
-      //     (lowercase identifier — structurally rejects `__proto__` etc)
-      //   * value type ∈ string | number | boolean | string[]
-      //   * arrays SHALL be ≤ 64 elements AND every element ≤ 8 KiB
-      // Drops surface as `P2P_HELPER_PRIMARY_FAILED` helper diagnostics
-      // so users can see why their variable patch was ignored.
-      if (scriptDispatch.variables && run.runVariables) {
-        for (const [name, value] of Object.entries(scriptDispatch.variables)) {
-          if (!P2P_WORKFLOW_VARIABLE_NAME_PATTERN.test(name)) {
-            addHelperDiagnostic(run, {
-              code: 'P2P_HELPER_PRIMARY_FAILED',
-              attempt: run.currentRoundAttempt,
-              sourceSession: run.initiatorSession,
-              message: `Script variable name rejected (must match ${P2P_WORKFLOW_VARIABLE_NAME_PATTERN.source}): ${name.slice(0, 64)}`,
-            });
-            continue;
-          }
-          let acceptable = false;
-          if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-            acceptable = true;
-          } else if (Array.isArray(value)) {
-            if (value.length > P2P_WORKFLOW_VARIABLE_ARRAY_MAX_ELEMENTS) {
-              addHelperDiagnostic(run, {
-                code: 'P2P_HELPER_PRIMARY_FAILED',
-                attempt: run.currentRoundAttempt,
-                sourceSession: run.initiatorSession,
-                message: `Script variable ${name} array length ${value.length} exceeds cap ${P2P_WORKFLOW_VARIABLE_ARRAY_MAX_ELEMENTS}`,
-              });
-              continue;
-            }
-            const tooBigIndex = value.findIndex((v) => typeof v !== 'string' || Buffer.byteLength(v, 'utf8') > P2P_WORKFLOW_VARIABLE_ARRAY_MAX_ELEMENT_BYTES);
-            if (tooBigIndex >= 0) {
-              addHelperDiagnostic(run, {
-                code: 'P2P_HELPER_PRIMARY_FAILED',
-                attempt: run.currentRoundAttempt,
-                sourceSession: run.initiatorSession,
-                message: `Script variable ${name}[${tooBigIndex}] exceeds ${P2P_WORKFLOW_VARIABLE_ARRAY_MAX_ELEMENT_BYTES}B element cap or non-string`,
-              });
-              continue;
-            }
-            acceptable = true;
-          }
-          if (acceptable) run.runVariables[name] = value;
-        }
-      }
-    } else if (round.nodeKind === 'logic') {
-      // R3 v1b follow-up — logic node dispatch (envelope_compiled only).
-      // Evaluate the contract against current run.variables, append a
-      // small audit segment to the discussion file, set logicMarker for
-      // routing, and skip every other dispatch path (no agent send, no
-      // artifact verify — logic is pure).
-      const compiledNode = run.boundWorkflow?.compiled.nodes.find((node) => node.id === round.id);
-      const logic = compiledNode?.logic;
-      if (!logic) {
-        addHelperDiagnostic(run, {
-          code: 'P2P_HELPER_PRIMARY_FAILED',
-          attempt: run.currentRoundAttempt,
-          sourceSession: run.initiatorSession,
-          message: `Logic node ${round.id} has no compiled logic contract`,
-        });
-        failRun(run, 'failed', `Logic node ${round.id} missing logic contract`, serverLink);
-        return;
-      }
-      const evalResult = evaluateP2pLogic(logic, (run.runVariables ?? {}) as Record<string, P2pWorkflowVariableValue | undefined>);
-      logicMarker = evalResult.marker;
-      const sectionHeader = `Logic: ${round.title} (attempt ${run.currentRoundAttempt})`;
-      const segment = `\n\n## ${sectionHeader}\n\nemit: ${evalResult.marker}\nmatchedRuleIndex: ${evalResult.matchedRuleIndex}\n`;
-      authoritativeSegment = segment;
-      // R3 v1b (W2) + v2 PR-ζ (M1) — non-blocking + drop surfaces helper
-      // diagnostic. D-O3: in-memory authoritativeSegment is verdict
-      // source-of-truth.
-      //
-      // Audit fix (94b9b837-822 / A4) — see corresponding script-dispatch
-      // call site for rationale; closures capture primitives, not `run`.
-      const logicRunId = run.id;
-      const logicContextFilePath = run.contextFilePath;
-      const logicAttemptAtEnqueue = run.currentRoundAttempt;
-      const logicInitiatorAtEnqueue = run.initiatorSession;
-      enqueueP2pDiscussionWrite(
-        logicContextFilePath,
-        segment,
-        (error: unknown) => {
-          const live = getP2pRun(logicRunId);
-          if (!live) return;
-          const message = error instanceof Error ? error.message : String(error);
-          addHelperDiagnostic(live, {
-            code: 'P2P_DISCUSSION_WRITE_FAILED',
-            attempt: logicAttemptAtEnqueue,
-            sourceSession: logicInitiatorAtEnqueue,
-            message: `Failed to append logic segment to ${logicContextFilePath}: ${message}`,
-          });
-        },
-        (droppedBytes, queuedBytes) => {
-          const live = getP2pRun(logicRunId);
-          if (!live) return;
-          addHelperDiagnostic(live, {
-            code: 'P2P_DISCUSSION_WRITE_FAILED',
-            attempt: logicAttemptAtEnqueue,
-            sourceSession: logicInitiatorAtEnqueue,
-            message: `Discussion writer dropped ${droppedBytes}B due to backpressure (queued=${queuedBytes}B)`,
-          });
-        },
-      );
-    } else if (round.dispatchStyle === 'initiator_only') {
+    if (round.dispatchStyle === 'initiator_only') {
       const sectionHeader = `${discussionParticipantName(run.initiatorSession)} — ${round.title} (attempt ${run.currentRoundAttempt})`;
       const baselineBuffer = await readFile(run.contextFilePath).catch(() => Buffer.from(''));
       const prompt = buildAdvancedHopPrompt(
@@ -4328,131 +3480,17 @@ async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null):
       }
     }
 
-    if (run.launchOrigin?.kind === 'openspec_auto_deliver' && authoritativeSegment.trim()) {
-      run.strictAuthoritativeResult = authoritativeSegment;
-    }
-
     await validateArtifactOutputsForRound(run, round, artifactBaseline).catch((err) => {
       failRun(run, 'failed', err instanceof Error ? err.message : String(err), serverLink);
     });
     if (run._cancelled || isTerminal(run.status)) return;
-
-    // Audit:R2-N2 / R3 PR-α (B2 / B5 / B7) / PR-β (Cx1-H3) — for
-    // envelope_compiled runs with OpenSpec artifacts, run the new-style
-    // baseline delta check as a SECOND authoritative gate (legacy
-    // `validateArtifactOutputsForRound` above remains as the first gate
-    // until PR-γ; either failing fails the round — "double gate").
-    // Post-round capture uses `phase: 'validate'` so diagnostics
-    // distinguish pre/post phases.
-    //
-    // PR-β (Cx1-H3) — `declaredFiles` now comes from
-    // `identity.openspecArtifactPaths` (the frozen identity's coordinate
-    // system) instead of `round.artifactOutputs` (the lossy adapter
-    // projection). Mismatched coordinate systems previously caused false
-    // missing-file diagnostics for valid OpenSpec writes.
-    if (artifactRootResolution && !artifactRootResolution.freezeError && round.artifactConvention === 'openspec_convention') {
-      const identityPaths = artifactRootResolution.identity.openspecArtifactPaths;
-      // When the frozen identity declared no artifact paths AND the round
-      // also declared none, there is nothing to verify; skip silently.
-      if (identityPaths.length === 0 && round.artifactOutputs.length === 0) {
-        // no-op
-      } else {
-        try {
-          const afterCapture = await captureP2pArtifactBaseline({
-            rootPath: artifactRootResolution.rootPath,
-            phase: 'validate',
-            repoRoot: artifactRootResolution.bound.bindContext.repoRoot,
-          });
-          // R3 v2 PR-ζ (Cx1-A2 / ζ-9) — post-round capture diagnostics
-          // also fail-closed; truncated baseline post-round means the
-          // round wrote more than the cap allows.
-          const errorDiag = afterCapture.diagnostics.find((d) => d.severity === 'error');
-          if (errorDiag || afterCapture.baseline.truncated) {
-            if (errorDiag) {
-              addHelperDiagnostic(run, {
-                code: 'P2P_HELPER_PRIMARY_FAILED',
-                attempt: run.currentRoundAttempt,
-                sourceSession: run.initiatorSession,
-                message: `Post-round artifact baseline capture failed: ${errorDiag.code} ${errorDiag.summary ?? ''}`.trim(),
-                workflowDiagnostic: errorDiag,
-              });
-            }
-            if (afterCapture.baseline.truncated) {
-              const truncDiag = makeP2pWorkflowDiagnostic('artifact_baseline_too_large', 'execute', {
-                nodeId: round.id,
-                summary: 'Post-round artifact baseline truncated due to size cap.',
-              });
-              addHelperDiagnostic(run, {
-                code: 'P2P_HELPER_PRIMARY_FAILED',
-                attempt: run.currentRoundAttempt,
-                sourceSession: run.initiatorSession,
-                message: 'Post-round artifact baseline truncated (cap exceeded).',
-                workflowDiagnostic: truncDiag,
-              });
-            }
-            failRun(
-              run,
-              'failed',
-              `Post-round artifact baseline capture failed: ${errorDiag?.code ?? 'artifact_baseline_too_large'}`,
-              serverLink,
-            );
-            return;
-          }
-          const before: P2pArtifactBaseline = newArtifactBaseline ?? {
-            rootPath: artifactRootResolution.rootPath,
-            files: [],
-            capturedAt: new Date().toISOString(),
-            truncated: false,
-          };
-          // Cx1-H3 — prefer frozen identity paths; fall back to the round's
-          // adapter-projected outputs only when the identity didn't surface
-          // declared paths (defensive).
-          const declaredSource = identityPaths.length > 0 ? identityPaths : round.artifactOutputs;
-          const declaredFiles = declaredSource.map((p) => ({ relativePath: p }));
-          const delta = verifyP2pArtifactBaselineDelta(before, afterCapture.baseline, declaredFiles);
-          if (!delta.ok) {
-            for (const diagnostic of delta.diagnostics) {
-              addHelperDiagnostic(run, {
-                code: 'P2P_HELPER_PRIMARY_FAILED',
-                attempt: run.currentRoundAttempt,
-                message: `Artifact contract not satisfied: ${diagnostic.code} ${diagnostic.fieldPath ?? ''} ${diagnostic.summary ?? ''}`.trim(),
-                sourceSession: run.initiatorSession,
-                workflowDiagnostic: diagnostic,
-              });
-            }
-            const primary = delta.diagnostics[0];
-            failRun(
-              run,
-              'failed',
-              `Artifact contract not satisfied: ${primary?.code ?? 'artifact_contract_not_satisfied'} ${primary?.fieldPath ?? ''}`.trim(),
-              serverLink,
-            );
-            return;
-          }
-        } catch (error) {
-          // Cap-exceeded / IO error during post-round capture: surface as a
-          // helper diagnostic so audit can see the gap. We do NOT fail the
-          // run here because the legacy `validateArtifactOutputsForRound`
-          // already ran and either passed or failed the round; failing
-          // again would double-fail. PR-γ collapses these two gates.
-          addHelperDiagnostic(run, {
-            code: 'P2P_HELPER_PRIMARY_FAILED',
-            attempt: run.currentRoundAttempt,
-            sourceSession: run.initiatorSession,
-            message: `Artifact post-round capture failed: ${error instanceof Error ? error.message : String(error)}`,
-          });
-        }
-      }
-    }
 
     // R3 v1b follow-up — script and logic nodes do NOT require a verdict
     // marker in the discussion text. Their authoritative routing input
     // is the structured machine-output frame (script) or the evaluator
     // result (logic). Suppressing the verdict requirement avoids spurious
     // P2P_VERDICT_MISSING diagnostics for structured nodes.
-    const verdictRequiredForRound = round.requiresVerdict
-      && round.nodeKind !== 'script'
-      && round.nodeKind !== 'logic';
+    const verdictRequiredForRound = round.requiresVerdict;
     const verdict = verdictRequiredForRound ? parseVerdictFromContent(authoritativeSegment) : null;
     const effectiveVerdict = verdictRequiredForRound
       ? (verdict ?? (() => {
@@ -4479,46 +3517,8 @@ async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null):
     // Per-edge loop budget is honoured via `bound.compiled.loopBudgets`,
     // not the round-aggregated `roundJumpCounts`.
     let jump: string | null = null;
-    let jumpTriggerLabel: string | null = effectiveVerdict;
-    let jumpEdgeId: string | null = null;
-    if (run.advancedSourceKind === 'envelope_compiled' && run.boundWorkflow) {
-      const compiled = run.boundWorkflow.compiled;
-      const outgoingConditional = compiled.edges.filter(
-        (edge) => edge.fromNodeId === round.id && edge.edgeKind === 'conditional',
-      );
-      for (const edge of outgoingConditional) {
-        if (!edge.condition) continue;
-        const useCount = run.compiledEdgeUseCounts?.[edge.id] ?? 0;
-        const budget = compiled.loopBudgets[edge.id] ?? Infinity;
-        if (useCount >= budget) continue;
-        let matched = false;
-        let triggerValue: string | null = null;
-        if (edge.condition.kind === 'routing_key_equals' && typeof scriptRoutingKey === 'string') {
-          matched = scriptRoutingKey === edge.condition.equals;
-          triggerValue = scriptRoutingKey;
-        } else if (edge.condition.kind === 'verdict_marker_equals' && effectiveVerdict !== null) {
-          matched = effectiveVerdict === edge.condition.equals;
-          triggerValue = effectiveVerdict;
-        } else if (edge.condition.kind === 'logic_marker_equals' && typeof logicMarker === 'string') {
-          // R3 v1b follow-up — match the logic node's emitted marker
-          // against the conditional edge condition. Authority for logic
-          // routing is the evaluator output, never discussion text.
-          matched = logicMarker === edge.condition.equals;
-          triggerValue = logicMarker;
-        } else if (edge.condition.kind === 'logic_marker_equals') {
-          // No logic marker available (the source node was not a logic
-          // node, or evaluation produced no marker). Skip — compiler is
-          // expected to reject mismatched routing authority.
-          continue;
-        }
-        if (matched) {
-          jump = edge.toNodeId;
-          jumpEdgeId = edge.id;
-          jumpTriggerLabel = triggerValue;
-          break;
-        }
-      }
-    } else if (round.allowRouting && round.jumpRule) {
+    const jumpTriggerLabel: string | null = effectiveVerdict;
+    if (round.allowRouting && round.jumpRule) {
       // oldAdvanced legacy routing — preserved unchanged.
       const jumpCount = run.roundJumpCounts[round.id] ?? 0;
       const belowMax = jumpCount < round.jumpRule.maxTriggers;
@@ -4537,15 +3537,6 @@ async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null):
 
     if (jump) {
       run.roundJumpCounts[round.id] = (run.roundJumpCounts[round.id] ?? 0) + 1;
-      if (jumpEdgeId) {
-        if (!run.compiledEdgeUseCounts) run.compiledEdgeUseCounts = {};
-        run.compiledEdgeUseCounts[jumpEdgeId] = (run.compiledEdgeUseCounts[jumpEdgeId] ?? 0) + 1;
-      }
-      // R3 v2 PR-ζ (M2 / ζ-10) — jump-rebound resets the script retry
-      // budget for the target round so a re-execution after rework
-      // starts fresh, not "halfway through" a previous transient-error
-      // budget that was consumed during the prior visit.
-      if (run.scriptRetryCounts) delete run.scriptRetryCounts[jump];
       pushRoutingHistory(run, {
         fromRoundId: round.id,
         toRoundId: jump,
@@ -4556,81 +3547,6 @@ async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null):
       });
       roundIndex = rounds.findIndex((entry) => entry.id === jump);
       continue;
-    }
-
-    // R3 v2 PR-η — for envelope_compiled runs, advance via the COMPILED
-    // GRAPH instead of the legacy `roundIndex++` array fallback. This
-    // closes the Cx1-A1 finding: if the current node has outgoing
-    // conditional edges but NONE matched the route AND no default edge
-    // exists, the previous code silently moved to the next round in
-    // declaration order — potentially executing an implementation /
-    // artifact_generation node WITHOUT route authorization. Now we
-    // either jump to the unique default edge or `failRun` with
-    // `unmatched_edge_route`. oldAdvanced runs keep the legacy
-    // `roundIndex++` behaviour.
-    if (run.advancedSourceKind === 'envelope_compiled' && run.boundWorkflow) {
-      const compiled = run.boundWorkflow.compiled;
-      const outgoing = compiled.edges.filter((edge) => edge.fromNodeId === round.id);
-      const hadConditional = outgoing.some((edge) => edge.edgeKind === 'conditional');
-      const defaults = outgoing.filter((edge) => edge.edgeKind === 'default');
-      if (defaults.length === 1) {
-        const next = defaults[0];
-        if (!run.compiledEdgeUseCounts) run.compiledEdgeUseCounts = {};
-        run.compiledEdgeUseCounts[next.id] = (run.compiledEdgeUseCounts[next.id] ?? 0) + 1;
-        if (run.scriptRetryCounts) delete run.scriptRetryCounts[next.toNodeId];
-        pushRoutingHistory(run, {
-          fromRoundId: round.id,
-          toRoundId: next.toNodeId,
-          trigger: 'default',
-          atStep: run.currentExecutionStep,
-          atAttempt: run.currentRoundAttempt,
-          timestamp: Date.now(),
-        });
-        roundIndex = rounds.findIndex((entry) => entry.id === next.toNodeId);
-        if (roundIndex < 0) {
-          // Compiled graph references a node not in legacy rounds —
-          // shouldn't happen, but fail closed instead of silent skip.
-          failRun(run, 'failed', `Compiled default edge target ${next.toNodeId} missing from resolved rounds`, serverLink);
-          return;
-        }
-        continue;
-      }
-      if (defaults.length > 1) {
-        const diag = makeP2pWorkflowDiagnostic('invalid_workflow_graph', 'execute', {
-          nodeId: round.id,
-          summary: `Compiled graph has ${defaults.length} default outgoing edges from node ${round.id}; expected at most 1.`,
-        });
-        addHelperDiagnostic(run, {
-          code: 'P2P_HELPER_PRIMARY_FAILED',
-          attempt: run.currentRoundAttempt,
-          sourceSession: run.initiatorSession,
-          message: diag.summary ?? 'Multiple default outgoing edges',
-          workflowDiagnostic: diag,
-        });
-        failRun(run, 'failed', `Compiled graph has multiple default edges from ${round.id}`, serverLink);
-        return;
-      }
-      // No default edge.
-      if (hadConditional) {
-        // Had conditional outgoing edges, none matched, no default —
-        // fail closed per spec "envelope_compiled SHALL fail closed
-        // when no conditional edge matches AND no default edge exists".
-        const diag = makeP2pWorkflowDiagnostic('unmatched_edge_route', 'execute', {
-          nodeId: round.id,
-          summary: `No outgoing conditional edge matched from ${round.id} and no default edge exists.`,
-        });
-        addHelperDiagnostic(run, {
-          code: 'P2P_HELPER_PRIMARY_FAILED',
-          attempt: run.currentRoundAttempt,
-          sourceSession: run.initiatorSession,
-          message: diag.summary ?? 'unmatched_edge_route',
-          workflowDiagnostic: diag,
-        });
-        failRun(run, 'failed', diag.summary ?? `unmatched_edge_route at ${round.id}`, serverLink);
-        return;
-      }
-      // No outgoing edges at all → terminal node, complete the run.
-      break;
     }
 
     roundIndex += 1;
@@ -4658,15 +3574,10 @@ async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null):
   const resolvedFinalSummaryPrompt = finalRoundSummaryPrompt
     ?? legacyModeSummaryPrompt
     ?? 'Synthesize a final summary that captures the consensus, key decisions, and any remaining disagreements across all rounds.';
-  // Same Auto Deliver exemption as the legacy combo path above: audit
-  // discussions are analysis-only; the repair + scoring turns are dispatched
-  // by the auto-deliver orchestrator after this run completes.
-  const inlineExecutionSpec = run.launchOrigin?.kind === 'openspec_auto_deliver'
-    ? null
-    : createPostSummaryExecutionSpec(run, {
-      cycleIndex: 1,
-      cycleTotal: 1,
-    });
+  const inlineExecutionSpec = createPostSummaryExecutionSpec(run, {
+    cycleIndex: 1,
+    cycleTotal: 1,
+  });
   const workflowFinalSummaryExtra = run.finalSummaryExtraInstruction?.trim()
     ? `\n${run.finalSummaryExtraInstruction.trim()}`
     : '';
@@ -4716,9 +3627,6 @@ async function executeAdvancedChain(run: P2pRun, serverLink: ServerLink | null):
   try {
     fullContent = await readFile(run.contextFilePath, 'utf8');
     run.resultSummary = fullContent.slice(-2000);
-    if (run.launchOrigin?.kind === 'openspec_auto_deliver') {
-      run.strictAuthoritativeResult = extractOpenSpecAutoDeliverStrictSegment(fullContent);
-    }
   } catch { /* ignore */ }
   run.completedAt = new Date().toISOString();
   transition(run, 'completed', serverLink);
@@ -5257,12 +4165,6 @@ function scheduleP2pRunTerminalCleanup(run: P2pRun): void {
   setTimeout(() => {
     try {
       void dropP2pDiscussionWriteQueue(run.contextFilePath);
-    } catch { /* ignore */ }
-    try {
-      void clearPersistedFrozenP2pArtifactIdentity(run.id);
-    } catch { /* ignore */ }
-    try {
-      runArtifactRootCache.delete(run.id);
     } catch { /* ignore */ }
     // A3: unified activeRuns delete — covers completed/failed/timed_out/cancelled.
     activeRuns.delete(run.id);

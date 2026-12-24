@@ -84,7 +84,6 @@ vi.mock('../../src/daemon/subsession-manager.js', () => ({
   subSessionName: (id: string) => `deck_sub_${id}`,
 }));
 vi.mock('../../src/daemon/p2p-orchestrator.js', () => ({ startP2pRun: vi.fn(), cancelP2pRun: vi.fn(), getP2pRun: vi.fn(() => undefined), listP2pRuns: vi.fn(() => []), serializeP2pRun: vi.fn() }));
-vi.mock('../../src/daemon/openspec-auto-deliver-orchestrator.js', () => ({ handleOpenSpecAutoDeliverCommand: vi.fn(), getActiveOpenSpecAutoDeliverRunsBlockingDaemonUpgrade: vi.fn(() => []) }));
 vi.mock('../../src/daemon/repo-handler.js', () => ({ handleRepoCommand: vi.fn() }));
 vi.mock('../../src/daemon/file-transfer-handler.js', () => ({
   handleFileUpload: vi.fn(),

@@ -711,19 +711,17 @@ import {
   type ControlledNodeWorkerRefreshStatusMessage,
 } from '../../../shared/controlled-node-worker-refresh.js';
 import {
-  P2P_WORKFLOW_MSG,
-  isP2pWorkflowRequestId,
-  parseP2pWorkflowMessageType,
-  type P2pWorkflowMessageDescriptor,
-  type P2pWorkflowMessageType,
-} from '../../../shared/p2p-workflow-messages.js';
-import {
   P2P_BRIDGE_ERROR_CODES,
   P2P_BRIDGE_PENDING_REQUEST_TIMEOUT_MS,
   P2P_BRIDGE_PENDING_REQUESTS_GLOBAL,
   P2P_BRIDGE_PENDING_REQUESTS_PER_SOCKET,
   P2P_CAPABILITY_FRESHNESS_TTL_MS,
-} from '../../../shared/p2p-workflow-constants.js';
+  P2P_MSG,
+  isP2pRequestId,
+  parseP2pMessageType,
+  type P2pMessageDescriptor,
+  type P2pMessageType,
+} from '../../../shared/p2p-messages.js';
 import { DaemonUpgradeCoordinator, type RequestDaemonUpgradeResult } from './daemon-upgrade-coordinator.js';
 import {
   resolveControlledNodeRemoteDesktopWorkerTarget,
@@ -765,22 +763,10 @@ import {
   type ShareSubSessionRecordLookup,
   type ShareTarget,
 } from './share-policy.js';
-import {
-  sanitizeP2pRunForPersistAndBroadcast,
-  sanitizeP2pRunUpdateForBroadcast,
-} from '../p2p-workflow-sanitize.js';
-import {
-  OpenSpecAutoDeliverProjectionCache,
-  type OpenSpecAutoDeliverConflictSummary,
-  type OpenSpecAutoDeliverSanitizedProjection,
-} from '../openspec-auto-deliver-projection.js';
-import type { OpenSpecAutoDeliverListRow } from '../../../shared/openspec-auto-deliver-types.js';
+import { projectP2pRunForPersistAndBroadcast } from '../p2p-run-public-projection.js';
 import {
   OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE,
-  OPENSPEC_AUTO_DELIVER_MSG,
-  isOpenSpecAutoDeliverMessageType,
-  isOpenSpecAutoDeliverTerminalStage,
-} from '../../../shared/openspec-auto-deliver-constants.js';
+} from '../../../shared/openspec-auto-deliver.js';
 import { sanitizeProjectName } from '../../../shared/sanitize-project-name.js';
 import {
   SESSION_GROUP_CLONE_CAPABILITY_V1,
@@ -1667,8 +1653,8 @@ interface DaemonP2pWorkflowCapabilities {
 type PendingP2pWorkflowRequest = {
   socket: WebSocket;
   timer: ReturnType<typeof setTimeout>;
-  requestType: P2pWorkflowMessageType;
-  expectedResponseType: P2pWorkflowMessageType;
+  requestType: P2pMessageType;
+  expectedResponseType: P2pMessageType;
   createdAt: number;
 };
 
@@ -4120,9 +4106,6 @@ export class WsBridge {
   } | null = null;
   /** Strict auth-advertised capability versions for a CONTROLLED node socket. */
   private controlledNodeCapabilities = new Set<ControlledNodeCapability>();
-  /** Latest sanitized OpenSpec Auto Deliver projections; protocol routing waits for shared message constants. */
-  private openspecAutoDeliverProjectionCache = new OpenSpecAutoDeliverProjectionCache();
-  private pendingOpenSpecAutoDeliverRequests = new Map<string, { socket: WebSocket; timer: ReturnType<typeof setTimeout>; requestId: string; sessionName?: string; messageType: string }>();
   /** idempotencyKey → initiating user/source, used to copy user-scoped P2P preferences after daemon success. */
   private sessionGroupCloneContexts = new Map<string, SessionGroupCloneOperationContext>();
   /**
@@ -8248,7 +8231,7 @@ export class WsBridge {
         }
       }
       if (
-        msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO
+        msg.type === P2P_MSG.DAEMON_HELLO
         && this.authPromise
         && !this.authenticated
       ) {
@@ -9456,7 +9439,7 @@ export class WsBridge {
       // file transfer, session, capability, port-forward, or browser broadcast
       // message is dropped before reaching any privileged router.
       if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
-        if (msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO && this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
+        if (msg.type === P2P_MSG.DAEMON_HELLO && this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
           this.handleDaemonP2pWorkflowHello(msg);
           return;
         }
@@ -9698,7 +9681,7 @@ export class WsBridge {
         return;
       }
 
-      if (msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO) {
+      if (msg.type === P2P_MSG.DAEMON_HELLO) {
         this.handleDaemonP2pWorkflowHello(msg);
         this.sendToDaemon(JSON.stringify({ type: SESSION_INCOGNITO_SERVER_READY }));
         return;
@@ -10026,7 +10009,6 @@ export class WsBridge {
       this.pendingTerminalReplayRequests.clear();
         this.rejectAllPendingMemorySourcesRequests('daemon_disconnected');
         this.rejectAllPendingHttpTimelineRequests('daemon_disconnected');
-        this.rejectAllPendingOpenSpecAutoDeliverRequests('daemon_offline');
         this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
         defaultPortForwardRouter.onDaemonDisconnected(this.serverId, connectionGeneration);
         revokeAllTurnAuthorityGrantsForServer(this.serverId);
@@ -10100,7 +10082,6 @@ export class WsBridge {
         this.remoteDesktopRouter.suspendDaemonGeneration(connectionGeneration);
         this.machineTerminalRouter.suspendDaemonGeneration(connectionGeneration);
         this.kvmRouter.suspendDaemonGeneration(connectionGeneration);
-        this.openspecAutoDeliverProjectionCache.clearActive();
         this.broadcastToBrowsers(JSON.stringify({ type: DAEMON_MSG.DISCONNECTED }));
         // Rebalance closes clean only Pod A's local socket state: never emit
         // shared offline/provider-clear writes or global offline notifications
@@ -10650,7 +10631,7 @@ export class WsBridge {
      */
     if ((!shareState || shareState.snapshot.effectiveRole === 'participant') && this.daemonP2pWorkflowCapabilities) {
       sendInitial(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: this.daemonP2pWorkflowCapabilities.daemonId,
         capabilities: this.daemonP2pWorkflowCapabilities.capabilities,
         ...(this.daemonP2pWorkflowCapabilities.timelineProtocolRevision !== undefined
@@ -10926,99 +10907,18 @@ export class WsBridge {
         return;
       }
 
-      const isOpenSpecAutoDeliverNamespace = browserMessageType.startsWith(`${OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE}.`);
-      if (isOpenSpecAutoDeliverNamespace && !isOpenSpecAutoDeliverMessageType(browserMessageType)) {
+      if (browserMessageType.startsWith(`${OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE}.`)) {
+        logger.debug({ serverId: this.serverId, type: browserMessageType }, 'legacy openspec_auto_deliver browser message ignored (retired)');
         safeSend(ws, JSON.stringify({
           type: 'error',
-          code: 'unknown_openspec_auto_deliver_type',
+          code: 'openspec_auto_deliver_retired',
           originalType: browserMessageType,
           requestId: msg.requestId,
         }));
         return;
       }
 
-      if (isOpenSpecAutoDeliverMessageType(browserMessageType)) {
-        if (
-          browserMessageType !== OPENSPEC_AUTO_DELIVER_MSG.LAUNCH
-          && browserMessageType !== OPENSPEC_AUTO_DELIVER_MSG.STOP
-          && browserMessageType !== OPENSPEC_AUTO_DELIVER_MSG.STATUS_REQUEST
-          && browserMessageType !== OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST
-        ) {
-          safeSend(ws, JSON.stringify({
-            type: 'error',
-            code: 'wrong_peer',
-            originalType: browserMessageType,
-            requestId: msg.requestId,
-          }));
-          return;
-        }
-        if (typeof msg.serverId === 'string' && msg.serverId !== this.serverId) {
-          safeSend(ws, JSON.stringify({
-            type: 'error',
-            code: 'wrong_server',
-            originalType: browserMessageType,
-            requestId: msg.requestId,
-          }));
-          return;
-        }
-        const sessionName = typeof msg.sessionName === 'string' ? msg.sessionName : '';
-        const auth = await this.authorizeOpenSpecAutoDeliverBrowserRequest(ws, sessionName, browserMessageType);
-        if (!auth.ok) {
-          this.sendOpenSpecAutoDeliverUnauthorized(ws, browserMessageType, msg.requestId);
-          return;
-        }
-        if (browserMessageType === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST) {
-          const shareState = this.browserShareStates.get(ws);
-          let rows = sessionName
-            ? this.openspecAutoDeliverProjectionCache.getListRowsForSession(sessionName)
-            : this.openspecAutoDeliverProjectionCache.getAllListRows();
-          if (shareState) {
-            rows = rows.filter((row) =>
-              shareStateCoversSession(shareState, row.owningMainSessionName)
-              || (row.launchedFromSessionName ? shareStateCoversSession(shareState, row.launchedFromSessionName) : false)
-              || (row.targetImplementationSessionName ? shareStateCoversSession(shareState, row.targetImplementationSessionName) : false),
-            );
-          }
-          safeSend(ws, JSON.stringify({
-            type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
-            requestId: msg.requestId,
-            rows,
-            authoritative: true,
-          }));
-          return;
-        }
-        if (!this.daemonWs || this.daemonWs.readyState !== WebSocket.OPEN || !this.authenticated) {
-          if (browserMessageType === OPENSPEC_AUTO_DELIVER_MSG.LAUNCH) {
-            safeSend(ws, JSON.stringify({
-              type: OPENSPEC_AUTO_DELIVER_MSG.LAUNCH_ERROR,
-              requestId: msg.requestId,
-              error: 'daemon_offline',
-            }));
-          } else if (browserMessageType === OPENSPEC_AUTO_DELIVER_MSG.STOP) {
-            safeSend(ws, JSON.stringify({
-              type: OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK,
-              requestId: msg.requestId,
-              ok: false,
-              error: 'daemon_offline',
-            }));
-          } else {
-            safeSend(ws, JSON.stringify({
-              type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-              requestId: msg.requestId,
-              projection: null,
-            }));
-          }
-          return;
-        }
-        if (!this.registerPendingOpenSpecAutoDeliverRequest(ws, msg)) {
-          this.sendOpenSpecAutoDeliverDuplicateRequest(ws, browserMessageType, msg.requestId);
-          return;
-        }
-        this.sendToDaemon(JSON.stringify({ ...msg, serverId: this.serverId }));
-        return;
-      }
-
-      const p2pBrowserMessage = parseP2pWorkflowMessageType(browserMessageType);
+      const p2pBrowserMessage = parseP2pMessageType(browserMessageType);
       if (p2pBrowserMessage.kind === 'drop' && p2pBrowserMessage.reason === 'unknown_p2p_message') {
         incrementCounter('p2p.bridge.unknown_message_drop', { direction: 'browser_to_daemon' });
         logger.warn({ serverId: this.serverId, type: browserMessageType }, 'unknown browser p2p message — dropped');
@@ -13837,9 +13737,9 @@ export class WsBridge {
   private registerP2pWorkflowRequest(
     ws: WebSocket,
     msg: Record<string, unknown>,
-    descriptor: P2pWorkflowMessageDescriptor,
+    descriptor: P2pMessageDescriptor,
   ): boolean {
-    if (!isP2pWorkflowRequestId(msg.requestId)) {
+    if (!isP2pRequestId(msg.requestId)) {
       incrementCounter('p2p.bridge.invalid_request_id_drop', { type: descriptor.type });
       logger.warn({ serverId: this.serverId, type: descriptor.type }, 'p2p request missing valid requestId — dropped');
       safeSend(ws, JSON.stringify({
@@ -13950,7 +13850,7 @@ export class WsBridge {
       return;
     }
 
-    const p2pDaemonMessage = parseP2pWorkflowMessageType(type);
+    const p2pDaemonMessage = parseP2pMessageType(type);
     if (p2pDaemonMessage.kind === 'known' && !p2pDaemonMessage.descriptor.allowedIngress.includes('daemon')) {
       incrementCounter('p2p.bridge.wrong_peer_drop', { direction: 'daemon_to_browser', type });
       logger.warn({ serverId: this.serverId, type }, 'daemon attempted disallowed p2p route — dropped');
@@ -13958,7 +13858,7 @@ export class WsBridge {
     }
     if (p2pDaemonMessage.kind === 'known' && p2pDaemonMessage.descriptor.response && p2pDaemonMessage.descriptor.requestScoped) {
       const requestId = msg.requestId;
-      if (!isP2pWorkflowRequestId(requestId)) {
+      if (!isP2pRequestId(requestId)) {
         incrementCounter('p2p.bridge.unrouted_response_drop', { type });
         logger.warn({ serverId: this.serverId, type, requestId }, 'p2p response missing valid requestId — dropped');
         return;
@@ -13993,29 +13893,8 @@ export class WsBridge {
       return;
     }
 
-    if (type.startsWith(`${OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE}.`) && !isOpenSpecAutoDeliverMessageType(type)) {
-      logger.warn({ serverId: this.serverId, type }, 'unknown OpenSpec Auto Deliver daemon message — dropped');
-      return;
-    }
-
-    if (isOpenSpecAutoDeliverMessageType(type)) {
-      const rawProjection = (msg as Record<string, unknown>).projection ?? (msg as Record<string, unknown>).run;
-      const projection = rawProjection == null
-        ? null
-        : this.openspecAutoDeliverProjectionCache.remember(rawProjection);
-      const responseMsg: Record<string, unknown> = {
-        ...msg,
-        ...(projection ? { projection } : { projection: null }),
-      };
-      this.completePendingOpenSpecAutoDeliverRequest(responseMsg);
-      if (projection && type !== OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION) {
-        const terminal = type === OPENSPEC_AUTO_DELIVER_MSG.TERMINAL || projection.terminal === true;
-        this.broadcastOpenSpecAutoDeliverProjection(
-          terminal ? OPENSPEC_AUTO_DELIVER_MSG.TERMINAL : OPENSPEC_AUTO_DELIVER_MSG.PROJECTION,
-          projection,
-          terminal ? { terminal: true } : {},
-        );
-      }
+    if (type.startsWith(`${OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE}.`)) {
+      logger.debug({ serverId: this.serverId, type }, 'legacy OpenSpec Auto Deliver daemon message ignored (retired)');
       return;
     }
 
@@ -15044,7 +14923,7 @@ export class WsBridge {
     }
 
     // ── P2P conflict → broadcast to browsers ────────────────────────────────
-    if (type === P2P_WORKFLOW_MSG.CONFLICT) {
+    if (type === P2P_MSG.CONFLICT) {
       this.broadcastToBrowsers(JSON.stringify(msg));
       return;
     }
@@ -15088,52 +14967,46 @@ export class WsBridge {
     }
 
     // ── P2P orchestration run persistence + broadcast ────────────────────────
-    // For RUN_SAVE/RUN_COMPLETE/RUN_ERROR we sanitize ONCE and reuse the same
-    // workflow_projection (and the same JSON progress_snapshot bytes) for both
-    // the DB upsert and the browser broadcast. This guarantees the diagnostic
-    // code set the browser sees matches what gets persisted.
-    if (type === P2P_WORKFLOW_MSG.RUN_SAVE) {
-      const { persisted, broadcast } = sanitizeP2pRunForPersistAndBroadcast(msg.run, { serverId: this.serverId });
+    if (type === P2P_MSG.RUN_SAVE) {
+      const { persisted, broadcast } = projectP2pRunForPersistAndBroadcast(msg.run, { serverId: this.serverId });
       if (this.db) void upsertOrchestrationRun(this.db, persisted).catch(() => {});
       this.broadcastToBrowsers(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: broadcast,
       }));
       return;
     }
-    if (type === P2P_WORKFLOW_MSG.RUN_COMPLETE) {
+    if (type === P2P_MSG.RUN_COMPLETE) {
       const completedAt = new Date().toISOString();
-      const overrides = {
+      const { persisted, broadcast } = projectP2pRunForPersistAndBroadcast(msg.run, {
         serverId: this.serverId,
         status: 'completed',
         completedAt,
         updatedAt: completedAt,
-      };
-      const { persisted, broadcast } = sanitizeP2pRunForPersistAndBroadcast(msg.run, overrides);
+      });
       if (this.db) void upsertOrchestrationRun(this.db, persisted).catch(() => {});
       this.broadcastToBrowsers(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: broadcast,
       }));
       return;
     }
-    if (type === P2P_WORKFLOW_MSG.RUN_ERROR) {
+    if (type === P2P_MSG.RUN_ERROR) {
       const updatedAt = new Date().toISOString();
-      const overrides = {
+      const { persisted, broadcast } = projectP2pRunForPersistAndBroadcast(msg.run, {
         serverId: this.serverId,
         updatedAt,
-      };
-      const { persisted, broadcast } = sanitizeP2pRunForPersistAndBroadcast(msg.run, overrides);
+      });
       if (this.db) void upsertOrchestrationRun(this.db, persisted).catch(() => {});
       this.broadcastToBrowsers(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: broadcast,
       }));
       return;
     }
-    if (type === P2P_WORKFLOW_MSG.RUN_UPDATE) {
-      const run = sanitizeP2pRunUpdateForBroadcast(msg.run, { serverId: this.serverId });
-      this.broadcastToBrowsers(JSON.stringify({ type: P2P_WORKFLOW_MSG.RUN_UPDATE, run }));
+    if (type === P2P_MSG.RUN_UPDATE) {
+      const { broadcast } = projectP2pRunForPersistAndBroadcast(msg.run, { serverId: this.serverId });
+      this.broadcastToBrowsers(JSON.stringify({ type: P2P_MSG.RUN_UPDATE, run: broadcast }));
       return;
     }
     if (
@@ -15380,7 +15253,7 @@ export class WsBridge {
     // so the web capability gate can react to missing/stale/downgraded caps.
     // Per the message registry this is `browserDelivery: 'broadcast'`.
     this.broadcastToBrowsers(JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId,
       capabilities: sortedCapabilities,
       ...(timelineProtocolRevision !== undefined
@@ -25840,231 +25713,6 @@ export class WsBridge {
       return this.controlledNodeCapabilities.has(capability as ControlledNodeCapability);
     }
     return this.daemonP2pWorkflowCapabilities?.capabilities.includes(capability) ?? false;
-  }
-
-  private async authorizeOpenSpecAutoDeliverBrowserRequest(
-    ws: WebSocket,
-    sessionName: string,
-    messageType: string,
-  ): Promise<{ ok: true } | { ok: false }> {
-    if (!sessionName) {
-      if (messageType !== OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST) {
-        return { ok: false };
-      }
-      const shareState = this.browserShareStates.get(ws);
-      return !shareState || shareState.snapshot.target.kind === 'server'
-        ? { ok: true }
-        : { ok: false };
-    }
-
-    const terminalSessions = this.browserSubscriptions.get(ws);
-    const transportSessions = this.transportSubscriptions.get(ws);
-    const directlySubscribed = terminalSessions?.has(sessionName) === true || transportSessions?.has(sessionName) === true;
-    const shareState = this.browserShareStates.get(ws);
-    if (shareState) {
-      if (!shareStateCoversSession(shareState, sessionName)) return { ok: false };
-      // Shared viewers can inspect/recover state scoped to the shared session.
-      // Participants may control Auto Deliver within that same covered scope.
-      if (messageType === OPENSPEC_AUTO_DELIVER_MSG.LAUNCH || messageType === OPENSPEC_AUTO_DELIVER_MSG.STOP) {
-        return shareState.snapshot.effectiveRole === 'participant' ? { ok: true } : { ok: false };
-      }
-      return { ok: true };
-    }
-    if (directlySubscribed) return { ok: true };
-
-    // For launcher/list/runbar surfaces that may render before the
-    // chat/terminal subscription is established, fall back to the existing
-    // server ownership check. Shared viewers are rejected above, so STOP still
-    // remains owner-scoped while avoiding a false "no-op" when the runbar is
-    // mounted outside the actively subscribed chat socket.
-    return (await this.verifySessionOwnershipWithSubSessionRetry(sessionName)) ? { ok: true } : { ok: false };
-  }
-
-  private sendOpenSpecAutoDeliverUnauthorized(ws: WebSocket, messageType: string, requestId: unknown): void {
-    if (messageType === OPENSPEC_AUTO_DELIVER_MSG.LAUNCH) {
-      safeSend(ws, JSON.stringify({ type: OPENSPEC_AUTO_DELIVER_MSG.LAUNCH_ERROR, requestId, error: 'unauthorized_session' }));
-      return;
-    }
-    if (messageType === OPENSPEC_AUTO_DELIVER_MSG.STOP) {
-      safeSend(ws, JSON.stringify({ type: OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK, requestId, ok: false, error: 'unauthorized_session' }));
-      return;
-    }
-    if (messageType === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST) {
-      safeSend(ws, JSON.stringify({ type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE, requestId, rows: [] }));
-      return;
-    }
-    safeSend(ws, JSON.stringify({ type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION, requestId, projection: null, error: 'unauthorized_session' }));
-  }
-
-  private sendOpenSpecAutoDeliverDuplicateRequest(ws: WebSocket, messageType: string, requestId: unknown): void {
-    if (messageType === OPENSPEC_AUTO_DELIVER_MSG.LAUNCH) {
-      safeSend(ws, JSON.stringify({ type: OPENSPEC_AUTO_DELIVER_MSG.LAUNCH_ERROR, requestId, error: 'duplicate_request_id' }));
-      return;
-    }
-    if (messageType === OPENSPEC_AUTO_DELIVER_MSG.STOP) {
-      safeSend(ws, JSON.stringify({ type: OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK, requestId, ok: false, error: 'duplicate_request_id' }));
-      return;
-    }
-    safeSend(ws, JSON.stringify({ type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION, requestId, projection: null, error: 'duplicate_request_id' }));
-  }
-
-  private registerPendingOpenSpecAutoDeliverRequest(ws: WebSocket, msg: Record<string, unknown>): boolean {
-    const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
-    if (!requestId) return true;
-    for (const pending of this.pendingOpenSpecAutoDeliverRequests.values()) {
-      if (pending.requestId === requestId) return false;
-    }
-    const sessionName = typeof msg.sessionName === 'string' ? msg.sessionName : undefined;
-    const messageType = typeof msg.type === 'string' ? msg.type : '';
-    const key = `${this.serverId}\0${sessionName ?? ''}\0${requestId}`;
-    const timer = setTimeout(() => {
-      this.pendingOpenSpecAutoDeliverRequests.delete(key);
-    }, 30_000);
-    this.pendingOpenSpecAutoDeliverRequests.set(key, { socket: ws, timer, requestId, sessionName, messageType });
-    return true;
-  }
-
-  private completePendingOpenSpecAutoDeliverRequest(msg: Record<string, unknown>): boolean {
-    const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
-    if (!requestId) return false;
-    const matches = [...this.pendingOpenSpecAutoDeliverRequests.entries()]
-      .filter(([, pending]) => pending.requestId === requestId);
-    if (matches.length === 0) return false;
-    for (const [key, pending] of matches) {
-      clearTimeout(pending.timer);
-      this.pendingOpenSpecAutoDeliverRequests.delete(key);
-      if (pending.socket.readyState !== WebSocket.OPEN) continue;
-      const projection = msg.projection as OpenSpecAutoDeliverSanitizedProjection | null | undefined;
-      const participating = !projection || (pending.sessionName === projection.owningMainSessionName
-        || pending.sessionName === projection.launchedFromSessionName
-        || pending.sessionName === projection.targetImplementationSessionName);
-      if (projection && !participating) {
-        const conflict = this.openspecAutoDeliverProjectionCache.getConflictSummaryForOwningMainSession(projection.owningMainSessionName);
-        pending.socket.send(JSON.stringify({
-          ...msg,
-          type: OPENSPEC_AUTO_DELIVER_MSG.CONFLICT_SUMMARY,
-          projection: conflict,
-        }));
-      } else {
-        pending.socket.send(JSON.stringify(msg));
-      }
-    }
-    return true;
-  }
-
-  private rejectAllPendingOpenSpecAutoDeliverRequests(error: string): void {
-    for (const [key, pending] of [...this.pendingOpenSpecAutoDeliverRequests.entries()]) {
-      clearTimeout(pending.timer);
-      this.pendingOpenSpecAutoDeliverRequests.delete(key);
-      if (pending.socket.readyState !== WebSocket.OPEN) continue;
-      if (pending.messageType === OPENSPEC_AUTO_DELIVER_MSG.LAUNCH) {
-        safeSend(pending.socket, JSON.stringify({
-          type: OPENSPEC_AUTO_DELIVER_MSG.LAUNCH_ERROR,
-          requestId: pending.requestId,
-          error,
-        }));
-      } else if (pending.messageType === OPENSPEC_AUTO_DELIVER_MSG.STOP) {
-        safeSend(pending.socket, JSON.stringify({
-          type: OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK,
-          requestId: pending.requestId,
-          ok: false,
-          error,
-        }));
-      } else if (pending.messageType === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST) {
-        safeSend(pending.socket, JSON.stringify({
-          type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
-          requestId: pending.requestId,
-          rows: [],
-        }));
-      } else {
-        safeSend(pending.socket, JSON.stringify({
-          type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-          requestId: pending.requestId,
-          projection: null,
-          error,
-        }));
-      }
-    }
-  }
-
-  private broadcastOpenSpecAutoDeliverProjection(
-    type: string,
-    projection: OpenSpecAutoDeliverSanitizedProjection,
-    extra: Record<string, unknown> = {},
-  ): void {
-    const message = JSON.stringify({ type, projection, ...extra });
-    const aliases = new Set<string>([projection.owningMainSessionName]);
-    if (projection.launchedFromSessionName) aliases.add(projection.launchedFromSessionName);
-    if (projection.targetImplementationSessionName) aliases.add(projection.targetImplementationSessionName);
-    for (const sessionName of aliases) {
-      this.sendJsonToSessionSubscribers(sessionName, message);
-    }
-    if (projection.terminal === true || isOpenSpecAutoDeliverTerminalStage(projection.status)) return;
-    const conflict = this.openspecAutoDeliverProjectionCache.getConflictSummaryForOwningMainSession(projection.owningMainSessionName);
-    if (!conflict) return;
-    const conflictMessage = JSON.stringify({ type: OPENSPEC_AUTO_DELIVER_MSG.CONFLICT_SUMMARY, projection: conflict });
-    for (const sessionName of this.getOpenSpecAutoDeliverSubscribedSiblingSessions(projection)) {
-      this.sendJsonToSessionSubscribers(sessionName, conflictMessage);
-    }
-  }
-
-  private getOpenSpecAutoDeliverSubscribedSiblingSessions(
-    projection: OpenSpecAutoDeliverSanitizedProjection,
-  ): Set<string> {
-    const sessions = new Set<string>();
-    const addSessions = (subscribed: Iterable<string>) => {
-      for (const sessionName of subscribed) {
-        if (this.isOpenSpecAutoDeliverParticipant(sessionName, projection)) continue;
-        if (!this.isSessionUnderOpenSpecOwner(sessionName, projection.owningMainSessionName)) continue;
-        sessions.add(sessionName);
-      }
-    };
-    for (const [, subscribed] of this.browserSubscriptions) addSessions(subscribed.keys());
-    for (const [, subscribed] of this.transportSubscriptions) addSessions(subscribed.values());
-    return sessions;
-  }
-
-  private isOpenSpecAutoDeliverParticipant(
-    sessionName: string,
-    projection: OpenSpecAutoDeliverSanitizedProjection,
-  ): boolean {
-    return sessionName === projection.owningMainSessionName
-      || sessionName === projection.launchedFromSessionName
-      || sessionName === projection.targetImplementationSessionName;
-  }
-
-  private isSessionUnderOpenSpecOwner(sessionName: string, owningMainSessionName: string): boolean {
-    if (sessionName === owningMainSessionName) return true;
-    let current: string | undefined = sessionName;
-    const seen = new Set<string>();
-    while (current && !seen.has(current)) {
-      seen.add(current);
-      const parent: string | undefined = this.activeSubSessions.get(current)?.parentSession;
-      if (!parent) return false;
-      if (parent === owningMainSessionName) return true;
-      current = parent;
-    }
-    return false;
-  }
-
-  rememberOpenSpecAutoDeliverProjectionForTests(raw: unknown): OpenSpecAutoDeliverSanitizedProjection | null {
-    return this.openspecAutoDeliverProjectionCache.remember(raw);
-  }
-
-  getOpenSpecAutoDeliverProjectionForSessionForTests(
-    sessionName: string,
-  ): OpenSpecAutoDeliverSanitizedProjection | null {
-    return this.openspecAutoDeliverProjectionCache.getFullProjectionForSession(sessionName);
-  }
-
-  getOpenSpecAutoDeliverConflictSummaryForTests(
-    owningMainSessionName: string,
-  ): OpenSpecAutoDeliverConflictSummary | null {
-    return this.openspecAutoDeliverProjectionCache.getConflictSummaryForOwningMainSession(owningMainSessionName);
-  }
-
-  getOpenSpecAutoDeliverListRowsForTests(sessionName: string): OpenSpecAutoDeliverListRow[] {
-    return this.openspecAutoDeliverProjectionCache.getListRowsForSession(sessionName);
   }
 
   private enqueueEnterpriseNotification(fn: () => Promise<void>, label: string): void {

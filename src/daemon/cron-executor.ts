@@ -54,7 +54,7 @@ import {
 } from '../agent/session-manager.js';
 import { detectStatusAsync, type AgentType } from '../agent/detect.js';
 import { startP2pRun, type P2pTarget } from './p2p-orchestrator.js';
-import { prepareAdvancedWorkflowLaunch, sendProcessSessionMessageForAutomation } from './command-handler.js';
+import { sendProcessSessionMessageForAutomation } from './command-handler.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import type { TimelineEvent } from './timeline-event.js';
 import type { ServerLink } from './server-link.js';
@@ -1925,79 +1925,31 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
     while (lastDaemonBusyAttempt < retry.attempts) {
       lastDaemonBusyAttempt += 1;
       try {
-        let run;
         if (envelopeForLaunch) {
-          // Synthesize a minimal cmd Record that prepareAdvancedWorkflowLaunch
-          // can parse (it only reads `p2pWorkflowLaunchEnvelope` /
-          // `workflowLaunchEnvelope` and old-advanced fields).
-          const fakeCmd: Record<string, unknown> = { workflowLaunchEnvelope: envelopeForLaunch };
-          const prepared = await prepareAdvancedWorkflowLaunch({
-            cmd: fakeCmd,
-            sessionName: name,
-            targets,
-            userText: topic,
-            projectDir,
-            commandId: `cron-${jobId}-${executionId ?? 'now'}-${lastDaemonBusyAttempt}`,
+          logger.warn({ jobId, executionId }, 'Cron: legacy workflowLaunchEnvelope rejected (advanced workflow removed)');
+          reportCronFailure(
             serverLink,
-          });
-          if (!prepared.ok) {
-            // Determine whether failure is daemon_busy (retryable) or terminal.
-            const busy = prepared.diagnostics.some((d) => d.code === 'daemon_busy');
-            if (busy && lastDaemonBusyAttempt < retry.attempts) {
-              logger.warn({ jobId, attempt: lastDaemonBusyAttempt, of: retry.attempts }, 'Cron: daemon_busy, retrying');
-              await new Promise((r) => setTimeout(r, retry.delayMs));
-              continue;
-            }
-            // Terminal failure (or budget exhausted)
-            const codes = prepared.diagnostics.map((d) => d.code).join(', ');
-            reportCronFailure(
-              serverLink,
-              jobId,
-              executionId,
-              busy
-                ? `Cron P2P launch exhausted ${retry.attempts} daemon_busy retries`
-                : `Cron P2P launch rejected: ${codes}`,
-            );
-            return;
-          }
-          run = await startP2pRun({
-            initiatorSession: name,
-            targets,
-            userText: topic,
-            fileContents: [],
-            serverLink,
-            rounds: rounds ?? 1,
-            launchOrigin: {
-              kind: 'cron',
-              commandId: `cron-${jobId}-${executionId ?? 'now'}-${lastDaemonBusyAttempt}`,
-              cronJobId: jobId,
-              ...(executionId ? { cronExecutionId: executionId } : {}),
-            },
-            advanced: {
-              kind: 'envelope_compiled',
-              bound: prepared.bound!,
-              advancedRounds: prepared.advancedRounds,
-              ...(prepared.advancedRunTimeoutMs !== undefined ? { advancedRunTimeoutMs: prepared.advancedRunTimeoutMs } : {}),
-              ...(prepared.contextReducer ? { contextReducer: prepared.contextReducer } : {}),
-            },
-          });
-        } else {
-          // Legacy cron path (no envelope) — direct startP2pRun.
-          run = await startP2pRun({
-            initiatorSession: name,
-            targets,
-            userText: topic,
-            fileContents: [],
-            serverLink,
-            rounds: rounds ?? 1,
-            launchOrigin: {
-              kind: 'cron',
-              commandId: `cron-${jobId}-${executionId ?? 'now'}-${lastDaemonBusyAttempt}`,
-              cronJobId: jobId,
-              ...(executionId ? { cronExecutionId: executionId } : {}),
-            },
-          });
+            jobId,
+            executionId,
+            'Cron P2P advanced workflow launch is no longer supported (legacy workflowLaunchEnvelope removed)',
+          );
+          return;
         }
+        // Standard P2P discussion cron launch.
+        const run = await startP2pRun({
+          initiatorSession: name,
+          targets,
+          userText: topic,
+          fileContents: [],
+          serverLink,
+          rounds: rounds ?? 1,
+          launchOrigin: {
+            kind: 'cron',
+            commandId: `cron-${jobId}-${executionId ?? 'now'}-${lastDaemonBusyAttempt}`,
+            cronJobId: jobId,
+            ...(executionId ? { cronExecutionId: executionId } : {}),
+          },
+        });
         if (executionId) {
           getTransportQueueStore().markCronDispatchDelivered?.(jobId, executionId, `p2p:${run.discussionId}`);
         }

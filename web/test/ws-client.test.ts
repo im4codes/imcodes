@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { WsClient } from '../src/ws-client.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
-import { P2P_WORKFLOW_MSG, isP2pWorkflowRequestId } from '@shared/p2p-workflow-messages.js';
+import { P2P_MSG, isP2pRequestId } from '@shared/p2p-messages.js';
 import { TRANSPORT_MSG } from '@shared/transport-events.js';
 import { ASK_ANSWER_ACK_CAPABILITY_V1 } from '@shared/ask-answer.js';
 import { REPO_MSG } from '@shared/repo-types.js';
@@ -1939,9 +1939,9 @@ describe('WsClient', () => {
       const requestId = client.p2pStatus();
       const msg = JSON.parse(lastWs!.send.mock.calls[0][0] as string);
 
-      expect(isP2pWorkflowRequestId(requestId)).toBe(true);
+      expect(isP2pRequestId(requestId)).toBe(true);
       expect(msg).toEqual({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId,
       });
       client.disconnect();
@@ -1954,9 +1954,9 @@ describe('WsClient', () => {
       const requestId = client.p2pStatus('run-123', { sessionName: 'deck_proj_brain' });
       const msg = JSON.parse(lastWs!.send.mock.calls[0][0] as string);
 
-      expect(isP2pWorkflowRequestId(requestId)).toBe(true);
+      expect(isP2pRequestId(requestId)).toBe(true);
       expect(msg).toEqual({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId,
         runId: 'run-123',
         sessionName: 'deck_proj_brain',
@@ -1973,9 +1973,9 @@ describe('WsClient', () => {
       const requestId = client.p2pListDiscussions({ projectDir: '/repo/project' });
       const msg = JSON.parse(lastWs!.send.mock.calls[0][0] as string);
 
-      expect(isP2pWorkflowRequestId(requestId)).toBe(true);
+      expect(isP2pRequestId(requestId)).toBe(true);
       expect(msg).toEqual({
-        type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS,
+        type: P2P_MSG.LIST_DISCUSSIONS,
         requestId,
         sessionName: 'deck_proj_brain',
         projectDir: '/repo/project',
@@ -1991,9 +1991,9 @@ describe('WsClient', () => {
       const requestId = client.p2pReadDiscussion('discussion-1');
       const msg = JSON.parse(lastWs!.send.mock.calls[0][0] as string);
 
-      expect(isP2pWorkflowRequestId(requestId)).toBe(true);
+      expect(isP2pRequestId(requestId)).toBe(true);
       expect(msg).toEqual({
-        type: P2P_WORKFLOW_MSG.READ_DISCUSSION,
+        type: P2P_MSG.READ_DISCUSSION,
         requestId,
         id: 'discussion-1',
         sessionName: 'deck_proj_w1',
@@ -2011,7 +2011,7 @@ describe('WsClient', () => {
       expect((client as any).p2pWorkflowPendingRequests.has(listRequestId)).toBe(true);
       lastWs!.emit('message', {
         data: JSON.stringify({
-          type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE,
+          type: P2P_MSG.LIST_DISCUSSIONS_RESPONSE,
           requestId: listRequestId,
           discussions: [],
         }),

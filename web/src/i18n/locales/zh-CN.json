@@ -2643,7 +2643,11 @@
       "auto_commit_push": "审计通过后自动提交并推送",
       "auto_commit_push_help": "会保存为你的偏好。审计通过后会让 agent 执行 commit&push。",
       "continue": "继续",
-      "continuing": "继续中..."
+      "continuing": "继续中...",
+      "task_handoff_desc": "主会话（Brain）将读取 proposal.md、design.md、tasks.md 和 specs/，用 pair_create 拆解任务（按需使用 dependsOn），通过 cron_create_self 创建保活定时任务（>= 20 分钟、until_complete），在任务台中跟踪与核对最终结果，并在完成后关闭任务与取消定时任务。",
+      "dispatch_to_tasks": "派发到任务系统",
+      "dispatched_toast": "已派发 {{changeName}} 给 Brain，请在任务台跟踪进度",
+      "invalid_change_name": "无效的 OpenSpec 变更名称。"
     },
     "propose_from_discussion_action": "根据最近讨论生成",
     "propose_from_description_action": "根据下面的描述生成",

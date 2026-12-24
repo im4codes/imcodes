@@ -19,7 +19,7 @@ import { Hono } from 'hono';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { ASK_ANSWER_COMMAND } from '../../shared/ask-answer.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { PORT_FORWARD_API_PATH, PORT_FORWARD_ERRORS, PORT_FORWARD_TRANSPORT_PREF } from '../../shared/port-forward.js';
 import {
@@ -757,7 +757,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
 
       // 5) Once daemon declares TURN_AUTHORITY_REVOKE_CAPABILITY_V1, shared session/send mints trg_ and works!
       ws.emit('message', Buffer.from(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: legacySrv,
         helloEpoch: 1,
         sentAt: Date.now(),
@@ -845,7 +845,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
     const ws = await connectFakeBridgeDaemon(M_SHARED, TOK_SHARED);
     try {
       ws.emit('message', Buffer.from(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: M_SHARED,
         helloEpoch: 1,
         sentAt: Date.now(),
@@ -942,7 +942,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
     // 3. ACK timeout retry must NEVER re-mint or replace a newer turn's tree grant!
     const daemonWs = await connectFakeBridgeDaemon(M_SHARED, TOK_SHARED);
     daemonWs.emit('message', Buffer.from(JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: M_SHARED,
       helloEpoch: 1,
       sentAt: Date.now(),
@@ -1328,7 +1328,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
 
     let daemonWs1 = await connectFakeBridgeDaemon(M_SHARED, TOK_SHARED);
     daemonWs1.emit('message', Buffer.from(JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: M_SHARED,
       helloEpoch: 1,
       sentAt: Date.now(),
@@ -1448,7 +1448,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       bridge.handleDaemonConnection(daemonWs2 as never, db, { JWT_SIGNING_KEY: JWT_KEY } as never);
       daemonWs2.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: M_SHARED, token: TOK_SHARED })), false);
       daemonWs2.emit('message', Buffer.from(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: M_SHARED,
         helloEpoch: 2,
         sentAt: Date.now(),
@@ -1491,7 +1491,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       bridge.handleDaemonConnection(daemonWs3 as never, db, { JWT_SIGNING_KEY: JWT_KEY } as never);
       daemonWs3.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: M_SHARED, token: TOK_SHARED })), false);
       daemonWs3.emit('message', Buffer.from(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: M_SHARED,
         helloEpoch: 3,
         sentAt: Date.now(),
@@ -1569,7 +1569,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       bridge.handleDaemonConnection(sock as never, daemonDb, { JWT_SIGNING_KEY: JWT_KEY } as never);
       sock.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: M_SHARED, token: TOK_SHARED })), false);
       sock.emit('message', Buffer.from(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: M_SHARED,
         helloEpoch,
         sentAt: Date.now(),
@@ -1739,7 +1739,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       b.handleDaemonConnection(ws as never, db, { JWT_SIGNING_KEY: JWT_KEY } as never);
       ws.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId, token })), false);
       ws.emit('message', Buffer.from(JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         helloEpoch: epoch,
         sentAt: Date.now(),

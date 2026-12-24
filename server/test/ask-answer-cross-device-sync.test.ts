@@ -13,7 +13,7 @@ import {
   ASK_CANCEL_OUTCOME_FIELD,
   type AskAnswerResolvedItem,
 } from '../../shared/ask-answer.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 import { sha256Hex } from '../src/security/crypto.js';
 import {
@@ -77,7 +77,7 @@ async function setupAuthenticatedBridge(serverId: string) {
   }));
   await new Promise((resolve) => setTimeout(resolve, 25));
   daemonWs.emit('message', JSON.stringify({
-    type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+    type: P2P_MSG.DAEMON_HELLO,
     daemonId: 'daemon-1',
     helloEpoch: 1,
     sentAt: Date.now(),

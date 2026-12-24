@@ -22,7 +22,7 @@ import { pushStreamHub } from '../src/services/push-stream-hub.js';
 import { globalTaskHub } from '../src/services/global-task-hub.js';
 import { REMOTE_DESKTOP_LOGIN_SCREEN_MSG } from '../../shared/remote-desktop-login-screen.js';
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
 import { P2P_CONFIG_MSG } from '../../shared/p2p-config-events.js';
 import {
@@ -30,10 +30,9 @@ import {
   P2P_BRIDGE_PENDING_REQUESTS_GLOBAL,
   P2P_BRIDGE_PENDING_REQUESTS_PER_SOCKET,
   P2P_CAPABILITY_FRESHNESS_TTL_MS,
-  P2P_SANITIZE_MAX_STRING_BYTES,
-  P2P_WORKFLOW_CAPABILITY_V1,
-  P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1,
-} from '../../shared/p2p-workflow-constants.js';
+} from '../../shared/p2p-messages.js';
+const P2P_WORKFLOW_CAPABILITY_V1 = 'p2p.workflow.v1';
+const P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1 = 'p2p.workflow.script.argv.v1';
 import { DIRECT_FILE_TRANSFER_LEASE_CAPABILITY } from '../../shared/direct-file-transfer.js';
 import { REPO_MSG } from '../../shared/repo-types.js';
 import { FS_TRANSPORT_MSG } from '../../shared/fs-transport-messages.js';
@@ -50,7 +49,6 @@ import {
 import { TIMELINE_HISTORY_LIMITS } from '../../shared/timeline-history-limits.js';
 import { TIMELINE_REQUEST_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 import { TIMELINE_PAYLOAD_BUDGET_BYTES } from '../../shared/timeline-payload-budget.js';
-import { OPENSPEC_AUTO_DELIVER_MSG } from '../../shared/openspec-auto-deliver-constants.js';
 import { EXECUTION_CLONE_KIND } from '../../shared/execution-clone.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import { DAEMON_STATS_MSG } from '../../shared/daemon-stats.js';
@@ -143,34 +141,6 @@ import { GLOBAL_TASK_MODE_MSG } from '../../shared/global-task-mode.js';
 
 // ── Mock WebSocket ─────────────────────────────────────────────────────────────
 
-function makeOpenSpecAutoDeliverProjection(overrides: Record<string, unknown> = {}) {
-  return {
-    runId: 'auto-run-1',
-    changeName: 'openspec-auto-delivery',
-    owningMainSessionName: 'deck_proj_brain',
-    launchedFromSessionName: 'deck_sub_launcher',
-    targetImplementationSessionName: 'deck_sub_worker',
-    projectionVersion: 1,
-    generation: 1,
-    presetId: 'standard',
-    materializedLimits: {
-      specAuditRepairRounds: 1,
-      implementationAuditRepairRounds: 2,
-      maxImplementationPrompts: 12,
-      maxElapsedMinutes: 240,
-    },
-    status: 'implementation_task_loop',
-    stage: 'implementation_task_loop',
-    elapsedMs: 0,
-    implementationPromptCount: 0,
-    taskStats: { total: 0, checked: 0, unchecked: 0 },
-    specAuditRepairRound: 0,
-    implementationAuditRepairRound: 0,
-    selectedTeamComboId: 'audit>review>plan',
-    activeOpenSpecPromptId: 'implementation_audit',
-    ...overrides,
-  };
-}
 
 class MockWs extends EventEmitter {
   sent: Array<string | Buffer> = [];
@@ -302,29 +272,6 @@ function makeDb(
   return db as unknown as import('../src/db/client.js').Database;
 }
 
-function makeOpenSpecAutoDeliverOwnershipDb(allowedSessionNames: string[] = []) {
-  const allowed = new Set(allowedSessionNames);
-  const db = {
-    queryOne: async (sql: string, params?: unknown[]) => {
-      if (sql.includes('token_hash')) return { token_hash: 'valid-hash', owner_status: 'active', user_id: 'test-user' };
-      if (sql.includes('FROM sessions WHERE')) {
-        const sessionName = typeof params?.[1] === 'string' ? params[1] : '';
-        return allowed.has(sessionName) ? { ok: 1 } : null;
-      }
-      if (sql.includes('FROM sub_sessions WHERE')) {
-        const subId = typeof params?.[1] === 'string' ? params[1] : '';
-        return allowed.has(`deck_sub_${subId}`) ? { ok: 1 } : null;
-      }
-      return null;
-    },
-    query: async () => [],
-    execute: async () => ({ changes: 1 }),
-    exec: async () => {},
-    transaction: async <T>(fn: (tx: import('../src/db/client.js').Database) => Promise<T>) => fn(db as unknown as import('../src/db/client.js').Database),
-    close: () => {},
-  };
-  return db as unknown as import('../src/db/client.js').Database;
-}
 
 function makeSubSessionOwnershipRaceDb(options: {
   subId: string;
@@ -1587,7 +1534,7 @@ describe('WsBridge', () => {
       // second message handler runs.
       ws.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'my-token' }));
       ws.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1],
         helloEpoch: 1,
@@ -1611,7 +1558,7 @@ describe('WsBridge', () => {
       expect(ws.closed).toBe(false);
       const browserTypes = browserWs.sentStrings.map((raw) => JSON.parse(raw).type as string);
       const reconnectedIndex = browserTypes.indexOf(DAEMON_MSG.RECONNECTED);
-      const helloIndex = browserTypes.indexOf(P2P_WORKFLOW_MSG.DAEMON_HELLO);
+      const helloIndex = browserTypes.indexOf(P2P_MSG.DAEMON_HELLO);
       expect(reconnectedIndex).toBeGreaterThanOrEqual(0);
       expect(helloIndex).toBeGreaterThan(reconnectedIndex);
     });
@@ -4158,7 +4105,7 @@ describe('WsBridge', () => {
         daemonVersion: '2026.7.3157-dev.3556',
       }));
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         helloEpoch: 1,
         sentAt: Date.now(),
@@ -4380,7 +4327,7 @@ describe('WsBridge', () => {
         daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'my-token' }));
         await vi.advanceTimersByTimeAsync(0);
         daemonWs.emit('message', JSON.stringify({
-          type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+          type: P2P_MSG.DAEMON_HELLO,
           daemonId: serverId,
           capabilities: [TIMELINE_HISTORY_CANCEL_CAPABILITY],
           helloEpoch: 1,
@@ -4413,7 +4360,7 @@ describe('WsBridge', () => {
         daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'my-token' }));
         await vi.advanceTimersByTimeAsync(0);
         daemonWs.emit('message', JSON.stringify({
-          type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+          type: P2P_MSG.DAEMON_HELLO,
           daemonId: serverId,
           capabilities: [],
           helloEpoch: 1,
@@ -4697,7 +4644,7 @@ describe('WsBridge', () => {
         token: 'my-token',
       }));
       replacementWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         helloEpoch: 1,
         sentAt: Date.now(),
@@ -7625,12 +7572,12 @@ describe('WsBridge', () => {
       daemonWs.sent.length = 0;
 
       browserWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId: 'é',
       }));
       await flushAsync();
 
-      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_WORKFLOW_MSG.STATUS)).toBe(false);
+      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_MSG.STATUS)).toBe(false);
       expect(browserWs.sentStrings.some((raw) => JSON.parse(raw).code === P2P_BRIDGE_ERROR_CODES.INVALID_REQUEST_ID)).toBe(true);
     });
 
@@ -7639,18 +7586,18 @@ describe('WsBridge', () => {
       daemonWs.sent.length = 0;
 
       browserWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        type: P2P_MSG.RUN_UPDATE,
         run: { rawPrompt: 'do not forward' },
       }));
       browserWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+        type: P2P_MSG.STATUS_RESPONSE,
         requestId: 'p2p-response-from-browser',
         runs: [],
       }));
       await flushAsync();
 
-      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_WORKFLOW_MSG.RUN_UPDATE)).toBe(false);
-      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_WORKFLOW_MSG.STATUS_RESPONSE)).toBe(false);
+      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_MSG.RUN_UPDATE)).toBe(false);
+      expect(daemonWs.sentStrings.some((raw) => JSON.parse(raw).type === P2P_MSG.STATUS_RESPONSE)).toBe(false);
       expect(browserWs.sentStrings.filter((raw) => JSON.parse(raw).code === P2P_BRIDGE_ERROR_CODES.WRONG_PEER)).toHaveLength(2);
     });
 
@@ -7667,7 +7614,7 @@ describe('WsBridge', () => {
       bridge.handleBrowserConnection(browser2 as never, 'user-2', makeDb('valid-hash'));
 
       browser1.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.READ_DISCUSSION,
+        type: P2P_MSG.READ_DISCUSSION,
         requestId: 'p2p-read-1',
         id: 'discussion-1',
       }));
@@ -7676,7 +7623,7 @@ describe('WsBridge', () => {
       browser2.sent.length = 0;
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE,
+        type: P2P_MSG.READ_DISCUSSION_RESPONSE,
         requestId: 'p2p-read-1',
         id: 'discussion-1',
         content: 'private discussion',
@@ -7686,7 +7633,7 @@ describe('WsBridge', () => {
       expect(browser1.sentStrings).toHaveLength(1);
       expect(browser2.sentStrings).toHaveLength(0);
       expect(JSON.parse(browser1.sentStrings[0])).toMatchObject({
-        type: P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE,
+        type: P2P_MSG.READ_DISCUSSION_RESPONSE,
         requestId: 'p2p-read-1',
       });
     });
@@ -7695,14 +7642,14 @@ describe('WsBridge', () => {
       const { daemonWs, browserWs } = await setupAuthBridge();
 
       browserWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId: 'p2p-status-1',
       }));
       await flushAsync();
       browserWs.sent.length = 0;
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE,
+        type: P2P_MSG.LIST_DISCUSSIONS_RESPONSE,
         requestId: 'p2p-status-1',
         discussions: [],
       }));
@@ -7711,14 +7658,14 @@ describe('WsBridge', () => {
       expect(browserWs.sentStrings).toHaveLength(0);
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+        type: P2P_MSG.STATUS_RESPONSE,
         requestId: 'p2p-status-1',
         runs: [],
       }));
       await flushAsync();
 
       expect(browserWs.sentStrings).toHaveLength(1);
-      expect(JSON.parse(browserWs.sentStrings[0]).type).toBe(P2P_WORKFLOW_MSG.STATUS_RESPONSE);
+      expect(JSON.parse(browserWs.sentStrings[0]).type).toBe(P2P_MSG.STATUS_RESPONSE);
     });
 
     it('rejects duplicate active p2p requestIds without replacing the original requester', async () => {
@@ -7734,11 +7681,11 @@ describe('WsBridge', () => {
       bridge.handleBrowserConnection(browser2 as never, 'user-2', makeDb('valid-hash'));
 
       browser1.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId: 'p2p-duplicate-1',
       }));
       browser2.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId: 'p2p-duplicate-1',
       }));
       await flushAsync();
@@ -7748,7 +7695,7 @@ describe('WsBridge', () => {
       browser2.sent.length = 0;
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+        type: P2P_MSG.STATUS_RESPONSE,
         requestId: 'p2p-duplicate-1',
         runs: [],
       }));
@@ -7763,7 +7710,7 @@ describe('WsBridge', () => {
       browserWs.sent.length = 0;
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE,
+        type: P2P_MSG.LIST_DISCUSSIONS_RESPONSE,
         requestId: 'p2p-missing',
         discussions: [],
       }));
@@ -7778,7 +7725,7 @@ describe('WsBridge', () => {
 
       for (let i = 0; i < P2P_BRIDGE_PENDING_REQUESTS_PER_SOCKET + 1; i += 1) {
         browserWs.emit('message', JSON.stringify({
-          type: P2P_WORKFLOW_MSG.STATUS,
+          type: P2P_MSG.STATUS,
           requestId: `p2p-cap-${i}`,
         }));
       }
@@ -7786,7 +7733,7 @@ describe('WsBridge', () => {
 
       const forwarded = daemonWs.sentStrings
         .map((raw) => JSON.parse(raw))
-        .filter((msg) => msg.type === P2P_WORKFLOW_MSG.STATUS);
+        .filter((msg) => msg.type === P2P_MSG.STATUS);
       expect(forwarded).toHaveLength(P2P_BRIDGE_PENDING_REQUESTS_PER_SOCKET);
       expect(browserWs.sentStrings.some((raw) => JSON.parse(raw).code === P2P_BRIDGE_ERROR_CODES.PENDING_LIMIT_EXCEEDED)).toBe(true);
     });
@@ -7806,7 +7753,7 @@ describe('WsBridge', () => {
         browserWs.sent.length = 0;
         for (let requestIndex = 0; requestIndex < P2P_BRIDGE_PENDING_REQUESTS_PER_SOCKET; requestIndex += 1) {
           browserWs.emit('message', JSON.stringify({
-            type: P2P_WORKFLOW_MSG.STATUS,
+            type: P2P_MSG.STATUS,
             requestId: `p2p-global-${socketIndex}-${requestIndex}`,
           }));
         }
@@ -7817,14 +7764,14 @@ describe('WsBridge', () => {
       bridge.handleBrowserConnection(extraBrowser as never, 'user-extra', makeDb('valid-hash'));
       extraBrowser.sent.length = 0;
       extraBrowser.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.STATUS,
+        type: P2P_MSG.STATUS,
         requestId: 'p2p-global-overflow',
       }));
       await flushAsync();
 
       const forwarded = daemonWs.sentStrings
         .map((raw) => JSON.parse(raw))
-        .filter((msg) => msg.type === P2P_WORKFLOW_MSG.STATUS);
+        .filter((msg) => msg.type === P2P_MSG.STATUS);
       expect(forwarded).toHaveLength(P2P_BRIDGE_PENDING_REQUESTS_GLOBAL);
       expect(extraBrowser.sentStrings.some((raw) => {
         const msg = JSON.parse(raw);
@@ -7836,17 +7783,17 @@ describe('WsBridge', () => {
       const { daemonWs, browserWs } = await setupAuthBridge();
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_COMPLETE,
+        type: P2P_MSG.RUN_COMPLETE,
         run: { id: 'run-complete', status: 'running', mode_key: 'audit' },
       }));
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.RUN_ERROR,
+        type: P2P_MSG.RUN_ERROR,
         run: { id: 'run-error', status: 'failed', mode_key: 'audit', error: 'failed' },
       }));
       await flushAsync();
 
       const updates = browserWs.sentStrings.map((raw) => JSON.parse(raw));
-      expect(updates.filter((msg) => msg.type === P2P_WORKFLOW_MSG.RUN_UPDATE)).toHaveLength(2);
+      expect(updates.filter((msg) => msg.type === P2P_MSG.RUN_UPDATE)).toHaveLength(2);
       expect(updates.find((msg) => msg.run.id === 'run-complete')?.run.status).toBe('completed');
       expect(updates.find((msg) => msg.run.id === 'run-error')?.run.error).toBe('failed');
     });
@@ -7854,57 +7801,89 @@ describe('WsBridge', () => {
     it('writes the same diagnostic code set to DB upsert and to the browser broadcast', async () => {
       // Regression for PR-D: the canonical sanitize result must be shared
       // between the DB-bound `upsertOrchestrationRun` payload and the
-      // broadcast payload so the diagnostic code set the browser sees is
-      // byte-identical to what the DB row records.
+      // After Advanced Workflow removal, RUN_SAVE persists normalized fields
+      // and broadcasts RUN_UPDATE without throwing or leaking prototype keys.
       const upsertSpy = vi.spyOn(dbQueries, 'upsertOrchestrationRun').mockResolvedValue();
       try {
         const { daemonWs, browserWs } = await setupAuthBridge();
 
-        // Force the bridge into the truncation branch via oversized routing_history.
-        const oversized = 'x'.repeat(P2P_SANITIZE_MAX_STRING_BYTES + 100);
         daemonWs.emit('message', JSON.stringify({
-          type: P2P_WORKFLOW_MSG.RUN_SAVE,
+          type: P2P_MSG.RUN_SAVE,
           run: {
             id: 'run-parity',
             discussion_id: 'disc-1',
             mode_key: 'audit',
             status: 'running',
-            diagnostics: [
-              { code: 'daemon_busy', phase: 'bind', severity: 'error', summary: 'busy' },
-              { code: 'missing_required_capability', phase: 'execute', summary: 'missing cap' },
-            ],
-            routing_history: Array.from({ length: 80 }, (_, idx) => ({
-              step: idx,
-              nested: { value: oversized },
-            })),
+            current_round: 1,
+            rawPrompt: 'SECRET_PROMPT',
+            rawScriptOutput: 'SECRET_SCRIPT_OUTPUT',
+            progress_snapshot: { current_round: 1, rawPrompt: 'SECRET_SNAP_PROMPT', completedNodeIds: ['r1'] },
+            sharedActor: {
+              actorUserId: 'user-r',
+              actorDisplayName: 'R',
+              actionId: 'act-r',
+              origin: 'shared-tab',
+              effectiveActorRole: 'participant',
+              authorizedAt: 1_500,
+              snapshot: {
+                target: { kind: 'main', serverId: 'srv-r', sessionName: 'deck_proj_brain' },
+                effectiveRole: 'participant',
+                historyCutoffAt: 1_000,
+                nextCoverageRecheckAt: null,
+                coveringShareIds: ['share-r'],
+                primaryShareId: 'share-r',
+                authorizedAt: 1_500,
+              },
+            },
+            shareScope: {
+              target: { kind: 'main', serverId: 'srv-r', sessionName: 'deck_proj_brain' },
+              historyCutoffAt: 1_000,
+              primaryShareId: 'share-r',
+              coveringShareIds: ['share-r'],
+            },
           },
         }));
+        // Version-skew: legacy p2p_workflow.* frames from older peers are dropped cleanly.
+        browserWs.emit('message', JSON.stringify({ type: 'p2p_workflow.legacy_ping', requestId: 'wf-1' }));
+        daemonWs.emit('message', JSON.stringify({ type: 'p2p_workflow.legacy_event' }));
         await flushAsync();
 
         expect(upsertSpy).toHaveBeenCalledTimes(1);
         const persistedArg = upsertSpy.mock.calls[0]?.[1] as {
+          id: string;
+          discussion_id: string;
+          mode_key: string;
+          scope_kind?: string;
+          scope_server_id?: string;
+          scope_session_name?: string;
+          visible_after_ms?: number;
+          created_by_user_id?: string;
           progress_snapshot: string;
-          workflow_projection: { diagnostics: Array<{ code: string }> };
         };
-        const persistedSnap = JSON.parse(persistedArg.progress_snapshot) as {
-          diagnostics: Array<{ code: string }>;
-        };
+        expect(persistedArg.id).toBe('run-parity');
+        expect(persistedArg.discussion_id).toBe('disc-1');
+        expect(persistedArg.mode_key).toBe('audit');
+        expect(persistedArg.scope_kind).toBe('main');
+        expect(persistedArg.scope_server_id).toBe('srv-r');
+        expect(persistedArg.scope_session_name).toBe('deck_proj_brain');
+        expect(persistedArg.visible_after_ms).toBe(0);
+        expect(persistedArg.created_by_user_id).toBe('user-r');
+        expect(persistedArg.progress_snapshot).not.toContain('SECRET_SNAP_PROMPT');
+        expect(JSON.parse(persistedArg.progress_snapshot)).toMatchObject({
+          projectionVersion: 1,
+          runId: 'run-parity',
+          completedNodeIds: ['r1'],
+        });
 
         const broadcasts = browserWs.sentStrings
           .map((raw) => JSON.parse(raw))
-          .filter((msg) => msg.type === P2P_WORKFLOW_MSG.RUN_UPDATE);
+          .filter((msg) => msg.type === P2P_MSG.RUN_UPDATE);
         expect(broadcasts).toHaveLength(1);
-        const broadcastDiagnostics = broadcasts[0].run.workflow_projection.diagnostics as Array<{ code: string }>;
-
-        const persistedCodes = [...persistedArg.workflow_projection.diagnostics.map((d) => d.code)].sort();
-        const persistedSnapCodes = [...persistedSnap.diagnostics.map((d) => d.code)].sort();
-        const broadcastCodes = [...broadcastDiagnostics.map((d) => d.code)].sort();
-
-        expect(broadcastCodes).toEqual(persistedCodes);
-        expect(broadcastCodes).toEqual(persistedSnapCodes);
-        expect(broadcastCodes).toContain('daemon_busy');
-        expect(broadcastCodes).toContain('missing_required_capability');
-        expect(broadcastCodes).toContain('private_projection_field_dropped');
+        expect(broadcasts[0].run.id).toBe('run-parity');
+        expect(broadcasts[0].run.mode_key).toBe('audit');
+        expect(broadcasts[0].run.current_round).toBe(1);
+        expect(broadcasts[0].run).not.toHaveProperty('rawPrompt');
+        expect(broadcasts[0].run).not.toHaveProperty('rawScriptOutput');
       } finally {
         upsertSpy.mockRestore();
       }
@@ -7918,7 +7897,7 @@ describe('WsBridge', () => {
       await flushAsync();
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1, P2P_WORKFLOW_CAPABILITY_V1, TIMELINE_PROTOCOL_CAPABILITY],
         timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
@@ -7963,7 +7942,7 @@ describe('WsBridge', () => {
 
       // Daemon publishes capabilities BEFORE any browser connects.
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1, TIMELINE_PROTOCOL_CAPABILITY],
         timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
@@ -7981,10 +7960,10 @@ describe('WsBridge', () => {
 
       const helloMessages = browserWs.sentStrings
         .map((raw) => JSON.parse(raw))
-        .filter((msg) => msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO);
+        .filter((msg) => msg.type === P2P_MSG.DAEMON_HELLO);
       expect(helloMessages).toHaveLength(1);
       expect(helloMessages[0]).toMatchObject({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1, TIMELINE_PROTOCOL_CAPABILITY].sort(),
         timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
@@ -8012,7 +7991,7 @@ describe('WsBridge', () => {
       await flushAsync();
 
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1, DIRECT_FILE_TRANSFER_LEASE_CAPABILITY],
         helloEpoch: 1,
@@ -8040,7 +8019,7 @@ describe('WsBridge', () => {
 
       const helloMessages = participant.sentStrings
         .map((raw) => JSON.parse(raw))
-        .filter((msg) => msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO);
+        .filter((msg) => msg.type === P2P_MSG.DAEMON_HELLO);
       expect(helloMessages).toHaveLength(1);
       expect(helloMessages[0]).toMatchObject({
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1, DIRECT_FILE_TRANSFER_LEASE_CAPABILITY].sort(),
@@ -8054,7 +8033,7 @@ describe('WsBridge', () => {
       daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
       await flushAsync();
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [P2P_WORKFLOW_CAPABILITY_V1],
         helloEpoch: 1,
@@ -8080,7 +8059,7 @@ describe('WsBridge', () => {
       });
       await flushAsync();
 
-      expect(viewer.sentStrings.some((raw) => JSON.parse(raw).type === P2P_WORKFLOW_MSG.DAEMON_HELLO)).toBe(false);
+      expect(viewer.sentStrings.some((raw) => JSON.parse(raw).type === P2P_MSG.DAEMON_HELLO)).toBe(false);
     });
 
     it('accepts a replacement daemon process whose hello epoch restarts while the old socket closes asynchronously', async () => {
@@ -8090,7 +8069,7 @@ describe('WsBridge', () => {
       firstDaemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
       await flushAsync();
       firstDaemon.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: ['old-capability'],
         helloEpoch: 9,
@@ -8109,7 +8088,7 @@ describe('WsBridge', () => {
       bridge.handleDaemonConnection(replacement as never, makeDb('valid-hash'), {} as never);
       replacement.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
       replacement.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: ['new-capability'],
         helloEpoch: 1,
@@ -8134,7 +8113,7 @@ describe('WsBridge', () => {
 
       const helloMessages = browserWs.sentStrings
         .map((raw) => JSON.parse(raw))
-        .filter((msg) => msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO);
+        .filter((msg) => msg.type === P2P_MSG.DAEMON_HELLO);
       expect(helloMessages).toHaveLength(0);
     });
 
@@ -8229,612 +8208,41 @@ describe('WsBridge', () => {
       expect(browserWs.sentStrings).toHaveLength(0);
     });
 
-    it('default-denies unknown OpenSpec Auto Deliver namespace messages from browser and daemon', async () => {
+    it('ignores retired openspec_auto_deliver namespace messages from browser and daemon without crashing', async () => {
       const { daemonWs, browserWs } = await setupAuthBridge();
       daemonWs.sent.length = 0;
       browserWs.sent.length = 0;
 
-      browserWs.emit('message', JSON.stringify({
-        type: 'openspec_auto_deliver.future_secret',
-        requestId: 'auto-unknown-browser',
-        rawPrompt: 'do not leak',
-      }));
+      for (const legacyType of ['openspec_auto_deliver.launch', 'openspec_auto_deliver.future_secret']) {
+        browserWs.emit('message', JSON.stringify({
+          type: legacyType,
+          requestId: `req-${legacyType}`,
+        }));
+      }
       await flushAsync();
 
-      expect(daemonWs.sentStrings.some((raw) => raw.includes('openspec_auto_deliver.future_secret'))).toBe(false);
-      expect(browserWs.sentStrings.some((raw) => {
-        const msg = JSON.parse(raw) as Record<string, unknown>;
-        return msg.type === 'error'
-          && msg.code === 'unknown_openspec_auto_deliver_type'
-          && msg.originalType === 'openspec_auto_deliver.future_secret'
-          && msg.requestId === 'auto-unknown-browser';
-      })).toBe(true);
+      expect(daemonWs.sentStrings.some((raw) => raw.includes('openspec_auto_deliver.'))).toBe(false);
+      for (const legacyType of ['openspec_auto_deliver.launch', 'openspec_auto_deliver.future_secret']) {
+        expect(browserWs.sentStrings.some((raw) => {
+          const msg = JSON.parse(raw) as Record<string, unknown>;
+          return msg.type === 'error'
+            && msg.code === 'openspec_auto_deliver_retired'
+            && msg.originalType === legacyType
+            && msg.requestId === `req-${legacyType}`;
+        })).toBe(true);
+      }
 
       browserWs.sent.length = 0;
       daemonWs.emit('message', JSON.stringify({
+        type: 'openspec_auto_deliver.projection',
+        projection: { runId: 'legacy-run' },
+      }));
+      daemonWs.emit('message', JSON.stringify({
         type: 'openspec_auto_deliver.future_secret',
-        projection: {
-          runId: 'run-secret',
-          changeName: 'change-secret',
-          owningMainSessionName: 'deck_proj_brain',
-          projectionVersion: 1,
-          generation: 1,
-          rawPrompt: 'do not leak',
-        },
       }));
       await flushAsync();
 
       expect(browserWs.sentStrings).toHaveLength(0);
-    });
-
-    it.each([
-      OPENSPEC_AUTO_DELIVER_MSG.LAUNCH,
-      OPENSPEC_AUTO_DELIVER_MSG.STOP,
-      OPENSPEC_AUTO_DELIVER_MSG.STATUS_REQUEST,
-      OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-    ])('rejects %s for the wrong serverId before daemon forwarding', async (type) => {
-      const { daemonWs, browserWs } = await setupAuthBridge();
-      daemonWs.sent.length = 0;
-      browserWs.sent.length = 0;
-
-      browserWs.emit('message', JSON.stringify({
-        type,
-        requestId: `auto-wrong-server-${type}`,
-        serverId: 'other-server',
-        changeName: 'openspec-auto-delivery',
-      }));
-      await flushAsync();
-
-      expect(daemonWs.sentStrings.some((raw) => raw.includes(type))).toBe(false);
-      expect(browserWs.sentStrings.some((raw) => {
-        const msg = JSON.parse(raw) as Record<string, unknown>;
-        return msg.type === 'error'
-          && msg.code === 'wrong_server'
-          && msg.originalType === type
-          && msg.requestId === `auto-wrong-server-${type}`;
-      })).toBe(true);
-    });
-
-    it('stamps allowed OpenSpec Auto Deliver requests with the bridge serverId before forwarding', async () => {
-      const { daemonWs, browserWs } = await setupAuthBridge();
-      daemonWs.sent.length = 0;
-
-      browserWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_REQUEST,
-        requestId: 'auto-status-forward',
-        sessionName: 'deck_sub_launcher',
-      }));
-      await flushAsync();
-
-      const forwarded = daemonWs.sentStrings
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-        .find((msg) => msg.type === OPENSPEC_AUTO_DELIVER_MSG.STATUS_REQUEST);
-      expect(forwarded).toMatchObject({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_REQUEST,
-        requestId: 'auto-status-forward',
-        serverId,
-        sessionName: 'deck_sub_launcher',
-      });
-    });
-
-    it('rejects forged OpenSpec Auto Deliver STOP built from conflict metadata before daemon forwarding', async () => {
-      const { daemonWs, browserWs } = await setupAuthBridge(makeOpenSpecAutoDeliverOwnershipDb());
-      const bridge = WsBridge.get(serverId);
-      daemonWs.sent.length = 0;
-      browserWs.sent.length = 0;
-
-      bridge.rememberOpenSpecAutoDeliverProjectionForTests({
-        runId: 'auto-forged-stop-run',
-        changeName: 'openspec-auto-delivery',
-        owningMainSessionName: 'deck_proj_brain',
-        launchedFromSessionName: 'deck_sub_launcher',
-        targetImplementationSessionName: 'deck_sub_worker',
-        projectionVersion: 12,
-        generation: 3,
-        status: 'implementation_task_loop',
-        stage: 'implementation_task_loop',
-        selectedTeamComboId: 'audit>review>plan',
-      });
-
-      browserWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
-        requestId: 'auto-forged-stop',
-        sessionName: 'deck_proj_brain',
-        runId: 'auto-forged-stop-run',
-      }));
-      await flushAsync();
-
-      expect(daemonWs.sentStrings.some((raw) => {
-        const msg = JSON.parse(raw) as Record<string, unknown>;
-        return msg.type === OPENSPEC_AUTO_DELIVER_MSG.STOP;
-      })).toBe(false);
-      const stopAck = browserWs.sentStrings
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-        .find((msg) => msg.type === OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK);
-      expect(stopAck).toMatchObject({
-        requestId: 'auto-forged-stop',
-        ok: false,
-        error: 'unauthorized_session',
-      });
-    });
-
-    it('allows OpenSpec Auto Deliver STOP through owner fallback before chat subscription is ready', async () => {
-      const { daemonWs, browserWs } = await setupAuthBridge(makeOpenSpecAutoDeliverOwnershipDb(['deck_proj_brain']));
-      daemonWs.sent.length = 0;
-      browserWs.sent.length = 0;
-
-      browserWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
-        requestId: 'auto-stop-owner-fallback',
-        sessionName: 'deck_proj_brain',
-        runId: 'auto-stop-run',
-      }));
-      await flushAsync();
-
-      const forwarded = daemonWs.sentStrings
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-        .find((msg) => msg.type === OPENSPEC_AUTO_DELIVER_MSG.STOP);
-      expect(forwarded).toMatchObject({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
-        requestId: 'auto-stop-owner-fallback',
-        serverId,
-        sessionName: 'deck_proj_brain',
-        runId: 'auto-stop-run',
-      });
-    });
-
-    it('returns OpenSpec Auto Deliver list rows from bridge cache without daemon forwarding', async () => {
-      const { daemonWs, browserWs } = await setupAuthBridge();
-      const bridge = WsBridge.get(serverId);
-      daemonWs.sent.length = 0;
-      browserWs.sent.length = 0;
-
-      bridge.rememberOpenSpecAutoDeliverProjectionForTests({
-        runId: 'auto-list-run',
-        changeName: 'openspec-auto-delivery',
-        owningMainSessionName: 'deck_proj_brain',
-        launchedFromSessionName: 'deck_sub_launcher',
-        targetImplementationSessionName: 'deck_sub_worker',
-        projectionVersion: 11,
-        generation: 2,
-        status: 'implementation_task_loop',
-        stage: 'implementation_task_loop',
-        selectedTeamComboId: 'audit>review>plan',
-      });
-
-      browserWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-        requestId: 'auto-list-1',
-        sessionName: 'deck_sub_worker',
-      }));
-      await flushAsync();
-
-      expect(daemonWs.sentStrings.some((raw) => raw.includes(OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST))).toBe(false);
-      const listResponse = browserWs.sentStrings
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-        .find((msg) => msg.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE);
-      expect(listResponse).toMatchObject({
-        requestId: 'auto-list-1',
-        rows: [
-          {
-            runId: 'auto-list-run',
-            visibility: 'full',
-            changeName: 'openspec-auto-delivery',
-            selectedTeamComboId: 'audit>review>plan',
-            targetImplementationSessionName: 'deck_sub_worker',
-          },
-        ],
-      });
-    });
-
-    it('returns all OpenSpec Auto Deliver rows for the global list page without requiring a sessionName', async () => {
-      const { daemonWs, browserWs } = await setupAuthBridge();
-      const bridge = WsBridge.get(serverId);
-      daemonWs.sent.length = 0;
-      browserWs.sent.length = 0;
-
-      bridge.rememberOpenSpecAutoDeliverProjectionForTests({
-        runId: 'auto-list-main',
-        changeName: 'main-change',
-        owningMainSessionName: 'deck_main_brain',
-        targetImplementationSessionName: 'deck_main_worker',
-        projectionVersion: 21,
-        generation: 1,
-        status: 'implementation_task_loop',
-        stage: 'implementation_task_loop',
-        selectedTeamComboId: 'audit>review>plan',
-      });
-      bridge.rememberOpenSpecAutoDeliverProjectionForTests({
-        runId: 'auto-list-other',
-        changeName: 'other-change',
-        owningMainSessionName: 'deck_other_brain',
-        targetImplementationSessionName: 'deck_other_worker',
-        projectionVersion: 22,
-        generation: 1,
-        status: 'needs_human',
-        stage: 'needs_human',
-        terminal: true,
-        terminalReason: 'missing_authoritative_json',
-      });
-
-      browserWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-        requestId: 'auto-list-global',
-      }));
-      await flushAsync();
-
-      expect(daemonWs.sentStrings.some((raw) => raw.includes(OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST))).toBe(false);
-      const listResponse = browserWs.sentStrings
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-        .find((msg) => msg.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE);
-      expect(listResponse).toMatchObject({
-        requestId: 'auto-list-global',
-        rows: [
-          {
-            runId: 'auto-list-other',
-            visibility: 'full',
-            changeName: 'other-change',
-            targetImplementationSessionName: 'deck_other_worker',
-            terminalReason: 'missing_authoritative_json',
-          },
-          {
-            runId: 'auto-list-main',
-            visibility: 'full',
-            changeName: 'main-change',
-            selectedTeamComboId: 'audit>review>plan',
-            targetImplementationSessionName: 'deck_main_worker',
-          },
-        ],
-      });
-    });
-
-    it('does not overwrite OpenSpec Auto Deliver pending requests when sockets reuse the same requestId', async () => {
-      const bridge = WsBridge.get(serverId);
-      const daemonWs = new MockWs();
-      bridge.handleDaemonConnection(daemonWs as never, makeDb('valid-hash'), {} as never);
-      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
-      await flushAsync();
-
-      const participant = new MockWs();
-      const sibling = new MockWs();
-      bridge.handleBrowserConnection(participant as never, 'participant', makeDb('valid-hash'));
-      bridge.handleBrowserConnection(sibling as never, 'sibling', makeDb('valid-hash'));
-      participant.sent.length = 0;
-      sibling.sent.length = 0;
-
-      for (const [socket, sessionName] of [[participant, 'deck_sub_launcher'], [sibling, 'deck_sub_sibling']] as const) {
-        socket.emit('message', JSON.stringify({
-          type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_REQUEST,
-          requestId: 'auto-status-shared',
-          sessionName,
-        }));
-      }
-      await flushAsync();
-
-      daemonWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-        requestId: 'auto-status-shared',
-        projection: {
-          runId: 'auto-run-shared',
-          changeName: 'openspec-auto-delivery',
-          owningMainSessionName: 'deck_proj_brain',
-          launchedFromSessionName: 'deck_sub_launcher',
-          targetImplementationSessionName: 'deck_sub_worker',
-          projectionVersion: 9,
-          generation: 3,
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          latestRepairSummary: 'private repair summary',
-          taskStats: { total: 1, checked: 0, unchecked: 1, items: [{ checked: false, label: 'private task' }] },
-        },
-      }));
-      await flushAsync();
-
-      const participantMessages = participant.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-      const siblingMessages = sibling.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-      expect(participantMessages).toHaveLength(1);
-      expect(participantMessages[0]).toMatchObject({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-        requestId: 'auto-status-shared',
-        projection: {
-          runId: 'auto-run-shared',
-          visibility: 'full',
-          changeName: 'openspec-auto-delivery',
-        },
-      });
-      expect(siblingMessages).toHaveLength(1);
-      expect(siblingMessages[0]).toMatchObject({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-        requestId: 'auto-status-shared',
-        projection: null,
-        error: 'duplicate_request_id',
-      });
-      expect(JSON.stringify(siblingMessages[0])).not.toContain('openspec-auto-delivery');
-      expect(JSON.stringify(siblingMessages[0])).not.toContain('private task');
-      expect(JSON.stringify(siblingMessages[0])).not.toContain('private repair summary');
-    });
-
-    it('does not return full OpenSpec Auto Deliver status when the request has no sessionName', async () => {
-      const bridge = WsBridge.get(serverId);
-      const daemonWs = new MockWs();
-      bridge.handleDaemonConnection(daemonWs as never, makeDb('valid-hash'), {} as never);
-      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
-      await flushAsync();
-
-      const requester = new MockWs();
-      bridge.handleBrowserConnection(requester as never, 'requester', makeDb('valid-hash'));
-      requester.sent.length = 0;
-
-      requester.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_REQUEST,
-        requestId: 'auto-status-no-session',
-      }));
-      await flushAsync();
-
-      daemonWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-        requestId: 'auto-status-no-session',
-        projection: {
-          runId: 'auto-run-no-session',
-          changeName: 'openspec-auto-delivery',
-          owningMainSessionName: 'deck_proj_brain',
-          launchedFromSessionName: 'deck_sub_launcher',
-          targetImplementationSessionName: 'deck_sub_worker',
-          projectionVersion: 10,
-          generation: 4,
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          latestRepairSummary: 'private repair summary',
-        },
-      }));
-      await flushAsync();
-
-      const messages = requester.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-      expect(messages).toHaveLength(1);
-      expect(messages[0]).toMatchObject({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-        requestId: 'auto-status-no-session',
-        projection: null,
-        error: 'unauthorized_session',
-      });
-      expect(JSON.stringify(messages[0])).not.toContain('openspec-auto-delivery');
-      expect(JSON.stringify(messages[0])).not.toContain('private repair summary');
-    });
-
-    it('singlecasts OpenSpec Auto Deliver status replies and broadcasts projections only to participating sessions', async () => {
-      const bridge = WsBridge.get(serverId);
-      const daemonWs = new MockWs();
-      bridge.handleDaemonConnection(daemonWs as never, makeDb('valid-hash'), {} as never);
-      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
-      await flushAsync();
-
-      const requester = new MockWs();
-      const worker = new MockWs();
-      const outsider = new MockWs();
-      bridge.handleBrowserConnection(requester as never, 'requester', makeDb('valid-hash'));
-      bridge.handleBrowserConnection(worker as never, 'worker', makeDb('valid-hash'));
-      bridge.handleBrowserConnection(outsider as never, 'outsider', makeDb('valid-hash'));
-
-      worker.emit('message', JSON.stringify({ type: 'terminal.subscribe', session: 'deck_sub_worker' }));
-      outsider.emit('message', JSON.stringify({ type: 'terminal.subscribe', session: 'deck_sub_sibling' }));
-      await flushAsync();
-      requester.sent.length = 0;
-      worker.sent.length = 0;
-      outsider.sent.length = 0;
-
-      requester.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_REQUEST,
-        requestId: 'auto-status-recover',
-        sessionName: 'deck_sub_launcher',
-      }));
-      await flushAsync();
-
-      daemonWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-        requestId: 'auto-status-recover',
-        projection: makeOpenSpecAutoDeliverProjection({
-          runId: 'auto-run-1',
-          changeName: 'openspec-auto-delivery',
-          owningMainSessionName: 'deck_proj_brain',
-          launchedFromSessionName: 'deck_sub_launcher',
-          targetImplementationSessionName: 'deck_sub_worker',
-          projectionVersion: 7,
-          generation: 4,
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          latestRepairSummary: 'fixed token=abc1234567890abcdef',
-          rawPrompt: 'do not leak',
-        }),
-      }));
-      await flushAsync();
-
-      const requesterMessages = requester.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-      const workerMessages = worker.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-      const outsiderMessages = outsider.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-
-      expect(requesterMessages).toHaveLength(1);
-      expect(requesterMessages[0]).toMatchObject({
-        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
-        requestId: 'auto-status-recover',
-        projection: {
-          runId: 'auto-run-1',
-          projectionVersion: 7,
-        },
-      });
-      expect(JSON.stringify(requesterMessages[0])).not.toContain('rawPrompt');
-      expect(JSON.stringify(requesterMessages[0])).not.toContain('abc1234567890abcdef');
-
-      expect(workerMessages).toHaveLength(0);
-      expect(outsiderMessages).toHaveLength(0);
-    });
-
-    it('proactively broadcasts redacted OpenSpec Auto Deliver conflict summaries to subscribed sibling sessions', async () => {
-      const bridge = WsBridge.get(serverId);
-      const daemonWs = new MockWs();
-      bridge.handleDaemonConnection(daemonWs as never, makeDb('valid-hash'), {} as never);
-      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
-      await flushAsync();
-
-      for (const id of ['worker', 'sibling']) {
-        daemonWs.emit('message', JSON.stringify({
-          type: 'subsession.sync',
-          id,
-          parentSession: 'deck_proj_brain',
-          sessionType: 'codex-sdk',
-          runtimeType: 'transport',
-          state: 'idle',
-        }));
-      }
-      daemonWs.emit('message', JSON.stringify({
-        type: 'subsession.sync',
-        id: 'other',
-        parentSession: 'deck_other_brain',
-        sessionType: 'codex-sdk',
-        runtimeType: 'transport',
-        state: 'idle',
-      }));
-      await flushAsync();
-
-      const worker = new MockWs();
-      const sibling = new MockWs();
-      const unrelated = new MockWs();
-      bridge.handleBrowserConnection(worker as never, 'worker', makeDb('valid-hash'));
-      bridge.handleBrowserConnection(sibling as never, 'sibling', makeDb('valid-hash'));
-      bridge.handleBrowserConnection(unrelated as never, 'unrelated', makeDb('valid-hash'));
-      worker.emit('message', JSON.stringify({ type: 'chat.subscribe', sessionId: 'deck_sub_worker' }));
-      sibling.emit('message', JSON.stringify({ type: 'chat.subscribe', sessionId: 'deck_sub_sibling' }));
-      unrelated.emit('message', JSON.stringify({ type: 'chat.subscribe', sessionId: 'deck_sub_other' }));
-      await flushAsync();
-      worker.sent.length = 0;
-      sibling.sent.length = 0;
-      unrelated.sent.length = 0;
-
-      daemonWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.PROJECTION,
-        projection: makeOpenSpecAutoDeliverProjection({
-          runId: 'auto-run-1',
-          changeName: 'openspec-auto-delivery',
-          owningMainSessionName: 'deck_proj_brain',
-          launchedFromSessionName: 'deck_sub_launcher',
-          targetImplementationSessionName: 'deck_sub_worker',
-          projectionVersion: 8,
-          generation: 5,
-          status: 'implementation_task_loop',
-          stage: 'implementation_task_loop',
-          latestRepairSummary: 'private repair summary token=abc123',
-        }),
-      }));
-      await flushAsync();
-
-      const workerMessages = worker.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-      const siblingMessages = sibling.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-      const unrelatedMessages = unrelated.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-
-      expect(workerMessages).toHaveLength(1);
-      expect(workerMessages[0]).toMatchObject({
-        type: OPENSPEC_AUTO_DELIVER_MSG.PROJECTION,
-        projection: {
-          runId: 'auto-run-1',
-          visibility: 'full',
-          targetImplementationSessionName: 'deck_sub_worker',
-        },
-      });
-      expect(siblingMessages).toHaveLength(1);
-      expect(siblingMessages[0]).toMatchObject({
-        type: OPENSPEC_AUTO_DELIVER_MSG.CONFLICT_SUMMARY,
-        projection: {
-          runId: 'auto-run-1',
-          visibility: 'conflict',
-          conflictReason: 'auto_deliver_active',
-          canStop: false,
-        },
-      });
-      expect(JSON.stringify(siblingMessages[0])).not.toContain('private repair summary');
-      expect(JSON.stringify(siblingMessages[0])).not.toContain('abc123');
-      expect(unrelatedMessages).toHaveLength(0);
-    });
-
-    it('keeps newer OpenSpec Auto Deliver projections when stale daemon updates arrive', async () => {
-      const bridge = WsBridge.get(serverId);
-      const daemonWs = new MockWs();
-      bridge.handleDaemonConnection(daemonWs as never, makeDb('valid-hash'), {} as never);
-      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
-      await flushAsync();
-
-      daemonWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.PROJECTION,
-        projection: makeOpenSpecAutoDeliverProjection({
-          runId: 'auto-run-versioned',
-          changeName: 'openspec-auto-delivery',
-          owningMainSessionName: 'deck_proj_brain',
-          launchedFromSessionName: 'deck_proj_brain',
-          targetImplementationSessionName: 'deck_proj_brain',
-          projectionVersion: 5,
-          generation: 5,
-          status: 'implementation_audit_repair',
-          stage: 'implementation_audit_repair',
-          activeOpenSpecPromptId: 'implementation_audit',
-        }),
-      }));
-      daemonWs.emit('message', JSON.stringify({
-        type: OPENSPEC_AUTO_DELIVER_MSG.PROJECTION,
-        projection: makeOpenSpecAutoDeliverProjection({
-          runId: 'auto-run-versioned',
-          changeName: 'openspec-auto-delivery',
-          owningMainSessionName: 'deck_proj_brain',
-          launchedFromSessionName: 'deck_proj_brain',
-          targetImplementationSessionName: 'deck_proj_brain',
-          projectionVersion: 4,
-          generation: 4,
-          status: 'spec_audit_repair',
-          stage: 'spec_audit_repair',
-          activeOpenSpecPromptId: 'proposal_audit',
-        }),
-      }));
-      await flushAsync();
-
-      expect(bridge.getOpenSpecAutoDeliverProjectionForSessionForTests('deck_proj_brain')).toMatchObject({
-        runId: 'auto-run-versioned',
-        projectionVersion: 5,
-        stage: 'implementation_audit_repair',
-      });
-    });
-
-    it('clears active OpenSpec Auto Deliver projections on daemon disconnect but retains terminal projections', async () => {
-      const bridge = WsBridge.get(serverId);
-      const daemonWs = new MockWs();
-      bridge.handleDaemonConnection(daemonWs as never, makeDb('valid-hash'), {} as never);
-      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
-      await flushAsync();
-
-      bridge.rememberOpenSpecAutoDeliverProjectionForTests(makeOpenSpecAutoDeliverProjection({
-        runId: 'active-run',
-        changeName: 'active-change',
-        owningMainSessionName: 'deck_active_brain',
-        launchedFromSessionName: 'deck_active_brain',
-        targetImplementationSessionName: 'deck_active_brain',
-        projectionVersion: 1,
-        generation: 1,
-      }));
-      bridge.rememberOpenSpecAutoDeliverProjectionForTests(makeOpenSpecAutoDeliverProjection({
-        runId: 'terminal-run',
-        changeName: 'terminal-change',
-        owningMainSessionName: 'deck_terminal_brain',
-        launchedFromSessionName: 'deck_terminal_brain',
-        targetImplementationSessionName: 'deck_terminal_brain',
-        projectionVersion: 1,
-        generation: 1,
-        status: 'passed',
-        stage: 'passed',
-        terminal: true,
-      }));
-
-      daemonWs.close();
-      await flushAsync();
-
-      expect(bridge.getOpenSpecAutoDeliverProjectionForSessionForTests('deck_active_brain')).toBeNull();
-      expect(bridge.getOpenSpecAutoDeliverProjectionForSessionForTests('deck_terminal_brain')?.runId).toBe('terminal-run');
-      expect(bridge.getOpenSpecAutoDeliverConflictSummaryForTests('deck_active_brain')).toBeNull();
     });
   });
 
@@ -11599,7 +11007,7 @@ describe('WsBridge', () => {
       daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
       await flushAsync();
       daemonWs.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: serverId,
         capabilities: [...DIRECT_FILE_TRANSFER_REQUIRED_CAPABILITIES],
         helloEpoch: 1,

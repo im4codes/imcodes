@@ -12,6 +12,7 @@ import {
 } from '../src/db/queries.js';
 import { createOrUpdateShare } from '../src/db/tab-sharing.js';
 import { discussionRoutes } from '../src/routes/discussions.js';
+import { projectP2pRunForPersistAndBroadcast } from '../src/p2p-run-public-projection.js';
 import { signJwt } from '../src/security/crypto.js';
 import {
   evaluateShareCommand,
@@ -556,6 +557,89 @@ describe('share-scoped P2P run reads', () => {
       headers: authHeaders(recipientId),
     });
     expect(outsideDetail.status).toBe(404);
+  });
+
+  it('persists serializeP2pRun-shaped sharedActor/shareScope payloads and keeps them visible in participant list/detail without leaking legacy fields', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(2_500);
+    const app = makeApp();
+    const { ownerId, recipientId, serverId, sessionName } = await seedServer();
+    const share = await createOrUpdateShare(db, {
+      id: id('share'),
+      target: { kind: 'main', serverId, sessionName },
+      targetUserId: recipientId,
+      role: 'participant',
+      createdBy: ownerId,
+      now: 1_000,
+    });
+    const discussionId = id('discussion');
+    await upsertDiscussion(db, {
+      id: discussionId,
+      serverId,
+      topic: 'Serialized shared run',
+      state: 'running',
+      maxRounds: 1,
+      startedAt: 1_500,
+    });
+    const runId = id('run');
+    const { persisted } = projectP2pRunForPersistAndBroadcast({
+      id: runId,
+      discussion_id: discussionId,
+      main_session: sessionName,
+      initiator_session: sessionName,
+      final_return_session: sessionName,
+      remaining_targets: '[]',
+      mode_key: 'discuss',
+      status: 'running',
+      context_ref: '{}',
+      timeout_ms: 60_000,
+      created_at: new Date(1_500).toISOString(),
+      updated_at: new Date(2_000).toISOString(),
+      rawPrompt: 'SECRET_PROMPT',
+      rawScriptOutput: 'SECRET_SCRIPT_OUTPUT',
+      sharedActor: {
+        actorUserId: recipientId,
+        actorDisplayName: 'Recipient',
+        actionId: id('act'),
+        origin: 'shared-tab',
+        effectiveActorRole: 'participant',
+        authorizedAt: 1_500,
+        snapshot: {
+          target: { kind: 'main', serverId, sessionName },
+          effectiveRole: 'participant',
+          historyCutoffAt: 1_000,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [share.id],
+          primaryShareId: share.id,
+          authorizedAt: 1_500,
+        },
+      },
+      shareScope: {
+        target: { kind: 'main', serverId, sessionName },
+        historyCutoffAt: 1_000,
+        primaryShareId: share.id,
+        coveringShareIds: [share.id],
+      },
+    }, { serverId });
+    await upsertOrchestrationRun(db, persisted);
+
+    const list = await app.request(`/api/server/${serverId}/p2p/runs`, {
+      headers: authHeaders(recipientId),
+    });
+    expect(list.status).toBe(200);
+    const listText = await list.text();
+    const listBody = JSON.parse(listText) as { runs: Array<{ id: string }> };
+    expect(listBody.runs.map((r) => r.id)).toContain(runId);
+    expect(listText).not.toContain('SECRET_PROMPT');
+    expect(listText).not.toContain('SECRET_SCRIPT_OUTPUT');
+
+    const detail = await app.request(`/api/server/${serverId}/p2p/runs/${runId}`, {
+      headers: authHeaders(recipientId),
+    });
+    expect(detail.status).toBe(200);
+    const detailText = await detail.text();
+    expect(detailText).not.toContain('SECRET_PROMPT');
+    expect(detailText).not.toContain('SECRET_SCRIPT_OUTPUT');
   });
 
   it('preserves server-authored share scope metadata across P2P run updates', async () => {

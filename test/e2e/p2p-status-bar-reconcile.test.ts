@@ -26,12 +26,11 @@ vi.mock('../../src/daemon/p2p-orchestrator.js', async (importOriginal) => {
   };
 });
 vi.mock('@shared/p2p-status.js', async () => import('../../shared/p2p-status.js'));
-vi.mock('@shared/p2p-workflow-diagnostics.js', async () => import('../../shared/p2p-workflow-diagnostics.js'));
 
 import { handleWebCommand } from '../../src/daemon/command-handler.js';
 import { imcSubDir } from '../../src/util/imc-dir.js';
 import { listSessions, removeSession, upsertSession } from '../../src/store/session-store.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { mapP2pRunToDiscussion, mergeP2pStatusResponseDiscussions } from '../../web/src/p2p-run-mapping.js';
 
 const sent: unknown[] = [];
@@ -78,7 +77,7 @@ describe('p2p status bar reconcile e2e', () => {
   async function requestStatus(requestId: string) {
     const targetSentCount = sent.length + 1;
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.STATUS,
+      type: P2P_MSG.STATUS,
       requestId,
       scope: { sessionName: 'deck_e2e_brain' },
     }, serverLink as any);
@@ -102,7 +101,7 @@ describe('p2p status bar reconcile e2e', () => {
 
     const activeResponse = await requestStatus('p2p-status-active');
     expect(activeResponse).toMatchObject({
-      type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+      type: P2P_MSG.STATUS_RESPONSE,
       requestId: 'p2p-status-active',
       runs: [expect.objectContaining({ id: 'run-status-e2e', status: 'running' })],
     });
@@ -116,7 +115,7 @@ describe('p2p status bar reconcile e2e', () => {
     mockListP2pRuns.mockReturnValue([]);
     const drainedResponse = await requestStatus('p2p-status-drained');
     expect(drainedResponse).toMatchObject({
-      type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+      type: P2P_MSG.STATUS_RESPONSE,
       requestId: 'p2p-status-drained',
       runs: [],
     });

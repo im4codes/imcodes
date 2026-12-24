@@ -20,7 +20,7 @@ import {
   ASK_ANSWER_DELIVERY,
   ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
 } from '../../shared/ask-answer.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 
 const { dispatchPushMock } = vi.hoisted(() => ({
@@ -573,7 +573,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
 
     // Version mismatch 2: Baseline daemon with ask-answer-ack:v1 ONLY (missing ask-answer-question-binding:v1)
     daemonWs.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: serverId,
       helloEpoch: 1,
       sentAt: Date.now(),
@@ -601,7 +601,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
 
     // Advertise both ask-answer-ack:v1 and ask-answer-question-binding:v1
     daemonWs.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: serverId,
       helloEpoch: 2,
       sentAt: Date.now(),

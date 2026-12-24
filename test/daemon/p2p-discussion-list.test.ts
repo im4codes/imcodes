@@ -23,7 +23,7 @@ vi.mock('../../src/daemon/p2p-orchestrator.js', async (importOriginal) => {
 import { handleWebCommand } from '../../src/daemon/command-handler.js';
 import { imcSubDir } from '../../src/util/imc-dir.js';
 import { listSessions, removeSession, upsertSession } from '../../src/store/session-store.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 
 const sent: unknown[] = [];
 const serverLink = {
@@ -95,7 +95,7 @@ describe('p2p.list_discussions', () => {
     await writeFile(join(discussionsDir, 'run-main.reducer.2.md'), '# reducer snapshot\n', 'utf8');
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS,
+      type: P2P_MSG.LIST_DISCUSSIONS,
       requestId: 'p2p-list-1',
       scope: { sessionName: 'deck_proj_brain' },
     }, serverLink as any);
@@ -103,7 +103,7 @@ describe('p2p.list_discussions', () => {
 
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({
-      type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS_RESPONSE,
+      type: P2P_MSG.LIST_DISCUSSIONS_RESPONSE,
       requestId: 'p2p-list-1',
       discussions: [
         expect.objectContaining({
@@ -129,7 +129,7 @@ describe('p2p.list_discussions', () => {
     await writeFile(join(discussionsDir, 'run-first.md'), '## User Request\nfirst\n', 'utf8');
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS,
+      type: P2P_MSG.LIST_DISCUSSIONS,
       requestId: 'p2p-cache-1',
       scope: { sessionName: 'deck_proj_brain' },
     }, serverLink as any);
@@ -141,7 +141,7 @@ describe('p2p.list_discussions', () => {
     // re-scanned. This is the behaviour that collapses a poll burst.
     await writeFile(join(discussionsDir, 'run-second.md'), '## User Request\nsecond\n', 'utf8');
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS,
+      type: P2P_MSG.LIST_DISCUSSIONS,
       requestId: 'p2p-cache-2',
       scope: { sessionName: 'deck_proj_brain' },
     }, serverLink as any);
@@ -154,7 +154,7 @@ describe('p2p.list_discussions', () => {
     await writeFile(join(imcSubDir(otherProjectDir, 'discussions'), 'run-secret.md'), '## User Request\nsecret request\n', 'utf8');
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS,
+      type: P2P_MSG.LIST_DISCUSSIONS,
       requestId: 'p2p-list-scope',
       scope: { sessionName: 'deck_proj_brain' },
     }, serverLink as any);
@@ -163,7 +163,7 @@ describe('p2p.list_discussions', () => {
     expect((sent[0] as { discussions: Array<{ id: string }> }).discussions.map((entry) => entry.id)).toEqual(['run-main']);
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.READ_DISCUSSION,
+      type: P2P_MSG.READ_DISCUSSION,
       requestId: 'p2p-read-scope',
       id: 'run-secret',
       scope: { sessionName: 'deck_proj_brain' },
@@ -171,7 +171,7 @@ describe('p2p.list_discussions', () => {
     await waitForSentCount(2);
 
     expect(sent[1]).toMatchObject({
-      type: P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE,
+      type: P2P_MSG.READ_DISCUSSION_RESPONSE,
       requestId: 'p2p-read-scope',
       id: 'run-secret',
       error: 'not_found',
@@ -184,7 +184,7 @@ describe('p2p.list_discussions', () => {
     await writeFile(join(imcSubDir(otherProjectDir, 'discussions'), 'run-secret.md'), '## User Request\nsecret request\n', 'utf8');
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS,
+      type: P2P_MSG.LIST_DISCUSSIONS,
       requestId: 'p2p-list-no-scope',
     }, serverLink as any);
     await waitForSentCount(1);
@@ -211,7 +211,7 @@ describe('p2p.list_discussions', () => {
     }
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.LIST_DISCUSSIONS,
+      type: P2P_MSG.LIST_DISCUSSIONS,
       requestId: 'p2p-list-limit',
       scope: { sessionName: 'deck_proj_brain' },
     }, serverLink as any);
@@ -227,14 +227,14 @@ describe('p2p.list_discussions', () => {
     await writeFile(join(imcSubDir(otherProjectDir, 'discussions'), 'run-elsewhere.md'), '## User Request\nelsewhere\n', 'utf8');
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.READ_DISCUSSION,
+      type: P2P_MSG.READ_DISCUSSION,
       requestId: 'p2p-read-no-scope',
       id: 'run-elsewhere',
     }, serverLink as any);
     await waitForSentCount(1);
 
     expect(sent[0]).toMatchObject({
-      type: P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE,
+      type: P2P_MSG.READ_DISCUSSION_RESPONSE,
       requestId: 'p2p-read-no-scope',
       id: 'run-elsewhere',
       content: expect.stringContaining('elsewhere'),
@@ -251,14 +251,14 @@ describe('p2p.list_discussions', () => {
     ]);
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.READ_DISCUSSION,
+      type: P2P_MSG.READ_DISCUSSION,
       requestId: 'p2p-read-active-no-scope',
       id: 'live-run',
     }, serverLink as any);
     await waitForSentCount(1);
 
     expect(sent[0]).toMatchObject({
-      type: P2P_WORKFLOW_MSG.READ_DISCUSSION_RESPONSE,
+      type: P2P_MSG.READ_DISCUSSION_RESPONSE,
       requestId: 'p2p-read-active-no-scope',
       id: 'live-run',
       content: expect.stringContaining('live'),
@@ -315,14 +315,14 @@ describe('p2p.status', () => {
 
   it('echoes requestId on status responses for bridge singlecast routing', async () => {
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.STATUS,
+      type: P2P_MSG.STATUS,
       requestId: 'p2p-status-1',
       scope: { sessionName: 'deck_proj_brain' },
     }, serverLink as any);
     await waitForSentCount(1);
 
     expect(sent[0]).toMatchObject({
-      type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+      type: P2P_MSG.STATUS_RESPONSE,
       requestId: 'p2p-status-1',
       runs: expect.any(Array),
     });
@@ -334,11 +334,11 @@ describe('p2p.status', () => {
       { id: 'run-a', status: 'queued', contextFilePath: join(imcSubDir(projectDir, 'discussions'), 'run-a.md'), initiatorSession: 'deck_proj_brain' },
     ]);
 
-    handleWebCommand({ type: P2P_WORKFLOW_MSG.STATUS, requestId: 'p2p-status-no-scope' }, serverLink as any);
+    handleWebCommand({ type: P2P_MSG.STATUS, requestId: 'p2p-status-no-scope' }, serverLink as any);
     await waitForSentCount(1);
 
     expect(sent[0]).toMatchObject({
-      type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+      type: P2P_MSG.STATUS_RESPONSE,
       requestId: 'p2p-status-no-scope',
       runs: [],
     });
@@ -361,7 +361,7 @@ describe('p2p.status', () => {
     ]);
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.STATUS,
+      type: P2P_MSG.STATUS,
       requestId: 'p2p-status-filter',
       scope: { sessionName: 'deck_proj_brain' },
     }, serverLink as any);
@@ -382,14 +382,14 @@ describe('p2p.status', () => {
     ]);
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.STATUS,
+      type: P2P_MSG.STATUS,
       requestId: 'p2p-status-before-drain',
       scope: { sessionName: 'deck_proj_brain' },
     }, serverLink as any);
     await waitForSentCount(1);
 
     expect(sent[0]).toMatchObject({
-      type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+      type: P2P_MSG.STATUS_RESPONSE,
       requestId: 'p2p-status-before-drain',
       runs: [{ id: 'run-draining' }],
     });
@@ -398,14 +398,14 @@ describe('p2p.status', () => {
     mockListP2pRuns.mockReturnValue([]);
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.STATUS,
+      type: P2P_MSG.STATUS,
       requestId: 'p2p-status-after-drain',
       scope: { sessionName: 'deck_proj_brain' },
     }, serverLink as any);
     await waitForSentCount(1);
 
     expect(sent[0]).toMatchObject({
-      type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+      type: P2P_MSG.STATUS_RESPONSE,
       requestId: 'p2p-status-after-drain',
       runs: [],
     });
@@ -421,7 +421,7 @@ describe('p2p.status', () => {
     mockGetP2pRun.mockImplementation((id: string) => (id === 'run-other' ? outOfScopeRun : undefined));
 
     handleWebCommand({
-      type: P2P_WORKFLOW_MSG.STATUS,
+      type: P2P_MSG.STATUS,
       requestId: 'p2p-status-runid-deny',
       runId: 'run-other',
       scope: { sessionName: 'deck_proj_brain' },
@@ -429,7 +429,7 @@ describe('p2p.status', () => {
     await waitForSentCount(1);
 
     expect(sent[0]).toMatchObject({
-      type: P2P_WORKFLOW_MSG.STATUS_RESPONSE,
+      type: P2P_MSG.STATUS_RESPONSE,
       requestId: 'p2p-status-runid-deny',
       runId: 'run-other',
       run: null,

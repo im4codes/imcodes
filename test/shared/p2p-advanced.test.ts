@@ -228,23 +228,19 @@ describe('resolveP2pRoundPlan', () => {
    *     one authoritative paragraph. Falls back to a generic prompt
    *     when no override / preset prompt is supplied.
    */
-  it('R3 v2 PR-τ — single_main MUST have synthesisStyle=none even when effectiveSummaryPrompt is set', () => {
+  it('R3 v2 PR-τ — single_main MUST have synthesisStyle=none and default implementation summaryPrompt', () => {
     const round: P2pAdvancedRound = {
       id: 'r1',
       title: 'Implementation',
       preset: 'implementation',
       executionMode: 'single_main',
       permissionScope: 'implementation',
-      effectiveSummaryPrompt: 'Write a detailed implementation summary…',
     };
     const plan = resolveP2pRoundPlan({ advancedRounds: [round], participants: [] });
     expect(plan.rounds).toHaveLength(1);
     const resolved = plan.rounds[0]!;
     expect(resolved.synthesisStyle).toBe('none');
-    // summaryPrompt may still be populated so the FINAL-RUN synthesis
-    // (not the per-round synthesis hop) can pick it up via PR-μ's
-    // 3-tier resolution chain when this is the last round of a chain.
-    expect(resolved.summaryPrompt).toBe('Write a detailed implementation summary…');
+    expect(resolved.summaryPrompt).toMatch(/Synthesize the implementation outputs/);
   });
 
   it('R3 v2 PR-τ — single_main WITHOUT effectiveSummaryPrompt also keeps synthesisStyle=none', () => {
@@ -266,10 +262,8 @@ describe('resolveP2pRoundPlan', () => {
       preset: 'custom',
       executionMode: 'multi_dispatch',
       permissionScope: 'analysis_only',
-      // No effectiveSummaryPrompt + 'custom' preset has no entry in
-      // SUMMARY_PROMPTS — exactly the case that previously fell through
-      // to `synthesisStyle: 'none'` and silently skipped the summary
-      // hop. PR-τ falls back to a generic prompt instead.
+      // No override + 'custom' preset has no entry in
+      // SUMMARY_PROMPTS — falls back to a generic prompt.
     };
     const plan = resolveP2pRoundPlan({ advancedRounds: [round], participants: [] });
     expect(plan.rounds[0]!.synthesisStyle).toBe('initiator_summary');
@@ -277,17 +271,16 @@ describe('resolveP2pRoundPlan', () => {
     expect(plan.rounds[0]!.summaryPrompt).toMatch(/Synthesize/);
   });
 
-  it('R3 v2 PR-τ — multi_dispatch round inherits the override summary prompt verbatim', () => {
+  it('R3 v2 PR-τ — multi_dispatch discussion round uses default synthesis prompt and initiator_summary', () => {
     const round: P2pAdvancedRound = {
       id: 'r1',
       title: 'Discuss',
       preset: 'discussion',
       executionMode: 'multi_dispatch',
       permissionScope: 'analysis_only',
-      effectiveSummaryPrompt: 'Custom rich summary prompt for this round.',
     };
     const plan = resolveP2pRoundPlan({ advancedRounds: [round], participants: [] });
-    expect(plan.rounds[0]!.summaryPrompt).toBe('Custom rich summary prompt for this round.');
+    expect(plan.rounds[0]!.summaryPrompt).toMatch(/Synthesize the key points/);
     expect(plan.rounds[0]!.synthesisStyle).toBe('initiator_summary');
   });
 });

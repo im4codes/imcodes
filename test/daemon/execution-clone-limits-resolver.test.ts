@@ -21,17 +21,10 @@ const mocks = vi.hoisted(() => ({
   getP2pRun: vi.fn<(id: string) => { dedicatedExecutionRouting?: { limits?: unknown } } | undefined>(
     () => undefined,
   ),
-  getOpenSpecAutoDeliverRun: vi.fn<(id: string) => { dedicatedExecutionRouting?: { limits?: unknown } } | undefined>(
-    () => undefined,
-  ),
 }));
 
 vi.mock('../../src/daemon/p2p-orchestrator.js', () => ({
   getP2pRun: mocks.getP2pRun,
-}));
-
-vi.mock('../../src/daemon/openspec-auto-deliver-orchestrator.js', () => ({
-  getOpenSpecAutoDeliverRun: mocks.getOpenSpecAutoDeliverRun,
 }));
 
 import { resolveExecutionCloneLimitsForParentRun } from '../../src/daemon/execution-clone-limits-resolver.js';
@@ -59,7 +52,6 @@ function runWithLimits(limits: DedicatedExecutionRoutingGlobalPreference) {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.getP2pRun.mockReturnValue(undefined);
-  mocks.getOpenSpecAutoDeliverRun.mockReturnValue(undefined);
 });
 
 describe('resolveExecutionCloneLimitsForParentRun', () => {
@@ -172,34 +164,7 @@ describe('resolveExecutionCloneLimitsForParentRun', () => {
     expect(result.cloneRetentionMs).toBe(DEFAULT_CLONE_RETENTION_MS);
   });
 
-  it('falls back to the OpenSpec auto-deliver run when no P2P run matches', () => {
-    mocks.getP2pRun.mockReturnValue(undefined);
-    mocks.getOpenSpecAutoDeliverRun.mockReturnValue(
-      runWithLimits(tightLimits({ maxParallelClones: 1 })),
-    );
-
-    const result = resolveExecutionCloneLimitsForParentRun('run-auto');
-
-    expect(result.maxParallelClones).toBe(1);
-    expect(mocks.getP2pRun).toHaveBeenCalledWith('run-auto');
-    expect(mocks.getOpenSpecAutoDeliverRun).toHaveBeenCalledWith('run-auto');
-  });
-
-  it('prefers the P2P run over the auto-deliver run when both match', () => {
-    mocks.getP2pRun.mockReturnValue(runWithLimits(tightLimits({ maxParallelClones: 1 })));
-    mocks.getOpenSpecAutoDeliverRun.mockReturnValue(
-      runWithLimits(tightLimits({ maxParallelClones: 5 })),
-    );
-
-    const result = resolveExecutionCloneLimitsForParentRun('run-both');
-
-    // P2P (cap 1) wins; auto-deliver (cap 5) is not consulted for the value.
-    expect(result.maxParallelClones).toBe(1);
-  });
-
-  it('returns the base default when a matching run carries no limits (v1 auto-deliver no-op shape)', () => {
-    // The auto-deliver run shape does not declare `limits` in v1; a run object
-    // with no limits must resolve to the base, not throw.
+  it('returns the base default when a matching run carries no limits', () => {
     mocks.getP2pRun.mockReturnValue({ dedicatedExecutionRouting: { enabled: true } } as never);
 
     const result = resolveExecutionCloneLimitsForParentRun('run-nolimits');

@@ -41,7 +41,7 @@ import {
 } from '../src/routes/collabora-proxy.js';
 import { CLOUD_DOC_ERROR_CODES, CLOUD_DOCS_MAX_UPLOAD_BYTES } from '../../shared/cloud-docs.js';
 import { FS_CONDITIONAL_WRITE_CAPABILITY_V1, resolveOfficeEngine } from '../../shared/office-engine.js';
-import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { resolveRequestServerOrigin } from '../src/security/server-url.js';
 import { createProjectFileHandleFromValidatedPath, handleFileDownloadStream } from '../../src/daemon/file-transfer-handler.js';
 
@@ -2177,7 +2177,7 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
     modern.ws.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-1', token: 'srv-secret' }));
     await flushBridge();
     modern.ws.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: 'srv-1',
       capabilities: ['timeline.v1', FS_CONDITIONAL_WRITE_CAPABILITY_V1],
       helloEpoch: 1,
@@ -2209,7 +2209,7 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
     legacy.ws.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-1', token: 'srv-secret' }));
     await flushBridge();
     legacy.ws.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: 'srv-1',
       capabilities: ['timeline.v1'],
       helloEpoch: 1,
@@ -2388,7 +2388,7 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
     d1.ws.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-1', token: 'srv-secret' }));
     await flushBridge();
     d1.ws.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: 'srv-1',
       capabilities: ['timeline.v1', FS_CONDITIONAL_WRITE_CAPABILITY_V1],
       helloEpoch: 1,
@@ -2405,7 +2405,7 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
       d2.ws.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-1', token: 'srv-secret' }));
       await flushBridge();
       d2.ws.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: 'srv-1',
         capabilities: ['timeline.v1'],
         helloEpoch: 1,
@@ -2436,7 +2436,7 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
     d3.ws.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-1', token: 'srv-secret' }));
     await flushBridge();
     d3.ws.emit('message', JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      type: P2P_MSG.DAEMON_HELLO,
       daemonId: 'srv-1',
       capabilities: ['timeline.v1', FS_CONDITIONAL_WRITE_CAPABILITY_V1],
       helloEpoch: 1,
@@ -2451,7 +2451,7 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
       d4.ws.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-1', token: 'srv-secret' }));
       await flushBridge();
       d4.ws.emit('message', JSON.stringify({
-        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        type: P2P_MSG.DAEMON_HELLO,
         daemonId: 'srv-1',
         capabilities: ['timeline.v1', FS_CONDITIONAL_WRITE_CAPABILITY_V1],
         helloEpoch: 1,
