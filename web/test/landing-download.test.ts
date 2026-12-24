@@ -100,12 +100,52 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(heroText).toContain('AIDesk');
     expect(heroText).toContain('AIDesk.to');
     expect(heroText).toContain('4K');
+    expect(heroText).not.toMatch(/BSL/i);
+    const metaDesc = doc.querySelector('meta[name="description"]')?.getAttribute('content') ?? '';
+    expect(metaDesc).not.toMatch(/BSL/i);
     const heroCouplet = doc.querySelector('.hero-couplet')?.textContent ?? '';
     expect(heroCouplet.toLowerCase()).not.toContain('aikvm');
 
     const heroPreview = doc.querySelector('.hero-showcase');
     expect(heroPreview?.getAttribute('onclick')).toContain('openLightbox(1)');
     expect(heroPreview?.querySelector('img')?.getAttribute('src')).toBe('imcodes0.png');
+
+    // #live-demos presents 3 auto-rotating large-font 1080p MP4 demos backed by files in landing/media/
+    const demoTabs = Array.from(doc.querySelectorAll('#live-demos .demo-tab'));
+    expect(demoTabs.length).toBe(3);
+    const expectedDemoMp4s = [
+      'media/01-global-task-mode-auto-loop.mp4',
+      'media/02-multi-server-7d-quota-balance.mp4',
+      'media/03-phone-first-4k-rd-ocu.mp4',
+    ];
+    for (const rel of expectedDemoMp4s) {
+      expect(existsSync(resolve(LANDING_DIR, rel)), `missing demo video ${rel}`).toBe(true);
+    }
+    const demoVideo = doc.getElementById('demo-main-video') as HTMLVideoElement;
+    expect(demoVideo.getAttribute('src')).toBe(expectedDemoMp4s[0]);
+    demoVideo.load = () => {};
+    demoVideo.play = async () => {};
+    const landingWin = dom.window as unknown as {
+      selectDemo: (idx: number) => void;
+      __IMCODES_LANDING__: {
+        setLang: (lang: string) => void;
+        I18N: Record<string, Record<string, string>>;
+      };
+    };
+    landingWin.selectDemo(1);
+    expect(demoVideo.getAttribute('src')).toBe(expectedDemoMp4s[1]);
+    expect(doc.getElementById('demo-main-desc')?.getAttribute('data-i18n')).toBe('demo2_desc');
+    landingWin.__IMCODES_LANDING__.setLang('zh-CN');
+    expect(doc.getElementById('demo-main-desc')?.textContent).toBe(
+      landingWin.__IMCODES_LANDING__.I18N['zh-CN'].demo2_desc,
+    );
+    landingWin.selectDemo(2);
+    expect(demoVideo.getAttribute('src')).toBe(expectedDemoMp4s[2]);
+    expect(doc.getElementById('demo-main-desc')?.textContent).toBe(
+      landingWin.__IMCODES_LANDING__.I18N['zh-CN'].demo3_desc,
+    );
+    landingWin.__IMCODES_LANDING__.setLang('en');
+    landingWin.selectDemo(0);
 
     // #pillars presents 7 crisp Pain Points → Solutions cards
     const pillars = Array.from(doc.querySelectorAll('#pillars .pillar-card'));
@@ -116,7 +156,7 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     }
     expect(pillars[0].textContent).toContain('Aggregated Workbench');
     expect(pillars[0].textContent).toContain('Split View');
-    expect(pillars[0].textContent).toContain("what's running, blocked, or done");
+    expect(pillars[0].textContent).toContain("what's running, blocked by P0 audit, awaiting approval, or done");
     expect(pillars[1].textContent).toContain('windows, projects, servers, and model providers');
     expect(pillars[1].textContent).toContain('Cross-machine chat history');
     expect(pillars[2].textContent).toContain('7-day quota');
@@ -131,8 +171,8 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(pillars[4].textContent).toContain('Open Computer Use');
     expect(pillars[4].textContent).toContain('UI-tree');
     expect(pillars[4].textContent).toContain('multi-step batch');
-    expect(pillars[4].textContent).toContain('phone is the core daily command center');
-    expect(pillars[4].textContent).toContain('leave your computer behind');
+    expect(pillars[4].textContent).toContain('Phone-first command center');
+    expect(pillars[4].textContent).toContain('leave your laptop behind');
     const natNote = pillars[4].querySelector('.nat-note[data-i18n="p1_nat_note"]');
     expect(natNote).toBeTruthy();
     expect(natNote?.textContent).toContain('NAT1–NAT3');
@@ -147,9 +187,22 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(pillars[6].textContent).toContain('viewer');
     expect(pillars[6].textContent).toContain('participant');
 
+    // #compare presents 6-row Before vs IM.codes table
+    const compareRows = Array.from(doc.querySelectorAll('#compare .compare-table tbody tr'));
+    expect(compareRows.length).toBe(6);
+
+    // #about keeps updated Antigravity + Codex narrative
+    const aboutText = doc.querySelector('[data-i18n="about_text"]')?.textContent ?? '';
+    expect(aboutText).toContain('Claude Code');
+    expect(aboutText).toContain('Antigravity');
+    expect(aboutText).toContain('Codex');
+    expect(aboutText).toContain('Bye, Claude');
+
     // Optional #aikvm hardware add-on sits cleanly below #screenshots, #download, and #selfhost
     const bodyHtml = doc.body.innerHTML;
-    expect(bodyHtml.indexOf('id="pillars"')).toBeLessThan(bodyHtml.indexOf('id="screenshots"'));
+    expect(bodyHtml.indexOf('id="live-demos"')).toBeLessThan(bodyHtml.indexOf('id="pillars"'));
+    expect(bodyHtml.indexOf('id="pillars"')).toBeLessThan(bodyHtml.indexOf('id="compare"'));
+    expect(bodyHtml.indexOf('id="compare"')).toBeLessThan(bodyHtml.indexOf('id="screenshots"'));
     expect(bodyHtml.indexOf('id="screenshots"')).toBeLessThan(bodyHtml.indexOf('id="download"'));
     expect(bodyHtml.indexOf('id="download"')).toBeLessThan(bodyHtml.indexOf('id="selfhost"'));
     expect(bodyHtml.indexOf('id="selfhost"')).toBeLessThan(bodyHtml.indexOf('id="aikvm"'));
@@ -217,10 +270,21 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     }
     expect(doc.querySelector('#download a[href="https://github.com/im4codes/imcodes/releases"]')).toBeTruthy();
 
-    // All 23 screenshots present in #screenshots with matching openLightbox(0..22) & existing files on disk
+    // All 23 screenshots present in #screenshots: 7 interactive desktop showcase thumbs (0..6) + 16 .shot-card items (7..22)
+    const desktopThumbs = Array.from(doc.querySelectorAll('#screenshots .desktop-shot-thumb'));
+    expect(desktopThumbs.length).toBe(7);
     const shotCards = Array.from(doc.querySelectorAll('#screenshots .shot-card'));
-    expect(shotCards.length).toBe(23);
+    expect(shotCards.length).toBe(16);
     const seenIndices = new Set<number>();
+    for (const thumb of desktopThumbs) {
+      const img = thumb.querySelector('img');
+      const src = img?.getAttribute('src') ?? '';
+      expect(existsSync(resolve(LANDING_DIR, src)), `missing desktop screenshot ${src}`).toBe(true);
+      const onclick = thumb.getAttribute('onclick') ?? '';
+      const m = onclick.match(/selectDesktopShot\((\d+)\)/);
+      expect(m).toBeTruthy();
+      seenIndices.add(Number(m![1]));
+    }
     for (const card of shotCards) {
       const img = card.querySelector('img');
       const src = img?.getAttribute('src') ?? '';
@@ -234,10 +298,12 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     for (let i = 0; i < 23; i++) {
       expect(seenIndices.has(i)).toBe(true);
     }
-    const desktopImgs = Array.from(doc.querySelectorAll('#screenshots .shots-grid.desktop img')).map((el) =>
-      el.getAttribute('src'),
-    );
+    const desktopImgs = desktopThumbs.map((el) => el.querySelector('img')?.getAttribute('src'));
     expect(desktopImgs.slice(0, 3)).toEqual(['imcodes-sidebar.png', 'imcodes0.png', 'imcodes1.png']);
+    const stageLink = doc.getElementById('desktop-shot-stage');
+    expect(stageLink?.getAttribute('onclick')).toContain('openLightbox(window.__desktopShotIdx || 0)');
+    (dom.window as unknown as { selectDesktopShot: (i: number) => void }).selectDesktopShot(2);
+    expect(doc.getElementById('desktop-shot-main-img')?.getAttribute('src')).toBe('imcodes1.png');
 
     // BSL 1.1 & CLI install / npm fallback remain documented
     expect(doc.querySelector('#license-info')?.textContent).toContain('Business Source License 1.1 / BSL 1.1');
@@ -272,15 +338,21 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     );
     const uniqueDomKeys = Array.from(new Set(domKeys));
 
+    const dynamicDemoKeys = new Set(['demo2_desc', 'demo3_desc']);
     for (const lang of api.SUPPORTED.filter((l) => l !== 'en')) {
       const dict = api.I18N[lang];
       expect(dict, `missing I18N dictionary for ${lang}`).toBeTruthy();
       expect(dict.page_title).toBeTruthy();
+      expect(dict.demo1_desc).toBeTruthy();
+      expect(dict.demo2_desc).toBeTruthy();
+      expect(dict.demo3_desc).toBeTruthy();
+      expect(dict.badge_lockin).not.toMatch(/BSL/i);
+      expect(dict.hero_intro).not.toMatch(/BSL/i);
       for (const key of uniqueDomKeys) {
         expect(dict[key], `missing I18N["${lang}"]["${key}"]`).toBeTruthy();
       }
       for (const key of Object.keys(dict)) {
-        if (key !== 'page_title') {
+        if (key !== 'page_title' && !dynamicDemoKeys.has(key)) {
           expect(uniqueDomKeys, `dead key I18N["${lang}"]["${key}"]`).toContain(key);
         }
       }
@@ -308,7 +380,7 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       ru: 'застопорилось',
     };
     const foldableByLang: Record<string, string> = {
-      en: 'Foldable',
+      en: 'Foldables',
       'zh-CN': '折叠屏',
       'zh-TW': '摺疊機',
       ja: '折りたたみ',
@@ -317,7 +389,7 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       ru: 'складными экранами',
     };
     const realtimeByLang: Record<string, string> = {
-      en: 'real time',
+      en: 'synced',
       'zh-CN': '实时同步',
       'zh-TW': '即時同步',
       ja: 'リアルタイム同期',
@@ -326,17 +398,20 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       ru: 'в реальном времени',
     };
     for (const lang of api.SUPPORTED) {
-      const p1 = lang === 'en' ? enP1 : api.I18N[lang].p1_1;
+      const p1 = lang === 'en'
+        ? `${enP1} ${dom.window.document.querySelector('[data-i18n="p1_2"]')?.textContent ?? ''}`
+        : `${api.I18N[lang].p1_1} ${api.I18N[lang].p1_2}`;
       const p5 = lang === 'en' ? enP5 : api.I18N[lang].p5_1;
-      expect(p1, `${lang} p1_1 should express blocked/stuck`).toContain(blockedByLang[lang]);
-      expect(p1, `${lang} p1_1 should not weaken blocked to waiting`).not.toMatch(/待機中|대기\//);
+      expect(p1, `${lang} p1 should express blocked/stuck`).toContain(blockedByLang[lang]);
+      expect(p1, `${lang} p1 should not weaken blocked to waiting`).not.toMatch(/待機中|대기\//);
       expect(p5, `${lang} p5_1 should mention foldables`).toContain(foldableByLang[lang]);
       expect(p5, `${lang} p5_1 should mention real-time sync`).toContain(realtimeByLang[lang]);
       expect(p5, `${lang} p5_1 should mention Apple Watch`).toContain('Apple Watch');
     }
-    expect(api.I18N['zh-CN'].p1_1).toContain('谁在跑、谁卡住、谁干完一眼看清');
-    expect(api.I18N['zh-CN'].p5_1).toContain('手机就是日常工作的核心');
+    expect(api.I18N['zh-CN'].p1_2).toContain('谁在跑、谁卡住、谁干完一眼看清');
+    expect(api.I18N['zh-CN'].p5_1).toContain('手机就是随身总控台');
     expect(api.I18N['zh-CN'].p5_1).toContain('脱离电脑');
+    expect(api.I18N['zh-CN'].about_text).toContain('再见了 Claude，永远不见');
 
     dom.window.close();
   });

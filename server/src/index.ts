@@ -362,6 +362,9 @@ const STATIC_MIME_TYPES: Record<string, string> = {
   css: 'text/css',
   png: 'image/png',
   jpg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  mp4: 'video/mp4',
   svg: 'image/svg+xml',
   woff2: 'font/woff2',
   ico: 'image/x-icon',
@@ -661,6 +664,51 @@ export class StaticAssetCache {
   }
 }
 
+type ParsedByteRange =
+  | { kind: 'none' }
+  | { kind: 'unsatisfiable' }
+  | { kind: 'range'; start: number; end: number };
+
+/**
+ * Parse a single HTTP byte-range header (RFC 9110 §14.1.2).
+ * - Unknown units or multi-range (comma-separated) return `kind: 'none'` so the
+ *   caller declines partial content and responds with full `200 OK`.
+ * - Malformed `bytes=...` syntax, zero-length files, `bytes=-0`, `start >= size`,
+ *   or `start > end` return `kind: 'unsatisfiable'` (`416`).
+ */
+export function parseSingleByteRange(rangeHeader: string | undefined, totalSize: number): ParsedByteRange {
+  if (!rangeHeader) return { kind: 'none' };
+  const trimmed = rangeHeader.trim();
+  if (!/^bytes=/i.test(trimmed)) return { kind: 'none' };
+  const spec = trimmed.slice(6).trim();
+  if (spec.includes(',')) return { kind: 'none' };
+  const match = spec.match(/^(\d*)-(\d*)$/);
+  if (!match) return { kind: 'unsatisfiable' };
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return { kind: 'unsatisfiable' };
+  if (totalSize <= 0) return { kind: 'unsatisfiable' };
+
+  if (!rawStart) {
+    const suffix = Number(rawEnd);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: 'unsatisfiable' };
+    const start = Math.max(0, totalSize - suffix);
+    return { kind: 'range', start, end: totalSize - 1 };
+  }
+
+  const start = Number(rawStart);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
+    return { kind: 'unsatisfiable' };
+  }
+  if (!rawEnd) {
+    return { kind: 'range', start, end: totalSize - 1 };
+  }
+  const parsedEnd = Number(rawEnd);
+  if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) {
+    return { kind: 'unsatisfiable' };
+  }
+  return { kind: 'range', start, end: Math.min(parsedEnd, totalSize - 1) };
+}
+
 async function serveStaticFromCache(
   c: Context<{ Bindings: Env }>,
   cache: StaticAssetCache,
@@ -682,10 +730,13 @@ async function serveStaticFromCache(
   const headers: Record<string, string> = {
     'Content-Type': contentType,
     'Cache-Control': cacheControl,
+    'Accept-Ranges': 'bytes',
   };
   if (options.extraHeaders) {
     Object.assign(headers, options.extraHeaders);
   }
+
+  const rangeHeader = c.req.header('range');
 
   if (lookup.kind === 'stream') {
     headers['ETag'] = lookup.etag;
@@ -693,13 +744,32 @@ async function serveStaticFromCache(
     if (isIfNoneMatchHit(c.req.header('if-none-match'), lookup.etag)) {
       return new Response(null, { status: 304, headers });
     }
+    const totalSize = Number(lookup.size);
+    const range = parseSingleByteRange(rangeHeader, totalSize);
+    if (range.kind === 'unsatisfiable') {
+      headers['Content-Range'] = `bytes */${totalSize}`;
+      return new Response(null, { status: 416, headers });
+    }
+    if (range.kind === 'range') {
+      headers['Content-Range'] = `bytes ${range.start}-${range.end}/${totalSize}`;
+      headers['Content-Length'] = String(range.end - range.start + 1);
+      const stream = Readable.toWeb(
+        createReadStream(filePath, { start: range.start, end: range.end }),
+      ) as unknown as ReadableStream<Uint8Array>;
+      return new Response(stream, { status: 206, headers });
+    }
     headers['Content-Length'] = lookup.size.toString();
     const stream = Readable.toWeb(createReadStream(filePath)) as unknown as ReadableStream<Uint8Array>;
     return new Response(stream, { status: 200, headers });
   }
 
   const { entry } = lookup;
-  const useGzip = entry.gzip !== null && acceptsGzip(c.req.header('accept-encoding'));
+  const totalSize = entry.body.byteLength;
+  const range = parseSingleByteRange(rangeHeader, totalSize);
+  const useGzip =
+    range.kind === 'none'
+    && entry.gzip !== null
+    && acceptsGzip(c.req.header('accept-encoding'));
   const etag = useGzip ? entry.gzipEtag : entry.etag;
   headers['ETag'] = etag;
   if (entry.gzip !== null) {
@@ -708,6 +778,17 @@ async function serveStaticFromCache(
 
   if (isIfNoneMatchHit(c.req.header('if-none-match'), entry.etag, entry.gzipEtag)) {
     return new Response(null, { status: 304, headers });
+  }
+
+  if (range.kind === 'unsatisfiable') {
+    headers['Content-Range'] = `bytes */${totalSize}`;
+    return new Response(null, { status: 416, headers });
+  }
+  if (range.kind === 'range') {
+    const slice = entry.body.subarray(range.start, range.end + 1);
+    headers['Content-Range'] = `bytes ${range.start}-${range.end}/${totalSize}`;
+    headers['Content-Length'] = String(slice.byteLength);
+    return new Response(toBodyBytes(slice), { status: 206, headers });
   }
 
   if (useGzip && entry.gzip) {
