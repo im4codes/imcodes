@@ -5508,8 +5508,18 @@ export async function startListening(
         : null;
     if (fatalPrimeBeforeRoute) {
       if (isVoicePermissionErrorText(fatalPrimeBeforeRoute) && canUsePcAppRemotePermissionBridge()) {
-        const outcome = await resolvePcAppPermissionOutcome(() => !shouldAbortEagerBeforeRoute());
-        if (outcome === 'aborted' || shouldAbortEagerBeforeRoute()) {
+        const isPrimePermRecoveryValid = (): boolean => (
+          !eager.aborted
+          && !eager.releasedToSend
+          && !shouldAbortEagerBeforeRoute()
+          && !isStartIntentSuperseded(startIntent, startFreshEpoch, sessionCtx.scope)
+          && isVoiceHotwordsScopeValid(sessionCtx.scope)
+        );
+        if (!isPrimePermRecoveryValid()) {
+          return finalizeAbortedEagerBeforeRoute();
+        }
+        const outcome = await resolvePcAppPermissionOutcome(isPrimePermRecoveryValid);
+        if (outcome === 'aborted' || !isPrimePermRecoveryValid()) {
           return finalizeAbortedEagerBeforeRoute();
         }
         if (outcome === 'fallback_local') {
@@ -5642,6 +5652,7 @@ export async function startListening(
         pcAppPermHandled = true;
         const isStillValid = () => (
           !eager.aborted
+          && !eager.releasedToSend
           && !owner.normalStopRequested
           && !owner.retired
           && isOwnerCurrent(owner)
@@ -5655,6 +5666,21 @@ export async function startListening(
           if (dyingRemote) {
             _activeRemoteSession = null;
             void dyingRemote.stop(true);
+          }
+          if (!isStillValid()) {
+            if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+            owner.resolvePreReadyWait?.();
+            if (_activeRemoteSession?.generation === generation) {
+              _activeRemoteSession = null;
+              _generation++;
+            }
+            setOwnerListening(owner, false);
+            if (!owner.retired && isOwnerCurrent(owner)) {
+              retireOwner(owner, true, false);
+            }
+            eager.resolveHandoff();
+            eager.resolveDone();
+            return false;
           }
           const outcome = await resolvePcAppPermissionOutcome(isStillValid);
           if (outcome === 'aborted' || !isStillValid()) {
@@ -6015,10 +6041,23 @@ export async function startListening(
       }
       if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
       owner.resolvePreReadyWait?.();
-      if (isVoicePermissionErrorText(res.reason) && canUsePcAppRemotePermissionBridge()) {
-        return handlePcAppRemotePermissionError(res.reason || 'permission_denied', false);
-      }
       const hadNotifiedListening = Boolean(eager.listeningNotified || owner.notifiedListening);
+      if (isVoicePermissionErrorText(res.reason)) {
+        if (canUsePcAppRemotePermissionBridge()) {
+          return handlePcAppRemotePermissionError(res.reason || 'permission_denied', false);
+        }
+        const msg = res.reason || 'permission_denied';
+        _lastError = msg;
+        (onError ?? _onError)?.(msg);
+        if (hadNotifiedListening) {
+          setOwnerListening(owner, false);
+        }
+        _listening = false;
+        retireOwner(owner, true, false);
+        eager.resolveHandoff();
+        eager.resolveDone();
+        return false;
+      }
       const localAvail = isLocalAvailable();
       const isHardwareCaptureFatal = /^native_raw_pcm_capture_failed:/i.test(res.reason ?? '');
       if (!isHardwareCaptureFatal) {
