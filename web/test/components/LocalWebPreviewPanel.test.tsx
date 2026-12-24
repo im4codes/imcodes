@@ -104,7 +104,7 @@ describe('LocalWebPreviewPanel', () => {
     expect(openSpy).toHaveBeenCalledWith('http://127.0.0.1:45678/docs', '_blank', 'noopener,noreferrer');
   });
 
-  it('re-opens fresh tunnel and updates loopback iframe path when refresh is clicked after path edit', async () => {
+  it('reuses the active tunnel and updates loopback iframe path when refresh is clicked after path edit', async () => {
     render(<LocalWebPreviewPanel serverId="server1" port="3000" path="/" />);
 
     await act(async () => {
@@ -122,7 +122,11 @@ describe('LocalWebPreviewPanel', () => {
 
     const iframe = (await screen.findByTitle('Local Web Preview')) as HTMLIFrameElement;
     expect(iframe.src).toBe('http://127.0.0.1:45678/storybook');
-    expect(openLocalTcpTunnel).toHaveBeenCalledTimes(2);
-    expect(closeLocalTcpTunnel).toHaveBeenCalledTimes(1);
+    expect(openLocalTcpTunnel).toHaveBeenCalledTimes(1);
+    expect(closeLocalTcpTunnel).toHaveBeenCalledTimes(0);
+    expect(openLocalTcpTunnel).toHaveBeenCalledWith(expect.objectContaining({
+      wsUrl: 'wss://app.im.codes/api/server/server1/tcp-tunnel?ticket=tok-1',
+      preferredPorts: expect.arrayContaining([3000]),
+    }));
   });
 });

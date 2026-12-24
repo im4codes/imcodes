@@ -120,6 +120,76 @@ public class LocalTcpTunnelTest {
     }
 
     @Test
+    public void sanitizeAndBindPreferredPortsFallBackCleanlyToNextCandidateAndEphemeral() throws Exception {
+        assertArrayEquals(new int[0], LocalTcpTunnelSession.sanitizePreferredPorts(null));
+        assertArrayEquals(
+                new int[] { 18101, 3000, 4000, 5000, 6000, 7000, 8000, 9000 },
+                LocalTcpTunnelSession.sanitizePreferredPorts(new int[] {
+                        0, -1, 80, 1023, 65536, 18101, 3000, 18101, 4000, 5000, 6000, 7000, 8000, 9000, 10000
+                })
+        );
+
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .build();
+        int free1 = pickFreeLoopbackPort();
+        int free2 = pickFreeLoopbackPort();
+        while (free2 == free1) {
+            free2 = pickFreeLoopbackPort();
+        }
+
+        try (EmbeddedWsTunnelServer ws1 = new EmbeddedWsTunnelServer();
+             EmbeddedWsTunnelServer ws2 = new EmbeddedWsTunnelServer();
+             EmbeddedWsTunnelServer ws3 = new EmbeddedWsTunnelServer()) {
+            ws1.start();
+            ws2.start();
+            ws3.start();
+            LocalTcpTunnelSession s1 = new LocalTcpTunnelSession(
+                    "tun-pref-1",
+                    ws1.getWsUrl(),
+                    client,
+                    (id, reason) -> {},
+                    new int[] { 0, 80, free1, free2 }
+            );
+            LocalTcpTunnelSession s2 = new LocalTcpTunnelSession(
+                    "tun-pref-2",
+                    ws2.getWsUrl(),
+                    client,
+                    (id, reason) -> {},
+                    new int[] { free1, free2 }
+            );
+            LocalTcpTunnelSession s3 = new LocalTcpTunnelSession(
+                    "tun-pref-3",
+                    ws3.getWsUrl(),
+                    client,
+                    (id, reason) -> {},
+                    new int[] { free1, free2 }
+            );
+            try {
+                int p1 = s1.open(5000);
+                assertEquals(free1, p1);
+                int p2 = s2.open(5000);
+                assertEquals(free2, p2);
+                int p3 = s3.open(5000);
+                assertTrue(p3 > 0);
+                assertTrue(p3 != free1 && p3 != free2);
+            } finally {
+                s1.close("test_done", false);
+                s2.close("test_done", false);
+                s3.close("test_done", false);
+            }
+        }
+    }
+
+    private static int pickFreeLoopbackPort() throws IOException {
+        try (ServerSocket ss = new ServerSocket()) {
+            ss.bind(new InetSocketAddress(InetAddress.getByAddress("127.0.0.1", new byte[] { 127, 0, 0, 1 }), 0), 1);
+            return ss.getLocalPort();
+        }
+    }
+
+    @Test
     public void loopbackTunnelMultiplexesStreamsHandlesLargePayloadsPingPongAndCleanClose() throws Exception {
         OkHttpClient client = new OkHttpClient.Builder()
                 .connectTimeout(5, TimeUnit.SECONDS)

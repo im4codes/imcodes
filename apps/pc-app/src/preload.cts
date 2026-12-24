@@ -218,7 +218,7 @@ if (isHttpContext) {
   });
 
   const localTunnelBridge = Object.freeze({
-    open: (options: { wsUrl: string }) =>
+    open: (options: { wsUrl: string; preferredPorts?: number[] }) =>
       ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.open, options ?? {}),
     close: (options: { tunnelId: string }) =>
       ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.close, options ?? {}),

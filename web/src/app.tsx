@@ -6829,8 +6829,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const openLocalWebPreviewFromChat = useCallback<ChatLocalWebPreviewOpenHandler>(({ port, path }) => {
     setLocalWebPreviewPort(String(port));
     setLocalWebPreviewPath(path);
-    // LocalWebPreviewPanel auto-opens only once per mount. Remount it for each
-    // chat-link launch so a second link immediately replaces the active relay.
+    // Bump launchToken so LocalWebPreviewPanel reuses the live tunnel on the
+    // same (serverId, port) in place (or opens a fresh one if closed/port changed)
+    // without unmounting and tearing down a healthy relay.
     setLocalWebPreviewLaunchToken((token) => token + 1);
     setShowDesktopLocalWebPreview(true);
     if (!selectedServerId) return;
@@ -25218,10 +25219,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.localWebPreview(selectedServerId))}
               >
                 <LocalWebPreviewPanel
-                  key={`${selectedServerId}:${localWebPreviewLaunchToken}`}
+                  key={selectedServerId}
                   serverId={selectedServerId}
                   port={localWebPreviewPort}
                   path={localWebPreviewPath}
+                  launchToken={localWebPreviewLaunchToken}
                   onDraftChange={({ port, path }) => {
                     setLocalWebPreviewPort(port);
                     setLocalWebPreviewPath(path);

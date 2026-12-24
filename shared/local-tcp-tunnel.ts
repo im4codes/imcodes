@@ -41,6 +41,11 @@ export const TCP_TUNNEL_CLIENT_HEADER_BYTES = 5;
 export const TCP_TUNNEL_DAEMON_HEADER_BYTES = 6;
 export const LOCAL_PREVIEW_HISTORY_MAX = 10;
 
+export const TCP_TUNNEL_STICKY_MIN_PORT = 1024;
+export const TCP_TUNNEL_STICKY_HASH_RANGE_START = 43000;
+export const TCP_TUNNEL_STICKY_HASH_RANGE_SIZE = 16000;
+export const TCP_TUNNEL_MAX_PREFERRED_PORTS = 8;
+
 export const TCP_TUNNEL_LIMITS = {
   MIN_PORT: 1,
   MAX_PORT: 65535,
@@ -92,6 +97,64 @@ export function isValidTcpTunnelPort(port: unknown): port is number {
     && port >= TCP_TUNNEL_LIMITS.MIN_PORT
     && port <= TCP_TUNNEL_LIMITS.MAX_PORT
   );
+}
+
+export function isStickyTcpTunnelPort(port: unknown): port is number {
+  return (
+    typeof port === 'number'
+    && Number.isInteger(port)
+    && port >= TCP_TUNNEL_STICKY_MIN_PORT
+    && port <= TCP_TUNNEL_LIMITS.MAX_PORT
+  );
+}
+
+/**
+ * Filter candidate local loopback ports to unique integers in 1024..65535,
+ * preserving caller order and capping at TCP_TUNNEL_MAX_PREFERRED_PORTS.
+ */
+export function sanitizePreferredLocalTunnelPorts(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const item of raw) {
+    if (!isStickyTcpTunnelPort(item) || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+    if (out.length >= TCP_TUNNEL_MAX_PREFERRED_PORTS) break;
+  }
+  return out;
+}
+
+function fnv1a32(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Derive ordered non-privileged local loopback port candidates for (serverId, targetPort):
+ *   1. lastBoundPort (when valid in 1024..65535)
+ *   2. targetPort (when valid in 1024..65535)
+ *   3. deterministic FNV-1a hash of `${serverId}:${targetPort}` into 43000..58999
+ *   4. secondary deterministic slot `((hash + 97) % 16000) + 43000`
+ */
+export function derivePreferredLocalTunnelPorts(
+  serverId: string,
+  targetPort: number,
+  lastBoundPort?: number | null,
+): number[] {
+  const hash = fnv1a32(`${serverId}:${targetPort}`);
+  const primaryHashPort = TCP_TUNNEL_STICKY_HASH_RANGE_START + (hash % TCP_TUNNEL_STICKY_HASH_RANGE_SIZE);
+  const secondaryHashPort = TCP_TUNNEL_STICKY_HASH_RANGE_START + ((hash + 97) % TCP_TUNNEL_STICKY_HASH_RANGE_SIZE);
+  return sanitizePreferredLocalTunnelPorts([
+    lastBoundPort,
+    targetPort,
+    primaryHashPort,
+    secondaryHashPort,
+  ]);
 }
 
 export function parseTcpTunnelPort(input: unknown): number | null {

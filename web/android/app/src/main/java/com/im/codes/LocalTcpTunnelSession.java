@@ -46,6 +46,9 @@ public final class LocalTcpTunnelSession {
     public static final int CLOSE_DRAINED = 0x02;
 
     public static final int HEADER_BYTES = 5;
+    public static final int STICKY_MIN_PORT = 1024;
+    public static final int MAX_PORT = 65535;
+    public static final int MAX_PREFERRED_PORTS = 8;
     public static final int MAX_CHUNK_BYTES = 64 * 1024;
     public static final int MAX_CLIENT_FRAME_BYTES = HEADER_BYTES + MAX_CHUNK_BYTES;
     public static final int MAX_STREAMS_PER_SESSION = 64;
@@ -114,6 +117,7 @@ public final class LocalTcpTunnelSession {
     private final ClosedListener closedListener;
     private final int maxStreams;
     private final long halfCloseDrainTimeoutMs;
+    private final int[] preferredPorts;
     private final Object lifecycleLock = new Object();
 
     private final ConcurrentHashMap<Long, StreamEntry> streams = new ConcurrentHashMap<>();
@@ -134,12 +138,49 @@ public final class LocalTcpTunnelSession {
     private volatile WebSocket webSocket;
     private volatile int localPort;
 
+    public static int[] sanitizePreferredPorts(int[] raw) {
+        if (raw == null || raw.length == 0) {
+            return new int[0];
+        }
+        int[] tmp = new int[Math.min(raw.length, MAX_PREFERRED_PORTS)];
+        int count = 0;
+        for (int port : raw) {
+            if (port < STICKY_MIN_PORT || port > MAX_PORT) {
+                continue;
+            }
+            boolean duplicate = false;
+            for (int i = 0; i < count; i++) {
+                if (tmp[i] == port) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
+            tmp[count++] = port;
+            if (count >= MAX_PREFERRED_PORTS) {
+                break;
+            }
+        }
+        return count == tmp.length ? tmp : Arrays.copyOf(tmp, count);
+    }
+
     public LocalTcpTunnelSession(
             String tunnelId,
             String wsUrl,
             OkHttpClient httpClient,
             ClosedListener closedListener) {
-        this(tunnelId, wsUrl, httpClient, closedListener, MAX_STREAMS_PER_SESSION, HALF_CLOSE_DRAIN_TIMEOUT_MS);
+        this(tunnelId, wsUrl, httpClient, closedListener, MAX_STREAMS_PER_SESSION, HALF_CLOSE_DRAIN_TIMEOUT_MS, null);
+    }
+
+    public LocalTcpTunnelSession(
+            String tunnelId,
+            String wsUrl,
+            OkHttpClient httpClient,
+            ClosedListener closedListener,
+            int[] preferredPorts) {
+        this(tunnelId, wsUrl, httpClient, closedListener, MAX_STREAMS_PER_SESSION, HALF_CLOSE_DRAIN_TIMEOUT_MS, preferredPorts);
     }
 
     LocalTcpTunnelSession(
@@ -148,7 +189,7 @@ public final class LocalTcpTunnelSession {
             OkHttpClient httpClient,
             ClosedListener closedListener,
             int maxStreams) {
-        this(tunnelId, wsUrl, httpClient, closedListener, maxStreams, HALF_CLOSE_DRAIN_TIMEOUT_MS);
+        this(tunnelId, wsUrl, httpClient, closedListener, maxStreams, HALF_CLOSE_DRAIN_TIMEOUT_MS, null);
     }
 
     LocalTcpTunnelSession(
@@ -158,12 +199,24 @@ public final class LocalTcpTunnelSession {
             ClosedListener closedListener,
             int maxStreams,
             long halfCloseDrainTimeoutMs) {
+        this(tunnelId, wsUrl, httpClient, closedListener, maxStreams, halfCloseDrainTimeoutMs, null);
+    }
+
+    LocalTcpTunnelSession(
+            String tunnelId,
+            String wsUrl,
+            OkHttpClient httpClient,
+            ClosedListener closedListener,
+            int maxStreams,
+            long halfCloseDrainTimeoutMs,
+            int[] preferredPorts) {
         this.tunnelId = tunnelId;
         this.wsUrl = wsUrl;
         this.httpClient = httpClient;
         this.closedListener = closedListener;
         this.maxStreams = Math.max(1, maxStreams);
         this.halfCloseDrainTimeoutMs = Math.max(10L, halfCloseDrainTimeoutMs);
+        this.preferredPorts = sanitizePreferredPorts(preferredPorts);
         this.ioExecutor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "LocalTcpTunnel-" + tunnelId);
             t.setDaemon(true);
@@ -351,14 +404,33 @@ public final class LocalTcpTunnelSession {
         }
 
         InetAddress ipv4Loopback = InetAddress.getByAddress("127.0.0.1", new byte[] { 127, 0, 0, 1 });
-        ServerSocket ss = new ServerSocket();
-        try {
-            ss.setReuseAddress(true);
-            ss.bind(new InetSocketAddress(ipv4Loopback, 0), 50);
-        } catch (IOException e) {
-            closeQuietly(ss);
+        int[] candidates = new int[preferredPorts.length + 1];
+        System.arraycopy(preferredPorts, 0, candidates, 0, preferredPorts.length);
+        candidates[preferredPorts.length] = 0;
+
+        ServerSocket ss = null;
+        IOException lastBindError = null;
+        for (int candidate : candidates) {
+            if (closed.get()) {
+                throw new IOException("tunnel_closed");
+            }
+            ServerSocket attempt = new ServerSocket();
+            try {
+                attempt.setReuseAddress(true);
+                attempt.bind(new InetSocketAddress(ipv4Loopback, candidate), 50);
+                ss = attempt;
+                break;
+            } catch (IOException e) {
+                closeQuietly(attempt);
+                lastBindError = e;
+                if (candidate == 0) {
+                    break;
+                }
+            }
+        }
+        if (ss == null) {
             close("loopback_bind_failed", false);
-            throw e;
+            throw lastBindError != null ? lastBindError : new IOException("loopback_bind_failed");
         }
 
         TestHooks hooks = this.testHooks;
@@ -450,8 +522,9 @@ public final class LocalTcpTunnelSession {
                 throw new IOException("tunnel_closed");
             }
             this.webSocket = ws;
+            final ServerSocket boundServer = ss;
             try {
-                ioExecutor.execute(() -> acceptLoop(ss));
+                ioExecutor.execute(() -> acceptLoop(boundServer));
             } catch (Throwable rejected) {
                 close("tunnel_open_rejected", false);
                 throw new IOException("tunnel_open_rejected", rejected);

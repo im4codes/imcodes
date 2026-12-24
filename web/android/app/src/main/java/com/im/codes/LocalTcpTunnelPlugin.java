@@ -1,5 +1,6 @@
 package com.im.codes;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -19,8 +20,9 @@ import okhttp3.OkHttpClient;
 
 /**
  * Native Capacitor L4 TCP loopback tunnel plugin for Android (withFcm and withoutFcm).
- * Opens a loopback-only ServerSocket on 127.0.0.1:0 and bridges multiplexed streams over
- * a WebSocket connection using {@link LocalTcpTunnelSession}.
+ * Opens a loopback-only ServerSocket on 127.0.0.1 (trying optional sticky preferredPorts
+ * before falling back to ephemeral port 0) and bridges multiplexed streams over a WebSocket
+ * connection using {@link LocalTcpTunnelSession}.
  */
 @CapacitorPlugin(name = "LocalTcpTunnel")
 public class LocalTcpTunnelPlugin extends Plugin {
@@ -57,6 +59,8 @@ public class LocalTcpTunnelPlugin extends Plugin {
             return;
         }
 
+        int[] preferredPorts = extractPreferredPorts(call.getArray("preferredPorts"));
+
         String tunnelId = UUID.randomUUID().toString();
         LocalTcpTunnelSession session;
         synchronized (tunnelsLock) {
@@ -72,7 +76,8 @@ public class LocalTcpTunnelPlugin extends Plugin {
                     tunnelId,
                     validated.toString(),
                     httpClient,
-                    this::handleUnexpectedTunnelClosed
+                    this::handleUnexpectedTunnelClosed,
+                    preferredPorts
             );
             tunnels.put(tunnelId, session);
             try {
@@ -169,6 +174,35 @@ public class LocalTcpTunnelPlugin extends Plugin {
         for (LocalTcpTunnelSession session : snapshot) {
             session.close(reason, false);
         }
+    }
+
+    private static int[] extractPreferredPorts(JSArray rawArray) {
+        if (rawArray == null || rawArray.length() == 0) {
+            return new int[0];
+        }
+        int len = rawArray.length();
+        int[] raw = new int[len];
+        int count = 0;
+        for (int i = 0; i < len; i++) {
+            Object item = rawArray.opt(i);
+            if (!(item instanceof Number) || item instanceof Boolean) {
+                continue;
+            }
+            double val = ((Number) item).doubleValue();
+            if (!Double.isFinite(val) || Math.floor(val) != val) {
+                continue;
+            }
+            if (val < LocalTcpTunnelSession.STICKY_MIN_PORT || val > 65535.0) {
+                continue;
+            }
+            raw[count++] = (int) val;
+        }
+        if (count == 0) {
+            return new int[0];
+        }
+        int[] trimmed = new int[count];
+        System.arraycopy(raw, 0, trimmed, 0, count);
+        return LocalTcpTunnelSession.sanitizePreferredPorts(trimmed);
     }
 
     private void handleUnexpectedTunnelClosed(String tunnelId, String reason) {

@@ -6,7 +6,13 @@ import {
   TCP_TUNNEL_DAEMON_HEADER_BYTES,
   TCP_TUNNEL_DAEMON_MAGIC,
   TCP_TUNNEL_LIMITS,
+  TCP_TUNNEL_MAX_PREFERRED_PORTS,
   TCP_TUNNEL_OP,
+  TCP_TUNNEL_STICKY_HASH_RANGE_SIZE,
+  TCP_TUNNEL_STICKY_HASH_RANGE_START,
+  TCP_TUNNEL_STICKY_MIN_PORT,
+  derivePreferredLocalTunnelPorts,
+  isStickyTcpTunnelPort,
   isTcpTunnelAbortClose,
   isTcpTunnelDrainedClose,
   isValidTcpTunnelPort,
@@ -20,6 +26,7 @@ import {
   parseDaemonTcpTunnelFrame,
   parseDaemonTcpTunnelOpenPort,
   parseTcpTunnelPort,
+  sanitizePreferredLocalTunnelPorts,
 } from '../../shared/local-tcp-tunnel.js';
 
 describe('local-tcp-tunnel protocol', () => {
@@ -215,5 +222,56 @@ describe('local-tcp-tunnel protocol', () => {
     expect(() => packDaemonTcpTunnelOpenFrame(1, 65536)).toThrow();
     expect(() => packDaemonTcpTunnelFrame(1, TCP_TUNNEL_OP.DATA, new Uint8Array(0))).toThrow();
     expect(() => packDaemonTcpTunnelFrame(1, TCP_TUNNEL_OP.OPENED, new Uint8Array([1]))).toThrow();
+  });
+
+  it('sanitizes and derives deterministic non-privileged sticky preferredPorts', () => {
+    expect(TCP_TUNNEL_STICKY_MIN_PORT).toBe(1024);
+    expect(TCP_TUNNEL_STICKY_HASH_RANGE_START).toBe(43000);
+    expect(TCP_TUNNEL_STICKY_HASH_RANGE_SIZE).toBe(16000);
+    expect(TCP_TUNNEL_MAX_PREFERRED_PORTS).toBe(8);
+
+    expect(isStickyTcpTunnelPort(1023)).toBe(false);
+    expect(isStickyTcpTunnelPort(1024)).toBe(true);
+    expect(isStickyTcpTunnelPort(65535)).toBe(true);
+    expect(isStickyTcpTunnelPort(65536)).toBe(false);
+    expect(isStickyTcpTunnelPort(3000.5)).toBe(false);
+
+    expect(sanitizePreferredLocalTunnelPorts(null)).toEqual([]);
+    expect(sanitizePreferredLocalTunnelPorts('3000')).toEqual([]);
+    expect(
+      sanitizePreferredLocalTunnelPorts([
+        0, -1, 80, 1023, 65536, 3000.5, Number.NaN, '18101', true,
+        18101, 3000, 18101, 4000, 5000, 6000, 7000, 8000, 9000, 10000,
+      ]),
+    ).toEqual([18101, 3000, 4000, 5000, 6000, 7000, 8000, 9000]);
+
+    const a1 = derivePreferredLocalTunnelPorts('srv-A', 18101, 45123);
+    const a2 = derivePreferredLocalTunnelPorts('srv-A', 18101, 45123);
+    expect(a1).toEqual(a2);
+    expect(a1[0]).toBe(45123);
+    expect(a1[1]).toBe(18101);
+    expect(a1.length).toBe(4);
+    for (const p of a1.slice(2)) {
+      expect(p).toBeGreaterThanOrEqual(43000);
+      expect(p).toBeLessThan(59000);
+    }
+
+    const deduped = derivePreferredLocalTunnelPorts('srv-A', 18101, 18101);
+    expect(deduped[0]).toBe(18101);
+    expect(new Set(deduped).size).toBe(deduped.length);
+    expect(deduped.length).toBe(3);
+
+    const priv = derivePreferredLocalTunnelPorts('srv-A', 80, 443);
+    expect(priv.length).toBe(2);
+    for (const p of priv) {
+      expect(p).toBeGreaterThanOrEqual(43000);
+      expect(p).toBeLessThan(59000);
+    }
+
+    const srvA = derivePreferredLocalTunnelPorts('srv-A', 3000);
+    const srvB = derivePreferredLocalTunnelPorts('srv-B', 3000);
+    expect(srvA[0]).toBe(3000);
+    expect(srvB[0]).toBe(3000);
+    expect(srvA[1]).not.toBe(srvB[1]);
   });
 });

@@ -520,4 +520,67 @@ describe('pc-app tcp-tunnel-ipc', () => {
     expect(drainedBytes).toBeLessThan(85 * 64 * 1024);
     expect(controller.getActiveTunnelCount()).toBe(0);
   });
+
+  it('binds exact free preferredPorts, falls back on occupied candidates, ignores invalid/privileged ports, and isolates concurrent same-port servers', async () => {
+    const pickFreePort = async (): Promise<number> => {
+      const s = net.createServer();
+      await new Promise<void>((resolve) => s.listen({ host: '127.0.0.1', port: 0 }, resolve));
+      const p = (s.address() as net.AddressInfo).port;
+      await new Promise<void>((resolve) => s.close(() => resolve()));
+      return p;
+    };
+
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+    const wsPort = (wss.address() as net.AddressInfo).port;
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    });
+
+    const handlers = new Map<string, (ev: PcAppIpcInvokeEventLike, arg: unknown) => Promise<unknown>>();
+    const origin = `http://127.0.0.1:${wsPort}`;
+    const controller = createPcAppTcpTunnelController({
+      isTrustedSender: () => true,
+      getActiveOrigin: () => origin,
+      getTrustedOrigins: () => new Set([origin]),
+      createWebSocket: (url) => new WebSocket(url) as unknown as TcpTunnelWebSocketLike,
+    });
+    controller.registerIpc({
+      handle: (ch, fn) => handlers.set(ch, fn),
+      removeHandler: (ch) => handlers.delete(ch),
+    });
+    cleanups.push(() => controller.dispose());
+    const ev = { sender: { id: 'w1' } } as unknown as PcAppIpcInvokeEventLike;
+    const wsUrl = `ws://127.0.0.1:${wsPort}/api/server/srv-1/tcp-tunnel?ticket=t1`;
+
+    // 1. Free preferredPort binds exact port (and ignores invalid/privileged leading entries)
+    const free1 = await pickFreePort();
+    const res1 = (await handlers.get(PC_APP_TCP_TUNNEL_CHANNELS.open)!(ev, {
+      wsUrl,
+      preferredPorts: [0, -1, 80, 1023, 70000, Number.NaN, 3.5, '9999', free1],
+    })) as PcAppTcpTunnelOpenResult;
+    expect(res1.localPort).toBe(free1);
+    expect(res1.localUrl).toBe(`http://127.0.0.1:${free1}`);
+
+    // 2. Occupied candidate #1 falls back cleanly to free candidate #2 (simulating two servers targeting same port)
+    const free2 = await pickFreePort();
+    const res2 = (await handlers.get(PC_APP_TCP_TUNNEL_CHANNELS.open)!(ev, {
+      wsUrl: `ws://127.0.0.1:${wsPort}/api/server/srv-2/tcp-tunnel?ticket=t2`,
+      preferredPorts: [free1, free2],
+    })) as PcAppTcpTunnelOpenResult;
+    expect(res2.localPort).toBe(free2);
+    expect(res2.localPort).not.toBe(res1.localPort);
+
+    // 3. All candidates occupied falls back seamlessly to ephemeral port 0
+    const res3 = (await handlers.get(PC_APP_TCP_TUNNEL_CHANNELS.open)!(ev, {
+      wsUrl: `ws://127.0.0.1:${wsPort}/api/server/srv-3/tcp-tunnel?ticket=t3`,
+      preferredPorts: [free1, free2],
+    })) as PcAppTcpTunnelOpenResult;
+    expect(res3.localPort).toBeGreaterThan(0);
+    expect(res3.localPort).not.toBe(free1);
+    expect(res3.localPort).not.toBe(free2);
+
+    await controller.closeAll();
+    expect(controller.getActiveTunnelCount()).toBe(0);
+  });
 });

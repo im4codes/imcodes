@@ -1,3 +1,4 @@
+import { sanitizePreferredLocalTunnelPorts } from '@shared/local-tcp-tunnel.js';
 import { isNative } from './native.js';
 import { getPcAppBridge } from './native-platform.js';
 
@@ -7,7 +8,7 @@ export interface LocalTcpTunnelClosedEvent {
 }
 
 export interface LocalTcpTunnelPlugin {
-  open(options: { wsUrl: string }): Promise<{ tunnelId: string; localPort: number; localUrl?: string }>;
+  open(options: { wsUrl: string; preferredPorts?: number[] }): Promise<{ tunnelId: string; localPort: number; localUrl?: string }>;
   close(options: { tunnelId: string }): Promise<boolean | void>;
   closeAll?(): Promise<boolean | void>;
   navigate?(options: { tunnelId: string; delta: -1 | 1 }): Promise<boolean>;
@@ -97,10 +98,19 @@ export function isLocalTcpTunnelSupported(): boolean {
   return false;
 }
 
-export async function openLocalTcpTunnel(options: { wsUrl: string }): Promise<OpenedLocalTcpTunnel> {
+export async function openLocalTcpTunnel(options: {
+  wsUrl: string;
+  preferredPorts?: number[];
+}): Promise<OpenedLocalTcpTunnel> {
+  const preferredPorts = sanitizePreferredLocalTunnelPorts(options.preferredPorts);
+  const payload: { wsUrl: string; preferredPorts?: number[] } = { wsUrl: options.wsUrl };
+  if (preferredPorts.length > 0) {
+    payload.preferredPorts = preferredPorts;
+  }
+
   const pcBridge = getPcAppBridge();
   if (typeof pcBridge?.localTunnel?.open === 'function') {
-    const res = await pcBridge.localTunnel.open({ wsUrl: options.wsUrl });
+    const res = await pcBridge.localTunnel.open(payload);
     if (!res || typeof res.tunnelId !== 'string' || typeof res.localPort !== 'number' || res.localPort <= 0) {
       throw new Error('invalid_local_tunnel_response');
     }
@@ -113,7 +123,7 @@ export async function openLocalTcpTunnel(options: { wsUrl: string }): Promise<Op
 
   const capPlugin = await resolveCapacitorPlugin();
   if (capPlugin) {
-    const res = await capPlugin.open({ wsUrl: options.wsUrl });
+    const res = await capPlugin.open(payload);
     if (!res || typeof res.tunnelId !== 'string' || typeof res.localPort !== 'number' || res.localPort <= 0) {
       throw new Error('invalid_local_tunnel_response');
     }

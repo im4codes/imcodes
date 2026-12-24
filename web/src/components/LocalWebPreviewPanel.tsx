@@ -6,7 +6,11 @@ import {
   normalizeLocalWebPreviewPath,
   requestLocalTcpTunnelTicket,
 } from '../api.js';
-import { parseTcpTunnelPort } from '@shared/local-tcp-tunnel.js';
+import {
+  derivePreferredLocalTunnelPorts,
+  isStickyTcpTunnelPort,
+  parseTcpTunnelPort,
+} from '@shared/local-tcp-tunnel.js';
 import {
   closeLocalTcpTunnel,
   isLocalTcpTunnelSupported,
@@ -21,6 +25,7 @@ interface Props {
   serverId: string;
   port?: string | number;
   path?: string;
+  launchToken?: number;
   onDraftChange?: (draft: { port: string; path: string }) => void;
 }
 
@@ -36,7 +41,51 @@ const LOCAL_PATH_KEY = 'imcodes_local_preview_path';
 // MRU history lists (port and path are independent).
 const LOCAL_PORT_HISTORY_KEY = 'imcodes_local_preview_port_history';
 const LOCAL_PATH_HISTORY_KEY = 'imcodes_local_preview_path_history';
+const LOCAL_STICKY_PORTS_KEY = 'imcodes_local_preview_sticky_ports';
+const LOCAL_STICKY_PORTS_MAX = 32;
 const DOWNLOAD_APP_URL = 'https://im.codes';
+
+function readStickyPortMap(): Array<[string, number]> {
+  try {
+    const raw = localStorage.getItem(LOCAL_STICKY_PORTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    const entries: Array<[string, number]> = [];
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (isStickyTcpTunnelPort(val)) {
+        entries.push([key, val]);
+      }
+    }
+    return entries.slice(-LOCAL_STICKY_PORTS_MAX);
+  } catch {
+    return [];
+  }
+}
+
+function readStickyPort(serverId: string, targetPort: number): number | null {
+  const key = `${serverId}:${targetPort}`;
+  const entries = readStickyPortMap();
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i]![0] === key) return entries[i]![1];
+  }
+  return null;
+}
+
+function writeStickyPort(serverId: string, targetPort: number, localPort: number): void {
+  if (!serverId || !isStickyTcpTunnelPort(localPort)) return;
+  const key = `${serverId}:${targetPort}`;
+  try {
+    const entries = readStickyPortMap().filter(([k]) => k !== key);
+    entries.push([key, localPort]);
+    const bounded = entries.slice(-LOCAL_STICKY_PORTS_MAX);
+    const obj: Record<string, number> = {};
+    for (const [k, v] of bounded) obj[k] = v;
+    localStorage.setItem(LOCAL_STICKY_PORTS_KEY, JSON.stringify(obj));
+  } catch {
+    // localStorage may be unavailable or full; sticky ports are best-effort only.
+  }
+}
 
 function parsePort(text: string): number | null {
   return parseTcpTunnelPort(text);
@@ -168,7 +217,7 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
   );
 }
 
-export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Props) {
+export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraftChange }: Props) {
   const { t } = useTranslation();
   const tRef = useRef(t);
   tRef.current = t;
@@ -194,6 +243,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
   const pendingOpenSeqsRef = useRef<Set<number>>(new Set());
   const earlyClosedTunnelsRef = useRef<Set<string>>(new Set());
   const autoOpenAttemptedRef = useRef(false);
+  const prevLaunchTokenRef = useRef(launchToken);
   const mountedRef = useRef(true);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
@@ -237,7 +287,6 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
     onDraftChangeRef.current?.({ port: portText, path: pathText });
   }, [portText, pathText]);
 
-  const normalizedPath = useMemo(() => normalizeLocalWebPreviewPath(pathText), [pathText]);
   const parsedPort = useMemo(() => parsePort(portText), [portText]);
   const isReady = tunnelSupported && !!serverId && parsedPort !== null;
 
@@ -258,9 +307,15 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
     }
   }, []);
 
-  const openPreview = useCallback(async (forceRefresh = false) => {
+  const openPreview = useCallback(async (
+    _forceRefresh = false,
+    overrides?: { portText?: string; pathText?: string },
+  ) => {
     if (!tunnelSupported) return null;
-    const portNum = parsePort(portText);
+    const effectivePortText = overrides?.portText ?? portText;
+    const effectivePathText = overrides?.pathText ?? pathText;
+    const effectiveNormalizedPath = normalizeLocalWebPreviewPath(effectivePathText);
+    const portNum = parsePort(effectivePortText);
     if (!serverId) {
       setError(tRef.current('localWebPreview.noServer'));
       return null;
@@ -271,19 +326,21 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
     }
 
     const existing = currentPreviewRef.current;
-    if (existing && existing.targetPort === portNum && !forceRefresh) {
-      const nextUrl = `http://127.0.0.1:${existing.localPort}${normalizedPath}`;
+    // Reuse the live tunnel and local loopback port across refreshes, submits,
+    // and same-port chat-link launches; reopen only when closed or port changed.
+    if (existing && existing.targetPort === portNum) {
+      const nextUrl = `http://127.0.0.1:${existing.localPort}${effectiveNormalizedPath}`;
       const updated: ActivePreview = { ...existing, previewUrl: nextUrl };
       currentPreviewRef.current = updated;
       setPreview(updated);
       setIframeLoaded(false);
       setReloadNonce((n) => n + 1);
-      commitPort(portText);
-      commitPath(pathText);
+      commitPort(effectivePortText);
+      commitPath(effectivePathText);
       return updated;
     }
 
-    // Invalidate & close any stale/previous-port or refreshing tunnel before minting a fresh ticket.
+    // Invalidate & close any previous-port tunnel before minting a fresh ticket.
     if (existing) {
       currentPreviewRef.current = null;
       setPreview(null);
@@ -303,8 +360,10 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
       }
 
       const wsUrl = buildLocalTcpTunnelWsUrl(ticketRes.wsPath, ticketRes.ticket);
+      const rememberedPort = readStickyPort(serverId, portNum);
+      const preferredPorts = derivePreferredLocalTunnelPorts(serverId, portNum, rememberedPort);
       pendingOpenSeqsRef.current.add(seq);
-      const opened = await openLocalTcpTunnel({ wsUrl });
+      const opened = await openLocalTcpTunnel({ wsUrl, preferredPorts });
       const closedBeforeDelivery = earlyClosedTunnelsRef.current.delete(opened.tunnelId);
       if (closedBeforeDelivery) {
         void closeLocalTcpTunnel(opened).catch(() => {});
@@ -319,7 +378,8 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
         return null;
       }
 
-      const previewUrl = `http://127.0.0.1:${opened.localPort}${normalizedPath}`;
+      writeStickyPort(serverId, portNum, opened.localPort);
+      const previewUrl = `http://127.0.0.1:${opened.localPort}${effectiveNormalizedPath}`;
       const nextPreview: ActivePreview = {
         ...opened,
         targetPort: portNum,
@@ -332,8 +392,8 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
       setIframeLoaded(false);
       setReloadNonce((n) => n + 1);
 
-      commitPort(portText);
-      commitPath(pathText);
+      commitPort(effectivePortText);
+      commitPath(effectivePathText);
 
       if (previous && previous.tunnelId !== nextPreview.tunnelId) {
         void closeLocalTcpTunnel(previous).catch(() => {});
@@ -357,7 +417,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
         setLoading(false);
       }
     }
-  }, [tunnelSupported, normalizedPath, pathText, portText, serverId, commitPort, commitPath]);
+  }, [tunnelSupported, pathText, portText, serverId, commitPort, commitPath]);
 
   const handleSubmit = useCallback((e: Event) => {
     e.preventDefault();
@@ -448,6 +508,20 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
     if (!isReady) return;
     void openPreview();
   }, [tunnelSupported, isReady, openPreview, port, parsedPort]);
+
+  useEffect(() => {
+    if (launchToken === prevLaunchTokenRef.current) return;
+    prevLaunchTokenRef.current = launchToken;
+    if (!tunnelSupported || !serverId) return;
+    const nextPortText = port !== undefined ? String(port) : portText;
+    const nextPathText = path !== undefined ? path : pathText;
+    const nextPortNum = parsePort(nextPortText);
+    if (nextPortNum === null) return;
+    setPortText(nextPortText);
+    setPathText(nextPathText);
+    autoOpenAttemptedRef.current = true;
+    void openPreview(false, { portText: nextPortText, pathText: nextPathText });
+  }, [launchToken, tunnelSupported, serverId, port, path, portText, pathText, openPreview]);
 
   if (!tunnelSupported) {
     return (
