@@ -199,7 +199,7 @@ import { attachmentDownloadId } from '../attachment-refs.js';
 import { formatTransferBytes, formatTransferDuration } from '../util/transfer-format.js';
 import { DIRECT_FILE_TRANSFER_ERROR } from '@shared/direct-file-transfer.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
-import { getPcAppBridge, isAndroidDevice, isNativeMacDesktop, isPcAppInlineVoiceSupported, type PcAppLocalNodeStatus, type PcAppVoiceInputDevice } from '../native-platform.js';
+import { getPcAppBridge, isAndroidDevice, isNativeMacDesktop, isPcAppInlineVoiceSupported, isPcAppVoicePermissionsGranted, type PcAppLocalNodeStatus, type PcAppVoiceInputDevice } from '../native-platform.js';
 import { setBackgroundTransferKeepAliveLabels } from '../background-transfer-keepalive.js';
 import { getUploadBackgroundEpoch, isUploadEnvironmentSuspended, subscribeToNativeUploadResume } from '../upload-suspend-wait.js';
 import {
@@ -11254,16 +11254,33 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const handleQuickGrantVoicePermission = useCallback(async () => {
     const bridge = getPcAppBridge();
     if (!bridge?.voice) return;
-    const perms = await bridge.voice.requestPermissions?.().catch(() => null);
-    if (perms && perms.mic === 'granted' && (perms.speech === 'granted' || perms.speech === 'unavailable')) {
-      setInlineVoicePermissionTarget(null);
-      VoiceInput.clearPcAppPermissionDeniedTarget?.();
-      startInlineVoice();
+    const before = typeof bridge.voice.getPermissions === 'function'
+      ? await bridge.voice.getPermissions().catch(() => null)
+      : null;
+    const canPrompt = Boolean(
+      before && (before.mic === 'not-determined' || before.speech === 'not-determined'),
+    );
+    if (canPrompt) {
+      const after = await bridge.voice.requestPermissions?.().catch(() => null);
+      if (isPcAppVoicePermissionsGranted(after)) {
+        setInlineVoicePermissionTarget(null);
+        VoiceInput.clearPcAppPermissionDeniedTarget?.();
+        startInlineVoice();
+        return;
+      }
+      const target: 'microphone' | 'speech' = after?.mic !== 'granted'
+        ? 'microphone'
+        : (inlineVoicePermissionTarget === 'speech' || (after?.speech !== 'granted' && after?.speech !== 'unavailable')
+            ? 'speech'
+            : 'microphone');
+      await bridge.voice.openPrivacySettings?.(target).catch(() => false);
       return;
     }
-    const target: 'microphone' | 'speech' = perms?.mic !== 'granted'
-      ? 'microphone'
-      : (inlineVoicePermissionTarget === 'speech' || perms?.speech !== 'granted' ? 'speech' : 'microphone');
+    const target: 'microphone' | 'speech' = before?.mic !== 'granted'
+      ? (inlineVoicePermissionTarget === 'speech' ? 'speech' : 'microphone')
+      : (inlineVoicePermissionTarget === 'speech' || (before?.speech !== 'granted' && before?.speech !== 'unavailable')
+          ? 'speech'
+          : 'microphone');
     await bridge.voice.openPrivacySettings?.(target).catch(() => false);
   }, [inlineVoicePermissionTarget, startInlineVoice]);
 
