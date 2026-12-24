@@ -65,6 +65,7 @@ import {
   runCodesignWithTimestampRetry,
   selectDeveloperIdSigningIdentity,
   signInstallerPackage,
+  stripMacosMetadataFiles,
 } from './macos-release-signing.mjs';
 import {
   extractArchiveToDir,
@@ -1293,6 +1294,7 @@ export function stagePcAppResources({
       requireDaemonRuntime,
       absStageDir,
     });
+    stripMacosMetadataFiles(absStageDir);
 
     return {
       stageDir: absStageDir,

@@ -805,4 +805,25 @@ describe('build-macos-bundled-tmux manifest and verification gates', () => {
       expect(step?.env?.NODE_USE_ENV_PROXY, `ci.yml controlled-node-executables step "${name}"`).toBe('1');
     }
   });
+
+  it('rejects bundled tmux directories polluted with AppleDouble/metadata entries', () => {
+    for (const relPath of [
+      'licenses/._ncurses-MIT.txt',
+      'terminfo/73/._screen',
+      '.DS_Store',
+      '__MACOSX/._entry',
+    ]) {
+      const dir = createValidStagedFixture(makeTempDir('imcodes-tmux-meta-'));
+      const badFile = join(dir, relPath);
+      mkdirSync(join(badFile, '..'), { recursive: true });
+      writeFileSync(badFile, 'appledouble');
+      expect(() => validateBundledTmuxLayout(dir), relPath).toThrow(/macOS metadata\/AppleDouble/u);
+      expect(() => verifyBundledTmux(dir), relPath).toThrow(/macOS metadata\/AppleDouble/u);
+    }
+
+    // Legitimate dotfiles remain accepted by layout validation.
+    const cleanDir = createValidStagedFixture(makeTempDir('imcodes-tmux-clean-'));
+    writeFileSync(join(cleanDir, 'licenses', '.keep'), '');
+    expect(() => validateBundledTmuxLayout(cleanDir)).not.toThrow();
+  });
 });

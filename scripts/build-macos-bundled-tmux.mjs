@@ -28,6 +28,7 @@ import { cpus, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { findMacosMetadataFiles, stripMacosMetadataFiles } from './macos-release-signing.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -254,6 +255,14 @@ export function validateBundledTmuxLayout(
       throw new Error(`Bundled license file missing or empty at ${licensePath}`);
     }
     resolvedLicenses[pkg.name] = licensePath;
+  }
+
+  const metadataFiles = findMacosMetadataFiles(absOut);
+  if (metadataFiles.length > 0) {
+    throw new Error(
+      `Bundled tmux directory contains macOS metadata/AppleDouble files at ${absOut}: `
+      + `${metadataFiles.slice(0, 10).join(', ')}`,
+    );
   }
 
   return {
@@ -802,6 +811,7 @@ export async function buildMacosBundledTmux(options = {}) {
       copyFileSync(srcLicense, join(licensesDir, pkg.licenseOutFilename));
     }
 
+    stripMacosMetadataFiles(outDir);
     return verifyBundledTmux(outDir);
   } finally {
     if (!options.keepWork) {
