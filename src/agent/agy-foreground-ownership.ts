@@ -580,13 +580,26 @@ export class AgyForegroundOwnership {
 
   resolveAggregateGeneration(fallbackGeneration: number): number {
     const leader = this.currentTurnBoundLeader();
-    if (leader && this.prompts.has(leader.generation)) {
-      return leader.generation;
+    const turnFloor = this.turnStartGeneration ?? 0;
+    const boundInCurrentTurn = this.lastBoundGeneration >= turnFloor
+      && this.lastBoundGeneration > 0
+      && this.prompts.has(this.lastBoundGeneration);
+    const currentTurnFallback = this.turnStartGeneration !== undefined
+      && fallbackGeneration < this.turnStartGeneration
+      && this.prompts.has(this.turnStartGeneration)
+      ? this.turnStartGeneration
+      : fallbackGeneration;
+    const candidate = leader && this.prompts.has(leader.generation)
+      ? leader.generation
+      : (boundInCurrentTurn ? this.lastBoundGeneration : currentTurnFallback);
+    const resume = this.activeInteractiveResume();
+    if (resume && this.prompts.has(resume.generation)) {
+      const resolvedPrompt = this.prompts.get(candidate);
+      if (!resolvedPrompt || resolvedPrompt.output) {
+        return resume.generation;
+      }
     }
-    if (this.lastBoundGeneration > 0 && this.prompts.has(this.lastBoundGeneration)) {
-      return this.lastBoundGeneration;
-    }
-    return fallbackGeneration;
+    return candidate;
   }
 
   private matchConcatenatedPrompts(
@@ -839,8 +852,10 @@ export class AgyForegroundOwnership {
     return this.interactiveAnchor !== undefined;
   }
 
-  clearInteractiveAnchor(): void {
-    this.interactiveAnchor = undefined;
+  clearInteractiveAnchor(atOrBeforeStep?: number): void {
+    if (atOrBeforeStep === undefined || (this.interactiveAnchor !== undefined && this.interactiveAnchor <= atOrBeforeStep)) {
+      this.interactiveAnchor = undefined;
+    }
   }
 
   isBehindContinuationWatermark(cursorOrByteEnd?: AgyTranscriptCursor | number): boolean {
@@ -1108,10 +1123,11 @@ export class AgyForegroundOwnership {
     return adoptable ? this.attributeLastResponse(adoptable) : undefined;
   }
 
-  async output(generation: number): Promise<AgyTranscriptRow | undefined> {
+  async output(generation: number, onDeadlineFlush?: () => Promise<void>): Promise<AgyTranscriptRow | undefined> {
     const endAt = Number.isFinite(this.deadlineMs) && this.deadlineMs > 0
       ? Date.now() + this.deadlineMs
       : undefined;
+    let flushedBeforeDeadline = false;
     while (true) {
       const prompt = this.prompts.get(generation);
       if (!prompt) return undefined;
@@ -1154,6 +1170,9 @@ export class AgyForegroundOwnership {
         if (!current) return undefined;
         if (current.output) return current.output;
         if (this.hasBoundSuccessor(generation)) return undefined;
+        if (current.settling && (current.terminalError || (current.inputStep === undefined && this.unownedTerminalError))) {
+          return undefined;
+        }
         const settledNow = Date.now();
         const activeCandidate = current.inputStep !== undefined ? current : adoptable;
         if (
@@ -1186,14 +1205,42 @@ export class AgyForegroundOwnership {
             return this.attributeLastResponse(adoptable, true);
           }
         }
-        current.timedOut = true;
+        if (onDeadlineFlush && !flushedBeforeDeadline) {
+          flushedBeforeDeadline = true;
+          await onDeadlineFlush();
+          const refreshed = this.prompts.get(generation);
+          if (!refreshed) return undefined;
+          if (refreshed.output) return refreshed.output;
+          if (this.hasBoundSuccessor(generation)) return undefined;
+          if (refreshed.settling && (refreshed.terminalError || (refreshed.inputStep === undefined && this.unownedTerminalError))) {
+            return undefined;
+          }
+          if (
+            refreshed.inputStep !== undefined
+            && (isTerminalForegroundRow(refreshed.lastResponse) || isNonSubagentToolFallbackRow(refreshed.lastResponse))
+          ) {
+            return this.attributeLastResponse(refreshed, true);
+          }
+          if (refreshed.inputStep === undefined) {
+            const settled = this.settle(generation);
+            if (settled) return settled;
+            const refreshedAdoptable = this.getAdoptableLane(generation);
+            if (refreshedAdoptable && isNonSubagentToolFallbackRow(refreshedAdoptable.lastResponse)) {
+              return this.attributeLastResponse(refreshedAdoptable, true);
+            }
+          }
+        }
+        const finalCurrent = this.prompts.get(generation);
+        if (!finalCurrent) return undefined;
+        finalCurrent.timedOut = true;
         if (this.interactiveResume?.generation === generation) this.invalidateInteractiveContinuation();
-        if (adoptable) {
-          adoptable.timedOut = true;
-          if (this.lane === adoptable.generation) this.lane = undefined;
-          if (this.retainedLane?.generation === adoptable.generation) {
+        const finalAdoptable = adoptable ?? (finalCurrent.inputStep === undefined ? this.getAdoptableLane(generation) : undefined);
+        if (finalAdoptable) {
+          finalAdoptable.timedOut = true;
+          if (this.lane === finalAdoptable.generation) this.lane = undefined;
+          if (this.retainedLane?.generation === finalAdoptable.generation) {
             this.retainedLane = undefined;
-            adoptable.resolve();
+            finalAdoptable.resolve();
           }
         }
         return undefined;
