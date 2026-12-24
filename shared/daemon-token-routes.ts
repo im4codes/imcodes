@@ -3,6 +3,7 @@ import { NODE_ROLE, type NodeRole } from './remote-exec.js';
 import { ALIAS_API_PATH } from './alias-types.js';
 import { VERIFICATION_MACHINE_API_PATH } from './verification-machine.js';
 import { MESSAGE_PINS_API_PATH } from './message-pins.js';
+import { DELIVERABLES_API_PATH } from './deliverables.js';
 import { CAPABILITY_HTTP_PATH } from './capability-management.js';
 import {
   CLOUD_DOCS_API_PATH,
@@ -64,6 +65,11 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('GET', `${MESSAGE_PINS_API_PATH}/:id`),
   full('POST', MESSAGE_PINS_API_PATH),
   full('DELETE', `${MESSAGE_PINS_API_PATH}/:id`),
+  full('GET', DELIVERABLES_API_PATH),
+  full('GET', `${DELIVERABLES_API_PATH}/:id`),
+  full('POST', DELIVERABLES_API_PATH),
+  full('PATCH', `${DELIVERABLES_API_PATH}/:id`),
+  full('DELETE', `${DELIVERABLES_API_PATH}/:id`),
   full('GET', CAPABILITY_HTTP_PATH.LIST),
   full('POST', CAPABILITY_HTTP_PATH.INSTALL),
   full('GET', `${CAPABILITY_HTTP_PATH.MANAGE_PREFIX}/:capabilityId`),

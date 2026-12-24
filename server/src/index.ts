@@ -137,6 +137,7 @@ import { pushRoutes } from './routes/push.js';
 import { quickDataRoutes } from './routes/quick-data.js';
 import { watchRoutes } from './routes/watch.js';
 import { messagePinRoutes } from './routes/message-pins.js';
+import { deliverablesRoutes } from './routes/deliverables.js';
 import { capabilityRoutes } from './routes/capabilities.js';
 import { memoryRoutes } from './routes/memory.js';
 import { mcpExtensionsRoutes } from './routes/mcp-extensions.js';
@@ -1053,6 +1054,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api/quick-data', quickDataRoutes);
   app.route('/api', watchRoutes);
   app.route('/api', messagePinRoutes);
+  app.route('/api', deliverablesRoutes);
   app.route('/api', capabilityRoutes);
   app.route('/api', remoteDesktopUnattendedPasswordRoutes);
   app.route('/api', createRemoteDesktopUnattendedPasswordPublicRoutes(

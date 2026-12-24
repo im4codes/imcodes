@@ -34,6 +34,11 @@ describe('memory MCP bootstrap catalog', () => {
     expect(catalog.dynamic.map((tool) => tool.name)).toContain(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE);
     expect(catalog.dynamic.map((tool) => tool.name)).toContain(MEMORY_MCP_TOOL_NAMES.ASK_USER);
     expect(catalog.static_full.map((tool) => tool.name)).toContain(MEMORY_MCP_TOOL_NAMES.ASK_USER);
+    for (const delivTool of ['record_deliverable', 'list_deliverables', 'delete_deliverable']) {
+      expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).toContain(delivTool);
+      expect(catalog.dynamic.map((tool) => tool.name)).toContain(delivTool);
+      expect(catalog.static_full.map((tool) => tool.name)).toContain(delivTool);
+    }
     expect(mcpToolSurfaceBytes(catalog.dynamic)).toBeLessThanOrEqual(MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES);
     expect(staticFull.map((tool: { name: string }) => tool.name)).toEqual(expect.arrayContaining([
       MEMORY_MCP_TOOL_NAMES.PAIR_TASK_GET,
@@ -106,10 +111,10 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after adding execution_pool_switch_models:
-    // 76,832 bytes raw (keeping dynamic bootstrap unchanged at 27,176 bytes).
-    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(77_500);
-    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(66_500);
+    // Measured after adding core deliverables tools (record/list/delete_deliverable):
+    // 79,567 bytes raw / 68,591 bytes authored (dynamic bootstrap 29,616 <= 34,000 bytes).
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(80_000);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(69_000);
     const cronCreateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF) as {
       description?: string;
       inputSchema?: { properties?: { preCheck?: { description?: string; properties?: Record<string, { description?: string }> } } };
