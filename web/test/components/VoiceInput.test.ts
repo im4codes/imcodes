@@ -4853,6 +4853,136 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('does not fall back to local mic on permission errors after remote onCaptureStarted, while non-permission errors still hand off', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    try {
+      (globalThis as any).Capacitor = {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+            ],
+          },
+        ],
+      };
+      streamingApi.available.mockResolvedValue({ available: true });
+      speechApi.available.mockResolvedValue({ available: true });
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-1',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+
+      const startHeldRemoteSession = async () => {
+        speechApi.start.mockClear();
+        streamingApi.start.mockClear();
+        let capturedOpts: any = null;
+        const stopSpy = vi.fn(async () => {});
+        const spy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+          capturedOpts = opts;
+          const handle = { stop: stopSpy, micReleased: Promise.resolve() };
+          opts.onCaptureStarted?.(handle);
+          return { ok: true, handle };
+        });
+        const onListening = vi.fn();
+        const onError = vi.fn();
+        const started = await VoiceInput.startListening(vi.fn(), onListening, onError);
+        expect(started).toBe(true);
+        expect(VoiceInput.isListening()).toBe(true);
+        expect(onListening).toHaveBeenCalledWith(true);
+        expect(speechApi.start).not.toHaveBeenCalled();
+        expect(streamingApi.start).not.toHaveBeenCalled();
+        return {
+          capturedOpts,
+          onListening,
+          onError,
+          finish: async () => {
+            await VoiceInput.stopListening({ abort: true }).catch(() => {});
+            spy.mockRestore();
+          },
+        };
+      };
+
+      // Case 1: onError with NotAllowedError after captureStarted must NOT hand off to local mic
+      {
+        const s = await startHeldRemoteSession();
+        s.capturedOpts.onError?.('NotAllowedError: Permission denied');
+        await new Promise((r) => setTimeout(r, 0));
+        expect(speechApi.start).not.toHaveBeenCalled();
+        expect(streamingApi.start).not.toHaveBeenCalled();
+        expect(s.onError).toHaveBeenCalledTimes(1);
+        expect(s.onError).toHaveBeenCalledWith('NotAllowedError: Permission denied');
+        expect(VoiceInput.getLastError()).toBe('NotAllowedError: Permission denied');
+        expect(s.onListening).toHaveBeenLastCalledWith(false);
+        await s.finish();
+      }
+
+      // Case 2: onFallback + onError with permission errors after captureStarted must NOT hand off to local mic
+      for (const permError of ['NotAllowedError: Permission denied', 'PermissionDeniedError: Permission denied']) {
+        const s = await startHeldRemoteSession();
+        const handled = s.capturedOpts.onFallback?.(permError, { stoppedByCaller: false });
+        expect(handled).toBe(false);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(speechApi.start).not.toHaveBeenCalled();
+        expect(streamingApi.start).not.toHaveBeenCalled();
+        s.capturedOpts.onError?.(permError);
+        expect(s.onError).toHaveBeenCalledTimes(1);
+        expect(s.onError).toHaveBeenCalledWith(permError);
+        expect(VoiceInput.getLastError()).toBe(permError);
+        expect(s.onListening).toHaveBeenLastCalledWith(false);
+        await s.finish();
+      }
+
+      // Positive control A: non-permission onError after captureStarted DOES hand off to local mic
+      {
+        const s = await startHeldRemoteSession();
+        s.capturedOpts.onError?.('provider_offline');
+        await waitFor(() => {
+          expect(speechApi.start.mock.calls.length + streamingApi.start.mock.calls.length).toBeGreaterThan(0);
+        });
+        expect(s.onError).not.toHaveBeenCalledWith('provider_offline');
+        await s.finish();
+      }
+
+      // Positive control B: non-permission onFallback after captureStarted DOES hand off to local mic
+      {
+        const s = await startHeldRemoteSession();
+        const handled = s.capturedOpts.onFallback?.('provider_offline', { stoppedByCaller: false });
+        expect(handled).toBe(true);
+        await waitFor(() => {
+          expect(speechApi.start.mock.calls.length + streamingApi.start.mock.calls.length).toBeGreaterThan(0);
+        });
+        await s.finish();
+      }
+    } finally {
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      remoteClient.resetRemoteVoiceClientForTesting();
+      vi.restoreAllMocks();
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
   it('prevents a superseded self-primary async startListening route from resuming or stealing active capture', async () => {
     const remoteClient = await import('../../src/remote-voice-client.js');
     const providerMod = await import('../../src/remote-voice-provider.js');
