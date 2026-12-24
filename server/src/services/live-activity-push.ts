@@ -3,16 +3,25 @@ import {
   cleanLiveActivityServerName,
   findFirstNonQueuedLiveActivityItem,
   MAX_LIVE_ACTIVITY_LABEL_LENGTH,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_ANSWER_LENGTH,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_QUESTION_LENGTH,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH,
   MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH,
   normalizeLiveActivityCount,
+  sanitizeLiveActivityPendingAsk,
   shouldSuppressLiveActivityCompletionForPreferences,
+  sliceUtf16Safe,
   type LiveActivityActiveMainSessionLike,
   type LiveActivityActiveSubSessionLike,
   type LiveActivityActiveTaskLike,
   type LiveActivityContentState,
+  type LiveActivityPendingAsk,
   type LiveActivityPendingQuestionLike,
 } from '../../../shared/live-activity.js';
 import {
+  ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
+  ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
   isPushEnabledForServer,
   isPushTypeAllowedForUserAndTokens,
   isSubSessionName,
@@ -121,6 +130,9 @@ interface UnresolvedWaitEntry {
   waitToken?: string;
   toolUseId?: string;
   eventId?: string;
+  recommendedAnswer?: string;
+  recommendedLabel?: string;
+  title?: string;
   updatedAt: number;
 }
 
@@ -313,6 +325,9 @@ export function recordPendingLiveActivityWait(
     waitToken?: string;
     toolUseId?: string;
     eventId?: string;
+    recommendedAnswer?: string;
+    recommendedLabel?: string;
+    title?: string;
     nowMs?: number;
   },
 ): void {
@@ -320,6 +335,14 @@ export function recordPendingLiveActivityWait(
   const sname = sessionName.trim();
   if (!sid || !sname) return;
   const key = `${sid}\u0000${sname}`;
+  const cleanToolUseId = normalizeValidAskToolUseId(opts?.toolUseId);
+  const cleanAnswer = cleanToolUseId ? normalizeValidPendingAskAnswer(opts?.recommendedAnswer) : undefined;
+  const cleanLabel = cleanAnswer && opts?.recommendedLabel?.trim()
+    ? sliceUtf16Safe(opts.recommendedLabel.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH)
+    : undefined;
+  const cleanTitle = opts?.title?.trim()
+    ? sliceUtf16Safe(opts.title.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH)
+    : undefined;
   unresolvedWaitByServerSession.delete(key);
   unresolvedWaitByServerSession.set(key, {
     serverId: sid,
@@ -328,8 +351,11 @@ export function recordPendingLiveActivityWait(
     ...(opts?.question?.trim() ? { question: opts.question.trim() } : {}),
     ...(opts?.suppressedAuto ? { suppressedAuto: true } : {}),
     ...(opts?.waitToken?.trim() ? { waitToken: opts.waitToken.trim() } : {}),
-    ...(opts?.toolUseId?.trim() ? { toolUseId: opts.toolUseId.trim() } : {}),
+    ...(cleanToolUseId ? { toolUseId: cleanToolUseId } : {}),
     ...(opts?.eventId?.trim() ? { eventId: opts.eventId.trim() } : {}),
+    ...(cleanAnswer ? { recommendedAnswer: cleanAnswer } : {}),
+    ...(cleanLabel ? { recommendedLabel: cleanLabel } : {}),
+    ...(cleanTitle ? { title: cleanTitle } : {}),
     updatedAt: opts?.nowMs ?? Date.now(),
   });
   while (unresolvedWaitByServerSession.size > MAX_DIGEST_ENTRIES) {
@@ -436,6 +462,27 @@ function cleanUrgentPrompt(raw: string | undefined): string | undefined {
   return compact ? compact.slice(0, MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH) : undefined;
 }
 
+function normalizeValidAskToolUseId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS) return undefined;
+  return trimmed;
+}
+
+function normalizeValidPendingAskAnswer(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  // Never truncate recommendedAnswer: a partial answer would corrupt approval submission.
+  if (
+    trimmed.length > MAX_LIVE_ACTIVITY_PENDING_ASK_ANSWER_LENGTH
+    || Buffer.byteLength(trimmed, 'utf8') > ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
 function isUnregisteredPushError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { unregistered?: unknown }).unregistered === true);
 }
@@ -458,17 +505,13 @@ function isSessionAllowedByAccess(
   return false;
 }
 
-async function resolveTransport(overrides?: LiveActivityTransport): Promise<LiveActivityTransport> {
-  if (overrides) return overrides;
-  const pushMod = await import('../routes/push.js');
-  return {
-    sendApnsLiveActivity: pushMod.sendApnsLiveActivity,
-    relayLiveActivityPush: pushMod.relayLiveActivityPush,
-  };
+async function resolvePushModule() {
+  return import('../routes/push.js');
 }
 
 async function buildContentStateForUser(
   db: Database,
+  env: Env,
   userId: string,
   rawEnabledServerIds: readonly string[] | null | undefined,
   userNotificationTypes: readonly string[] | null | undefined,
@@ -643,11 +686,23 @@ async function buildContentStateForUser(
       if (suppressedAuto) {
         suppressedAutoSubKeys.add(`${qServerId}\u0000${sessionName}`);
       }
+      const qToolUseId = !suppressedAuto ? normalizeValidAskToolUseId(q.toolUseId) : undefined;
+      const qRecAnswer = qToolUseId ? normalizeValidPendingAskAnswer(q.recommendedAnswer) : undefined;
+      const qRecLabel = qRecAnswer && typeof q.recommendedLabel === 'string' && q.recommendedLabel.trim()
+        ? sliceUtf16Safe(q.recommendedLabel.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH)
+        : undefined;
+      const qTitle = !suppressedAuto && typeof q.title === 'string' && q.title.trim()
+        ? sliceUtf16Safe(q.title.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH)
+        : undefined;
       rawPendingQuestionMap.set(`${qServerId}\u0000${sessionName}`, {
         serverId: qServerId,
         sessionName,
         ...(suppressedAuto ? { suppressedAuto: true } : {}),
         ...(q.questions ? { questions: q.questions } : {}),
+        ...(qToolUseId ? { toolUseId: qToolUseId } : {}),
+        ...(qRecAnswer ? { recommendedAnswer: qRecAnswer } : {}),
+        ...(qRecLabel ? { recommendedLabel: qRecLabel } : {}),
+        ...(qTitle ? { title: qTitle } : {}),
       });
     }
   }
@@ -702,6 +757,14 @@ async function buildContentStateForUser(
       continue;
     }
     if (!rawPendingQuestionMap.has(key)) {
+      const eToolUseId = normalizeValidAskToolUseId(entry.toolUseId);
+      const eRecAnswer = eToolUseId ? normalizeValidPendingAskAnswer(entry.recommendedAnswer) : undefined;
+      const eRecLabel = eRecAnswer && entry.recommendedLabel
+        ? sliceUtf16Safe(entry.recommendedLabel.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH)
+        : undefined;
+      const eTitle = entry.title
+        ? sliceUtf16Safe(entry.title.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH)
+        : undefined;
       rawPendingQuestionMap.set(key, {
         serverId: entry.serverId,
         sessionName: entry.sessionName,
@@ -715,6 +778,10 @@ async function buildContentStateForUser(
               ],
             }
           : {}),
+        ...(eToolUseId ? { toolUseId: eToolUseId } : {}),
+        ...(eRecAnswer ? { recommendedAnswer: eRecAnswer } : {}),
+        ...(eRecLabel ? { recommendedLabel: eRecLabel } : {}),
+        ...(eTitle ? { title: eTitle } : {}),
       });
     }
   }
@@ -784,21 +851,32 @@ async function buildContentStateForUser(
     const qServerId = pushEvent.serverId?.trim() || '';
     const key = `${qServerId}\u0000${pushEvent.data.session}`;
     if (qServerId && enabledServerSet.has(qServerId)) {
-      const waitToolUseId = typeof pushEvent.data.toolUseId === 'string' && pushEvent.data.toolUseId.trim()
-        ? pushEvent.data.toolUseId.trim()
-        : undefined;
+      const waitToolUseId = normalizeValidAskToolUseId(pushEvent.data.toolUseId);
       const waitEventId = typeof pushEvent.data.eventId === 'string' && pushEvent.data.eventId.trim()
         ? pushEvent.data.eventId.trim()
         : undefined;
       const waitToken = pushEvent.liveActivityWaitToken?.trim()
         || (waitEventId ? `evt:${waitEventId}` : undefined)
         || (waitToolUseId ? `tool:${waitToolUseId}` : undefined);
+      const pushEventUserMatches = !pushEvent.data.userId || pushEvent.data.userId.trim() === userId;
+      const waitRecAnswer = waitToolUseId && pushEventUserMatches
+        ? normalizeValidPendingAskAnswer(pushEvent.data.recommendedAnswer)
+        : undefined;
+      const waitRecLabel = waitRecAnswer && typeof pushEvent.data.recommendedLabel === 'string' && pushEvent.data.recommendedLabel.trim()
+        ? sliceUtf16Safe(pushEvent.data.recommendedLabel.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH)
+        : undefined;
+      const waitTitle = typeof pushEvent.title === 'string' && pushEvent.title.trim()
+        ? sliceUtf16Safe(pushEvent.title.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH)
+        : undefined;
       recordPendingLiveActivityWait(qServerId, pushEvent.data.session, {
         header: pushEvent.title,
         question: pushEvent.body,
         ...(waitToken ? { waitToken } : {}),
         ...(waitToolUseId ? { toolUseId: waitToolUseId } : {}),
         ...(waitEventId ? { eventId: waitEventId } : {}),
+        ...(waitRecAnswer ? { recommendedAnswer: waitRecAnswer } : {}),
+        ...(waitRecLabel ? { recommendedLabel: waitRecLabel } : {}),
+        ...(waitTitle ? { title: waitTitle } : {}),
         nowMs,
       });
       rawPendingQuestionMap.set(key, {
@@ -807,6 +885,10 @@ async function buildContentStateForUser(
         questions: pushEvent.body || pushEvent.title
           ? [{ header: pushEvent.title, question: pushEvent.body }]
           : undefined,
+        ...(waitToolUseId ? { toolUseId: waitToolUseId } : {}),
+        ...(waitRecAnswer ? { recommendedAnswer: waitRecAnswer } : {}),
+        ...(waitRecLabel ? { recommendedLabel: waitRecLabel } : {}),
+        ...(waitTitle ? { title: waitTitle } : {}),
       });
     } else if (!qServerId) {
       rawPendingQuestionMap.set(key, {
@@ -893,9 +975,112 @@ async function buildContentStateForUser(
     ?? cleanLabel(findFirstNonQueuedLiveActivityItem(projection.activeItems)?.label)
     ?? (pushEventAllowedInContentState ? cleanLabel(pushEvent?.title) : undefined);
 
-  const urgentPrompt = pushEventAllowedInContentState && isUrgentPromptEventType(pushEvent?.type)
-    ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(projection.urgentPrompt))
+  const pushEventUsedAsUrgentPrompt = Boolean(
+    pushEventAllowedInContentState
+    && isUrgentPromptEventType(pushEvent?.type)
+    && pushEvent?.data?.session
+    && cleanUrgentPrompt(pushEvent?.body),
+  );
+  const urgentPrompt = pushEventUsedAsUrgentPrompt
+    ? cleanUrgentPrompt(pushEvent?.body)
     : cleanUrgentPrompt(projection.urgentPrompt);
+
+  // Align `pendingAsk` strictly with the single session surfaced as `urgentPrompt`
+  // (never falling back to another waiting session) and fail-closed on missing
+  // access, signing key, server origin, toolUseId, or recommendedAnswer.
+  let pendingAsk: LiveActivityPendingAsk | undefined;
+  const primaryAskTarget = pushEventUsedAsUrgentPrompt
+    ? {
+        serverId: pushEvent?.serverId?.trim() || '',
+        sessionName: pushEvent!.data!.session!.trim(),
+      }
+    : (projection.urgentPromptTarget?.kind === 'question'
+        ? {
+            serverId: projection.urgentPromptTarget.serverId ?? '',
+            sessionName: projection.urgentPromptTarget.sessionName,
+          }
+        : (!projection.urgentPrompt
+            && projection.attentionItem?.stage === 'waiting'
+            && projection.attentionItem.key?.startsWith('question:')
+            && projection.attentionItem.sessionName
+            ? {
+                serverId: projection.attentionItem.serverId ?? '',
+                sessionName: projection.attentionItem.sessionName,
+              }
+            : null));
+  if (primaryAskTarget && primaryAskTarget.serverId && primaryAskTarget.sessionName) {
+    const targetKey = `${primaryAskTarget.serverId}\u0000${primaryAskTarget.sessionName}`;
+    const matchedQuestion = rawPendingQuestionMap.get(targetKey);
+    const signingKey = typeof env.JWT_SIGNING_KEY === 'string' ? env.JWT_SIGNING_KEY.trim() : '';
+    const isMatchedPushEvent = Boolean(
+      pushEventUsedAsUrgentPrompt
+      && (pushEvent?.serverId?.trim() || '') === primaryAskTarget.serverId
+      && pushEvent?.data?.session?.trim() === primaryAskTarget.sessionName,
+    );
+    const pushEventTenantOk = !isMatchedPushEvent
+      || !pushEvent?.data?.userId
+      || pushEvent.data.userId.trim() === userId;
+    if (
+      matchedQuestion
+      && !matchedQuestion.suppressedAuto
+      && !isAutoCreatedSubSessionName(matchedQuestion.sessionName)
+      && matchedQuestion.toolUseId
+      && matchedQuestion.recommendedAnswer
+      && signingKey
+      && pushEventTenantOk
+    ) {
+      const pushMod = await resolvePushModule();
+      const serverOrigin = pushMod.normalizeOriginUrl(env.SERVER_URL);
+      if (serverOrigin && userId) {
+        const suppliedReplyAuth = isMatchedPushEvent && pushEvent?.data?.userId?.trim() === userId
+          ? pushEvent.data.replyAuth?.trim()
+          : undefined;
+        const verifiedSupplied = suppliedReplyAuth
+          ? pushMod.verifyPushReplyBinding(suppliedReplyAuth, signingKey, {
+              userId,
+              serverId: primaryAskTarget.serverId,
+              session: primaryAskTarget.sessionName,
+              toolUseId: matchedQuestion.toolUseId,
+              serverOrigin,
+              nowMs,
+            })
+          : null;
+        const replyAuth = verifiedSupplied?.ok
+          ? suppliedReplyAuth!
+          : pushMod.signPushReplyBinding(signingKey, {
+              userId,
+              serverId: primaryAskTarget.serverId,
+              session: primaryAskTarget.sessionName,
+              toolUseId: matchedQuestion.toolUseId,
+              serverOrigin,
+              iatMs: nowMs,
+            });
+        const questionText = urgentPrompt
+          ?? matchedQuestion.questions?.[0]?.question
+          ?? matchedQuestion.questions?.[0]?.header
+          ?? undefined;
+        const titleText = matchedQuestion.title ?? activeLabel ?? undefined;
+        pendingAsk = sanitizeLiveActivityPendingAsk({
+          serverId: primaryAskTarget.serverId,
+          sessionName: primaryAskTarget.sessionName,
+          toolUseId: matchedQuestion.toolUseId,
+          userId,
+          serverOrigin,
+          replyAuth,
+          recommendedAnswer: matchedQuestion.recommendedAnswer,
+          ...(matchedQuestion.recommendedLabel
+            ? { recommendedLabel: sliceUtf16Safe(matchedQuestion.recommendedLabel, MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH) }
+            : {}),
+          ...(questionText
+            ? { question: sliceUtf16Safe(questionText, MAX_LIVE_ACTIVITY_PENDING_ASK_QUESTION_LENGTH) }
+            : {}),
+          ...(titleText
+            ? { title: sliceUtf16Safe(titleText, MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH) }
+            : {}),
+        });
+      }
+    }
+  }
 
   const effectivePushTypes = resolveEffectiveUserPushTypes(
     userNotificationTypes,
@@ -921,6 +1106,7 @@ async function buildContentStateForUser(
       ...(completedCount !== undefined ? { completedCount } : {}),
       ...(activeLabel ? { activeLabel } : {}),
       ...(urgentPrompt ? { urgentPrompt } : {}),
+      ...(pendingAsk ? { pendingAsk } : {}),
       ...(locale ? { locale } : {}),
       ...(suppressCompletionAlert ? { suppressCompletionAlert: true } : {}),
       activeItems: projection.activeItems,
@@ -1121,6 +1307,7 @@ async function dispatchLiveActivityForUserSerialized(
     includeSubSessionsInLiveActivity,
   } = await buildContentStateForUser(
     db,
+    env,
     userId,
     rawEnabledServerIds,
     userNotificationTypes,
@@ -1237,7 +1424,11 @@ async function dispatchLiveActivityForUserSerialized(
   const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
   const relayUrl = !hasApns ? (configuredRelayUrl || 'https://app.im.codes') : null;
   const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
-  const transport = await resolveTransport(input.transport);
+  const pushMod = await resolvePushModule();
+  const transport = input.transport ?? {
+    sendApnsLiveActivity: pushMod.sendApnsLiveActivity,
+    relayLiveActivityPush: pushMod.relayLiveActivityPush,
+  };
 
   if (isAutonomousSeedOrRotation) {
     const cancelReason = checkRotationCancellation();
@@ -1344,7 +1535,7 @@ async function dispatchLiveActivityForUserSerialized(
       return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: 'unchanged' };
     }
 
-    const livePayload: LiveActivityApnsPayload = {
+    const rawLivePayload: LiveActivityApnsPayload = {
       aps: {
         timestamp: nowSec,
         event: eventKind,
@@ -1353,6 +1544,7 @@ async function dispatchLiveActivityForUserSerialized(
         ...(eventKind === 'end' ? { 'dismissal-date': nowSec + LIVE_ACTIVITY_END_DISMISSAL_SECONDS } : {}),
       },
     };
+    const livePayload = pushMod.buildLiveActivityApnsPayload(rawLivePayload);
 
     let dispatched = 0;
     let unregisteredCount = 0;

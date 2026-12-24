@@ -11,6 +11,9 @@ import {
 } from '../services/live-activity-push.js';
 import {
   cleanStrictLiveActivityDetail,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_ANSWER_LENGTH,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH,
+  MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH,
   sliceUtf16Safe,
   type LiveActivityDetailKind,
 } from '../../../shared/live-activity.js';
@@ -4156,6 +4159,9 @@ export class WsBridge {
     toolUseId?: string;
     eventId?: string;
     eventTs?: number;
+    recommendedAnswer?: string;
+    recommendedLabel?: string;
+    title?: string;
     updatedAt: number;
   }>();
   private readonly suppressedInternalPermissionSessions = new Set<string>();
@@ -13051,6 +13057,10 @@ export class WsBridge {
         sessionName: q.sessionName,
         ...(suppressedAuto ? { suppressedAuto: true } : {}),
         ...(q.waitToken ? { waitToken: q.waitToken } : {}),
+        ...(!suppressedAuto && q.toolUseId ? { toolUseId: q.toolUseId } : {}),
+        ...(!suppressedAuto && q.recommendedAnswer ? { recommendedAnswer: q.recommendedAnswer } : {}),
+        ...(!suppressedAuto && q.recommendedLabel ? { recommendedLabel: q.recommendedLabel } : {}),
+        ...(!suppressedAuto && q.title ? { title: q.title } : {}),
         ...(q.header || q.question
           ? {
               questions: [
@@ -14253,6 +14263,39 @@ export class WsBridge {
               ...(askEventId ? { eventId: askEventId } : {}),
               payload,
             }).trim() || undefined;
+            const hasValidToolUseId = Boolean(
+              askToolUseId && askToolUseId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
+            );
+            const normalizedQuestions = !suppressedAuto && hasValidToolUseId
+              ? normalizeAskQuestionsPayload(
+                  Array.isArray(payload.questions)
+                    ? payload.questions
+                    : (typeof payload.question === 'string' ? [payload] : []),
+                )
+              : [];
+            const defaultRec = !suppressedAuto && hasValidToolUseId
+              ? buildDefaultAskQuestionAnswer(normalizedQuestions)
+              : null;
+            // Never truncate recommendedAnswer: a partial answer would corrupt approval submission.
+            const recommendedAnswer = defaultRec
+              && defaultRec.answer.length <= MAX_LIVE_ACTIVITY_PENDING_ASK_ANSWER_LENGTH
+              && Buffer.byteLength(defaultRec.answer, 'utf8') <= ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES
+              ? defaultRec.answer
+              : undefined;
+            const recommendedLabel = recommendedAnswer && defaultRec?.summaryLabel.trim()
+              ? sliceUtf16Safe(defaultRec.summaryLabel.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH)
+              : undefined;
+            const rawAskTitle = !suppressedAuto
+              ? (
+                  header
+                  || this.activeMainSessions.get(sessionId)?.label
+                  || this.activeSubSessions.get(sessionId)?.label
+                  || sessionId
+                )
+              : '';
+            const askTitle = rawAskTitle && rawAskTitle.trim()
+              ? sliceUtf16Safe(rawAskTitle.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_TITLE_LENGTH)
+              : undefined;
             const waitToken = this.resolveAskQuestionWaitToken(rawEvent, payload);
             this.pendingLiveActivityQuestions.set(sessionId, {
               sessionName: sessionId,
@@ -14262,6 +14305,9 @@ export class WsBridge {
               ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
               ...(askEventId ? { eventId: askEventId } : {}),
               ...(eventTs !== undefined && Number.isFinite(eventTs) ? { eventTs } : {}),
+              ...(recommendedAnswer ? { recommendedAnswer } : {}),
+              ...(recommendedLabel ? { recommendedLabel } : {}),
+              ...(askTitle ? { title: askTitle } : {}),
               waitToken,
               updatedAt: Date.now(),
             });
@@ -14276,6 +14322,9 @@ export class WsBridge {
                 ...(questionBody ? { question: questionBody } : {}),
                 ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
                 ...(askEventId ? { eventId: askEventId } : {}),
+                ...(recommendedAnswer ? { recommendedAnswer } : {}),
+                ...(recommendedLabel ? { recommendedLabel } : {}),
+                ...(askTitle ? { title: askTitle } : {}),
                 waitToken,
               });
             }

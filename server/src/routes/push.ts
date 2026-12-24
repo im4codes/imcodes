@@ -79,6 +79,7 @@ import {
   MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH,
   normalizeLiveActivityCount,
   sanitizeLiveActivityItem,
+  sanitizeLiveActivityPendingAsk,
   type LiveActivityContentState,
 } from '../../../shared/live-activity.js';
 import {
@@ -1881,6 +1882,7 @@ function sanitizeLiveActivityContentState(state: LiveActivityContentState): Live
   const urgentPrompt = typeof state.urgentPrompt === 'string' && state.urgentPrompt.trim()
     ? state.urgentPrompt.replace(/\s+/g, ' ').trim().slice(0, MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH)
     : undefined;
+  const pendingAsk = sanitizeLiveActivityPendingAsk(state.pendingAsk);
   const locale = typeof state.locale === 'string' && state.locale.trim()
     ? state.locale.trim().slice(0, 32)
     : undefined;
@@ -1906,6 +1908,7 @@ function sanitizeLiveActivityContentState(state: LiveActivityContentState): Live
     ...(completedCount !== undefined ? { completedCount } : {}),
     ...(activeLabel ? { activeLabel } : {}),
     ...(urgentPrompt ? { urgentPrompt } : {}),
+    ...(pendingAsk ? { pendingAsk } : {}),
     ...(locale ? { locale } : {}),
     ...(featuredIndex !== undefined ? { featuredIndex } : {}),
     ...(activeItems ? { activeItems } : {}),
@@ -1977,15 +1980,47 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
   const originalAlertBody = alert?.body.trim() ?? '';
   let workingState: LiveActivityContentState = {
     ...state,
+    ...(state.pendingAsk ? { pendingAsk: { ...state.pendingAsk } } : {}),
     ...(state.activeItems ? { activeItems: state.activeItems.map((item) => ({ ...item })) } : {}),
   };
+  if (rawAps.event === 'end' && workingState.pendingAsk) {
+    delete workingState.pendingAsk;
+  }
   let workingAlert = alert ? { ...alert } : undefined;
   let candidate = assemble(workingState, workingAlert);
   if (isSendable(candidate)) return candidate;
 
-  // Step 1: Drop or shrink detail strings across activeItems (tail first).
+  // Step 0: When pendingAsk pushes the payload over 4096 bytes, shrink/drop its
+  // optional display fields first (never truncating recommendedAnswer):
+  // question -> recommendedLabel -> title.
+  if (workingState.pendingAsk) {
+    for (const field of ['question', 'recommendedLabel', 'title'] as const) {
+      const value = workingState.pendingAsk[field];
+      if (!value) continue;
+      const fitted = fitStringFieldToApnsBudget(
+        (v) => {
+          const nextAsk = { ...workingState.pendingAsk!, ...(v ? { [field]: v } : {}) };
+          if (!v) delete nextAsk[field];
+          return assemble({ ...workingState, pendingAsk: nextAsk }, workingAlert) as unknown as Record<string, unknown>;
+        },
+        value,
+        APNS_MAX_PAYLOAD_BYTES,
+      );
+      if (fitted) {
+        workingState.pendingAsk[field] = fitted;
+      } else {
+        delete workingState.pendingAsk[field];
+      }
+      candidate = assemble(workingState, workingAlert);
+      if (isSendable(candidate)) return candidate;
+    }
+  }
+
+  // Step 1a: Drop or shrink detail strings across non-pinned activeItems (tail first).
+  const pinnedIndex = workingState.featuredIndex ?? 0;
   if (workingState.activeItems) {
     for (let i = workingState.activeItems.length - 1; i >= 0; i -= 1) {
+      if (workingState.pendingAsk && i === pinnedIndex) continue;
       const item = workingState.activeItems[i]!;
       if (item.detail) {
         const fittedDetail = fitStringFieldToApnsBudget(
@@ -2006,6 +2041,35 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
         if (isSendable(candidate)) return candidate;
       }
     }
+  }
+
+  // Step 1b: If still over 4096 bytes with pendingAsk attached, drop pendingAsk cleanly
+  // before shrinking the pinned item's detail, urgentPrompt, serverName, or activeItems.
+  if (workingState.pendingAsk) {
+    delete workingState.pendingAsk;
+    candidate = assemble(workingState, workingAlert);
+    if (isSendable(candidate)) return candidate;
+  }
+
+  // Step 1c: Shrink/drop any remaining detail string (e.g. pinned item).
+  if (workingState.activeItems && workingState.activeItems[pinnedIndex]?.detail) {
+    const item = workingState.activeItems[pinnedIndex]!;
+    const fittedDetail = fitStringFieldToApnsBudget(
+      (d) => {
+        const copyItems = workingState.activeItems!.map((entry, idx) => (idx === pinnedIndex ? { ...entry, ...(d ? { detail: d } : {}) } : entry));
+        if (!d) delete copyItems[pinnedIndex]!.detail;
+        return assemble({ ...workingState, activeItems: copyItems }, workingAlert) as unknown as Record<string, unknown>;
+      },
+      item.detail!,
+      APNS_MAX_PAYLOAD_BYTES,
+    );
+    if (fittedDetail) {
+      item.detail = fittedDetail;
+    } else {
+      delete item.detail;
+    }
+    candidate = assemble(workingState, workingAlert);
+    if (isSendable(candidate)) return candidate;
   }
 
   // Step 2: Shrink or drop urgentPrompt.

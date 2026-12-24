@@ -41,6 +41,19 @@ export interface LiveActivityItem {
   sessionName?: string;
 }
 
+export interface LiveActivityPendingAsk {
+  serverId: string;
+  sessionName: string;
+  toolUseId: string;
+  userId: string;
+  serverOrigin: string;
+  replyAuth: string;
+  recommendedAnswer: string;
+  recommendedLabel?: string;
+  question?: string;
+  title?: string;
+}
+
 export interface LiveActivityContentState {
   runningCount: number;
   totalCount?: number;
@@ -48,6 +61,7 @@ export interface LiveActivityContentState {
   completedCount?: number;
   activeLabel?: string;
   urgentPrompt?: string;
+  pendingAsk?: LiveActivityPendingAsk;
   locale?: string;
   featuredIndex?: number;
   activeItems?: LiveActivityItem[];
