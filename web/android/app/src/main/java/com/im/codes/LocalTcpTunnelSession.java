@@ -48,7 +48,7 @@ public final class LocalTcpTunnelSession {
     public static final int HEADER_BYTES = 5;
     public static final int STICKY_MIN_PORT = 1024;
     public static final int MAX_PORT = 65535;
-    public static final int MAX_PREFERRED_PORTS = 8;
+    public static final int MAX_PREFERRED_PORTS = 16;
     public static final int MAX_CHUNK_BYTES = 64 * 1024;
     public static final int MAX_CLIENT_FRAME_BYTES = HEADER_BYTES + MAX_CHUNK_BYTES;
     public static final int MAX_STREAMS_PER_SESSION = 64;

@@ -43,7 +43,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('reuses live tunnel on Refresh and same-port launchToken change, persists sticky preferredPorts, recovers after tunnel drop, and switches port cleanly', async () => {
+  it('reuses live tunnel on Refresh and same-port launchToken change, passes sequential preferredPorts, recovers after tunnel drop, and switches port cleanly', async () => {
     let ticketSeq = 0;
     const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
       ticketSeq += 1;
@@ -97,12 +97,9 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     });
     const firstCall = openMock.mock.calls[0]?.[0] as { wsUrl: string; preferredPorts?: number[] };
     expect(firstCall.wsUrl).toBe('wss://app.im.codes/api/server/srv-1/tcp-tunnel?ticket=t-pc-1');
-    expect(firstCall.preferredPorts?.[0]).toBe(3000);
-    expect(firstCall.preferredPorts?.length).toBeGreaterThanOrEqual(2);
+    expect(firstCall.preferredPorts).toEqual(Array.from({ length: 16 }, (_, i) => 3000 + i));
     expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:45121/app');
-    expect(JSON.parse(localStorage.getItem('imcodes_local_preview_sticky_ports') ?? '{}')).toEqual({
-      'srv-1:3000': 45121,
-    });
+    expect(localStorage.getItem('imcodes_local_preview_sticky_ports')).toBeNull();
 
     // Refresh on a healthy live tunnel reloads iframe in place without closing or reopening
     fireEvent.click(getByText('localWebPreview.refresh'));
@@ -121,7 +118,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     expect(closeMock).not.toHaveBeenCalled();
 
     // Unsolicited WS tunnel drop clears dead iframe, displays error, and Refresh recovers cleanly
-    // while passing the remembered sticky localPort first in preferredPorts
+    // while passing the same sequential preferredPorts starting from targetPort (no drifted MRU)
     await act(async () => {
       for (const fn of closedListeners) fn({ tunnelId: 'tun-1', reason: 'tunnel_ws_closed' });
     });
@@ -133,7 +130,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
       expect(openMock).toHaveBeenCalledTimes(2);
     });
     const secondCall = openMock.mock.calls[1]?.[0] as { wsUrl: string; preferredPorts?: number[] };
-    expect(secondCall.preferredPorts?.slice(0, 2)).toEqual([45121, 3000]);
+    expect(secondCall.preferredPorts).toEqual(Array.from({ length: 16 }, (_, i) => 3000 + i));
     expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:45122/cn/');
 
     // Committed port prop change closes previous tunnel immediately and opens new port
@@ -145,7 +142,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     const lastTicketCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]!;
     expect(JSON.parse(String((lastTicketCall[1] as RequestInit).body))).toEqual({ port: 8080 });
     const thirdCall = openMock.mock.calls[2]?.[0] as { wsUrl: string; preferredPorts?: number[] };
-    expect(thirdCall.preferredPorts?.[0]).toBe(8080);
+    expect(thirdCall.preferredPorts).toEqual(Array.from({ length: 16 }, (_, i) => 8080 + i));
     expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:45123/app');
 
     // Close button closes tunnel
@@ -155,19 +152,19 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     });
     expect(container.querySelector('iframe')).toBeNull();
 
-    // Opening again then unmounting also closes tunnel, and reopening passes remembered sticky port
+    // Opening again then unmounting also closes tunnel, and reopening passes sequential preferredPorts
     fireEvent.click(getByText('localWebPreview.open'));
     await waitFor(() => {
       expect(openMock).toHaveBeenCalledTimes(4);
     });
     const fourthCall = openMock.mock.calls[3]?.[0] as { preferredPorts?: number[] };
-    expect(fourthCall.preferredPorts?.slice(0, 2)).toEqual([45123, 8080]);
+    expect(fourthCall.preferredPorts).toEqual(Array.from({ length: 16 }, (_, i) => 8080 + i));
     unmount();
     await waitFor(() => {
       expect(closeMock).toHaveBeenCalledWith({ tunnelId: 'tun-4' });
     });
 
-    // Fresh mount after unmount still passes the persisted sticky localPort first
+    // Fresh mount after unmount still requests targetPort first sequentially (never drifted old port)
     const remount = render(
       h(LocalWebPreviewPanel as never, { serverId: 'srv-1', port: 8080, path: '/app', launchToken: 4 }),
     );
@@ -175,7 +172,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
       expect(openMock).toHaveBeenCalledTimes(5);
     });
     const fifthCall = openMock.mock.calls[4]?.[0] as { preferredPorts?: number[] };
-    expect(fifthCall.preferredPorts?.slice(0, 2)).toEqual([45124, 8080]);
+    expect(fifthCall.preferredPorts).toEqual(Array.from({ length: 16 }, (_, i) => 8080 + i));
     remount.unmount();
   });
 
@@ -259,6 +256,75 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     expect(openMock).toHaveBeenCalledTimes(1);
     expect(closeMock).not.toHaveBeenCalled();
 
+    unmount();
+  });
+
+  it('preserves uncommitted local path draft when port input is edited with a fixed path prop and no onDraftChange', async () => {
+    let ticketSeq = 0;
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      ticketSeq += 1;
+      const body = init?.body ? JSON.parse(String(init.body)) as { port: number } : { port: 3000 };
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          ticket: `t-fixed-${ticketSeq}`,
+          serverId: 'srv-fixed',
+          port: body.port,
+          wsPath: '/api/server/srv-fixed/tcp-tunnel',
+          expiresAt: Date.now() + 60_000,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let tunSeq = 0;
+    const openMock = vi.fn(async () => {
+      tunSeq += 1;
+      return { tunnelId: `tun-fixed-${tunSeq}`, localPort: 19000 + tunSeq };
+    });
+    const closeMock = vi.fn(async () => true);
+    (window as unknown as { __IMCODES_PC_APP__: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      localTunnel: {
+        open: openMock,
+        close: closeMock,
+        closeAll: vi.fn(async () => true),
+        subscribeClosed: () => () => {},
+      },
+    };
+
+    const { configure } = await import('../src/api.js');
+    configure('https://app.im.codes');
+    const { LocalWebPreviewPanel } = await import('../src/components/LocalWebPreviewPanel.js');
+
+    const { container, getByText, unmount } = render(
+      h(LocalWebPreviewPanel as never, { serverId: 'srv-fixed', port: 3000, path: '/' }),
+    );
+    await waitFor(() => {
+      expect(openMock).toHaveBeenCalledTimes(1);
+    });
+
+    const inputs = container.querySelectorAll('input');
+    const portInput = inputs[0] as HTMLInputElement;
+    const pathInput = inputs[1] as HTMLInputElement;
+
+    // Edit path first, then edit port (no onDraftChange provided)
+    fireEvent.input(pathInput, { currentTarget: { value: '/new-draft' }, target: { value: '/new-draft' } });
+    fireEvent.input(portInput, { currentTarget: { value: '4000' }, target: { value: '4000' } });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(pathInput.value).toBe('/new-draft');
+
+    // Submitting must open port 4000 using the preserved /new-draft path
+    fireEvent.click(getByText('localWebPreview.open'));
+    await waitFor(() => {
+      expect(openMock).toHaveBeenCalledTimes(2);
+    });
+    const lastTicketCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]!;
+    expect(JSON.parse(String((lastTicketCall[1] as RequestInit).body))).toEqual({ port: 4000 });
+    expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:19002/new-draft');
     unmount();
   });
 

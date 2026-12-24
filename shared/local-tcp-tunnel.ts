@@ -42,9 +42,8 @@ export const TCP_TUNNEL_DAEMON_HEADER_BYTES = 6;
 export const LOCAL_PREVIEW_HISTORY_MAX = 10;
 
 export const TCP_TUNNEL_STICKY_MIN_PORT = 1024;
-export const TCP_TUNNEL_STICKY_HASH_RANGE_START = 43000;
-export const TCP_TUNNEL_STICKY_HASH_RANGE_SIZE = 16000;
-export const TCP_TUNNEL_MAX_PREFERRED_PORTS = 8;
+export const TCP_TUNNEL_PRIVILEGED_PORT_OFFSET = 10000;
+export const TCP_TUNNEL_MAX_PREFERRED_PORTS = 16;
 
 export const TCP_TUNNEL_LIMITS = {
   MIN_PORT: 1,
@@ -125,36 +124,24 @@ export function sanitizePreferredLocalTunnelPorts(raw: unknown): number[] {
   return out;
 }
 
-function fnv1a32(input: string): number {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < input.length; i += 1) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash >>> 0;
-}
-
 /**
- * Derive ordered non-privileged local loopback port candidates for (serverId, targetPort):
- *   1. lastBoundPort (when valid in 1024..65535)
- *   2. targetPort (when valid in 1024..65535)
- *   3. deterministic FNV-1a hash of `${serverId}:${targetPort}` into 43000..58999
- *   4. secondary deterministic slot `((hash + 97) % 16000) + 43000`
+ * Derive ordered non-privileged local loopback port candidates for `targetPort`:
+ * use `targetPort` directly when in 1024..65535 (or `targetPort + 10000` for
+ * privileged ports 1..1023), incrementing sequentially up to 16 candidates
+ * (clamped at 65535) so occupied ports step up +1 instead of hashing/drifting.
  */
-export function derivePreferredLocalTunnelPorts(
-  serverId: string,
-  targetPort: number,
-  lastBoundPort?: number | null,
-): number[] {
-  const hash = fnv1a32(`${serverId}:${targetPort}`);
-  const primaryHashPort = TCP_TUNNEL_STICKY_HASH_RANGE_START + (hash % TCP_TUNNEL_STICKY_HASH_RANGE_SIZE);
-  const secondaryHashPort = TCP_TUNNEL_STICKY_HASH_RANGE_START + ((hash + 97) % TCP_TUNNEL_STICKY_HASH_RANGE_SIZE);
-  return sanitizePreferredLocalTunnelPorts([
-    lastBoundPort,
-    targetPort,
-    primaryHashPort,
-    secondaryHashPort,
-  ]);
+export function derivePreferredLocalTunnelPorts(targetPort: number): number[] {
+  if (!isValidTcpTunnelPort(targetPort)) return [];
+  const basePort = targetPort >= TCP_TUNNEL_STICKY_MIN_PORT
+    ? targetPort
+    : targetPort + TCP_TUNNEL_PRIVILEGED_PORT_OFFSET;
+  const out: number[] = [];
+  for (let i = 0; i < TCP_TUNNEL_MAX_PREFERRED_PORTS; i += 1) {
+    const candidate = basePort + i;
+    if (candidate > TCP_TUNNEL_LIMITS.MAX_PORT) break;
+    out.push(candidate);
+  }
+  return out;
 }
 
 export function parseTcpTunnelPort(input: unknown): number | null {

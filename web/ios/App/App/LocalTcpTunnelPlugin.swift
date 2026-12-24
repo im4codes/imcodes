@@ -297,7 +297,7 @@ private final class LocalTcpTunnelSession: NSObject {
     static let maxSocketWriteQueueBytes = 4 * 1024 * 1024
     static let stickyMinPort = 1024
     static let maxPort = 65535
-    static let maxPreferredPorts = 8
+    static let maxPreferredPorts = 16
     static let connectTimeoutSeconds: TimeInterval = 10.0
 
     static func sanitizePreferredPorts(_ raw: [Any]) -> [UInt16] {

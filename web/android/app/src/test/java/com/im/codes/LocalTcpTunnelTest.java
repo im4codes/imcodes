@@ -123,9 +123,11 @@ public class LocalTcpTunnelTest {
     public void sanitizeAndBindPreferredPortsFallBackCleanlyToNextCandidateAndEphemeral() throws Exception {
         assertArrayEquals(new int[0], LocalTcpTunnelSession.sanitizePreferredPorts(null));
         assertArrayEquals(
-                new int[] { 18101, 3000, 4000, 5000, 6000, 7000, 8000, 9000 },
+                new int[] { 18101, 18102, 18103, 18104, 18105, 18106, 18107, 18108, 18109, 18110, 18111, 18112, 18113, 18114, 18115, 18116 },
                 LocalTcpTunnelSession.sanitizePreferredPorts(new int[] {
-                        0, -1, 80, 1023, 65536, 18101, 3000, 18101, 4000, 5000, 6000, 7000, 8000, 9000, 10000
+                        0, -1, 80, 1023, 65536,
+                        18101, 18102, 18101, 18103, 18104, 18105, 18106, 18107, 18108,
+                        18109, 18110, 18111, 18112, 18113, 18114, 18115, 18116, 18117, 18118
                 })
         );
 
