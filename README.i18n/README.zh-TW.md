@@ -2,55 +2,82 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-**別再只跟一個 AI 聊天了。指揮一支 AI 軍團。**
+**你的個人 AI 軍團——自託管，個人完全免費。**
 
+> 你的個人 AI 軍團——一個工作台，所有模型與機器盡在掌握。<br>
 > 別再只跟一個 AI 聊天了。指揮一支 AI 軍團。<br>
-> 一個工作台，所有模型與機器盡在掌握。<br>
 > — IM.codes
 
-IM.codes 是一座自託管、源碼可用（[BSL 1.1](#授權條款)）、零廠商綁定的 **AI Agent IM** 工作台，專為同時推進 5–10 個並行專案、管理多台機器的工程師打造——這可能是你需要的最後一個 AI 工作台。記憶、程式碼、文件與工具全部留在你自己的基礎設施中，全面採用 **SDK 原生接入**（零 `tmux` 依賴），自由混用或隨時切換 18+ 供應商（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等）。
+IM.codes 是一座**自託管、源碼公開、個人完全免費**、零廠商綁定的 **AI Agent IM** 工作台——而且整個產品就是用它自己 **100% 自舉**開發和營運出來的。
+
+**寫程式只是其中一條工作流。** 同一套 **AI 軍團 + 全域任務模式 + 跨機協作 + 遠端控制 + 雲端文件** 閉環，也直接支撐著**多伺服器維運、Office 雲端文件（`DOCX` / `XLSX` / `PPTX`）、定時排程任務、桌面與瀏覽器自動化**。所有記憶、程式碼、文件與工具全部留在你自己的基礎設施中，全面採用 **SDK 原生接入**（零 `tmux` 依賴），自由混用或隨時切換 18+ 供應商（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等）。
 
 > **說明：** 本文件是繁體中文翻譯版。**英文 README（`../README.md`）是規範版本。** 若內容有出入，以英文版為準。
 
-> **免責聲明：** 這是一個持續快速迭代的個人源碼可用專案。不提供任何擔保、SLA，也不保證穩定性、安全性或向後相容性。請自行承擔使用風險。
+> **免責聲明：** 這是一個持續快速迭代的個人源碼公開專案。不提供任何擔保、SLA，也不保證穩定性、安全性或向後相容性。請自行承擔使用風險。
+
+## 實機展示
+
+### 1. 全域任務模式：多任務即時看板與跨廠商自動閉環
+
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/01-global-task-mode-auto-loop.gif"><img src="../landing/media/01-global-task-mode-auto-loop.gif" alt="全域任務模式：多任務即時看板與 Executor × Auditor 自動閉環" width="100%" /></a>
+
+### 2. 多伺服器 7 天額度自動均衡與跨機派活
+
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/02-multi-server-7d-quota-balance.gif"><img src="../landing/media/02-multi-server-7d-quota-balance.gif" alt="多伺服器 7 天額度自動均衡與跨機派活" width="100%" /></a>
+
+### 3. 手機優先遙控：4K 遠端桌面與高速桌面操作
+
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/media/03-phone-first-4k-rd-ocu.gif"><img src="../landing/media/03-phone-first-4k-rd-ocu.gif" alt="手機優先遙控、4K 遠端桌面與高速桌面操作" width="100%" /></a>
 
 ## 為什麼選擇 IM.codes：解決 7 個每天都會遇到的工程痛點
 
-每天同時維護多個儲存庫、伺服器與 AI 編程 Agent 時，一般聊天套殼和 SSH 終端很快就會失控。以下 7 個高頻工程痛點，IM.codes 在同一座工作台一次解決：
+每天同時維護多個儲存庫、伺服器與 AI Agent 時，一般聊天套殼和 SSH 終端很快就會失控。以下 7 個高頻工程痛點，IM.codes 在同一座工作台一次解決：
 
 ### 1. 並行 5–10 個專案，變成 30 個混亂的終端與聊天視窗
-**解法：** **跨伺服器聚合工作台**無論連著多少台伺服器，都能把所有常用專案與任務視窗直接聚合到同一個檢視中，免切伺服器即可秒切並直接派發任務；搭配類 Discord 多伺服器 IM 側欄（**誰在跑、誰卡住、誰做完一眼看清**）與執行緒化子會話。可拖曳分頁、原生 **Split View 分割畫面**（同螢幕即時指揮 Executor 與 Auditor），以及跨端同步的**可固定側欄面板**（檔案瀏覽器、Git Diff、Issues/PR/CI 專案看板、子會話視窗），讓所有專案井然有序。
+**解法：** **全域任務模式（Global Task Mode）**把所有進行中、受阻與已完成的任務聚合成單一即時進度看板（不再靠未讀數或猜測誰卡住）。搭配**跨伺服器聚合工作台**，無論連著多少台伺服器都能在同一檢視免切換直達與派工；類 Discord 多伺服器 IM 側欄與一等公民執行緒化子會話、可拖曳分頁、原生 **Split View 分割畫面**（同螢幕並排指揮 Executor 與 Auditor），以及跨端同步的**可固定側欄面板**（檔案瀏覽器、Git Diff、Issues/PR/CI 專案看板、子會話視窗），讓所有專案井然有序。
 
-### 2. 記憶孤島、壓縮失憶與跨機交接痛苦
-**解法：** IM.codes 只將最終 `assistant.text` 提煉為結構化 **問題 → 解決方案** 記憶（拒絕噪音日誌），搭配本地多語言向量與伺服器端 `pgvector` 自動召回，並以可見記憶卡片（召回原因、相關度、召回次數、最近使用時間）自動同步至**跨視窗、跨專案、跨伺服器與跨模型供應商**——可選個人雲端同步與工作區級共享上下文。**四層抗壓縮持久身份**確保長對話壓縮後鐵律絕不遺失。Agent 還能直接讀取**跨機聊天紀錄**（支援同專案或跨專案）實現秒級同步與無縫交接，搭配訊息釘選鎖定關鍵決策。
+### 2. 記憶孤島、壓縮失憶，以及拋棄式失憶子 Agent
+**解法：** 不同於一次性、用完即忘的拋棄式內建子 Agent，IM.codes 由 **主視窗（Main Window）** 派發可持久化、共用記憶、支援完整對話歷史與雙向互動的一等公民 **子視窗（Sub-Window）**。系統只將最終 `assistant.text` 提煉為結構化 **問題 → 解決方案** 記憶（拒絕噪音日誌），搭配本地多語言向量與伺服器端 `pgvector` 自動召回，並以可見記憶卡片（召回原因、相關度、召回次數、最近使用時間）自動同步至**跨視窗、跨專案、跨伺服器與跨模型供應商**——可選個人雲端同步與工作區級共享上下文。**四層抗壓縮持久身份**確保長對話壓縮後鐵律絕不遺失。Agent 還能直接讀取**跨機聊天紀錄**（支援同專案或跨專案）實現秒級同步與無縫交接，搭配訊息釘選鎖定關鍵決策。
 
 ### 3. 伺服器、Agent 彼此孤立，7 天額度分配不均
-**解法：** 原生跨服 Agent 通訊（跨服 `collab_send`、同服 `imcodes send` / `send_im_message`）內建熔斷保護，讓不同機器上的 Agent 直接互派評審、建置與修復任務。**7 天額度自動均衡**與可設定的**執行池故障切換**會在觸發限額時自動把任務分流至 18+ 原生 SDK 接入中的其他帳號與模型——徹底告別廠商鎖定；**即使只有一台機器**，也可以開多個系統使用者登入不同帳號，當作多個獨立伺服器節點自動平衡額度。透過 **Script 會話**與內建時區感知 **Cron** 排程任務（`cron_create` / `cron_list` / `cron_update` / `cron_delete` 及 `cron_*_self`），將日誌、Webhook 與 CI 失敗直接接進 Agent。
+**解法：** 原生跨服 Agent 通訊（**本機視窗通訊用 `imcodes send` CLI**；**跨伺服器派活統一走 `collab_send`**）內建熔斷保護，讓不同機器上的 Agent 直接互派評審、建置與修復任務。**7 天額度自動均衡**與可設定的**執行池故障切換**會在觸發限額時自動把任務分流至 18+ 原生 SDK 接入中的其他帳號與模型——徹底告別廠商鎖定；**即使只有一台機器**，也可以開多個系統使用者登入不同帳號，當作多個獨立伺服器節點自動平衡額度。透過 **Script 會話**與內建時區感知 **Cron** 排程任務（`cron_create` / `cron_list` / `cron_update` / `cron_delete` 及 `cron_*_self`），將日誌、Webhook、維運告警與 CI 失敗直接接進 Agent。
 
 ### 4. AI 自己批改自己作業，以及多任務在共享測試機上互相踩踏
-**解法：** 旗艦 Brain 將目標拆解為有相依關係的簡報與編號 `[ ][ ]` 清單（`pair_create`、`pair_task_update`），在隔離的 **git worktree** 中派發跨廠商 **`Executor × Auditor`** 配對循環，依結構化 `PASS` / `REWORK` 裁決（`pair_verdict`）收斂至測試與 CI 全綠。**共享資源鎖**（`pair_resource_claim`）徹底避免多任務搶佔同一台測試機、GPU 或目錄。需要更強把關時，可啟用多 Agent **Team 討論**（`audit` / `review` / `discuss` / `brainstorm`，`@@all(config)`）及輪次級**監督執行**（`off` / `supervised` / `supervised_audit`，支援全域 + 單會話雙層自訂指令）。
+**解法：** 推薦省心組合：**Antigravity / Claude 擔任 Brain 主控規劃與決策，Codex 擔任獨立 Auditor 負責挑刺與驗收**——若某位審查者過度保守卡住流程，隨時可臨時切換或替換成其他模型頂上。旗艦 Brain 將目標拆解為有相依關係的簡報與編號 `[ ][ ]` 清單（`pair_create`、`pair_task_update`），在隔離的 **git worktree** 中派發跨廠商 **`Executor × Auditor`** 配對循環，依結構化 `PASS` / `REWORK` 裁決（`pair_verdict`）收斂至測試與 CI 全綠。**共享資源鎖**（`pair_resource_claim`）徹底避免多任務搶佔同一台測試機、GPU 或目錄。需要更強把關時，可啟用多 Agent **Team 討論**（`audit` / `review` / `discuss` / `brainstorm`，`@@all(config)`）及輪次級**監督執行**（`off` / `supervised` / `supervised_audit`，支援全域 + 單會話雙層自訂指令）。
 
 ### 5. 跨機甚至跨太平洋同時控制 AI 與電腦
-**解法：** **手機就是日常工作的核心，完全可以脫離電腦**——原生 iOS/Android App（生物辨識登入、支援自訂熱詞的串流語音）支援隨時語音或文字派工、審批拍板、盯即時進度（鎖定畫面同步更新）、看 diff / 預覽 `localhost`、接管 4K 遠端桌面，與桌面、Web、iPad、**iPhone Duo / 摺疊螢幕**雙螢幕跨展全端即時同步，連 **Apple Watch** 也能查看未讀數、收推播提醒並抬手語音派活。內網 Linux、Windows、macOS 機器透過輕量級 Rust 邊緣端（`imcodes-edge`）註冊為**受控節點**——無需公網 IP、VPN 或連接埠轉發。在任意對話輸入 `^` / `^^(nodeId)` 即可執行受限 `exec_remote`、直連/中繼檔案傳輸、**高速 AI 桌面操控** `computer_use_call`——已升級支援**原生系統 UI 樹讀取與多步批次動作**一次下發執行（遠快於傳統單步截圖點擊；基於 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) MIT 演進）以及迴環 CDP 瀏覽器自動化。瀏覽器或手機端直接開啟內建免費 **4K 遠端桌面（`AIDesk` / `AIDesk.to`）**，支援觸控手勢、虛擬滑鼠與**最多 16 台**多機桌面牆（截圖展示 4 宮格）。`NAT1–NAT3` 優先直連 P2P，`NAT4` 自動回退中繼。
+**解法：** **手機就是日常工作的核心，完全可以脫離電腦**——原生 iOS/Android App（生物辨識登入、支援自訂熱詞的串流語音）採手機優先 **3 步優先順序**：**① 一眼看清任務狀態 → ② 即時語音或文字派工 → ③ 一鍵審批拍板與遠端接管**（鎖定畫面即時同步進度），與桌面、Web、iPad、**iPhone Duo / 摺疊螢幕**雙螢幕跨展全端即時同步，連 **Apple Watch** 也能查看狀態、收推播提醒並抬手語音派活。內網 Linux、Windows、macOS 機器透過輕量級 Rust 邊緣端（`imcodes-edge`）註冊為**受控節點**——無需公網 IP、VPN 或連接埠轉發。在任意對話輸入 `^` / `^^(nodeId)` 即可執行受限 `exec_remote`、直連/中繼檔案傳輸、**高速 AI 桌面操控** `computer_use_call`——已升級支援**原生系統 UI 樹讀取與多步批次動作**一次下發執行（遠快於傳統單步截圖點擊；基於 Leo 的 [Open Computer Use](https://github.com/iFurySt/open-codex-computer-use) MIT 演進）以及迴環 CDP 瀏覽器自動化。瀏覽器或手機端直接開啟內建免費 **4K 遠端桌面（`AIDesk` / `AIDesk.to`）**，支援觸控手勢、虛擬滑鼠與**最多 16 台**多機桌面牆（截圖展示 4 宮格）。`NAT1–NAT3` 優先直連 P2P，`NAT4` 自動回退中繼。
 
 ### 6. 離開電腦後沒法看程式碼、Git Diff 和 `localhost` 即時預覽
 **解法：** 手機與 Web 端內建完整**檔案瀏覽器與 Git 變更**，支援目錄樹、上傳/下載、聊天內本地圖片縮圖與全螢幕燈箱、彩色 `+新增`/`-刪除` Git Diff、語法高亮預覽、HTML 安全渲染預覽及 5 秒自動更新。透過 **WebSocket 通道 `localhost` 即時預覽**（支援 HMR 熱重載）在任意裝置直接預覽本地開發伺服器——無需公網網域或第三方穿透工具。內建 **TCP 連接埠轉發**（`port_forward_*`）與**一鍵全群 OTA 守護行程升級**。
 
 ### 7. 記不住伺服器 IP、維運手冊散落各處、團隊協作不敢放權
-**解法：** 儲存私有**主機別名**並在輸入框透過 `;` / `;;(name)` 引用——跨裝置同步並在頻外解析，再也不用死記一堆 IP。內建 **雲端文件 + ONLYOFFICE / Collabora Online（WOPI）雙引擎 + DocBuilder**，在程式碼旁統一管理規範、維運手冊與 AI Skills，輸入 `&` 即可注入對話，也可讓 Agent 透過 `cloud_docs` MCP 協作建立、轉換與編輯 DOCX/XLSX/PPTX/Markdown。支援依個人或群組對團隊開發機、受控節點、即時會話/子會話與雲端文件進行細粒度 **`viewer` / `participant`** 即時協作（操作者標籤清晰、支援一鍵撤銷），私有群組將個人與家庭裝置嚴格隔離。
+**解法：** 儲存私有**主機別名**並在輸入框透過 `;` / `;;(name)` 引用——跨裝置同步並在頻外解析，再也不用死記一堆 IP。內建 **雲端文件 + ONLYOFFICE / Collabora Online（WOPI）雙引擎 + DocBuilder**，讓 **Office 文件（DOCX / XLSX / PPTX）、維運手冊與 AI Skills 跑在與寫程式、維運完全同一套閉環上**，輸入 `&` 即可注入對話，也可讓 Agent 透過 `cloud_docs` MCP 協作建立、轉換與編輯文件。支援依個人或群組對團隊開發機、受控節點、即時會話/子會話與雲端文件進行細粒度 **`viewer` / `participant`** 即時協作（操作者標籤清晰、支援一鍵撤銷），私有群組將個人與家庭裝置嚴格隔離。
+
+## 傳統做法 vs IM.codes
+
+| 維度 | 傳統做法（聊天套殼 / SSH / 單一 Agent） | IM.codes |
+| --- | --- | --- |
+| **任務與會話編排** | 30 個散落終端與聊天視窗，靠手動翻找誰跑完、誰卡住 | **全域任務模式**即時看板；**主視窗 → 一等公民子視窗**（非拋棄式失憶子 Agent） |
+| **記憶與規則持久性** | 對話壓縮就失憶，換視窗/換模型得重頭貼規則 | 跨機/跨專案/跨廠商 **問題 → 解決方案** 記憶 + **四層抗壓縮持久身份** |
+| **多機通訊與額度利用** | 機器與帳號各自孤立，一台限額另一台空轉 | **本機 `imcodes send` CLI + 跨機 `collab_send`**、**7 天額度自動均衡**、單機多系統使用者拆帳 |
+| **品質把關與並行隔離** | AI 自己批改自己作業，多任務在共享測試機互踩 | 隔離 worktree **`Executor × Auditor`** 循環（推薦 Antigravity/Claude Brain + Codex 審計，可隨時替換）+ 共享資源鎖 |
+| **行動端與遠端控制** | 離電腦就失明，得靠額外遠桌與公網穿透 | 手機優先 3 步閉環 + **Apple Watch**、受控節點、免費 **4K 遠端桌面**、高速桌面操作與 `localhost` 預覽 |
+| **文件與非寫程式工作流** | 寫程式、維運與 Office 文件割裂在 5 套工具裡 | **雲端文件（DOCX / XLSX / PPTX）**、Cron、維運告警與寫程式共用同一套 AI 軍團閉環 |
 
 ## 介面截圖
 
 ### 桌面端
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-sidebar.png"><img src="../landing/imcodes-sidebar.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="24%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="24%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-sidebar.png"><img src="../landing/imcodes-sidebar.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes0.png"><img src="../landing/imcodes0.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes1.png"><img src="../landing/imcodes1.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes2.png"><img src="../landing/imcodes2.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-nodes.png"><img src="../landing/imcodes-nodes.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-clouddocs.png"><img src="../landing/imcodes-clouddocs.png" width="49%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes3.png"><img src="../landing/imcodes3.png" width="49%" /></a>
 </p>
 
 ### iPad / 平板
@@ -70,15 +97,15 @@ IM.codes 是一座自託管、源碼可用（[BSL 1.1](#授權條款)）、零�
 ### 手機端
 
 <p>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="18%" /></a>
-<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="18%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m0.png"><img src="../landing/imcodes-m0.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m1.png"><img src="../landing/imcodes-m1.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m2.png"><img src="../landing/imcodes-m2.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m3.png"><img src="../landing/imcodes-m3.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m4.png"><img src="../landing/imcodes-m4.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m5.png"><img src="../landing/imcodes-m5.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m6.png"><img src="../landing/imcodes-m6.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m7.png"><img src="../landing/imcodes-m7.png" width="32%" /></a>
+<a href="https://raw.githubusercontent.com/im4codes/imcodes/master/landing/imcodes-m8.png"><img src="../landing/imcodes-m8.png" width="32%" /></a>
 </p>
 
 ### Apple Watch
@@ -250,7 +277,7 @@ AI Agent（Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Co
 
 - **守護行程與邊緣端：** 開發機執行輕量 Node.js 守護行程，以 **SDK 優先**的原生 ACP/網路/SDK 協定直連 Claude Code SDK、Codex SDK、Antigravity CLI `agy-sdk`、OpenClaw、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等 18+ 供應商（**零 `tmux` 依賴**）。`tmux`（Linux/macOS）與內建 ConPTY（Windows）僅作為原始 Shell 或舊版 CLI 會話的可選後端。內網受控節點執行 `imcodes-edge`，提供受限遠端執行、檔案傳輸、Computer Use 與 4K 遠端桌面。一切資料都留在你的基礎設施中。
 - **託管 MCP 工具面：** 向受支援的 SDK/ACP 供應商暴露執行期綁定作用域的 stdio MCP，Agent 無法偽造會話、專案、使用者或伺服器身份。涵蓋 **記憶**（`search_memory`、`list_memory_summaries`、`get_memory_sources`、`save_observation`、`save_preference`）、**Task Pairs 與執行池**（`pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update`、`pair_resource_claim`、`execution_pool_get` / `execution_pool_set`）、**受控節點與 Computer Use**（`list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs`、`computer_use_call`）、**雲端文件**（`cloud_docs`）、**通訊**（`send_list_targets`、`send_im_message` / `collab_send`）、**排程任務**（`cron_create`、`cron_list`、`cron_update`、`cron_delete`、`cron_*_self`）、**別名與釘選**（`resolve_alias`、`save_alias`、釘選、語音熱詞）、**能力管理**（`capability_*`）以及 **P2P 連接埠轉發**（`p2p_*`、`port_forward_*`）。UI 即時顯示各供應商就緒狀態與脫敏後的近期工具呼叫。
-- **Agent 間通訊與腳本自動化（`imcodes send`）：** 在任意 Agent 或 `script` 會話中呼叫 `imcodes send`，將日誌監控、Webhook 與 CI 告警直接接進 Agent（內建深度、頻率與廣播熔斷限制）。輸入框快捷符號：`@` 選專案檔案、`@@` 觸發 Team 討論（`@@all(config)` / `@@all+`）、`;` 插入私有別名、`^` 選受控節點、`&` 選雲端文件。
+- **本機 Agent 間通訊與腳本自動化（`imcodes send`）：** 在**本機**任意 Agent 或 `script` 會話中呼叫 `imcodes send` 向本機任意視窗派發訊息，將日誌監控、Webhook 與 CI 告警直接接進 Agent（內建深度、頻率與廣播熔斷限制；**跨伺服器通訊統一使用 `collab_send`**）。輸入框快捷符號：`@` 選專案檔案、`@@` 觸發 Team 討論（`@@all(config)` / `@@all+`）、`;` 插入私有別名、`^` 選受控節點、`&` 選雲端文件。
 
 ```bash
 # Agent 間直連派活與 CI 告警觸發
@@ -344,7 +371,7 @@ while True:
 
 ## 關於
 
-這是一個個人專案。我自己幾乎沒寫程式碼——它基本由 [Claude Code](https://github.com/anthropics/claude-code) 建構完成，[Codex](https://github.com/openai/codex) 和 Antigravity CLI 也提供了大量貢獻。
+這是一個個人專案。一開始是用 [Claude Code](https://github.com/anthropics/claude-code) 起步的；現在完全靠 Antigravity 和 [Codex](https://github.com/openai/codex) 持續開發和交付。再見了 Claude，永遠不見。
 
 ## 免責聲明
 
