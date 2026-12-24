@@ -183,7 +183,6 @@ export const ANDROID_EXCLUDED_SHARED_FILES = new Set([
   'shared/p2p-execution-marker.ts',
   'shared/p2p-mcp-tools.ts',
   'shared/p2p-participant.ts',
-  'shared/p2p-messages.ts',
   'shared/participant-turn-tool-policy.ts',
   'shared/passkey-desktop.ts',
   'shared/pi-agent.ts',

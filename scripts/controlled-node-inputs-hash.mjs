@@ -146,7 +146,6 @@ export const CONTROLLED_NODE_EXCLUDED_SHARED_FILES = new Set([
   'shared/mcp-tool-surface-budget.ts',
   'shared/memory-retention.ts',
   'shared/oauth-config.ts',
-  'shared/p2p-messages.ts',
   'shared/passkey-desktop.ts',
   'shared/password-rules.ts',
   'shared/pc-voice-global.ts',

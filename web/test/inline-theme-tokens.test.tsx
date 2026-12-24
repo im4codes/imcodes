@@ -289,6 +289,6 @@ describe('inline theme tokens and dark-mode fallback preservation', () => {
     expect(shareSrc).not.toMatch(/color:\s*'#6ee7b7'/);
 
     const p2pCfgSrc = fs.readFileSync(path.join(WEB_ROOT, 'src/components/P2pConfigPanel.tsx'), 'utf8');
-    expect(p2pCfgSrc).toContain("background: 'var(--light-danger-bg, rgba(127, 29, 29, 0.22))'");
+    expect(p2pCfgSrc).toContain("color: saveError ? 'var(--light-danger, #fca5a5)' : 'var(--light-warn, #fcd34d)'");
   });
 });
