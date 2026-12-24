@@ -78,6 +78,7 @@ export interface BridgeLiveActivityServerSnapshot {
     suppressedAuto?: boolean;
     waitToken?: string;
   }>;
+  incognitoSessionNames?: string[];
 }
 
 export interface LiveActivityBridgeProvider {
@@ -129,6 +130,7 @@ interface UnresolvedWaitEntry {
   suppressedAuto?: boolean;
   waitToken?: string;
   toolUseId?: string;
+  approvalToolUseId?: string;
   eventId?: string;
   recommendedAnswer?: string;
   recommendedLabel?: string;
@@ -324,6 +326,7 @@ export function recordPendingLiveActivityWait(
     suppressedAuto?: boolean;
     waitToken?: string;
     toolUseId?: string;
+    approvalToolUseId?: string;
     eventId?: string;
     recommendedAnswer?: string;
     recommendedLabel?: string;
@@ -336,7 +339,8 @@ export function recordPendingLiveActivityWait(
   if (!sid || !sname) return;
   const key = `${sid}\u0000${sname}`;
   const cleanToolUseId = normalizeValidAskToolUseId(opts?.toolUseId);
-  const cleanAnswer = cleanToolUseId ? normalizeValidPendingAskAnswer(opts?.recommendedAnswer) : undefined;
+  const cleanApprovalToolUseId = normalizeValidAskToolUseId(opts?.approvalToolUseId);
+  const cleanAnswer = cleanApprovalToolUseId ? normalizeValidPendingAskAnswer(opts?.recommendedAnswer) : undefined;
   const cleanLabel = cleanAnswer && opts?.recommendedLabel?.trim()
     ? sliceUtf16Safe(opts.recommendedLabel.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH)
     : undefined;
@@ -352,6 +356,7 @@ export function recordPendingLiveActivityWait(
     ...(opts?.suppressedAuto ? { suppressedAuto: true } : {}),
     ...(opts?.waitToken?.trim() ? { waitToken: opts.waitToken.trim() } : {}),
     ...(cleanToolUseId ? { toolUseId: cleanToolUseId } : {}),
+    ...(cleanApprovalToolUseId ? { approvalToolUseId: cleanApprovalToolUseId } : {}),
     ...(opts?.eventId?.trim() ? { eventId: opts.eventId.trim() } : {}),
     ...(cleanAnswer ? { recommendedAnswer: cleanAnswer } : {}),
     ...(cleanLabel ? { recommendedLabel: cleanLabel } : {}),
@@ -505,6 +510,27 @@ function isSessionAllowedByAccess(
   return false;
 }
 
+/**
+ * Matches `POST /api/server/:id/session/ask-answer` authorization:
+ * only the server owner or a participant on the target session (or parent for
+ * a sub-session without a direct override) may receive a signed `pendingAsk`.
+ * Ambiguous or missing roles fail closed.
+ */
+function canUserSubmitAskAnswer(
+  access: ResolvedGlobalTaskServerAccess | undefined,
+  sessionName: string,
+  parentSession?: string | null,
+): boolean {
+  if (!access) return false;
+  if (!isSessionAllowedByAccess(access, sessionName, parentSession)) return false;
+  const directRole = access.sessionRoles?.get(sessionName);
+  const parentRole = parentSession ? access.sessionRoles?.get(parentSession) : undefined;
+  const effectiveRole = access.scope === 'sessions'
+    ? (directRole ?? parentRole)
+    : (directRole ?? parentRole ?? access.shareRole);
+  return effectiveRole === 'owner' || effectiveRole === 'participant';
+}
+
 async function resolvePushModule() {
   return import('../routes/push.js');
 }
@@ -618,6 +644,7 @@ async function buildContentStateForUser(
   const subSessions: ScopedSubSession[] = [];
   const subParentByKey = new Map<string, string | null>();
   const suppressedAutoSubKeys = new Set<string>();
+  const incognitoSessionKeys = new Set<string>();
   const rawPendingQuestionMap = new Map<
     string,
     LiveActivityPendingQuestionLike & { serverId: string; suppressedAuto?: boolean }
@@ -627,6 +654,13 @@ async function buildContentStateForUser(
     if (!enabledServerSet.has(bridgeSnap.serverId)) continue;
     const access = accessByServerId.get(bridgeSnap.serverId);
     if (!access) continue;
+
+    for (const incognitoName of bridgeSnap.incognitoSessionNames ?? []) {
+      const cleanName = typeof incognitoName === 'string' ? incognitoName.trim() : '';
+      if (cleanName) {
+        incognitoSessionKeys.add(`${bridgeSnap.serverId}\u0000${cleanName}`);
+      }
+    }
 
     for (const sub of bridgeSnap.subSessions) {
       const parentSession = sub.parentSession ?? null;
@@ -676,6 +710,7 @@ async function buildContentStateForUser(
       if (!sessionName) continue;
       const qServerId = q.serverId?.trim() || bridgeSnap.serverId;
       if (qServerId !== bridgeSnap.serverId) continue;
+      if (incognitoSessionKeys.has(`${qServerId}\u0000${sessionName}`)) continue;
       const parent = subParentByKey.get(`${qServerId}\u0000${sessionName}`) ?? null;
       if (!isSessionAllowedByAccess(access, sessionName, parent)) continue;
       const suppressedAuto = Boolean(
@@ -742,6 +777,10 @@ async function buildContentStateForUser(
       continue;
     }
     if (!enabledServerSet.has(entry.serverId)) continue;
+    if (incognitoSessionKeys.has(key)) {
+      unresolvedWaitByServerSession.delete(key);
+      continue;
+    }
     const access = accessByServerId.get(entry.serverId);
     if (!access) continue;
     const parent = subParentByKey.get(key) ?? null;
@@ -757,7 +796,7 @@ async function buildContentStateForUser(
       continue;
     }
     if (!rawPendingQuestionMap.has(key)) {
-      const eToolUseId = normalizeValidAskToolUseId(entry.toolUseId);
+      const eToolUseId = normalizeValidAskToolUseId(entry.approvalToolUseId);
       const eRecAnswer = eToolUseId ? normalizeValidPendingAskAnswer(entry.recommendedAnswer) : undefined;
       const eRecLabel = eRecAnswer && entry.recommendedLabel
         ? sliceUtf16Safe(entry.recommendedLabel.trim(), MAX_LIVE_ACTIVITY_PENDING_ASK_LABEL_LENGTH)
@@ -837,11 +876,16 @@ async function buildContentStateForUser(
       pushEventStaleBridgeWait = true;
     }
   }
+  const pushEventKey = pushEventSession
+    ? `${pushEvent?.serverId?.trim() || ''}\u0000${pushEventSession}`
+    : '';
+  const pushEventIsIncognito = Boolean(pushEventKey && incognitoSessionKeys.has(pushEventKey));
   const pushEventAllowedInContentState =
     pushEventMatchesAccess
     && !pushEventExcludedBySubFilter
     && !pushEventWaitAutoSuppressed
-    && !pushEventStaleBridgeWait;
+    && !pushEventStaleBridgeWait
+    && !pushEventIsIncognito;
   if (
     pushEventAllowedInContentState
     && waitingInputAllowed
@@ -872,7 +916,7 @@ async function buildContentStateForUser(
         header: pushEvent.title,
         question: pushEvent.body,
         ...(waitToken ? { waitToken } : {}),
-        ...(waitToolUseId ? { toolUseId: waitToolUseId } : {}),
+        ...(waitToolUseId ? { toolUseId: waitToolUseId, approvalToolUseId: waitToolUseId } : {}),
         ...(waitEventId ? { eventId: waitEventId } : {}),
         ...(waitRecAnswer ? { recommendedAnswer: waitRecAnswer } : {}),
         ...(waitRecLabel ? { recommendedLabel: waitRecLabel } : {}),
@@ -975,21 +1019,37 @@ async function buildContentStateForUser(
     ?? cleanLabel(findFirstNonQueuedLiveActivityItem(projection.activeItems)?.label)
     ?? (pushEventAllowedInContentState ? cleanLabel(pushEvent?.title) : undefined);
 
-  const pushEventUsedAsUrgentPrompt = Boolean(
+  const topQuestionItem = projection.activeItems.find((item) => item.key?.startsWith('question:'));
+  const pushEventMatchesTopProjection = Boolean(
     pushEventAllowedInContentState
     && isUrgentPromptEventType(pushEvent?.type)
     && pushEvent?.data?.session
-    && cleanUrgentPrompt(pushEvent?.body),
+    && cleanUrgentPrompt(pushEvent?.body)
+    && (
+      !projection.urgentPromptTarget
+      || (
+        (projection.urgentPromptTarget.serverId ?? '') === (pushEvent?.serverId?.trim() || '')
+        && projection.urgentPromptTarget.sessionName === pushEvent.data.session.trim()
+      )
+    )
+    && (
+      !topQuestionItem
+      || (
+        (topQuestionItem.serverId ?? '') === (pushEvent?.serverId?.trim() || '')
+        && topQuestionItem.sessionName === pushEvent.data.session.trim()
+      )
+    ),
   );
-  const urgentPrompt = pushEventUsedAsUrgentPrompt
+  const urgentPrompt = pushEventMatchesTopProjection
     ? cleanUrgentPrompt(pushEvent?.body)
     : cleanUrgentPrompt(projection.urgentPrompt);
 
-  // Align `pendingAsk` strictly with the single session surfaced as `urgentPrompt`
-  // (never falling back to another waiting session) and fail-closed on missing
-  // access, signing key, server origin, toolUseId, or recommendedAnswer.
+  // Align `activeLabel`, `urgentPrompt`, `activeItems`, and `pendingAsk` to the
+  // exact same top waiting question (`serverId` + `sessionName`). Never borrow a
+  // recommendation from another waiting session or let a secondary pushEvent
+  // overwrite the primary waiting session's prompt/approval target.
   let pendingAsk: LiveActivityPendingAsk | undefined;
-  const primaryAskTarget = pushEventUsedAsUrgentPrompt
+  const primaryAskTarget = pushEventMatchesTopProjection
     ? {
         serverId: pushEvent?.serverId?.trim() || '',
         sessionName: pushEvent!.data!.session!.trim(),
@@ -1000,20 +1060,40 @@ async function buildContentStateForUser(
             sessionName: projection.urgentPromptTarget.sessionName,
           }
         : (!projection.urgentPrompt
-            && projection.attentionItem?.stage === 'waiting'
-            && projection.attentionItem.key?.startsWith('question:')
-            && projection.attentionItem.sessionName
+            && topQuestionItem?.sessionName
             ? {
-                serverId: projection.attentionItem.serverId ?? '',
-                sessionName: projection.attentionItem.sessionName,
+                serverId: topQuestionItem.serverId ?? '',
+                sessionName: topQuestionItem.sessionName,
               }
             : null));
-  if (primaryAskTarget && primaryAskTarget.serverId && primaryAskTarget.sessionName) {
+  const matchedVisibleQuestionItem = primaryAskTarget
+    ? projection.activeItems.find(
+        (item) =>
+          item.key?.startsWith('question:')
+          && (item.serverId ?? '') === primaryAskTarget.serverId
+          && item.sessionName === primaryAskTarget.sessionName,
+      )
+    : undefined;
+  const targetIsTopQuestion = Boolean(
+    primaryAskTarget
+    && matchedVisibleQuestionItem
+    && (
+      !topQuestionItem
+      || (
+        (topQuestionItem.serverId ?? '') === primaryAskTarget.serverId
+        && topQuestionItem.sessionName === primaryAskTarget.sessionName
+      )
+    ),
+  );
+  if (primaryAskTarget && targetIsTopQuestion && primaryAskTarget.serverId && primaryAskTarget.sessionName) {
     const targetKey = `${primaryAskTarget.serverId}\u0000${primaryAskTarget.sessionName}`;
     const matchedQuestion = rawPendingQuestionMap.get(targetKey);
+    const primaryAccess = accessByServerId.get(primaryAskTarget.serverId);
+    const primaryParent = subParentByKey.get(targetKey) ?? null;
+    const canApprove = canUserSubmitAskAnswer(primaryAccess, primaryAskTarget.sessionName, primaryParent);
     const signingKey = typeof env.JWT_SIGNING_KEY === 'string' ? env.JWT_SIGNING_KEY.trim() : '';
     const isMatchedPushEvent = Boolean(
-      pushEventUsedAsUrgentPrompt
+      pushEventMatchesTopProjection
       && (pushEvent?.serverId?.trim() || '') === primaryAskTarget.serverId
       && pushEvent?.data?.session?.trim() === primaryAskTarget.sessionName,
     );
@@ -1021,7 +1101,9 @@ async function buildContentStateForUser(
       || !pushEvent?.data?.userId
       || pushEvent.data.userId.trim() === userId;
     if (
-      matchedQuestion
+      canApprove
+      && !incognitoSessionKeys.has(targetKey)
+      && matchedQuestion
       && !matchedQuestion.suppressedAuto
       && !isAutoCreatedSubSessionName(matchedQuestion.sessionName)
       && matchedQuestion.toolUseId
@@ -1059,7 +1141,7 @@ async function buildContentStateForUser(
           ?? matchedQuestion.questions?.[0]?.question
           ?? matchedQuestion.questions?.[0]?.header
           ?? undefined;
-        const titleText = matchedQuestion.title ?? activeLabel ?? undefined;
+        const titleText = matchedVisibleQuestionItem?.label ?? matchedQuestion.title ?? activeLabel ?? undefined;
         pendingAsk = sanitizeLiveActivityPendingAsk({
           serverId: primaryAskTarget.serverId,
           sessionName: primaryAskTarget.sessionName,
@@ -1081,6 +1163,9 @@ async function buildContentStateForUser(
       }
     }
   }
+  const alignedActiveLabel = pendingAsk && matchedVisibleQuestionItem
+    ? (cleanLabel(matchedVisibleQuestionItem.label) ?? activeLabel)
+    : activeLabel;
 
   const effectivePushTypes = resolveEffectiveUserPushTypes(
     userNotificationTypes,
@@ -1104,7 +1189,7 @@ async function buildContentStateForUser(
       totalCount,
       waitingCount,
       ...(completedCount !== undefined ? { completedCount } : {}),
-      ...(activeLabel ? { activeLabel } : {}),
+      ...(alignedActiveLabel ? { activeLabel: alignedActiveLabel } : {}),
       ...(urgentPrompt ? { urgentPrompt } : {}),
       ...(pendingAsk ? { pendingAsk } : {}),
       ...(locale ? { locale } : {}),
@@ -1519,22 +1604,25 @@ async function dispatchLiveActivityForUserSerialized(
       return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: 'reset_cancelled' };
     }
 
-    const nextCursor = computeFeaturedIndexForEvent(eventKind);
+    const computePinnedAskIndex = (): number | undefined => {
+      if (!contentState.pendingAsk || !contentState.activeItems?.length) return undefined;
+      const idx = contentState.activeItems.findIndex(
+        (item) =>
+          item.key?.startsWith('question:')
+          && item.serverId === contentState.pendingAsk!.serverId
+          && item.sessionName === contentState.pendingAsk!.sessionName,
+      );
+      return idx >= 0 ? idx : undefined;
+    };
+    const pinnedAskIndex = computePinnedAskIndex();
+    const nextCursor = eventKind === 'end'
+      ? undefined
+      : (pinnedAskIndex !== undefined
+          ? (isMultiItemActive ? { index: pinnedAskIndex, advanced: false } : undefined)
+          : computeFeaturedIndexForEvent(eventKind));
     const targetContentState: LiveActivityContentState = nextCursor !== undefined
       ? { ...contentState, featuredIndex: nextCursor.index }
       : contentState;
-    const { updatedAt: _omitUpdatedAt, ...digestState } = targetContentState;
-    const targetKey = targets.map((t) => `${t.token_kind}:${t.bundle_id}:${t.token}`).sort().join(',');
-
-    const digest = JSON.stringify({
-      eventKind,
-      digestState,
-      tokens: targetKey,
-    });
-    if (!bypassUnchangedCheck && wasRecentlyDispatched(userId, digest, nowMs)) {
-      return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: 'unchanged' };
-    }
-
     const rawLivePayload: LiveActivityApnsPayload = {
       aps: {
         timestamp: nowSec,
@@ -1545,6 +1633,38 @@ async function dispatchLiveActivityForUserSerialized(
       },
     };
     const livePayload = pushMod.buildLiveActivityApnsPayload(rawLivePayload);
+    const {
+      updatedAt: _omitUpdatedAt,
+      pendingAsk: digestPendingAskRaw,
+      ...digestRest
+    } = livePayload.aps['content-state'];
+    const digestPendingAsk = digestPendingAskRaw
+      ? {
+          serverId: digestPendingAskRaw.serverId,
+          sessionName: digestPendingAskRaw.sessionName,
+          toolUseId: digestPendingAskRaw.toolUseId,
+          userId: digestPendingAskRaw.userId,
+          serverOrigin: digestPendingAskRaw.serverOrigin,
+          recommendedAnswer: digestPendingAskRaw.recommendedAnswer,
+          ...(digestPendingAskRaw.recommendedLabel ? { recommendedLabel: digestPendingAskRaw.recommendedLabel } : {}),
+          ...(digestPendingAskRaw.question ? { question: digestPendingAskRaw.question } : {}),
+          ...(digestPendingAskRaw.title ? { title: digestPendingAskRaw.title } : {}),
+          // Exclude ephemeral iatMs-bearing replyAuth so identical state deduplicates inside DIGEST_TTL_MS.
+        }
+      : undefined;
+    const targetKey = targets.map((t) => `${t.token_kind}:${t.bundle_id}:${t.token}`).sort().join(',');
+
+    const digest = JSON.stringify({
+      eventKind,
+      digestState: {
+        ...digestRest,
+        ...(digestPendingAsk ? { pendingAsk: digestPendingAsk } : {}),
+      },
+      tokens: targetKey,
+    });
+    if (!bypassUnchangedCheck && wasRecentlyDispatched(userId, digest, nowMs)) {
+      return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: 'unchanged' };
+    }
 
     let dispatched = 0;
     let unregisteredCount = 0;

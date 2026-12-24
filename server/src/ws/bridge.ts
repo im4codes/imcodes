@@ -4157,6 +4157,7 @@ export class WsBridge {
     suppressedAuto?: boolean;
     waitToken?: string;
     toolUseId?: string;
+    approvalToolUseId?: string;
     eventId?: string;
     eventTs?: number;
     recommendedAnswer?: string;
@@ -11398,7 +11399,7 @@ export class WsBridge {
         const subLabel = typeof msg.label === 'string' && msg.label.trim() ? msg.label.trim() : undefined;
         const subRuntimeType = agentType ? getSessionRuntimeType(agentType) : undefined;
         this.rejectedIncognitoSubSessions.delete(subSessionName);
-        this.incognitoSessions.add(subSessionName);
+        this.markSessionIncognitoAndClearWaits(subSessionName);
         this.pendingIncognitoSubSessionStarts.set(subSessionName, { id: msg.id, sessionName: subSessionName });
         this.activeSubSessions.set(subSessionName, {
           name: subSessionName,
@@ -12965,6 +12966,14 @@ export class WsBridge {
     scheduleLiveActivityStateUpdate(this.db, this.pushEnv, this.daemonOwnerUserId, options);
   }
 
+  private markSessionIncognitoAndClearWaits(sessionName: string): boolean {
+    const wasKnown = this.incognitoSessions.has(sessionName);
+    this.incognitoSessions.add(sessionName);
+    this.clearLiveActivitySessionTracking(sessionName, true);
+    const clearedWait = this.clearPendingLiveActivityQuestionState(sessionName, { force: true });
+    return !wasKnown || clearedWait;
+  }
+
   private clearLiveActivitySessionTracking(sessionName: string, clearCompleted = false): void {
     this.liveActivityStartedAtBySession.delete(sessionName);
     this.liveActivityStreamingTextBySession.delete(sessionName);
@@ -13057,9 +13066,9 @@ export class WsBridge {
         sessionName: q.sessionName,
         ...(suppressedAuto ? { suppressedAuto: true } : {}),
         ...(q.waitToken ? { waitToken: q.waitToken } : {}),
-        ...(!suppressedAuto && q.toolUseId ? { toolUseId: q.toolUseId } : {}),
-        ...(!suppressedAuto && q.recommendedAnswer ? { recommendedAnswer: q.recommendedAnswer } : {}),
-        ...(!suppressedAuto && q.recommendedLabel ? { recommendedLabel: q.recommendedLabel } : {}),
+        ...(!suppressedAuto && q.approvalToolUseId ? { toolUseId: q.approvalToolUseId } : {}),
+        ...(!suppressedAuto && q.approvalToolUseId && q.recommendedAnswer ? { recommendedAnswer: q.recommendedAnswer } : {}),
+        ...(!suppressedAuto && q.approvalToolUseId && q.recommendedLabel ? { recommendedLabel: q.recommendedLabel } : {}),
         ...(!suppressedAuto && q.title ? { title: q.title } : {}),
         ...(q.header || q.question
           ? {
@@ -13078,6 +13087,7 @@ export class WsBridge {
       mainSessions,
       subSessions,
       pendingQuestions,
+      ...(this.incognitoSessions.size > 0 ? { incognitoSessionNames: [...this.incognitoSessions] } : {}),
     };
   }
 
@@ -14164,11 +14174,20 @@ export class WsBridge {
     }
 
       if (type === 'session_list') {
+        let clearedIncognitoWait = false;
         for (const session of Array.isArray(msg.sessions) ? msg.sessions : []) {
           if (session && typeof session === 'object' && typeof session.name === 'string') {
-            if (isIncognitoSession(session)) this.incognitoSessions.add(session.name);
-            else this.incognitoSessions.delete(session.name);
+            if (isIncognitoSession(session)) {
+              if (this.markSessionIncognitoAndClearWaits(session.name)) {
+                clearedIncognitoWait = true;
+              }
+            } else {
+              this.incognitoSessions.delete(session.name);
+            }
           }
+        }
+        if (clearedIncognitoWait) {
+          this.maybeScheduleLiveActivityUpdate();
         }
       const priorAgentTypeSnapshot = new Map<string, string>();
       for (const [name] of this.activeMainSessions) {
@@ -14207,8 +14226,9 @@ export class WsBridge {
         return;
       }
       if (isIncognitoSession(rawEvent.payload)) {
-        this.incognitoSessions.add(sessionId);
-        this.clearLiveActivitySessionTracking(sessionId, true);
+        if (this.markSessionIncognitoAndClearWaits(sessionId)) {
+          this.maybeScheduleLiveActivityUpdate();
+        }
       }
       if (rawEvent.type !== 'session.state' || (rawEvent.payload as Record<string, unknown> | undefined)?.state !== 'error') {
         this.markIncognitoSubSessionStarted(sessionId);
@@ -14263,17 +14283,23 @@ export class WsBridge {
               ...(askEventId ? { eventId: askEventId } : {}),
               payload,
             }).trim() || undefined;
-            const hasValidToolUseId = Boolean(
-              askToolUseId && askToolUseId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
-            );
-            const normalizedQuestions = !suppressedAuto && hasValidToolUseId
+            // Approval eligibility strictly checks the raw payload.toolUseId string
+            // (matching ordinary ask.question push validation) so non-string values
+            // like objects or booleans can never coerce to signable IDs.
+            const rawPayloadToolUseId = payload.toolUseId;
+            const trimmedRawToolUseId = typeof rawPayloadToolUseId === 'string' ? rawPayloadToolUseId.trim() : '';
+            const approvalToolUseId = trimmedRawToolUseId.length > 0
+              && trimmedRawToolUseId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS
+              ? trimmedRawToolUseId
+              : undefined;
+            const normalizedQuestions = !suppressedAuto && approvalToolUseId
               ? normalizeAskQuestionsPayload(
                   Array.isArray(payload.questions)
                     ? payload.questions
                     : (typeof payload.question === 'string' ? [payload] : []),
                 )
               : [];
-            const defaultRec = !suppressedAuto && hasValidToolUseId
+            const defaultRec = !suppressedAuto && approvalToolUseId
               ? buildDefaultAskQuestionAnswer(normalizedQuestions)
               : null;
             // Never truncate recommendedAnswer: a partial answer would corrupt approval submission.
@@ -14303,6 +14329,7 @@ export class WsBridge {
               ...(questionBody ? { question: questionBody } : {}),
               ...(suppressedAuto ? { suppressedAuto: true } : {}),
               ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
+              ...(!suppressedAuto && approvalToolUseId ? { approvalToolUseId } : {}),
               ...(askEventId ? { eventId: askEventId } : {}),
               ...(eventTs !== undefined && Number.isFinite(eventTs) ? { eventTs } : {}),
               ...(recommendedAnswer ? { recommendedAnswer } : {}),
@@ -14321,6 +14348,7 @@ export class WsBridge {
                 ...(header ? { header } : {}),
                 ...(questionBody ? { question: questionBody } : {}),
                 ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
+                ...(approvalToolUseId ? { approvalToolUseId } : {}),
                 ...(askEventId ? { eventId: askEventId } : {}),
                 ...(recommendedAnswer ? { recommendedAnswer } : {}),
                 ...(recommendedLabel ? { recommendedLabel } : {}),
@@ -15334,7 +15362,7 @@ export class WsBridge {
       return;
     }
     this.rejectedIncognitoSubSessions.delete(subSessionName);
-    this.incognitoSessions.add(subSessionName);
+    this.markSessionIncognitoAndClearWaits(subSessionName);
     this.pendingIncognitoSubSessionStarts.delete(subSessionName);
     this.registerActiveSubSessionFromSync(item);
     const agentType = typeof item.sessionType === 'string' && item.sessionType ? item.sessionType : undefined;
