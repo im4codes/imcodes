@@ -8,6 +8,10 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <dispatch/dispatch.h>
+#include <libproc.h>
 #include <poll.h>
 #include <sysexits.h>
 #include <sys/sysctl.h>
@@ -21,6 +25,8 @@
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -446,12 +452,138 @@ NSString* ShortAxRole(NSString* raw) {
   return raw;
 }
 
-id CopyAxAttr(AXUIElementRef el, CFStringRef attr) {
+id CopyAxAttrWithError(AXUIElementRef el, CFStringRef attr, AXError* outErr) {
   CFTypeRef val = nullptr;
-  if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {
+  AXError err = AXUIElementCopyAttributeValue(el, attr, &val);
+  if (outErr) *outErr = err;
+  if (err != kAXErrorSuccess || !val) {
     return nil;
   }
   return CFBridgingRelease(val);
+}
+
+id CopyAxAttr(AXUIElementRef el, CFStringRef attr) {
+  return CopyAxAttrWithError(el, attr, nullptr);
+}
+
+struct AxDisabledClassification {
+  bool is_target_app_disabled = false;
+  bool proc_path_unavailable = false;
+};
+
+AxDisabledClassification ClassifyAxApiDisabledWithTrust(bool processTrusted, bool procPathAvailable) {
+  if (!processTrusted) {
+    return {false, false};
+  }
+  return {true, !procPathAvailable};
+}
+
+bool IsProcPathAvailable(pid_t pid) {
+  if (pid <= 0) return false;
+  char pathBuf[PROC_PIDPATHINFO_MAXSIZE];
+  std::memset(pathBuf, 0, sizeof(pathBuf));
+  return proc_pidpath(pid, pathBuf, sizeof(pathBuf)) > 0 && pathBuf[0] != '\0';
+}
+
+struct SelectedScreenshotWindow {
+  uint32_t window_id = 0;
+  CGRect bounds = CGRectZero;
+  NSString* title = nil;
+};
+
+SelectedScreenshotWindow SelectLargestInteractiveWindowForPid(
+    NSArray* arr,
+    pid_t targetPid,
+    bool hasFocusedHint,
+    CGRect focusedFrame) {
+  SelectedScreenshotWindow best{};
+  double bestArea = -1.0;
+  if (targetPid <= 0 || !arr || arr.count == 0) return best;
+
+  SelectedScreenshotWindow focusedMatch{};
+  bool hasFocusedMatch = false;
+
+  for (id entryObj in arr) {
+    if (![entryObj isKindOfClass:[NSDictionary class]]) continue;
+    NSDictionary* entry = (NSDictionary*)entryObj;
+    NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
+    if (!pidNum || pidNum.intValue != targetPid) continue;
+    NSNumber* layer = entry[(id)kCGWindowLayer];
+    if (!layer || !IsInteractiveAppWindowLayer(layer.intValue)) continue;
+    NSNumber* alpha = entry[(id)kCGWindowAlpha];
+    if (alpha && alpha.doubleValue <= 0.01) continue;
+    NSNumber* winIdNum = entry[(id)kCGWindowNumber];
+    uint32_t wid = winIdNum ? winIdNum.unsignedIntValue : 0;
+    if (wid == 0) continue;
+    NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
+    CGRect bounds = CGRectZero;
+    if (!boundsDict ||
+        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+      continue;
+    }
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) continue;
+    NSString* title = SanitizeInlineText(entry[(id)kCGWindowName], 160);
+    if (hasFocusedHint && !hasFocusedMatch &&
+        focusedFrame.size.width > 0.0 && focusedFrame.size.height > 0.0 &&
+        BoundsMatchFocusedWindow(bounds, focusedFrame)) {
+      focusedMatch = {wid, bounds, title};
+      hasFocusedMatch = true;
+    }
+    double area = bounds.size.width * bounds.size.height;
+    if (area > bestArea) {
+      bestArea = area;
+      best = {wid, bounds, title};
+    }
+  }
+  if (hasFocusedMatch) return focusedMatch;
+  return best;
+}
+
+uint32_t FindLargestVisibleWindowIdForPid(pid_t pid) {
+  if (pid <= 0) return 0;
+  CFArrayRef list = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID);
+  NSArray* arr = list ? CFBridgingRelease(list) : @[];
+  return SelectLargestInteractiveWindowForPid(arr, pid, false, CGRectZero).window_id;
+}
+
+NSDictionary* BuildAxDisabledResponseForTarget(
+    id reqId,
+    NSString* appName,
+    NSString* bundleId,
+    pid_t pid,
+    uint32_t windowId) {
+  bool trusted = AXIsProcessTrusted();
+  bool procPathAvailable = IsProcPathAvailable(pid);
+  AxDisabledClassification cls = ClassifyAxApiDisabledWithTrust(trusted, procPathAvailable);
+  if (!cls.is_target_app_disabled) {
+    return @{
+      @"id" : reqId ?: @(0),
+      @"ok" : @(false),
+      @"code" : @"macos_ax_untrusted",
+    };
+  }
+  NSString* label = appName.length > 0 ? appName : (bundleId.length > 0 ? bundleId : @"target app");
+  NSString* detail = cls.proc_path_unavailable
+      ? [NSString stringWithFormat:
+            @"macos_target_app_ax_disabled: Accessibility permission is granted, but target app '%@' (pid=%d) returned kAXErrorAPIDisabled (-25211) and its running executable path is unavailable (likely auto-updated on disk while running). Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions.",
+            label, pid]
+      : [NSString stringWithFormat:
+            @"macos_target_app_ax_disabled: Accessibility permission is granted, but target app '%@' (pid=%d) returned kAXErrorAPIDisabled (-25211) (likely app/tccd mismatch after on-disk update or Secure Input active). Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions.",
+            label, pid];
+  NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+    @"id" : reqId ?: @(0),
+    @"ok" : @(false),
+    @"code" : @"macos_target_app_ax_disabled",
+    @"detail" : detail,
+    @"procPathUnavailable" : @(cls.proc_path_unavailable),
+  }];
+  if (appName.length > 0) resp[@"app"] = appName;
+  if (bundleId.length > 0) resp[@"appId"] = bundleId;
+  if (pid > 0) resp[@"pid"] = @(pid);
+  if (windowId > 0) resp[@"windowId"] = @(windowId);
+  return resp;
 }
 
 bool ExtractAxFrame(id posVal, id sizeVal, CGRect* outRect) {
@@ -680,6 +812,13 @@ void HandleAxTree(
   if (std::chrono::steady_clock::now() >= deadline) {
     if (rawAppVals) CFRelease(rawAppVals);
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
+  if (appValsErr == kAXErrorAPIDisabled) {
+    if (rawAppVals) CFRelease(rawAppVals);
+    NSString* bundleId = BundleIdForPid(pid);
+    uint32_t winId = FindLargestVisibleWindowIdForPid(pid);
+    WriteJsonLine(BuildAxDisabledResponseForTarget(reqId, resolvedApp, bundleId, pid, winId));
     return;
   }
   NSArray* appVals = (appValsErr == kAXErrorSuccess && rawAppVals)
@@ -974,11 +1113,9 @@ void HandleAxTree(
     }
     if (axErr != kAXErrorSuccess || !rawValues) {
       if (axErr == kAXErrorAPIDisabled) {
-        WriteJsonLine(@{
-          @"id" : reqId,
-          @"ok" : @(false),
-          @"code" : @"macos_ax_untrusted",
-        });
+        NSString* bundleId = BundleIdForPid(pid);
+        uint32_t winId = FindLargestVisibleWindowIdForPid(pid);
+        WriteJsonLine(BuildAxDisabledResponseForTarget(reqId, resolvedApp, bundleId, pid, winId));
         return;
       }
       continue;
@@ -1227,9 +1364,17 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
   AXUIElementRef el = (__bridge AXUIElementRef)snap->elements[static_cast<NSUInteger>(index)];
   AXUIElementSetMessagingTimeout(el, remTimeoutSec());
 
-  id liveRole = CopyAxAttr(el, kAXRoleAttribute);
+  AXError liveRoleErr = kAXErrorSuccess;
+  id liveRole = CopyAxAttrWithError(el, kAXRoleAttribute, &liveRoleErr);
   if (std::chrono::steady_clock::now() >= deadline) {
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
+  if (liveRoleErr == kAXErrorAPIDisabled) {
+    NSString* bundleId = BundleIdForPid(snap->pid);
+    NSString* appName = snap->app_key.empty() ? nil : [NSString stringWithUTF8String:snap->app_key.c_str()];
+    uint32_t winId = FindLargestVisibleWindowIdForPid(snap->pid);
+    WriteJsonLine(BuildAxDisabledResponseForTarget(reqId, appName, bundleId, snap->pid, winId));
     return;
   }
   if (!liveRole) {
@@ -1249,6 +1394,13 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
     AXError perfErr = AXUIElementPerformAction(el, axAct);
     if (perfErr == kAXErrorSuccess) {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
+      return;
+    }
+    if (perfErr == kAXErrorAPIDisabled) {
+      NSString* bundleId = BundleIdForPid(snap->pid);
+      NSString* appName = snap->app_key.empty() ? nil : [NSString stringWithUTF8String:snap->app_key.c_str()];
+      uint32_t winId = FindLargestVisibleWindowIdForPid(snap->pid);
+      WriteJsonLine(BuildAxDisabledResponseForTarget(reqId, appName, bundleId, snap->pid, winId));
       return;
     }
     if (perfErr != kAXErrorActionUnsupported && perfErr != kAXErrorAttributeUnsupported) {
@@ -1343,6 +1495,11 @@ void HandleElementAction(NSDictionary* req, const std::vector<CachedSnapshot>& s
     AXError setErr = AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFTypeRef)value);
     if (setErr == kAXErrorSuccess) {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(true)});
+    } else if (setErr == kAXErrorAPIDisabled) {
+      NSString* bundleId = BundleIdForPid(snap->pid);
+      NSString* appName = snap->app_key.empty() ? nil : [NSString stringWithUTF8String:snap->app_key.c_str()];
+      uint32_t winId = FindLargestVisibleWindowIdForPid(snap->pid);
+      WriteJsonLine(BuildAxDisabledResponseForTarget(reqId, appName, bundleId, snap->pid, winId));
     } else {
       WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"ax_set_value_failed"});
     }
@@ -3219,6 +3376,672 @@ bool IsCuServerInvocation(int argc, char* argv[]) {
          std::strcmp(argv[1], kCuServerFlag) == 0;
 }
 
+// ---------- Native Screenshot Handler (ScreenCaptureKit macOS 14+ / CG fallback macOS 12+) ----------
+
+bool ExtractFiniteDoubleValue(id val, double* out) {
+  if (![val isKindOfClass:[NSNumber class]]) return false;
+  CFTypeRef ref = (__bridge CFTypeRef)val;
+  if (CFGetTypeID(ref) == CFBooleanGetTypeID()) return false;
+  double d = [(NSNumber*)val doubleValue];
+  if (!std::isfinite(d)) return false;
+  *out = d;
+  return true;
+}
+
+bool ValidateAndClampScreenshotRegion(
+    NSDictionary* regionDict,
+    double imgW,
+    double imgH,
+    CGRect* outRect,
+    NSString** outCode) {
+  if (!regionDict || ![regionDict isKindOfClass:[NSDictionary class]]) {
+    if (outCode) *outCode = @"invalid_region";
+    return false;
+  }
+  double x = 0, y = 0, w = 0, h = 0;
+  if (!ExtractFiniteDoubleValue(regionDict[@"x"], &x) ||
+      !ExtractFiniteDoubleValue(regionDict[@"y"], &y) ||
+      !ExtractFiniteDoubleValue(regionDict[@"width"], &w) ||
+      !ExtractFiniteDoubleValue(regionDict[@"height"], &h)) {
+    if (outCode) *outCode = @"invalid_region";
+    return false;
+  }
+  if (w <= 0.0 || h <= 0.0 || x < 0.0 || y < 0.0) {
+    if (outCode) *outCode = @"invalid_region";
+    return false;
+  }
+  if (imgW <= 0.0 || imgH <= 0.0 || x + w > imgW || y + h > imgH) {
+    if (outCode) *outCode = @"invalid_region";
+    return false;
+  }
+  *outRect = CGRectMake(std::floor(x), std::floor(y), std::ceil(w), std::ceil(h));
+  if (outRect->origin.x + outRect->size.width > imgW) {
+    outRect->size.width = imgW - outRect->origin.x;
+  }
+  if (outRect->origin.y + outRect->size.height > imgH) {
+    outRect->size.height = imgH - outRect->origin.y;
+  }
+  if (outRect->size.width <= 0.0 || outRect->size.height <= 0.0) {
+    if (outCode) *outCode = @"invalid_region";
+    return false;
+  }
+  return true;
+}
+
+bool EncodeCgImageForScreenshot(
+    CGImageRef srcImage,
+    NSString* formatRaw,
+    int quality,
+    int maxWidth,
+    NSData** outData,
+    NSString** outMime,
+    int* outWidth,
+    int* outHeight,
+    NSString** outCode) {
+  if (!srcImage) {
+    if (outCode) *outCode = @"screenshot_capture_failed";
+    return false;
+  }
+  NSString* fmt = formatRaw.length > 0 ? formatRaw.lowercaseString : @"jpeg";
+  CFStringRef uti = nullptr;
+  NSString* mime = nil;
+  bool isJpeg = false;
+  if ([fmt isEqualToString:@"jpeg"] || [fmt isEqualToString:@"jpg"]) {
+    uti = CFSTR("public.jpeg");
+    mime = @"image/jpeg";
+    isJpeg = true;
+  } else if ([fmt isEqualToString:@"png"]) {
+    uti = CFSTR("public.png");
+    mime = @"image/png";
+  } else {
+    if (outCode) *outCode = @"invalid_image_format";
+    return false;
+  }
+  int clampedQuality = std::clamp(quality, 1, 100);
+  size_t srcW = CGImageGetWidth(srcImage);
+  size_t srcH = CGImageGetHeight(srcImage);
+  if (srcW == 0 || srcH == 0) {
+    if (outCode) *outCode = @"screenshot_capture_failed";
+    return false;
+  }
+
+  CGImageRef imgToEncode = srcImage;
+  CGImageRef scaledRef = nullptr;
+  size_t finalW = srcW;
+  size_t finalH = srcH;
+  if (maxWidth > 0 && static_cast<size_t>(maxWidth) < srcW) {
+    finalW = static_cast<size_t>(maxWidth);
+    finalH = std::max<size_t>(
+        1,
+        static_cast<size_t>(std::llround(static_cast<double>(srcH) * static_cast<double>(finalW) /
+                                        static_cast<double>(srcW))));
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        nullptr,
+        finalW,
+        finalH,
+        8,
+        0,
+        colorSpace,
+        static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
+            static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+    if (colorSpace) CGColorSpaceRelease(colorSpace);
+    if (ctx) {
+      CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+      CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(finalW), static_cast<CGFloat>(finalH)), srcImage);
+      scaledRef = CGBitmapContextCreateImage(ctx);
+      CGContextRelease(ctx);
+      if (scaledRef) {
+        imgToEncode = scaledRef;
+      }
+    }
+  }
+
+  NSMutableData* destData = [NSMutableData data];
+  CGImageDestinationRef dest =
+      CGImageDestinationCreateWithData((__bridge CFMutableDataRef)destData, uti, 1, nullptr);
+  if (!dest) {
+    if (scaledRef) CGImageRelease(scaledRef);
+    if (outCode) *outCode = @"screenshot_encode_failed";
+    return false;
+  }
+  NSDictionary* props = isJpeg
+      ? @{(__bridge id)kCGImageDestinationLossyCompressionQuality : @(static_cast<double>(clampedQuality) / 100.0)}
+      : @{};
+  CGImageDestinationAddImage(dest, imgToEncode, (__bridge CFDictionaryRef)props);
+  bool finalized = CGImageDestinationFinalize(dest);
+  CFRelease(dest);
+  if (scaledRef) CGImageRelease(scaledRef);
+  if (!finalized || destData.length == 0) {
+    if (outCode) *outCode = @"screenshot_encode_failed";
+    return false;
+  }
+  if (outData) *outData = destData;
+  if (outMime) *outMime = mime;
+  if (outWidth) *outWidth = static_cast<int>(finalW);
+  if (outHeight) *outHeight = static_cast<int>(finalH);
+  return true;
+}
+
+CGDirectDisplayID ResolveDisplayId(id rawDisplay) {
+  uint32_t displayCount = 0;
+  if (CGGetActiveDisplayList(0, nullptr, &displayCount) != kCGErrorSuccess || displayCount == 0) {
+    return CGMainDisplayID();
+  }
+  std::vector<CGDirectDisplayID> displays(displayCount);
+  if (CGGetActiveDisplayList(displayCount, displays.data(), &displayCount) != kCGErrorSuccess || displayCount == 0) {
+    return CGMainDisplayID();
+  }
+  if (!rawDisplay || rawDisplay == (id)kCFNull) {
+    return CGMainDisplayID();
+  }
+  double numericVal = 0;
+  if (!ExtractFiniteDoubleValue(rawDisplay, &numericVal) || numericVal < 0.0 || std::floor(numericVal) != numericVal) {
+    return kCGNullDirectDisplay;
+  }
+  uint64_t val = static_cast<uint64_t>(numericVal);
+  for (uint32_t i = 0; i < displayCount; ++i) {
+    if (displays[i] == static_cast<CGDirectDisplayID>(val)) {
+      return displays[i];
+    }
+  }
+  if (val < displayCount) {
+    return displays[static_cast<size_t>(val)];
+  }
+  return kCGNullDirectDisplay;
+}
+
+struct API_AVAILABLE(macos(14.0)) SckShareableState {
+  std::mutex mu;
+  SCShareableContent* content = nil;
+  bool completed = false;
+  dispatch_semaphore_t sem = nullptr;
+};
+
+struct SckImageState {
+  std::mutex mu;
+  CGImageRef image = nullptr;
+  bool completed = false;
+  dispatch_semaphore_t sem = nullptr;
+
+  ~SckImageState() {
+    if (image) {
+      CGImageRelease(image);
+      image = nullptr;
+    }
+  }
+};
+
+API_AVAILABLE(macos(14.0))
+CGImageRef CaptureImageWithScreenCaptureKit(
+    uint32_t targetWindowId,
+    CGDirectDisplayID targetDisplayId,
+    std::chrono::steady_clock::time_point deadline,
+    bool* outTimedOut) {
+  if (outTimedOut) *outTimedOut = false;
+  if (NSClassFromString(@"SCScreenshotManager") == Nil ||
+      NSClassFromString(@"SCShareableContent") == Nil) {
+    return nullptr;
+  }
+  auto remNs = [&]() -> int64_t {
+    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  deadline - std::chrono::steady_clock::now())
+                  .count();
+    return ns > 0 ? ns : 0;
+  };
+  int64_t waitNs = remNs();
+  if (waitNs <= 0) {
+    if (outTimedOut) *outTimedOut = true;
+    return nullptr;
+  }
+
+  auto shareState = std::make_shared<SckShareableState>();
+  shareState->sem = dispatch_semaphore_create(0);
+  [SCShareableContent
+      getShareableContentExcludingDesktopWindows:YES
+                             onScreenWindowsOnly:YES
+                               completionHandler:^(SCShareableContent* content, NSError* error) {
+                                 (void)error;
+                                 dispatch_semaphore_t semToSignal = nullptr;
+                                 {
+                                   std::lock_guard<std::mutex> lock(shareState->mu);
+                                   if (!shareState->completed) {
+                                     shareState->content = content;
+                                     shareState->completed = true;
+                                   }
+                                   semToSignal = shareState->sem;
+                                 }
+                                 if (semToSignal) dispatch_semaphore_signal(semToSignal);
+                               }];
+
+  if (dispatch_semaphore_wait(shareState->sem, dispatch_time(DISPATCH_TIME_NOW, waitNs)) != 0) {
+    if (outTimedOut) *outTimedOut = true;
+    return nullptr;
+  }
+  SCShareableContent* shareable = nil;
+  {
+    std::lock_guard<std::mutex> lock(shareState->mu);
+    shareable = shareState->content;
+  }
+  if (!shareable) return nullptr;
+
+  SCContentFilter* filter = nil;
+  SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
+  config.showsCursor = NO;
+
+  if (targetWindowId > 0) {
+    SCWindow* matchedWin = nil;
+    for (SCWindow* w in shareable.windows) {
+      if (w.windowID == targetWindowId) {
+        matchedWin = w;
+        break;
+      }
+    }
+    if (!matchedWin) return nullptr;
+    filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:matchedWin];
+    CGFloat scale = 1.0;
+    for (SCDisplay* d in shareable.displays) {
+      if (CGRectIntersectsRect(d.frame, matchedWin.frame)) {
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(d.displayID);
+        if (mode) {
+          size_t logicalW = CGDisplayModeGetWidth(mode);
+          size_t pixelW = CGDisplayModeGetPixelWidth(mode);
+          CGDisplayModeRelease(mode);
+          if (logicalW > 0 && pixelW > logicalW) {
+            scale = static_cast<CGFloat>(pixelW) / static_cast<CGFloat>(logicalW);
+          }
+        }
+        break;
+      }
+    }
+    config.width = std::max<size_t>(1, static_cast<size_t>(std::llround(matchedWin.frame.size.width * scale)));
+    config.height = std::max<size_t>(1, static_cast<size_t>(std::llround(matchedWin.frame.size.height * scale)));
+  } else {
+    SCDisplay* matchedDisplay = nil;
+    for (SCDisplay* d in shareable.displays) {
+      if (d.displayID == targetDisplayId) {
+        matchedDisplay = d;
+        break;
+      }
+    }
+    if (!matchedDisplay && shareable.displays.count > 0) {
+      matchedDisplay = shareable.displays.firstObject;
+    }
+    if (!matchedDisplay) return nullptr;
+    filter = [[SCContentFilter alloc] initWithDisplay:matchedDisplay excludingWindows:@[]];
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(matchedDisplay.displayID);
+    size_t pixelW = matchedDisplay.width;
+    size_t pixelH = matchedDisplay.height;
+    if (mode) {
+      size_t pw = CGDisplayModeGetPixelWidth(mode);
+      size_t ph = CGDisplayModeGetPixelHeight(mode);
+      CGDisplayModeRelease(mode);
+      if (pw > 0 && ph > 0) {
+        pixelW = pw;
+        pixelH = ph;
+      }
+    }
+    config.width = std::max<size_t>(1, pixelW);
+    config.height = std::max<size_t>(1, pixelH);
+  }
+
+  waitNs = remNs();
+  if (waitNs <= 0) {
+    if (outTimedOut) *outTimedOut = true;
+    return nullptr;
+  }
+
+  auto imgState = std::make_shared<SckImageState>();
+  imgState->sem = dispatch_semaphore_create(0);
+  [SCScreenshotManager
+      captureImageWithFilter:filter
+               configuration:config
+           completionHandler:^(CGImageRef sampleBufferImage, NSError* error) {
+             (void)error;
+             dispatch_semaphore_t semToSignal = nullptr;
+             {
+               std::lock_guard<std::mutex> lock(imgState->mu);
+               if (!imgState->completed) {
+                 if (sampleBufferImage) {
+                   imgState->image = CGImageRetain(sampleBufferImage);
+                 }
+                 imgState->completed = true;
+               }
+               semToSignal = imgState->sem;
+             }
+             if (semToSignal) dispatch_semaphore_signal(semToSignal);
+           }];
+
+  if (dispatch_semaphore_wait(imgState->sem, dispatch_time(DISPATCH_TIME_NOW, waitNs)) != 0) {
+    if (outTimedOut) *outTimedOut = true;
+    return nullptr;
+  }
+  CGImageRef outImg = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(imgState->mu);
+    if (imgState->image) {
+      outImg = CGImageRetain(imgState->image);
+    }
+  }
+  return outImg;
+}
+
+CGImageRef CaptureImageLegacy(uint32_t targetWindowId, CGDirectDisplayID targetDisplayId) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  if (targetWindowId > 0) {
+    return CGWindowListCreateImage(
+        CGRectNull,
+        kCGWindowListOptionIncludingWindow,
+        targetWindowId,
+        kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+  }
+  return CGDisplayCreateImage(targetDisplayId);
+#pragma clang diagnostic pop
+}
+
+void HandleScreenshot(NSDictionary* req) {
+  id reqId = req[@"id"] ?: @(0);
+  if (!CGPreflightScreenCaptureAccess()) {
+    WriteJsonLine(@{
+      @"id" : reqId,
+      @"ok" : @(false),
+      @"code" : @"macos_screen_recording_denied",
+      @"detail" : @"Screen Recording permission is not granted for aiDesk.to.",
+    });
+    return;
+  }
+
+  auto deadline = ComputeRequestDeadline(req, 5000);
+  NSString* reqApp = [req[@"app"] isKindOfClass:[NSString class]] ? [(NSString*)req[@"app"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : nil;
+  NSString* resolvedApp = reqApp;
+  NSString* resolvedBundleId = nil;
+  uint32_t targetWindowId = 0;
+  CGDirectDisplayID targetDisplayId = CGMainDisplayID();
+
+  if (reqApp.length > 0) {
+    pid_t pid = ResolveTargetAppPid(reqApp, &resolvedApp, deadline);
+    if (pid <= 0) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"window_not_found"});
+      return;
+    }
+    resolvedBundleId = BundleIdForPid(pid);
+    CGRect focusedFrame = CGRectZero;
+    bool timedOutHint = false;
+    bool hasFocusedHint = QueryAxFocusedWindowHint(pid, deadline, &focusedFrame, nullptr, &timedOutHint);
+    if (std::chrono::steady_clock::now() >= deadline) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+      return;
+    }
+    CFArrayRef list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    NSArray* arr = list ? CFBridgingRelease(list) : @[];
+    SelectedScreenshotWindow sel = SelectLargestInteractiveWindowForPid(arr, pid, hasFocusedHint, focusedFrame);
+    if (sel.window_id == 0) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"window_not_found"});
+      return;
+    }
+    targetWindowId = sel.window_id;
+  } else {
+    id rawDisplay = req[@"display"] ?: req[@"screen"];
+    targetDisplayId = ResolveDisplayId(rawDisplay);
+    if (targetDisplayId == kCGNullDirectDisplay) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_display"});
+      return;
+    }
+  }
+
+  NSString* format = [req[@"imageFormat"] isKindOfClass:[NSString class]] ? req[@"imageFormat"] : @"jpeg";
+  int quality = 80;
+  double rawQ = 0;
+  if (req[@"imageQuality"] && req[@"imageQuality"] != (id)kCFNull) {
+    if (!ExtractFiniteDoubleValue(req[@"imageQuality"], &rawQ) || rawQ < 1.0 || rawQ > 100.0) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_image_quality"});
+      return;
+    }
+    quality = static_cast<int>(std::llround(rawQ));
+  }
+  int maxWidth = 0;
+  double rawMw = 0;
+  if (req[@"imageMaxWidth"] && req[@"imageMaxWidth"] != (id)kCFNull) {
+    if (!ExtractFiniteDoubleValue(req[@"imageMaxWidth"], &rawMw) || rawMw < 1.0) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_image_max_width"});
+      return;
+    }
+    maxWidth = static_cast<int>(std::llround(rawMw));
+  }
+
+  NSDictionary* regionDict = nil;
+  if (req[@"region"] && req[@"region"] != (id)kCFNull) {
+    if (![req[@"region"] isKindOfClass:[NSDictionary class]]) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_region"});
+      return;
+    }
+    regionDict = (NSDictionary*)req[@"region"];
+    CGRect preRect = CGRectZero;
+    NSString* preCode = nil;
+    if (!ValidateAndClampScreenshotRegion(regionDict, 1e9, 1e9, &preRect, &preCode)) {
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : preCode ?: @"invalid_region"});
+      return;
+    }
+  }
+
+  if (std::chrono::steady_clock::now() >= deadline) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
+
+  CGImageRef captured = nullptr;
+  bool sckTimedOut = false;
+  if (@available(macOS 14.0, *)) {
+    captured = CaptureImageWithScreenCaptureKit(targetWindowId, targetDisplayId, deadline, &sckTimedOut);
+  }
+  if (sckTimedOut || std::chrono::steady_clock::now() >= deadline) {
+    if (captured) CGImageRelease(captured);
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
+  if (!captured) {
+    captured = CaptureImageLegacy(targetWindowId, targetDisplayId);
+  }
+  if (!captured) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"screenshot_capture_failed"});
+    return;
+  }
+
+  CGImageRef finalImg = captured;
+  CGImageRef croppedRef = nullptr;
+  if (regionDict) {
+    CGRect cropRect = CGRectZero;
+    NSString* regionErr = nil;
+    double imgW = static_cast<double>(CGImageGetWidth(captured));
+    double imgH = static_cast<double>(CGImageGetHeight(captured));
+    if (!ValidateAndClampScreenshotRegion(regionDict, imgW, imgH, &cropRect, &regionErr)) {
+      CGImageRelease(captured);
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : regionErr ?: @"invalid_region"});
+      return;
+    }
+    croppedRef = CGImageCreateWithImageInRect(captured, cropRect);
+    if (!croppedRef) {
+      CGImageRelease(captured);
+      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"screenshot_crop_failed"});
+      return;
+    }
+    finalImg = croppedRef;
+  }
+
+  NSData* encodedData = nil;
+  NSString* mimeType = nil;
+  int outW = 0;
+  int outH = 0;
+  NSString* encodeErr = nil;
+  bool encodedOk = EncodeCgImageForScreenshot(
+      finalImg, format, quality, maxWidth, &encodedData, &mimeType, &outW, &outH, &encodeErr);
+  if (croppedRef) CGImageRelease(croppedRef);
+  CGImageRelease(captured);
+  if (!encodedOk || !encodedData) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : encodeErr ?: @"screenshot_encode_failed"});
+    return;
+  }
+
+  NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
+    @"id" : reqId,
+    @"ok" : @(true),
+    @"mimeType" : mimeType ?: @"image/jpeg",
+    @"data" : [encodedData base64EncodedStringWithOptions:0] ?: @"",
+    @"width" : @(outW),
+    @"height" : @(outH),
+  }];
+  if (resolvedApp.length > 0) resp[@"app"] = resolvedApp;
+  if (resolvedBundleId.length > 0) resp[@"appId"] = resolvedBundleId;
+  if (targetWindowId > 0) resp[@"windowId"] = @(targetWindowId);
+  WriteJsonLine(resp);
+}
+
+#ifdef AIDESK_CU_SERVER_UNIT_TEST
+extern "C" int AideskCuTestClassifyAxApiDisabled(
+    bool processTrusted,
+    bool procPathAvailable,
+    bool* outProcPathUnavailable,
+    char* outCodeBuf,
+    size_t outCodeLen) {
+  auto cls = ClassifyAxApiDisabledWithTrust(processTrusted, procPathAvailable);
+  if (outProcPathUnavailable) *outProcPathUnavailable = cls.proc_path_unavailable;
+  const char* code = cls.is_target_app_disabled ? "macos_target_app_ax_disabled" : "macos_ax_untrusted";
+  if (outCodeBuf && outCodeLen > 0) {
+    std::strncpy(outCodeBuf, code, outCodeLen - 1);
+    outCodeBuf[outCodeLen - 1] = '\0';
+  }
+  return cls.is_target_app_disabled ? 1 : 0;
+}
+
+extern "C" uint32_t AideskCuTestSelectLargestWindowForPid(
+    const char* candidatesJson,
+    int targetPid,
+    bool hasFocusedHint,
+    double fx,
+    double fy,
+    double fw,
+    double fh) {
+  @autoreleasepool {
+    if (!candidatesJson) return 0;
+    NSData* data = [NSData dataWithBytes:candidatesJson length:std::strlen(candidatesJson)];
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSArray class]]) return 0;
+    NSMutableArray* cgEntries = [NSMutableArray array];
+    for (id item in (NSArray*)parsed) {
+      if (![item isKindOfClass:[NSDictionary class]]) continue;
+      NSDictionary* d = (NSDictionary*)item;
+      CGRect rect = CGRectMake(
+          [d[@"x"] doubleValue],
+          [d[@"y"] doubleValue],
+          [d[@"w"] doubleValue],
+          [d[@"h"] doubleValue]);
+      NSDictionary* boundsDict = CFBridgingRelease(CGRectCreateDictionaryRepresentation(rect));
+      NSMutableDictionary* entry = [NSMutableDictionary dictionaryWithDictionary:@{
+        (id)kCGWindowOwnerPID : d[@"pid"] ?: @(0),
+        (id)kCGWindowLayer : d[@"layer"] ?: @(0),
+        (id)kCGWindowAlpha : d[@"alpha"] ?: @(1.0),
+        (id)kCGWindowNumber : d[@"windowId"] ?: @(0),
+        (id)kCGWindowBounds : boundsDict ?: @{},
+      }];
+      if (d[@"title"]) entry[(id)kCGWindowName] = d[@"title"];
+      [cgEntries addObject:entry];
+    }
+    auto sel = SelectLargestInteractiveWindowForPid(
+        cgEntries, static_cast<pid_t>(targetPid), hasFocusedHint, CGRectMake(fx, fy, fw, fh));
+    return sel.window_id;
+  }
+}
+
+extern "C" int AideskCuTestValidateAndClampRegion(
+    const char* regionJson,
+    double imgW,
+    double imgH,
+    double* outX,
+    double* outY,
+    double* outW,
+    double* outH,
+    char* outCodeBuf,
+    size_t outCodeLen) {
+  @autoreleasepool {
+    if (!regionJson) return 0;
+    NSData* data = [NSData dataWithBytes:regionJson length:std::strlen(regionJson)];
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSDictionary class]]) {
+      if (outCodeBuf && outCodeLen > 0) {
+        std::strncpy(outCodeBuf, "invalid_region", outCodeLen - 1);
+        outCodeBuf[outCodeLen - 1] = '\0';
+      }
+      return 0;
+    }
+    CGRect outRect = CGRectZero;
+    NSString* code = nil;
+    bool ok = ValidateAndClampScreenshotRegion(
+        (NSDictionary*)parsed, imgW, imgH, &outRect, &code);
+    if (!ok) {
+      if (outCodeBuf && outCodeLen > 0) {
+        const char* cstr = (code ?: @"invalid_region").UTF8String;
+        std::strncpy(outCodeBuf, cstr, outCodeLen - 1);
+        outCodeBuf[outCodeLen - 1] = '\0';
+      }
+      return 0;
+    }
+    if (outX) *outX = outRect.origin.x;
+    if (outY) *outY = outRect.origin.y;
+    if (outW) *outW = outRect.size.width;
+    if (outH) *outH = outRect.size.height;
+    return 1;
+  }
+}
+
+extern "C" int AideskCuTestEncodeSyntheticImage(
+    const char* format,
+    int width,
+    int height,
+    int quality,
+    int maxWidth,
+    char* outMimeBuf,
+    size_t outMimeLen,
+    int* outW,
+    int* outH,
+    size_t* outBase64Len) {
+  @autoreleasepool {
+    if (width <= 0 || height <= 0) return 0;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        nullptr, static_cast<size_t>(width), static_cast<size_t>(height), 8, 0, cs,
+        static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
+            static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+    if (cs) CGColorSpaceRelease(cs);
+    if (!ctx) return 0;
+    CGContextSetRGBFillColor(ctx, 0.2, 0.5, 0.9, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!img) return 0;
+    NSString* fmtStr = format ? [NSString stringWithUTF8String:format] : @"jpeg";
+    NSData* data = nil;
+    NSString* mime = nil;
+    NSString* code = nil;
+    int ew = 0, eh = 0;
+    bool ok = EncodeCgImageForScreenshot(
+        img, fmtStr, quality, maxWidth, &data, &mime, &ew, &eh, &code);
+    CGImageRelease(img);
+    if (!ok || !data) return 0;
+    if (outMimeBuf && outMimeLen > 0) {
+      std::strncpy(outMimeBuf, (mime ?: @"").UTF8String, outMimeLen - 1);
+      outMimeBuf[outMimeLen - 1] = '\0';
+    }
+    if (outW) *outW = ew;
+    if (outH) *outH = eh;
+    if (outBase64Len) *outBase64Len = [data base64EncodedStringWithOptions:0].length;
+    return 1;
+  }
+}
+#endif
+
 int CuServerMain(int argc, char* argv[]) {
   (void)argc;
   (void)argv;
@@ -3251,6 +4074,8 @@ int CuServerMain(int argc, char* argv[]) {
         HandleForeground(req);
       } else if ([op isEqualToString:@"list_apps"]) {
         HandleListApps(req[@"id"]);
+      } else if ([op isEqualToString:@"screenshot"]) {
+        HandleScreenshot(req);
       } else if ([op isEqualToString:@"ax_tree"]) {
         HandleAxTree(req, snapshots, nextGeneration);
       } else if ([op isEqualToString:@"element_action"]) {
@@ -3352,4 +4177,43 @@ extern "C" int AideskCuTestKeyPlan(
     size_t* outModCount,
     char* outErrBuf,
     size_t outErrLen);
+
+extern "C" int AideskCuTestClassifyAxApiDisabled(
+    bool processTrusted,
+    bool procPathAvailable,
+    bool* outProcPathUnavailable,
+    char* outCodeBuf,
+    size_t outCodeLen);
+
+extern "C" uint32_t AideskCuTestSelectLargestWindowForPid(
+    const char* candidatesJson,
+    int targetPid,
+    bool hasFocusedHint,
+    double fx,
+    double fy,
+    double fw,
+    double fh);
+
+extern "C" int AideskCuTestValidateAndClampRegion(
+    const char* regionJson,
+    double imgW,
+    double imgH,
+    double* outX,
+    double* outY,
+    double* outW,
+    double* outH,
+    char* outCodeBuf,
+    size_t outCodeLen);
+
+extern "C" int AideskCuTestEncodeSyntheticImage(
+    const char* format,
+    int width,
+    int height,
+    int quality,
+    int maxWidth,
+    char* outMimeBuf,
+    size_t outMimeLen,
+    int* outW,
+    int* outH,
+    size_t* outBase64Len);
 #endif

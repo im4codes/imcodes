@@ -39,6 +39,9 @@ pub const COMPUTER_USE_SHELL_MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub const COMPUTER_USE_SHELL_CONCURRENCY_LIMIT: usize = 8;
 pub const COMPUTER_USE_MAX_ARGUMENT_BYTES: usize = 256 * 1024;
 pub const COMPUTER_USE_MAX_TEXT_BYTES: usize = 256 * 1024;
+const MACOS_TARGET_APP_AX_DISABLED_CODE: &str = "macos_target_app_ax_disabled";
+const MACOS_SCREENSHOT_UNSUPPORTED_HELPER_CODE: &str = "macos_screenshot_unsupported_by_helper";
+
 pub const COMPUTER_USE_MAX_IMAGE_BASE64_BYTES: usize = 2 * 1024 * 1024;
 pub const COMPUTER_USE_MAX_ERROR_BYTES: usize = 8 * 1024;
 pub const SHELL_SESSION1_OUTPUT_MAX_BYTES: usize = 96 * 1024;
@@ -1896,6 +1899,24 @@ fn validate_computer_use_arguments(
                 return Err("invalid_region".to_string());
             }
         }
+    } else if tool == "screenshot" {
+        if let Some(v) = args.get("app") {
+            if !v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                return Err("invalid_arguments".to_string());
+            }
+        }
+        for key in ["display", "screen"] {
+            if let Some(v) = args.get(key) {
+                if v.as_u64().is_none() {
+                    return Err("invalid_display".to_string());
+                }
+            }
+        }
+        if let Some(v) = args.get("region") {
+            if parse_screen_region(v).is_none() {
+                return Err("invalid_region".to_string());
+            }
+        }
     }
 
     Ok(())
@@ -2266,6 +2287,170 @@ impl ComputerUseManager {
         .await;
     }
 
+    async fn try_fast_screenshot(
+        &self,
+        args: &Map<String, Value>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Option<ComputerUseResultPayload> {
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            if cancel_rx.has_changed().unwrap_or(false) {
+                return Some(ComputerUseResultPayload::failure("authority_revoked", false));
+            }
+            if Instant::now() >= deadline {
+                return Some(ComputerUseResultPayload::failure("deadline_exceeded", true));
+            }
+            let Some(bin) = self.resolve_macos_native_ocu_binary_for_manager() else {
+                return Some(ComputerUseResultPayload::failure(
+                    "macos_screenshot_unavailable: verified aiDesk helper not found",
+                    false,
+                ));
+            };
+            if !is_macos_aidesk_ocu_binary(&bin) {
+                return Some(ComputerUseResultPayload::failure(
+                    "macos_screenshot_unavailable: verified aiDesk helper not found",
+                    false,
+                ));
+            }
+            let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
+            let mut req = Map::new();
+            req.insert("op".to_string(), json!("screenshot"));
+            req.insert("timeoutMs".to_string(), json!(rem_ms));
+            if let Some(app) = optional_nonempty_str(args, "app") {
+                req.insert("app".to_string(), json!(app));
+            }
+            if let Some(d) = args.get("display").or_else(|| args.get("screen")) {
+                req.insert("display".to_string(), d.clone());
+            }
+            if let Some(region) = args.get("region") {
+                req.insert("region".to_string(), region.clone());
+            }
+            if let Some(fmt) = args.get("imageFormat").and_then(|v| v.as_str()) {
+                // aidesk-cu-server encodes jpeg/png via ImageIO; map webp to jpeg before post-processing.
+                let mapped_fmt = if fmt.eq_ignore_ascii_case("webp") { "jpeg" } else { fmt };
+                req.insert("imageFormat".to_string(), json!(mapped_fmt));
+            }
+            if let Some(q) = args.get("imageQuality") {
+                req.insert("imageQuality".to_string(), q.clone());
+            }
+            if let Some(mw) = args.get("imageMaxWidth") {
+                req.insert("imageMaxWidth".to_string(), mw.clone());
+            }
+            match AideskCuServerClient::request_with_state_and_instance(
+                &self.aidesk_cu_client,
+                &bin,
+                req,
+                deadline,
+                cancel_rx,
+            )
+            .await
+            {
+                Ok((_instance_id, val)) => match map_aidesk_screenshot_response(&val) {
+                    Ok(mut payload) => {
+                        compress_desktop_images_if_needed(&mut payload, args, deadline, cancel_rx).await;
+                        if payload.content.iter().any(|item| {
+                            item.get("type").and_then(|v| v.as_str()) == Some("image")
+                                && item
+                                    .get("data")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|d| d.len() > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES)
+                        }) {
+                            return Some(ComputerUseResultPayload::failure(
+                                format!(
+                                    "screenshot_too_large: exceeds max {COMPUTER_USE_MAX_IMAGE_BASE64_BYTES} base64 bytes"
+                                ),
+                                false,
+                            ));
+                        }
+                        Some(payload)
+                    }
+                    Err((msg, timed_out)) => {
+                        Some(ComputerUseResultPayload::failure(msg, timed_out))
+                    }
+                },
+                Err(e) if e == "aidesk_cu_server_op_unsupported" || e == "unknown_op" => {
+                    Some(ComputerUseResultPayload::failure(
+                        format!(
+                            "{MACOS_SCREENSHOT_UNSUPPORTED_HELPER_CODE}: installed aiDesk helper does not support native screenshot; upgrade aiDesk helper"
+                        ),
+                        false,
+                    ))
+                }
+                Err(e) if e == "authority_revoked" => {
+                    Some(ComputerUseResultPayload::failure("authority_revoked", false))
+                }
+                Err(e) if e == "deadline_exceeded" => {
+                    Some(ComputerUseResultPayload::failure("deadline_exceeded", true))
+                }
+                Err(e) => Some(ComputerUseResultPayload::failure(
+                    format!("macos_screenshot_failed: {e}"),
+                    false,
+                )),
+            }
+        }
+        #[cfg(not(all(target_os = "macos", not(test))))]
+        {
+            let _ = (args, deadline, cancel_rx);
+            None
+        }
+    }
+
+    async fn recover_macos_cg_window_not_found(
+        &self,
+        owner_key: &str,
+        args: &Map<String, Value>,
+        win_fast_slot: Option<WinFastInputSlot<'_>>,
+        ocu_payload: &ComputerUseResultPayload,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Option<ComputerUseResultPayload> {
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            let _ = (owner_key, args, win_fast_slot, ocu_payload, deadline, cancel_rx);
+            return None;
+        }
+        #[cfg(any(target_os = "macos", test))]
+        {
+            let err_text = ocu_payload
+                .error
+                .as_deref()
+                .or_else(|| {
+                    ocu_payload
+                        .content
+                        .iter()
+                        .find_map(|item| item.get("text").and_then(|v| v.as_str()))
+                })
+                .unwrap_or("");
+            if !is_cg_window_not_found_error(err_text) {
+                return None;
+            }
+            let ax_err = match self
+                .try_fast_app_state(owner_key, args, win_fast_slot, deadline, cancel_rx)
+                .await
+            {
+                Err((e, false)) if e.contains(MACOS_TARGET_APP_AX_DISABLED_CODE) => e,
+                _ => return None,
+            };
+            let include_img = args.get("includeImage").and_then(|v| v.as_bool()) == Some(true);
+            if !include_img {
+                return Some(compose_cg_window_not_found_recovery(&ax_err, false, None));
+            }
+            let mut shot = self.try_fast_screenshot(args, deadline, cancel_rx).await;
+            if shot.as_ref().is_some_and(|p| {
+                !p.ok && p.error.as_deref().is_some_and(|e| e.contains("window_not_found"))
+            }) && args.contains_key("app")
+            {
+                let mut screen_args = args.clone();
+                screen_args.remove("app");
+                shot = self
+                    .try_fast_screenshot(&screen_args, deadline, cancel_rx)
+                    .await;
+            }
+            Some(compose_cg_window_not_found_recovery(&ax_err, true, shot))
+        }
+    }
+
     async fn try_fast_list_apps(
         &self,
         deadline: Instant,
@@ -2577,6 +2762,16 @@ impl ComputerUseManager {
                                     || val.get("code").and_then(|v| v.as_str()) == Some("deadline_exceeded")
                                 {
                                     return Err(("deadline_exceeded".to_string(), true));
+                                } else if val.get("code").and_then(|v| v.as_str())
+                                    == Some(MACOS_TARGET_APP_AX_DISABLED_CODE)
+                                {
+                                    return Err((
+                                        format_aidesk_cu_server_ax_disabled_error(
+                                            &val,
+                                            req_app.as_deref(),
+                                        ),
+                                        false,
+                                    ));
                                 }
                             }
                             Err(e) if e == "authority_revoked" => {
@@ -4073,6 +4268,10 @@ impl ComputerUseManager {
             if let Some(payload) = self.try_fast_list_apps(deadline, &mut cancel_rx).await {
                 return payload;
             }
+        } else if tool == "screenshot" {
+            if let Some(payload) = self.try_fast_screenshot(args, deadline, &mut cancel_rx).await {
+                return payload;
+            }
         } else if matches!(tool, "accessibility_tree" | "get_app_state") {
             let include_img = args.get("includeImage").and_then(|v| v.as_bool()) == Some(true)
                 || return_state_after == "snapshot";
@@ -4395,6 +4594,21 @@ impl ComputerUseManager {
             }
             Ok((raw, None)) => {
                 let mut payload = normalize_ocu_result(tool, args, &raw);
+                if helper_tool == "get_app_state" && !payload.ok {
+                    if let Some(recovered) = self
+                        .recover_macos_cg_window_not_found(
+                            owner_key,
+                            args,
+                            win_fast_slot,
+                            &payload,
+                            deadline,
+                            &mut cancel_rx,
+                        )
+                        .await
+                    {
+                        return recovered;
+                    }
+                }
                 compress_desktop_images_if_needed(&mut payload, args, deadline, &mut cancel_rx).await;
                 payload
             }
@@ -14880,6 +15094,24 @@ fn macos_short_ax_role(raw: Option<&str>) -> String {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_largest_visible_window_id(details: &[MacosWindowDetail], pid: i64) -> Option<u32> {
+    details
+        .iter()
+        .filter(|d| {
+            d.bounds.pid == pid
+                && is_macos_interactive_app_window_layer(d.bounds.layer)
+                && d.bounds.width > 0.0
+                && d.bounds.height > 0.0
+        })
+        .max_by(|a, b| {
+            let area_a = a.bounds.width * a.bounds.height;
+            let area_b = b.bounds.width * b.bounds.height;
+            area_a.total_cmp(&area_b)
+        })
+        .map(|d| d.window_id)
+}
+
+#[cfg(target_os = "macos")]
 fn macos_native_ax_tree_blocking(
     req_app: Option<&str>,
     max_nodes: usize,
@@ -14956,6 +15188,7 @@ fn macos_native_ax_tree_blocking(
     .ok_or_else(|| NativeAxRunError::Fallback("ax_app_create_failed".to_string()))?;
 
     ax_check_budget(deadline, cancel_flag)?;
+    let mut app_vals_err: i32 = macos_cgevent::K_AX_ERROR_SUCCESS;
     let (focused_win, focused_el, main_win, all_windows, app_menu_bar, app_extras_menu_bar, app_children) = unsafe {
         ax_set_remaining_timeout(app_ax.as_ptr(), deadline);
         let k_fw = cf_string("AXFocusedWindow");
@@ -14997,6 +15230,7 @@ fn macos_native_ax_tree_blocking(
                     0,
                     &mut raw_vals,
                 );
+                app_vals_err = rc;
                 if let Some(vals) = CfOwned::from_retained(raw_vals) {
                     if rc == macos_cgevent::K_AX_ERROR_SUCCESS {
                         let cnt = macos_cgevent::CFArrayGetCount(vals.as_ptr());
@@ -15030,6 +15264,18 @@ fn macos_native_ax_tree_blocking(
         (fw_out, fe_out, mw_out, ws_out, mb_out, emb_out, ch_out)
     };
     ax_check_budget(deadline, cancel_flag)?;
+    if app_vals_err == macos_cgevent::K_AX_ERROR_API_DISABLED {
+        let trusted = unsafe { macos_cgevent::AXIsProcessTrusted() != 0 };
+        let win_id = macos_largest_visible_window_id(&details, pid);
+        return Err(classify_macos_ax_api_disabled(
+            trusted,
+            &resolved_app,
+            app_id.as_deref(),
+            pid,
+            win_id,
+            proc_path.is_none(),
+        ));
+    }
 
     let mut candidates: Vec<(CfOwned, bool, AxWindowPriorityTier)> = Vec::new();
     let push_candidate = |list: &mut Vec<(CfOwned, bool, AxWindowPriorityTier)>,
@@ -15266,7 +15512,16 @@ fn macos_native_ax_tree_blocking(
             // Re-check cancel & deadline immediately after blocking Mach IPC (never publish tail/expired trees).
             ax_check_budget(deadline, cancel_flag)?;
             if ax_err == macos_cgevent::K_AX_ERROR_API_DISABLED {
-                return Err(NativeAxRunError::Fallback("macos_ax_untrusted".to_string()));
+                let trusted = unsafe { macos_cgevent::AXIsProcessTrusted() != 0 };
+                let win_id = macos_largest_visible_window_id(&details, pid);
+                return Err(classify_macos_ax_api_disabled(
+                    trusted,
+                    &resolved_app,
+                    app_id.as_deref(),
+                    pid,
+                    win_id,
+                    proc_path.is_none(),
+                ));
             }
             if ax_err != macos_cgevent::K_AX_ERROR_SUCCESS {
                 return Ok(None);
@@ -23565,6 +23820,167 @@ async fn try_direct_keyboard_type_text(
             DirectInputOutcome::Fallback("direct_keyboard_unsupported_platform".to_string())
         }
     }
+}
+
+fn format_macos_target_app_ax_disabled(
+    app: &str,
+    app_id: Option<&str>,
+    pid: i64,
+    window_id: Option<u32>,
+    proc_path_unavailable: bool,
+    detail: Option<&str>,
+) -> String {
+    if let Some(d) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+        if d.contains(MACOS_TARGET_APP_AX_DISABLED_CODE) {
+            return d.to_string();
+        }
+        return format!("{MACOS_TARGET_APP_AX_DISABLED_CODE}: {d}");
+    }
+    let label = if !app.trim().is_empty() {
+        app.trim()
+    } else {
+        app_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("target app")
+    };
+    let win_suffix = window_id
+        .filter(|w| *w > 0)
+        .map(|w| format!(", windowId={w}"))
+        .unwrap_or_default();
+    let cause = if proc_path_unavailable {
+        "and its running executable path is unavailable (likely auto-updated on disk while running)"
+    } else {
+        "(likely app/tccd mismatch after on-disk update or Secure Input active)"
+    };
+    format!(
+        "{MACOS_TARGET_APP_AX_DISABLED_CODE}: Accessibility permission is granted, but target app '{label}' (pid={pid}{win_suffix}) returned kAXErrorAPIDisabled (-25211) {cause}. Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions."
+    )
+}
+
+fn format_aidesk_cu_server_ax_disabled_error(val: &Value, req_app: Option<&str>) -> String {
+    let app = val
+        .get("app")
+        .and_then(|v| v.as_str())
+        .or(req_app)
+        .unwrap_or("target app");
+    let app_id = val.get("appId").and_then(|v| v.as_str());
+    let pid = val.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
+    let win_id = val
+        .get("windowId")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let proc_path_unavailable = val
+        .get("procPathUnavailable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let detail = val.get("detail").and_then(|v| v.as_str());
+    format_macos_target_app_ax_disabled(app, app_id, pid, win_id, proc_path_unavailable, detail)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_ax_api_disabled(
+    process_trusted: bool,
+    app: &str,
+    app_id: Option<&str>,
+    pid: i64,
+    window_id: Option<u32>,
+    proc_path_unavailable: bool,
+) -> NativeAxRunError {
+    if !process_trusted {
+        return NativeAxRunError::Fallback("macos_ax_untrusted".to_string());
+    }
+    NativeAxRunError::Fatal {
+        error: format_macos_target_app_ax_disabled(
+            app,
+            app_id,
+            pid,
+            window_id,
+            proc_path_unavailable,
+            None,
+        ),
+        timed_out: false,
+        cancelled: false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_cg_window_not_found_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("cgwindownotfound")
+        || (lower.contains("-10005") && lower.contains("apple event"))
+        || (lower.contains("-10005") && lower.contains("window"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn compose_cg_window_not_found_recovery(
+    ax_err: &str,
+    include_img: bool,
+    shot: Option<ComputerUseResultPayload>,
+) -> ComputerUseResultPayload {
+    if !include_img {
+        return ComputerUseResultPayload::failure(ax_err.to_string(), false);
+    }
+    if let Some(shot_payload) = shot {
+        if shot_payload.ok {
+            let mut content = Vec::with_capacity(1 + shot_payload.content.len());
+            content.push(json!({ "type": "text", "text": ax_err }));
+            content.extend(shot_payload.content);
+            return ComputerUseResultPayload::success(content, shot_payload.truncated);
+        }
+    }
+    ComputerUseResultPayload::failure(ax_err.to_string(), false)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn map_aidesk_screenshot_response(val: &Value) -> Result<ComputerUseResultPayload, (String, bool)> {
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        let Some(data) = val
+            .get("data")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(("screenshot_capture_failed".to_string(), false));
+        };
+        let mime = val
+            .get("mimeType")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image/jpeg");
+        return Ok(ComputerUseResultPayload::success(
+            vec![json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime,
+            })],
+            false,
+        ));
+    }
+    let code = val.get("code").and_then(|v| v.as_str()).unwrap_or("screenshot_capture_failed");
+    let timed_out =
+        val.get("timedOut").and_then(|v| v.as_bool()) == Some(true) || code == "deadline_exceeded";
+    if matches!(code, "unknown_op" | "aidesk_cu_server_op_unsupported") {
+        return Err((
+            format!(
+                "{MACOS_SCREENSHOT_UNSUPPORTED_HELPER_CODE}: installed aiDesk helper does not support native screenshot; upgrade aiDesk helper"
+            ),
+            false,
+        ));
+    }
+    if timed_out {
+        return Err(("deadline_exceeded".to_string(), true));
+    }
+    if code == "authority_revoked" {
+        return Err(("authority_revoked".to_string(), false));
+    }
+    let detail = val
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let msg = match detail {
+        Some(d) if d.contains(code) => d.to_string(),
+        Some(d) => format!("{code}: {d}"),
+        None => code.to_string(),
+    };
+    Err((msg, false))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -46649,5 +47065,207 @@ SCREEN=0
                 ocu_tools.lock().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn macos_ax_api_disabled_distinguishes_untrusted_from_target_app_disabled() {
+        // True negative: process untrusted must still report macos_ax_untrusted.
+        match classify_macos_ax_api_disabled(
+            false,
+            "Microsoft Edge",
+            Some("com.microsoft.edgemac"),
+            28774,
+            Some(912),
+            true,
+        ) {
+            NativeAxRunError::Fallback(code) => assert_eq!(code, "macos_ax_untrusted"),
+            other => panic!("expected Fallback(macos_ax_untrusted), got {other:?}"),
+        }
+
+        // Trusted process + target app -25211 must return Fatal(macos_target_app_ax_disabled) with actionable hints.
+        match classify_macos_ax_api_disabled(
+            true,
+            "Microsoft Edge",
+            Some("com.microsoft.edgemac"),
+            28774,
+            Some(912),
+            true,
+        ) {
+            NativeAxRunError::Fatal {
+                error,
+                timed_out,
+                cancelled,
+            } => {
+                assert!(!timed_out);
+                assert!(!cancelled);
+                assert!(error.contains(MACOS_TARGET_APP_AX_DISABLED_CODE), "{error}");
+                assert!(error.contains("Microsoft Edge"), "{error}");
+                assert!(error.contains("pid=28774"), "{error}");
+                assert!(error.contains("windowId=912"), "{error}");
+                assert!(error.contains("auto-updated"), "{error}");
+                assert!(error.contains("browser_*"), "{error}");
+            }
+            other => panic!("expected Fatal(macos_target_app_ax_disabled), got {other:?}"),
+        }
+
+        // Helper JSON with detail vs missing detail both preserve actionable code.
+        let with_detail = format_aidesk_cu_server_ax_disabled_error(
+            &json!({
+                "ok": false,
+                "code": "macos_target_app_ax_disabled",
+                "app": "iTerm2",
+                "pid": 29342,
+                "detail": "custom detail without code"
+            }),
+            Some("iTerm2"),
+        );
+        assert!(with_detail.starts_with(MACOS_TARGET_APP_AX_DISABLED_CODE), "{with_detail}");
+        assert!(with_detail.contains("custom detail without code"), "{with_detail}");
+
+        let without_detail = format_aidesk_cu_server_ax_disabled_error(
+            &json!({
+                "ok": false,
+                "code": "macos_target_app_ax_disabled",
+                "pid": 28774,
+                "windowId": 55,
+                "procPathUnavailable": true
+            }),
+            Some("Microsoft Edge"),
+        );
+        assert!(without_detail.contains(MACOS_TARGET_APP_AX_DISABLED_CODE), "{without_detail}");
+        assert!(without_detail.contains("Microsoft Edge"), "{without_detail}");
+        assert!(without_detail.contains("pid=28774"), "{without_detail}");
+        assert!(without_detail.contains("windowId=55"), "{without_detail}");
+    }
+
+    #[test]
+    fn macos_screenshot_argument_validation_and_response_mapping() {
+        // Valid screenshot args
+        let ok_args: Map<String, Value> = serde_json::from_value(json!({
+            "app": "Microsoft Edge",
+            "display": 0,
+            "imageFormat": "png",
+            "imageQuality": 85,
+            "imageMaxWidth": 1280,
+            "region": { "x": 10, "y": 20, "width": 400, "height": 300 }
+        }))
+        .unwrap();
+        assert_eq!(validate_computer_use_arguments("screenshot", &ok_args), Ok(()));
+        assert_eq!(validate_computer_use_arguments("screenshot", &Map::new()), Ok(()));
+
+        // Fail-closed invalid cases
+        for (bad, expected_err) in [
+            (json!({ "app": "  " }), "invalid_arguments"),
+            (json!({ "display": -1 }), "invalid_display"),
+            (json!({ "screen": "main" }), "invalid_display"),
+            (json!({ "region": { "x": 0, "y": 0, "width": 0, "height": 10 } }), "invalid_region"),
+            (json!({ "region": { "x": -5, "y": 0, "width": 10, "height": 10 } }), "invalid_region"),
+            (json!({ "region": { "x": 0, "y": 0, "width": 10, "height": 10, "extra": 1 } }), "invalid_region"),
+            (json!({ "imageFormat": "bmp" }), "invalid_imageFormat"),
+        ] {
+            let map: Map<String, Value> = serde_json::from_value(bad.clone()).unwrap();
+            assert_eq!(
+                validate_computer_use_arguments("screenshot", &map),
+                Err(expected_err.to_string()),
+                "bad={bad}"
+            );
+        }
+
+        // Response mapping: success
+        let ok_resp = map_aidesk_screenshot_response(&json!({
+            "ok": true,
+            "mimeType": "image/jpeg",
+            "data": "AQID",
+            "width": 1920,
+            "height": 999
+        }))
+        .unwrap();
+        assert!(ok_resp.ok);
+        assert_eq!(ok_resp.content.len(), 1);
+        assert_eq!(ok_resp.content[0]["type"], "image");
+        assert_eq!(ok_resp.content[0]["data"], "AQID");
+        assert_eq!(ok_resp.content[0]["mimeType"], "image/jpeg");
+
+        // Response mapping: legacy helper unknown_op / op_unsupported must NOT leak unsupportedTool("screenshot")
+        for legacy_code in ["unknown_op", "aidesk_cu_server_op_unsupported"] {
+            let err = map_aidesk_screenshot_response(&json!({
+                "ok": false,
+                "code": legacy_code
+            }))
+            .unwrap_err();
+            assert!(!err.1);
+            assert!(err.0.contains(MACOS_SCREENSHOT_UNSUPPORTED_HELPER_CODE), "{err:?}");
+            assert!(!err.0.contains("unsupportedTool"), "{err:?}");
+        }
+
+        // Explicit errors preserved cleanly
+        let denied = map_aidesk_screenshot_response(&json!({
+            "ok": false,
+            "code": "macos_screen_recording_denied",
+            "detail": "Screen Recording permission is not granted."
+        }))
+        .unwrap_err();
+        assert!(!denied.1);
+        assert!(denied.0.contains("macos_screen_recording_denied"), "{denied:?}");
+
+        let timed_out = map_aidesk_screenshot_response(&json!({
+            "ok": false,
+            "code": "deadline_exceeded",
+            "timedOut": true
+        }))
+        .unwrap_err();
+        assert_eq!(timed_out, ("deadline_exceeded".to_string(), true));
+
+        let empty_img = map_aidesk_screenshot_response(&json!({
+            "ok": true,
+            "mimeType": "image/png",
+            "data": ""
+        }))
+        .unwrap_err();
+        assert_eq!(empty_img, ("screenshot_capture_failed".to_string(), false));
+    }
+
+    #[test]
+    fn macos_cg_window_not_found_detection_and_recovery_composition() {
+        assert!(is_cg_window_not_found_error("Apple event error -10005: cgWindowNotFound"));
+        assert!(is_cg_window_not_found_error("cgWindowNotFound"));
+        assert!(is_cg_window_not_found_error("Apple event error -10005"));
+        assert!(!is_cg_window_not_found_error("window_not_found"));
+        assert!(!is_cg_window_not_found_error("macos_ax_untrusted"));
+        assert!(!is_cg_window_not_found_error("deadline_exceeded"));
+
+        let ax_err = "macos_target_app_ax_disabled: restart Edge";
+        let no_img = compose_cg_window_not_found_recovery(ax_err, false, None);
+        assert!(!no_img.ok);
+        assert_eq!(no_img.error.as_deref(), Some(ax_err));
+
+        let shot_ok = ComputerUseResultPayload::success(
+            vec![json!({ "type": "image", "data": "QUJD", "mimeType": "image/jpeg" })],
+            false,
+        );
+        let recovered = compose_cg_window_not_found_recovery(ax_err, true, Some(shot_ok));
+        assert!(recovered.ok);
+        assert_eq!(recovered.content.len(), 2);
+        assert_eq!(recovered.content[0]["type"], "text");
+        assert_eq!(recovered.content[0]["text"], ax_err);
+        assert_eq!(recovered.content[1]["type"], "image");
+        assert_eq!(recovered.content[1]["data"], "QUJD");
+
+        let shot_fail = ComputerUseResultPayload::failure("macos_screen_recording_denied", false);
+        let fallback_err = compose_cg_window_not_found_recovery(ax_err, true, Some(shot_fail));
+        assert!(!fallback_err.ok);
+        assert_eq!(fallback_err.error.as_deref(), Some(ax_err));
+    }
+
+    #[test]
+    fn aidesk_unsupported_screenshot_op_does_not_poison_other_ops() {
+        let mut tracker = AideskUnsupportedOpsCache::default();
+        let sig = Some((PathBuf::from("/tmp/aidesk-agent"), 1000u64, 1234u64));
+        tracker.sync_signature(sig.clone());
+        tracker.mark_op_unsupported(sig.clone(), "screenshot");
+        assert!(tracker.is_op_unsupported(sig.clone(), "screenshot"));
+        assert!(!tracker.is_op_unsupported(sig.clone(), "ax_tree"));
+        assert!(!tracker.is_op_unsupported(sig.clone(), "foreground"));
+        assert!(!tracker.is_op_unsupported(sig, "click"));
     }
 }
