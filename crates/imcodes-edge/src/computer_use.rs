@@ -26040,21 +26040,31 @@ where
     Ok(())
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(all(target_os = "macos", not(test)), test))]
 async fn finalize_native_screenshot_response(
     val: &Value,
     args: &Map<String, Value>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> ComputerUseResultPayload {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return ComputerUseResultPayload::failure("authority_revoked", false);
+    }
+    if remaining_until(deadline).is_zero() {
+        return ComputerUseResultPayload::failure("deadline_exceeded", true);
+    }
     match map_aidesk_screenshot_response(val) {
         Ok(mut payload) => {
+            let cancel_base = cancel_rx.clone();
             if let Err((err, timed_out)) = finalize_screenshot_payload_with(
                 &mut payload,
                 args,
                 true,
-                |data, mime| async move {
-                    compress_desktop_image_b64(&data, &mime, args, deadline, cancel_rx).await
+                |data, mime| {
+                    let mut rx = cancel_base.clone();
+                    async move {
+                        compress_desktop_image_b64(&data, &mime, args, deadline, &mut rx).await
+                    }
                 },
             )
             .await
@@ -47675,6 +47685,56 @@ SCREEN=0
         .await
         .unwrap_err();
         assert_eq!(empty_err, ("screenshot_capture_failed".to_string(), false));
+
+        // Direct production wrapper check: pre-cancelled receiver must not be lost by clone().
+        let (tx, mut pre_canc_rx) = watch::channel(0u64);
+        let _ = tx.send(1);
+        let ok_val = json!({
+            "ok": true,
+            "mimeType": "image/jpeg",
+            "data": "QUJD"
+        });
+        let pre_canc_res = finalize_native_screenshot_response(
+            &ok_val,
+            &args,
+            Instant::now() + Duration::from_secs(5),
+            &mut pre_canc_rx,
+        )
+        .await;
+        assert!(!pre_canc_res.ok);
+        assert_eq!(pre_canc_res.error.as_deref(), Some("authority_revoked"));
+
+        // Direct production wrapper check: valid helper image succeeds cleanly.
+        let (_tx2, mut ok_rx) = watch::channel(0u64);
+        let ok_res = finalize_native_screenshot_response(
+            &ok_val,
+            &args,
+            Instant::now() + Duration::from_secs(5),
+            &mut ok_rx,
+        )
+        .await;
+        assert!(ok_res.ok, "{ok_res:?}");
+        assert_eq!(ok_res.content.len(), 1);
+        assert_eq!(ok_res.content[0]["data"], "QUJD");
+
+        // Direct production wrapper check: oversize image fails closed instead of ok=true empty.
+        let ov_val = json!({
+            "ok": true,
+            "mimeType": "image/jpeg",
+            "data": "A".repeat(COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 16)
+        });
+        let ov_res = finalize_native_screenshot_response(
+            &ov_val,
+            &args,
+            Instant::now() + Duration::from_secs(5),
+            &mut ok_rx,
+        )
+        .await;
+        assert!(!ov_res.ok, "{ov_res:?}");
+        assert!(
+            ov_res.error.as_deref().is_some_and(|e| e.starts_with("screenshot_too_large")),
+            "{ov_res:?}"
+        );
     }
 
     #[tokio::test]
