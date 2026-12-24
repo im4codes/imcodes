@@ -1,4 +1,5 @@
-export const DELIVERABLES_API_PATH = '/api/deliverables' as const;
+export const DELIVERABLES_SUBPATH = '/deliverables' as const;
+export const DELIVERABLES_API_PATH = `/api${DELIVERABLES_SUBPATH}` as const;
 
 export const DELIVERABLE_ITEM_KINDS = {
   LOCAL_FILE: 'local_file',

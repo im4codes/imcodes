@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  DELIVERABLE_ERRORS,
   DELIVERABLE_FILTER_CATEGORIES,
   DELIVERABLE_LIMITS,
   DELIVERABLE_SCOPES,
@@ -131,6 +132,72 @@ function toDeliverableRecord(row: DeliverableRow, items: DeliverableItem[]): Del
   };
 }
 
+/**
+ * Execute multi-query reads under a single REPEATABLE READ READ ONLY MVCC
+ * snapshot so parent rows, child items, total count, and badge counts are
+ * always mutually consistent even under concurrent deletes or replacements.
+ */
+async function withReadSnapshot<T>(db: Database, fn: (snap: Database) => Promise<T>): Promise<T> {
+  if (typeof db.withConnection !== 'function') {
+    return fn(db);
+  }
+  return db.withConnection(async (conn) => {
+    await conn.execute('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    try {
+      const result = await fn(conn);
+      await conn.execute('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        await conn.execute('ROLLBACK');
+      } catch {
+        // preserve original error
+      }
+      throw err;
+    }
+  });
+}
+
+function resolveCohesiveEventCoordinates(
+  existing: DeliverableRow,
+  patch: {
+    serverId?: string | null;
+    sessionName?: string | null;
+    sourceEventId?: string | null;
+    sourceEventTs?: number | null;
+  },
+): {
+  sourceEventId: string | null;
+  sourceEventTs: number | null;
+} {
+  const originChanged = (
+    (patch.serverId !== undefined && (patch.serverId ?? null) !== existing.server_id)
+    || (patch.sessionName !== undefined && (patch.sessionName ?? null) !== existing.session_name)
+  );
+  if (patch.sourceEventId !== undefined) {
+    const nextEventId = patch.sourceEventId ?? null;
+    const sameEvent = nextEventId === existing.source_event_id;
+    const nextEventTs = patch.sourceEventTs !== undefined
+      ? (patch.sourceEventTs ?? null)
+      : (nextEventId && sameEvent ? toNullableNumber(existing.source_event_ts) : null);
+    return { sourceEventId: nextEventId, sourceEventTs: nextEventId ? nextEventTs : null };
+  }
+  if (originChanged) {
+    // Switching to another server/session without supplying a matching event clears stale link.
+    return { sourceEventId: null, sourceEventTs: null };
+  }
+  if (patch.sourceEventTs !== undefined) {
+    return {
+      sourceEventId: existing.source_event_id,
+      sourceEventTs: existing.source_event_id ? (patch.sourceEventTs ?? null) : null,
+    };
+  }
+  return {
+    sourceEventId: existing.source_event_id,
+    sourceEventTs: toNullableNumber(existing.source_event_ts),
+  };
+}
+
 export interface ListDeliverablesParams {
   userId: string;
   scope?: DeliverableScope;
@@ -156,7 +223,12 @@ export type RecordDeliverableDbResult =
 export type UpdateDeliverableDbResult =
   | { status: 'ok'; deliverable: DeliverableRecord }
   | { status: 'not_found' }
+  | { status: 'forbidden' }
   | { status: 'invalid'; message: string };
+
+export type DeleteDeliverableDbResult =
+  | { status: 'ok'; deleted: boolean }
+  | { status: 'forbidden' };
 
 async function lookupServerName(
   tx: Database,
@@ -260,6 +332,20 @@ export async function listDeliverables(
   );
   const offset = (page - 1) * pageSize;
   const scope = params.scope ?? DELIVERABLE_SCOPES.ALL;
+  const effectiveServerId = params.restrictServerId ?? params.serverId;
+  const effectiveSessionName = params.restrictSessionName ?? params.sessionName;
+
+  // Fail closed: scoped queries must never silently widen to all deliverables.
+  if (scope === DELIVERABLE_SCOPES.SERVER && !effectiveServerId) {
+    throw new Error(DELIVERABLE_ERRORS.SCOPE_REQUIRED);
+  }
+  if (scope === DELIVERABLE_SCOPES.PROJECT && !params.projectDir) {
+    throw new Error(DELIVERABLE_ERRORS.SCOPE_REQUIRED);
+  }
+  if (scope === DELIVERABLE_SCOPES.SESSION && !effectiveSessionName) {
+    throw new Error(DELIVERABLE_ERRORS.SCOPE_REQUIRED);
+  }
+
   const where: string[] = ['d.user_id = $1'];
   const values: unknown[] = [params.userId];
   const push = (val: unknown): string => {
@@ -274,14 +360,14 @@ export async function listDeliverables(
     where.push(`d.session_name = ${push(params.restrictSessionName)}`);
   }
 
-  if (scope === DELIVERABLE_SCOPES.SERVER && params.serverId) {
-    where.push(`d.server_id = ${push(params.serverId)}`);
+  if (scope === DELIVERABLE_SCOPES.SERVER && effectiveServerId) {
+    if (!params.restrictServerId) where.push(`d.server_id = ${push(effectiveServerId)}`);
   } else if (scope === DELIVERABLE_SCOPES.PROJECT && params.projectDir) {
-    if (params.serverId) where.push(`d.server_id = ${push(params.serverId)}`);
+    if (effectiveServerId && !params.restrictServerId) where.push(`d.server_id = ${push(effectiveServerId)}`);
     where.push(`d.project_dir = ${push(params.projectDir)}`);
-  } else if (scope === DELIVERABLE_SCOPES.SESSION && params.sessionName) {
-    if (params.serverId) where.push(`d.server_id = ${push(params.serverId)}`);
-    where.push(`d.session_name = ${push(params.sessionName)}`);
+  } else if (scope === DELIVERABLE_SCOPES.SESSION && effectiveSessionName) {
+    if (effectiveServerId && !params.restrictServerId) where.push(`d.server_id = ${push(effectiveServerId)}`);
+    if (!params.restrictSessionName) where.push(`d.session_name = ${push(effectiveSessionName)}`);
   }
 
   if (params.pinnedOnly) {
@@ -303,7 +389,13 @@ export async function listDeliverables(
     where.push(`(
       d.title ILIKE ${patternParam} ESCAPE '\\'
       OR d.summary ILIKE ${patternParam} ESCAPE '\\'
-      OR d.tags_json ILIKE ${patternParam} ESCAPE '\\'
+      OR EXISTS (
+        SELECT 1
+        FROM jsonb_array_elements_text(
+          CASE WHEN jsonb_typeof(d.tags_json::jsonb) = 'array' THEN d.tags_json::jsonb ELSE '[]'::jsonb END
+        ) AS tag_val
+        WHERE tag_val ILIKE ${patternParam} ESCAPE '\\'
+      )
       OR EXISTS (
         SELECT 1 FROM deliverable_items di
         WHERE di.deliverable_id = d.id
@@ -319,93 +411,98 @@ export async function listDeliverables(
   }
 
   const whereSql = where.join(' AND ');
-  const countRow = await db.queryOne<{ total: number | string }>(
-    `SELECT COUNT(*)::int AS total FROM deliverables d WHERE ${whereSql}`,
-    values,
-  );
-  const total = Number(countRow?.total ?? 0);
-  const totalPages = total === 0 ? 0 : Math.ceil(total / pageSize);
 
-  const pageValues = [...values, pageSize, offset];
-  const limitParam = `$${pageValues.length - 1}`;
-  const offsetParam = `$${pageValues.length}`;
-  const rows = await db.query<DeliverableRow>(`
-    SELECT ${DELIVERABLE_COLUMNS}
-    FROM deliverables d
-    WHERE ${whereSql}
-    ORDER BY d.pinned DESC, d.pinned_at DESC NULLS LAST, d.updated_at DESC, d.id DESC
-    LIMIT ${limitParam} OFFSET ${offsetParam}
-  `, pageValues);
-
-  const itemsByDeliverable = await fetchItemsForDeliverables(
-    db,
-    rows.map((r) => r.id),
-  );
-  const items = rows.map((row) => toDeliverableRecord(row, itemsByDeliverable.get(row.id) ?? []));
-
-  const countWhere: string[] = ['user_id = $1'];
-  const countValues: unknown[] = [params.userId];
-  if (params.restrictServerId) {
-    countValues.push(params.restrictServerId);
-    countWhere.push(`server_id = $${countValues.length}`);
-  }
-  if (params.restrictSessionName) {
-    countValues.push(params.restrictSessionName);
-    countWhere.push(`session_name = $${countValues.length}`);
-  }
-  const countsRow = await db.queryOne<{ total: number | string; pinned: number | string }>(`
-    SELECT
-      COUNT(*)::int AS total,
-      COUNT(*) FILTER (WHERE pinned = TRUE)::int AS pinned
-    FROM deliverables
-    WHERE ${countWhere.join(' AND ')}
-  `, countValues);
-
-  const counts: DeliverableCounts = {
-    total: Number(countsRow?.total ?? 0),
-    pinned: Number(countsRow?.pinned ?? 0),
-  };
-
-  if (params.sessionName) {
-    const sessWhere = [...countWhere];
-    const sessValues = [...countValues];
-    if (params.serverId && !params.restrictServerId) {
-      sessValues.push(params.serverId);
-      sessWhere.push(`server_id = $${sessValues.length}`);
-    }
-    if (!params.restrictSessionName) {
-      sessValues.push(params.sessionName);
-      sessWhere.push(`session_name = $${sessValues.length}`);
-    }
-    const sessRow = await db.queryOne<{ cnt: number | string }>(
-      `SELECT COUNT(*)::int AS cnt FROM deliverables WHERE ${sessWhere.join(' AND ')}`,
-      sessValues,
+  return withReadSnapshot(db, async (snap) => {
+    const countRow = await snap.queryOne<{ total: number | string }>(
+      `SELECT COUNT(*)::int AS total FROM deliverables d WHERE ${whereSql}`,
+      values,
     );
-    counts.currentSession = Number(sessRow?.cnt ?? 0);
-  }
+    const total = Number(countRow?.total ?? 0);
+    const totalPages = total === 0 ? 0 : Math.ceil(total / pageSize);
 
-  return {
-    items,
-    total,
-    page,
-    pageSize,
-    totalPages,
-    counts,
-  };
+    const pageValues = [...values, pageSize, offset];
+    const limitParam = `$${pageValues.length - 1}`;
+    const offsetParam = `$${pageValues.length}`;
+    const rows = await snap.query<DeliverableRow>(`
+      SELECT ${DELIVERABLE_COLUMNS}
+      FROM deliverables d
+      WHERE ${whereSql}
+      ORDER BY d.pinned DESC, d.pinned_at DESC NULLS LAST, d.updated_at DESC, d.id DESC
+      LIMIT ${limitParam} OFFSET ${offsetParam}
+    `, pageValues);
+
+    const itemsByDeliverable = await fetchItemsForDeliverables(
+      snap,
+      rows.map((r) => r.id),
+    );
+    const items = rows.map((row) => toDeliverableRecord(row, itemsByDeliverable.get(row.id) ?? []));
+
+    const countWhere: string[] = ['user_id = $1'];
+    const countValues: unknown[] = [params.userId];
+    if (params.restrictServerId) {
+      countValues.push(params.restrictServerId);
+      countWhere.push(`server_id = $${countValues.length}`);
+    }
+    if (params.restrictSessionName) {
+      countValues.push(params.restrictSessionName);
+      countWhere.push(`session_name = $${countValues.length}`);
+    }
+    const countsRow = await snap.queryOne<{ total: number | string; pinned: number | string }>(`
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE pinned = TRUE)::int AS pinned
+      FROM deliverables
+      WHERE ${countWhere.join(' AND ')}
+    `, countValues);
+
+    const counts: DeliverableCounts = {
+      total: Number(countsRow?.total ?? 0),
+      pinned: Number(countsRow?.pinned ?? 0),
+    };
+
+    if (effectiveSessionName) {
+      const sessWhere = [...countWhere];
+      const sessValues = [...countValues];
+      if (effectiveServerId && !params.restrictServerId) {
+        sessValues.push(effectiveServerId);
+        sessWhere.push(`server_id = $${sessValues.length}`);
+      }
+      if (!params.restrictSessionName) {
+        sessValues.push(effectiveSessionName);
+        sessWhere.push(`session_name = $${sessValues.length}`);
+      }
+      const sessRow = await snap.queryOne<{ cnt: number | string }>(
+        `SELECT COUNT(*)::int AS cnt FROM deliverables WHERE ${sessWhere.join(' AND ')}`,
+        sessValues,
+      );
+      counts.currentSession = Number(sessRow?.cnt ?? 0);
+    }
+
+    return {
+      items,
+      total,
+      page,
+      pageSize,
+      totalPages,
+      counts,
+    };
+  });
 }
 
 export async function getDeliverable(
   db: Database,
   params: { id: string; userId: string },
 ): Promise<DeliverableRecord | null> {
-  const row = await db.queryOne<DeliverableRow>(`
-    SELECT ${DELIVERABLE_COLUMNS}
-    FROM deliverables
-    WHERE id = $1 AND user_id = $2
-  `, [params.id, params.userId]);
-  if (!row) return null;
-  const itemsByDeliverable = await fetchItemsForDeliverables(db, [row.id]);
-  return toDeliverableRecord(row, itemsByDeliverable.get(row.id) ?? []);
+  return withReadSnapshot(db, async (snap) => {
+    const row = await snap.queryOne<DeliverableRow>(`
+      SELECT ${DELIVERABLE_COLUMNS}
+      FROM deliverables
+      WHERE id = $1 AND user_id = $2
+    `, [params.id, params.userId]);
+    if (!row) return null;
+    const itemsByDeliverable = await fetchItemsForDeliverables(snap, [row.id]);
+    return toDeliverableRecord(row, itemsByDeliverable.get(row.id) ?? []);
+  });
 }
 
 export async function recordDeliverable(
@@ -471,12 +568,19 @@ export async function recordDeliverable(
       const nextServerId = input.serverId !== undefined ? (input.serverId ?? null) : existing.server_id;
       const nextServerName = input.serverName !== undefined
         ? (input.serverName ?? null)
-        : (nextServerId ? (await lookupServerName(tx, nextServerId, serverNameCache)) ?? existing.server_name : existing.server_name);
+        : (nextServerId !== existing.server_id
+          ? await lookupServerName(tx, nextServerId, serverNameCache)
+          : (existing.server_name ?? await lookupServerName(tx, nextServerId, serverNameCache)));
       const nextSessionName = input.sessionName !== undefined ? (input.sessionName ?? null) : existing.session_name;
       const nextProjectName = input.projectName !== undefined ? (input.projectName ?? null) : existing.project_name;
       const nextProjectDir = input.projectDir !== undefined ? (input.projectDir ?? null) : existing.project_dir;
-      const nextSourceEventId = input.sourceEventId !== undefined ? (input.sourceEventId ?? null) : existing.source_event_id;
-      const nextSourceEventTs = input.sourceEventTs !== undefined ? (input.sourceEventTs ?? null) : toNullableNumber(existing.source_event_ts);
+      const { sourceEventId: nextSourceEventId, sourceEventTs: nextSourceEventTs } =
+        resolveCohesiveEventCoordinates(existing, {
+          serverId: input.serverId,
+          sessionName: input.sessionName,
+          sourceEventId: input.sourceEventId,
+          sourceEventTs: input.sourceEventTs,
+        });
 
       let resultItems: DeliverableItem[];
       if (input.items && input.items.length > 0) {
@@ -582,6 +686,8 @@ export async function recordDeliverable(
     const pinned = Boolean(input.pinned);
     const pinnedAt = pinned ? now : null;
     const source: DeliverableSource = input.source ?? DELIVERABLE_SOURCES.MCP;
+    const sourceEventId = input.sourceEventId ?? null;
+    const sourceEventTs = sourceEventId ? (input.sourceEventTs ?? null) : null;
 
     const inserted = await tx.queryOne<DeliverableRow>(`
       INSERT INTO deliverables (
@@ -602,8 +708,8 @@ export async function recordDeliverable(
       input.sessionName ?? null,
       input.projectName ?? null,
       input.projectDir ?? null,
-      input.sourceEventId ?? null,
-      input.sourceEventTs ?? null,
+      sourceEventId,
+      sourceEventTs,
       input.title,
       input.summary ?? '',
       JSON.stringify(input.tags ?? []),
@@ -633,6 +739,8 @@ export async function updateDeliverable(
     id: string;
     userId: string;
     patch: UpdateDeliverableInput;
+    restrictServerId?: string;
+    restrictSessionName?: string;
     now?: number;
   },
 ): Promise<UpdateDeliverableDbResult> {
@@ -653,6 +761,12 @@ export async function updateDeliverable(
       FOR UPDATE
     `, [params.id, params.userId]);
     if (!existing) return { status: 'not_found' };
+    if (params.restrictServerId && existing.server_id !== params.restrictServerId) {
+      return { status: 'forbidden' };
+    }
+    if (params.restrictSessionName && existing.session_name !== params.restrictSessionName) {
+      return { status: 'forbidden' };
+    }
 
     const nextTitle = patch.title !== undefined ? patch.title : existing.title;
     const nextSummary = patch.summary !== undefined ? patch.summary : existing.summary;
@@ -661,8 +775,11 @@ export async function updateDeliverable(
     const nextPinnedAt = patch.pinned !== undefined
       ? (patch.pinned ? (existing.pinned ? toNullableNumber(existing.pinned_at) ?? now : now) : null)
       : toNullableNumber(existing.pinned_at);
-    const nextSourceEventId = patch.sourceEventId !== undefined ? (patch.sourceEventId ?? null) : existing.source_event_id;
-    const nextSourceEventTs = patch.sourceEventTs !== undefined ? (patch.sourceEventTs ?? null) : toNullableNumber(existing.source_event_ts);
+    const { sourceEventId: nextSourceEventId, sourceEventTs: nextSourceEventTs } =
+      resolveCohesiveEventCoordinates(existing, {
+        sourceEventId: patch.sourceEventId,
+        sourceEventTs: patch.sourceEventTs,
+      });
 
     let items: DeliverableItem[];
     if (patch.items !== undefined) {
@@ -714,11 +831,39 @@ export async function updateDeliverable(
 
 export async function deleteDeliverable(
   db: Database,
-  params: { id: string; userId: string },
-): Promise<boolean> {
-  const result = await db.execute(
-    'DELETE FROM deliverables WHERE id = $1 AND user_id = $2',
-    [params.id, params.userId],
-  );
-  return result.changes > 0;
+  params: {
+    id: string;
+    userId: string;
+    restrictServerId?: string;
+    restrictSessionName?: string;
+  },
+): Promise<DeleteDeliverableDbResult> {
+  if (!params.restrictServerId && !params.restrictSessionName) {
+    const result = await db.execute(
+      'DELETE FROM deliverables WHERE id = $1 AND user_id = $2',
+      [params.id, params.userId],
+    );
+    return { status: 'ok', deleted: result.changes > 0 };
+  }
+
+  return db.transaction(async (tx) => {
+    const existing = await tx.queryOne<{ server_id: string | null; session_name: string | null }>(`
+      SELECT server_id, session_name
+      FROM deliverables
+      WHERE id = $1 AND user_id = $2
+      FOR UPDATE
+    `, [params.id, params.userId]);
+    if (!existing) return { status: 'ok', deleted: false };
+    if (params.restrictServerId && existing.server_id !== params.restrictServerId) {
+      return { status: 'forbidden' };
+    }
+    if (params.restrictSessionName && existing.session_name !== params.restrictSessionName) {
+      return { status: 'forbidden' };
+    }
+    const result = await tx.execute(
+      'DELETE FROM deliverables WHERE id = $1 AND user_id = $2',
+      [params.id, params.userId],
+    );
+    return { status: 'ok', deleted: result.changes > 0 };
+  });
 }

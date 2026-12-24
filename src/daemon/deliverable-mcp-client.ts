@@ -9,6 +9,7 @@ import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import {
   DELIVERABLES_API_PATH,
   DELIVERABLE_ERRORS,
+  DELIVERABLE_LIMITS,
   type DeliverableFilterCategory,
   type DeliverableListResponse,
   type DeliverableRecord,
@@ -215,7 +216,7 @@ export async function deliverableMcpList(
     items: body.items,
     total: Number(body.total ?? body.items.length),
     page: Number(body.page ?? input.page ?? 1),
-    pageSize: Number(body.pageSize ?? input.pageSize ?? 20),
+    pageSize: Number(body.pageSize ?? input.pageSize ?? DELIVERABLE_LIMITS.DEFAULT_PAGE_SIZE),
     totalPages: Number(body.totalPages ?? 0),
     counts: body.counts ?? { total: Number(body.total ?? 0), pinned: 0 },
   };

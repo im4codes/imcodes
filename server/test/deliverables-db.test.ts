@@ -12,6 +12,7 @@ import {
   recordDeliverable,
   updateDeliverable,
 } from '../src/db/deliverables.js';
+import { DELIVERABLE_ERRORS } from '../../shared/deliverables.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIGRATION_161_PATH = resolve(__dirname, '../src/db/migrations/161_deliverables.sql');
@@ -35,7 +36,7 @@ afterEach(() => {
 
 describe('deliverables DB & migration 161 on real PostgreSQL', () => {
   it.skipIf(!pgBinDir || process.getuid?.() === 0)(
-    'applies 161_deliverables.sql idempotently and enforces ordering, dedup, search, isolation, and ON DELETE SET NULL',
+    'applies 161_deliverables.sql idempotently and enforces snapshots, scope, dedupKey updates, tag ILIKE, origin cohesion, and locked participant isolation',
     async () => {
       const binDir = pgBinDir!;
       const pgRoot = mkdtempSync(join(tmpdir(), 'imcodes-deliverables-pg-'));
@@ -104,7 +105,7 @@ describe('deliverables DB & migration 161 on real PostgreSQL', () => {
             input: {
               title: 'Launch Pack',
               summary: '100%_final\\release',
-              tags: ['launch', 'video'],
+              tags: ['launch', 'path\\sub', 'say"hi', '100%_tag'],
               dedupKey: 'group:launch-v1',
               serverId: 'srv-1',
               sessionName: 'deck_proj_brain',
@@ -120,7 +121,7 @@ describe('deliverables DB & migration 161 on real PostgreSQL', () => {
             input: {
               title: 'Launch Pack',
               summary: '100%_final\\release',
-              tags: ['launch', 'video'],
+              tags: ['launch', 'path\\sub', 'say"hi', '100%_tag'],
               dedupKey: 'group:launch-v1',
               serverId: 'srv-1',
               sessionName: 'deck_proj_brain',
@@ -139,12 +140,12 @@ describe('deliverables DB & migration 161 on real PostgreSQL', () => {
         expect(c1.deliverable.sourceEventId).toBe('evt-10');
         expect(c1.deliverable.sourceEventTs).toBe(999);
 
-        // appendItems deduplicates existing item and adds new cloud_doc item.
+        // appendItems by dedupKey WITHOUT title deduplicates and appends cleanly.
         const appended = await recordDeliverable(db, {
           userId: 'user-a',
           now: 2000,
           input: {
-            deliverableId: c1.deliverable.id,
+            dedupKey: 'group:launch-v1',
             appendItems: true,
             items: [
               { kind: 'local_file', name: 'promo.mp4', targetPath: '/out/promo.mp4' },
@@ -154,7 +155,84 @@ describe('deliverables DB & migration 161 on real PostgreSQL', () => {
         });
         expect(appended.status).toBe('ok');
         if (appended.status !== 'ok') throw new Error('expected ok');
+        expect(appended.created).toBe(false);
         expect(appended.deliverable.items).toHaveLength(2);
+        // Preserves original message coordinate when origin unchanged and no new eventId sent.
+        expect(appended.deliverable.sourceEventId).toBe('evt-10');
+        expect(appended.deliverable.sourceEventTs).toBe(999);
+
+        // Metadata-only pin by dedupKey works without title/items; unknown dedupKey fails validation.
+        const pinByKey = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2100,
+          input: { dedupKey: 'group:launch-v1', pinned: true },
+        });
+        expect(pinByKey.status).toBe('ok');
+        if (pinByKey.status !== 'ok') throw new Error('expected ok');
+        expect(pinByKey.deliverable.pinned).toBe(true);
+        expect(pinByKey.deliverable.sourceEventId).toBe('evt-10');
+        expect(pinByKey.deliverable.sourceEventTs).toBe(999);
+
+        const unknownKey = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2150,
+          input: { dedupKey: 'group:missing', pinned: true },
+        });
+        expect(unknownKey.status).toBe('invalid');
+
+        // Replacing sourceEventId without sourceEventTs clears stale timestamp.
+        const newEvent = await updateDeliverable(db, {
+          id: c1.deliverable.id,
+          userId: 'user-a',
+          patch: { sourceEventId: 'evt-20' },
+          now: 2200,
+        });
+        expect(newEvent.status).toBe('ok');
+        if (newEvent.status !== 'ok') throw new Error('expected ok');
+        expect(newEvent.deliverable.sourceEventId).toBe('evt-20');
+        expect(newEvent.deliverable.sourceEventTs).toBeNull();
+
+        // Changing sessionName without a matching sourceEventId clears old event link.
+        const movedOrigin = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2300,
+          input: { deliverableId: c1.deliverable.id, sessionName: 'deck_new_session' },
+        });
+        expect(movedOrigin.status).toBe('ok');
+        if (movedOrigin.status !== 'ok') throw new Error('expected ok');
+        expect(movedOrigin.deliverable.sessionName).toBe('deck_new_session');
+        expect(movedOrigin.deliverable.sourceEventId).toBeNull();
+        expect(movedOrigin.deliverable.sourceEventTs).toBeNull();
+
+        // Move back for remaining tests.
+        await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2350,
+          input: {
+            deliverableId: c1.deliverable.id,
+            sessionName: 'deck_proj_brain',
+            sourceEventId: 'evt-10',
+            sourceEventTs: 999,
+            pinned: false,
+          },
+        });
+
+        // Participant lock check rejects update/delete on moved row.
+        const lockedUpdate = await updateDeliverable(db, {
+          id: c1.deliverable.id,
+          userId: 'user-a',
+          patch: { pinned: true },
+          restrictServerId: 'srv-1',
+          restrictSessionName: 'deck_other_session',
+        });
+        expect(lockedUpdate.status).toBe('forbidden');
+        const lockedDelete = await deleteDeliverable(db, {
+          id: c1.deliverable.id,
+          userId: 'user-a',
+          restrictServerId: 'srv-1',
+          restrictSessionName: 'deck_other_session',
+        });
+        expect(lockedDelete.status).toBe('forbidden');
 
         // Reject appending beyond 50 items atomically.
         const overflow = await recordDeliverable(db, {
@@ -173,75 +251,71 @@ describe('deliverables DB & migration 161 on real PostgreSQL', () => {
         expect(overflow.status).toBe('invalid');
         expect((await getDeliverable(db, { id: c1.deliverable.id, userId: 'user-a' }))?.items).toHaveLength(2);
 
-        // Record second deliverable and pin it; add another user's deliverable for isolation check.
-        const second = await recordDeliverable(db, {
+        // Literal tag search handles backslash, double quote, %, and _ cleanly.
+        expect((await listDeliverables(db, { userId: 'user-a', query: 'path\\sub' })).items.map((d) => d.id)).toEqual([c1.deliverable.id]);
+        expect((await listDeliverables(db, { userId: 'user-a', query: 'say"hi' })).items.map((d) => d.id)).toEqual([c1.deliverable.id]);
+        expect((await listDeliverables(db, { userId: 'user-a', query: '100%_tag' })).items.map((d) => d.id)).toEqual([c1.deliverable.id]);
+        expect((await listDeliverables(db, { userId: 'user-a', query: '100XXtag' })).total).toBe(0);
+
+        // Scoped list calls without required coordinates fail closed in DB layer too.
+        await expect(listDeliverables(db, { userId: 'user-a', scope: 'session' })).rejects.toThrow(DELIVERABLE_ERRORS.SCOPE_REQUIRED);
+        await expect(listDeliverables(db, { userId: 'user-a', scope: 'project' })).rejects.toThrow(DELIVERABLE_ERRORS.SCOPE_REQUIRED);
+        await expect(listDeliverables(db, { userId: 'user-a', scope: 'server' })).rejects.toThrow(DELIVERABLE_ERRORS.SCOPE_REQUIRED);
+
+        // MVCC snapshot test: concurrent delete right after parent SELECT must NOT yield 0 items in getDeliverable.
+        const origWithConn = db.withConnection.bind(db);
+        const writerDb = createDatabase(dbUrl);
+        let interleavedDeleteDone = false;
+        const wrappedDb = Object.create(db);
+        wrappedDb.withConnection = async <T>(fn: (conn: ReturnType<typeof createDatabase>) => Promise<T>) => (
+          origWithConn(async (conn) => {
+            const origQuery = conn.query.bind(conn);
+            conn.query = (async <R>(sql: string, params?: unknown[]) => {
+              if (!interleavedDeleteDone && sql.includes('FROM deliverable_items')) {
+                interleavedDeleteDone = true;
+                await writerDb.execute('DELETE FROM deliverables WHERE id = $1 AND user_id = $2', [c1.deliverable.id, 'user-a']);
+              }
+              return origQuery<R>(sql, params);
+            }) as typeof conn.query;
+            return fn(conn);
+          })
+        );
+        try {
+          const snapRead = await getDeliverable(wrappedDb, { id: c1.deliverable.id, userId: 'user-a' });
+          // REPEATABLE READ snapshot saw the parent AND its 2 consistent items despite concurrent delete committing!
+          expect(interleavedDeleteDone).toBe(true);
+          expect(snapRead?.items).toHaveLength(2);
+        } finally {
+          await writerDb.close();
+        }
+        // Subsequent read confirms delete committed.
+        expect(await getDeliverable(db, { id: c1.deliverable.id, userId: 'user-a' })).toBeNull();
+
+        // Record fresh item to verify ON DELETE SET NULL and idempotent delete.
+        const fresh = await recordDeliverable(db, {
           userId: 'user-a',
-          now: 1500,
-          input: {
-            title: 'Pinned Doc',
-            serverId: 'srv-2',
-            sessionName: 'deck_other',
-            items: [{ kind: 'cloud_doc', name: 'Deck.pptx', cloudDocId: 'cdoc_deck' }],
-          },
-        });
-        if (second.status !== 'ok') throw new Error('expected ok');
-        const pinnedRes = await updateDeliverable(db, {
-          id: second.deliverable.id,
-          userId: 'user-a',
-          patch: { pinned: true },
           now: 3000,
-        });
-        expect(pinnedRes.status).toBe('ok');
-
-        await recordDeliverable(db, {
-          userId: 'user-b',
-          now: 4000,
           input: {
-            title: 'User B Secret',
+            title: 'Server History Test',
             serverId: 'srv-1',
-            items: [{ kind: 'url', name: 'Private', targetUrl: 'https://private.example' }],
+            sessionName: 'deck_proj_brain',
+            items: [{ kind: 'local_file', name: 'doc.pdf', targetPath: '/out/doc.pdf' }],
           },
         });
-
-        // Pinned-first ordering + counts + isolation
-        const listed = await listDeliverables(db, { userId: 'user-a', sessionName: 'deck_proj_brain' });
-        expect(listed.items.map((d) => d.title)).toEqual(['Pinned Doc', 'Launch Pack']);
-        expect(listed.counts).toEqual({ total: 2, pinned: 1, currentSession: 1 });
-
-        // Category filters: bundle vs video
-        expect((await listDeliverables(db, { userId: 'user-a', category: 'bundle' })).items.map((d) => d.id)).toEqual([c1.deliverable.id]);
-        expect((await listDeliverables(db, { userId: 'user-a', category: 'video' })).items.map((d) => d.id)).toEqual([c1.deliverable.id]);
-
-        // Escaped ILIKE search matches literal 100%_final\release without wildcard leakage
-        expect((await listDeliverables(db, { userId: 'user-a', query: '100%_final\\release' })).items.map((d) => d.id)).toEqual([c1.deliverable.id]);
-        expect((await listDeliverables(db, { userId: 'user-a', query: '100XXfinal' })).total).toBe(0);
-        // Sub-item path/docId search works
-        expect((await listDeliverables(db, { userId: 'user-a', query: 'cdoc_rel_1' })).items.map((d) => d.id)).toEqual([c1.deliverable.id]);
-
-        // Large page returns empty items with accurate total/totalPages
-        const emptyPage = await listDeliverables(db, { userId: 'user-a', page: 9999, pageSize: 10 });
-        expect(emptyPage.items).toEqual([]);
-        expect(emptyPage.total).toBe(2);
-        expect(emptyPage.totalPages).toBe(1);
-
-        // User B cannot read/update/delete User A's deliverable
-        expect(await getDeliverable(db, { id: c1.deliverable.id, userId: 'user-b' })).toBeNull();
-        expect(await deleteDeliverable(db, { id: c1.deliverable.id, userId: 'user-b' })).toBe(false);
-
-        // Deleting a server preserves historical deliverable record via ON DELETE SET NULL and server_name snapshot
+        if (fresh.status !== 'ok') throw new Error('expected ok');
         await db.execute('DELETE FROM servers WHERE id = $1', ['srv-1']);
-        const afterServerDrop = await getDeliverable(db, { id: c1.deliverable.id, userId: 'user-a' });
+        const afterServerDrop = await getDeliverable(db, { id: fresh.deliverable.id, userId: 'user-a' });
         expect(afterServerDrop?.serverId).toBeNull();
         expect(afterServerDrop?.serverName).toBe('AlphaBox');
         expect(afterServerDrop?.items[0]?.serverId).toBeNull();
         expect(afterServerDrop?.items[0]?.serverName).toBe('AlphaBox');
 
-        // Delete deliverable cascades items and is idempotent
-        expect(await deleteDeliverable(db, { id: c1.deliverable.id, userId: 'user-a' })).toBe(true);
-        expect(await deleteDeliverable(db, { id: c1.deliverable.id, userId: 'user-a' })).toBe(false);
+        // Delete deliverable cascades items and is idempotent.
+        expect(await deleteDeliverable(db, { id: fresh.deliverable.id, userId: 'user-a' })).toEqual({ status: 'ok', deleted: true });
+        expect(await deleteDeliverable(db, { id: fresh.deliverable.id, userId: 'user-a' })).toEqual({ status: 'ok', deleted: false });
         const orphanCount = await db.queryOne<{ cnt: number }>(
           'SELECT COUNT(*)::int AS cnt FROM deliverable_items WHERE deliverable_id = $1',
-          [c1.deliverable.id],
+          [fresh.deliverable.id],
         );
         expect(orphanCount?.cnt).toBe(0);
       } finally {

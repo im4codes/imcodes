@@ -10,6 +10,8 @@ const recordDeliverableMock = vi.fn();
 const updateDeliverableMock = vi.fn();
 const deleteDeliverableMock = vi.fn();
 const resolveDaemonCallerAuthorityMock = vi.fn();
+const resolveServerRoleMock = vi.fn();
+const authorizeTimelineSessionMock = vi.fn();
 
 vi.mock('../src/security/authorization.js', () => ({
   requireAuth: () => async (c: { set: (key: string, value: string) => void }, next: () => Promise<void>) => {
@@ -17,6 +19,11 @@ vi.mock('../src/security/authorization.js', () => ({
     c.set('role', 'member');
     await next();
   },
+  resolveServerRole: (...args: unknown[]) => resolveServerRoleMock(...args),
+}));
+
+vi.mock('../src/routes/timeline-session-access.js', () => ({
+  authorizeTimelineSession: (...args: unknown[]) => authorizeTimelineSessionMock(...args),
 }));
 
 vi.mock('../src/security/daemon-scope.js', () => ({
@@ -98,6 +105,8 @@ describe('deliverables routes', () => {
       userId: 'user-1',
       actorUserId: 'user-1',
     });
+    resolveServerRoleMock.mockResolvedValue('owner');
+    authorizeTimelineSessionMock.mockResolvedValue({ ok: true });
     listDeliverablesMock.mockResolvedValue({
       items: [],
       total: 0,
@@ -107,7 +116,7 @@ describe('deliverables routes', () => {
       counts: { total: 0, pinned: 0 },
     });
     getDeliverableMock.mockResolvedValue(null);
-    deleteDeliverableMock.mockResolvedValue(false);
+    deleteDeliverableMock.mockResolvedValue({ status: 'ok', deleted: false });
   });
 
   it('lists deliverables with scope, category, pinnedOnly, query, pagination, and counts', async () => {
@@ -140,6 +149,120 @@ describe('deliverables routes', () => {
     });
     const body = await res.json() as { counts: { total: number; pinned: number; currentSession: number } };
     expect(body.counts).toEqual({ total: 4, pinned: 1, currentSession: 2 });
+  });
+
+  it('rejects scoped list queries missing required coordinates with 400 SCOPE_REQUIRED', async () => {
+    const app = await makeApp();
+    for (const url of [
+      '/api/deliverables?scope=server',
+      '/api/deliverables?scope=project',
+      '/api/deliverables?scope=session',
+    ]) {
+      const res = await app.request(url);
+      expect(res.status, url).toBe(400);
+      expect((await res.json() as { error: string }).error).toBe(DELIVERABLE_ERRORS.SCOPE_REQUIRED);
+    }
+    expect(listDeliverablesMock).not.toHaveBeenCalled();
+  });
+
+  it('blocks unauthorized serverId on parent, child item, list filter, and message session link', async () => {
+    const app = await makeApp();
+    resolveServerRoleMock.mockImplementation(async (_db: unknown, sid: string) => (
+      sid === 'srv-owned' ? 'owner' : 'none'
+    ));
+
+    // List filter against unowned server
+    expect((await app.request('/api/deliverables?scope=server&serverId=srv-stranger')).status).toBe(403);
+    expect(listDeliverablesMock).not.toHaveBeenCalled();
+
+    // POST parent referencing unowned server
+    const parentRes = await app.request('/api/deliverables', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Leak',
+        serverId: 'srv-stranger',
+        items: [{ kind: 'local_file', name: 'a.txt', targetPath: '/a.txt' }],
+      }),
+    });
+    expect(parentRes.status).toBe(403);
+    expect(recordDeliverableMock).not.toHaveBeenCalled();
+
+    // POST child item referencing unowned server (even when parent is owned)
+    const childRes = await app.request('/api/deliverables', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Cross-Leak',
+        serverId: 'srv-owned',
+        items: [{ kind: 'local_file', name: 'a.txt', targetPath: '/a.txt', serverId: 'srv-stranger' }],
+      }),
+    });
+    expect(childRes.status).toBe(403);
+    expect(recordDeliverableMock).not.toHaveBeenCalled();
+
+    // PATCH child item referencing unowned server
+    getDeliverableMock.mockResolvedValue(sampleDeliverable({ serverId: 'srv-owned' }));
+    const patchChild = await app.request('/api/deliverables/del-1', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        items: [{ kind: 'local_file', name: 'b.txt', targetPath: '/b.txt', serverId: 'srv-stranger' }],
+      }),
+    });
+    expect(patchChild.status).toBe(403);
+    expect(updateDeliverableMock).not.toHaveBeenCalled();
+
+    // POST message link referencing unauthorized timeline session
+    authorizeTimelineSessionMock.mockResolvedValueOnce({ ok: false });
+    const badSess = await app.request('/api/deliverables', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Bad Sess',
+        serverId: 'srv-owned',
+        sessionName: 'deck_revoked',
+        sourceEventId: 'evt-9',
+        sourceEventTs: 100,
+        items: [{ kind: 'local_file', name: 'a.txt', targetPath: '/a.txt' }],
+      }),
+    });
+    expect(badSess.status).toBe(403);
+    expect(recordDeliverableMock).not.toHaveBeenCalled();
+  });
+
+  it('allows dedupKey-based append and metadata-only updates without title or items at route layer', async () => {
+    const app = await makeApp();
+    recordDeliverableMock.mockResolvedValue({ status: 'ok', deliverable: sampleDeliverable({ pinned: true }), created: false });
+    const pinByKey = await app.request('/api/deliverables', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dedupKey: 'group:launch', pinned: true }),
+    });
+    expect(pinByKey.status).toBe(200);
+    expect(recordDeliverableMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      input: expect.objectContaining({ dedupKey: 'group:launch', pinned: true }),
+    }));
+
+    const appendByKey = await app.request('/api/deliverables', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        dedupKey: 'group:launch',
+        appendItems: true,
+        items: [{ kind: 'url', name: 'Demo', targetUrl: 'https://im.codes' }],
+      }),
+    });
+    expect(appendByKey.status).toBe(200);
+
+    // Unknown dedupKey missing creation fields returns 400 from DB layer
+    recordDeliverableMock.mockResolvedValueOnce({ status: 'invalid', message: 'title and at least one item are required' });
+    const unknownKey = await app.request('/api/deliverables', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dedupKey: 'group:unknown', pinned: true }),
+    });
+    expect(unknownKey.status).toBe(400);
   });
 
   it('handles huge page numbers gracefully', async () => {
@@ -250,6 +373,8 @@ describe('deliverables routes', () => {
       id: 'del-1',
       userId: 'user-1',
       patch: { pinned: true },
+      restrictServerId: undefined,
+      restrictSessionName: undefined,
     });
 
     const emptyPatchItems = await app.request('/api/deliverables/del-1', {
@@ -259,7 +384,9 @@ describe('deliverables routes', () => {
     });
     expect(emptyPatchItems.status).toBe(400);
 
-    deleteDeliverableMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    deleteDeliverableMock
+      .mockResolvedValueOnce({ status: 'ok', deleted: false })
+      .mockResolvedValueOnce({ status: 'ok', deleted: true });
     const delMissing = await app.request('/api/deliverables/missing', { method: 'DELETE' });
     expect(delMissing.status).toBe(200);
     expect(await delMissing.json()).toEqual({ deleted: false });
@@ -268,7 +395,7 @@ describe('deliverables routes', () => {
     expect(await delOk.json()).toEqual({ deleted: true });
   });
 
-  it('isolates participant_daemon strictly to its actor user, server, and session', async () => {
+  it('isolates participant_daemon strictly inside DB lock for PATCH and DELETE', async () => {
     const app = await makeApp();
     resolveDaemonCallerAuthorityMock.mockResolvedValue({
       ok: true,
@@ -302,16 +429,29 @@ describe('deliverables routes', () => {
     });
     expect(otherServerPost.status).toBe(403);
 
+    // Simulate TOCTOU move: initial read sees shared session, locked update/delete sees moved row and returns forbidden.
     getDeliverableMock.mockResolvedValue(sampleDeliverable({
       serverId: 'srv-shared',
-      sessionName: 'deck_owner_private',
+      sessionName: 'deck_shared_s1',
     }));
-    expect((await app.request('/api/deliverables/del-1')).status).toBe(403);
-    expect((await app.request('/api/deliverables/del-1', {
+    updateDeliverableMock.mockResolvedValueOnce({ status: 'forbidden' });
+    const patchMoved = await app.request('/api/deliverables/del-1', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ pinned: true }),
-    })).status).toBe(403);
-    expect((await app.request('/api/deliverables/del-1', { method: 'DELETE' })).status).toBe(403);
+    });
+    expect(patchMoved.status).toBe(403);
+    expect(updateDeliverableMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      restrictServerId: 'srv-shared',
+      restrictSessionName: 'deck_shared_s1',
+    }));
+
+    deleteDeliverableMock.mockResolvedValueOnce({ status: 'forbidden' });
+    const deleteMoved = await app.request('/api/deliverables/del-1', { method: 'DELETE' });
+    expect(deleteMoved.status).toBe(403);
+    expect(deleteDeliverableMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      restrictServerId: 'srv-shared',
+      restrictSessionName: 'deck_shared_s1',
+    }));
   });
 });

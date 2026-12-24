@@ -10,20 +10,22 @@ import {
   DELIVERABLE_LIMITS,
   DELIVERABLE_MCP_TOOLS,
   DELIVERABLE_MCP_TOOL_NAME_LIST,
+  DELIVERABLE_SCOPES,
   DELIVERABLE_SCOPE_LIST,
   DELIVERABLE_SOURCES,
   classifyDeliverableMediaCategory,
   isSafeDeliverableUrl,
   normalizeDeliverableTags,
+  type DeliverableFilterCategory,
   type DeliverableItemInput,
   type DeliverableItemKind,
   type DeliverableMcpToolName,
   type DeliverableScope,
-  type DeliverableFilterCategory,
 } from '../../shared/deliverables.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
+import { timelineStore } from './timeline-store.js';
 import {
   deliverableMcpDelete,
   deliverableMcpList,
@@ -34,12 +36,15 @@ import {
 type ToolResult = Record<string, unknown>;
 type ToolHandler = (input?: unknown) => Promise<ToolResult>;
 
+const LATEST_EVENT_LOOKUP_TIMEOUT_MS = 500;
+
 export interface DeliverableMcpToolDeps {
   clientOptions?: DeliverableMcpClientOptions;
   recordDeliverable?: typeof deliverableMcpRecord;
   listDeliverables?: typeof deliverableMcpList;
   deleteDeliverable?: typeof deliverableMcpDelete;
   statImpl?: (targetPath: string) => Promise<{ isFile(): boolean; isDirectory(): boolean; size: number }>;
+  latestEventLookup?: (sessionName: string) => Promise<{ eventId: string; eventTs: number } | null>;
 }
 
 const descriptions: Readonly<Record<DeliverableMcpToolName, string>> = {
@@ -105,6 +110,35 @@ function asRecord(input: unknown): Record<string, unknown> {
 function textArg(args: Record<string, unknown>, key: string): string | undefined {
   const value = args[key];
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+async function defaultLatestEventLookup(sessionName: string): Promise<{ eventId: string; eventTs: number } | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const queryPromise = timelineStore.readCompletedTextTail(sessionName, 1);
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), LATEST_EVENT_LOOKUP_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    const events = await Promise.race([queryPromise, timeoutPromise]);
+    if (!Array.isArray(events) || events.length === 0) return null;
+    const latest = events[events.length - 1];
+    if (
+      latest
+      && typeof latest.eventId === 'string'
+      && latest.eventId.trim()
+      && typeof latest.ts === 'number'
+      && Number.isSafeInteger(latest.ts)
+      && latest.ts >= 0
+    ) {
+      return { eventId: latest.eventId.trim(), eventTs: latest.ts };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function resolveAndValidateItem(
@@ -211,13 +245,19 @@ export function createDeliverableMcpToolHandlers(
   const listFn = deps.listDeliverables ?? deliverableMcpList;
   const deleteFn = deps.deleteDeliverable ?? deliverableMcpDelete;
   const statFn = deps.statImpl ?? (async (targetPath: string) => fsStat(targetPath));
+  const latestEventLookup = deps.latestEventLookup ?? defaultLatestEventLookup;
 
   const handlers: Record<DeliverableMcpToolName, ToolHandler> = {
     [DELIVERABLE_MCP_TOOLS.RECORD]: async (input) => {
       const args = asRecord(input);
       const deliverableId = textArg(args, 'deliverableId');
+      const groupKey = textArg(args, 'groupKey');
+      const hasExistingTarget = Boolean(deliverableId || groupKey);
       const title = textArg(args, 'title');
-      if (!title && !deliverableId) {
+      if (args.title !== undefined && !title) {
+        return validation('title must be non-empty');
+      }
+      if (!title && !hasExistingTarget) {
         return validation('title is required when creating a deliverable');
       }
       let tags: string[] | undefined;
@@ -253,7 +293,7 @@ export function createDeliverableMcpToolHandlers(
         });
       }
 
-      if (rawItems.length === 0 && !deliverableId) {
+      if (rawItems.length === 0 && !hasExistingTarget) {
         return validation('provide path, docId, url, or items');
       }
       if (rawItems.length > DELIVERABLE_LIMITS.MAX_ITEMS_PER_DELIVERABLE) {
@@ -267,32 +307,57 @@ export function createDeliverableMcpToolHandlers(
         resolvedItems.push(res.item);
       }
 
-      const eventId = textArg(args, 'eventId');
-      const eventTs = typeof args.eventTs === 'number' && Number.isSafeInteger(args.eventTs) && args.eventTs >= 0
+      const explicitEventId = textArg(args, 'eventId');
+      const explicitEventTs = typeof args.eventTs === 'number' && Number.isSafeInteger(args.eventTs) && args.eventTs >= 0
         ? args.eventTs
         : undefined;
+      const isMetadataOnlyUpdate = hasExistingTarget && resolvedItems.length === 0 && !explicitEventId;
+
+      let sourceEventId = explicitEventId;
+      let sourceEventTs = explicitEventTs;
+      if (!isMetadataOnlyUpdate && !sourceEventId && caller.sessionName) {
+        const latest = await latestEventLookup(caller.sessionName);
+        if (latest) {
+          sourceEventId = latest.eventId;
+          sourceEventTs = latest.eventTs;
+        }
+      }
+
+      // Preserve original origin/event coordinates on metadata-only updates (e.g., rename/pin from another session).
+      const includeOrigin = !isMetadataOnlyUpdate;
 
       return await recordFn({
         ...(deliverableId ? { deliverableId } : {}),
+        ...(groupKey ? { dedupKey: groupKey } : {}),
         ...(title ? { title } : {}),
         ...(typeof args.summary === 'string' ? { summary: args.summary.trim() } : {}),
         ...(tags !== undefined ? { tags } : {}),
-        ...(textArg(args, 'groupKey') ? { dedupKey: textArg(args, 'groupKey') } : {}),
         ...(typeof args.appendItems === 'boolean' ? { appendItems: args.appendItems } : {}),
         ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
         source: DELIVERABLE_SOURCES.MCP,
-        serverId: caller.serverId ?? null,
-        sessionName: caller.sessionName ?? null,
-        projectName: caller.projectName ?? null,
-        projectDir: caller.projectRoot ?? null,
-        ...(eventId ? { sourceEventId: eventId } : {}),
-        ...(eventTs !== undefined ? { sourceEventTs: eventTs } : {}),
+        ...(includeOrigin ? {
+          serverId: caller.serverId ?? null,
+          sessionName: caller.sessionName ?? null,
+          projectName: caller.projectName ?? null,
+          projectDir: caller.projectRoot ?? null,
+        } : {}),
+        ...(sourceEventId ? { sourceEventId } : {}),
+        ...(sourceEventTs !== undefined ? { sourceEventTs } : {}),
         ...(resolvedItems.length > 0 ? { items: resolvedItems } : {}),
       }, options) as unknown as ToolResult;
     },
     [DELIVERABLE_MCP_TOOLS.LIST]: async (input) => {
       const args = asRecord(input);
-      const scope = (textArg(args, 'scope') as DeliverableScope | undefined) ?? 'all';
+      const scope = (textArg(args, 'scope') as DeliverableScope | undefined) ?? DELIVERABLE_SCOPES.ALL;
+      if (scope === DELIVERABLE_SCOPES.SERVER && !caller.serverId) {
+        return validation(`${DELIVERABLE_ERRORS.SCOPE_REQUIRED}: serverId unavailable`);
+      }
+      if (scope === DELIVERABLE_SCOPES.PROJECT && !caller.projectRoot) {
+        return validation(`${DELIVERABLE_ERRORS.SCOPE_REQUIRED}: projectDir unavailable`);
+      }
+      if (scope === DELIVERABLE_SCOPES.SESSION && !caller.sessionName) {
+        return validation(`${DELIVERABLE_ERRORS.SCOPE_REQUIRED}: sessionName unavailable`);
+      }
       return await listFn({
         scope,
         ...(caller.sessionName ? { sessionName: caller.sessionName } : {}),

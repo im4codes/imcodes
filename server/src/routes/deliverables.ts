@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import {
+  DELIVERABLES_SUBPATH,
   DELIVERABLE_ERRORS,
+  DELIVERABLE_FILTER_CATEGORIES,
   DELIVERABLE_ITEM_KINDS,
   DELIVERABLE_LIMITS,
   DELIVERABLE_SCOPES,
@@ -25,8 +27,9 @@ import {
   recordDeliverable,
   updateDeliverable,
 } from '../db/deliverables.js';
-import { requireAuth } from '../security/authorization.js';
-import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
+import { requireAuth, resolveServerRole } from '../security/authorization.js';
+import { daemonScopeFailure, resolveDaemonCallerAuthority, type DaemonCallerAuthority } from '../security/daemon-scope.js';
+import { authorizeTimelineSession } from './timeline-session-access.js';
 
 export const deliverablesRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
@@ -46,6 +49,50 @@ function readOptionalBoundedString(
 function readId(raw: string | undefined): string | null {
   const id = raw?.trim() ?? '';
   return id && id.length <= DELIVERABLE_LIMITS.MAX_ID_CHARS ? id : null;
+}
+
+async function authorizeReferencedServers(
+  db: Env['DB'],
+  authority: Extract<DaemonCallerAuthority, { ok: true }>,
+  serverIds: Iterable<string | null | undefined>,
+): Promise<boolean> {
+  const unique = new Set<string>();
+  for (const sid of serverIds) {
+    const trimmed = sid?.trim();
+    if (trimmed) unique.add(trimmed);
+  }
+  for (const serverId of unique) {
+    if (authority.kind === 'participant_daemon') {
+      if (serverId !== authority.sourceServerId) return false;
+      continue;
+    }
+    const role = await resolveServerRole(db, serverId, authority.actorUserId);
+    if (role === 'none') return false;
+  }
+  return true;
+}
+
+async function authorizeLinkedSession(
+  db: Env['DB'],
+  authority: Extract<DaemonCallerAuthority, { ok: true }>,
+  serverId: string | null | undefined,
+  sessionName: string | null | undefined,
+): Promise<boolean> {
+  const sid = serverId?.trim();
+  const sess = sessionName?.trim();
+  if (!sid || !sess) return true;
+  if (authority.kind === 'participant_daemon') {
+    if (sid !== authority.sourceServerId) return false;
+    if (authority.claims.shareTarget.kind !== 'server' && sess !== authority.claims.sessionName) {
+      return false;
+    }
+  }
+  const access = await authorizeTimelineSession(db, {
+    serverId: sid,
+    userId: authority.actorUserId,
+    sessionName: sess,
+  });
+  return access.ok;
 }
 
 function parseItems(
@@ -133,7 +180,7 @@ function parseItems(
   return { ok: true, items };
 }
 
-deliverablesRoutes.get('/deliverables', requireAuth(), async (c) => {
+deliverablesRoutes.get(DELIVERABLES_SUBPATH, requireAuth(), async (c) => {
   const rawScope = c.req.query('scope')?.trim() || DELIVERABLE_SCOPES.ALL;
   if (!isDeliverableScope(rawScope)) {
     return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid scope' }, 400);
@@ -141,7 +188,7 @@ deliverablesRoutes.get('/deliverables', requireAuth(), async (c) => {
   const serverId = c.req.query('serverId')?.trim() || undefined;
   const projectDir = c.req.query('projectDir')?.trim() || undefined;
   const sessionName = c.req.query('sessionName')?.trim() || undefined;
-  const rawCategory = c.req.query('category')?.trim() || 'all';
+  const rawCategory = c.req.query('category')?.trim() || DELIVERABLE_FILTER_CATEGORIES.ALL;
   if (!isDeliverableFilterCategory(rawCategory)) {
     return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid category' }, 400);
   }
@@ -185,12 +232,29 @@ deliverablesRoutes.get('/deliverables', requireAuth(), async (c) => {
     return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
   }
 
+  const effectiveServerId = serverId ?? restrictServerId;
+  const effectiveSessionName = sessionName ?? restrictSessionName;
+
+  if (rawScope === DELIVERABLE_SCOPES.SERVER && !effectiveServerId) {
+    return c.json({ error: DELIVERABLE_ERRORS.SCOPE_REQUIRED, detail: 'serverId is required for scope=server' }, 400);
+  }
+  if (rawScope === DELIVERABLE_SCOPES.PROJECT && !projectDir) {
+    return c.json({ error: DELIVERABLE_ERRORS.SCOPE_REQUIRED, detail: 'projectDir is required for scope=project' }, 400);
+  }
+  if (rawScope === DELIVERABLE_SCOPES.SESSION && !effectiveSessionName) {
+    return c.json({ error: DELIVERABLE_ERRORS.SCOPE_REQUIRED, detail: 'sessionName is required for scope=session' }, 400);
+  }
+
+  if (serverId && !await authorizeReferencedServers(c.env.DB, authority, [serverId])) {
+    return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
+  }
+
   const result = await listDeliverables(c.env.DB, {
     userId: authority.actorUserId,
     scope: rawScope,
-    serverId,
+    serverId: effectiveServerId,
     projectDir,
-    sessionName,
+    sessionName: effectiveSessionName,
     category: rawCategory,
     pinnedOnly,
     query,
@@ -202,7 +266,7 @@ deliverablesRoutes.get('/deliverables', requireAuth(), async (c) => {
   return c.json(result);
 });
 
-deliverablesRoutes.get('/deliverables/:id', requireAuth(), async (c) => {
+deliverablesRoutes.get(`${DELIVERABLES_SUBPATH}/:id`, requireAuth(), async (c) => {
   const id = readId(c.req.param('id'));
   if (!id) return c.json({ error: DELIVERABLE_ERRORS.NOT_FOUND }, 404);
   const authority = await resolveDaemonCallerAuthority(c, {
@@ -223,7 +287,7 @@ deliverablesRoutes.get('/deliverables/:id', requireAuth(), async (c) => {
   return c.json({ deliverable: record });
 });
 
-deliverablesRoutes.post('/deliverables', requireAuth(), async (c) => {
+deliverablesRoutes.post(DELIVERABLES_SUBPATH, requireAuth(), async (c) => {
   const body = await c.req.json<Record<string, unknown>>().catch(() => null);
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD }, 400);
@@ -243,6 +307,11 @@ deliverablesRoutes.post('/deliverables', requireAuth(), async (c) => {
   if (!deliverableIdRes.ok) return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid deliverableId' }, 400);
   const deliverableId = deliverableIdRes.value || undefined;
 
+  const dedupRes = readOptionalBoundedString(body.dedupKey, DELIVERABLE_LIMITS.MAX_DEDUP_KEY_CHARS);
+  if (!dedupRes.ok) return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid dedupKey' }, 400);
+  const dedupKey = dedupRes.value || undefined;
+  const hasExistingTarget = Boolean(deliverableId || dedupKey);
+
   let title: string | undefined;
   if (body.title !== undefined) {
     if (typeof body.title !== 'string') return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid title' }, 400);
@@ -251,7 +320,7 @@ deliverablesRoutes.post('/deliverables', requireAuth(), async (c) => {
       return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid title' }, 400);
     }
     title = trimmed;
-  } else if (!deliverableId) {
+  } else if (!hasExistingTarget) {
     return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'title is required' }, 400);
   }
 
@@ -264,9 +333,6 @@ deliverablesRoutes.post('/deliverables', requireAuth(), async (c) => {
     if (!normalized) return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid tags' }, 400);
     tags = normalized;
   }
-
-  const dedupRes = readOptionalBoundedString(body.dedupKey, DELIVERABLE_LIMITS.MAX_DEDUP_KEY_CHARS);
-  if (!dedupRes.ok) return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid dedupKey' }, 400);
 
   if (body.appendItems !== undefined && typeof body.appendItems !== 'boolean') {
     return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid appendItems' }, 400);
@@ -312,7 +378,7 @@ deliverablesRoutes.post('/deliverables', requireAuth(), async (c) => {
       return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: parsedItems.detail }, 400);
     }
     items = parsedItems.items;
-  } else if (!deliverableId) {
+  } else if (!hasExistingTarget) {
     return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'items are required' }, 400);
   }
 
@@ -334,7 +400,23 @@ deliverablesRoutes.post('/deliverables', requireAuth(), async (c) => {
       }
       effectiveSessionName = authority.claims.sessionName;
     }
-    if (items?.some((it) => it.serverId && it.serverId !== authority.sourceServerId)) {
+  }
+
+  // Authorize every referenced server (parent + every child item) BEFORE DB reads server names.
+  const referencedServers: Array<string | null | undefined> = [
+    effectiveServerId,
+    ...(items ?? []).map((it) => it.serverId),
+  ];
+  if (!await authorizeReferencedServers(c.env.DB, authority, referencedServers)) {
+    return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
+  }
+
+  // Authorize linked message session when caller supplies event coordinates.
+  if (
+    (eventIdRes.value !== undefined && eventIdRes.value !== null)
+    || (sourceEventTs !== undefined && sourceEventTs !== null)
+  ) {
+    if (!await authorizeLinkedSession(c.env.DB, authority, effectiveServerId, effectiveSessionName)) {
       return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
     }
   }
@@ -344,7 +426,7 @@ deliverablesRoutes.post('/deliverables', requireAuth(), async (c) => {
     ...(title !== undefined ? { title } : {}),
     ...(summaryRes.value !== undefined ? { summary: summaryRes.value ?? '' } : {}),
     ...(tags !== undefined ? { tags } : {}),
-    ...(dedupRes.value ? { dedupKey: dedupRes.value } : {}),
+    ...(dedupKey ? { dedupKey } : {}),
     ...(body.appendItems !== undefined ? { appendItems: body.appendItems } : {}),
     ...(body.pinned !== undefined ? { pinned: body.pinned } : {}),
     source,
@@ -372,7 +454,7 @@ deliverablesRoutes.post('/deliverables', requireAuth(), async (c) => {
   return c.json({ deliverable: result.deliverable, created: result.created }, result.created ? 201 : 200);
 });
 
-deliverablesRoutes.patch('/deliverables/:id', requireAuth(), async (c) => {
+deliverablesRoutes.patch(`${DELIVERABLES_SUBPATH}/:id`, requireAuth(), async (c) => {
   const id = readId(c.req.param('id'));
   if (!id) return c.json({ error: DELIVERABLE_ERRORS.NOT_FOUND }, 404);
   const authority = await resolveDaemonCallerAuthority(c, {
@@ -380,13 +462,18 @@ deliverablesRoutes.patch('/deliverables/:id', requireAuth(), async (c) => {
   });
   if (!authority.ok) return daemonScopeFailure(c, authority);
 
+  const isSessionScopedParticipant =
+    authority.kind === 'participant_daemon' && authority.claims.shareTarget.kind !== 'server';
+  const restrictServerId = authority.kind === 'participant_daemon' ? authority.sourceServerId : undefined;
+  const restrictSessionName = isSessionScopedParticipant ? authority.claims.sessionName : undefined;
+
   const existing = await getDeliverable(c.env.DB, { id, userId: authority.actorUserId });
   if (!existing) return c.json({ error: DELIVERABLE_ERRORS.NOT_FOUND }, 404);
   if (authority.kind === 'participant_daemon') {
     if (existing.serverId !== authority.sourceServerId) {
       return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
     }
-    if (authority.claims.shareTarget.kind !== 'server' && existing.sessionName !== authority.claims.sessionName) {
+    if (isSessionScopedParticipant && existing.sessionName !== authority.claims.sessionName) {
       return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
     }
   }
@@ -438,25 +525,39 @@ deliverablesRoutes.patch('/deliverables/:id', requireAuth(), async (c) => {
     if (!parsedItems.ok) {
       return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: parsedItems.detail }, 400);
     }
-    if (authority.kind === 'participant_daemon' && parsedItems.items.some((it) => it.serverId && it.serverId !== authority.sourceServerId)) {
+    const itemServerIds = parsedItems.items.map((it) => it.serverId);
+    if (!await authorizeReferencedServers(c.env.DB, authority, itemServerIds)) {
       return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
     }
     patch.items = parsedItems.items;
   }
 
+  if (
+    (patch.sourceEventId !== undefined && patch.sourceEventId !== null)
+    || (patch.sourceEventTs !== undefined && patch.sourceEventTs !== null)
+  ) {
+    if (!await authorizeLinkedSession(c.env.DB, authority, existing.serverId, existing.sessionName)) {
+      return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
+    }
+  }
+
+  // Enforce participant scope inside the DB transaction row lock to eliminate TOCTOU.
   const result = await updateDeliverable(c.env.DB, {
     id,
     userId: authority.actorUserId,
     patch,
+    restrictServerId,
+    restrictSessionName,
   });
   if (result.status === 'not_found') return c.json({ error: DELIVERABLE_ERRORS.NOT_FOUND }, 404);
+  if (result.status === 'forbidden') return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
   if (result.status === 'invalid') {
     return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: result.message }, 400);
   }
   return c.json({ deliverable: result.deliverable });
 });
 
-deliverablesRoutes.delete('/deliverables/:id', requireAuth(), async (c) => {
+deliverablesRoutes.delete(`${DELIVERABLES_SUBPATH}/:id`, requireAuth(), async (c) => {
   const id = readId(c.req.param('id'));
   if (!id) return c.json({ deleted: false });
   const authority = await resolveDaemonCallerAuthority(c, {
@@ -464,17 +565,20 @@ deliverablesRoutes.delete('/deliverables/:id', requireAuth(), async (c) => {
   });
   if (!authority.ok) return daemonScopeFailure(c, authority);
 
-  if (authority.kind === 'participant_daemon') {
-    const existing = await getDeliverable(c.env.DB, { id, userId: authority.actorUserId });
-    if (!existing) return c.json({ deleted: false });
-    if (
-      existing.serverId !== authority.sourceServerId
-      || (authority.claims.shareTarget.kind !== 'server' && existing.sessionName !== authority.claims.sessionName)
-    ) {
-      return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
-    }
-  }
+  const isSessionScopedParticipant =
+    authority.kind === 'participant_daemon' && authority.claims.shareTarget.kind !== 'server';
+  const restrictServerId = authority.kind === 'participant_daemon' ? authority.sourceServerId : undefined;
+  const restrictSessionName = isSessionScopedParticipant ? authority.claims.sessionName : undefined;
 
-  const deleted = await deleteDeliverable(c.env.DB, { id, userId: authority.actorUserId });
-  return c.json({ deleted });
+  // Enforce participant scope atomically inside the DB lock/delete transaction.
+  const result = await deleteDeliverable(c.env.DB, {
+    id,
+    userId: authority.actorUserId,
+    restrictServerId,
+    restrictSessionName,
+  });
+  if (result.status === 'forbidden') {
+    return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
+  }
+  return c.json({ deleted: result.deleted });
 });
