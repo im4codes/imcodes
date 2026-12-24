@@ -25,6 +25,7 @@
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -565,13 +566,14 @@ NSDictionary* BuildAxDisabledResponseForTarget(
     };
   }
   NSString* label = appName.length > 0 ? appName : (bundleId.length > 0 ? bundleId : @"target app");
+  NSString* winSuffix = windowId > 0 ? [NSString stringWithFormat:@", windowId=%u", windowId] : @"";
   NSString* detail = cls.proc_path_unavailable
       ? [NSString stringWithFormat:
-            @"macos_target_app_ax_disabled: Accessibility permission is granted, but target app '%@' (pid=%d) returned kAXErrorAPIDisabled (-25211) and its running executable path is unavailable (likely auto-updated on disk while running). Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions.",
-            label, pid]
+            @"macos_target_app_ax_disabled: Accessibility permission is granted, but target app '%@' (pid=%d%@) returned kAXErrorAPIDisabled (-25211) and its running executable path is unavailable (likely auto-updated on disk while running). Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions.",
+            label, pid, winSuffix]
       : [NSString stringWithFormat:
-            @"macos_target_app_ax_disabled: Accessibility permission is granted, but target app '%@' (pid=%d) returned kAXErrorAPIDisabled (-25211) (likely app/tccd mismatch after on-disk update or Secure Input active). Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions.",
-            label, pid];
+            @"macos_target_app_ax_disabled: Accessibility permission is granted, but target app '%@' (pid=%d%@) returned kAXErrorAPIDisabled (-25211) (likely app/tccd mismatch after on-disk update or Secure Input active). Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions.",
+            label, pid, winSuffix];
   NSMutableDictionary* resp = [NSMutableDictionary dictionaryWithDictionary:@{
     @"id" : reqId ?: @(0),
     @"ok" : @(false),
@@ -3523,32 +3525,106 @@ bool EncodeCgImageForScreenshot(
   return true;
 }
 
-CGDirectDisplayID ResolveDisplayId(id rawDisplay) {
-  uint32_t displayCount = 0;
-  if (CGGetActiveDisplayList(0, nullptr, &displayCount) != kCGErrorSuccess || displayCount == 0) {
-    return CGMainDisplayID();
-  }
-  std::vector<CGDirectDisplayID> displays(displayCount);
-  if (CGGetActiveDisplayList(displayCount, displays.data(), &displayCount) != kCGErrorSuccess || displayCount == 0) {
-    return CGMainDisplayID();
-  }
-  if (!rawDisplay || rawDisplay == (id)kCFNull) {
-    return CGMainDisplayID();
+struct DisplaySelectionResult {
+  bool ok = false;
+  CGDirectDisplayID display_id = kCGNullDirectDisplay;
+  bool explicit_selection = false;
+  const char* error_code = nullptr;
+};
+
+DisplaySelectionResult SelectDisplayFromList(
+    id rawDisplay,
+    const std::vector<CGDirectDisplayID>& activeDisplays,
+    CGDirectDisplayID mainDisplayId,
+    bool enumOk) {
+  bool isExplicit = (rawDisplay && rawDisplay != (id)kCFNull);
+  if (!isExplicit) {
+    if (enumOk && !activeDisplays.empty()) {
+      for (CGDirectDisplayID d : activeDisplays) {
+        if (d == mainDisplayId) {
+          return {true, d, false, nullptr};
+        }
+      }
+      if (mainDisplayId != kCGNullDirectDisplay) {
+        return {true, mainDisplayId, false, nullptr};
+      }
+      return {true, activeDisplays[0], false, nullptr};
+    }
+    if (mainDisplayId != kCGNullDirectDisplay) {
+      return {true, mainDisplayId, false, nullptr};
+    }
+    return {false, kCGNullDirectDisplay, false, "display_unavailable"};
   }
   double numericVal = 0;
-  if (!ExtractFiniteDoubleValue(rawDisplay, &numericVal) || numericVal < 0.0 || std::floor(numericVal) != numericVal) {
-    return kCGNullDirectDisplay;
+  if (!ExtractFiniteDoubleValue(rawDisplay, &numericVal) || numericVal < 0.0 ||
+      std::floor(numericVal) != numericVal ||
+      numericVal > static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+    return {false, kCGNullDirectDisplay, true, "invalid_display"};
   }
   uint64_t val = static_cast<uint64_t>(numericVal);
-  for (uint32_t i = 0; i < displayCount; ++i) {
-    if (displays[i] == static_cast<CGDirectDisplayID>(val)) {
-      return displays[i];
+  if (val > std::numeric_limits<uint32_t>::max()) {
+    return {false, kCGNullDirectDisplay, true, "invalid_display"};
+  }
+  if (!enumOk || activeDisplays.empty()) {
+    return {false, kCGNullDirectDisplay, true, "display_unavailable"};
+  }
+  CGDirectDisplayID targetId = static_cast<CGDirectDisplayID>(val);
+  for (CGDirectDisplayID d : activeDisplays) {
+    if (d == targetId) {
+      return {true, d, true, nullptr};
     }
   }
-  if (val < displayCount) {
-    return displays[static_cast<size_t>(val)];
+  if (val < activeDisplays.size()) {
+    return {true, activeDisplays[static_cast<size_t>(val)], true, nullptr};
   }
-  return kCGNullDirectDisplay;
+  return {false, kCGNullDirectDisplay, true, "invalid_display"};
+}
+
+bool ActiveDisplaysInclude(CGDirectDisplayID targetDisplayId) {
+  if (targetDisplayId == kCGNullDirectDisplay) return false;
+  uint32_t displayCount = 0;
+  if (CGGetActiveDisplayList(0, nullptr, &displayCount) != kCGErrorSuccess || displayCount == 0) {
+    return false;
+  }
+  std::vector<CGDirectDisplayID> displays(displayCount);
+  if (CGGetActiveDisplayList(displayCount, displays.data(), &displayCount) != kCGErrorSuccess ||
+      displayCount == 0) {
+    return false;
+  }
+  displays.resize(displayCount);
+  return std::find(displays.begin(), displays.end(), targetDisplayId) != displays.end();
+}
+
+CGDirectDisplayID MatchSckDisplayId(
+    const std::vector<CGDirectDisplayID>& sckDisplayIds,
+    CGDirectDisplayID targetDisplayId,
+    bool explicitSelection) {
+  for (CGDirectDisplayID d : sckDisplayIds) {
+    if (d == targetDisplayId) {
+      return d;
+    }
+  }
+  if (explicitSelection) {
+    return kCGNullDirectDisplay;
+  }
+  return sckDisplayIds.empty() ? kCGNullDirectDisplay : sckDisplayIds[0];
+}
+
+DisplaySelectionResult ResolveDisplaySelection(id rawDisplay) {
+  uint32_t displayCount = 0;
+  std::vector<CGDirectDisplayID> displays;
+  bool enumOk = false;
+  if (CGGetActiveDisplayList(0, nullptr, &displayCount) == kCGErrorSuccess && displayCount > 0) {
+    displays.resize(displayCount);
+    if (CGGetActiveDisplayList(displayCount, displays.data(), &displayCount) == kCGErrorSuccess &&
+        displayCount > 0) {
+      displays.resize(displayCount);
+      enumOk = true;
+    } else {
+      displays.clear();
+    }
+  }
+  return SelectDisplayFromList(rawDisplay, displays, CGMainDisplayID(), enumOk);
 }
 
 struct API_AVAILABLE(macos(14.0)) SckShareableState {
@@ -3576,9 +3652,12 @@ API_AVAILABLE(macos(14.0))
 CGImageRef CaptureImageWithScreenCaptureKit(
     uint32_t targetWindowId,
     CGDirectDisplayID targetDisplayId,
+    bool explicitDisplaySelection,
     std::chrono::steady_clock::time_point deadline,
-    bool* outTimedOut) {
+    bool* outTimedOut,
+    bool* outDisplayUnavailable) {
   if (outTimedOut) *outTimedOut = false;
+  if (outDisplayUnavailable) *outDisplayUnavailable = false;
   if (NSClassFromString(@"SCScreenshotManager") == Nil ||
       NSClassFromString(@"SCShareableContent") == Nil) {
     return nullptr;
@@ -3657,15 +3736,25 @@ CGImageRef CaptureImageWithScreenCaptureKit(
     config.width = std::max<size_t>(1, static_cast<size_t>(std::llround(matchedWin.frame.size.width * scale)));
     config.height = std::max<size_t>(1, static_cast<size_t>(std::llround(matchedWin.frame.size.height * scale)));
   } else {
+    std::vector<CGDirectDisplayID> sckIds;
+    sckIds.reserve(shareable.displays.count);
+    for (SCDisplay* d in shareable.displays) {
+      sckIds.push_back(d.displayID);
+    }
+    CGDirectDisplayID chosenId =
+        MatchSckDisplayId(sckIds, targetDisplayId, explicitDisplaySelection);
+    if (chosenId == kCGNullDirectDisplay) {
+      if (explicitDisplaySelection && outDisplayUnavailable) {
+        *outDisplayUnavailable = true;
+      }
+      return nullptr;
+    }
     SCDisplay* matchedDisplay = nil;
     for (SCDisplay* d in shareable.displays) {
-      if (d.displayID == targetDisplayId) {
+      if (d.displayID == chosenId) {
         matchedDisplay = d;
         break;
       }
-    }
-    if (!matchedDisplay && shareable.displays.count > 0) {
-      matchedDisplay = shareable.displays.firstObject;
     }
     if (!matchedDisplay) return nullptr;
     filter = [[SCContentFilter alloc] initWithDisplay:matchedDisplay excludingWindows:@[]];
@@ -3758,6 +3847,7 @@ void HandleScreenshot(NSDictionary* req) {
   NSString* resolvedBundleId = nil;
   uint32_t targetWindowId = 0;
   CGDirectDisplayID targetDisplayId = CGMainDisplayID();
+  bool explicitDisplaySelection = false;
 
   if (reqApp.length > 0) {
     pid_t pid = ResolveTargetAppPid(reqApp, &resolvedApp, deadline);
@@ -3785,11 +3875,17 @@ void HandleScreenshot(NSDictionary* req) {
     targetWindowId = sel.window_id;
   } else {
     id rawDisplay = req[@"display"] ?: req[@"screen"];
-    targetDisplayId = ResolveDisplayId(rawDisplay);
-    if (targetDisplayId == kCGNullDirectDisplay) {
-      WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"invalid_display"});
+    DisplaySelectionResult sel = ResolveDisplaySelection(rawDisplay);
+    if (!sel.ok || sel.display_id == kCGNullDirectDisplay) {
+      WriteJsonLine(@{
+        @"id" : reqId,
+        @"ok" : @(false),
+        @"code" : [NSString stringWithUTF8String:(sel.error_code ?: "invalid_display")],
+      });
       return;
     }
+    targetDisplayId = sel.display_id;
+    explicitDisplaySelection = sel.explicit_selection;
   }
 
   NSString* format = [req[@"imageFormat"] isKindOfClass:[NSString class]] ? req[@"imageFormat"] : @"jpeg";
@@ -3834,12 +3930,24 @@ void HandleScreenshot(NSDictionary* req) {
 
   CGImageRef captured = nullptr;
   bool sckTimedOut = false;
+  bool sckDisplayUnavailable = false;
   if (@available(macOS 14.0, *)) {
-    captured = CaptureImageWithScreenCaptureKit(targetWindowId, targetDisplayId, deadline, &sckTimedOut);
+    captured = CaptureImageWithScreenCaptureKit(
+        targetWindowId,
+        targetDisplayId,
+        explicitDisplaySelection,
+        deadline,
+        &sckTimedOut,
+        &sckDisplayUnavailable);
   }
   if (sckTimedOut || std::chrono::steady_clock::now() >= deadline) {
     if (captured) CGImageRelease(captured);
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"deadline_exceeded", @"timedOut" : @(true)});
+    return;
+  }
+  if (!captured && targetWindowId == 0 && explicitDisplaySelection &&
+      (sckDisplayUnavailable || !ActiveDisplaysInclude(targetDisplayId))) {
+    WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"display_unavailable"});
     return;
   }
   if (!captured) {
@@ -4040,6 +4148,77 @@ extern "C" int AideskCuTestEncodeSyntheticImage(
     return 1;
   }
 }
+
+extern "C" int AideskCuTestSelectDisplay(
+    bool hasRawDisplay,
+    double rawDisplayVal,
+    const uint32_t* activeDisplays,
+    size_t activeCount,
+    uint32_t mainDisplayId,
+    bool enumOk,
+    uint32_t* outDisplayId,
+    bool* outExplicit,
+    char* outCodeBuf,
+    size_t outCodeLen) {
+  @autoreleasepool {
+    id rawObj = hasRawDisplay ? @(rawDisplayVal) : nil;
+    std::vector<CGDirectDisplayID> list;
+    if (activeDisplays && activeCount > 0) {
+      list.assign(activeDisplays, activeDisplays + activeCount);
+    }
+    DisplaySelectionResult res = SelectDisplayFromList(rawObj, list, mainDisplayId, enumOk);
+    if (outDisplayId) *outDisplayId = res.display_id;
+    if (outExplicit) *outExplicit = res.explicit_selection;
+    if (outCodeBuf && outCodeLen > 0) {
+      const char* c = res.error_code ? res.error_code : "";
+      std::strncpy(outCodeBuf, c, outCodeLen - 1);
+      outCodeBuf[outCodeLen - 1] = '\0';
+    }
+    return res.ok ? 1 : 0;
+  }
+}
+
+extern "C" uint32_t AideskCuTestMatchSckDisplay(
+    const uint32_t* sckDisplays,
+    size_t sckCount,
+    uint32_t targetDisplayId,
+    bool explicitSelection) {
+  std::vector<CGDirectDisplayID> list;
+  if (sckDisplays && sckCount > 0) {
+    list.assign(sckDisplays, sckDisplays + sckCount);
+  }
+  return MatchSckDisplayId(list, targetDisplayId, explicitSelection);
+}
+
+extern "C" int AideskCuTestFormatAxDisabledDetail(
+    const char* appName,
+    const char* bundleId,
+    int pid,
+    uint32_t windowId,
+    bool procPathAvailable,
+    char* outDetailBuf,
+    size_t outDetailLen) {
+  @autoreleasepool {
+    NSString* appStr = appName ? [NSString stringWithUTF8String:appName] : @"";
+    NSString* bundleStr = bundleId ? [NSString stringWithUTF8String:bundleId] : @"";
+    bool trusted = true;
+    AxDisabledClassification cls = ClassifyAxApiDisabledWithTrust(trusted, procPathAvailable);
+    NSString* label = appStr.length > 0 ? appStr : (bundleStr.length > 0 ? bundleStr : @"target app");
+    NSString* winSuffix = windowId > 0 ? [NSString stringWithFormat:@", windowId=%u", windowId] : @"";
+    NSString* detail = cls.proc_path_unavailable
+        ? [NSString stringWithFormat:
+              @"macos_target_app_ax_disabled: Accessibility permission is granted, but target app '%@' (pid=%d%@) returned kAXErrorAPIDisabled (-25211) and its running executable path is unavailable (likely auto-updated on disk while running). Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions.",
+              label, pid, winSuffix]
+        : [NSString stringWithFormat:
+              @"macos_target_app_ax_disabled: Accessibility permission is granted, but target app '%@' (pid=%d%@) returned kAXErrorAPIDisabled (-25211) (likely app/tccd mismatch after on-disk update or Secure Input active). Restart the app, use browser_* CDP for Chrome/Edge, or use screenshot + coordinate actions.",
+              label, pid, winSuffix];
+    if (outDetailBuf && outDetailLen > 0) {
+      std::strncpy(outDetailBuf, detail.UTF8String, outDetailLen - 1);
+      outDetailBuf[outDetailLen - 1] = '\0';
+    }
+    return 1;
+  }
+}
 #endif
 
 int CuServerMain(int argc, char* argv[]) {
@@ -4216,4 +4395,31 @@ extern "C" int AideskCuTestEncodeSyntheticImage(
     int* outW,
     int* outH,
     size_t* outBase64Len);
+
+extern "C" int AideskCuTestSelectDisplay(
+    bool hasRawDisplay,
+    double rawDisplayVal,
+    const uint32_t* activeDisplays,
+    size_t activeCount,
+    uint32_t mainDisplayId,
+    bool enumOk,
+    uint32_t* outDisplayId,
+    bool* outExplicit,
+    char* outCodeBuf,
+    size_t outCodeLen);
+
+extern "C" uint32_t AideskCuTestMatchSckDisplay(
+    const uint32_t* sckDisplays,
+    size_t sckCount,
+    uint32_t targetDisplayId,
+    bool explicitSelection);
+
+extern "C" int AideskCuTestFormatAxDisabledDetail(
+    const char* appName,
+    const char* bundleId,
+    int pid,
+    uint32_t windowId,
+    bool procPathAvailable,
+    char* outDetailBuf,
+    size_t outDetailLen);
 #endif
