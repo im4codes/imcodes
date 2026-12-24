@@ -60,11 +60,13 @@ function buildTurnsAndIndices(
 
   let currentTurn = turns[0]!;
   let order = 0;
+  let earliestWindowTs = Number.POSITIVE_INFINITY;
 
   for (const item of items) {
     const itemOrder = order++;
     const startTs = typeof item.ts === 'number' && Number.isFinite(item.ts) ? item.ts : 0;
     const endTs = typeof item.lastTs === 'number' && Number.isFinite(item.lastTs) ? item.lastTs : startTs;
+    if (startTs > 0 && startTs < earliestWindowTs) earliestWindowTs = startTs;
 
     if (isTurnBoundaryItem(item)) {
       if (currentTurn.assistantBlocks.length > 0 || currentTurn.startTs > 0 || turns.length > 0) {
@@ -115,33 +117,35 @@ function buildTurnsAndIndices(
     }
   }
 
-  // If fullEvents are provided, also track events that were filtered out of
-  // `items` (for example hidden `tool.call` / `tool.result` rows in simple mode).
+  // If fullEvents are provided, map each event strictly by its true turn
+  // identity (incrementing on non-automation user.message boundaries). Events
+  // whose turn has NO items in the current `items` window are marked
+  // `outOfWindowEventIds` instead of ever being clamped onto `turns[0]`.
   const hiddenEventIdToTurn = new Map<string, number>();
   const hiddenEventIdToTs = new Map<string, number>();
+  const outOfWindowEventIds = new Set<string>();
   if (fullEvents && fullEvents.length > 0) {
-    let evTurnIdx = 0;
-    let seenNonInitialBoundary = false;
+    const fullTurnOfEvent: Array<{ ev: DeliverableTimelineEventRef; fullTurn: number }> = [];
+    const fullTurnToViewTurn = new Map<number, number>();
+    let fullTurn = 0;
     for (const ev of fullEvents) {
-      if (isTurnBoundaryEvent(ev)) {
-        const mappedTurn = eventIdToTurn.get(ev.eventId);
-        if (mappedTurn !== undefined) {
-          evTurnIdx = mappedTurn;
-          seenNonInitialBoundary = true;
-        } else if (seenNonInitialBoundary || evTurnIdx + 1 < turns.length) {
-          evTurnIdx = Math.min(evTurnIdx + 1, turns.length - 1);
-          seenNonInitialBoundary = true;
-        }
-        continue;
+      if (isTurnBoundaryEvent(ev)) fullTurn += 1;
+      fullTurnOfEvent.push({ ev, fullTurn });
+      const mappedViewTurn = eventIdToTurn.get(ev.eventId);
+      if (mappedViewTurn !== undefined && !fullTurnToViewTurn.has(fullTurn)) {
+        fullTurnToViewTurn.set(fullTurn, mappedViewTurn);
       }
-      const knownTurn = eventIdToTurn.get(ev.eventId);
-      if (knownTurn !== undefined) {
-        evTurnIdx = knownTurn;
-      } else {
-        hiddenEventIdToTurn.set(ev.eventId, evTurnIdx);
+    }
+    for (const { ev, fullTurn: evTurn } of fullTurnOfEvent) {
+      if (eventIdToTurn.has(ev.eventId)) continue;
+      const mappedViewTurn = fullTurnToViewTurn.get(evTurn);
+      if (mappedViewTurn !== undefined) {
+        hiddenEventIdToTurn.set(ev.eventId, mappedViewTurn);
         if (Number.isFinite(ev.ts) && ev.ts > 0) {
           hiddenEventIdToTs.set(ev.eventId, ev.ts);
         }
+      } else {
+        outOfWindowEventIds.add(ev.eventId);
       }
     }
   }
@@ -152,6 +156,8 @@ function buildTurnsAndIndices(
     eventIdToOrder,
     hiddenEventIdToTurn,
     hiddenEventIdToTs,
+    outOfWindowEventIds,
+    earliestWindowTs: Number.isFinite(earliestWindowTs) ? earliestWindowTs : 0,
     turns,
   };
 }
@@ -256,15 +262,17 @@ export function resolveDeliverableAnchorTarget(
   serverId: string | null | undefined,
   sessionName: string | null | undefined,
   fullEvents?: readonly DeliverableTimelineEventRef[],
+  options?: { hasOlderEvents?: boolean },
 ): DeliverableAnchorResolution | null {
   if (!belongsToSession(record, serverId, sessionName) || items.length === 0) return null;
   const idx = buildTurnsAndIndices(items, fullEvents);
-  return resolveSingleWithIndices(record, idx);
+  return resolveSingleWithIndices(record, idx, options);
 }
 
 function resolveSingleWithIndices(
   record: DeliverableRecord,
   idx: ReturnType<typeof buildTurnsAndIndices>,
+  options?: { hasOlderEvents?: boolean },
 ): DeliverableAnchorResolution | null {
   const eid = record.sourceEventId?.trim();
   if (eid) {
@@ -277,7 +285,16 @@ function resolveSingleWithIndices(
       return null;
     }
 
-    // AI/MCP record referencing a hidden or grouped tool event: map within its owning turn.
+    // If the source event belongs to a turn outside the visible window, never
+    // attach or redirect to an unrelated visible reply.
+    if (idx.outOfWindowEventIds.has(eid)) {
+      return null;
+    }
+
+    // AI/MCP record referencing a hidden or grouped tool event: map strictly
+    // within its owning turn. If the event ID is not present in the loaded
+    // timeline yet, return null so callers fetch context by the original eventId
+    // instead of highlighting an unrelated reply.
     const mappedTurnIdx = idx.eventIdToTurn.get(eid) ?? idx.hiddenEventIdToTurn.get(eid);
     if (mappedTurnIdx !== undefined) {
       const turn = idx.turns[mappedTurnIdx];
@@ -290,16 +307,20 @@ function resolveSingleWithIndices(
         const block = pickAssistantBlockInTurn(turn, targetOrder, anchorTs);
         if (block) return { itemKey: block.key, eventId: block.eventId };
       }
-      return null;
     }
+    return null;
   }
 
-  // Fallback for AI deliverables with absent/unknown sourceEventId.
-  if (record.source === DELIVERABLE_SOURCES.MANUAL && eid) return null;
+  // Fallback for AI deliverables with no sourceEventId at all.
   const anchorTs = typeof record.sourceEventTs === 'number' && Number.isFinite(record.sourceEventTs) && record.sourceEventTs > 0
     ? record.sourceEventTs
     : record.createdAt;
   if (!Number.isFinite(anchorTs) || anchorTs <= 0) return null;
+  // Never attach an older deliverable onto the first visible reply when the
+  // deliverable predates the loaded/visible window.
+  if (idx.earliestWindowTs > 0 && anchorTs < idx.earliestWindowTs && options?.hasOlderEvents !== false) {
+    return null;
+  }
   const block = pickFallbackBlockForTimestamp(idx.turns, anchorTs);
   return block ? { itemKey: block.key, eventId: block.eventId } : null;
 }
@@ -314,6 +335,7 @@ export function matchDeliverablesToTimelineItems(
   serverId: string | null | undefined,
   sessionName: string | null | undefined,
   fullEvents?: readonly DeliverableTimelineEventRef[],
+  options?: { hasOlderEvents?: boolean },
 ): Map<string, DeliverableRecord[]> {
   const result = new Map<string, DeliverableRecord[]>();
   if (deliverables.length === 0 || items.length === 0) return result;
@@ -343,7 +365,7 @@ export function matchDeliverablesToTimelineItems(
     if (!belongsToSession(record, serverId, sessionName)) continue;
     const eid = record.sourceEventId?.trim();
     if (record.source === DELIVERABLE_SOURCES.MANUAL && eid) continue;
-    const resolved = resolveSingleWithIndices(record, idx);
+    const resolved = resolveSingleWithIndices(record, idx, options);
     if (resolved) push(resolved.itemKey, record);
   }
 

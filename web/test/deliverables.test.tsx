@@ -243,6 +243,78 @@ describe('Deliverables helpers', () => {
     );
     expect(mappedTool.get('ta_1')).toBeUndefined();
     expect(mappedTool.get('a1')?.map((d) => d.id)).toEqual(['d_hidden_tool']);
+
+    // Unloaded AND out-of-window hidden tool events MUST return null instead of
+    // attaching to or highlighting an unrelated newer reply (audit counterexample).
+    const oldToolDeliverable = makeDeliverable({
+      id: 'd_old_1100',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: 'evt_tool_1100',
+      sourceEventTs: 1_100,
+      createdAt: 1_100,
+    });
+    const newerOnlyWindow = [
+      { key: 'a_8000', type: 'assistant-block' as const, eventIds: ['evt_a_8000'], ts: 8_000, lastTs: 8_200 },
+      { key: 'u_9000', type: 'event' as const, eventId: 'evt_u_9000', eventType: 'user.message', ts: 9_000 },
+      { key: 'a_9100', type: 'assistant-block' as const, eventIds: ['evt_a_9100'], ts: 9_100, lastTs: 9_400 },
+    ];
+    // Case 1: event not loaded in fullEvents at all.
+    expect(resolveDeliverableAnchorTarget(
+      oldToolDeliverable,
+      newerOnlyWindow,
+      'srv_1',
+      'deck_demo_brain',
+      [{ eventId: 'evt_a_8000', type: 'assistant.text', ts: 8_000 }],
+    )).toBeNull();
+    expect(matchDeliverablesToTimelineItems(
+      [oldToolDeliverable],
+      newerOnlyWindow,
+      'srv_1',
+      'deck_demo_brain',
+      [{ eventId: 'evt_a_8000', type: 'assistant.text', ts: 8_000 }],
+    ).size).toBe(0);
+
+    // Case 2: event IS loaded in fullEvents, but its turn lies outside the visible window.
+    const fullWithOldTurn = [
+      { eventId: 'evt_u_900', type: 'user.message', ts: 900 },
+      { eventId: 'evt_tool_1100', type: 'tool.call', ts: 1_100 },
+      { eventId: 'evt_a_1500', type: 'assistant.text', ts: 1_500 },
+      { eventId: 'evt_u_7900', type: 'user.message', ts: 7_900 },
+      { eventId: 'evt_a_8000', type: 'assistant.text', ts: 8_000 },
+      { eventId: 'evt_u_9000', type: 'user.message', ts: 9_000 },
+      { eventId: 'evt_a_9100', type: 'assistant.text', ts: 9_100 },
+    ];
+    expect(resolveDeliverableAnchorTarget(
+      oldToolDeliverable,
+      newerOnlyWindow,
+      'srv_1',
+      'deck_demo_brain',
+      fullWithOldTurn,
+    )).toBeNull();
+    expect(matchDeliverablesToTimelineItems(
+      [oldToolDeliverable],
+      newerOnlyWindow,
+      'srv_1',
+      'deck_demo_brain',
+      fullWithOldTurn,
+    ).size).toBe(0);
+
+    // Case 3: sourceEventId is null and anchorTs predates the visible window.
+    const oldNoEventId = makeDeliverable({
+      id: 'd_old_no_eid',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 1_100,
+      createdAt: 1_100,
+    });
+    expect(resolveDeliverableAnchorTarget(
+      oldNoEventId,
+      newerOnlyWindow,
+      'srv_1',
+      'deck_demo_brain',
+      undefined,
+      { hasOlderEvents: true },
+    )).toBeNull();
   });
 
   it('tracks navigation requestId cleanup and emits chat-level error notices', () => {
@@ -893,6 +965,89 @@ describe('ChatView deliverable entry-point integration', () => {
       const target = view.container.querySelector('[data-event-id="evt_a1"]');
       expect(target?.classList.contains('chat-pin-located')).toBe(true);
     }, { timeout: 2_000 });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
+
+  it('loads older context before highlighting when a cross-session hidden tool.call is not yet loaded in destination ChatView', async () => {
+    showToolCallsPref.value = false;
+    const oldDeliverable = makeDeliverable({
+      id: 'del_old_jump',
+      title: 'Old Turn Bundle',
+      source: DELIVERABLE_SOURCES.MCP,
+      serverId: 'srv_1',
+      sessionName: 'deck_target_old',
+      sourceEventId: 'evt_tool_1100',
+      sourceEventTs: 1_100,
+      createdAt: 1_100,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [oldDeliverable],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+
+    const newReplyOnly: TimelineEvent[] = [
+      { eventId: 'evt_a_8000', type: 'assistant.text', ts: 8_000, epoch: 1, seq: 10, sessionId: 'deck_target_old', source: 'daemon', confidence: 'high', payload: { text: 'New unrelated reply', streaming: false } },
+    ];
+    const fullWithOldTurn: TimelineEvent[] = [
+      { eventId: 'evt_u_900', type: 'user.message', ts: 900, epoch: 1, seq: 1, sessionId: 'deck_target_old', source: 'daemon', confidence: 'high', payload: { text: 'Old question' } },
+      { eventId: 'evt_tool_1100', type: 'tool.call', ts: 1_100, epoch: 1, seq: 2, sessionId: 'deck_target_old', source: 'daemon', confidence: 'high', payload: { tool: 'record_deliverable', input: {} } },
+      { eventId: 'evt_a_1500', type: 'assistant.text', ts: 1_500, epoch: 1, seq: 3, sessionId: 'deck_target_old', source: 'daemon', confidence: 'high', payload: { text: 'Old owning reply', streaming: false } },
+      { eventId: 'evt_u_7900', type: 'user.message', ts: 7_900, epoch: 1, seq: 9, sessionId: 'deck_target_old', source: 'daemon', confidence: 'high', payload: { text: 'New question' } },
+      ...newReplyOnly,
+    ];
+
+    let view!: ReturnType<typeof render>;
+    const onLoadMessageContext = vi.fn(async (eventId: string, eventTs: number) => {
+      expect(eventId).toBe('evt_tool_1100');
+      expect(eventTs).toBe(1_100);
+      view.rerender(h(ChatView, {
+        events: fullWithOldTurn,
+        loading: false,
+        sessionId: 'deck_target_old',
+        serverId: 'srv_1',
+        workdir: '/project',
+        messagePinsEnabled: true,
+        onLoadMessageContext,
+      }));
+      return true;
+    });
+
+    requestDeliverableSourceJump({
+      serverId: 'srv_1',
+      sessionName: 'deck_target_old',
+      eventId: 'evt_tool_1100',
+      eventTs: 1_100,
+      deliverableId: 'del_old_jump',
+      source: DELIVERABLE_SOURCES.MCP,
+      recordCreatedAt: 1_100,
+    });
+
+    view = render(h(ChatView, {
+      events: newReplyOnly,
+      loading: false,
+      sessionId: 'deck_target_old',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      onLoadMessageContext,
+    }));
+
+    await waitFor(() => expect(onLoadMessageContext).toHaveBeenCalledWith('evt_tool_1100', 1_100), { timeout: 2_000 });
+    expect(view.container.querySelector('[data-event-id="evt_a_8000"]')?.classList.contains('chat-pin-located')).toBe(false);
+
+    await waitFor(() => {
+      const oldTarget = view.container.querySelector('[data-event-id="evt_a_1500"]');
+      expect(oldTarget?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    expect(view.container.querySelector('[data-event-id="evt_a_8000"]')?.classList.contains('chat-pin-located')).toBe(false);
+    const capsules = view.container.querySelectorAll('[data-testid="deliverable-capsule"]');
+    expect(capsules).toHaveLength(1);
+    expect(view.container.querySelector('[data-event-id="evt_a_8000"]')?.closest('.chat-deliverable-host')?.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
+    expect(view.container.querySelector('[data-event-id="evt_a_1500"]')?.closest('.chat-deliverable-host')?.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
     expect(peekPendingDeliverableSourceJump()).toBeNull();
   });
 

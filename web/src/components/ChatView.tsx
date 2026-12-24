@@ -5847,8 +5847,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       serverId,
       sessionId,
       fullDeliverableEventRefs,
+      { hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory },
     );
-  }, [deliverables.sessionDeliverables, deliverablesEnabled, fullDeliverableAnchorItems, fullDeliverableEventRefs, serverId, sessionId]);
+  }, [deliverables.sessionDeliverables, deliverablesEnabled, fullDeliverableAnchorItems, fullDeliverableEventRefs, hasOlderHistory, hasOlderOutsideWindow, serverId, sessionId]);
   const resolveDeliverablePath = useCallback(
     (path: string) => resolvePreviewPath(path, workdir),
     [workdir],
@@ -6256,6 +6257,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         serverId,
         sessionId,
         locateEventRefs,
+        { hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory },
       );
     }
     const locateKey = anchorTarget?.eventId ?? anchorTarget?.itemKey ?? pendingDeliverableLocate.eventId;
@@ -6270,7 +6272,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       setPendingDeliverableLocate(null);
       showDeliverableNotice(t('deliverables.locateFailed'), 'error');
     }, pendingDeliverableLocate.eventTs ?? undefined);
-  }, [eventsProp, pendingDeliverableLocate, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, viewItems, workdir]);
+  }, [eventsProp, hasOlderHistory, hasOlderOutsideWindow, pendingDeliverableLocate, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, viewItems, workdir]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
   const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });
