@@ -143,21 +143,36 @@ let idbOpenPromise: Promise<IDBDatabase | null> | null = null;
 let idbDisabledUntilMs = 0;
 let idbMutationChain: Promise<void> = Promise.resolve();
 let globalClearEpoch = 0;
+let nextGenerationToken = 0;
 
-function getKeyGen(cacheKey: string): number {
-  return keyGenerationByKey.get(cacheKey) ?? 0;
+function getKeyGen(cacheKey: string): number | undefined {
+  return keyGenerationByKey.get(cacheKey);
 }
 
 function bumpKeyGen(cacheKey: string): number {
-  const next = (keyGenerationByKey.get(cacheKey) ?? 0) + 1;
-  keyGenerationByKey.set(cacheKey, next);
-  return next;
+  nextGenerationToken += 1;
+  keyGenerationByKey.set(cacheKey, nextGenerationToken);
+  return nextGenerationToken;
+}
+
+function pruneKeyGenerationIfIdle(cacheKey: string): void {
+  if (
+    !memoryCache.has(cacheKey)
+    && !activeLoadByKey.has(cacheKey)
+    && !revalidationInFlightByKey.has(cacheKey)
+    && !revalidationPendingForceByKey.has(cacheKey)
+    && !pendingWrites.has(cacheKey)
+    && !pendingDeletes.has(cacheKey)
+  ) {
+    keyGenerationByKey.delete(cacheKey);
+  }
 }
 
 function pruneActiveLoadIfDone(cacheKey: string, entry: MemoryCacheEntry): void {
   if (!entry.inFlight && !entry.pendingWrite && activeLoadByKey.get(cacheKey) === entry) {
     activeLoadByKey.delete(cacheKey);
   }
+  pruneKeyGenerationIfIdle(cacheKey);
 }
 
 function isEntryInvalidated(entry: MemoryCacheEntry): boolean {
@@ -623,6 +638,7 @@ function evictMemoryEntry(cacheKey: string, entry: MemoryCacheEntry | undefined)
   if (entry?.objectUrl) {
     markObjectUrlCacheEvicted(entry.objectUrl);
   }
+  pruneKeyGenerationIfIdle(cacheKey);
 }
 
 function enforceMemoryCacheLimit(): void {
@@ -828,7 +844,7 @@ function startRevalidateCachedChatLocalImagePreview(
   const cachedVersion = options.cachedVersion
     ?? (existing && !isEntryInvalidated(existing) ? existing.fileVersion : undefined);
   const startEpoch = globalClearEpoch;
-  const startGen = getKeyGen(cacheKey);
+  const startGen = getKeyGen(cacheKey) ?? bumpKeyGen(cacheKey);
   let ownGenAfterCommit = startGen;
   const startEntry = existing;
   const isStale = (): boolean => {
@@ -955,9 +971,10 @@ function startRevalidateCachedChatLocalImagePreview(
         alt: alt || undefined,
         ...(nextVersion ? { fileVersion: nextVersion } : {}),
         onLoadFailed: () => {
+          if (!canInvalidateEntry()) return;
           rawOnLoadFailed?.();
           if (objectUrl) markObjectUrlCacheEvicted(objectUrl);
-          if (canInvalidateEntry()) invalidateChatLocalImagePreview(cacheKey, { persist });
+          invalidateChatLocalImagePreview(cacheKey, { persist });
         },
       };
       nextEntry.resolved = wrappedResult;
@@ -1001,10 +1018,10 @@ function startRevalidateCachedChatLocalImagePreview(
           () => isEntryInvalidated(nextEntry) || isEntrySuperseded(nextEntry) || getKeyGen(cacheKey) !== nextGen,
         ).finally(() => {
           nextEntry.pendingWrite = false;
-          pruneActiveLoadIfDone(cacheKey, nextEntry);
           if (pendingWrites.get(cacheKey) === writePromise) {
             pendingWrites.delete(cacheKey);
           }
+          pruneActiveLoadIfDone(cacheKey, nextEntry);
         });
         pendingWrites.set(cacheKey, writePromise);
       }
@@ -1025,6 +1042,18 @@ function startRevalidateCachedChatLocalImagePreview(
     } catch (err) {
       if (isStale()) return { status: 'error' };
       if (isChatImageNotFoundError(err)) {
+        // If a newer force revalidation was queued while this request was in flight,
+        // skip deleting/broadcasting so the queued run confirms the latest disk state.
+        const queued = revalidationInFlightByKey.get(cacheKey) === run
+          ? revalidationPendingForceByKey.get(cacheKey)
+          : undefined;
+        if (
+          queued
+          && queued.epoch === globalClearEpoch
+          && (queued.generation === ownGenAfterCommit || queued.generation === getKeyGen(cacheKey))
+        ) {
+          return { status: 'error' };
+        }
         options.onDeleted?.();
         invalidateChatLocalImagePreview(cacheKey, { persist });
         notifySubscribers(cacheKey, { kind: 'deleted' });
@@ -1055,6 +1084,7 @@ function startRevalidateCachedChatLocalImagePreview(
           }
         }
       }
+      pruneKeyGenerationIfIdle(cacheKey);
     }
   })();
 
@@ -1080,7 +1110,7 @@ export function revalidateCachedChatLocalImagePreview(
   if (existingInFlight) {
     if (!options.force) return existingInFlight;
     const currentEpoch = globalClearEpoch;
-    const currentGen = getKeyGen(cacheKey);
+    const currentGen = getKeyGen(cacheKey) ?? bumpKeyGen(cacheKey);
     const existingQueued = revalidationPendingForceByKey.get(cacheKey);
     if (existingQueued && existingQueued.epoch === currentEpoch && existingQueued.generation === currentGen) {
       existingQueued.revalidate = revalidate;
@@ -1135,7 +1165,10 @@ export function invalidateChatLocalImagePreview(
     activeLoadByKey.delete(cacheKey);
   }
   evictMemoryEntry(cacheKey, existing);
-  if (!persist) return;
+  if (!persist) {
+    pruneKeyGenerationIfIdle(cacheKey);
+    return;
+  }
   const inflightWrite = pendingWrites.get(cacheKey);
   const delPromise = (inflightWrite ? inflightWrite.catch(() => {}) : Promise.resolve())
     .then(() => deleteRecordFromIdb(cacheKey))
@@ -1143,6 +1176,7 @@ export function invalidateChatLocalImagePreview(
       if (pendingDeletes.get(cacheKey) === delPromise) {
         pendingDeletes.delete(cacheKey);
       }
+      pruneKeyGenerationIfIdle(cacheKey);
     });
   pendingDeletes.set(cacheKey, delPromise);
 }
@@ -1313,13 +1347,12 @@ export function getCachedChatLocalImagePreview(
         alt: alt || undefined,
         ...(fileVersion ? { fileVersion } : {}),
         onLoadFailed: () => {
+          if (!canInvalidateEntry()) return;
           rawOnLoadFailed?.();
           if (objectUrl) {
             markObjectUrlCacheEvicted(objectUrl);
           }
-          if (canInvalidateEntry()) {
-            invalidateChatLocalImagePreview(cacheKey, { persist });
-          }
+          invalidateChatLocalImagePreview(cacheKey, { persist });
         },
       };
 
@@ -1372,10 +1405,10 @@ export function getCachedChatLocalImagePreview(
           () => isEntryInvalidated(entry) || getKeyGen(cacheKey) !== entryGen,
         ).finally(() => {
           entry.pendingWrite = false;
-          pruneActiveLoadIfDone(cacheKey, entry);
           if (pendingWrites.get(cacheKey) === writePromise) {
             pendingWrites.delete(cacheKey);
           }
+          pruneActiveLoadIfDone(cacheKey, entry);
         });
         pendingWrites.set(cacheKey, writePromise);
       }
@@ -1473,7 +1506,9 @@ export function __getChatLocalImagePreviewCacheStatsForTests() {
   return {
     memoryCacheSize: memoryCache.size,
     activeLoadCount: activeLoadByKey.size,
+    keyGenerationCount: keyGenerationByKey.size,
     revalidationInFlightCount: revalidationInFlightByKey.size,
+    revalidationPendingForceCount: revalidationPendingForceByKey.size,
     subscriberCount: subscribersByKey.size,
     pendingWritesCount: pendingWrites.size,
     pendingDeletesCount: pendingDeletes.size,

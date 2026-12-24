@@ -792,7 +792,9 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
     const stats = cache.getStats();
     expect(stats.memoryCacheSize).toBeLessThanOrEqual(CHAT_IMAGE_MEMORY_CACHE_LIMIT);
     expect(stats.activeLoadCount).toBe(0);
+    expect(stats.keyGenerationCount).toBeLessThanOrEqual(CHAT_IMAGE_MEMORY_CACHE_LIMIT);
     expect(stats.revalidationInFlightCount).toBe(0);
+    expect(stats.revalidationPendingForceCount).toBe(0);
     expect(stats.subscriberCount).toBe(0);
     expect(stats.pendingWritesCount).toBe(0);
     expect(stats.pendingDeletesCount).toBe(0);
@@ -1190,6 +1192,204 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
       });
     } finally {
       forgetAttachmentPreview(daemonPath);
+    }
+  });
+
+  it('Round 2 P0 regressions: stale ENOENT does not cancel queued force or notify delete, and stale onLoadFailed does not clear newer version', async () => {
+    const t0 = 95_000_000;
+    const key = 'server:s1\0/repo/r2-enoent.png';
+    const events: Array<{ kind: string; fileVersion?: string }> = [];
+    const unsub = cache.subscribe(key, (ev) => {
+      events.push(ev.kind === 'updated' ? { kind: 'updated', fileVersion: ev.fileVersion } : { kind: 'deleted' });
+    });
+
+    const rawV1Failed = vi.fn();
+    const v1 = await cache.get(
+      key,
+      async () => ({ dataUrl: 'data:image/png;base64,V1', fileVersion: '3:1000', onLoadFailed: rawV1Failed }),
+      t0,
+    );
+
+    // 1. In-flight v1 rejects ENOENT while force v2 is queued -> v2 MUST run and decide; zero deleted broadcast
+    let rejectOld!: (err: Error) => void;
+    const onDeletedOld = vi.fn();
+    const p1 = cache.revalidate(
+      key,
+      () => new Promise((_, reject) => { rejectOld = reject; }),
+      t0 + 5_000,
+      { onDeleted: onDeletedOld },
+    );
+    const v2Call = vi.fn(async () => ({ dataUrl: 'data:image/png;base64,V2', fileVersion: '3:2000' }));
+    const p2 = cache.revalidate(key, v2Call, t0 + 5_100, { force: true });
+
+    rejectOld(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe('error');
+    expect(r2.status).toBe('updated');
+    expect(onDeletedOld).not.toHaveBeenCalled();
+    expect(v2Call).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([{ kind: 'updated', fileVersion: '3:2000' }]);
+    expect(cache.peek(key, t0 + 5_200)?.fileVersion).toBe('3:2000');
+
+    // 2. Calling stale v1.onLoadFailed after refresh to 3:2000 MUST NOT invoke rawV1Failed or delete 3:2000
+    v1.onLoadFailed?.();
+    expect(rawV1Failed).not.toHaveBeenCalled();
+    expect(cache.peek(key, t0 + 5_201)?.fileVersion).toBe('3:2000');
+    unsub();
+
+    // 3. After LRU eviction + late response, keyGeneration table stays bounded
+    let resolveLate!: (r: any) => void;
+    const evictedKey = 'inc:s1:sub\0/repo/evicted-late.png';
+    const latePromise = cache.get(
+      evictedKey,
+      () => new Promise((resolve) => { resolveLate = resolve; }),
+      t0 + 6_000,
+      { persist: false },
+    );
+    await waitFor(() => expect(resolveLate).toBeDefined());
+    for (let i = 0; i < CHAT_IMAGE_MEMORY_CACHE_LIMIT + 5; i += 1) {
+      await cache.get(
+        `inc:s1:sub\0/repo/fill-${i}.png`,
+        async () => ({ dataUrl: 'data:image/png;base64,QQ==' }),
+        t0 + 6_001 + i,
+        { persist: false },
+      );
+    }
+    resolveLate({ dataUrl: 'data:image/png;base64,LATE', fileVersion: '1:1' });
+    await latePromise;
+    await cache.flushWrites();
+    expect(cache.getStats().keyGenerationCount).toBeLessThanOrEqual(CHAT_IMAGE_MEMORY_CACHE_LIMIT);
+    expect(cache.getStats().revalidationPendingForceCount).toBe(0);
+  });
+
+  it('Round 2 P0 regressions: upload grace timer survives mount without clicks/messages, and streaming completion triggers in same render batch with appended/prepended events', async () => {
+    installObjectUrlMock();
+    const {
+      rememberAttachmentPreview,
+      forgetAttachmentPreview,
+    } = await import('../../src/attachment-preview-cache.js');
+
+    // A. Upload grace timer survives parent initial mount effect and fires at 10s with NO clicks/messages/focus
+    vi.useFakeTimers();
+    const daemonPath = '/repo/grace-shot.png';
+    const origNow = Date.now;
+    let fakeNow = 1_000_000;
+    Date.now = () => fakeNow;
+    rememberAttachmentPreview(daemonPath, new File(['v1'], 'grace-shot.png', { type: 'image/png' }));
+
+    const fsReadFile = vi.fn(() => 'req-grace');
+    const handlers = new Set<(msg: any) => void>();
+    const ws = {
+      connected: true,
+      fsReadFile,
+      onMessage: vi.fn((cb: (msg: any) => void) => {
+        handlers.add(cb);
+        return () => handlers.delete(cb);
+      }),
+    };
+    const renderChat = (events: unknown[], sessionId = 'deck_grace_test') => h(ChatView as any, {
+      events,
+      loading: false,
+      serverId: 'srv-grace',
+      sessionId,
+      ws,
+    });
+
+    try {
+      const { rerender, unmount } = render(renderChat([
+        {
+          eventId: 'u-grace',
+          type: 'user.message',
+          ts: 10_000,
+          payload: {
+            text: `#1:(${daemonPath}) check`,
+            attachments: [{ id: 'g1', originalName: 'grace-shot.png', mime: 'image/png', size: 10, daemonPath }],
+          },
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fsReadFile).not.toHaveBeenCalled();
+
+      // Advance past the 10s grace period with NO click, NO new message, NO focus change
+      fakeNow += 10_100;
+      await vi.advanceTimersByTimeAsync(10_100);
+      expect(fsReadFile).toHaveBeenCalledTimes(1);
+      expect(fsReadFile).toHaveBeenCalledWith(daemonPath, 'deck_grace_test', { chatFileReference: true });
+
+      // Scope switch preserves freshly registered grace timer in the new scope
+      fsReadFile.mockClear();
+      const scope2Path = '/repo/grace-scope2.png';
+      rememberAttachmentPreview(scope2Path, new File(['s2'], 'grace-scope2.png', { type: 'image/png' }));
+      rerender(renderChat([
+        {
+          eventId: 'u-grace-2',
+          type: 'user.message',
+          ts: 20_000,
+          payload: {
+            text: `#1:(${scope2Path}) check`,
+            attachments: [{ id: 'g2', originalName: 'grace-scope2.png', mime: 'image/png', size: 10, daemonPath: scope2Path }],
+          },
+        },
+      ], 'deck_grace_scope2'));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fsReadFile).not.toHaveBeenCalled();
+      fakeNow += 10_100;
+      await vi.advanceTimersByTimeAsync(10_100);
+      expect(fsReadFile).toHaveBeenCalledTimes(1);
+      expect(fsReadFile).toHaveBeenCalledWith(scope2Path, 'deck_grace_scope2', { chatFileReference: true });
+
+      unmount();
+      forgetAttachmentPreview(scope2Path);
+    } finally {
+      vi.useRealTimers();
+      Date.now = origNow;
+      forgetAttachmentPreview(daemonPath);
+    }
+
+    // B. Streaming assistant.text completing in the same render batch as an appended tool.result AND after prepended history
+    const streamPath = '/repo/stream-done.png';
+    rememberAttachmentPreview(streamPath, new File(['s1'], 'stream-done.png', { type: 'image/png' }));
+    const streamRead = vi.fn(() => 'req-stream');
+    const streamWs = {
+      connected: true,
+      fsReadFile: streamRead,
+      onMessage: vi.fn(() => () => {}),
+    };
+    const renderStreamChat = (events: unknown[]) => h(ChatView as any, {
+      events,
+      loading: false,
+      serverId: 'srv-stream',
+      sessionId: 'deck_stream_test',
+      ws: streamWs,
+    });
+
+    try {
+      const u1 = {
+        eventId: 'u-stream',
+        type: 'user.message',
+        ts: 10_000,
+        payload: {
+          text: `#1:(${streamPath}) check`,
+          attachments: [{ id: 's1', originalName: 'stream-done.png', mime: 'image/png', size: 10, daemonPath: streamPath }],
+        },
+      };
+      const { container, rerender } = render(renderStreamChat([
+        u1,
+        { eventId: 'a-stream', type: 'assistant.text', ts: 15_000, payload: { text: 'working...', streaming: true } },
+      ]));
+      await waitFor(() => expect(container.querySelector('.chat-local-image-preview-img')).not.toBeNull());
+      expect(streamRead).not.toHaveBeenCalled();
+
+      // Complete a-stream AND prepend older history AND append tool.result in ONE render batch
+      rerender(renderStreamChat([
+        { eventId: 'u-prepended', type: 'user.message', ts: 1_000, payload: { text: 'older history' } },
+        u1,
+        { eventId: 'a-stream', type: 'assistant.text', ts: 15_000, payload: { text: 'done stream-done.png', streaming: false } },
+        { eventId: 't-after', type: 'tool.result', ts: 16_000, payload: { output: 'ok' } },
+      ]));
+      await waitFor(() => expect(streamRead.mock.calls.filter((c) => c[0] === streamPath)).toHaveLength(1));
+    } finally {
+      forgetAttachmentPreview(streamPath);
     }
   });
 });
