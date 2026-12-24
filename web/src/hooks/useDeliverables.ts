@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   DELIVERABLE_FILTER_CATEGORIES,
+  DELIVERABLE_ITEM_KINDS,
   DELIVERABLE_LIMITS,
   DELIVERABLE_SCOPES,
   deliverableItemIdentityKey,
@@ -32,14 +33,15 @@ export interface UseDeliverablesOptions {
   sessionName: string | null | undefined;
   projectDir?: string | null;
   enabled?: boolean;
-  /** Increment when new AI events settle so inline capsules and counts refresh automatically. */
-  refreshSignal?: number;
+  /** Increment or change key when AI events settle (including in-place tool.result updates). */
+  refreshSignal?: number | string;
 }
 
 export interface UseDeliverablesResult {
   items: DeliverableRecord[];
   sessionDeliverables: DeliverableRecord[];
   savedItemKeys: ReadonlySet<string>;
+  savedLocalPaths: ReadonlySet<string>;
   total: number;
   page: number;
   pageSize: number;
@@ -67,7 +69,7 @@ export interface UseDeliverablesResult {
 
 const SEARCH_DEBOUNCE_MS = 250;
 const SIGNAL_REFRESH_DEBOUNCE_MS = 450;
-const MAX_SESSION_PAGES = 4;
+const SESSION_FETCH_CONCURRENCY = 3;
 
 function sortPinnedFirst(list: DeliverableRecord[]): DeliverableRecord[] {
   return [...list].sort((a, b) => {
@@ -80,6 +82,13 @@ function sortPinnedFirst(list: DeliverableRecord[]): DeliverableRecord[] {
     if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
     return b.createdAt - a.createdAt;
   });
+}
+
+export function localDeliverablePathLookupKey(
+  serverId: string | null | undefined,
+  targetPath: string,
+): string {
+  return `${serverId ?? ''}\0${targetPath.trim()}`;
 }
 
 export function useDeliverables({
@@ -107,11 +116,35 @@ export function useDeliverables({
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
+  const identityKey = `${enabled ? 1 : 0}|${serverId ?? ''}|${sessionName ?? ''}|${projectDir ?? ''}`;
+  const identityRef = useRef(identityKey);
+  const prevIdentityRef = useRef(identityKey);
+  const mountedRef = useRef(true);
   const listSeqRef = useRef(0);
   const sessionSeqRef = useRef(0);
   const searchTimerRef = useRef<number | null>(null);
   const signalTimerRef = useRef<number | null>(null);
-  const prevSignalRef = useRef(refreshSignal);
+  const prevSignalRef = useRef<number | string>(refreshSignal);
+
+  identityRef.current = identityKey;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      listSeqRef.current += 1;
+      sessionSeqRef.current += 1;
+      if (searchTimerRef.current !== null) window.clearTimeout(searchTimerRef.current);
+      if (signalTimerRef.current !== null) window.clearTimeout(signalTimerRef.current);
+    };
+  }, []);
+
+  // Invalidate any in-flight reads immediately whenever identity/enabled changes.
+  if (prevIdentityRef.current !== identityKey) {
+    prevIdentityRef.current = identityKey;
+    listSeqRef.current += 1;
+    sessionSeqRef.current += 1;
+  }
 
   const setScope = useCallback((next: DeliverableScope) => {
     setScopeState(next);
@@ -138,14 +171,9 @@ export function useDeliverables({
     setPageState(Math.max(1, Math.floor(next)));
   }, []);
 
-  useEffect(() => () => {
-    if (searchTimerRef.current !== null) window.clearTimeout(searchTimerRef.current);
-    if (signalTimerRef.current !== null) window.clearTimeout(signalTimerRef.current);
-  }, []);
-
   const fetchPanelList = useCallback(async () => {
     if (!enabled) return;
-    // Gracefully fall back if a scope requires missing context.
+    const capturedIdentity = identityRef.current;
     const effectiveScope: DeliverableScope = (
       (scope === DELIVERABLE_SCOPES.SERVER && !serverId)
       || (scope === DELIVERABLE_SCOPES.PROJECT && !projectDir)
@@ -166,10 +194,11 @@ export function useDeliverables({
         page,
         pageSize,
       });
-      if (listSeqRef.current !== seq) return;
-      setItems(sortPinnedFirst(Array.isArray(res.items) ? res.items : []));
-      setTotal(typeof res.total === 'number' ? res.total : 0);
-      setTotalPages(Math.max(1, typeof res.totalPages === 'number' ? res.totalPages : 1));
+      if (!mountedRef.current || listSeqRef.current !== seq || identityRef.current !== capturedIdentity) return;
+      const nextTotal = typeof res.total === 'number' ? res.total : 0;
+      const nextTotalPages = Math.max(1, typeof res.totalPages === 'number' ? res.totalPages : 1);
+      setTotal(nextTotal);
+      setTotalPages(nextTotalPages);
       setCounts((prev) => ({
         total: typeof res.counts?.total === 'number' ? res.counts.total : prev.total,
         pinned: typeof res.counts?.pinned === 'number' ? res.counts.pinned : prev.pinned,
@@ -177,20 +206,32 @@ export function useDeliverables({
           ? res.counts.currentSession
           : prev.currentSession,
       }));
+      if (page > nextTotalPages) {
+        // Clamp out-of-range page (e.g. after deleting the last row on the last page)
+        // and let the resulting effect re-fetch the new valid last page.
+        setPageState(nextTotalPages);
+        setError(null);
+        return;
+      }
+      setItems(sortPinnedFirst(Array.isArray(res.items) ? res.items : []));
       setError(null);
     } catch (err) {
-      if (listSeqRef.current !== seq) return;
+      if (!mountedRef.current || listSeqRef.current !== seq || identityRef.current !== capturedIdentity) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (listSeqRef.current === seq) setLoading(false);
+      if (mountedRef.current && listSeqRef.current === seq && identityRef.current === capturedIdentity) {
+        setLoading(false);
+      }
     }
   }, [category, debouncedQuery, enabled, page, pageSize, pinnedOnly, projectDir, scope, serverId, sessionName]);
 
   const fetchSessionList = useCallback(async () => {
     if (!enabled || !serverId || !sessionName) {
+      sessionSeqRef.current += 1;
       setSessionDeliverables((prev) => (prev.length === 0 ? prev : []));
       return;
     }
+    const capturedIdentity = identityRef.current;
     const seq = ++sessionSeqRef.current;
     try {
       const first = await listDeliverables({
@@ -200,22 +241,29 @@ export function useDeliverables({
         page: 1,
         pageSize: DELIVERABLE_LIMITS.MAX_PAGE_SIZE,
       });
-      if (sessionSeqRef.current !== seq) return;
+      if (!mountedRef.current || sessionSeqRef.current !== seq || identityRef.current !== capturedIdentity) return;
       const collected: DeliverableRecord[] = Array.isArray(first.items) ? [...first.items] : [];
-      const pagesToFetch = Math.min(Math.max(1, first.totalPages ?? 1), MAX_SESSION_PAGES);
-      if (pagesToFetch > 1) {
-        const rest = await Promise.all(
-          Array.from({ length: pagesToFetch - 1 }, (_, i) => listDeliverables({
-            scope: DELIVERABLE_SCOPES.SESSION,
-            serverId,
-            sessionName,
-            page: i + 2,
-            pageSize: DELIVERABLE_LIMITS.MAX_PAGE_SIZE,
-          })),
-        );
-        if (sessionSeqRef.current !== seq) return;
-        for (const pageRes of rest) {
-          if (Array.isArray(pageRes.items)) collected.push(...pageRes.items);
+      const totalSessionPages = Math.max(1, typeof first.totalPages === 'number' ? first.totalPages : 1);
+      // Load ALL remaining pages in bounded concurrent batches so item #201+ is never dropped.
+      if (totalSessionPages > 1) {
+        for (let nextPage = 2; nextPage <= totalSessionPages; nextPage += SESSION_FETCH_CONCURRENCY) {
+          const batch: number[] = [];
+          for (let p = nextPage; p < nextPage + SESSION_FETCH_CONCURRENCY && p <= totalSessionPages; p += 1) {
+            batch.push(p);
+          }
+          const rest = await Promise.all(
+            batch.map((p) => listDeliverables({
+              scope: DELIVERABLE_SCOPES.SESSION,
+              serverId,
+              sessionName,
+              page: p,
+              pageSize: DELIVERABLE_LIMITS.MAX_PAGE_SIZE,
+            })),
+          );
+          if (!mountedRef.current || sessionSeqRef.current !== seq || identityRef.current !== capturedIdentity) return;
+          for (const pageRes of rest) {
+            if (Array.isArray(pageRes.items)) collected.push(...pageRes.items);
+          }
         }
       }
       const dedup = new Map<string, DeliverableRecord>();
@@ -237,6 +285,12 @@ export function useDeliverables({
 
   useEffect(() => {
     if (!enabled) {
+      listSeqRef.current += 1;
+      sessionSeqRef.current += 1;
+      if (signalTimerRef.current !== null) {
+        window.clearTimeout(signalTimerRef.current);
+        signalTimerRef.current = null;
+      }
       setItems((prev) => (prev.length === 0 ? prev : []));
       setSessionDeliverables((prev) => (prev.length === 0 ? prev : []));
       setTotal((prev) => (prev === 0 ? prev : 0));
@@ -257,6 +311,19 @@ export function useDeliverables({
     void fetchSessionList();
   }, [enabled, fetchSessionList, reloadTick]);
 
+  // Clear pending debounce timers when switching sessions/servers.
+  useEffect(() => {
+    if (signalTimerRef.current !== null) {
+      window.clearTimeout(signalTimerRef.current);
+      signalTimerRef.current = null;
+    }
+    prevSignalRef.current = refreshSignal;
+    setMutating(false);
+    // Reset stale session capsules immediately so the previous session's capsules
+    // never flash under the new session's messages.
+    setSessionDeliverables((prev) => (prev.length === 0 ? prev : []));
+  }, [serverId, sessionName]);
+
   // Cross-window live sync when any window records, edits, pins, or deletes a deliverable.
   useEffect(() => {
     if (!enabled) return undefined;
@@ -265,7 +332,7 @@ export function useDeliverables({
     });
   }, [enabled]);
 
-  // Debounced refresh when AI turns/tools finish in the active chat.
+  // Debounced refresh when AI turns/tools finish (including in-place tool.result updates).
   useEffect(() => {
     if (!enabled) {
       prevSignalRef.current = refreshSignal;
@@ -276,7 +343,7 @@ export function useDeliverables({
     if (signalTimerRef.current !== null) window.clearTimeout(signalTimerRef.current);
     signalTimerRef.current = window.setTimeout(() => {
       signalTimerRef.current = null;
-      setReloadTick((t) => t + 1);
+      if (mountedRef.current) setReloadTick((t) => t + 1);
     }, SIGNAL_REFRESH_DEBOUNCE_MS);
   }, [enabled, refreshSignal]);
 
@@ -290,41 +357,72 @@ export function useDeliverables({
     return keys;
   }, [sessionDeliverables]);
 
+  const savedLocalPaths = useMemo(() => {
+    const keys = new Set<string>();
+    for (const rec of sessionDeliverables) {
+      for (const item of rec.items) {
+        if (
+          (item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR)
+          && item.targetPath
+        ) {
+          keys.add(localDeliverablePathLookupKey(item.serverId ?? rec.serverId, item.targetPath));
+        }
+      }
+    }
+    return keys;
+  }, [sessionDeliverables]);
+
   const refresh = useCallback(async () => {
     await Promise.all([fetchPanelList(), fetchSessionList()]);
   }, [fetchPanelList, fetchSessionList]);
 
   const record = useCallback(async (input: RecordDeliverableInput): Promise<DeliverableRecord | null> => {
+    const capturedIdentity = identityRef.current;
     setMutating(true);
     setError(null);
     try {
       const res = await recordDeliverable(input);
       const saved = res.deliverable;
-      setSessionDeliverables((prev) => sortPinnedFirst([saved, ...prev.filter((d) => d.id !== saved.id)]));
+      const matchesCurrentSession = (!serverId || saved.serverId === serverId)
+        && (!sessionName || saved.sessionName === sessionName);
+      if (mountedRef.current && identityRef.current === capturedIdentity && matchesCurrentSession) {
+        setSessionDeliverables((prev) => sortPinnedFirst([saved, ...prev.filter((d) => d.id !== saved.id)]));
+      }
       broadcastDeliverablesChanged({ action: 'record', deliverable: saved, id: saved.id });
       return saved;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && identityRef.current === capturedIdentity) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
       return null;
     } finally {
-      setMutating(false);
+      if (mountedRef.current && identityRef.current === capturedIdentity) {
+        setMutating(false);
+      }
     }
-  }, []);
+  }, [serverId, sessionName]);
 
   const update = useCallback(async (id: string, patch: UpdateDeliverableInput): Promise<DeliverableRecord | null> => {
+    const capturedIdentity = identityRef.current;
     setMutating(true);
     setError(null);
     try {
       const updated = await updateDeliverable(id, patch);
-      setItems((prev) => sortPinnedFirst(prev.map((d) => (d.id === updated.id ? updated : d))));
-      setSessionDeliverables((prev) => sortPinnedFirst(prev.map((d) => (d.id === updated.id ? updated : d))));
+      if (mountedRef.current && identityRef.current === capturedIdentity) {
+        setItems((prev) => sortPinnedFirst(prev.map((d) => (d.id === updated.id ? updated : d))));
+        setSessionDeliverables((prev) => sortPinnedFirst(prev.map((d) => (d.id === updated.id ? updated : d))));
+      }
       broadcastDeliverablesChanged({ action: 'update', deliverable: updated, id: updated.id });
       return updated;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && identityRef.current === capturedIdentity) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
       return null;
     } finally {
-      setMutating(false);
+      if (mountedRef.current && identityRef.current === capturedIdentity) {
+        setMutating(false);
+      }
     }
   }, []);
 
@@ -333,28 +431,49 @@ export function useDeliverables({
   ), [update]);
 
   const remove = useCallback(async (id: string): Promise<boolean> => {
+    const capturedIdentity = identityRef.current;
     setMutating(true);
     setError(null);
     try {
       const deleted = await deleteDeliverable(id);
       if (deleted) {
-        setItems((prev) => prev.filter((d) => d.id !== id));
-        setSessionDeliverables((prev) => prev.filter((d) => d.id !== id));
+        if (mountedRef.current && identityRef.current === capturedIdentity) {
+          setItems((prev) => {
+            const next = prev.filter((d) => d.id !== id);
+            if (prev.length > 0 && next.length === 0 && page > 1) {
+              setPageState((curr) => Math.max(1, curr - 1));
+            }
+            return next;
+          });
+          setSessionDeliverables((prev) => prev.filter((d) => d.id !== id));
+          setTotal((prev) => {
+            const nextTotal = Math.max(0, prev - 1);
+            const nextTotalPages = Math.max(1, Math.ceil(nextTotal / pageSize));
+            setTotalPages(nextTotalPages);
+            setPageState((curr) => Math.min(curr, nextTotalPages));
+            return nextTotal;
+          });
+        }
         broadcastDeliverablesChanged({ action: 'delete', id });
       }
       return deleted;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && identityRef.current === capturedIdentity) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
       return false;
     } finally {
-      setMutating(false);
+      if (mountedRef.current && identityRef.current === capturedIdentity) {
+        setMutating(false);
+      }
     }
-  }, []);
+  }, [page, pageSize]);
 
   return {
     items,
     sessionDeliverables,
     savedItemKeys,
+    savedLocalPaths,
     total,
     page,
     pageSize,

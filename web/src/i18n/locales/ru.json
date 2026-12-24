@@ -7291,6 +7291,13 @@
     "totalCount": "Всего: {{count}}",
     "saveToDeliverables": "В результаты",
     "savedToDeliverables": "Сохранено в результаты",
-    "savedToast": "«{{title}}» сохранено в результаты"
+    "savedToast": "«{{title}}» сохранено в результаты",
+    "serverMissing": "Исходная машина больше недоступна",
+    "serverUnavailable": "Недоступно",
+    "focusCardTitle": "Выбранный результат",
+    "focusNotFound": "Результат не найден",
+    "backToList": "Сбросить выбор",
+    "saveStatFailed": "Не удалось проверить путь файла или папки",
+    "downloadFailed": "Ошибка загрузки"
   }
 }

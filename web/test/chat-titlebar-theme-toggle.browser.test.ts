@@ -91,6 +91,17 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
                 }],
               }), { status: 200, headers: { 'Content-Type': 'application/json' } });
             }
+            if (s.includes('/api/deliverables')) {
+              const total = Number(window.__fixtureDeliverableCount ?? 0);
+              return new Response(JSON.stringify({
+                items: [],
+                total,
+                page: 1,
+                pageSize: 20,
+                totalPages: Math.max(1, Math.ceil(total / 20)),
+                counts: { total, pinned: 0, currentSession: total },
+              }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
             if (s.includes('/api/preferences')) {
               return new Response(JSON.stringify({ value: null }), { status: 200, headers: { 'Content-Type': 'application/json' } });
             }
@@ -250,8 +261,9 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
           ];
 
           await page.evaluate(
-            ({ mobile, branch, events, storageKey }) => {
+            ({ mobile, branch, events, storageKey, deliverableCount }) => {
               localStorage.removeItem(storageKey);
+              (window as any).__fixtureDeliverableCount = deliverableCount;
               (window as any).__mountTitlebarTest({ mobile, branch, events });
             },
             {
@@ -259,14 +271,27 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
               branch: vp.branch,
               events: allTaskPairEvents.slice(0, vp.taskCount),
               storageKey: APP_THEME_STORAGE_KEY,
+              deliverableCount: vp.deliverableCount ?? 0,
             },
           );
 
           await page.waitForSelector('.session-repo-branch-summary', { timeout: 5_000 });
           await page.waitForSelector('.message-pins-summary', { timeout: 5_000 });
+          await page.waitForSelector('[data-testid="deliverables-trigger"]', { timeout: 5_000 });
           await page.waitForFunction(
             () => (document.querySelector('.message-pins-count')?.textContent ?? '').includes('1/1'),
             undefined,
+            { timeout: 5_000 },
+          );
+          const expectedSup = (vp.deliverableCount ?? 0) <= 0
+            ? null
+            : ((vp.deliverableCount ?? 0) > 99 ? '99+' : String(vp.deliverableCount));
+          await page.waitForFunction(
+            (expected) => {
+              const el = document.querySelector('[data-testid="deliverables-count-sup"]');
+              return (el?.textContent ?? null) === expected;
+            },
+            expectedSup,
             { timeout: 5_000 },
           );
           if (vp.taskCount > 0) {
@@ -314,6 +339,9 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
               branchBtn: rect('.session-repo-branch-summary'),
               branchIcon: rect('.session-repo-branch-summary > span[aria-hidden="true"]'),
               pins: rect('.message-pins-summary'),
+              deliverables: rect('[data-testid="deliverables-trigger"]'),
+              deliverablesSup: rect('[data-testid="deliverables-count-sup"]'),
+              deliverablesSupText: document.querySelector('[data-testid="deliverables-count-sup"]')?.textContent ?? null,
               usage: rect('.chat-session-usage-btn'),
               tts: rect('.chat-tts-control-group'),
               topActions: rect('.chat-top-actions'),
@@ -323,6 +351,7 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
                 themeBtn: hitOk('[data-testid="chat-theme-toggle-btn"]'),
                 branchBtn: hitOk('.session-repo-branch-summary'),
                 pins: hitOk('.message-pins-summary'),
+                deliverables: hitOk('[data-testid="deliverables-trigger"]'),
                 usage: hitOk('.chat-session-usage-btn'),
                 sync: hitOk('.chat-sync-btn'),
                 agents: hitOk('.chat-sdk-agents-toggle'),
@@ -355,7 +384,16 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
           expect(metrics.branchIcon!.right, `${label}: branchIcon inside branchBtn`).toBeLessThanOrEqual(metrics.branchBtn!.right + 0.5);
           expect(metrics.branchBtn!.right, `${label}: branch->pins`).toBeLessThanOrEqual(metrics.pins!.left + 0.5);
           expect(metrics.branchIcon!.right, `${label}: branchIcon->pins`).toBeLessThanOrEqual(metrics.pins!.left + 0.5);
-          expect(metrics.pins!.right, `${label}: pins->usage`).toBeLessThanOrEqual(metrics.usage!.left + 0.5);
+          expect(metrics.pins!.right, `${label}: pins->deliverables`).toBeLessThanOrEqual(metrics.deliverables!.left + 0.5);
+          expect(metrics.deliverables!.right, `${label}: deliverables->usage`).toBeLessThanOrEqual(metrics.usage!.left + 0.5);
+          expect(metrics.deliverablesSupText, `${label}: sup text`).toBe(expectedSup);
+          if (metrics.deliverablesSup) {
+            expect(metrics.deliverablesSup.top, `${label}: sup not clipped above viewport`).toBeGreaterThanOrEqual(-0.5);
+            expect(metrics.deliverablesSup.left, `${label}: sup stays inside trigger left`).toBeGreaterThanOrEqual(metrics.deliverables!.left - 0.5);
+            expect(metrics.deliverablesSup.right, `${label}: sup stays inside trigger right`).toBeLessThanOrEqual(metrics.deliverables!.right + 0.5);
+            expect(metrics.deliverablesSup.left, `${label}: sup does not overlap pins`).toBeGreaterThanOrEqual(metrics.pins!.right - 0.5);
+            expect(metrics.deliverablesSup.right, `${label}: sup does not overlap usage`).toBeLessThanOrEqual(metrics.usage!.left + 0.5);
+          }
           expect(metrics.usage!.right, `${label}: usage->tts`).toBeLessThanOrEqual(metrics.tts!.left + 0.5);
           expect(metrics.tts!.right, `${label}: tts->topActions`).toBeLessThanOrEqual(metrics.topActions!.left + 0.5);
 
@@ -372,6 +410,7 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             themeBtn: true,
             branchBtn: true,
             pins: true,
+            deliverables: true,
             usage: true,
             sync: true,
             agents: true,
@@ -384,6 +423,16 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             APP_THEME_MODE.DARK,
             APP_THEME_MODE.DARK,
           ]);
+          if (expectedSup) {
+            const darkSup = await page.evaluate(() => {
+              const sup = document.querySelector('[data-testid="deliverables-count-sup"]')?.getBoundingClientRect();
+              const trig = document.querySelector('[data-testid="deliverables-trigger"]')?.getBoundingClientRect();
+              return sup && trig ? { supLeft: sup.left, supRight: sup.right, trigLeft: trig.left, trigRight: trig.right } : null;
+            });
+            expect(darkSup, `${label}: dark sup`).not.toBeNull();
+            expect(darkSup!.supLeft, `${label}: dark sup left`).toBeGreaterThanOrEqual(darkSup!.trigLeft - 0.5);
+            expect(darkSup!.supRight, `${label}: dark sup right`).toBeLessThanOrEqual(darkSup!.trigRight + 0.5);
+          }
           await page.click('[data-testid="chat-theme-toggle-btn"]');
           expect(await page.evaluate((k) => [document.documentElement.dataset.theme, localStorage.getItem(k)], APP_THEME_STORAGE_KEY)).toEqual([
             APP_THEME_MODE.LIGHT,
@@ -394,14 +443,14 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
         }
       };
 
-      const viewports: Array<{ width: number; height: number; mobile: boolean; branch: string; taskCount: 0 | 2 | 3 | 4 }> = [
-        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 0 },
-        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 2 },
-        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 3 },
-        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 4 },
-        { width: 360, height: 844, mobile: true, branch: 'dev', taskCount: 4 },
-        { width: 375, height: 844, mobile: true, branch: 'feature/very-long-branch-name-overflow-check', taskCount: 3 },
-        { width: 1024, height: 900, mobile: false, branch: 'dev', taskCount: 4 },
+      const viewports: Array<{ width: number; height: number; mobile: boolean; branch: string; taskCount: 0 | 2 | 3 | 4; deliverableCount?: number }> = [
+        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 0, deliverableCount: 0 },
+        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 2, deliverableCount: 1 },
+        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 3, deliverableCount: 99 },
+        { width: 320, height: 844, mobile: true, branch: 'dev', taskCount: 4, deliverableCount: 100 },
+        { width: 360, height: 844, mobile: true, branch: 'dev', taskCount: 4, deliverableCount: 9999 },
+        { width: 375, height: 844, mobile: true, branch: 'feature/very-long-branch-name-overflow-check', taskCount: 3, deliverableCount: 99 },
+        { width: 1024, height: 900, mobile: false, branch: 'dev', taskCount: 4, deliverableCount: 100 },
       ];
 
       for (const vp of viewports) {

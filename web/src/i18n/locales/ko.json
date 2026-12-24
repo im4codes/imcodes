@@ -7291,6 +7291,13 @@
     "totalCount": "총 {{count}}개",
     "saveToDeliverables": "결과물에 저장",
     "savedToDeliverables": "결과물에 저장됨",
-    "savedToast": "'{{title}}'을(를) 결과물에 저장했습니다"
+    "savedToast": "'{{title}}'을(를) 결과물에 저장했습니다",
+    "serverMissing": "원래 머신을 더 이상 사용할 수 없습니다",
+    "serverUnavailable": "사용 불가",
+    "focusCardTitle": "선택한 산출물",
+    "focusNotFound": "산출물을 찾을 수 없습니다",
+    "backToList": "선택 해제",
+    "saveStatFailed": "파일 또는 폴더 경로 정보를 확인할 수 없습니다",
+    "downloadFailed": "다운로드 실패"
   }
 }

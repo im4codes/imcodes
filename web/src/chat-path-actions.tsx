@@ -51,7 +51,7 @@ import {
 export type ChatPathDownloadHandler = (path: string) => void | string | Promise<void | string>;
 
 export interface ChatDeliverableBookmarkTarget {
-  kind: typeof DELIVERABLE_ITEM_KINDS.LOCAL_FILE | typeof DELIVERABLE_ITEM_KINDS.LOCAL_DIR | typeof DELIVERABLE_ITEM_KINDS.CLOUD_DOC;
+  kind: typeof DELIVERABLE_ITEM_KINDS.LOCAL_FILE | typeof DELIVERABLE_ITEM_KINDS.LOCAL_DIR | typeof DELIVERABLE_ITEM_KINDS.CLOUD_DOC | 'local_auto';
   name: string;
   targetPath?: string;
   cloudDocId?: string;
@@ -60,6 +60,7 @@ export interface ChatDeliverableBookmarkTarget {
 export interface ChatDeliverableBookmarkContextValue {
   serverId?: string | null;
   savedItemKeys?: ReadonlySet<string>;
+  savedLocalPaths?: ReadonlySet<string>;
   resolvePath?: (path: string) => string;
   saveLabel: string;
   savedLabel: string;
@@ -304,23 +305,30 @@ function ChatPathActions({
           </button>
         )}
         {deliverableCtx && isLocalChatPath(path) && (() => {
-          const itemKind = chatPathHasFileExtension(path)
-            ? DELIVERABLE_ITEM_KINDS.LOCAL_FILE
-            : DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
-          const resolvedPath = deliverableCtx.resolvePath ? deliverableCtx.resolvePath(path) : path;
-          const key = deliverableItemIdentityKey({
-            kind: itemKind,
-            serverId: deliverableCtx.serverId ?? undefined,
-            targetPath: resolvedPath,
-          });
+          const resolvedPath = (deliverableCtx.resolvePath ? deliverableCtx.resolvePath(path) : path).trim();
+          const localPathKey = `${deliverableCtx.serverId ?? ''}\0${resolvedPath}`;
+          const saved = deliverableCtx.savedLocalPaths
+            ? deliverableCtx.savedLocalPaths.has(localPathKey)
+            : Boolean(
+              deliverableCtx.savedItemKeys?.has(deliverableItemIdentityKey({
+                kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+                serverId: deliverableCtx.serverId ?? undefined,
+                targetPath: resolvedPath,
+              }))
+              || deliverableCtx.savedItemKeys?.has(deliverableItemIdentityKey({
+                kind: DELIVERABLE_ITEM_KINDS.LOCAL_DIR,
+                serverId: deliverableCtx.serverId ?? undefined,
+                targetPath: resolvedPath,
+              })),
+            );
           return (
             <DeliverableSaveButton
               target={{
-                kind: itemKind,
+                kind: 'local_auto',
                 name: chatPathBasename(path),
                 targetPath: path,
               }}
-              saved={Boolean(deliverableCtx.savedItemKeys?.has(key))}
+              saved={saved}
               saveLabel={deliverableCtx.saveLabel}
               savedLabel={deliverableCtx.savedLabel}
               onSave={deliverableCtx.onSaveDeliverable}

@@ -12,6 +12,7 @@ import {
   type UpdateDeliverableInput,
 } from '@shared/deliverables.js';
 import { formatDeliverableCountSup } from '../deliverable-navigation.js';
+import { getDeliverable } from '../api/deliverables.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { copyToClipboard } from '../util/clipboard.js';
 import { DeliverableItemGlyph } from './DeliverableInlineCapsules.js';
@@ -43,6 +44,7 @@ export interface DeliverablesBarProps {
   currentSessionName?: string | null;
   servers?: readonly DeliverableServerInfo[];
   focusDeliverableId?: string | null;
+  onClearFocus?: () => void;
   onScopeChange: (scope: DeliverableScope) => void;
   onCategoryChange: (category: DeliverableFilterCategory) => void;
   onPinnedOnlyChange: (pinnedOnly: boolean) => void;
@@ -81,6 +83,7 @@ export function DeliverablesBar({
   currentSessionName,
   servers = [],
   focusDeliverableId,
+  onClearFocus,
   onScopeChange,
   onCategoryChange,
   onPinnedOnlyChange,
@@ -105,20 +108,62 @@ export function DeliverablesBar({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [pageJumpInput, setPageJumpInput] = useState(String(page));
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [focusedRecord, setFocusedRecord] = useState<DeliverableRecord | null>(null);
+  const [focusLoading, setFocusLoading] = useState(false);
+  const [focusNotFound, setFocusNotFound] = useState(false);
+  const focusSeqRef = useRef(0);
 
   useEffect(() => {
     setPageJumpInput(String(page));
   }, [page]);
 
+  const focusedInCurrentPage = focusDeliverableId
+    ? items.find((rec) => rec.id === focusDeliverableId) ?? null
+    : null;
+
   useEffect(() => {
-    if (!focusDeliverableId || !expanded) return;
+    if (!focusDeliverableId || !expanded) {
+      focusSeqRef.current += 1;
+      setFocusedRecord(null);
+      setFocusLoading(false);
+      setFocusNotFound(false);
+      return;
+    }
     setExpandedBundles((prev) => {
       if (prev.has(focusDeliverableId)) return prev;
       const next = new Set(prev);
       next.add(focusDeliverableId);
       return next;
     });
-  }, [expanded, focusDeliverableId]);
+    if (focusedInCurrentPage) {
+      focusSeqRef.current += 1;
+      setFocusedRecord(null);
+      setFocusLoading(false);
+      setFocusNotFound(false);
+      const cardEl = barRef.current?.querySelector(`[data-deliverable-id="${focusDeliverableId}"]`);
+      if (cardEl && typeof (cardEl as HTMLElement).scrollIntoView === 'function') {
+        (cardEl as HTMLElement).scrollIntoView({ block: 'nearest' });
+      }
+      return;
+    }
+    const seq = ++focusSeqRef.current;
+    setFocusLoading(true);
+    setFocusNotFound(false);
+    void getDeliverable(focusDeliverableId)
+      .then((rec) => {
+        if (focusSeqRef.current !== seq) return;
+        setFocusedRecord(rec);
+        setFocusNotFound(false);
+      })
+      .catch(() => {
+        if (focusSeqRef.current !== seq) return;
+        setFocusedRecord(null);
+        setFocusNotFound(true);
+      })
+      .finally(() => {
+        if (focusSeqRef.current === seq) setFocusLoading(false);
+      });
+  }, [expanded, focusDeliverableId, focusedInCurrentPage]);
 
   useLayoutEffect(() => {
     if (!expanded) return undefined;
@@ -205,6 +250,327 @@ export function DeliverablesBar({
   ];
 
   const filtersActive = query.trim().length > 0 || category !== 'all' || pinnedOnly;
+
+  const renderCard = (rec: DeliverableRecord, isFocusedSection = false) => {
+    const isBundle = rec.items.length > 1;
+    const bundleExpanded = expandedBundles.has(rec.id);
+    const primaryItem = rec.items[0];
+    const isPrimaryLocal = primaryItem?.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
+      || primaryItem?.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
+    const serverId = rec.serverId ?? primaryItem?.serverId ?? null;
+    const missingServer = isPrimaryLocal && !serverId;
+    const serverInfo = serverId ? serverOnlineMap.get(serverId) : undefined;
+    const isOffline = Boolean(serverInfo && serverInfo.online === false);
+    const isEditing = editingId === rec.id;
+    const confirmingDelete = confirmDeleteId === rec.id;
+    const isFocused = isFocusedSection || focusDeliverableId === rec.id;
+    const previewChips = isBundle ? rec.items.slice(0, PREVIEW_CHIP_LIMIT) : [];
+    const canJump = Boolean(rec.sourceEventId && rec.sessionName && rec.serverId);
+    const displayServerName = rec.serverName || serverInfo?.name || (serverId && serverId !== currentServerId ? serverId : null);
+
+    return (
+      <article
+        key={isFocusedSection ? `focused:${rec.id}` : rec.id}
+        class={`deliverables-card${rec.pinned ? ' is-pinned' : ''}${isFocused ? ' is-focused' : ''}`}
+        data-testid={isFocusedSection ? 'deliverables-focused-card' : 'deliverables-card'}
+        data-deliverable-id={rec.id}
+      >
+        {isEditing ? (
+          <form
+            class="deliverables-edit-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveEdit(rec);
+            }}
+          >
+            <input
+              type="text"
+              value={editTitle}
+              onInput={(e) => setEditTitle((e.currentTarget as HTMLInputElement).value)}
+              placeholder={t('deliverables.editTitlePlaceholder')}
+              aria-label={t('deliverables.editTitlePlaceholder')}
+            />
+            <textarea
+              rows={2}
+              value={editSummary}
+              onInput={(e) => setEditSummary((e.currentTarget as HTMLTextAreaElement).value)}
+              placeholder={t('deliverables.editSummaryPlaceholder')}
+              aria-label={t('deliverables.editSummaryPlaceholder')}
+            />
+            <input
+              type="text"
+              value={editTags}
+              onInput={(e) => setEditTags((e.currentTarget as HTMLInputElement).value)}
+              placeholder={t('deliverables.editTagsPlaceholder')}
+              aria-label={t('deliverables.editTagsPlaceholder')}
+            />
+            <div class="deliverables-edit-actions">
+              <button type="submit" disabled={mutating || !editTitle.trim()}>
+                {t('common.save')}
+              </button>
+              <button type="button" onClick={() => setEditingId(null)}>
+                {t('common.cancel')}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <>
+            <div class="deliverables-card-head">
+              <button
+                type="button"
+                class="deliverables-card-title-btn"
+                disabled={
+                  (!isBundle && missingServer)
+                  || (!isBundle && primaryItem?.kind === DELIVERABLE_ITEM_KINDS.URL && !isSafeDeliverableUrl(primaryItem.targetUrl ?? ''))
+                }
+                title={(!isBundle && missingServer) ? t('deliverables.serverMissing') : undefined}
+                onClick={() => {
+                  if (!isBundle && primaryItem) onOpenItem(primaryItem, rec, 'preview');
+                  else toggleBundle(rec.id);
+                }}
+              >
+                <span class="deliverables-card-glyph" aria-hidden="true">
+                  {rec.pinned ? '⭐' : (primaryItem ? <DeliverableItemGlyph item={primaryItem} /> : '📦')}
+                </span>
+                <span class="deliverables-card-title">{rec.title}</span>
+              </button>
+              <div class="deliverables-card-badges">
+                {isBundle && (
+                  <span class="deliverable-count-badge">
+                    {t('deliverables.fileCount', { count: rec.items.length })}
+                  </span>
+                )}
+                {scope === DELIVERABLE_SCOPES.ALL && displayServerName && (
+                  <span class="deliverables-server-badge">{displayServerName}</span>
+                )}
+                {missingServer && (
+                  <span class="deliverables-offline-badge">{t('deliverables.serverUnavailable')}</span>
+                )}
+                {!missingServer && isOffline && (
+                  <span class="deliverables-offline-badge">{t('deliverables.offline')}</span>
+                )}
+              </div>
+            </div>
+
+            {rec.summary && <p class="deliverables-card-summary">{rec.summary}</p>}
+
+            {rec.tags.length > 0 && (
+              <div class="deliverable-tags">
+                {rec.tags.map((tag) => (
+                  <span key={tag} class="deliverable-tag">#{tag}</span>
+                ))}
+              </div>
+            )}
+
+            {isBundle && !bundleExpanded && (
+              <div class="deliverables-chips-row">
+                {previewChips.map((chip) => {
+                  const chipIsLocal = chip.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
+                    || chip.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
+                  const chipMissingServer = chipIsLocal && !(chip.serverId ?? rec.serverId);
+                  const urlSafe = chip.kind !== DELIVERABLE_ITEM_KINDS.URL
+                    || isSafeDeliverableUrl(chip.targetUrl ?? '');
+                  return (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      class="deliverables-item-chip"
+                      disabled={!urlSafe || chipMissingServer}
+                      title={chipMissingServer
+                        ? t('deliverables.serverMissing')
+                        : (chip.note || chip.targetPath || chip.targetUrl || chip.name)}
+                      onClick={() => onOpenItem(chip, rec, 'preview')}
+                    >
+                      <DeliverableItemGlyph item={chip} />
+                      <span>{chip.name}</span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  class="deliverables-expand-btn"
+                  onClick={() => toggleBundle(rec.id)}
+                >
+                  {rec.items.length > PREVIEW_CHIP_LIMIT
+                    ? t('deliverables.expandAll', { count: rec.items.length })
+                    : t('deliverables.expandDetails')}
+                </button>
+              </div>
+            )}
+
+            {isBundle && bundleExpanded && (
+              <div class="deliverables-bundle-body">
+                <ul class="deliverable-expanded-items">
+                  {rec.items.map((item) => {
+                    const isUrl = item.kind === DELIVERABLE_ITEM_KINDS.URL;
+                    const urlSafe = !isUrl || Boolean(item.targetUrl && isSafeDeliverableUrl(item.targetUrl));
+                    const isLocal = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
+                      || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
+                    const itemMissingServer = isLocal && !(item.serverId ?? rec.serverId);
+                    return (
+                      <li key={item.id} class="deliverable-expanded-item">
+                        <button
+                          type="button"
+                          class="deliverable-item-open"
+                          disabled={!urlSafe || itemMissingServer}
+                          title={itemMissingServer
+                            ? t('deliverables.serverMissing')
+                            : (item.targetPath ?? item.targetUrl ?? item.cloudDocId ?? item.name)}
+                          onClick={() => onOpenItem(item, rec, 'preview')}
+                        >
+                          <span class="deliverable-item-icon"><DeliverableItemGlyph item={item} /></span>
+                          <span class="deliverable-item-text">
+                            <span class="deliverable-item-name">{item.name}</span>
+                            {item.note && <span class="deliverable-item-note">{item.note}</span>}
+                            {itemMissingServer && <span class="deliverable-item-note">{t('deliverables.serverMissing')}</span>}
+                          </span>
+                          {typeof item.sizeBytes === 'number' && (
+                            <span class="deliverable-item-size">{formatByteSize(item.sizeBytes)}</span>
+                          )}
+                        </button>
+                        {isLocal && !itemMissingServer && (
+                          <div class="deliverable-item-btns">
+                            {item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE && (
+                              <button
+                                type="button"
+                                class="deliverable-mini-btn"
+                                title={t('deliverables.download')}
+                                aria-label={t('deliverables.download')}
+                                onClick={() => onOpenItem(item, rec, 'download')}
+                              >⬇</button>
+                            )}
+                            <button
+                              type="button"
+                              class="deliverable-mini-btn"
+                              title={t('deliverables.revealInFolder')}
+                              aria-label={t('deliverables.revealInFolder')}
+                              onClick={() => onOpenItem(item, rec, 'reveal')}
+                            >📂</button>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+                <button
+                  type="button"
+                  class="deliverables-expand-btn"
+                  onClick={() => toggleBundle(rec.id)}
+                >
+                  {t('deliverables.collapse')} ▴
+                </button>
+              </div>
+            )}
+
+            <div class="deliverables-card-meta">
+              <span>
+                {!isBundle && typeof primaryItem?.sizeBytes === 'number'
+                  ? `${formatByteSize(primaryItem.sizeBytes)} · `
+                  : ''}
+                {rec.sessionName ? `${rec.sessionName} · ` : ''}
+                {new Date(rec.updatedAt).toLocaleString(i18n.resolvedLanguage || i18n.language)}
+              </span>
+            </div>
+
+            <div class="deliverables-card-actions">
+              {canJump && (
+                <button
+                  type="button"
+                  class="deliverable-action-btn"
+                  onClick={() => {
+                    onExpandedChange(false);
+                    onJumpToSource(rec);
+                  }}
+                >
+                  {t('deliverables.jumpToSource')}
+                </button>
+              )}
+              <button
+                type="button"
+                class="deliverable-action-btn"
+                disabled={mutating}
+                onClick={() => onTogglePin(rec)}
+              >
+                {rec.pinned ? `★ ${t('deliverables.unpin')}` : `☆ ${t('deliverables.pin')}`}
+              </button>
+              <button
+                type="button"
+                class="deliverable-action-btn"
+                disabled={mutating}
+                onClick={() => startEdit(rec)}
+              >
+                ✏️ {t('deliverables.edit')}
+              </button>
+              {!isBundle && primaryItem?.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE && !missingServer && (
+                <button
+                  type="button"
+                  class="deliverable-action-btn"
+                  title={t('deliverables.download')}
+                  onClick={() => onOpenItem(primaryItem, rec, 'download')}
+                >
+                  ⬇ {t('deliverables.download')}
+                </button>
+              )}
+              {!isBundle && primaryItem && isPrimaryLocal && !missingServer && (
+                <button
+                  type="button"
+                  class="deliverable-action-btn"
+                  title={t('deliverables.revealInFolder')}
+                  onClick={() => onOpenItem(primaryItem, rec, 'reveal')}
+                >
+                  📂 {t('deliverables.revealInFolder')}
+                </button>
+              )}
+              <button
+                type="button"
+                class="deliverable-action-btn"
+                onClick={() => copyPaths(rec)}
+              >
+                {copiedId === rec.id ? `✓ ${t('common.copied')}` : `📋 ${t('deliverables.copyPath')}`}
+              </button>
+              {confirmingDelete ? (
+                <span class="deliverables-delete-confirm">
+                  <span>{t('deliverables.deleteRecordOnlyHint')}</span>
+                  <button
+                    type="button"
+                    class="deliverable-action-btn is-danger"
+                    disabled={mutating}
+                    onClick={() => {
+                      void onDelete(rec.id).then((ok) => {
+                        if (ok) {
+                          setConfirmDeleteId(null);
+                          if (focusedRecord?.id === rec.id) setFocusedRecord(null);
+                        }
+                      });
+                    }}
+                  >
+                    {t('common.confirm')}
+                  </button>
+                  <button
+                    type="button"
+                    class="deliverable-action-btn"
+                    onClick={() => setConfirmDeleteId(null)}
+                  >
+                    {t('common.cancel')}
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  class="deliverable-action-btn is-danger"
+                  disabled={mutating}
+                  title={t('deliverables.deleteRecordOnlyHint')}
+                  onClick={() => setConfirmDeleteId(rec.id)}
+                >
+                  🗑 {t('deliverables.deleteRecord')}
+                </button>
+              )}
+            </div>
+          </>
+        )}
+      </article>
+    );
+  };
 
   return (
     <section
@@ -316,6 +682,32 @@ export function DeliverablesBar({
             </button>
           )}
 
+          {focusDeliverableId && !focusedInCurrentPage && (
+            <div class="deliverables-focused-section" data-testid="deliverables-focused-section">
+              <div class="deliverables-focused-head">
+                <span>{t('deliverables.focusCardTitle')}</span>
+                <button
+                  type="button"
+                  class="deliverable-action-btn"
+                  onClick={() => {
+                    setFocusedRecord(null);
+                    setFocusNotFound(false);
+                    onClearFocus?.();
+                  }}
+                >
+                  {t('deliverables.backToList')}
+                </button>
+              </div>
+              {focusLoading && (
+                <div class="deliverables-empty">{t('common.loading')}</div>
+              )}
+              {!focusLoading && focusNotFound && (
+                <div class="deliverables-empty">{t('deliverables.focusNotFound')}</div>
+              )}
+              {!focusLoading && focusedRecord && renderCard(focusedRecord, true)}
+            </div>
+          )}
+
           <div class="deliverables-list">
             {loading && items.length === 0 ? (
               <div class="deliverables-empty">{t('common.loading')}</div>
@@ -324,307 +716,7 @@ export function DeliverablesBar({
                 {t(filtersActive ? 'deliverables.noMatches' : 'deliverables.empty')}
               </div>
             ) : (
-              items.map((rec) => {
-                const isBundle = rec.items.length > 1;
-                const bundleExpanded = expandedBundles.has(rec.id);
-                const primaryItem = rec.items[0];
-                const serverId = rec.serverId ?? primaryItem?.serverId ?? null;
-                const serverInfo = serverId ? serverOnlineMap.get(serverId) : undefined;
-                const isOffline = Boolean(serverInfo && serverInfo.online === false);
-                const isEditing = editingId === rec.id;
-                const confirmingDelete = confirmDeleteId === rec.id;
-                const isFocused = focusDeliverableId === rec.id;
-                const previewChips = isBundle ? rec.items.slice(0, PREVIEW_CHIP_LIMIT) : [];
-                const canJump = Boolean(rec.sourceEventId && rec.sessionName);
-                const displayServerName = rec.serverName || serverInfo?.name || (serverId && serverId !== currentServerId ? serverId : null);
-
-                return (
-                  <article
-                    key={rec.id}
-                    class={`deliverables-card${rec.pinned ? ' is-pinned' : ''}${isFocused ? ' is-focused' : ''}`}
-                    data-testid="deliverables-card"
-                    data-deliverable-id={rec.id}
-                  >
-                    {isEditing ? (
-                      <form
-                        class="deliverables-edit-form"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          void saveEdit(rec);
-                        }}
-                      >
-                        <input
-                          type="text"
-                          value={editTitle}
-                          onInput={(e) => setEditTitle((e.currentTarget as HTMLInputElement).value)}
-                          placeholder={t('deliverables.editTitlePlaceholder')}
-                          aria-label={t('deliverables.editTitlePlaceholder')}
-                        />
-                        <textarea
-                          rows={2}
-                          value={editSummary}
-                          onInput={(e) => setEditSummary((e.currentTarget as HTMLTextAreaElement).value)}
-                          placeholder={t('deliverables.editSummaryPlaceholder')}
-                          aria-label={t('deliverables.editSummaryPlaceholder')}
-                        />
-                        <input
-                          type="text"
-                          value={editTags}
-                          onInput={(e) => setEditTags((e.currentTarget as HTMLInputElement).value)}
-                          placeholder={t('deliverables.editTagsPlaceholder')}
-                          aria-label={t('deliverables.editTagsPlaceholder')}
-                        />
-                        <div class="deliverables-edit-actions">
-                          <button type="submit" disabled={mutating || !editTitle.trim()}>
-                            {t('common.save')}
-                          </button>
-                          <button type="button" onClick={() => setEditingId(null)}>
-                            {t('common.cancel')}
-                          </button>
-                        </div>
-                      </form>
-                    ) : (
-                      <>
-                        <div class="deliverables-card-head">
-                          <button
-                            type="button"
-                            class="deliverables-card-title-btn"
-                            disabled={!isBundle && primaryItem?.kind === DELIVERABLE_ITEM_KINDS.URL && !isSafeDeliverableUrl(primaryItem.targetUrl ?? '')}
-                            onClick={() => {
-                              if (!isBundle && primaryItem) onOpenItem(primaryItem, rec, 'preview');
-                              else toggleBundle(rec.id);
-                            }}
-                          >
-                            <span class="deliverables-card-glyph" aria-hidden="true">
-                              {rec.pinned ? '⭐' : (primaryItem ? <DeliverableItemGlyph item={primaryItem} /> : '📦')}
-                            </span>
-                            <span class="deliverables-card-title">{rec.title}</span>
-                          </button>
-                          <div class="deliverables-card-badges">
-                            {isBundle && (
-                              <span class="deliverable-count-badge">
-                                {t('deliverables.fileCount', { count: rec.items.length })}
-                              </span>
-                            )}
-                            {scope === DELIVERABLE_SCOPES.ALL && displayServerName && (
-                              <span class="deliverables-server-badge">{displayServerName}</span>
-                            )}
-                            {isOffline && (
-                              <span class="deliverables-offline-badge">{t('deliverables.offline')}</span>
-                            )}
-                          </div>
-                        </div>
-
-                        {rec.summary && <p class="deliverables-card-summary">{rec.summary}</p>}
-
-                        {rec.tags.length > 0 && (
-                          <div class="deliverable-tags">
-                            {rec.tags.map((tag) => (
-                              <span key={tag} class="deliverable-tag">#{tag}</span>
-                            ))}
-                          </div>
-                        )}
-
-                        {isBundle && !bundleExpanded && (
-                          <div class="deliverables-chips-row">
-                            {previewChips.map((chip) => {
-                              const urlSafe = chip.kind !== DELIVERABLE_ITEM_KINDS.URL
-                                || isSafeDeliverableUrl(chip.targetUrl ?? '');
-                              return (
-                                <button
-                                  key={chip.id}
-                                  type="button"
-                                  class="deliverables-item-chip"
-                                  disabled={!urlSafe}
-                                  title={chip.note || chip.targetPath || chip.targetUrl || chip.name}
-                                  onClick={() => onOpenItem(chip, rec, 'preview')}
-                                >
-                                  <DeliverableItemGlyph item={chip} />
-                                  <span>{chip.name}</span>
-                                </button>
-                              );
-                            })}
-                            <button
-                              type="button"
-                              class="deliverables-expand-btn"
-                              onClick={() => toggleBundle(rec.id)}
-                            >
-                              {rec.items.length > PREVIEW_CHIP_LIMIT
-                                ? t('deliverables.expandAll', { count: rec.items.length })
-                                : t('deliverables.expandDetails')}
-                            </button>
-                          </div>
-                        )}
-
-                        {isBundle && bundleExpanded && (
-                          <div class="deliverables-bundle-body">
-                            <ul class="deliverable-expanded-items">
-                              {rec.items.map((item) => {
-                                const isUrl = item.kind === DELIVERABLE_ITEM_KINDS.URL;
-                                const urlSafe = !isUrl || Boolean(item.targetUrl && isSafeDeliverableUrl(item.targetUrl));
-                                const isLocal = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
-                                  || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
-                                return (
-                                  <li key={item.id} class="deliverable-expanded-item">
-                                    <button
-                                      type="button"
-                                      class="deliverable-item-open"
-                                      disabled={!urlSafe}
-                                      title={item.targetPath ?? item.targetUrl ?? item.cloudDocId ?? item.name}
-                                      onClick={() => onOpenItem(item, rec, 'preview')}
-                                    >
-                                      <span class="deliverable-item-icon"><DeliverableItemGlyph item={item} /></span>
-                                      <span class="deliverable-item-text">
-                                        <span class="deliverable-item-name">{item.name}</span>
-                                        {item.note && <span class="deliverable-item-note">{item.note}</span>}
-                                      </span>
-                                      {typeof item.sizeBytes === 'number' && (
-                                        <span class="deliverable-item-size">{formatByteSize(item.sizeBytes)}</span>
-                                      )}
-                                    </button>
-                                    {isLocal && (
-                                      <div class="deliverable-item-btns">
-                                        {item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE && (
-                                          <button
-                                            type="button"
-                                            class="deliverable-mini-btn"
-                                            title={t('deliverables.download')}
-                                            aria-label={t('deliverables.download')}
-                                            onClick={() => onOpenItem(item, rec, 'download')}
-                                          >⬇</button>
-                                        )}
-                                        <button
-                                          type="button"
-                                          class="deliverable-mini-btn"
-                                          title={t('deliverables.revealInFolder')}
-                                          aria-label={t('deliverables.revealInFolder')}
-                                          onClick={() => onOpenItem(item, rec, 'reveal')}
-                                        >📂</button>
-                                      </div>
-                                    )}
-                                  </li>
-                                );
-                              })}
-                            </ul>
-                            <button
-                              type="button"
-                              class="deliverables-expand-btn"
-                              onClick={() => toggleBundle(rec.id)}
-                            >
-                              {t('deliverables.collapse')} ▴
-                            </button>
-                          </div>
-                        )}
-
-                        <div class="deliverables-card-meta">
-                          <span>
-                            {!isBundle && typeof primaryItem?.sizeBytes === 'number'
-                              ? `${formatByteSize(primaryItem.sizeBytes)} · `
-                              : ''}
-                            {rec.sessionName ? `${rec.sessionName} · ` : ''}
-                            {new Date(rec.updatedAt).toLocaleString(i18n.resolvedLanguage || i18n.language)}
-                          </span>
-                        </div>
-
-                        <div class="deliverables-card-actions">
-                          {canJump && (
-                            <button
-                              type="button"
-                              class="deliverable-action-btn"
-                              onClick={() => {
-                                onExpandedChange(false);
-                                onJumpToSource(rec);
-                              }}
-                            >
-                              {t('deliverables.jumpToSource')}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            class="deliverable-action-btn"
-                            disabled={mutating}
-                            onClick={() => onTogglePin(rec)}
-                          >
-                            {rec.pinned ? `★ ${t('deliverables.unpin')}` : `☆ ${t('deliverables.pin')}`}
-                          </button>
-                          <button
-                            type="button"
-                            class="deliverable-action-btn"
-                            disabled={mutating}
-                            onClick={() => startEdit(rec)}
-                          >
-                            ✏️ {t('deliverables.edit')}
-                          </button>
-                          {!isBundle && primaryItem?.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE && (
-                            <button
-                              type="button"
-                              class="deliverable-action-btn"
-                              title={t('deliverables.download')}
-                              onClick={() => onOpenItem(primaryItem, rec, 'download')}
-                            >
-                              ⬇ {t('deliverables.download')}
-                            </button>
-                          )}
-                          {!isBundle && primaryItem && (
-                            primaryItem.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
-                            || primaryItem.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR
-                          ) && (
-                            <button
-                              type="button"
-                              class="deliverable-action-btn"
-                              title={t('deliverables.revealInFolder')}
-                              onClick={() => onOpenItem(primaryItem, rec, 'reveal')}
-                            >
-                              📂 {t('deliverables.revealInFolder')}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            class="deliverable-action-btn"
-                            onClick={() => copyPaths(rec)}
-                          >
-                            {copiedId === rec.id ? `✓ ${t('common.copied')}` : `📋 ${t('deliverables.copyPath')}`}
-                          </button>
-                          {confirmingDelete ? (
-                            <span class="deliverables-delete-confirm">
-                              <span>{t('deliverables.deleteRecordOnlyHint')}</span>
-                              <button
-                                type="button"
-                                class="deliverable-action-btn is-danger"
-                                disabled={mutating}
-                                onClick={() => {
-                                  void onDelete(rec.id).then((ok) => {
-                                    if (ok) setConfirmDeleteId(null);
-                                  });
-                                }}
-                              >
-                                {t('common.confirm')}
-                              </button>
-                              <button
-                                type="button"
-                                class="deliverable-action-btn"
-                                onClick={() => setConfirmDeleteId(null)}
-                              >
-                                {t('common.cancel')}
-                              </button>
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              class="deliverable-action-btn is-danger"
-                              disabled={mutating}
-                              title={t('deliverables.deleteRecordOnlyHint')}
-                              onClick={() => setConfirmDeleteId(rec.id)}
-                            >
-                              🗑 {t('deliverables.deleteRecord')}
-                            </button>
-                          )}
-                        </div>
-                      </>
-                    )}
-                  </article>
-                );
-              })
+              items.map((rec) => renderCard(rec))
             )}
           </div>
 

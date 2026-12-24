@@ -282,6 +282,55 @@ export function chatPathHasFileExtension(path: string): boolean {
   return !!match && /[a-z]/i.test(match[1]);
 }
 
+/**
+ * Resolve the parent directory of a POSIX, Windows drive, or UNC path.
+ * Preserves filesystem roots (`/`, `C:\`, `\\server\share`) instead of
+ * truncating a root-level file path back to itself.
+ */
+export function resolveLocalParentDir(rawPath: string, fallback = '~'): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return fallback;
+
+  const isUnc = /^\\\\[^\\]+\\[^\\]+/u.test(trimmed);
+  if (isUnc) {
+    const cleaned = trimmed.replace(/[\\/]+$/u, '');
+    const uncMatch = /^(\\\\[^\\]+\\[^\\]+)(?:\\(.*))?$/u.exec(cleaned);
+    if (!uncMatch) return fallback;
+    const shareRoot = uncMatch[1]!;
+    const rest = uncMatch[2] ?? '';
+    const lastSep = Math.max(rest.lastIndexOf('\\'), rest.lastIndexOf('/'));
+    if (lastSep <= 0) return shareRoot;
+    return `${shareRoot}\\${rest.slice(0, lastSep)}`;
+  }
+
+  const driveMatch = /^([a-zA-Z]:)([\\/]?)(.*)$/u.exec(trimmed);
+  if (driveMatch) {
+    const drive = driveMatch[1]!;
+    const sep = driveMatch[2] === '/' ? '/' : '\\';
+    const root = driveMatch[2] ? `${drive}${sep}` : drive;
+    const rest = (driveMatch[3] ?? '').replace(/[\\/]+$/u, '');
+    if (!rest) return root;
+    const lastSep = Math.max(rest.lastIndexOf('\\'), rest.lastIndexOf('/'));
+    if (lastSep < 0) return root;
+    const parent = rest.slice(0, lastSep);
+    return parent ? `${root}${parent}` : root;
+  }
+
+  if (trimmed.startsWith('/')) {
+    const cleaned = trimmed.replace(/\/+$/u, '');
+    if (!cleaned) return '/';
+    const lastSlash = cleaned.lastIndexOf('/');
+    if (lastSlash <= 0) return '/';
+    return cleaned.slice(0, lastSlash);
+  }
+
+  const cleaned = trimmed.replace(/[\\/]+$/u, '');
+  const lastSep = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  if (lastSep < 0) return fallback;
+  if (lastSep === 0) return cleaned[0]!;
+  return cleaned.slice(0, lastSep);
+}
+
 /** Strict check for slash-less bare filenames (known extension, no domains/code globals; spaces allowed only when explicitly delimited). */
 export function isKnownBareFilename(
   value: string,

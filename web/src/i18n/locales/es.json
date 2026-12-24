@@ -7291,6 +7291,13 @@
     "totalCount": "{{count}} en total",
     "saveToDeliverables": "Guardar en Entregables",
     "savedToDeliverables": "Guardado en Entregables",
-    "savedToast": "Se guardó «{{title}}» en Entregables"
+    "savedToast": "Se guardó «{{title}}» en Entregables",
+    "serverMissing": "La máquina original ya no está disponible",
+    "serverUnavailable": "No disponible",
+    "focusCardTitle": "Entregable seleccionado",
+    "focusNotFound": "No se pudo encontrar el entregable",
+    "backToList": "Limpiar selección",
+    "saveStatFailed": "No se pudo inspeccionar esa ruta de archivo o carpeta",
+    "downloadFailed": "Error al descargar"
   }
 }

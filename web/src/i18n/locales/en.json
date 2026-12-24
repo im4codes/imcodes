@@ -7291,6 +7291,13 @@
     "totalCount": "{{count}} total",
     "saveToDeliverables": "Save to Deliverables",
     "savedToDeliverables": "Saved to Deliverables",
-    "savedToast": "Saved \"{{title}}\" to Deliverables"
+    "savedToast": "Saved \"{{title}}\" to Deliverables",
+    "serverMissing": "Original machine is no longer available",
+    "serverUnavailable": "Unavailable",
+    "focusCardTitle": "Selected deliverable",
+    "focusNotFound": "Deliverable could not be found",
+    "backToList": "Clear selection",
+    "saveStatFailed": "Could not inspect that file or folder path",
+    "downloadFailed": "Download failed"
   }
 }

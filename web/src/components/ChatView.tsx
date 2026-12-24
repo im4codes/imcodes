@@ -193,6 +193,7 @@ import {
   type ChatPathDownloadHandler,
   type ChatRemoteDesktopActionLabels,
 } from '../chat-path-actions.js';
+import { resolveLocalParentDir } from '@shared/chat-local-path.js';
 import {
   DELIVERABLE_ITEM_KINDS,
   DELIVERABLE_SOURCES,
@@ -205,14 +206,19 @@ import {
 import { useDeliverables } from '../hooks/useDeliverables.js';
 import { DeliverablesBar } from './DeliverablesBar.js';
 import { DeliverableInlineCapsules } from './DeliverableInlineCapsules.js';
-import { matchDeliverablesToTimelineItems } from '../deliverable-capsule-matching.js';
+import {
+  matchDeliverablesToTimelineItems,
+  resolveDeliverableAnchorTarget,
+} from '../deliverable-capsule-matching.js';
 import {
   clearPendingDeliverableSourceJump,
   peekPendingDeliverableSourceJump,
   requestDeliverableOpenRemote,
   requestDeliverableSourceJump,
+  subscribeDeliverableActionNotice,
   subscribeDeliverableSourceJump,
 } from '../deliverable-navigation.js';
+import { inspectLocalPathMetadata } from '../util/deliverable-file-download.js';
 import { ChatMachinePresenceContext } from '../chat-machine-presence.js';
 import { FileTypeIcon } from './FileTypeIcon.js';
 import { FontPrefsDropdown, useFontPrefs, DEFAULT_CHAT_FONT } from './FontPrefsDropdown.js';
@@ -324,6 +330,8 @@ interface Props {
   visible?: boolean;
   /** When provided, clicking file paths opens the shared floating preview host. */
   onPreviewFile?: (request: FileBrowserPreviewRequest) => void;
+  /** Optional mobile directory reveal handler when the inline file panel is hidden. */
+  onRevealDirectory?: (dir: string) => void;
   /** When provided, clicking Cloud Doc links/chips opens that document in Cloud Docs. */
   onCloudDocClick?: (docId: string) => void;
   /** When provided, clicking Remote Desktop citation chips opens that Remote Desktop window. */
@@ -4003,7 +4011,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -4147,8 +4155,33 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const deliverablesEnabled = pinsEnabled;
   const [headerPopover, setHeaderPopover] = useState<'pins' | 'deliverables' | null>(null);
   const [focusDeliverableId, setFocusDeliverableId] = useState<string | null>(null);
-  const [deliverableActionNotice, setDeliverableActionNotice] = useState<string | null>(null);
-  const [pendingDeliverableLocate, setPendingDeliverableLocate] = useState<{ eventId: string; eventTs?: number | null } | null>(null);
+  const [deliverableActionNotice, setDeliverableActionNotice] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
+  const deliverableNoticeTimerRef = useRef<number | null>(null);
+  const showDeliverableNotice = useCallback((message: string, tone: 'info' | 'error' = 'info') => {
+    if (deliverableNoticeTimerRef.current !== null) {
+      window.clearTimeout(deliverableNoticeTimerRef.current);
+      deliverableNoticeTimerRef.current = null;
+    }
+    setDeliverableActionNotice({ message, tone });
+    if (tone === 'info') {
+      deliverableNoticeTimerRef.current = window.setTimeout(() => {
+        deliverableNoticeTimerRef.current = null;
+        setDeliverableActionNotice((prev) => (prev?.message === message ? null : prev));
+      }, 2_600);
+    }
+  }, []);
+  useEffect(() => () => {
+    if (deliverableNoticeTimerRef.current !== null) window.clearTimeout(deliverableNoticeTimerRef.current);
+  }, []);
+  useEffect(() => {
+    if (!deliverablesEnabled) return undefined;
+    return subscribeDeliverableActionNotice((detail) => {
+      if (detail.serverId && detail.serverId !== serverId) return;
+      if (detail.sessionName && detail.sessionName !== sessionId) return;
+      showDeliverableNotice(detail.message, detail.tone ?? 'error');
+    });
+  }, [deliverablesEnabled, serverId, sessionId, showDeliverableNotice]);
+  const [pendingDeliverableLocate, setPendingDeliverableLocate] = useState<{ eventId: string; eventTs?: number | null; record?: DeliverableRecord } | null>(null);
   const [filePanelRevealDir, setFilePanelRevealDir] = useState<string | null>(null);
   useEffect(() => {
     setHeaderPopover(null);
@@ -4158,16 +4191,30 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setFilePanelRevealDir(null);
   }, [sessionId, serverId]);
   const deliverableRefreshSignal = useMemo(() => {
-    if (!deliverablesEnabled) return 0;
+    if (!deliverablesEnabled) return '';
     const list = eventsProp;
-    let count = 0;
-    for (let i = list.length - 1; i >= Math.max(0, list.length - 25); i -= 1) {
+    const start = Math.max(0, list.length - 40);
+    const parts: string[] = [String(list.length)];
+    for (let i = start; i < list.length; i += 1) {
       const ev = list[i]!;
-      if (ev.type === 'tool.result' || (ev.type === 'assistant.text' && !ev.payload?.streaming)) {
-        count += 1;
+      if (ev.type === 'tool.result') {
+        const p = ev.payload ?? {};
+        const status = typeof p.status === 'string' ? p.status : '';
+        const isErr = p.isError === true || p.error ? '1' : '0';
+        const output = typeof p.output === 'string'
+          ? p.output.length
+          : (typeof p.result === 'string' ? p.result.length : (typeof p.text === 'string' ? p.text.length : 0));
+        const pending = p.pending === true || p.streaming === true ? 'p' : 'd';
+        parts.push(`r:${ev.eventId}:${status}:${isErr}:${pending}:${output}`);
+      } else if (ev.type === 'assistant.text') {
+        const p = ev.payload ?? {};
+        if (!p.streaming && !p.pending) {
+          const textLen = typeof p.text === 'string' ? p.text.length : 0;
+          parts.push(`a:${ev.eventId}:${textLen}`);
+        }
       }
     }
-    return count * 100000 + list.length;
+    return parts.join('|');
   }, [deliverablesEnabled, eventsProp]);
   const deliverables = useDeliverables({
     serverId,
@@ -5749,24 +5796,44 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     () => insertHistoryGapMarker(visibleScrollViewItems, historyGapPlacement, { key: HISTORY_GAP_MARKER_KEY, type: 'history-gap' }) as ViewItem[],
     [visibleScrollViewItems, historyGapPlacement],
   );
+  const fullDeliverableAnchorItems = useMemo(() => (
+    viewItems.map((item) => ({
+      key: item.key,
+      type: item.type,
+      eventId: item.event?.eventId,
+      eventIds: item.eventIds ?? item.toolEvents?.map((te) => te.eventId),
+      eventType: item.event?.type,
+      isTaskPairAutomation: item.event?.type === 'user.message'
+        && item.event.payload?.automation === true
+        && item.event.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
+      isTaskPairTimelineEvent: item.event?.type === TASK_PAIR_TIMELINE_EVENT,
+      hasLinkedEvents: Boolean(item.linkedEvents && item.linkedEvents.length > 0),
+      ts: item.ts ?? item.event?.ts ?? item.toolEvents?.[0]?.ts,
+      lastTs: item.lastTs ?? item.toolEvents?.[item.toolEvents.length - 1]?.ts,
+    }))
+  ), [viewItems]);
+  const fullDeliverableEventRefs = useMemo(() => (
+    eventsProp.map((ev) => ({
+      eventId: ev.eventId,
+      type: ev.type,
+      ts: ev.ts,
+      isTaskPairAutomation: ev.type === 'user.message'
+        && ev.payload?.automation === true
+        && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
+    }))
+  ), [eventsProp]);
   const deliverablesByItemKey = useMemo(() => {
     if (!deliverablesEnabled || deliverables.sessionDeliverables.length === 0) {
       return new Map<string, DeliverableRecord[]>();
     }
     return matchDeliverablesToTimelineItems(
       deliverables.sessionDeliverables,
-      displayViewItems.map((item) => ({
-        key: item.key,
-        type: item.type,
-        eventId: item.event?.eventId,
-        eventIds: item.eventIds,
-        ts: item.ts ?? item.event?.ts,
-        lastTs: item.lastTs,
-      })),
+      fullDeliverableAnchorItems,
       serverId,
       sessionId,
+      fullDeliverableEventRefs,
     );
-  }, [deliverables.sessionDeliverables, deliverablesEnabled, displayViewItems, serverId, sessionId]);
+  }, [deliverables.sessionDeliverables, deliverablesEnabled, fullDeliverableAnchorItems, fullDeliverableEventRefs, serverId, sessionId]);
   const resolveDeliverablePath = useCallback(
     (path: string) => resolvePreviewPath(path, workdir),
     [workdir],
@@ -5777,20 +5844,48 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     sourceEventTs: number | undefined,
   ) => {
     if (!deliverablesEnabled || !serverId || !sessionId) return;
-    const isLocal = target.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
+    const isLocal = target.kind === 'local_auto'
+      || target.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
       || target.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
-    const resolvedPath = isLocal && target.targetPath
-      ? resolvePreviewPath(target.targetPath, workdir)
-      : undefined;
+    let resolvedKind: DeliverableItem['kind'] = target.kind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC
+      ? DELIVERABLE_ITEM_KINDS.CLOUD_DOC
+      : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
+    let resolvedPath: string | undefined;
+    let resolvedSizeBytes: number | undefined;
+    if (isLocal) {
+      if (!target.targetPath) {
+        showDeliverableNotice(t('deliverables.fileMissing'), 'error');
+        return;
+      }
+      resolvedPath = resolvePreviewPath(target.targetPath, workdir);
+      if (!ws) {
+        showDeliverableNotice(t('deliverables.serverOffline', { server: serverId }), 'error');
+        return;
+      }
+      try {
+        const meta = await inspectLocalPathMetadata(ws, resolvedPath, fileScopeSessionName);
+        if (!meta.exists) {
+          showDeliverableNotice(t('deliverables.fileMissing'), 'error');
+          return;
+        }
+        resolvedKind = meta.isDir ? DELIVERABLE_ITEM_KINDS.LOCAL_DIR : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
+        resolvedPath = meta.resolvedPath || resolvedPath;
+        resolvedSizeBytes = meta.sizeBytes;
+      } catch {
+        showDeliverableNotice(t('deliverables.saveStatFailed'), 'error');
+        return;
+      }
+    }
     const itemInput = {
-      kind: target.kind,
+      kind: resolvedKind,
       name: target.name,
       serverId,
       ...(isLocal && resolvedPath ? { targetPath: resolvedPath } : {}),
-      ...(target.kind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC && target.cloudDocId
+      ...(isLocal && typeof resolvedSizeBytes === 'number' ? { sizeBytes: resolvedSizeBytes } : {}),
+      ...(resolvedKind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC && target.cloudDocId
         ? { cloudDocId: target.cloudDocId }
         : {}),
-      mediaCategory: classifyDeliverableMediaCategory(target.kind, resolvedPath ?? target.name),
+      mediaCategory: classifyDeliverableMediaCategory(resolvedKind, resolvedPath ?? target.name),
     };
     const dedupKey = computeDeliverableSingleDedupKey(itemInput, serverId);
     const saved = await deliverables.record({
@@ -5807,10 +5902,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       items: [itemInput],
     });
     if (saved) {
-      setDeliverableActionNotice(t('deliverables.savedToast', { title: saved.title }));
-      window.setTimeout(() => setDeliverableActionNotice(null), 2_400);
+      showDeliverableNotice(t('deliverables.savedToast', { title: saved.title }), 'info');
+    } else {
+      showDeliverableNotice(t('deliverables.requestFailed'), 'error');
     }
-  }, [deliverables, deliverablesEnabled, serverId, sessionId, t, workdir]);
+  }, [deliverables, deliverablesEnabled, fileScopeSessionName, serverId, sessionId, showDeliverableNotice, t, workdir, ws]);
   const handleOpenDeliverableItem = useCallback((
     item: DeliverableItem,
     rec: DeliverableRecord,
@@ -5819,7 +5915,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (item.kind === DELIVERABLE_ITEM_KINDS.URL) {
       const url = item.targetUrl?.trim() ?? '';
       if (!isSafeDeliverableUrl(url)) {
-        setDeliverableActionNotice(t('deliverables.invalidUrl'));
+        showDeliverableNotice(t('deliverables.invalidUrl'), 'error');
         return;
       }
       window.open(url, '_blank', 'noopener,noreferrer');
@@ -5831,56 +5927,95 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     const targetPath = item.targetPath?.trim();
     if (!targetPath) {
-      setDeliverableActionNotice(t('deliverables.fileMissing'));
+      showDeliverableNotice(t('deliverables.fileMissing'), 'error');
       return;
     }
-    const targetServerId = item.serverId ?? rec.serverId ?? serverId ?? null;
-    const serverInfo = targetServerId
-      ? deliverableServers.find((s) => s.id === targetServerId)
-      : undefined;
+    // Never substitute the current serverId when the deliverable's original
+    // server was deleted/cleared.
+    const targetServerId = item.serverId ?? rec.serverId ?? null;
+    if (!targetServerId) {
+      showDeliverableNotice(t('deliverables.serverMissing'), 'error');
+      return;
+    }
+    const serverInfo = deliverableServers.find((s) => s.id === targetServerId);
+    if (targetServerId !== serverId && (!serverInfo || serverInfo.online === false)) {
+      showDeliverableNotice(t('deliverables.serverOffline', {
+        server: serverInfo?.name || rec.serverName || targetServerId,
+      }), 'error');
+      return;
+    }
     if (serverInfo && serverInfo.online === false) {
-      setDeliverableActionNotice(t('deliverables.serverOffline', {
-        server: serverInfo.name || rec.serverName || targetServerId || '',
-      }));
+      showDeliverableNotice(t('deliverables.serverOffline', {
+        server: serverInfo.name || rec.serverName || targetServerId,
+      }), 'error');
       return;
     }
-    if (targetServerId && serverId && targetServerId !== serverId) {
+    if (serverId && targetServerId !== serverId) {
       setHeaderPopover(null);
       requestDeliverableOpenRemote({ serverId: targetServerId, item, deliverable: rec, mode });
       return;
     }
     if (mode === 'download' && item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE) {
-      if (downloadHandler) {
-        void Promise.resolve(downloadHandler(targetPath)).catch(() => {
-          setDeliverableActionNotice(t('deliverables.fileMissing'));
-        });
+      if (!downloadHandler) {
+        showDeliverableNotice(t('deliverables.serverOffline', { server: serverInfo?.name || rec.serverName || targetServerId }), 'error');
+        return;
       }
+      void Promise.resolve(downloadHandler(targetPath)).catch((err) => {
+        showDeliverableNotice(err instanceof Error && err.message ? err.message : t('deliverables.downloadFailed'), 'error');
+      });
       return;
     }
     if (mode === 'reveal' || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR) {
+      const revealDir = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR
+        ? targetPath
+        : resolveLocalParentDir(targetPath, workdir ?? '~');
       if (canShowFilePanel) {
-        const revealDir = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR
-          ? targetPath
-          : (targetPath.replace(/[\\/][^\\/]+$/, '') || targetPath);
         setFilePanelRevealDir(revealDir);
         setShowFilePanel(true);
         setHeaderPopover(null);
+      } else if (onRevealDirectory) {
+        setHeaderPopover(null);
+        onRevealDirectory(revealDir);
       } else if (item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE) {
         openFilePreview(targetPath, false);
+      } else {
+        showDeliverableNotice(t('deliverables.fileMissing'), 'error');
       }
       return;
     }
     openFilePreview(targetPath, false);
-  }, [canShowFilePanel, cloudDocClickHandler, deliverableServers, downloadHandler, openFilePreview, serverId, t]);
+  }, [canShowFilePanel, cloudDocClickHandler, deliverableServers, downloadHandler, onRevealDirectory, openFilePreview, serverId, showDeliverableNotice, t, workdir]);
   const handleJumpToDeliverableSource = useCallback((rec: DeliverableRecord) => {
     if (!rec.sourceEventId || !rec.sessionName) return;
-    const targetServerId = rec.serverId ?? serverId ?? '';
-    if (targetServerId === serverId && rec.sessionName === sessionId) {
+    // Never substitute the current serverId for a deleted/missing server.
+    const targetServerId = rec.serverId ?? null;
+    if (!targetServerId) {
+      showDeliverableNotice(t('deliverables.serverMissing'), 'error');
+      return;
+    }
+    if (targetServerId !== serverId) {
+      const serverInfo = deliverableServers.find((s) => s.id === targetServerId);
+      if (!serverInfo || serverInfo.online === false) {
+        showDeliverableNotice(t('deliverables.serverOffline', {
+          server: serverInfo?.name || rec.serverName || targetServerId,
+        }), 'error');
+        return;
+      }
+      requestDeliverableSourceJump({
+        serverId: targetServerId,
+        sessionName: rec.sessionName,
+        eventId: rec.sourceEventId,
+        eventTs: rec.sourceEventTs,
+        sourceSessionName: sessionId,
+      });
+      return;
+    }
+    if (rec.sessionName === sessionId) {
       invalidateKeyboardTransition();
       pendingVisibleScrollToBottomRef.current = false;
       pendingEngageFollowRef.current = false;
       pendingGrowthRepinRef.current = false;
-      setPendingDeliverableLocate({ eventId: rec.sourceEventId, eventTs: rec.sourceEventTs });
+      setPendingDeliverableLocate({ eventId: rec.sourceEventId, eventTs: rec.sourceEventTs, record: rec });
       return;
     }
     requestDeliverableSourceJump({
@@ -5890,7 +6025,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       eventTs: rec.sourceEventTs,
       sourceSessionName: sessionId,
     });
-  }, [invalidateKeyboardTransition, serverId, sessionId]);
+  }, [deliverableServers, invalidateKeyboardTransition, serverId, sessionId, showDeliverableNotice, t]);
   const handleOpenDeliverableInPanel = useCallback((rec: DeliverableRecord) => {
     setFocusDeliverableId(rec.id);
     setHeaderPopover('deliverables');
@@ -6025,7 +6160,17 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
   useEffect(() => {
     if (!pendingDeliverableLocate) return undefined;
-    return revealEvent(pendingDeliverableLocate.eventId, (root, target) => {
+    const anchorTarget = pendingDeliverableLocate.record
+      ? resolveDeliverableAnchorTarget(
+        pendingDeliverableLocate.record,
+        fullDeliverableAnchorItems,
+        serverId,
+        sessionId,
+        fullDeliverableEventRefs,
+      )
+      : null;
+    const locateKey = anchorTarget?.eventId ?? anchorTarget?.itemKey ?? pendingDeliverableLocate.eventId;
+    return revealEvent(locateKey, (root, target) => {
       commitExplicitLocateScroll(root, target);
       target.classList.add('chat-pin-located');
       window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
@@ -6034,9 +6179,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }, () => {
       clearPendingDeliverableSourceJump(pendingDeliverableLocate.eventId);
       setPendingDeliverableLocate(null);
-      setDeliverableActionNotice(t('deliverables.locateFailed'));
+      showDeliverableNotice(t('deliverables.locateFailed'), 'error');
     }, pendingDeliverableLocate.eventTs ?? undefined);
-  }, [pendingDeliverableLocate, revealEvent, renderedRevision, t]);
+  }, [fullDeliverableAnchorItems, fullDeliverableEventRefs, pendingDeliverableLocate, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
   const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });
@@ -8510,12 +8655,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 loading={deliverables.loading}
                 mutating={deliverables.mutating}
                 error={deliverables.error}
-                actionNotice={deliverableActionNotice}
+                actionNotice={deliverableActionNotice?.message ?? null}
                 currentServerId={serverId}
                 currentProjectDir={workdir ?? null}
                 currentSessionName={sessionId}
                 servers={deliverableServers}
                 focusDeliverableId={focusDeliverableId}
+                onClearFocus={() => setFocusDeliverableId(null)}
                 onScopeChange={deliverables.setScope}
                 onCategoryChange={deliverables.setCategory}
                 onPinnedOnlyChange={deliverables.setPinnedOnly}
@@ -8599,6 +8745,22 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 )}
               </div>
             )}
+          </div>
+        )}
+        {deliverablesEnabled && deliverableActionNotice && (
+          <div
+            class={`deliverables-chat-toast${deliverableActionNotice.tone === 'error' ? ' is-error' : ''}`}
+            data-testid="deliverables-chat-toast"
+            role={deliverableActionNotice.tone === 'error' ? 'alert' : 'status'}
+          >
+            <span>{deliverableActionNotice.message}</span>
+            <button
+              type="button"
+              aria-label={t('common.close')}
+              onClick={() => setDeliverableActionNotice(null)}
+            >
+              ✕
+            </button>
           </div>
         )}
         {!!sessionId && !hideTaskPairPanel && (
@@ -8881,6 +9043,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               const blockBookmarkCtx = deliverablesEnabled && !item.assistantStreaming ? {
                 serverId,
                 savedItemKeys: deliverables.savedItemKeys,
+                savedLocalPaths: deliverables.savedLocalPaths,
                 resolvePath: resolveDeliverablePath,
                 saveLabel: t('deliverables.saveToDeliverables'),
                 savedLabel: t('deliverables.savedToDeliverables'),
@@ -8958,6 +9121,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               const eventBookmarkCtx = deliverablesEnabled && item.event!.type === 'user.message' ? {
                 serverId,
                 savedItemKeys: deliverables.savedItemKeys,
+                savedLocalPaths: deliverables.savedLocalPaths,
                 resolvePath: resolveDeliverablePath,
                 saveLabel: t('deliverables.saveToDeliverables'),
                 savedLabel: t('deliverables.savedToDeliverables'),
@@ -8989,36 +9153,65 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 </ChatDeliverableBookmarkContext.Provider>
               );
             }
+            const linkedCapsules = deliverablesByItemKey.get(item.key);
+            const linkedBookmarkCtx = deliverablesEnabled && item.event!.type === 'user.message' ? {
+              serverId,
+              savedItemKeys: deliverables.savedItemKeys,
+              savedLocalPaths: deliverables.savedLocalPaths,
+              resolvePath: resolveDeliverablePath,
+              saveLabel: t('deliverables.saveToDeliverables'),
+              savedLabel: t('deliverables.savedToDeliverables'),
+              onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
+                handleSaveDeliverableFromMessage(target, item.event!.eventId, item.event!.ts),
+            } : null;
             return (
               <div key={item.key} class="chat-linked-event-group">
-                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
-                {linkedEvents.map((linkedEvent) => (
-                  <ChatEvent
-                    key={linkedEvent.eventId}
-                    event={linkedEvent}
-                    visible={visible}
-                    sessionName={sessionId ?? undefined}
-                    sessions={sessions}
-                    onPathClick={pathClickHandler}
-                    onCloudDocClick={cloudDocClickHandler}
-                    onRemoteDesktopClick={remoteDesktopClickHandler}
-                    onRemoteDesktopQuote={remoteDesktopQuoteHandler}
-                    onCollabJump={collabJumpHandler}
-                    onUrlClick={urlClickHandler}
-                    onFileChangeOpen={fileChangeOpenHandler}
-                    onDownload={downloadHandler}
-                    onHtmlPreview={htmlPreviewHandler}
-                    onImagePreview={imagePreviewHandler}
-                    onOpenLocalWebPreview={onOpenLocalWebPreview}
-                    serverId={serverId}
-                    onResendFailed={onResendFailed}
-                    isPendingAskQuestion={isInlineTimelineAskPending(linkedEvent)}
-                    answeredText={askAnswerMap.get(linkedEvent.eventId)}
-                    onAskAnswer={handleTimelineAskAnswer}
-                  />
-                ))}
+                <ChatDeliverableBookmarkContext.Provider value={linkedBookmarkCtx}>
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                </ChatDeliverableBookmarkContext.Provider>
+                {linkedEventRows()}
               </div>
             );
+            function linkedEventRows() {
+              return (
+                <>
+                  {linkedEvents.map((linkedEvent) => (
+                    <ChatEvent
+                      key={linkedEvent.eventId}
+                      event={linkedEvent}
+                      visible={visible}
+                      sessionName={sessionId ?? undefined}
+                      sessions={sessions}
+                      onPathClick={pathClickHandler}
+                      onCloudDocClick={cloudDocClickHandler}
+                      onRemoteDesktopClick={remoteDesktopClickHandler}
+                      onRemoteDesktopQuote={remoteDesktopQuoteHandler}
+                      onCollabJump={collabJumpHandler}
+                      onUrlClick={urlClickHandler}
+                      onFileChangeOpen={fileChangeOpenHandler}
+                      onDownload={downloadHandler}
+                      onHtmlPreview={htmlPreviewHandler}
+                      onImagePreview={imagePreviewHandler}
+                      onOpenLocalWebPreview={onOpenLocalWebPreview}
+                      serverId={serverId}
+                      onResendFailed={onResendFailed}
+                      isPendingAskQuestion={isInlineTimelineAskPending(linkedEvent)}
+                      answeredText={askAnswerMap.get(linkedEvent.eventId)}
+                      onAskAnswer={handleTimelineAskAnswer}
+                    />
+                  ))}
+                  {linkedCapsules && linkedCapsules.length > 0 && (
+                    <DeliverableInlineCapsules
+                      deliverables={linkedCapsules}
+                      onOpenItem={handleOpenDeliverableItem}
+                      onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
+                      onOpenInPanel={handleOpenDeliverableInPanel}
+                      mutating={deliverables.mutating}
+                    />
+                  )}
+                </>
+              );
+            }
             }}
           />
           {dockedPendingAskEntries.length > 0 && (

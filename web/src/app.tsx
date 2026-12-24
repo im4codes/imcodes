@@ -535,13 +535,19 @@ import {
   subscribeMessagePinNavigation,
 } from './message-pin-navigation.js';
 import {
+  clearPendingDeliverableOpenRemote,
+  clearPendingDeliverableSourceJump,
   consumePendingDeliverableOpenRemote,
+  emitDeliverableActionNotice,
+  peekPendingDeliverableOpenRemote,
   peekPendingDeliverableSourceJump,
   subscribeDeliverableOpenRemote,
   subscribeDeliverableSourceJump,
   type DeliverableOpenRemoteRequest,
   type DeliverableSourceJumpRequest,
 } from './deliverable-navigation.js';
+import { resolveLocalParentDir } from '@shared/chat-local-path.js';
+import { downloadRemoteDeliverableFile } from './util/deliverable-file-download.js';
 import { clearMessagePinsCache } from './hooks/useMessagePins.js';
 import type { ChatLocalWebPreviewOpenHandler } from './components/ChatLoopbackLink.js';
 import { formatDaemonVersionShort } from './util/format-version.js';
@@ -2453,6 +2459,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const autoEntryRunRef = useRef(0);
   const [showMobileServerMenu, setShowMobileServerMenu] = useState(false);
   const [showMobileFileBrowser, setShowMobileFileBrowser] = useState(false);
+  const [mobileFileBrowserInitialPath, setMobileFileBrowserInitialPath] = useState<string | null>(null);
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [qrAuthModalTarget, setQrAuthModalTarget] = useState<{ sessionId: string; qrSecret: string } | null>(null);
   const [providerAuthState, setProviderAuthState] = useState<ProviderAuthStateMessage | null>(null);
@@ -2754,6 +2761,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     saveSidebarCollapsed(desktopSidebarState.manualCollapsed);
   }, [desktopSidebarState.manualCollapsed]);
   const [showDesktopFileBrowser, setShowDesktopFileBrowser] = useState(false);
+  const [desktopFileBrowserInitialPath, setDesktopFileBrowserInitialPath] = useState<string | null>(null);
   const [desktopFileBrowserMaximized, setDesktopFileBrowserMaximized] = useState(false);
   const [maximizedSubIds, setMaximizedSubIds] = useState<Set<string>>(() => (
     loadPersistedMaximizedSubSessionIds(selectedServerId, initialHashStateRef.current.sessionName)
@@ -17049,9 +17057,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // message and open/reveal/download files on another online machine).
   useEffect(() => {
     const handleSourceJump = (req: DeliverableSourceJumpRequest) => {
-      if (req.serverId && req.serverId !== selectedServerId) {
+      if (!req.serverId) {
+        clearPendingDeliverableSourceJump(req.requestId);
+        emitDeliverableActionNotice({
+          message: trans('deliverables.serverMissing'),
+          tone: 'error',
+          serverId: selectedServerId,
+          sessionName: activeSession,
+        });
+        return;
+      }
+      if (req.serverId !== selectedServerId) {
         const dest = servers.find((s) => s.id === req.serverId);
-        if (!dest || dest.status === 'offline') return;
+        if (!dest || dest.status === 'offline') {
+          clearPendingDeliverableSourceJump(req.requestId);
+          emitDeliverableActionNotice({
+            message: trans('deliverables.serverOffline', {
+              server: dest?.name || req.serverId,
+            }),
+            tone: 'error',
+            serverId: selectedServerId,
+            sessionName: activeSession,
+          });
+          return;
+        }
         void handleSelectServer(dest.id, dest.name, { targetSessionName: req.sessionName });
         return;
       }
@@ -17068,39 +17097,124 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const pending = peekPendingDeliverableSourceJump();
     if (pending && pending.serverId === selectedServerId) handleSourceJump(pending);
     return unsubscribe;
-  }, [handleSelectServer, minimizeSubSessionWindow, navigateToSession, resolveNavigationSubSession, selectedServerId, servers]);
+  }, [activeSession, handleSelectServer, minimizeSubSessionWindow, navigateToSession, resolveNavigationSubSession, selectedServerId, servers, trans]);
 
   useEffect(() => {
     const applyRemoteOpen = (req: DeliverableOpenRemoteRequest) => {
       const targetPath = req.item.targetPath?.trim();
-      if (!targetPath) return;
-      if (req.mode === 'reveal' || req.item.kind === 'local_dir') {
-        setShowDesktopFileBrowser(true);
+      if (!targetPath) {
+        emitDeliverableActionNotice({
+          message: trans('deliverables.fileMissing'),
+          tone: 'error',
+          serverId: selectedServerId,
+          sessionName: activeSession,
+        });
         return;
       }
+      const ws = wsRef.current;
+      const targetSessionName = (req.deliverable.sessionName && sessions.some((s) => s.name === req.deliverable.sessionName))
+        ? req.deliverable.sessionName
+        : (activeSession ?? sessions[0]?.name ?? undefined);
+      const targetSessionObj = targetSessionName
+        ? sessions.find((s) => s.name === targetSessionName)
+        : (activeSession ? sessions.find((s) => s.name === activeSession) : undefined);
+      const fallbackDir = req.deliverable.projectDir ?? targetSessionObj?.projectDir ?? '~';
+
+      if (req.mode === 'download' && req.item.kind === 'local_file') {
+        if (!ws) {
+          emitDeliverableActionNotice({
+            message: trans('deliverables.serverOffline', { server: req.deliverable.serverName || req.serverId }),
+            tone: 'error',
+            serverId: selectedServerId,
+            sessionName: activeSession,
+          });
+          return;
+        }
+        void downloadRemoteDeliverableFile({
+          ws,
+          serverId: req.serverId,
+          sessionName: targetSessionName,
+          path: targetPath,
+          offlineMessage: trans('deliverables.serverOffline', { server: req.deliverable.serverName || req.serverId }),
+          failedMessage: trans('deliverables.downloadFailed'),
+          timeoutMessage: trans('upload.download_timeout'),
+        }).catch((err) => {
+          emitDeliverableActionNotice({
+            message: err instanceof Error && err.message ? err.message : trans('deliverables.downloadFailed'),
+            tone: 'error',
+            serverId: selectedServerId,
+            sessionName: activeSession,
+          });
+        });
+        return;
+      }
+
+      if (req.mode === 'reveal' || req.item.kind === 'local_dir') {
+        const dir = req.item.kind === 'local_dir'
+          ? targetPath
+          : resolveLocalParentDir(targetPath, fallbackDir);
+        if (isMobileRef.current) {
+          setMobileFileBrowserInitialPath(dir);
+          setShowMobileFileBrowser(true);
+        } else {
+          setDesktopFileBrowserInitialPath(dir);
+          setShowDesktopFileBrowser(true);
+        }
+        return;
+      }
+
       handlePreviewFileRequest({
         path: targetPath,
+        sessionName: targetSessionName,
+        rootPath: resolveLocalParentDir(targetPath, fallbackDir),
         preview: { status: 'loading', path: targetPath },
         sourcePreviewLive: false,
       });
     };
+
     const handleOpenRemote = (req: DeliverableOpenRemoteRequest) => {
-      if (req.serverId && req.serverId !== selectedServerId) {
-        const dest = servers.find((s) => s.id === req.serverId);
-        if (!dest || dest.status === 'offline') return;
-        void handleSelectServer(dest.id, dest.name);
+      if (!req.serverId) {
+        clearPendingDeliverableOpenRemote(req.requestId);
+        emitDeliverableActionNotice({
+          message: trans('deliverables.serverMissing'),
+          tone: 'error',
+          serverId: selectedServerId,
+          sessionName: activeSession,
+        });
         return;
       }
+      if (req.serverId !== selectedServerId) {
+        const dest = servers.find((s) => s.id === req.serverId);
+        if (!dest || dest.status === 'offline') {
+          clearPendingDeliverableOpenRemote(req.requestId);
+          emitDeliverableActionNotice({
+            message: trans('deliverables.serverOffline', {
+              server: dest?.name || req.deliverable.serverName || req.serverId,
+            }),
+            tone: 'error',
+            serverId: selectedServerId,
+            sessionName: activeSession,
+          });
+          return;
+        }
+        void handleSelectServer(dest.id, dest.name, {
+          ...(req.deliverable.sessionName ? { targetSessionName: req.deliverable.sessionName } : {}),
+        });
+        return;
+      }
+      if (!sessionsLoaded || !wsRef.current) return;
       consumePendingDeliverableOpenRemote(req.serverId);
       applyRemoteOpen(req);
     };
+
     const unsubscribe = subscribeDeliverableOpenRemote(handleOpenRemote);
-    if (selectedServerId) {
-      const pending = consumePendingDeliverableOpenRemote(selectedServerId);
-      if (pending) applyRemoteOpen(pending);
+    const pending = peekPendingDeliverableOpenRemote();
+    if (pending && pending.serverId === selectedServerId && sessionsLoaded && wsRef.current) {
+      const consumed = consumePendingDeliverableOpenRemote(selectedServerId);
+      if (consumed) applyRemoteOpen(consumed);
     }
     return unsubscribe;
-  }, [handlePreviewFileRequest, handleSelectServer, selectedServerId, servers]);
+  }, [activeSession, handlePreviewFileRequest, handleSelectServer, selectedServerId, servers, sessions, sessionsLoaded, trans]);
 
   // Reactive: once destination server + sessions (and sub-sessions if needed) hydrate, apply pendingNav.
   useEffect(() => {
@@ -25024,7 +25138,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onCollabJump={!selectedShareTarget && !selectedSharedEntryId ? handleCollabJump : undefined}
                 onAfterAction={focusTerminal}
                 mobileFileBrowserOpen={s.name === activeSession ? showMobileFileBrowser : false}
-                onMobileFileBrowserClose={() => setShowMobileFileBrowser(false)}
+                mobileFileBrowserInitialPath={s.name === activeSession ? mobileFileBrowserInitialPath : null}
+                onMobileFileBrowserClose={() => {
+                  setShowMobileFileBrowser(false);
+                  setMobileFileBrowserInitialPath(null);
+                }}
+                onRevealDirectory={(dir) => {
+                  setMobileFileBrowserInitialPath(dir);
+                  setShowMobileFileBrowser(true);
+                }}
                 onOpenNodeGroups={openControlledNodes}
                 pendingPrefillText={pendingPrefills[s.name] ?? null}
                 onPendingPrefillApplied={() => setPendingPrefills((prev) => {
@@ -25218,8 +25340,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <FloatingPanel
                 id="filebrowser"
                 title={`📁 ${trans('picker.files')}`}
-                onClose={() => setShowDesktopFileBrowser(false)}
-                onPin={() => pinPanel('filebrowser', { sessionName: activeSession, projectDir: activeSessionInfo?.projectDir, serverId: selectedServerId }, () => setShowDesktopFileBrowser(false))}
+                onClose={() => {
+                  setShowDesktopFileBrowser(false);
+                  setDesktopFileBrowserInitialPath(null);
+                }}
+                onPin={() => pinPanel('filebrowser', { sessionName: activeSession, projectDir: activeSessionInfo?.projectDir, serverId: selectedServerId }, () => {
+                  setShowDesktopFileBrowser(false);
+                  setDesktopFileBrowserInitialPath(null);
+                })}
                 pinTooltip={trans('sidebar.pin_to_sidebar')}
                 defaultW={420}
                 defaultH={500}
@@ -25235,6 +25363,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 desktopLayoutCapable={desktopLayoutCapable}
               >
                 <FileBrowser
+                  key={desktopFileBrowserInitialPath ? `desktop-reveal:${desktopFileBrowserInitialPath}` : 'desktop-default'}
                   ws={wsRef.current}
                   serverId={selectedServerId ?? undefined}
                   sessionName={activeSession ?? undefined}
@@ -25243,7 +25372,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   canShare={canManageServerFileShares}
                   mode="file-multi"
                   layout="panel"
-                  initialPath={activeSessionInfo.projectDir ?? '~'}
+                  initialPath={desktopFileBrowserInitialPath ?? activeSessionInfo.projectDir ?? '~'}
                   changesRootPath={activeSessionInfo.projectDir ?? undefined}
                   hideFooter={false}
                   onConfirm={(paths) => {
@@ -25256,7 +25385,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                       appendContentEditableTextPreservingNewlines(inputEl, rel.join(''));
                     }
                   }}
-                  onClose={() => setShowDesktopFileBrowser(false)}
+                  onClose={() => {
+                    setShowDesktopFileBrowser(false);
+                    setDesktopFileBrowserInitialPath(null);
+                  }}
                   onOpenNodeGroups={openControlledNodes}
                 />
               </FloatingPanel>

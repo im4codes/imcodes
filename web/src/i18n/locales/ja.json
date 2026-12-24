@@ -7291,6 +7291,13 @@
     "totalCount": "全 {{count}} 件",
     "saveToDeliverables": "成果物に保存",
     "savedToDeliverables": "成果物に保存済み",
-    "savedToast": "「{{title}}」を成果物に保存しました"
+    "savedToast": "「{{title}}」を成果物に保存しました",
+    "serverMissing": "元のマシンは利用できなくなりました",
+    "serverUnavailable": "利用不可",
+    "focusCardTitle": "選択中の成果物",
+    "focusNotFound": "成果物が見つかりませんでした",
+    "backToList": "選択を解除",
+    "saveStatFailed": "ファイルまたはフォルダーの情報を取得できませんでした",
+    "downloadFailed": "ダウンロードに失敗しました"
   }
 }

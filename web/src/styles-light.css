@@ -13871,6 +13871,23 @@ html[data-theme="light"] .deliverables-notice {
   border-color: rgba(2, 132, 199, 0.35);
   color: #0369a1;
 }
+html[data-theme="light"] .deliverables-focused-section {
+  border-bottom-color: rgba(15, 23, 42, 0.12);
+}
+html[data-theme="light"] .deliverables-focused-head {
+  color: #0369a1;
+}
+html[data-theme="light"] .deliverables-chat-toast {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+}
+html[data-theme="light"] .deliverables-chat-toast.is-error {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.42);
+  color: #991b1b;
+}
 html[data-theme="light"] .deliverable-action-btn.is-danger {
   color: #b91c1c;
   border-color: rgba(220, 38, 38, 0.3);

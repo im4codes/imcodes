@@ -9881,23 +9881,24 @@ html.pro-unlocked .login-brand-logo {
 }
 .deliverables-count-sup {
   position: absolute;
-  top: -6px;
-  right: -6px;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 3px;
+  top: -3px;
+  right: 0;
+  min-width: 11px;
+  height: 11px;
+  padding: 0 2px;
   border-radius: 999px;
   background: #0284c7;
   color: #f0f9ff;
   border: 1px solid rgba(15, 23, 42, 0.9);
-  font-size: 9px;
+  font-size: 7px;
   font-weight: 700;
-  line-height: 13px;
+  line-height: 9px;
   text-align: center;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
   z-index: 2;
   white-space: nowrap;
+  box-sizing: border-box;
 }
 .deliverables-panel {
   position: absolute;
@@ -10062,6 +10063,53 @@ html.pro-unlocked .login-brand-logo {
 }
 .deliverables-card.is-focused {
   box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.65);
+}
+.deliverables-focused-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 10px 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  margin-bottom: 6px;
+}
+.deliverables-focused-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #7dd3fc;
+}
+.deliverables-chat-toast {
+  position: absolute;
+  top: 36px;
+  right: 12px;
+  max-width: min(380px, calc(100% - 24px));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: rgba(12, 74, 110, 0.94);
+  color: #e0f2fe;
+  font-size: 12px;
+  z-index: 44;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+}
+.deliverables-chat-toast.is-error {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(127, 29, 29, 0.92);
+  color: #fecaca;
+}
+.deliverables-chat-toast button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 4px;
 }
 .deliverables-card-head {
   display: flex;
@@ -27476,11 +27524,11 @@ button.quick-agent-delegation-preset.active {
     .chat-titlebar .session-repo-branch-summary { padding-inline: 2px !important; gap: 2px !important; }
     .chat-titlebar .message-pins-summary { padding-inline: 2px; gap: 1px; min-width: 24px; font-size: 10px; }
     .chat-titlebar .deliverables-trigger { padding-inline: 1px; min-width: 19px; width: 19px; font-size: 10.5px; }
-    .chat-titlebar .deliverables-count-sup { top: -5px; right: -5px; min-width: 13px; height: 13px; font-size: 8px; line-height: 11px; padding: 0 2px; }
-    .chat-titlebar .chat-session-usage-btn { padding-inline: 1px; min-width: 18px; width: 18px; font-size: 11px; }
-    .chat-titlebar .chat-tts-autoread-btn { padding-inline: 0; width: 16px; min-width: 16px; }
+    .chat-titlebar .deliverables-count-sup { top: -3px; right: 0; min-width: 10px; height: 10px; font-size: 6.5px; line-height: 8px; padding: 0 1.5px; }
+    .chat-titlebar .chat-session-usage-btn { padding-inline: 1px; min-width: 17px; width: 17px; font-size: 11px; }
+    .chat-titlebar .chat-tts-autoread-btn { padding-inline: 0; width: 15px; min-width: 15px; }
     .chat-titlebar .chat-tts-settings-btn,
-    .chat-titlebar:has(> .task-pair-status-panel.is-mobile.is-collapsed) .chat-tts-settings-btn { padding-inline: 0; width: 13px; min-width: 13px; }
+    .chat-titlebar:has(> .task-pair-status-panel.is-mobile.is-collapsed) .chat-tts-settings-btn { padding-inline: 0; width: 15px; min-width: 15px; }
     .chat-titlebar > .task-pair-status-panel.is-mobile.is-collapsed .task-pair-status-compact { padding-inline: 0; }
     .chat-titlebar > .task-pair-status-panel.is-mobile.is-collapsed .task-pair-status-mobile-content { gap: 1px; }
     .chat-top-actions { gap: 1px; right: 2px; }

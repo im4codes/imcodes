@@ -7291,6 +7291,13 @@
     "totalCount": "共 {{count}} 条",
     "saveToDeliverables": "收藏到交付物",
     "savedToDeliverables": "已收藏到交付物",
-    "savedToast": "已将「{{title}}」收藏到交付物"
+    "savedToast": "已将「{{title}}」收藏到交付物",
+    "serverMissing": "原所属机器已移除，无法访问",
+    "serverUnavailable": "不可用",
+    "focusCardTitle": "当前选中的交付物",
+    "focusNotFound": "未找到该交付物记录",
+    "backToList": "清除选中",
+    "saveStatFailed": "无法读取该文件或目录信息",
+    "downloadFailed": "下载失败"
   }
 }

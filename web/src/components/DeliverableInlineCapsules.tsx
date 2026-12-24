@@ -154,25 +154,29 @@ export function DeliverableInlineCapsules({
                 const isLocal = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
                   || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
                 const isLocalFile = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
+                const missingServer = isLocal && !(item.serverId ?? rec.serverId);
                 return (
                   <li key={item.id} class="deliverable-expanded-item">
                     <button
                       type="button"
                       class="deliverable-item-open"
-                      disabled={!urlSafe}
-                      title={item.targetPath ?? item.targetUrl ?? item.cloudDocId ?? item.name}
+                      disabled={!urlSafe || missingServer}
+                      title={missingServer
+                        ? t('deliverables.serverMissing')
+                        : (item.targetPath ?? item.targetUrl ?? item.cloudDocId ?? item.name)}
                       onClick={() => onOpenItem(item, rec, 'preview')}
                     >
                       <span class="deliverable-item-icon"><DeliverableItemGlyph item={item} /></span>
                       <span class="deliverable-item-text">
                         <span class="deliverable-item-name">{item.name}</span>
                         {item.note && <span class="deliverable-item-note">{item.note}</span>}
+                        {missingServer && <span class="deliverable-item-note">{t('deliverables.serverMissing')}</span>}
                       </span>
                       {typeof item.sizeBytes === 'number' && (
                         <span class="deliverable-item-size">{formatByteSize(item.sizeBytes)}</span>
                       )}
                     </button>
-                    {isLocal && (
+                    {isLocal && !missingServer && (
                       <div class="deliverable-item-btns">
                         {isLocalFile && (
                           <button
