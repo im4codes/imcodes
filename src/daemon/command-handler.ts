@@ -14357,8 +14357,13 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
         ...(metadata?.attemptedLocations ? { attemptedLocations: metadata.attemptedLocations } : {}),
         resolutionMatchCount: metadata?.matchCount ?? 1,
       } : message);
-      if (previewUpload) getDefaultPreviewReadCoordinator().handle(realPath, requestId, send, previewUpload, cachedVersion);
-      else getDefaultPreviewReadCoordinator().handle(realPath, requestId, send, undefined, cachedVersion);
+      if (cachedVersion !== undefined) {
+        getDefaultPreviewReadCoordinator().handle(realPath, requestId, send, previewUpload, cachedVersion);
+      } else if (previewUpload) {
+        getDefaultPreviewReadCoordinator().handle(realPath, requestId, send, previewUpload);
+      } else {
+        getDefaultPreviewReadCoordinator().handle(realPath, requestId, send);
+      }
     };
     void deliverResolvedRead();
   };

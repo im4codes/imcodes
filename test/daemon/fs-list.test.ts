@@ -1798,4 +1798,71 @@ describe('fs.ls handler', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('forwards cachedVersion as the 5th arg and omits trailing undefined args when absent or empty', async () => {
+    const projectDir = path.join(homedir(), 'project-cached-version');
+    const plainFile = path.join(projectDir, 'report.md');
+    const uploadPath = path.join(homedir(), '.imcodes', 'uploads', '11223344556677889900aabbccddeeff.png');
+    vi.spyOn(sessionStore, 'getSession').mockReturnValue({ name: 'deck_project_brain', projectDir } as never);
+    mockLookupAttachment.mockImplementation((targetPath: string) => (targetPath === uploadPath ? {
+      id: path.basename(uploadPath),
+      daemonPath: uploadPath,
+      source: 'upload',
+      sessionName: 'deck_project_brain',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    } : undefined));
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
+    mockRealpath.mockImplementation(async (target) => String(target));
+
+    handleWebCommand({
+      type: 'fs.read',
+      path: plainFile,
+      requestId: 'read-cached-only',
+      sessionName: 'deck_project_brain',
+      cachedVersion: 'v1-sha256',
+    }, mockServerLink as any);
+    handleWebCommand({
+      type: 'fs.read',
+      path: plainFile,
+      requestId: 'read-empty-cached',
+      sessionName: 'deck_project_brain',
+      cachedVersion: '',
+    }, mockServerLink as any);
+    handleWebCommand({
+      type: 'fs.read',
+      path: plainFile,
+      requestId: 'read-nonstring-cached',
+      sessionName: 'deck_project_brain',
+      cachedVersion: 123 as any,
+    }, mockServerLink as any);
+    const sharedActor = {
+      origin: 'shared-tab',
+      effectiveActorRole: 'participant',
+      snapshot: { target: { kind: 'session', sessionName: 'deck_project_brain' } },
+    };
+    handleWebCommand({
+      type: 'fs.read',
+      path: uploadPath,
+      requestId: 'read-upload-only',
+      sessionName: 'deck_project_brain',
+      sharedActor,
+    }, mockServerLink as any);
+    handleWebCommand({
+      type: 'fs.read',
+      path: uploadPath,
+      requestId: 'read-upload-and-cached',
+      sessionName: 'deck_project_brain',
+      cachedVersion: 'v2-etag',
+      sharedActor,
+    }, mockServerLink as any);
+    await flushAsync();
+
+    expect(mockPreviewCoordinator.handle).toHaveBeenCalledTimes(5);
+    expect(mockPreviewCoordinator.handle).toHaveBeenNthCalledWith(1, plainFile, 'read-cached-only', expect.any(Function), undefined, 'v1-sha256');
+    expect(mockPreviewCoordinator.handle).toHaveBeenNthCalledWith(2, plainFile, 'read-empty-cached', expect.any(Function));
+    expect(mockPreviewCoordinator.handle).toHaveBeenNthCalledWith(3, plainFile, 'read-nonstring-cached', expect.any(Function));
+    expect(mockPreviewCoordinator.handle).toHaveBeenNthCalledWith(4, uploadPath, 'read-upload-only', expect.any(Function), expect.objectContaining({ uploadId: path.basename(uploadPath) }));
+    expect(mockPreviewCoordinator.handle).toHaveBeenNthCalledWith(5, uploadPath, 'read-upload-and-cached', expect.any(Function), expect.objectContaining({ uploadId: path.basename(uploadPath) }), 'v2-etag');
+  });
 });
