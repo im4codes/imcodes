@@ -5796,8 +5796,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     () => insertHistoryGapMarker(visibleScrollViewItems, historyGapPlacement, { key: HISTORY_GAP_MARKER_KEY, type: 'history-gap' }) as ViewItem[],
     [visibleScrollViewItems, historyGapPlacement],
   );
-  const fullDeliverableAnchorItems = useMemo(() => (
-    viewItems.map((item) => ({
+  const fullDeliverableAnchorItems = useMemo(() => {
+    if (!deliverablesEnabled || (deliverables.sessionDeliverables.length === 0 && !pendingDeliverableLocate)) {
+      return [];
+    }
+    return viewItems.map((item) => ({
       key: item.key,
       type: item.type,
       eventId: item.event?.eventId,
@@ -5810,18 +5813,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       hasLinkedEvents: Boolean(item.linkedEvents && item.linkedEvents.length > 0),
       ts: item.ts ?? item.event?.ts ?? item.toolEvents?.[0]?.ts,
       lastTs: item.lastTs ?? item.toolEvents?.[item.toolEvents.length - 1]?.ts,
-    }))
-  ), [viewItems]);
-  const fullDeliverableEventRefs = useMemo(() => (
-    eventsProp.map((ev) => ({
+    }));
+  }, [deliverables.sessionDeliverables.length, deliverablesEnabled, pendingDeliverableLocate, viewItems]);
+  const fullDeliverableEventRefs = useMemo(() => {
+    if (!deliverablesEnabled || (deliverables.sessionDeliverables.length === 0 && !pendingDeliverableLocate)) {
+      return [];
+    }
+    return eventsProp.map((ev) => ({
       eventId: ev.eventId,
       type: ev.type,
       ts: ev.ts,
       isTaskPairAutomation: ev.type === 'user.message'
         && ev.payload?.automation === true
         && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
-    }))
-  ), [eventsProp]);
+    }));
+  }, [deliverables.sessionDeliverables.length, deliverablesEnabled, eventsProp, pendingDeliverableLocate]);
   const deliverablesByItemKey = useMemo(() => {
     if (!deliverablesEnabled || deliverables.sessionDeliverables.length === 0) {
       return new Map<string, DeliverableRecord[]>();
