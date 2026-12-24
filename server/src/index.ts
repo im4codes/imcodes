@@ -164,7 +164,7 @@ import { preferencesRoutes } from './routes/preferences.js';
 import { ttsRoutes } from './routes/tts.js';
 import { voiceHotwordsRoutes } from './routes/voice-hotwords.js';
 import { aliasRoutes } from './routes/aliases.js';
-import { APP_CSP_DIRECTIVES, buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
+import { APP_CSP_DIRECTIVES, APP_PERMISSIONS_POLICY, buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
 import { OFFICE_ENGINE_DEFAULTS, resolveCollaboraExternalCspOrigin, resolveOfficeEngine } from '../../shared/office-engine.js';
 import { ALIAS_API_PATH } from '../../shared/alias-types.js';
 import { TTS_API_BASE } from '../../shared/tts-config.js';
@@ -1150,7 +1150,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     'X-Frame-Options': 'DENY',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
-    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    'Permissions-Policy': APP_PERMISSIONS_POLICY,
     'Content-Security-Policy': buildAppContentSecurityPolicy(cspDirectives),
   };
 

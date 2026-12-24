@@ -304,34 +304,38 @@ vi.mock('../../src/components/VoiceOverlay.js', () => ({
   },
 }));
 
-vi.mock('../../src/components/VoiceInput.js', () => ({
-  isAvailable: () => voiceOverlayMock.inputAvailable,
-  startListening: (...args: [
-    (text: string, isFinal: boolean) => void,
-    ((listening: boolean) => void)?,
-    ((error: string) => void)?,
-    unknown?,
-  ]) => {
-    voiceOverlayMock.onResult = args[0];
-    voiceOverlayMock.onListeningChange = args[1] ?? null;
-    if (voiceOverlayMock.startListening) {
-      return voiceOverlayMock.startListening(...args);
-    }
-    args[1]?.(true);
-    return Promise.resolve(true);
-  },
-  stopListening: (options?: { abort?: boolean }) => {
-    if (voiceOverlayMock.stopListening) {
-      return voiceOverlayMock.stopListening(options);
-    }
-    voiceOverlayMock.onListeningChange?.(false);
-    return Promise.resolve();
-  },
-  onAudioLevel: vi.fn(),
-  onModelLoading: vi.fn(),
-  primeVoiceGesture: vi.fn(() => true),
-  cancelVoiceGesturePrime: vi.fn(),
-}));
+vi.mock('../../src/components/VoiceInput.js', async () => {
+  const actual = await vi.importActual<typeof import('../../src/components/VoiceInput.js')>('../../src/components/VoiceInput.js');
+  return {
+    isVoicePermissionErrorText: actual.isVoicePermissionErrorText,
+    isAvailable: () => voiceOverlayMock.inputAvailable,
+    startListening: (...args: [
+      (text: string, isFinal: boolean) => void,
+      ((listening: boolean) => void)?,
+      ((error: string) => void)?,
+      unknown?,
+    ]) => {
+      voiceOverlayMock.onResult = args[0];
+      voiceOverlayMock.onListeningChange = args[1] ?? null;
+      if (voiceOverlayMock.startListening) {
+        return voiceOverlayMock.startListening(...args);
+      }
+      args[1]?.(true);
+      return Promise.resolve(true);
+    },
+    stopListening: (options?: { abort?: boolean }) => {
+      if (voiceOverlayMock.stopListening) {
+        return voiceOverlayMock.stopListening(options);
+      }
+      voiceOverlayMock.onListeningChange?.(false);
+      return Promise.resolve();
+    },
+    onAudioLevel: vi.fn(),
+    onModelLoading: vi.fn(),
+    primeVoiceGesture: vi.fn(() => true),
+    cancelVoiceGesturePrime: vi.fn(),
+  };
+});
 
 vi.mock('../../src/components/AtPicker.js', () => ({
   AtPicker: ({ visible, query, onSelectAllConfig, onSelectAgent, onSelectDelegateAgent, onSelectMachine, p2pConfig, sessions, rootSession }: {

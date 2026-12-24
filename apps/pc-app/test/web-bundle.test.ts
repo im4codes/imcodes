@@ -7,15 +7,21 @@ import { deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
 import {
+  allowSelfMediaInPermissionsPolicy,
   buildProtocolBypassRequest,
   createPcAppShell,
   type ProtocolBypassRequestLike,
   type ShellWindowLike,
 } from '../src/shell.js';
 import type { PcAppIpcMainLike } from '../src/voice-ipc.js';
-import { APP_CSP_DIRECTIVES, buildAppContentSecurityPolicy } from '../../../shared/app-content-security-policy.js';
+import {
+  APP_CSP_DIRECTIVES,
+  APP_PERMISSIONS_POLICY,
+  buildAppContentSecurityPolicy,
+} from '../../../shared/app-content-security-policy.js';
 import {
   DEFAULT_PC_APP_CSP,
+  DEFAULT_PC_APP_PERMISSIONS_POLICY,
   PC_APP_WEB_BUNDLE_CHANNELS,
   createPcAppWebBundleController,
   extractZipSafely,
@@ -245,8 +251,9 @@ describe('PC App pre-downloaded web bundle manager & protocol serving', () => {
       ),
     ).toThrow(/Duplicate or colliding/);
 
-    // Keeps shared CSP fallback parity with shared/app-content-security-policy.ts
+    // Keeps shared CSP and Permissions-Policy fallback parity with shared/app-content-security-policy.ts
     expect(DEFAULT_PC_APP_CSP).toBe(buildAppContentSecurityPolicy(APP_CSP_DIRECTIVES));
+    expect(DEFAULT_PC_APP_PERMISSIONS_POLICY).toBe(APP_PERMISSIONS_POLICY);
   });
 
   it('downloads pending bundle in background without mutating active, rejects bad sha256/cross-origin url, and isolates per origin', async () => {
@@ -959,6 +966,170 @@ describe('PC App pre-downloaded web bundle manager & protocol serving', () => {
     expect(sessionFetch).toHaveBeenCalledTimes(2);
     const [forwarded2] = sessionFetch.mock.calls[1]!;
     expect(forwarded2.headers.get('origin')).toBe(crossOrigin);
+
+    await shell.dispose();
+  });
+
+  it('allows self camera/microphone in Permissions-Policy for local bundle HTML and active trusted mainFrame headers only', async () => {
+    // 1. Pure directive upgrader matrix
+    expect(allowSelfMediaInPermissionsPolicy('camera=(), microphone=(), geolocation=()')).toBe(
+      'camera=(self), microphone=(self), geolocation=()',
+    );
+    expect(allowSelfMediaInPermissionsPolicy('Camera = (), MICROPHONE = ( ), geolocation=()')).toBe(
+      'camera=(self), microphone=(self), geolocation=()',
+    );
+    expect(
+      allowSelfMediaInPermissionsPolicy('microphone=(self "https://example.com"), camera=(self), geolocation=()'),
+    ).toBe('microphone=(self "https://example.com"), camera=(self), geolocation=()');
+    expect(allowSelfMediaInPermissionsPolicy('microphone=*, camera=*, geolocation=()')).toBe(
+      'microphone=*, camera=*, geolocation=()',
+    );
+    expect(allowSelfMediaInPermissionsPolicy('x-microphone=(), my-camera=(), geolocation=()')).toBe(
+      'x-microphone=(), my-camera=(), geolocation=()',
+    );
+    expect(allowSelfMediaInPermissionsPolicy('camera=(),microphone=(),fullscreen=(self "https://a.example")')).toBe(
+      'camera=(self), microphone=(self), fullscreen=(self "https://a.example")',
+    );
+    expect(allowSelfMediaInPermissionsPolicy('')).toBe('');
+    expect(allowSelfMediaInPermissionsPolicy('   ')).toBe('   ');
+
+    // 2. Local cached Web Bundle HTML serves DEFAULT_PC_APP_PERMISSIONS_POLICY
+    const origin = 'https://media.im.codes';
+    const untrustedOrigin = 'https://evil.example';
+    const zipBuf = buildZipBuffer([{ name: 'index.html', data: '<html><body>ok</body></html>' }]);
+    const manifest = {
+      version: 1,
+      versionSource: 'ci',
+      edition: 'public',
+      sha256: sha256Hex(zipBuf),
+      url: '/api/updates/bundle.zip',
+    };
+    const protocolHandlers = new Map<string, (req: Request) => Response | Promise<Response>>();
+    type HeadersHandler = (
+      details: { url: string; resourceType?: string; responseHeaders?: Record<string, string | string[]> },
+      cb: (result: { responseHeaders?: Record<string, string | string[]> }) => void,
+    ) => void;
+    let headersHandler: HeadersHandler | null = null;
+    const win: ShellWindowLike = {
+      isDestroyed: () => false,
+      on: vi.fn(),
+      loadURL: vi.fn(async () => {}),
+      webContents: Object.assign(new EventEmitter(), {
+        getURL: () => `${origin}/`,
+        setWindowOpenHandler: vi.fn(),
+        reload: vi.fn(),
+        reloadIgnoringCache: vi.fn(),
+        toggleDevTools: vi.fn(),
+        session: Object.assign(new EventEmitter(), {
+          setPermissionRequestHandler: vi.fn(),
+          setPermissionCheckHandler: vi.fn(),
+          protocol: {
+            handle: (scheme: string, handler: (req: Request) => Response | Promise<Response>) => {
+              protocolHandlers.set(scheme, handler);
+            },
+          },
+          webRequest: {
+            onHeadersReceived: (handler: HeadersHandler) => {
+              headersHandler = handler;
+            },
+          },
+          fetch: vi.fn(async () => new Response('bypass', { status: 200 })),
+        }),
+      }),
+    };
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      createMainWindow: () => win,
+      createPromptWindow: () => { throw new Error('unused'); },
+      createIpcMain: () => ({ handle: vi.fn(), removeHandler: vi.fn() }) as unknown as PcAppIpcMainLike,
+      setApplicationMenu: vi.fn(),
+      openExternal: vi.fn(),
+      showSaveDialogSync: vi.fn(() => undefined),
+      showMessageBox: vi.fn(async () => ({ response: 0 })),
+      promptAddServer: vi.fn(async () => null),
+      registerShortcuts: false,
+      allowInsecureHttp: false,
+      webBundleDeps: {
+        cooldownMs: 0,
+        fetchImpl: vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/api/updates/manifest.json')) {
+            return new Response(JSON.stringify(manifest), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (url.endsWith('/api/updates/bundle.zip')) {
+            return new Response(new Uint8Array(zipBuf), { status: 200 });
+          }
+          return new Response(null, { status: 200, headers: { 'content-security-policy': DEFAULT_PC_APP_CSP } });
+        }) as unknown as typeof fetch,
+      },
+    });
+
+    await shell.addAndSelectServer(origin, 'Media');
+    await shell.webBundle.checkAndStageOrigin(origin, { force: true });
+    expect(shell.webBundle.promotePendingForOrigin(origin)).toBe(true);
+
+    const localRes = await protocolHandlers.get('https')!(new Request(`${origin}/`, { method: 'GET' }));
+    expect(localRes.status).toBe(200);
+    expect(localRes.headers.get('Permissions-Policy')).toBe(DEFAULT_PC_APP_PERMISSIONS_POLICY);
+
+    // 3. onHeadersReceived upgrades old server response headers ONLY for active trusted mainFrame
+    expect(headersHandler).not.toBeNull();
+    let captured: { responseHeaders?: Record<string, string | string[]> } = {};
+    headersHandler!(
+      {
+        url: `${origin}/`,
+        resourceType: 'mainFrame',
+        responseHeaders: {
+          'Permissions-Policy': ['camera=(), microphone=(), geolocation=()'],
+          'content-security-policy': "default-src 'self'",
+        },
+      },
+      (res) => { captured = res; },
+    );
+    expect(captured.responseHeaders?.['Permissions-Policy']).toEqual([
+      'camera=(self), microphone=(self), geolocation=()',
+    ]);
+    expect(captured.responseHeaders?.['content-security-policy']).toContain('frame-src');
+
+    // Lowercase string header variant
+    captured = {};
+    headersHandler!(
+      {
+        url: `${origin}/settings`,
+        resourceType: 'mainFrame',
+        responseHeaders: { 'permissions-policy': 'camera=(), microphone=(), geolocation=()' },
+      },
+      (res) => { captured = res; },
+    );
+    expect(captured.responseHeaders?.['permissions-policy']).toBe(
+      'camera=(self), microphone=(self), geolocation=()',
+    );
+
+    // subFrame must NOT be rewritten
+    captured = {};
+    headersHandler!(
+      {
+        url: `${origin}/embed`,
+        resourceType: 'subFrame',
+        responseHeaders: { 'Permissions-Policy': ['camera=(), microphone=(), geolocation=()'] },
+      },
+      (res) => { captured = res; },
+    );
+    expect(captured.responseHeaders).toBeUndefined();
+
+    // Untrusted origin must NOT be rewritten
+    captured = {};
+    headersHandler!(
+      {
+        url: `${untrustedOrigin}/`,
+        resourceType: 'mainFrame',
+        responseHeaders: { 'Permissions-Policy': ['camera=(), microphone=(), geolocation=()'] },
+      },
+      (res) => { captured = res; },
+    );
+    expect(captured.responseHeaders).toBeUndefined();
 
     await shell.dispose();
   });

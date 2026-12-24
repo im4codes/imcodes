@@ -109,10 +109,32 @@ import {
 } from './status-ticker-core.js';
 import {
   DEFAULT_PC_APP_CSP,
+  DEFAULT_PC_APP_PERMISSIONS_POLICY,
   createPcAppWebBundleController,
   type PcAppWebBundleController,
   type PcAppWebBundleControllerDeps,
 } from './web-bundle.js';
+
+const EMPTY_ALLOWLIST_MEDIA_DIRECTIVE_RE = /^(camera|microphone)\s*=\s*\(\s*\)$/i;
+
+/**
+ * Upgrade empty `camera=()` / `microphone=()` Permissions-Policy directives to `(self)`
+ * so PC App works against older self-hosted servers that still send `microphone=()`.
+ * Preserves `geolocation=()`, all other directives, and any non-empty allowlist verbatim.
+ */
+export function allowSelfMediaInPermissionsPolicy(rawHeader: string): string {
+  if (typeof rawHeader !== 'string' || !rawHeader.trim()) return rawHeader;
+  return rawHeader
+    .split(',')
+    .map((segment) => {
+      const trimmed = segment.trim();
+      const match = EMPTY_ALLOWLIST_MEDIA_DIRECTIVE_RE.exec(trimmed);
+      if (!match) return trimmed;
+      return `${match[1]!.toLowerCase()}=(self)`;
+    })
+    .filter(Boolean)
+    .join(', ');
+}
 
 export const DOCS_HELP_URL = 'https://docs.im.codes';
 
@@ -1471,7 +1493,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
             headers['X-Frame-Options'] = 'DENY';
             headers['X-Content-Type-Options'] = 'nosniff';
             headers['Referrer-Policy'] = 'no-referrer';
-            headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()';
+            headers['Permissions-Policy'] = DEFAULT_PC_APP_PERMISSIONS_POLICY;
             headers['Content-Security-Policy'] = appendLoopbackFrameSrcToCsp(
               asset.cspHeader ?? DEFAULT_PC_APP_CSP,
             );
@@ -1510,13 +1532,23 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         const nextHeaders: Record<string, string | string[]> = { ...headers };
         let changed = false;
         for (const [key, val] of Object.entries(nextHeaders)) {
-          if (key.toLowerCase() !== 'content-security-policy') continue;
-          if (typeof val === 'string') {
-            nextHeaders[key] = appendLoopbackFrameSrcToCsp(val);
-            changed = true;
-          } else if (Array.isArray(val) && val.length > 0) {
-            nextHeaders[key] = val.map((entry) => appendLoopbackFrameSrcToCsp(entry));
-            changed = true;
+          const lowerKey = key.toLowerCase();
+          if (lowerKey === 'content-security-policy') {
+            if (typeof val === 'string') {
+              nextHeaders[key] = appendLoopbackFrameSrcToCsp(val);
+              changed = true;
+            } else if (Array.isArray(val) && val.length > 0) {
+              nextHeaders[key] = val.map((entry) => appendLoopbackFrameSrcToCsp(entry));
+              changed = true;
+            }
+          } else if (lowerKey === 'permissions-policy') {
+            if (typeof val === 'string') {
+              nextHeaders[key] = allowSelfMediaInPermissionsPolicy(val);
+              changed = true;
+            } else if (Array.isArray(val) && val.length > 0) {
+              nextHeaders[key] = val.map((entry) => allowSelfMediaInPermissionsPolicy(entry));
+              changed = true;
+            }
           }
         }
         callback(changed ? { responseHeaders: nextHeaders } : {});

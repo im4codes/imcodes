@@ -700,4 +700,84 @@ describe('PC App inline voice dictation and quick permission grant', () => {
       resetVoiceHotwordsScopeForTesting();
     }
   });
+
+  it('classifies NotAllowedError: Permission denied as a voice permission error without false positives and shows inline permission banner', async () => {
+    for (const positive of [
+      'permission_denied',
+      'not-allowed',
+      'NotAllowedError: Permission denied',
+      'NotAllowedError',
+      'PermissionDeniedError',
+      'Permission denied',
+      'permission  denied',
+    ]) {
+      expect(VoiceInput.isVoicePermissionErrorText(positive), positive).toBe(true);
+    }
+    for (const negative of [
+      '',
+      null,
+      undefined,
+      'network',
+      'timeout',
+      'device_not_found',
+      'NotFoundError',
+      'NotReadableError',
+      'provider_busy',
+      'mic_unavailable',
+      'auth_scope_changed',
+    ]) {
+      expect(VoiceInput.isVoicePermissionErrorText(negative), String(negative)).toBe(false);
+    }
+
+    const openPrivacySettings = vi.fn(async () => true);
+    const fake = createFakePcAppBridge({
+      getPermissions: vi.fn(async () => ({
+        mic: 'granted' as const,
+        speech: 'granted' as const,
+        platform: 'darwin',
+        nativeSpeechAvailable: true,
+      })),
+      requestPermissions: vi.fn(async () => ({
+        mic: 'granted' as const,
+        speech: 'granted' as const,
+        platform: 'darwin',
+        nativeSpeechAvailable: true,
+      })),
+      openPrivacySettings,
+    });
+    (globalThis as any).__IMCODES_PC_APP__ = fake.bridge;
+
+    const { container } = render(
+      <SessionControls
+        ws={makeWs()}
+        activeSession={{
+          name: 'deck_app_brain',
+          project: 'app',
+          role: 'brain',
+          state: 'idle',
+          projectDir: '/work/app',
+          agentType: 'claude-code',
+        } as never}
+        quickData={quickData}
+        serverId="srv1"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+
+    const micBtn = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    fireEvent.click(micBtn);
+    await waitFor(() => {
+      expect(fake.bridge.voice!.startListening).toHaveBeenCalledTimes(1);
+    });
+
+    // Simulate Blink/Permissions-Policy returning "NotAllowedError: Permission denied".
+    fake.emit({ type: 'error', message: 'NotAllowedError: Permission denied' });
+
+    const banner = await screen.findByTestId('inline-voice-permission-banner');
+    expect(banner.textContent).toContain('voice.mic_permission_failed');
+    expect(container.textContent).not.toContain('NotAllowedError: Permission denied');
+    await VoiceInput.stopListening({ abort: true });
+  });
 });

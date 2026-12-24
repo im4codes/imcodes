@@ -35,6 +35,13 @@ const CSP_HEAD_TIMEOUT_MS = 5_000;
 export const DEFAULT_PC_APP_CSP =
   "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss: ws: https://api.github.com https://dl.im.codes blob:; worker-src 'self' blob:; img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self'; frame-ancestors 'none'";
 
+/**
+ * Fallback Permissions-Policy for locally served Web Bundle HTML.
+ * Matches shared/app-content-security-policy.ts APP_PERMISSIONS_POLICY without breaking pc-app's rootDir.
+ */
+export const DEFAULT_PC_APP_PERMISSIONS_POLICY =
+  'camera=(self), microphone=(self), geolocation=()';
+
 export type PcAppWebBundleState =
   | 'idle'
   | 'checking'

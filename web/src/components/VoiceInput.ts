@@ -5625,7 +5625,7 @@ export async function startListening(
               _activeRemoteSession?.generation === generation
               || (generation === _generation && isOwnerCurrent(owner))
             ) {
-              const isPermissionOrAuthErr = /permission_denied|not-allowed|auth_scope_changed/i.test(code);
+              const isPermissionOrAuthErr = isVoicePermissionErrorText(code) || /auth_scope_changed/i.test(code);
               const isHardwareCaptureFatal = /^native_raw_pcm_capture_failed:/i.test(code);
               const canMidHoldHandoff = captureStarted
                 && !owner.normalStopRequested
@@ -5653,7 +5653,8 @@ export async function startListening(
             if (
               !isVoiceHotwordsScopeValid(sessionCtx.scope)
               || isHardwareCaptureFatal
-              || /permission_denied|not-allowed|notallowederror|permissiondeniederror|auth_scope_changed/i.test(reason)
+              || isVoicePermissionErrorText(reason)
+              || /auth_scope_changed/i.test(reason)
             ) {
               return false;
             }
@@ -6704,6 +6705,19 @@ export function onModelLoading(cb: ((loading: boolean, variant?: string) => void
 /** Register a callback for recognition / permission / startup errors. */
 export function onRecognitionError(cb: ((error: string) => void) | null): void {
   _onError = cb;
+}
+
+const VOICE_PERMISSION_ERROR_RE = /permission_denied|not-allowed|notallowederror|permissiondeniederror|permission\s+denied/i;
+
+/**
+ * True when an error code or message from browser/Electron/native voice capture
+ * represents a microphone or speech permission denial (e.g. `NotAllowedError: Permission denied`).
+ */
+export function isVoicePermissionErrorText(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return VOICE_PERMISSION_ERROR_RE.test(trimmed);
 }
 
 export function getLastError(): string | null {

@@ -11181,7 +11181,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           restoreCaret: typeof document !== 'undefined' && document.activeElement === divRef.current,
         });
         const trimmedErr = err?.trim() ?? '';
-        if (trimmedErr && /permission_denied|not-allowed/i.test(trimmedErr)) {
+        if (trimmedErr && VoiceInput.isVoicePermissionErrorText(trimmedErr)) {
           setInlineVoicePermissionTarget(VoiceInput.getPcAppPermissionDeniedTarget?.() ?? 'mic');
         } else if (trimmedErr) {
           showSendWarning(formatInlineVoiceError(trimmedErr, t));
