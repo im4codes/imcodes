@@ -4738,7 +4738,7 @@ describe('ChatView', () => {
     expect(container.querySelector('[data-event-id="tail-ask-tool"]')).not.toBeNull();
   });
 
-  it('keeps prefix slot accesses at zero across 500 vs 8000 rows on verified tail streaming updates while re-deriving on unverified or structural changes', () => {
+  it('keeps prefix slot accesses at zero across 500 vs 8000 rows on verified tail streaming updates while re-deriving on unverified or structural changes', async () => {
     // Initial render reads only the bounded view window ((60 + 24) * 4 = 336 tail events);
     // guard all prefix slots before the last 350 elements identically at both 500 and 8,000 rows.
     const wrapPrefixProbe = <T,>(arr: T[], tailGuard = 350): { proxy: T[]; getPrefixReads: () => number } => {
@@ -4809,6 +4809,109 @@ describe('ChatView', () => {
       expect(totalStreamingPrefixReads).toBe(0);
       expect(view.container.textContent).toContain('stream start +c1 +c2 +c3');
       view.unmount();
+    }
+
+    // With serverId + messagePinsEnabled + a loaded session deliverable attached to the
+    // tail assistant reply, capsules must render AND tail streaming must keep prefix reads at 0.
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/deliverables')) {
+        const rec = {
+          id: 'del_stream_1',
+          serverId: 'srv_stream',
+          serverName: 'Stream Box',
+          sessionName: 'deck_prefix_probe',
+          projectName: 'probe',
+          projectDir: '/work',
+          sourceEventId: null,
+          sourceEventTs: 1_700_000_000_000 + 8_000 * 100,
+          title: 'Live Deliverable',
+          summary: 'Attached to tail reply',
+          tags: ['live'],
+          dedupKey: null,
+          source: 'mcp',
+          pinned: false,
+          pinnedAt: null,
+          createdAt: 1_700_000_000_000 + 8_000 * 100,
+          updatedAt: 1_700_000_000_000 + 8_000 * 100,
+          items: [{
+            id: 'item_stream_1',
+            deliverableId: 'del_stream_1',
+            sortOrder: 0,
+            kind: 'local_file',
+            name: 'output.mp4',
+            note: '',
+            serverId: 'srv_stream',
+            serverName: 'Stream Box',
+            targetPath: '/work/output.mp4',
+            cloudDocId: null,
+            targetUrl: null,
+            mediaCategory: 'video',
+            mimeType: 'video/mp4',
+            sizeBytes: 4096,
+            createdAt: 1_700_000_000_000,
+          }],
+        };
+        return new Response(JSON.stringify({
+          items: [rec],
+          total: 1,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          counts: { total: 1, pinned: 0, currentSession: 1 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('message-pins')) {
+        return new Response(JSON.stringify({ ok: true, pins: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ value: null }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+    try {
+      for (const size of [500, 8_000]) {
+        let current = makeHistory(size);
+        const initialProbe = wrapPrefixProbe(current);
+        const view = render(
+          <ChatView
+            events={initialProbe.proxy as any}
+            loading={false}
+            sessionId="deck_prefix_probe"
+            serverId="srv_stream"
+            messagePinsEnabled
+          />,
+        );
+        await waitFor(() => {
+          expect(view.container.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
+        });
+
+        let totalStreamingPrefixReads = 0;
+        for (let chunk = 1; chunk <= 3; chunk += 1) {
+          const lastIdx = current.length - 1;
+          const last = current[lastIdx]!;
+          const nextArr = [...current];
+          nextArr[lastIdx] = {
+            ...last,
+            payload: { ...last.payload, text: `${String(last.payload.text)} +d${chunk}`, streaming: true },
+          };
+          current = markTimelineTailUpdate(current, nextArr, lastIdx);
+          const stepProbe = wrapPrefixProbe(current);
+          view.rerender(
+            <ChatView
+              events={stepProbe.proxy as any}
+              loading={false}
+              sessionId="deck_prefix_probe"
+              serverId="srv_stream"
+              messagePinsEnabled
+            />,
+          );
+          totalStreamingPrefixReads += stepProbe.getPrefixReads();
+        }
+        expect(totalStreamingPrefixReads).toBe(0);
+        expect(view.container.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
+        view.unmount();
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
     }
 
     // Unverified array with identical length and tail eventId (mutated prefix SDK + assignment status)

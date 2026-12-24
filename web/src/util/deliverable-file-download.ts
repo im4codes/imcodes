@@ -51,9 +51,47 @@ export async function inspectLocalPathMetadata(
   if (!trimmed) {
     return { exists: false, isDir: false, resolvedPath: trimmed };
   }
-  // Filesystem roots are always directories.
-  if (trimmed === '/' || trimmed === '\\' || /^[a-zA-Z]:[\\/]?$/u.test(trimmed) || /^\\\\[^\\]+\\[^\\]+[\\/]?$/u.test(trimmed)) {
-    return { exists: true, isDir: true, resolvedPath: trimmed };
+  const isRootPath = trimmed === '/'
+    || trimmed === '\\'
+    || /^[a-zA-Z]:[\\/]?$/u.test(trimmed)
+    || /^\\\\[^\\]+\\[^\\]+[\\/]?$/u.test(trimmed);
+
+  // Verify root paths (including drive letters and UNC shares) against the
+  // daemon instead of assuming they exist from syntax alone.
+  if (isRootPath) {
+    return new Promise<LocalPathMetadataResult>((resolve, reject) => {
+      let unsub: (() => void) | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        unsub?.();
+      };
+      try {
+        const requestId = ws.fsListDir(trimmed, false, false, {
+          ...(sessionName ? { sessionName } : {}),
+        });
+        timer = setTimeout(() => {
+          cleanup();
+          reject(new Error('fs_list_timeout'));
+        }, timeoutMs);
+        unsub = ws.onMessage((msg) => {
+          if (msg.type !== 'fs.ls_response' || msg.requestId !== requestId) return;
+          cleanup();
+          if (msg.status === 'error') {
+            resolve({ exists: false, isDir: false, resolvedPath: trimmed });
+            return;
+          }
+          resolve({
+            exists: true,
+            isDir: true,
+            resolvedPath: typeof msg.resolvedPath === 'string' && msg.resolvedPath ? msg.resolvedPath : trimmed,
+          });
+        });
+      } catch (err) {
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
   const parentDir = resolveLocalParentDir(trimmed, '');

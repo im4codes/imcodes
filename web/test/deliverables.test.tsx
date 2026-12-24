@@ -14,6 +14,7 @@ import {
 import { resolveLocalParentDir } from '@shared/chat-local-path.js';
 import {
   __resetDeliverableNavigationForTests,
+  broadcastDeliverablesChanged,
   clearPendingDeliverableOpenRemote,
   clearPendingDeliverableSourceJump,
   emitDeliverableActionNotice,
@@ -34,7 +35,24 @@ import { ChatDeliverableBookmarkContext } from '../src/chat-path-actions.js';
 import { ChatMarkdown } from '../src/components/ChatMarkdown.js';
 import { localDeliverablePathLookupKey, useDeliverables } from '../src/hooks/useDeliverables.js';
 import { inspectLocalPathMetadata } from '../src/util/deliverable-file-download.js';
-import type { WsClient } from '../src/ws-client.js';
+import { ChatView } from '../src/components/ChatView.js';
+import type { TimelineEvent, WsClient } from '../src/ws-client.js';
+
+const showToolCallsPref = vi.hoisted(() => ({ value: true }));
+vi.mock('../src/hooks/usePref.js', () => ({
+  parseBooleanish: (raw: unknown) => (raw === true || raw === 'true' ? true : raw === false || raw === 'false' ? false : null),
+  usePref: () => ({
+    value: showToolCallsPref.value,
+    rawValue: showToolCallsPref.value,
+    loaded: true,
+    loading: false,
+    stale: false,
+    error: null,
+    save: async () => undefined,
+    set: () => undefined,
+    reload: async () => true,
+  }),
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -297,6 +315,49 @@ describe('inspectLocalPathMetadata', () => {
     const missing = await inspectLocalPathMetadata(fakeWs, '/project/does-not-exist.txt', 'deck_demo_brain');
     expect(missing).toEqual({ exists: false, isDir: false, resolvedPath: '/project/does-not-exist.txt' });
   });
+
+  it('verifies Windows drive letters and UNC share roots against fsListDir instead of trusting syntax', async () => {
+    const listeners: Array<(msg: Record<string, unknown>) => void> = [];
+    const fakeWs = {
+      fsListDir: vi.fn((path: string) => {
+        const requestId = `root_${Math.random()}`;
+        queueMicrotask(() => {
+          for (const listener of listeners) {
+            if (path === 'C:\\') {
+              listener({ type: 'fs.ls_response', requestId, path, resolvedPath: 'C:\\', status: 'ok', entries: [] });
+            } else {
+              listener({ type: 'fs.ls_response', requestId, path, status: 'error', error: 'ENOENT' });
+            }
+          }
+        });
+        return requestId;
+      }),
+      onMessage: vi.fn((cb: (msg: Record<string, unknown>) => void) => {
+        listeners.push(cb);
+        return () => {
+          const idx = listeners.indexOf(cb);
+          if (idx >= 0) listeners.splice(idx, 1);
+        };
+      }),
+    } as unknown as WsClient;
+
+    expect(await inspectLocalPathMetadata(fakeWs, 'C:\\', 'deck_demo_brain')).toEqual({
+      exists: true,
+      isDir: true,
+      resolvedPath: 'C:\\',
+    });
+    expect(await inspectLocalPathMetadata(fakeWs, 'Z:\\', 'deck_demo_brain')).toEqual({
+      exists: false,
+      isDir: false,
+      resolvedPath: 'Z:\\',
+    });
+    expect(await inspectLocalPathMetadata(fakeWs, '\\\\missing\\share', 'deck_demo_brain')).toEqual({
+      exists: false,
+      isDir: false,
+      resolvedPath: '\\\\missing\\share',
+    });
+    expect(fakeWs.fsListDir).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe('DeliverablesBar', () => {
@@ -384,11 +445,126 @@ describe('DeliverablesBar', () => {
     expect(props.onClearFocus).toHaveBeenCalledTimes(1);
   });
 
+  it('never falls back from a deleted sub-item serverId to parent serverId, while keeping online child items usable when parent server is deleted', () => {
+    const onOpenItem = vi.fn();
+    const parentOnlineChildDeleted = makeDeliverable({
+      id: 'del_mix_1',
+      title: 'Mixed Bundle',
+      serverId: 'srv_1',
+      serverName: 'Box 1',
+      items: [
+        makeItem({ id: 'ci_deleted', name: 'ghost-b.pdf', serverId: null, serverName: 'Deleted Box', targetPath: '/work/shared.pdf' }),
+        makeItem({ id: 'ci_ok', name: 'live-a.pdf', serverId: 'srv_1', serverName: 'Box 1', targetPath: '/work/live-a.pdf' }),
+      ],
+    });
+    const parentDeletedChildOnline = makeDeliverable({
+      id: 'del_mix_2',
+      title: 'Orphan Parent Pack',
+      serverId: null,
+      serverName: null,
+      items: [
+        makeItem({ id: 'ci_live_2', name: 'still-here.pdf', serverId: 'srv_2', serverName: 'Box 2', targetPath: '/work/still-here.pdf' }),
+      ],
+    });
+
+    const view = render(h(DeliverablesBar, {
+      ...baseProps(),
+      expanded: true,
+      items: [parentOnlineChildDeleted, parentDeletedChildOnline],
+      servers: [
+        { id: 'srv_1', name: 'Box 1', online: true },
+        { id: 'srv_2', name: 'Box 2', online: true },
+      ],
+      onOpenItem,
+    }));
+
+    // Deleted child chip on online parent MUST be disabled and never open on srv_1.
+    const ghostChip = view.getByText('ghost-b.pdf').closest('button')!;
+    expect(ghostChip.disabled).toBe(true);
+    fireEvent.click(ghostChip);
+    expect(onOpenItem).not.toHaveBeenCalled();
+
+    // Online child on deleted parent MUST stay enabled and open normally.
+    const orphanTitleBtn = view.getByText('Orphan Parent Pack').closest('button')!;
+    expect(orphanTitleBtn.disabled).toBe(false);
+    fireEvent.click(orphanTitleBtn);
+    expect(onOpenItem).toHaveBeenCalledWith(parentDeletedChildOnline.items[0], parentDeletedChildOnline, 'preview');
+    cleanup();
+
+    // Single-item capsule with deleted child server hides Preview button.
+    const capsuleSingleDeleted = makeDeliverable({
+      id: 'del_cap_del',
+      serverId: 'srv_1',
+      items: [makeItem({ id: 'cd_1', serverId: null, targetPath: '/work/shared.pdf' })],
+    });
+    const capView = render(h(DeliverableInlineCapsules, {
+      deliverables: [capsuleSingleDeleted],
+      onOpenItem,
+      onTogglePin: vi.fn(),
+      onOpenInPanel: vi.fn(),
+    }));
+    expect(capView.queryByText('deliverables.preview')).toBeNull();
+  });
+
+  it('updates off-page focused card immediately after edit and consecutive pin/unpin toggles', async () => {
+    const initial = makeDeliverable({ id: 'del_focus', title: 'Old Title', pinned: false });
+    const renamed = makeDeliverable({ id: 'del_focus', title: 'New Title', pinned: false });
+    const pinned = makeDeliverable({ id: 'del_focus', title: 'New Title', pinned: true });
+    const unpinned = makeDeliverable({ id: 'del_focus', title: 'New Title', pinned: false });
+
+    apiMocks.getDeliverable.mockResolvedValue(initial);
+    const onUpdate = vi.fn().mockResolvedValue(renamed);
+    const onTogglePin = vi.fn()
+      .mockImplementationOnce(async () => {
+        broadcastDeliverablesChanged({ action: 'update', deliverable: pinned, id: pinned.id });
+        return pinned;
+      })
+      .mockImplementationOnce(async () => {
+        broadcastDeliverablesChanged({ action: 'update', deliverable: unpinned, id: unpinned.id });
+        return unpinned;
+      });
+
+    const view = render(h(DeliverablesBar, {
+      ...baseProps(),
+      expanded: true,
+      focusDeliverableId: 'del_focus',
+      items: [],
+      query: 'unrelated-filter',
+      onUpdate,
+      onTogglePin,
+    }));
+
+    await waitFor(() => expect(view.getByTestId('deliverables-focused-card').textContent).toContain('Old Title'));
+
+    // Edit title on off-page focused card.
+    fireEvent.click(view.getByText(/deliverables\.edit/));
+    fireEvent.input(view.getByLabelText('deliverables.editTitlePlaceholder'), { target: { value: 'New Title' } });
+    fireEvent.click(view.getByText('common.save'));
+    await waitFor(() => expect(view.getByTestId('deliverables-focused-card').textContent).toContain('New Title'));
+
+    // Pin -> Unpin sequentially must send the updated record state each time.
+    const getFocusedBtn = (pattern: RegExp) => {
+      const card = view.getByTestId('deliverables-focused-card');
+      const btn = Array.from(card.querySelectorAll('button')).find((b) => pattern.test(b.textContent ?? ''));
+      expect(btn).toBeTruthy();
+      return btn!;
+    };
+    fireEvent.click(getFocusedBtn(/☆\s*deliverables\.pin/));
+    await waitFor(() => expect(view.getByTestId('deliverables-focused-card').textContent).toContain('deliverables.unpin'));
+    expect(onTogglePin).toHaveBeenNthCalledWith(1, renamed);
+
+    fireEvent.click(getFocusedBtn(/★\s*deliverables\.unpin/));
+    await waitFor(() => expect(view.getByTestId('deliverables-focused-card').textContent).toContain('☆ deliverables.pin'));
+    expect(onTogglePin).toHaveBeenNthCalledWith(2, pinned);
+  });
+
   it('renders bundles, offline badge, unsafe URL guard, inline edit, delete-record confirm, jump, and pagination', async () => {
     const bundleItems = Array.from({ length: 5 }, (_, i) => makeItem({
       id: `bi_${i}`,
       name: `asset-${i}.mp4`,
       note: `note-${i}`,
+      serverId: 'srv_2',
+      serverName: 'Box 2',
       targetPath: `/work/asset-${i}.mp4`,
       mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.VIDEO,
     }));
@@ -567,7 +743,16 @@ describe('useDeliverables hook', () => {
       if (params.scope === DELIVERABLE_SCOPES.SESSION) {
         const p = params.page ?? 1;
         const count = p <= 4 ? 50 : 20;
-        const items = Array.from({ length: count }, (_, i) => makeDeliverable({ id: `s_p${p}_${i}`, title: `S${p}-${i}` }));
+        const items = Array.from({ length: count }, (_, i) => makeDeliverable({
+          id: `s_p${p}_${i}`,
+          title: `S${p}-${i}`,
+          serverId: 'srv_1',
+          items: [makeItem({
+            id: `si_${p}_${i}`,
+            serverId: p === 1 && i === 0 ? null : 'srv_1',
+            targetPath: p === 1 && i === 0 ? '/work/deleted-child.pdf' : `/work/s_${p}_${i}.pdf`,
+          })],
+        }));
         return {
           items,
           total: 220,
@@ -607,6 +792,9 @@ describe('useDeliverables hook', () => {
 
     const view = render(h(Harness, {}));
     await waitFor(() => expect(view.getByTestId('state').textContent).toBe('220:1:2'));
+    // Deleted child sub-item on online parent must NOT pollute savedLocalPaths for parent server.
+    expect(hookApi.savedLocalPaths.has(localDeliverablePathLookupKey('srv_1', '/work/deleted-child.pdf'))).toBe(false);
+    expect(hookApi.savedLocalPaths.has(localDeliverablePathLookupKey('srv_1', '/work/s_5_0.pdf'))).toBe(true);
 
     // Move to page 2 and delete last item -> page clamps back to 1.
     hookApi.setPage(2);
@@ -659,5 +847,166 @@ describe('useDeliverables hook', () => {
     await Promise.resolve();
     expect(hookApi.items).toHaveLength(0);
     expect(hookApi.sessionDeliverables).toHaveLength(0);
+  });
+});
+
+describe('ChatView deliverable entry-point integration', () => {
+  it('resolves a cross-session hidden tool.call jump to the owning assistant reply in destination ChatView', async () => {
+    showToolCallsPref.value = false;
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 0, pinned: 0, currentSession: 0 },
+    });
+
+    const events: TimelineEvent[] = [
+      { eventId: 'evt_u0', type: 'user.message', ts: 1_000, epoch: 1, seq: 1, sessionId: 'deck_target', source: 'daemon', confidence: 'high', payload: { text: 'First question' } },
+      { eventId: 'evt_a0', type: 'assistant.text', ts: 5_000, epoch: 1, seq: 2, sessionId: 'deck_target', source: 'daemon', confidence: 'high', payload: { text: 'First answer', streaming: false } },
+      { eventId: 'evt_u1', type: 'user.message', ts: 9_000, epoch: 1, seq: 3, sessionId: 'deck_target', source: 'daemon', confidence: 'high', payload: { text: 'Record deliverable' } },
+      { eventId: 'evt_hidden_tool', type: 'tool.call', ts: 10_000, epoch: 1, seq: 4, sessionId: 'deck_target', source: 'daemon', confidence: 'high', payload: { tool: 'record_deliverable', input: {} } },
+      { eventId: 'evt_a1', type: 'assistant.text', ts: 14_000, epoch: 1, seq: 5, sessionId: 'deck_target', source: 'daemon', confidence: 'high', payload: { text: 'Saved bundle here', streaming: false } },
+    ];
+
+    requestDeliverableSourceJump({
+      serverId: 'srv_1',
+      sessionName: 'deck_target',
+      eventId: 'evt_hidden_tool',
+      eventTs: 10_000,
+      deliverableId: 'del_hidden_jump',
+      source: DELIVERABLE_SOURCES.MCP,
+      recordCreatedAt: 10_000,
+    });
+
+    const view = render(h(ChatView, {
+      events,
+      loading: false,
+      sessionId: 'deck_target',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    await waitFor(() => {
+      const target = view.container.querySelector('[data-event-id="evt_a1"]');
+      expect(target?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
+
+  it('bookmarks a no-extension file via fsListDir real metadata and mounts its inline capsule', async () => {
+    showToolCallsPref.value = true;
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 0, pinned: 0, currentSession: 0 },
+    });
+    apiMocks.recordDeliverable.mockImplementation(async (input: Record<string, unknown>) => {
+      const rawItems = (input.items as Array<Record<string, unknown>>)[0]!;
+      return {
+        created: true,
+        deliverable: makeDeliverable({
+          id: 'del_makefile',
+          title: String(input.title),
+          source: DELIVERABLE_SOURCES.MANUAL,
+          serverId: 'srv_1',
+          sessionName: 'deck_bm',
+          sourceEventId: String(input.sourceEventId),
+          sourceEventTs: Number(input.sourceEventTs),
+          items: [makeItem({
+            id: 'item_mk',
+            deliverableId: 'del_makefile',
+            kind: rawItems.kind as DeliverableItem['kind'],
+            name: String(rawItems.name),
+            targetPath: String(rawItems.targetPath),
+            sizeBytes: rawItems.sizeBytes as number | undefined,
+            serverId: 'srv_1',
+          })],
+        }),
+      };
+    });
+
+    const listeners: Array<(msg: Record<string, unknown>) => void> = [];
+    const fakeWs = {
+      connected: true,
+      fsListDir: vi.fn((path: string) => {
+        const requestId = `bm_${Math.random()}`;
+        queueMicrotask(() => {
+          for (const listener of listeners) {
+            listener({
+              type: 'fs.ls_response',
+              requestId,
+              path,
+              resolvedPath: '/project',
+              status: 'ok',
+              entries: [{ name: 'Makefile', isDir: false, size: 777, path: '/project/Makefile' }],
+            });
+          }
+        });
+        return requestId;
+      }),
+      onMessage: vi.fn((cb: (msg: Record<string, unknown>) => void) => {
+        listeners.push(cb);
+        return () => {
+          const idx = listeners.indexOf(cb);
+          if (idx >= 0) listeners.splice(idx, 1);
+        };
+      }),
+      startProviderAuth: vi.fn(),
+    } as unknown as WsClient;
+
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'evt_mk_msg',
+        type: 'assistant.text',
+        ts: 20_000,
+        epoch: 1,
+        seq: 1,
+        sessionId: 'deck_bm',
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: 'Updated [Makefile](file:///project/Makefile)', streaming: false },
+      },
+    ];
+
+    const view = render(h(ChatView, {
+      events,
+      loading: false,
+      sessionId: 'deck_bm',
+      serverId: 'srv_1',
+      workdir: '/project',
+      ws: fakeWs,
+      messagePinsEnabled: true,
+      onPreviewFile: vi.fn(),
+    }));
+
+    const saveBtn = await waitFor(() => {
+      const btn = view.container.querySelector('[data-testid="chat-save-deliverable-btn"]');
+      expect(btn).not.toBeNull();
+      return btn!;
+    });
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(apiMocks.recordDeliverable).toHaveBeenCalledTimes(1));
+    expect(fakeWs.fsListDir).toHaveBeenCalledWith('/project', true, true, expect.any(Object));
+    expect(apiMocks.recordDeliverable).toHaveBeenCalledWith(expect.objectContaining({
+      source: DELIVERABLE_SOURCES.MANUAL,
+      sourceEventId: 'evt_mk_msg',
+      items: [expect.objectContaining({
+        kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+        targetPath: '/project/Makefile',
+        sizeBytes: 777,
+      })],
+    }));
+
+    await waitFor(() => {
+      const capsule = view.container.querySelector('[data-testid="deliverable-capsule"]');
+      expect(capsule?.textContent).toContain('Makefile');
+    });
   });
 });

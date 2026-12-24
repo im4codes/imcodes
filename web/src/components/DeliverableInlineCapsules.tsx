@@ -97,7 +97,10 @@ export function DeliverableInlineCapsules({
                 </span>
                 <span class="deliverable-capsule-caret" aria-hidden="true">▾</span>
               </button>
-              {!isBundle && primaryItem && isSafeSingleUrl && (
+              {!isBundle && primaryItem && isSafeSingleUrl && !(
+                (primaryItem.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE || primaryItem.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR)
+                && !primaryItem.serverId
+              ) && (
                 <button
                   type="button"
                   class="deliverable-capsule-preview-btn"
@@ -154,7 +157,8 @@ export function DeliverableInlineCapsules({
                 const isLocal = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
                   || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
                 const isLocalFile = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
-                const missingServer = isLocal && !(item.serverId ?? rec.serverId);
+                // Check the item's own persisted serverId (never fall back to parent rec.serverId).
+                const missingServer = isLocal && !item.serverId;
                 return (
                   <li key={item.id} class="deliverable-expanded-item">
                     <button
@@ -164,7 +168,10 @@ export function DeliverableInlineCapsules({
                       title={missingServer
                         ? t('deliverables.serverMissing')
                         : (item.targetPath ?? item.targetUrl ?? item.cloudDocId ?? item.name)}
-                      onClick={() => onOpenItem(item, rec, 'preview')}
+                      onClick={() => {
+                        if (!urlSafe || missingServer) return;
+                        onOpenItem(item, rec, 'preview');
+                      }}
                     >
                       <span class="deliverable-item-icon"><DeliverableItemGlyph item={item} /></span>
                       <span class="deliverable-item-text">

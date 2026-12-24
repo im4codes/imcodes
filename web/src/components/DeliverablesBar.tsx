@@ -11,7 +11,7 @@ import {
   type DeliverableScope,
   type UpdateDeliverableInput,
 } from '@shared/deliverables.js';
-import { formatDeliverableCountSup } from '../deliverable-navigation.js';
+import { formatDeliverableCountSup, subscribeDeliverablesChanged } from '../deliverable-navigation.js';
 import { getDeliverable } from '../api/deliverables.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { copyToClipboard } from '../util/clipboard.js';
@@ -53,7 +53,7 @@ export interface DeliverablesBarProps {
   onOpenItem: (item: DeliverableItem, deliverable: DeliverableRecord, mode: 'preview' | 'reveal' | 'download') => void;
   onJumpToSource: (deliverable: DeliverableRecord) => void;
   onUpdate: (id: string, patch: UpdateDeliverableInput) => Promise<DeliverableRecord | null>;
-  onTogglePin: (deliverable: DeliverableRecord) => void;
+  onTogglePin: (deliverable: DeliverableRecord) => void | Promise<DeliverableRecord | null>;
   onDelete: (id: string) => Promise<boolean>;
   onRefresh: () => void;
   onDismissError: () => void;
@@ -185,6 +185,18 @@ export function DeliverablesBar({
     };
   }, [confirmDeleteId, editingId, expanded, onExpandedChange]);
 
+  useEffect(() => {
+    if (!expanded || !focusDeliverableId) return undefined;
+    return subscribeDeliverablesChanged((detail) => {
+      if (detail.action === 'update' && detail.deliverable && detail.deliverable.id === focusDeliverableId) {
+        setFocusedRecord((prev) => (prev?.id === focusDeliverableId ? detail.deliverable! : prev));
+      } else if (detail.action === 'delete' && detail.id === focusDeliverableId) {
+        setFocusedRecord((prev) => (prev?.id === focusDeliverableId ? null : prev));
+        setFocusNotFound(true);
+      }
+    });
+  }, [expanded, focusDeliverableId]);
+
   const supText = formatDeliverableCountSup(counts.total);
 
   const serverOnlineMap = new Map<string, { name?: string; online?: boolean }>();
@@ -210,7 +222,10 @@ export function DeliverablesBar({
       summary: editSummary.trim(),
       tags,
     });
-    if (updated) setEditingId(null);
+    if (updated) {
+      setFocusedRecord((prev) => (prev?.id === updated.id ? updated : prev));
+      setEditingId(null);
+    }
   };
 
   const copyPaths = (rec: DeliverableRecord) => {
@@ -257,16 +272,20 @@ export function DeliverablesBar({
     const primaryItem = rec.items[0];
     const isPrimaryLocal = primaryItem?.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
       || primaryItem?.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
-    const serverId = rec.serverId ?? primaryItem?.serverId ?? null;
-    const missingServer = isPrimaryLocal && !serverId;
-    const serverInfo = serverId ? serverOnlineMap.get(serverId) : undefined;
+    // Local items use their own persisted serverId exclusively; never fall back
+    // to the parent deliverable's serverId when a sub-item's machine was deleted.
+    const itemServerId = isPrimaryLocal ? (primaryItem?.serverId ?? null) : (rec.serverId ?? null);
+    const missingServer = isPrimaryLocal && !itemServerId;
+    const serverInfo = itemServerId ? serverOnlineMap.get(itemServerId) : undefined;
     const isOffline = Boolean(serverInfo && serverInfo.online === false);
     const isEditing = editingId === rec.id;
     const confirmingDelete = confirmDeleteId === rec.id;
     const isFocused = isFocusedSection || focusDeliverableId === rec.id;
     const previewChips = isBundle ? rec.items.slice(0, PREVIEW_CHIP_LIMIT) : [];
     const canJump = Boolean(rec.sourceEventId && rec.sessionName && rec.serverId);
-    const displayServerName = rec.serverName || serverInfo?.name || (serverId && serverId !== currentServerId ? serverId : null);
+    const displayServerName = (isPrimaryLocal ? primaryItem?.serverName : rec.serverName)
+      || serverInfo?.name
+      || (itemServerId && itemServerId !== currentServerId ? itemServerId : null);
 
     return (
       <article
@@ -325,6 +344,7 @@ export function DeliverablesBar({
                 }
                 title={(!isBundle && missingServer) ? t('deliverables.serverMissing') : undefined}
                 onClick={() => {
+                  if (!isBundle && missingServer) return;
                   if (!isBundle && primaryItem) onOpenItem(primaryItem, rec, 'preview');
                   else toggleBundle(rec.id);
                 }}
@@ -367,7 +387,7 @@ export function DeliverablesBar({
                 {previewChips.map((chip) => {
                   const chipIsLocal = chip.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
                     || chip.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
-                  const chipMissingServer = chipIsLocal && !(chip.serverId ?? rec.serverId);
+                  const chipMissingServer = chipIsLocal && !chip.serverId;
                   const urlSafe = chip.kind !== DELIVERABLE_ITEM_KINDS.URL
                     || isSafeDeliverableUrl(chip.targetUrl ?? '');
                   return (
@@ -379,7 +399,10 @@ export function DeliverablesBar({
                       title={chipMissingServer
                         ? t('deliverables.serverMissing')
                         : (chip.note || chip.targetPath || chip.targetUrl || chip.name)}
-                      onClick={() => onOpenItem(chip, rec, 'preview')}
+                      onClick={() => {
+                        if (!urlSafe || chipMissingServer) return;
+                        onOpenItem(chip, rec, 'preview');
+                      }}
                     >
                       <DeliverableItemGlyph item={chip} />
                       <span>{chip.name}</span>
@@ -406,7 +429,7 @@ export function DeliverablesBar({
                     const urlSafe = !isUrl || Boolean(item.targetUrl && isSafeDeliverableUrl(item.targetUrl));
                     const isLocal = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
                       || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
-                    const itemMissingServer = isLocal && !(item.serverId ?? rec.serverId);
+                    const itemMissingServer = isLocal && !item.serverId;
                     return (
                       <li key={item.id} class="deliverable-expanded-item">
                         <button
@@ -416,7 +439,10 @@ export function DeliverablesBar({
                           title={itemMissingServer
                             ? t('deliverables.serverMissing')
                             : (item.targetPath ?? item.targetUrl ?? item.cloudDocId ?? item.name)}
-                          onClick={() => onOpenItem(item, rec, 'preview')}
+                          onClick={() => {
+                            if (!urlSafe || itemMissingServer) return;
+                            onOpenItem(item, rec, 'preview');
+                          }}
                         >
                           <span class="deliverable-item-icon"><DeliverableItemGlyph item={item} /></span>
                           <span class="deliverable-item-text">
@@ -489,7 +515,13 @@ export function DeliverablesBar({
                 type="button"
                 class="deliverable-action-btn"
                 disabled={mutating}
-                onClick={() => onTogglePin(rec)}
+                onClick={() => {
+                  void Promise.resolve(onTogglePin(rec)).then((updated) => {
+                    if (updated) {
+                      setFocusedRecord((prev) => (prev?.id === updated.id ? updated : prev));
+                    }
+                  });
+                }}
               >
                 {rec.pinned ? `★ ${t('deliverables.unpin')}` : `☆ ${t('deliverables.pin')}`}
               </button>

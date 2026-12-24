@@ -1,4 +1,4 @@
-import type { DeliverableItem, DeliverableRecord } from '@shared/deliverables.js';
+import type { DeliverableItem, DeliverableRecord, DeliverableSource } from '@shared/deliverables.js';
 
 const DELIVERABLE_SOURCE_JUMP_EVENT = 'imcodes:deliverable-source-jump';
 const DELIVERABLE_OPEN_REMOTE_EVENT = 'imcodes:deliverable-open-remote';
@@ -20,6 +20,9 @@ export interface DeliverableSourceJumpRequest {
   eventId: string;
   eventTs?: number | null;
   sourceSessionName?: string | null;
+  deliverableId?: string;
+  source?: DeliverableSource;
+  recordCreatedAt?: number;
 }
 
 export interface DeliverableOpenRemoteRequest {

@@ -4181,7 +4181,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       showDeliverableNotice(detail.message, detail.tone ?? 'error');
     });
   }, [deliverablesEnabled, serverId, sessionId, showDeliverableNotice]);
-  const [pendingDeliverableLocate, setPendingDeliverableLocate] = useState<{ eventId: string; eventTs?: number | null; record?: DeliverableRecord } | null>(null);
+  const [pendingDeliverableLocate, setPendingDeliverableLocate] = useState<{
+    eventId: string;
+    eventTs?: number | null;
+    record?: DeliverableRecord;
+    deliverableId?: string;
+    source?: DeliverableRecord['source'];
+    recordCreatedAt?: number;
+  } | null>(null);
   const [filePanelRevealDir, setFilePanelRevealDir] = useState<string | null>(null);
   useEffect(() => {
     setHeaderPopover(null);
@@ -5797,7 +5804,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     [visibleScrollViewItems, historyGapPlacement],
   );
   const fullDeliverableAnchorItems = useMemo(() => {
-    if (!deliverablesEnabled || (deliverables.sessionDeliverables.length === 0 && !pendingDeliverableLocate)) {
+    if (!deliverablesEnabled || deliverables.sessionDeliverables.length === 0) {
       return [];
     }
     return viewItems.map((item) => ({
@@ -5814,12 +5821,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       ts: item.ts ?? item.event?.ts ?? item.toolEvents?.[0]?.ts,
       lastTs: item.lastTs ?? item.toolEvents?.[item.toolEvents.length - 1]?.ts,
     }));
-  }, [deliverables.sessionDeliverables.length, deliverablesEnabled, pendingDeliverableLocate, viewItems]);
+  }, [deliverables.sessionDeliverables.length, deliverablesEnabled, viewItems]);
+  // Use the bounded `windowEvents` slice (already maintained by `buildViewItemsTail`)
+  // so tail streaming updates never read prefix slots even when session deliverables exist.
   const fullDeliverableEventRefs = useMemo(() => {
-    if (!deliverablesEnabled || (deliverables.sessionDeliverables.length === 0 && !pendingDeliverableLocate)) {
+    if (!deliverablesEnabled || deliverables.sessionDeliverables.length === 0) {
       return [];
     }
-    return eventsProp.map((ev) => ({
+    return windowEvents.map((ev) => ({
       eventId: ev.eventId,
       type: ev.type,
       ts: ev.ts,
@@ -5827,7 +5836,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         && ev.payload?.automation === true
         && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
     }));
-  }, [deliverables.sessionDeliverables.length, deliverablesEnabled, eventsProp, pendingDeliverableLocate]);
+  }, [deliverables.sessionDeliverables.length, deliverablesEnabled, windowEvents]);
   const deliverablesByItemKey = useMemo(() => {
     if (!deliverablesEnabled || deliverables.sessionDeliverables.length === 0) {
       return new Map<string, DeliverableRecord[]>();
@@ -5936,9 +5945,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       showDeliverableNotice(t('deliverables.fileMissing'), 'error');
       return;
     }
-    // Never substitute the current serverId when the deliverable's original
-    // server was deleted/cleared.
-    const targetServerId = item.serverId ?? rec.serverId ?? null;
+    // Use the local item's own persisted serverId exclusively; never substitute
+    // the parent deliverable's serverId or the current serverId when a sub-item's
+    // machine was deleted.
+    const targetServerId = item.serverId ?? null;
     if (!targetServerId) {
       showDeliverableNotice(t('deliverables.serverMissing'), 'error');
       return;
@@ -5946,13 +5956,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const serverInfo = deliverableServers.find((s) => s.id === targetServerId);
     if (targetServerId !== serverId && (!serverInfo || serverInfo.online === false)) {
       showDeliverableNotice(t('deliverables.serverOffline', {
-        server: serverInfo?.name || rec.serverName || targetServerId,
+        server: serverInfo?.name || item.serverName || targetServerId,
       }), 'error');
       return;
     }
     if (serverInfo && serverInfo.online === false) {
       showDeliverableNotice(t('deliverables.serverOffline', {
-        server: serverInfo.name || rec.serverName || targetServerId,
+        server: serverInfo.name || item.serverName || targetServerId,
       }), 'error');
       return;
     }
@@ -6013,6 +6023,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         eventId: rec.sourceEventId,
         eventTs: rec.sourceEventTs,
         sourceSessionName: sessionId,
+        deliverableId: rec.id,
+        source: rec.source,
+        recordCreatedAt: rec.createdAt,
       });
       return;
     }
@@ -6021,7 +6034,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       pendingVisibleScrollToBottomRef.current = false;
       pendingEngageFollowRef.current = false;
       pendingGrowthRepinRef.current = false;
-      setPendingDeliverableLocate({ eventId: rec.sourceEventId, eventTs: rec.sourceEventTs, record: rec });
+      setPendingDeliverableLocate({
+        eventId: rec.sourceEventId,
+        eventTs: rec.sourceEventTs,
+        record: rec,
+        deliverableId: rec.id,
+        source: rec.source,
+        recordCreatedAt: rec.createdAt,
+      });
       return;
     }
     requestDeliverableSourceJump({
@@ -6030,6 +6050,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       eventId: rec.sourceEventId,
       eventTs: rec.sourceEventTs,
       sourceSessionName: sessionId,
+      deliverableId: rec.id,
+      source: rec.source,
+      recordCreatedAt: rec.createdAt,
     });
   }, [deliverableServers, invalidateKeyboardTransition, serverId, sessionId, showDeliverableNotice, t]);
   const handleOpenDeliverableInPanel = useCallback((rec: DeliverableRecord) => {
@@ -6150,13 +6173,27 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
   useEffect(() => {
     if (!deliverablesEnabled || !sessionId || !serverId) return undefined;
-    const handleJump = (req: { serverId: string; sessionName: string; eventId: string; eventTs?: number | null }) => {
+    const handleJump = (req: {
+      serverId: string;
+      sessionName: string;
+      eventId: string;
+      eventTs?: number | null;
+      deliverableId?: string;
+      source?: DeliverableRecord['source'];
+      recordCreatedAt?: number;
+    }) => {
       if (req.serverId === serverId && req.sessionName === sessionId) {
         invalidateKeyboardTransition();
         pendingVisibleScrollToBottomRef.current = false;
         pendingEngageFollowRef.current = false;
         pendingGrowthRepinRef.current = false;
-        setPendingDeliverableLocate({ eventId: req.eventId, eventTs: req.eventTs });
+        setPendingDeliverableLocate({
+          eventId: req.eventId,
+          eventTs: req.eventTs,
+          deliverableId: req.deliverableId,
+          source: req.source,
+          recordCreatedAt: req.recordCreatedAt,
+        });
       }
     };
     const pending = peekPendingDeliverableSourceJump();
@@ -6166,15 +6203,61 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
   useEffect(() => {
     if (!pendingDeliverableLocate) return undefined;
-    const anchorTarget = pendingDeliverableLocate.record
-      ? resolveDeliverableAnchorTarget(
-        pendingDeliverableLocate.record,
-        fullDeliverableAnchorItems,
+    const anchorRecord: DeliverableRecord | null = pendingDeliverableLocate.record
+      ?? (pendingDeliverableLocate.source
+        ? {
+          id: pendingDeliverableLocate.deliverableId ?? pendingDeliverableLocate.eventId,
+          serverId: serverId ?? null,
+          serverName: null,
+          sessionName: sessionId ?? null,
+          projectName: null,
+          projectDir: workdir ?? null,
+          sourceEventId: pendingDeliverableLocate.eventId,
+          sourceEventTs: pendingDeliverableLocate.eventTs ?? null,
+          title: '',
+          summary: '',
+          tags: [],
+          dedupKey: null,
+          source: pendingDeliverableLocate.source,
+          pinned: false,
+          pinnedAt: null,
+          createdAt: pendingDeliverableLocate.recordCreatedAt ?? pendingDeliverableLocate.eventTs ?? 0,
+          updatedAt: pendingDeliverableLocate.recordCreatedAt ?? pendingDeliverableLocate.eventTs ?? 0,
+          items: [],
+        }
+        : null);
+    let anchorTarget = null;
+    if (anchorRecord) {
+      const locateItems = viewItems.map((item) => ({
+        key: item.key,
+        type: item.type,
+        eventId: item.event?.eventId,
+        eventIds: item.eventIds ?? item.toolEvents?.map((te) => te.eventId),
+        eventType: item.event?.type,
+        isTaskPairAutomation: item.event?.type === 'user.message'
+          && item.event.payload?.automation === true
+          && item.event.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
+        isTaskPairTimelineEvent: item.event?.type === TASK_PAIR_TIMELINE_EVENT,
+        hasLinkedEvents: Boolean(item.linkedEvents && item.linkedEvents.length > 0),
+        ts: item.ts ?? item.event?.ts ?? item.toolEvents?.[0]?.ts,
+        lastTs: item.lastTs ?? item.toolEvents?.[item.toolEvents.length - 1]?.ts,
+      }));
+      const locateEventRefs = eventsProp.map((ev) => ({
+        eventId: ev.eventId,
+        type: ev.type,
+        ts: ev.ts,
+        isTaskPairAutomation: ev.type === 'user.message'
+          && ev.payload?.automation === true
+          && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND,
+      }));
+      anchorTarget = resolveDeliverableAnchorTarget(
+        anchorRecord,
+        locateItems,
         serverId,
         sessionId,
-        fullDeliverableEventRefs,
-      )
-      : null;
+        locateEventRefs,
+      );
+    }
     const locateKey = anchorTarget?.eventId ?? anchorTarget?.itemKey ?? pendingDeliverableLocate.eventId;
     return revealEvent(locateKey, (root, target) => {
       commitExplicitLocateScroll(root, target);
@@ -6187,7 +6270,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       setPendingDeliverableLocate(null);
       showDeliverableNotice(t('deliverables.locateFailed'), 'error');
     }, pendingDeliverableLocate.eventTs ?? undefined);
-  }, [fullDeliverableAnchorItems, fullDeliverableEventRefs, pendingDeliverableLocate, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t]);
+  }, [eventsProp, pendingDeliverableLocate, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, viewItems, workdir]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
   const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });
@@ -8676,7 +8759,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 onOpenItem={handleOpenDeliverableItem}
                 onJumpToSource={handleJumpToDeliverableSource}
                 onUpdate={deliverables.update}
-                onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
+                onTogglePin={(rec) => deliverables.togglePin(rec)}
                 onDelete={deliverables.remove}
                 onRefresh={() => { void deliverables.refresh(); }}
                 onDismissError={deliverables.clearError}

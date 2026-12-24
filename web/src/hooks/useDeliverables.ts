@@ -361,11 +361,14 @@ export function useDeliverables({
     const keys = new Set<string>();
     for (const rec of sessionDeliverables) {
       for (const item of rec.items) {
+        // Use the item's own persisted serverId so deleting a bundle sub-item's
+        // server never mis-credits the parent deliverable's server with that path.
         if (
           (item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR)
           && item.targetPath
+          && item.serverId
         ) {
-          keys.add(localDeliverablePathLookupKey(item.serverId ?? rec.serverId, item.targetPath));
+          keys.add(localDeliverablePathLookupKey(item.serverId, item.targetPath));
         }
       }
     }
