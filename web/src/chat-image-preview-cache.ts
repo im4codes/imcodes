@@ -1,5 +1,6 @@
 import type { ChatLocalImagePreviewResult } from './components/ChatLocalImagePreview.js';
 import { IDB_OPEN_TIMEOUT_MS, IDB_TX_TIMEOUT_MS } from '../../shared/scale-limits.js';
+import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 
 /** Persisted local cache TTL for materialized images (at least 48 hours). */
 export const CHAT_IMAGE_CACHE_TTL_MS = 48 * 60 * 60 * 1000;
@@ -9,6 +10,9 @@ export const CHAT_IMAGE_CACHE_TTL_MS = 48 * 60 * 60 * 1000;
  * server download-handle URL (kept well under the 4h server-side handle TTL).
  */
 export const CHAT_IMAGE_UNMATERIALIZED_TTL_MS = 30 * 60 * 1000;
+
+/** Short cooldown window deduplicating rapid scroll/remount revalidation checks. */
+export const CHAT_IMAGE_REVALIDATE_COOLDOWN_MS = 1_500;
 
 export const CHAT_IMAGE_MEMORY_CACHE_LIMIT = 256;
 export const CHAT_IMAGE_IDB_DB_NAME = 'imcodes-chat-image-cache';
@@ -31,6 +35,8 @@ interface MemoryCacheEntry {
   createdAt: number;
   expiresAt: number;
   lastIdbTouchAt: number;
+  fileVersion?: string;
+  lastRevalidatedAt?: number;
   persist: boolean;
   clearEpoch: number;
   inFlight: boolean;
@@ -50,6 +56,8 @@ interface StoredChatImageRecord {
   createdAt: number;
   expiresAt: number;
   lastAccessedAt: number;
+  fileVersion?: string;
+  lastRevalidatedAt?: number;
 }
 
 interface ObjectUrlRefEntry {
@@ -62,6 +70,40 @@ export interface PeekedChatLocalImagePreview {
   result: ChatLocalImagePreviewResult;
   isMaterialized: boolean;
   loaded: boolean;
+  fileVersion?: string;
+  lastRevalidatedAt?: number;
+}
+
+export type ChatLocalImagePreviewUpdateEvent =
+  | { kind: 'updated'; result: ChatLocalImagePreviewResult; isMaterialized: boolean; fileVersion?: string }
+  | { kind: 'deleted' };
+
+export type ChatLocalImagePreviewRevalidateResult =
+  | { status: 'skipped_cooldown' }
+  | { status: 'not_modified'; fileVersion?: string }
+  | { status: 'updated'; result: ChatLocalImagePreviewResult; fileVersion?: string }
+  | { status: 'deleted' }
+  | { status: 'error' };
+
+export interface RevalidateChatLocalImagePreviewResponse extends ChatLocalImagePreviewResult {
+  notModified?: boolean;
+}
+
+export interface RevalidateChatLocalImagePreviewOptions {
+  /** Bypass the short revalidation cooldown window (e.g. new assistant message or manual retry). */
+  force?: boolean;
+  /** Whether IndexedDB persistence is permitted (must be false for incognito). */
+  persist?: boolean;
+  /** Attempt to materialize HTTP/stream download URLs into local Blob bytes. */
+  materializeStream?: boolean;
+  /** Injectable fetch implementation for tests or custom transports. */
+  fetchImpl?: typeof fetch;
+  /** Optional version override when caller holds a local preview outside `memoryCache`. */
+  cachedVersion?: string;
+  /** Hook run only when a newer disk version replaces the cached image (e.g. forget attachment preview). */
+  onReplaced?: () => void;
+  /** Hook run when the daemon explicitly reports the file no longer exists. */
+  onDeleted?: () => void;
 }
 
 export interface GetChatLocalImagePreviewOptions {
@@ -75,6 +117,8 @@ export interface GetChatLocalImagePreviewOptions {
 
 const memoryCache = new Map<string, MemoryCacheEntry>();
 const activeLoadByKey = new Map<string, MemoryCacheEntry>();
+const revalidationInFlightByKey = new Map<string, Promise<ChatLocalImagePreviewRevalidateResult>>();
+const subscribersByKey = new Map<string, Set<(event: ChatLocalImagePreviewUpdateEvent) => void>>();
 const pendingDeletes = new Map<string, Promise<void>>();
 const pendingWrites = new Map<string, Promise<void>>();
 const objectUrlRefCounts = new Map<string, ObjectUrlRefEntry>();
@@ -471,6 +515,8 @@ async function writeRecordToIdb(
             createdAt: currentRecord.createdAt,
             expiresAt: currentRecord.expiresAt,
             lastAccessedAt: currentRecord.lastAccessedAt,
+            ...(currentRecord.fileVersion ? { fileVersion: currentRecord.fileVersion } : {}),
+            ...(currentRecord.lastRevalidatedAt !== undefined ? { lastRevalidatedAt: currentRecord.lastRevalidatedAt } : {}),
           };
           await writeRecordAtomicInIdb(db, currentRecord, now, 0);
           return;
@@ -633,7 +679,323 @@ export function peekCachedChatLocalImagePreview(
     result: existing.resolved,
     isMaterialized: existing.isMaterialized,
     loaded: existing.loaded,
+    ...(existing.fileVersion ? { fileVersion: existing.fileVersion } : {}),
+    ...(existing.lastRevalidatedAt !== undefined ? { lastRevalidatedAt: existing.lastRevalidatedAt } : {}),
   };
+}
+
+export function isChatImageNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = String((err as { code?: unknown }).code ?? '');
+  const message = String((err as { message?: unknown }).message ?? '');
+  const combined = `${code} ${message}`;
+  return code === FS_READ_ERROR_CODES.PARENT_NOT_FOUND
+    || /enoent|file[_ -]?not[_ -]?found|parent[_ -]?not[_ -]?found|no such file/i.test(combined);
+}
+
+function notifySubscribers(cacheKey: string, event: ChatLocalImagePreviewUpdateEvent): void {
+  const listeners = subscribersByKey.get(cacheKey);
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of [...listeners]) {
+    try {
+      listener(event);
+    } catch {
+      // Never let one subscriber break fan-out to others
+    }
+  }
+}
+
+export function subscribeChatLocalImagePreview(
+  cacheKey: string,
+  listener: (event: ChatLocalImagePreviewUpdateEvent) => void,
+): () => void {
+  let listeners = subscribersByKey.get(cacheKey);
+  if (!listeners) {
+    listeners = new Set();
+    subscribersByKey.set(cacheKey, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const active = subscribersByKey.get(cacheKey);
+    if (!active) return;
+    active.delete(listener);
+    if (active.size === 0) {
+      subscribersByKey.delete(cacheKey);
+    }
+  };
+}
+
+/** Return local paths currently subscribed under a given `cacheScope` prefix (for targeted assistant-message revalidation). */
+export function getSubscribedChatImagePathsForScope(cacheScope: string): string[] {
+  const exactPrefix = `${cacheScope}\0`;
+  const cwdPrefix = `${cacheScope}:cwd:`;
+  const paths = new Set<string>();
+  for (const key of subscribersByKey.keys()) {
+    if (key.startsWith(exactPrefix)) {
+      paths.add(key.slice(exactPrefix.length));
+    } else if (key.startsWith(cwdPrefix)) {
+      const sepIdx = key.indexOf('\0', cwdPrefix.length);
+      if (sepIdx >= 0) {
+        paths.add(key.slice(sepIdx + 1));
+      }
+    }
+  }
+  return [...paths];
+}
+
+function persistIdbRevalidationMeta(
+  key: string,
+  lastRevalidatedAt: number,
+  fileVersion: string | undefined,
+  shouldAbort: () => boolean,
+): void {
+  void enqueueIdbMutation(async () => {
+    if (shouldAbort()) return;
+    const db = await ensureIdbOpen(lastRevalidatedAt);
+    if (!db || shouldAbort()) return;
+    try {
+      await runIdbTx<void>((resolve, reject) => {
+        const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
+        const req = store.get(key);
+        req.onsuccess = () => {
+          const rec = req.result as StoredChatImageRecord | undefined;
+          if (rec && lastRevalidatedAt <= rec.expiresAt) {
+            rec.lastRevalidatedAt = lastRevalidatedAt;
+            if (fileVersion && !rec.fileVersion) rec.fileVersion = fileVersion;
+            store.put(rec);
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('idb_revalidate_touch_aborted'));
+        return tx;
+      });
+    } catch {
+      // Non-fatal
+    }
+  });
+}
+
+/**
+ * Stale-while-revalidate a cached chat local image against the daemon.
+ * - Uses `lastRevalidatedAt` cooldown + in-flight deduplication to prevent request storms.
+ * - Returns `not_modified` with zero flicker and zero URL swap when `fileVersion` matches.
+ * - Atomically replaces memory + IDB and notifies all mounted subscribers on update.
+ * - Evicts and notifies `deleted` only on explicit file-not-found (`ENOENT`), preserving
+ *   the visible cached image during transient offline/timeout failures.
+ */
+export function revalidateCachedChatLocalImagePreview(
+  cacheKey: string,
+  revalidate: (cachedVersion: string | undefined) => Promise<RevalidateChatLocalImagePreviewResponse>,
+  now: number = Date.now(),
+  options: RevalidateChatLocalImagePreviewOptions = {},
+): Promise<ChatLocalImagePreviewRevalidateResult> {
+  const existingInFlight = revalidationInFlightByKey.get(cacheKey);
+  if (existingInFlight) return existingInFlight;
+
+  const existing = memoryCache.get(cacheKey);
+  const persist = options.persist ?? existing?.persist ?? true;
+  if (
+    !options.force
+    && existing
+    && !isEntryInvalidated(existing)
+    && existing.lastRevalidatedAt !== undefined
+    && now - existing.lastRevalidatedAt < CHAT_IMAGE_REVALIDATE_COOLDOWN_MS
+  ) {
+    return Promise.resolve({ status: 'skipped_cooldown' });
+  }
+
+  const cachedVersion = options.cachedVersion
+    ?? (existing && !isEntryInvalidated(existing) ? existing.fileVersion : undefined);
+  const startEpoch = globalClearEpoch;
+  const startEntry = existing;
+  let run!: Promise<ChatLocalImagePreviewRevalidateResult>;
+
+  run = (async (): Promise<ChatLocalImagePreviewRevalidateResult> => {
+    try {
+      const response = await revalidate(cachedVersion);
+      if (globalClearEpoch !== startEpoch) return { status: 'error' };
+      const liveEntry = memoryCache.get(cacheKey);
+      if (startEntry && isEntryInvalidated(startEntry)) return { status: 'error' };
+      if (liveEntry && startEntry && liveEntry !== startEntry) return { status: 'error' };
+
+      const nextVersion = response.fileVersion;
+      if (
+        response.notModified === true
+        || (cachedVersion && nextVersion && nextVersion === cachedVersion)
+      ) {
+        if (liveEntry && !isEntryInvalidated(liveEntry)) {
+          liveEntry.lastRevalidatedAt = now;
+          if (!liveEntry.fileVersion && nextVersion) liveEntry.fileVersion = nextVersion;
+          if (liveEntry.persist && liveEntry.isMaterialized) {
+            persistIdbRevalidationMeta(
+              cacheKey,
+              now,
+              liveEntry.fileVersion,
+              () => isEntryInvalidated(liveEntry) || isEntrySuperseded(liveEntry),
+            );
+          }
+        }
+        return {
+          status: 'not_modified',
+          ...(nextVersion ?? cachedVersion ? { fileVersion: nextVersion ?? cachedVersion } : {}),
+        };
+      }
+
+      if (!response.dataUrl) {
+        return { status: 'error' };
+      }
+
+      options.onReplaced?.();
+
+      const rawOnLoadFailed = response.onLoadFailed;
+      const alt = response.alt ?? '';
+      let finalDataUrl = response.dataUrl;
+      let objectUrl: string | undefined;
+      let isMaterialized = isMaterializedImageUrl(finalDataUrl);
+      let storedBlob: Blob | undefined;
+      let storedDataUrl: string | undefined;
+      let mimeType = isMaterialized && finalDataUrl.startsWith('data:')
+        ? extractMimeTypeFromDataUrl(finalDataUrl)
+        : 'image/png';
+      let byteSize = isMaterialized && finalDataUrl.startsWith('data:')
+        ? estimateDataUrlBytes(finalDataUrl)
+        : 0;
+
+      if (!isMaterialized && options.materializeStream) {
+        const materialized = await tryMaterializeStreamUrl(finalDataUrl, options.fetchImpl);
+        if (materialized.isMaterialized && materialized.blob && materialized.objectUrl) {
+          finalDataUrl = materialized.objectUrl;
+          objectUrl = materialized.objectUrl;
+          storedBlob = materialized.blob;
+          mimeType = materialized.mimeType;
+          byteSize = materialized.byteSize;
+          isMaterialized = true;
+        }
+      } else if (isMaterialized && finalDataUrl.startsWith('data:')) {
+        storedDataUrl = finalDataUrl;
+      }
+
+      if (globalClearEpoch !== startEpoch || (startEntry && isEntryInvalidated(startEntry))) {
+        safeRevokeObjectUrl(objectUrl);
+        return { status: 'error' };
+      }
+
+      const ttlMs = isMaterialized ? CHAT_IMAGE_CACHE_TTL_MS : CHAT_IMAGE_UNMATERIALIZED_TTL_MS;
+      const expiresAt = now + ttlMs;
+      const nextEntry: MemoryCacheEntry = {
+        promise: Promise.resolve({ dataUrl: '' }),
+        objectUrl,
+        isMaterialized,
+        loaded: isMaterialized,
+        createdAt: now,
+        expiresAt,
+        lastIdbTouchAt: now,
+        ...(nextVersion ? { fileVersion: nextVersion } : {}),
+        lastRevalidatedAt: now,
+        persist,
+        clearEpoch: globalClearEpoch,
+        inFlight: false,
+        pendingWrite: false,
+      };
+      const canInvalidateEntry = (): boolean => {
+        const current = memoryCache.get(cacheKey);
+        return !isEntryInvalidated(nextEntry) && !isEntrySuperseded(nextEntry) && (!current || current === nextEntry);
+      };
+      const wrappedResult: ChatLocalImagePreviewResult = {
+        dataUrl: finalDataUrl,
+        alt: alt || undefined,
+        ...(nextVersion ? { fileVersion: nextVersion } : {}),
+        onLoadFailed: () => {
+          rawOnLoadFailed?.();
+          if (objectUrl) markObjectUrlCacheEvicted(objectUrl);
+          if (canInvalidateEntry()) invalidateChatLocalImagePreview(cacheKey);
+        },
+      };
+      nextEntry.resolved = wrappedResult;
+      nextEntry.promise = Promise.resolve(wrappedResult);
+
+      const prevEntry = memoryCache.get(cacheKey);
+      if (prevEntry) {
+        prevEntry.superseded = true;
+        if (prevEntry.objectUrl && prevEntry.objectUrl !== objectUrl) {
+          markObjectUrlCacheEvicted(prevEntry.objectUrl);
+        }
+      }
+      const prevActive = activeLoadByKey.get(cacheKey);
+      if (prevActive && prevActive !== nextEntry) {
+        prevActive.superseded = true;
+        activeLoadByKey.delete(cacheKey);
+      }
+
+      trackObjectUrl(objectUrl, false);
+      memoryCache.set(cacheKey, nextEntry);
+      enforceMemoryCacheLimit();
+
+      if (persist && isMaterialized && (storedBlob || storedDataUrl)) {
+        nextEntry.pendingWrite = true;
+        activeLoadByKey.set(cacheKey, nextEntry);
+        const writePromise = writeRecordToIdb(
+          {
+            key: cacheKey,
+            blob: storedBlob,
+            dataUrl: storedDataUrl,
+            mimeType,
+            alt,
+            byteSize,
+            createdAt: now,
+            expiresAt,
+            lastAccessedAt: now,
+            ...(nextVersion ? { fileVersion: nextVersion } : {}),
+            lastRevalidatedAt: now,
+          },
+          now,
+          () => isEntryInvalidated(nextEntry) || isEntrySuperseded(nextEntry),
+        ).finally(() => {
+          nextEntry.pendingWrite = false;
+          pruneActiveLoadIfDone(cacheKey, nextEntry);
+          if (pendingWrites.get(cacheKey) === writePromise) {
+            pendingWrites.delete(cacheKey);
+          }
+        });
+        pendingWrites.set(cacheKey, writePromise);
+      }
+
+      notifySubscribers(cacheKey, {
+        kind: 'updated',
+        result: wrappedResult,
+        isMaterialized,
+        ...(nextVersion ? { fileVersion: nextVersion } : {}),
+      });
+
+      return {
+        status: 'updated',
+        result: wrappedResult,
+        ...(nextVersion ? { fileVersion: nextVersion } : {}),
+      };
+    } catch (err) {
+      if (globalClearEpoch !== startEpoch) return { status: 'error' };
+      if (isChatImageNotFoundError(err)) {
+        options.onDeleted?.();
+        invalidateChatLocalImagePreview(cacheKey);
+        notifySubscribers(cacheKey, { kind: 'deleted' });
+        return { status: 'deleted' };
+      }
+      const liveEntry = memoryCache.get(cacheKey);
+      if (liveEntry && liveEntry === startEntry && !isEntryInvalidated(liveEntry)) {
+        liveEntry.lastRevalidatedAt = now;
+      }
+      return { status: 'error' };
+    } finally {
+      if (revalidationInFlightByKey.get(cacheKey) === run) {
+        revalidationInFlightByKey.delete(cacheKey);
+      }
+    }
+  })();
+
+  revalidationInFlightByKey.set(cacheKey, run);
+  return run;
 }
 
 export function markChatLocalImagePreviewLoaded(cacheKey: string): void {
@@ -749,6 +1111,7 @@ export function getCachedChatLocalImagePreview(
             const result: ChatLocalImagePreviewResult = {
               dataUrl: restoredDataUrl,
               alt: stored.alt || undefined,
+              ...(stored.fileVersion ? { fileVersion: stored.fileVersion } : {}),
               onLoadFailed: () => {
                 if (canInvalidateEntry()) {
                   invalidateChatLocalImagePreview(cacheKey);
@@ -762,6 +1125,8 @@ export function getCachedChatLocalImagePreview(
             entry.createdAt = stored.createdAt;
             entry.expiresAt = stored.expiresAt;
             entry.lastIdbTouchAt = now;
+            if (stored.fileVersion) entry.fileVersion = stored.fileVersion;
+            if (stored.lastRevalidatedAt !== undefined) entry.lastRevalidatedAt = stored.lastRevalidatedAt;
             if (!evictedDuringRead && now - stored.lastAccessedAt >= IDB_ACCESS_TOUCH_MIN_INTERVAL_MS) {
               void touchIdbAccess(
                 cacheKey,
@@ -806,10 +1171,12 @@ export function getCachedChatLocalImagePreview(
 
       const ttlMs = isMaterialized ? CHAT_IMAGE_CACHE_TTL_MS : CHAT_IMAGE_UNMATERIALIZED_TTL_MS;
       const expiresAt = now + ttlMs;
+      const fileVersion = rawResult.fileVersion;
       const wrappedResult: ChatLocalImagePreviewResult = {
         ...rawResult,
         dataUrl: finalDataUrl,
         alt: alt || undefined,
+        ...(fileVersion ? { fileVersion } : {}),
         onLoadFailed: () => {
           rawOnLoadFailed?.();
           if (objectUrl) {
@@ -827,6 +1194,8 @@ export function getCachedChatLocalImagePreview(
       entry.loaded = isMaterialized;
       entry.expiresAt = expiresAt;
       entry.lastIdbTouchAt = now;
+      if (fileVersion) entry.fileVersion = fileVersion;
+      entry.lastRevalidatedAt = now;
 
       if (isEntryInvalidated(entry)) {
         // Explicitly invalidated while in-flight (including after LRU eviction): do not keep alive or persist
@@ -854,6 +1223,8 @@ export function getCachedChatLocalImagePreview(
             createdAt: now,
             expiresAt,
             lastAccessedAt: now,
+            ...(fileVersion ? { fileVersion } : {}),
+            lastRevalidatedAt: now,
           },
           now,
           () => isEntryInvalidated(entry),
@@ -900,6 +1271,8 @@ export function __clearChatLocalImagePreviewMemoryForTests(): void {
 export async function __clearChatLocalImagePreviewCacheForTests(): Promise<void> {
   globalClearEpoch += 1;
   activeLoadByKey.clear();
+  revalidationInFlightByKey.clear();
+  subscribersByKey.clear();
   __clearChatLocalImagePreviewMemoryForTests();
   await Promise.allSettled([...pendingWrites.values(), ...pendingDeletes.values()]);
   await idbMutationChain;
@@ -953,6 +1326,8 @@ export function __getChatLocalImagePreviewCacheStatsForTests() {
   return {
     memoryCacheSize: memoryCache.size,
     activeLoadCount: activeLoadByKey.size,
+    revalidationInFlightCount: revalidationInFlightByKey.size,
+    subscriberCount: subscribersByKey.size,
     pendingWritesCount: pendingWrites.size,
     pendingDeletesCount: pendingDeletes.size,
     objectUrlRefCount: objectUrlRefCounts.size,
@@ -962,6 +1337,8 @@ export function __getChatLocalImagePreviewCacheStatsForTests() {
 export const __chatLocalImagePreviewCacheInternals = {
   get: getCachedChatLocalImagePreview,
   peek: peekCachedChatLocalImagePreview,
+  revalidate: revalidateCachedChatLocalImagePreview,
+  subscribe: subscribeChatLocalImagePreview,
   invalidate: invalidateChatLocalImagePreview,
   markLoaded: markChatLocalImagePreviewLoaded,
   retainUrl: retainChatImagePreviewUrl,
@@ -970,6 +1347,7 @@ export const __chatLocalImagePreviewCacheInternals = {
   getStats: __getChatLocalImagePreviewCacheStatsForTests,
   ttlMs: CHAT_IMAGE_UNMATERIALIZED_TTL_MS,
   persistentTtlMs: CHAT_IMAGE_CACHE_TTL_MS,
+  revalidateCooldownMs: CHAT_IMAGE_REVALIDATE_COOLDOWN_MS,
   clearMemory: __clearChatLocalImagePreviewMemoryForTests,
   clearAll: __clearChatLocalImagePreviewCacheForTests,
 };

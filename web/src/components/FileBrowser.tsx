@@ -67,6 +67,7 @@ import { isInternalUploadTempFilePath, isMarkdownFilePath } from '@shared/cloud-
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { FS_SESSION_ROOT_PATH, FS_WRITE_ERROR } from '../../../src/shared/transport/fs.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
+import { resolveFilePreviewVersionFromResponse } from '../../../shared/file-preview-version.js';
 import { isPreviewHandleRefreshableFailure } from '../../../shared/direct-file-transfer.js';
 import { FileEditor, FileEditorContent } from './file-editor-lazy.js';
 const FilePreviewPane = lazy(() => import('./FilePreviewPane.js'));
@@ -390,13 +391,13 @@ function saveFileBrowserSnapshot(
 export type FileBrowserPreviewState =
   | { status: 'idle' }
   | { status: 'loading'; path: string }
-  | { status: 'ok'; path: string; content: string; diff?: string; diffHtml?: string; downloadId?: string }
+  | { status: 'ok'; path: string; content: string; diff?: string; diffHtml?: string; downloadId?: string; fileVersion?: string; size?: number; mtimeMs?: number }
   /** `dataUrl` holds the chunked HTTP download URL (no inline data: payload). */
   // tsk_5rf R3: `settling` means the URL is built and the browser is still
   // fetching it. The pane keeps reporting loading until the real <img> load
   // event, so a slow or never-loading handle can never look like a rendered
   // (but empty) image.
-  | { status: 'image'; path: string; dataUrl: string; downloadId?: string; settling?: boolean }
+  | { status: 'image'; path: string; dataUrl: string; downloadId?: string; settling?: boolean; fileVersion?: string; size?: number; mtimeMs?: number }
   | { status: 'office'; path: string; srcUrl: string; mimeType: string; downloadId?: string; verified?: boolean }
   | { status: 'video'; path: string; streamUrl: string; mimeType: string; downloadId?: string }
   | { status: 'audio'; path: string; streamUrl: string; mimeType: string; downloadId?: string }
@@ -1517,6 +1518,18 @@ export function FileBrowser({
         const dlId = msg.downloadId || fallbackNodeDownloadId;
         previewRefreshBackoffUntilRef.current = 0;
 
+        const versionMeta = msg as { notModified?: boolean; fileVersion?: unknown; size?: unknown; mtimeMs?: unknown; mtime?: unknown };
+        const fileVersion = resolveFilePreviewVersionFromResponse(versionMeta);
+        const msgSize = typeof versionMeta.size === 'number' ? versionMeta.size : undefined;
+        const msgMtimeMs = typeof versionMeta.mtimeMs === 'number'
+          ? versionMeta.mtimeMs
+          : (typeof versionMeta.mtime === 'number' ? versionMeta.mtime : undefined);
+
+        if (versionMeta.notModified === true) {
+          // Conditional validation confirmed the cached preview matches disk — keep it with zero flicker.
+          return;
+        }
+
         // Media preview — daemon signals stream-mode (no inline content) and
         // we let the browser media element fetch bytes via the HTTP download endpoint.
         // This avoids dragging a full 100 MB base64 payload through the
@@ -1577,7 +1590,16 @@ export function FileBrowser({
           && serverId
         ) {
           applyStreamPreviewUrl(serverId, dlId, (streamUrl) => {
-            setPreview({ status: 'image', path: filePath, dataUrl: streamUrl, downloadId: dlId, settling: true });
+            setPreview({
+              status: 'image',
+              path: filePath,
+              dataUrl: streamUrl,
+              downloadId: dlId,
+              settling: true,
+              ...(fileVersion ? { fileVersion } : {}),
+              ...(msgSize !== undefined ? { size: msgSize } : {}),
+              ...(msgMtimeMs !== undefined ? { mtimeMs: msgMtimeMs } : {}),
+            });
           });
           return;
         }
@@ -1615,6 +1637,9 @@ export function FileBrowser({
             diff: existing?.diff ?? pendingDiff?.diff,
             diffHtml: existing?.diffHtml ?? pendingDiff?.diffHtml,
             downloadId: dlId,
+            ...(fileVersion ? { fileVersion } : {}),
+            ...(msgSize !== undefined ? { size: msgSize } : {}),
+            ...(msgMtimeMs !== undefined ? { mtimeMs: msgMtimeMs } : {}),
           };
         });
         if (pending.forceNativeText) {
@@ -2417,8 +2442,12 @@ export function FileBrowser({
   }, [preview, activeSharedDocServerId, serverId, scopedSessionName]);
 
   // Auto-preview file on open (e.g. when clicking a path link in chat)
+  const revalidatedAutoPreviewRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!autoPreviewPath) return;
+    if (!autoPreviewPath) {
+      revalidatedAutoPreviewRef.current = null;
+      return;
+    }
     if (dismissedAutoPreviewPathRef.current === autoPreviewPath) return;
     if (pendingConfirmRef.current) return;
     if (editDirtyRef.current && declinedAutoPreviewPathRef.current === autoPreviewPath) return;
@@ -2436,11 +2465,37 @@ export function FileBrowser({
       if (preview.status === 'loading' && initialPreview?.status === 'loading' && !skipAutoPreviewIfLoading) {
         const hasPendingRead = hasPendingPreviewWork('read', autoPreviewPath);
         if (!hasPendingRead) fetchPreview(autoPreviewPath, autoPreviewPreferDiff, initialPreviewViewMode);
+        return;
+      }
+      // When opening a file/image seeded from previewFileCache, perform one lightweight
+      // conditional revalidation (`cachedVersion`) so replaced same-path files update
+      // immediately while unchanged ones return zero-byte `notModified: true`.
+      if (
+        (preview.status === 'image' || preview.status === 'ok')
+        && !isEditing
+        && revalidatedAutoPreviewRef.current !== autoPreviewPath
+        && !hasPendingPreviewWork('read', autoPreviewPath)
+      ) {
+        revalidatedAutoPreviewRef.current = autoPreviewPath;
+        const cachedVersion = preview.fileVersion;
+        try {
+          const cycleId = nextPreviewCycleIdRef.current++;
+          activePreviewCycleRef.current = { path: autoPreviewPath, cycleId };
+          const readOpts = {
+            ...(scopedSessionName ? { chatFileReference: true } : {}),
+            ...(cachedVersion ? { cachedVersion } : {}),
+          };
+          const reqId = Object.keys(readOpts).length > 0
+            ? ws.fsReadFile(autoPreviewPath, scopedSessionName, readOpts)
+            : (scopedSessionName ? ws.fsReadFile(autoPreviewPath, scopedSessionName) : ws.fsReadFile(autoPreviewPath));
+          trackPendingPreviewRequest('read', reqId, { path: autoPreviewPath, cycleId, reason: 'refresh' });
+        } catch { /* ws disconnected */ }
       }
       return;
     }
+    revalidatedAutoPreviewRef.current = autoPreviewPath;
     fetchPreview(autoPreviewPath, autoPreviewPreferDiff, initialPreviewViewMode);
-  }, [autoPreviewPath, autoPreviewPreferDiff, fetchPreview, hasPendingPreviewWork, initialPreview, initialPreviewViewMode, preview, skipAutoPreviewIfLoading]);
+  }, [autoPreviewPath, autoPreviewPreferDiff, fetchPreview, hasPendingPreviewWork, initialPreview, initialPreviewViewMode, isEditing, preview, scopedSessionName, skipAutoPreviewIfLoading, trackPendingPreviewRequest, ws]);
 
   const dismissPreview = useCallback((force?: boolean | Event) => {
     const shouldForce = force === true;
@@ -2486,7 +2541,12 @@ export function FileBrowser({
       try {
         const cycleId = nextPreviewCycleIdRef.current++;
         activePreviewCycleRef.current = { path, cycleId };
-        const reqId = scopedSessionName ? ws.fsReadFile(path, scopedSessionName) : ws.fsReadFile(path);
+        const cachedVersion = previewRef.current.status === 'image' || previewRef.current.status === 'ok'
+          ? previewRef.current.fileVersion
+          : undefined;
+        const reqId = cachedVersion
+          ? ws.fsReadFile(path, scopedSessionName, { cachedVersion })
+          : (scopedSessionName ? ws.fsReadFile(path, scopedSessionName) : ws.fsReadFile(path));
         trackPendingPreviewRequest('read', reqId, { path, cycleId, reason: 'refresh' });
         if (shouldRefreshDiff) {
           const diffId = scopedSessionName ? ws.fsGitDiff(path, scopedSessionName) : ws.fsGitDiff(path);

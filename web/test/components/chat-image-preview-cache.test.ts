@@ -789,8 +789,106 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
     const stats = cache.getStats();
     expect(stats.memoryCacheSize).toBeLessThanOrEqual(CHAT_IMAGE_MEMORY_CACHE_LIMIT);
     expect(stats.activeLoadCount).toBe(0);
+    expect(stats.revalidationInFlightCount).toBe(0);
+    expect(stats.subscriberCount).toBe(0);
     expect(stats.pendingWritesCount).toBe(0);
     expect(stats.pendingDeletesCount).toBe(0);
     expect(stats.objectUrlRefCount).toBe(0);
+  });
+
+  it('revalidates same-path images with SWR, upgrades legacy IDB records, deduplicates within cooldown, handles ENOENT vs offline, and respects incognito', async () => {
+    const t0 = 80_000_000;
+    const key = 'server:s1\0/repo/diagram.png';
+    const events: Array<{ kind: string; dataUrl?: string; fileVersion?: string }> = [];
+    const unsub = cache.subscribe(key, (ev) => {
+      if (ev.kind === 'updated') events.push({ kind: ev.kind, dataUrl: ev.result.dataUrl, fileVersion: ev.fileVersion });
+      else events.push({ kind: ev.kind });
+    });
+
+    // 1. Seed initial image v1
+    await cache.get(
+      key,
+      async () => ({ dataUrl: 'data:image/png;base64,AAAA', alt: 'diagram.png', fileVersion: '100:1000' }),
+      t0,
+    );
+    await cache.flushWrites();
+
+    // 2. Cooldown blocks redundant immediate revalidation unless force: true
+    const revalidateFn = vi.fn(async () => ({ dataUrl: '', notModified: true, fileVersion: '100:1000' }));
+    const skipped = await cache.revalidate(key, revalidateFn, t0 + 200);
+    expect(skipped.status).toBe('skipped_cooldown');
+    expect(revalidateFn).not.toHaveBeenCalled();
+
+    // 3. Matching fileVersion returns not_modified with zero subscriber churn
+    const notMod = await cache.revalidate(key, revalidateFn, t0 + cache.revalidateCooldownMs + 10);
+    expect(notMod).toEqual({ status: 'not_modified', fileVersion: '100:1000' });
+    expect(revalidateFn).toHaveBeenCalledWith('100:1000');
+    expect(events).toHaveLength(0);
+
+    // 4. In-flight deduplication merges concurrent revalidations
+    let resolveSlow!: (v: { dataUrl: string; fileVersion: string }) => void;
+    const slowRevalidate = vi.fn(() => new Promise<{ dataUrl: string; fileVersion: string }>((resolve) => {
+      resolveSlow = resolve;
+    }));
+    const p1 = cache.revalidate(key, slowRevalidate, t0 + 5_000);
+    const p2 = cache.revalidate(key, slowRevalidate, t0 + 5_001);
+    expect(slowRevalidate).toHaveBeenCalledTimes(1);
+    resolveSlow({ dataUrl: 'data:image/png;base64,BBBB', fileVersion: '120:2000' });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe('updated');
+    expect(r2.status).toBe('updated');
+    expect(events).toEqual([{ kind: 'updated', dataUrl: 'data:image/png;base64,BBBB', fileVersion: '120:2000' }]);
+    await cache.flushWrites();
+
+    // 5. Simulated reload restores v2 and its fileVersion from IndexedDB
+    cache.clearMemory();
+    const restored = await cache.get(
+      key,
+      async () => { throw new Error('should_not_load'); },
+      t0 + 6_000,
+    );
+    expect(restored.dataUrl).toBe('data:image/png;base64,BBBB');
+    expect(restored.fileVersion).toBe('120:2000');
+
+    // 6. Legacy record without fileVersion (memory cleared, re-seeded with no version) upgrades smoothly
+    const legacyKey = 'server:s1\0/repo/legacy.png';
+    await cache.get(legacyKey, async () => ({ dataUrl: 'data:image/png;base64,OLD1' }), t0);
+    const upgraded = await cache.revalidate(
+      legacyKey,
+      async (ver) => {
+        expect(ver).toBeUndefined();
+        return { dataUrl: 'data:image/png;base64,NEW1', fileVersion: '200:3000' };
+      },
+      t0 + 10_000,
+    );
+    expect(upgraded.status).toBe('updated');
+    expect(cache.peek(legacyKey, t0 + 10_001)?.fileVersion).toBe('200:3000');
+
+    // 7. Offline/timeout error keeps cached image; explicit ENOENT deletes and notifies
+    const errRes = await cache.revalidate(key, async () => { throw new Error('timeout'); }, t0 + 20_000);
+    expect(errRes.status).toBe('error');
+    expect(cache.peek(key, t0 + 20_001)?.result.dataUrl).toBe('data:image/png;base64,BBBB');
+
+    const enoentErr = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    const delRes = await cache.revalidate(key, async () => { throw enoentErr; }, t0 + 25_000);
+    expect(delRes.status).toBe('deleted');
+    expect(cache.peek(key, t0 + 25_001)).toBeUndefined();
+    expect(events[events.length - 1]).toEqual({ kind: 'deleted' });
+
+    // 8. Incognito supports memory revalidation without writing to IndexedDB
+    const incKey = 'incognito:s1:sub\0/repo/inc.png';
+    await cache.get(incKey, async () => ({ dataUrl: 'data:image/png;base64,INC1', fileVersion: '10:1' }), t0, { persist: false });
+    const incUpd = await cache.revalidate(
+      incKey,
+      async () => ({ dataUrl: 'data:image/png;base64,INC2', fileVersion: '12:2' }),
+      t0 + 30_000,
+      { persist: false, force: true },
+    );
+    expect(incUpd.status).toBe('updated');
+    expect(cache.peek(incKey, t0 + 30_001)?.result.dataUrl).toBe('data:image/png;base64,INC2');
+
+    unsub();
+    expect(cache.getStats().subscriberCount).toBe(0);
+    expect(cache.getStats().revalidationInFlightCount).toBe(0);
   });
 });

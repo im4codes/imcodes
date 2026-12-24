@@ -43,7 +43,7 @@ import {
 } from '../util/haptics.js';
 import { WEB_UNLOCK_COALESCE_MS } from '@shared/scale-limits.js';
 import { isPreviewHandleRefreshableFailure } from '@shared/direct-file-transfer.js';
-import { forgetAttachmentPreview, getAttachmentPreview } from '../attachment-preview-cache.js';
+import { forgetAttachmentPreview, getAttachmentPreview, getAttachmentPreviewMeta } from '../attachment-preview-cache.js';
 import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 import { ConfirmButton } from './ConfirmButton.js';
 import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@shared/provider-auth.js';
@@ -167,9 +167,12 @@ import {
   __clearChatLocalImagePreviewCacheForTests,
   buildChatImageCacheKey,
   getCachedChatLocalImagePreview,
+  getSubscribedChatImagePathsForScope,
   invalidateChatLocalImagePreview,
   markChatLocalImagePreviewLoaded,
   peekCachedChatLocalImagePreview,
+  revalidateCachedChatLocalImagePreview,
+  subscribeChatLocalImagePreview,
 } from '../chat-image-preview-cache.js';
 import {
   ChatLocalImagePreview,
@@ -4504,6 +4507,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       ? `${cacheScope}:cwd:${workdir ?? ''}`
       : (serverId ? `${cacheScope}:cwd:${workdir ?? ''}` : cacheScope);
     const resolveKey = (path: string) => buildChatImageCacheKey(cacheScope, path, workdir);
+    const ATTACHMENT_PREVIEW_REVALIDATE_AFTER_MS = 10_000;
     const loader: ChatLocalImagePreviewLoader = (path: string) => {
       const cacheKey = resolveKey(path);
       const localPreviewUrl = getAttachmentPreview(path);
@@ -4567,8 +4571,87 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     loader.markLoaded = (path: string) => {
       markChatLocalImagePreviewLoaded(resolveKey(path));
     };
+    loader.revalidate = (path: string, opts?: { force?: boolean }) => {
+      if (!ws || typeof ws.fsReadFile !== 'function' || typeof ws.onMessage !== 'function') {
+        return Promise.resolve({ status: 'error' });
+      }
+      const now = Date.now();
+      const attachmentMeta = getAttachmentPreviewMeta(path);
+      // Avoid redundant round-trips for freshly uploaded composer attachments
+      // unless explicitly forced (e.g. new assistant message or manual retry) or aged.
+      if (attachmentMeta && !opts?.force && now - attachmentMeta.createdAt < ATTACHMENT_PREVIEW_REVALIDATE_AFTER_MS) {
+        return Promise.resolve({ status: 'skipped_cooldown' });
+      }
+      const cacheKey = resolveKey(path);
+      return revalidateCachedChatLocalImagePreview(
+        cacheKey,
+        (cachedVersion) => loadFsLocalImagePreview(ws, path, {
+          sessionName: fileScopeSessionName,
+          serverId: serverId ?? undefined,
+          chatFileReference: true,
+          cachedVersion,
+          timeoutMs: 30_000,
+          errorMessage: t('file_browser.preview_error'),
+          timeoutMessage: t('upload.download_timeout'),
+        }),
+        now,
+        {
+          force: opts?.force,
+          persist: !isIncognitoChat,
+          materializeStream: true,
+          onReplaced: attachmentMeta ? () => forgetAttachmentPreview(path) : undefined,
+          onDeleted: attachmentMeta ? () => forgetAttachmentPreview(path) : undefined,
+        },
+      );
+    };
+    loader.subscribe = (path: string, listener) => (
+      subscribeChatLocalImagePreview(resolveKey(path), listener)
+    );
     return loader;
   }, [fileScopeSessionName, isIncognitoChat, serverId, sessionId, t, workdir, ws]);
+
+  // Force-revalidate currently mounted local image previews whenever a new
+  // assistant message arrives (or finishes streaming) referencing the same path
+  // or basename, so overwritten images refresh immediately without reload.
+  const seenAssistantEventKeysRef = useRef<Set<string> | null>(null);
+  const lastAssistantScopeRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const scope = handleImagePreview.scopeKey ?? '';
+    if (lastAssistantScopeRef.current !== scope) {
+      lastAssistantScopeRef.current = scope;
+      seenAssistantEventKeysRef.current = new Set(
+        events
+          .filter((ev) => ev.type === 'assistant.text' && !(ev.payload as { streaming?: boolean } | undefined)?.streaming)
+          .map((ev) => ev.eventId),
+      );
+      return;
+    }
+    const seen = seenAssistantEventKeysRef.current ?? (seenAssistantEventKeysRef.current = new Set());
+    const cacheScope = isIncognitoChat
+      ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
+      : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
+    const subscribedPaths = getSubscribedChatImagePathsForScope(cacheScope);
+    if (subscribedPaths.length === 0) return;
+
+    const toRevalidate = new Set<string>();
+    for (const ev of events) {
+      if (ev.type !== 'assistant.text') continue;
+      const payload = ev.payload as { text?: string; streaming?: boolean } | undefined;
+      if (payload?.streaming || seen.has(ev.eventId)) continue;
+      seen.add(ev.eventId);
+      const text = typeof payload?.text === 'string' ? payload.text : '';
+      if (!text) continue;
+      for (const candidate of subscribedPaths) {
+        const base = candidate.split(/[/\\]/).pop() || candidate;
+        if (text.includes(candidate) || (base.length >= 3 && text.includes(base))) {
+          toRevalidate.add(candidate);
+        }
+      }
+    }
+    for (const targetPath of toRevalidate) {
+      void handleImagePreview.revalidate?.(targetPath, { force: true });
+    }
+  }, [events, handleImagePreview, isIncognitoChat, serverId, sessionId]);
 
   const handleDownload = useCallback<ChatPathDownloadHandler>(async (path: string) => {
     if (!serverId || !ws) throw new Error(t('upload.daemon_offline'));

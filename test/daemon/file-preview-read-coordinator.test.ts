@@ -10,6 +10,7 @@ import { PreviewReadPoolError, type PreviewReadWorkerDispatchOptions } from '../
 import type {
   ExternalRequestRecord,
   PreviewReadAssembleErrorInput,
+  PreviewReadAssembleNotModifiedInput,
   PreviewReadAssembleResultInput,
 } from '../../src/daemon/file-preview-read-coordinator.js';
 import type {
@@ -104,6 +105,18 @@ function makeCoordinator(pool: {
         status: 'ok',
         content: payload.mode === 'text' ? payload.content : undefined,
       };
+    },
+    assembleNotModified(input: PreviewReadAssembleNotModifiedInput): TestResponse {
+      return {
+        requestId: input.request.requestId,
+        path: input.request.rawPath,
+        resolvedPath: input.preflight.realPath,
+        status: 'ok',
+        notModified: true,
+        fileVersion: input.fileVersion,
+        size: input.preflight.size,
+        mtimeMs: input.preflight.mtimeMs,
+      } as unknown as TestResponse;
     },
     assembleError(input: PreviewReadAssembleErrorInput): TestResponse {
       return {
@@ -415,6 +428,95 @@ describe('PreviewReadCoordinator', () => {
       status: 'error',
       error: FS_READ_ERROR_CODES.PREVIEW_WORKER_UNAVAILABLE,
     });
+  });
+
+  it('returns notModified without dispatching snapshot worker when cachedVersion matches, and re-reads on mtimeMs or size change', async () => {
+    let currentSize = 11;
+    let currentMtimeMs = 1000.4;
+    const dispatches: PreviewReadWorkerJobInput[] = [];
+    const responses: Array<TestResponse & { notModified?: boolean; fileVersion?: string }> = [];
+    const pool = {
+      getQueueDepth: () => 0,
+      shutdown: vi.fn(async () => {}),
+      dispatch: vi.fn(async (input: PreviewReadWorkerJobInput) => {
+        dispatches.push(input);
+        if (input.phase === 'preflight') {
+          return {
+            ...preflight(input.rawPath),
+            size: currentSize,
+            mtimeMs: currentMtimeMs,
+            startSignature: `${currentMtimeMs}:${currentSize}`,
+          };
+        }
+        return {
+          ...snapshot(`${currentMtimeMs}:${currentSize}`),
+          size: currentSize,
+          mtimeMs: currentMtimeMs,
+          startSignature: `${currentMtimeMs}:${currentSize}`,
+          payload: { mode: 'text', content: `v-${currentSize}-${Math.floor(currentMtimeMs)}` },
+        };
+      }),
+    };
+    const coordinator = makeCoordinator(pool, responses);
+
+    // 1. Matching cachedVersion -> zero snapshot worker dispatch, returns notModified: true
+    coordinator.submit({ requestId: 'r-hit', path: '/img.png', cachedVersion: '11:1000' });
+    await flush();
+    await coordinator.fanout.flush();
+    expect(responses[0]).toMatchObject({
+      requestId: 'r-hit',
+      status: 'ok',
+      notModified: true,
+      fileVersion: '11:1000',
+      size: 11,
+      mtimeMs: 1000.4,
+    });
+    expect(dispatches.filter((d) => d.phase === 'snapshot')).toHaveLength(0);
+
+    // 2. Same size, different mtimeMs within same second -> snapshot dispatched
+    currentMtimeMs = 1250;
+    coordinator.submit({ requestId: 'r-mtime', path: '/img.png', cachedVersion: '11:1000' });
+    await flush();
+    await flush();
+    await coordinator.fanout.flush();
+    expect(responses[1]).toMatchObject({ requestId: 'r-mtime', status: 'ok', content: 'v-11-1250' });
+    expect(responses[1]?.notModified).toBeUndefined();
+    expect(dispatches.filter((d) => d.phase === 'snapshot')).toHaveLength(1);
+
+    // 3. Same mtimeMs, different size -> snapshot dispatched
+    currentSize = 42;
+    coordinator.submit({ requestId: 'r-size', path: '/img.png', cachedVersion: '11:1250' });
+    await flush();
+    await flush();
+    await coordinator.fanout.flush();
+    expect(responses[2]).toMatchObject({ requestId: 'r-size', status: 'ok', content: 'v-42-1250' });
+    expect(dispatches.filter((d) => d.phase === 'snapshot')).toHaveLength(2);
+
+    // 4. Coalesced preflight: request without cachedVersion gets snapshot while matching request gets notModified
+    coordinator.submit({ requestId: 'r-full', path: '/img.png' });
+    coordinator.submit({ requestId: 'r-cond', path: '/img.png', cachedVersion: '42:1250' });
+    await flush();
+    await flush();
+    await coordinator.fanout.flush();
+    const byId = new Map(responses.map((r) => [r.requestId, r]));
+    expect(byId.get('r-cond')?.notModified).toBe(true);
+    expect(byId.get('r-full')?.notModified).toBeUndefined();
+    expect(byId.get('r-full')?.content).toBe('v-42-1250');
+
+    // 5. Authority guard: mismatched registeredUploadPreview must NOT return notModified
+    coordinator.submit({
+      requestId: 'r-bad-auth',
+      path: '/img.png',
+      cachedVersion: '42:1250',
+      registeredUploadPreview: { realPath: '/real/other.png', size: 42, mtimeMs: 1250 },
+    });
+    await flush();
+    await flush();
+    await coordinator.fanout.flush();
+    const badAuthResp = responses.find((r) => r.requestId === 'r-bad-auth');
+    expect(badAuthResp?.notModified).toBeUndefined();
+
+    await coordinator.shutdown();
   });
 
   it('records external request state for admission deadlines', () => {

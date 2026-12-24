@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import {
   releaseChatImagePreviewUrl,
   retainChatImagePreviewUrl,
+  type ChatLocalImagePreviewUpdateEvent,
 } from '../chat-image-preview-cache.js';
 import { ImageLightbox } from './ImageLightbox.js';
 import {
@@ -16,6 +17,8 @@ import {
 export interface ChatLocalImagePreviewResult {
   dataUrl: string;
   alt?: string;
+  /** Deterministic `${size}:${floor(mtimeMs)}` version fingerprint from the daemon. */
+  fileVersion?: string;
   /**
    * tsk_5rf R2: streamed previews resolve a download-handle URL with a bounded
    * server-side TTL. The promise resolves long before the browser discovers the
@@ -30,13 +33,22 @@ export type ChatLocalImagePreviewPeek = (path: string) => {
   result: ChatLocalImagePreviewResult;
   isMaterialized: boolean;
   loaded: boolean;
+  fileVersion?: string;
+  lastRevalidatedAt?: number;
 } | undefined;
 
 export type ChatLocalImagePreviewMarkLoaded = (path: string) => void;
+export type ChatLocalImagePreviewRevalidate = (path: string, options?: { force?: boolean }) => Promise<unknown>;
+export type ChatLocalImagePreviewSubscribe = (
+  path: string,
+  listener: (event: ChatLocalImagePreviewUpdateEvent) => void,
+) => () => void;
 
 export type ChatLocalImagePreviewLoader = ((path: string) => Promise<ChatLocalImagePreviewResult | string>) & {
   peek?: ChatLocalImagePreviewPeek;
   markLoaded?: ChatLocalImagePreviewMarkLoaded;
+  revalidate?: ChatLocalImagePreviewRevalidate;
+  subscribe?: ChatLocalImagePreviewSubscribe;
   scopeKey?: string;
 };
 export type ChatLocalImagePreviewDownloadHandler = (path: string) => void | Promise<void>;
@@ -137,16 +149,41 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
     let cancelled = false;
     const isRetry = retryTick !== lastRetryTickRef.current;
     lastRetryTickRef.current = retryTick;
-    setLightboxOpen(false);
-    setShownPath(path);
+    if (!isRetry) {
+      setLightboxOpen(false);
+      setShownPath(path);
+    }
+
+    const unsubscribe = loadImagePreviewRef.current.subscribe?.(path, (event) => {
+      if (cancelled) return;
+      if (event.kind === 'deleted') {
+        onLoadFailedRef.current = undefined;
+        syncRetainedPreviewUrl(undefined);
+        setPreview({ status: 'error' });
+        setLightboxOpen(false);
+        return;
+      }
+      const nextUrl = event.result.dataUrl;
+      if (!nextUrl) return;
+      const nextAlt = event.result.alt || basename(path);
+      syncRetainedPreviewUrl(nextUrl);
+      onLoadFailedRef.current = event.result.onLoadFailed;
+      const nextState: Exclude<PreviewState, { status: 'loading' | 'error' }> = event.isMaterialized
+        ? { status: 'ok', dataUrl: nextUrl, alt: nextAlt }
+        : { status: 'pending', dataUrl: nextUrl, alt: nextAlt };
+      setPreview((current) => (samePreviewState(current, nextState) ? current : nextState));
+    });
+
     if (!isRetry) {
       const peeked = resolvePeekPreview(loadImagePreviewRef.current, path);
       if (peeked) {
         syncRetainedPreviewUrl(peeked.state.dataUrl);
         onLoadFailedRef.current = peeked.onLoadFailed;
         setPreview((current) => (samePreviewState(current, peeked.state) ? current : peeked.state));
+        void loadImagePreviewRef.current.revalidate?.(path);
         return () => {
           cancelled = true;
+          unsubscribe?.();
         };
       }
     }
@@ -173,6 +210,11 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
           dataUrl,
           alt: typeof result === 'string' ? basename(path) : (result.alt || basename(path)),
         });
+        // Also revalidate after an IndexedDB cache restore (fresh network loads
+        // are skipped automatically by the cache cooldown window).
+        if (!isRetry) {
+          void loadImagePreviewRef.current.revalidate?.(path);
+        }
       })
       .catch(() => {
         if (!cancelled) {
@@ -183,6 +225,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
 
     return () => {
       cancelled = true;
+      unsubscribe?.();
     };
   }, [path, effectScopeOrLoader, retryTick, syncRetainedPreviewUrl]);
 
@@ -204,13 +247,32 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
       setShown(preview);
       return;
     }
+    let cancelled = false;
+    const unsubscribeShown = loadImagePreviewRef.current.subscribe?.(shownPath, (event) => {
+      if (cancelled) return;
+      if (event.kind === 'deleted') {
+        syncRetainedShownUrl(undefined);
+        setShown({ status: 'error' });
+        return;
+      }
+      if (!event.result.dataUrl) return;
+      syncRetainedShownUrl(event.result.dataUrl);
+      setShown({
+        status: 'ok',
+        dataUrl: event.result.dataUrl,
+        alt: event.result.alt || basename(shownPath),
+      });
+    });
     const peeked = resolvePeekPreview(loadImagePreviewRef.current, shownPath);
     if (peeked) {
       syncRetainedShownUrl(peeked.state.dataUrl);
       setShown({ status: 'ok', dataUrl: peeked.state.dataUrl, alt: peeked.state.alt });
-      return;
+      void loadImagePreviewRef.current.revalidate?.(shownPath);
+      return () => {
+        cancelled = true;
+        unsubscribeShown?.();
+      };
     }
-    let cancelled = false;
     syncRetainedShownUrl(undefined);
     setShown({ status: 'loading' });
     loadImagePreviewRef.current(shownPath)
@@ -228,6 +290,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
           dataUrl,
           alt: typeof result === 'string' ? basename(shownPath) : (result.alt || basename(shownPath)),
         });
+        void loadImagePreviewRef.current.revalidate?.(shownPath);
       })
       .catch(() => {
         if (!cancelled) {
@@ -237,6 +300,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
       });
     return () => {
       cancelled = true;
+      unsubscribeShown?.();
     };
   }, [lightboxOpen, shownPath, path, preview, effectScopeOrLoader, syncRetainedShownUrl]);
 
@@ -245,6 +309,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
     setShownPath(path);
     setShown(preview);
     setLightboxOpen(true);
+    void loadImagePreviewRef.current.revalidate?.(path);
   }, [path, preview]);
 
   const closeLightbox = useCallback(() => {

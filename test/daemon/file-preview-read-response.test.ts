@@ -61,7 +61,10 @@ describe('file-preview read public response assembly', () => {
       status: 'ok',
       content: 'hello world',
       downloadId: expect.any(String),
+      size: 11,
       mtime: 1000,
+      mtimeMs: 1000,
+      fileVersion: '11:1000',
     });
     expect(response).not.toHaveProperty('encoding');
   });

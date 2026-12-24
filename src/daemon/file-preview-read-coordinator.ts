@@ -2,6 +2,7 @@ import type { RegisteredUploadPreview } from './file-transfer-handler.js';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve as resolvePath } from 'node:path';
 import { FS_READ_ERROR_CODES, FS_READ_PREVIEW_REASONS, type FsReadErrorCode } from '../../shared/fs-read-error-codes.js';
+import { formatFilePreviewVersion } from '../../shared/file-preview-version.js';
 import type { FsReadResponse } from '../shared/transport/fs.js';
 import {
   DEFAULT_PREVIEW_READ_ATTACHED_CAP,
@@ -67,6 +68,7 @@ export interface ExternalRequestRecord {
   terminal: boolean;
   attachmentState: PreviewReadAttachmentState | null;
   registeredUploadPreview?: RegisteredUploadPreview;
+  cachedVersion?: string;
 }
 
 export interface PreviewReadPreflightJobRecord {
@@ -91,6 +93,12 @@ export interface PreviewReadAssembleResultInput {
   fromCache: boolean;
 }
 
+export interface PreviewReadAssembleNotModifiedInput {
+  request: ExternalRequestRecord;
+  preflight: PreviewReadPreflightSuccess;
+  fileVersion: string;
+}
+
 export interface PreviewReadAssembleErrorInput {
   requestId: string;
   rawPath: string;
@@ -103,6 +111,7 @@ export interface PreviewReadCoordinatorOptions<TResponse extends object> {
   errorCodes: PreviewReadCoordinatorErrorCodes;
   send(response: TResponse): void | Promise<void>;
   assembleResult(input: PreviewReadAssembleResultInput): TResponse;
+  assembleNotModified?(input: PreviewReadAssembleNotModifiedInput): TResponse;
   assembleError(input: PreviewReadAssembleErrorInput): TResponse;
   pool?: Pick<PreviewReadWorkerPool, 'dispatch' | 'getQueueDepth' | 'shutdown'>;
   admission?: PreviewReadAdmissionController;
@@ -136,6 +145,7 @@ export class PreviewReadCoordinator<TResponse extends object> {
 
   private readonly errorCodes: PreviewReadCoordinatorErrorCodes;
   private readonly assembleResult: (input: PreviewReadAssembleResultInput) => TResponse;
+  private readonly assembleNotModified?: (input: PreviewReadAssembleNotModifiedInput) => TResponse;
   private readonly assembleError: (input: PreviewReadAssembleErrorInput) => TResponse;
   private readonly externalRequests = new Map<string, ExternalRequestRecord>();
   private readonly preflightJobs = new Map<string, PreviewReadPreflightJobRecord>();
@@ -149,6 +159,7 @@ export class PreviewReadCoordinator<TResponse extends object> {
     this.drain = options.drain ?? new PreviewReadDrainController();
     this.attachedCap = Math.max(1, Math.trunc(options.attachedCap ?? this.admission.attachedCap ?? DEFAULT_PREVIEW_READ_ATTACHED_CAP));
     this.assembleResult = options.assembleResult;
+    this.assembleNotModified = options.assembleNotModified;
     this.assembleError = options.assembleError;
     this.fanout = options.fanout ?? new PreviewReadFanOutDispatcher<TResponse>({
       clock: options.clock ?? realFanOutClock,
@@ -163,7 +174,7 @@ export class PreviewReadCoordinator<TResponse extends object> {
     });
   }
 
-  submit(input: { requestId?: unknown; path?: unknown; registeredUploadPreview?: RegisteredUploadPreview }): PreviewReadSubmitResult {
+  submit(input: { requestId?: unknown; path?: unknown; registeredUploadPreview?: RegisteredUploadPreview; cachedVersion?: string }): PreviewReadSubmitResult {
     if (typeof input.requestId !== 'string' || input.requestId.length === 0) {
       return { accepted: false, suppressed: true };
     }
@@ -196,6 +207,9 @@ export class PreviewReadCoordinator<TResponse extends object> {
       terminal: false,
       attachmentState: null,
       registeredUploadPreview: input.registeredUploadPreview,
+      ...(typeof input.cachedVersion === 'string' && input.cachedVersion.length > 0
+        ? { cachedVersion: input.cachedVersion }
+        : {}),
     };
     this.externalRequests.set(record.requestId, record);
     this.fanout.register({
@@ -301,6 +315,28 @@ export class PreviewReadCoordinator<TResponse extends object> {
   }
 
   private attachToSnapshot(record: ExternalRequestRecord, preflight: PreviewReadPreflightSuccess): void {
+    const fileVersion = formatFilePreviewVersion(preflight.size, preflight.mtimeMs);
+    const uploadAuthorityValid = !record.registeredUploadPreview || (
+      record.registeredUploadPreview.realPath === preflight.realPath
+      && record.registeredUploadPreview.size === preflight.size
+      && record.registeredUploadPreview.mtimeMs === preflight.mtimeMs
+    );
+    if (
+      record.cachedVersion
+      && fileVersion
+      && record.cachedVersion === fileVersion
+      && uploadAuthorityValid
+      && this.assembleNotModified
+    ) {
+      record.attachmentState = { phase: 'terminal', reason: 'not_modified' };
+      this.fanout.sendTerminal(record.requestId, () => this.assembleNotModified!({
+        request: record,
+        preflight,
+        fileVersion,
+      }), 'not_modified');
+      return;
+    }
+
     const generation = this.cache.getGeneration(preflight.realPath);
     const cached = this.cache.getCached(preflight.realPath, preflight.startSignature);
     if (cached) {
@@ -523,16 +559,34 @@ export class DefaultPreviewReadCoordinator {
         snapshot,
         registeredUploadPreview: request.registeredUploadPreview,
       })),
+      assembleNotModified: ({ request, preflight, fileVersion }) => ({
+        type: 'fs.read_response',
+        requestId: request.requestId,
+        path: request.rawPath,
+        resolvedPath: preflight.realPath,
+        status: 'ok',
+        notModified: true,
+        size: preflight.size,
+        mtime: preflight.mtimeMs,
+        mtimeMs: preflight.mtimeMs,
+        fileVersion,
+      }),
       assembleError: assembleDefaultError,
       ...(pool ? { pool } : {}),
     });
   }
 
-  handle(path: unknown, requestId: unknown, send: FsReadSend, registeredUploadPreview?: RegisteredUploadPreview): void {
+  handle(
+    path: unknown,
+    requestId: unknown,
+    send: FsReadSend,
+    registeredUploadPreview?: RegisteredUploadPreview,
+    cachedVersion?: string,
+  ): void {
     if (typeof requestId === 'string' && requestId.length > 0) {
       this.sendByRequestId.set(requestId, send);
     }
-    this.coordinator.submit({ path, requestId, registeredUploadPreview });
+    this.coordinator.submit({ path, requestId, registeredUploadPreview, cachedVersion });
   }
 
   invalidatePath(realPath: string): void {

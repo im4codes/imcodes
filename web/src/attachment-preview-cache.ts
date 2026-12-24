@@ -13,7 +13,12 @@ const IMAGE_NAME_PATTERN = /\.(png|jpe?g|gif|webp|bmp|avif|heic|heif|svg)$/i;
 /** Enough for any realistic draft; the oldest URLs are revoked past this. */
 const MAX_CACHED_PREVIEWS = 40;
 
-const previews = new Map<string, string>();
+interface AttachmentPreviewEntry {
+  url: string;
+  createdAt: number;
+}
+
+const previews = new Map<string, AttachmentPreviewEntry>();
 
 export function isPreviewableImageName(name: string): boolean {
   return IMAGE_NAME_PATTERN.test(name.trim());
@@ -28,7 +33,7 @@ export function rememberAttachmentPreview(path: string, file: Blob & { name?: st
   // this preview belongs to (the transfer has already committed).
   let url: string;
   try { url = URL.createObjectURL(file); } catch { return; }
-  previews.set(path, url);
+  previews.set(path, { url, createdAt: Date.now() });
   while (previews.size > MAX_CACHED_PREVIEWS) {
     const oldest = previews.keys().next().value;
     if (oldest === undefined) break;
@@ -37,12 +42,17 @@ export function rememberAttachmentPreview(path: string, file: Blob & { name?: st
 }
 
 export function getAttachmentPreview(path: string): string | undefined {
-  return previews.get(path);
+  return previews.get(path)?.url;
+}
+
+export function getAttachmentPreviewMeta(path: string): { url: string; createdAt: number } | undefined {
+  const entry = previews.get(path);
+  return entry ? { url: entry.url, createdAt: entry.createdAt } : undefined;
 }
 
 export function forgetAttachmentPreview(path: string): void {
-  const url = previews.get(path);
-  if (url === undefined) return;
+  const entry = previews.get(path);
+  if (!entry) return;
   previews.delete(path);
-  try { URL.revokeObjectURL(url); } catch { /* already gone */ }
+  try { URL.revokeObjectURL(entry.url); } catch { /* already gone */ }
 }
