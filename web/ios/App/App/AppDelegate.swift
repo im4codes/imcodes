@@ -209,6 +209,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             completionHandler()
             return
         }
+        if response.actionIdentifier == Self.viewQuestionActionId {
+            self.registerLocalPluginsIfNeeded()
+            ShareReceiverPlugin.shared.drainInboxFilesIfNeeded()
+            ShareReceiverPlugin.shared.flushToWebView()
+            self.forwardCapacitorDidReceive(response)
+            completionHandler()
+            return
+        }
         if Self.isShareInboxNotification(response.notification.request) {
             self.handleShareInboxNotification()
         } else {
@@ -1801,6 +1809,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     static let askQuestionCategoryId = "IMCODES_ASK_QUESTION"
     static let askQuestionReplyOnlyCategoryId = "IMCODES_ASK_QUESTION_REPLY"
     static let approveRecommendedActionId = "IMCODES_APPROVE_RECOMMENDED"
+    static let viewQuestionActionId = "IMCODES_VIEW_QUESTION"
     static let voiceReplyActionId = "IMCODES_VOICE_REPLY"
     static let directReplyActionId = "IMCODES_DIRECT_REPLY"
     private static let pushReplyLogger = Logger(subsystem: "com.im.codes", category: "PushReply")
@@ -1866,15 +1875,27 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         return origin
     }
 
-    private static func localizedNotificationActionStrings() -> (approve: String, voiceReply: String, reply: String, send: String, placeholder: String, failedTitle: String, failedBody: String) {
+    private static func localizedNotificationActionStrings() -> (approve: String, viewQuestion: String, voiceReply: String, reply: String, send: String, placeholder: String, failedTitle: String, failedBody: String) {
         let lang = (Locale.preferredLanguages.first ?? "en").lowercased()
         if lang.hasPrefix("zh-hant") || lang.hasPrefix("zh-tw") || lang.hasPrefix("zh-hk") || lang.hasPrefix("zh-mo") {
-            return ("批准推薦", "語音回覆", "回覆", "傳送", "輸入回覆...", "回覆發送失敗", "請打開應用後重試。")
+            return ("批准推薦", "檢視完整問題", "語音回覆", "回覆", "傳送", "輸入回覆...", "回覆發送失敗", "請打開應用後重試。")
         }
         if lang.hasPrefix("zh") {
-            return ("批准推荐", "语音回复", "回复", "发送", "输入回复...", "回复发送失败", "请打开应用后重试。")
+            return ("批准推荐", "查看完整问题", "语音回复", "回复", "发送", "输入回复...", "回复发送失败", "请打开应用后重试。")
         }
-        return ("Approve Recommended", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+        if lang.hasPrefix("ja") {
+            return ("Approve Recommended", "全文を見る", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+        }
+        if lang.hasPrefix("ko") {
+            return ("Approve Recommended", "전체 질문 보기", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+        }
+        if lang.hasPrefix("es") {
+            return ("Approve Recommended", "Ver pregunta completa", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+        }
+        if lang.hasPrefix("ru") {
+            return ("Approve Recommended", "Показать полностью", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+        }
+        return ("Approve Recommended", "View Full Question", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
     }
 
     static func registerInteractiveNotificationCategories() {
@@ -1883,6 +1904,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             identifier: approveRecommendedActionId,
             title: strings.approve,
             options: [.authenticationRequired]
+        )
+        let viewQuestionAction = UNNotificationAction(
+            identifier: viewQuestionActionId,
+            title: strings.viewQuestion,
+            options: [.foreground]
         )
         let voiceReplyAction = UNNotificationAction(
             identifier: voiceReplyActionId,
@@ -1898,13 +1924,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         )
         let askCategory = UNNotificationCategory(
             identifier: askQuestionCategoryId,
-            actions: [approveAction, voiceReplyAction, replyAction],
+            actions: [approveAction, viewQuestionAction, voiceReplyAction, replyAction],
             intentIdentifiers: [],
             options: []
         )
         let askReplyOnlyCategory = UNNotificationCategory(
             identifier: askQuestionReplyOnlyCategoryId,
-            actions: [voiceReplyAction, replyAction],
+            actions: [viewQuestionAction, voiceReplyAction, replyAction],
             intentIdentifiers: [],
             options: []
         )
