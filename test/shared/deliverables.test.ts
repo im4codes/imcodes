@@ -41,9 +41,13 @@ describe('shared/deliverables', () => {
     expect(isSafeDeliverableUrl(`https://example.com/${'a'.repeat(DELIVERABLE_LIMITS.MAX_URL_CHARS)}`)).toBe(false);
   });
 
-  it('normalizes tags with deduplication and bounds', () => {
+  it('normalizes tags with deduplication, bounds, and jsonb safety', () => {
     expect(normalizeDeliverableTags(undefined)).toEqual([]);
     expect(normalizeDeliverableTags(['  video ', 'Video', '', 'release'])).toEqual(['video', 'release']);
+    expect(normalizeDeliverableTags(['🚀', 'path\\sub', '100%_tag', 'say"hi'])).toEqual(['🚀', 'path\\sub', '100%_tag', 'say"hi']);
+    expect(normalizeDeliverableTags(['bad\0tag'])).toBeNull();
+    expect(normalizeDeliverableTags(['\ud800'])).toBeNull();
+    expect(normalizeDeliverableTags(['\udc00'])).toBeNull();
     expect(normalizeDeliverableTags('bad')).toBeNull();
     expect(normalizeDeliverableTags(['a'.repeat(DELIVERABLE_LIMITS.MAX_TAG_CHARS + 1)])).toBeNull();
     expect(normalizeDeliverableTags(Array.from({ length: DELIVERABLE_LIMITS.MAX_TAGS + 1 }, (_, i) => `t${i}`))).toBeNull();

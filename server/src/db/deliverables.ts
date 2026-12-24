@@ -389,13 +389,7 @@ export async function listDeliverables(
     where.push(`(
       d.title ILIKE ${patternParam} ESCAPE '\\'
       OR d.summary ILIKE ${patternParam} ESCAPE '\\'
-      OR EXISTS (
-        SELECT 1
-        FROM jsonb_array_elements_text(
-          CASE WHEN jsonb_typeof(d.tags_json::jsonb) = 'array' THEN d.tags_json::jsonb ELSE '[]'::jsonb END
-        ) AS tag_val
-        WHERE tag_val ILIKE ${patternParam} ESCAPE '\\'
-      )
+      OR deliverable_tags_match_ilike(d.tags_json, ${patternParam})
       OR EXISTS (
         SELECT 1 FROM deliverable_items di
         WHERE di.deliverable_id = d.id
@@ -505,6 +499,12 @@ export async function getDeliverable(
   });
 }
 
+export type AuthorizeEffectiveOriginFn = (args: {
+  tx: Database;
+  serverIds: string[];
+  linkedOrigin: { serverId: string | null; sessionName: string | null } | null;
+}) => Promise<boolean>;
+
 export async function recordDeliverable(
   db: Database,
   params: {
@@ -512,6 +512,7 @@ export async function recordDeliverable(
     input: RecordDeliverableInput;
     restrictServerId?: string;
     restrictSessionName?: string;
+    authorizeEffectiveOrigin?: AuthorizeEffectiveOriginFn;
     now?: number;
   },
 ): Promise<RecordDeliverableDbResult> {
@@ -566,11 +567,6 @@ export async function recordDeliverable(
         ? (input.pinned ? (existing.pinned ? toNullableNumber(existing.pinned_at) ?? now : now) : null)
         : toNullableNumber(existing.pinned_at);
       const nextServerId = input.serverId !== undefined ? (input.serverId ?? null) : existing.server_id;
-      const nextServerName = input.serverName !== undefined
-        ? (input.serverName ?? null)
-        : (nextServerId !== existing.server_id
-          ? await lookupServerName(tx, nextServerId, serverNameCache)
-          : (existing.server_name ?? await lookupServerName(tx, nextServerId, serverNameCache)));
       const nextSessionName = input.sessionName !== undefined ? (input.sessionName ?? null) : existing.session_name;
       const nextProjectName = input.projectName !== undefined ? (input.projectName ?? null) : existing.project_name;
       const nextProjectDir = input.projectDir !== undefined ? (input.projectDir ?? null) : existing.project_dir;
@@ -581,6 +577,44 @@ export async function recordDeliverable(
           sourceEventId: input.sourceEventId,
           sourceEventTs: input.sourceEventTs,
         });
+
+      const settingEventLink =
+        (input.sourceEventId !== undefined && input.sourceEventId !== null)
+        || (input.sourceEventTs !== undefined && input.sourceEventTs !== null);
+      if (settingEventLink && nextSourceEventId && (!nextServerId || !nextSessionName)) {
+        return { status: 'invalid', message: 'sourceEventId requires serverId and sessionName' };
+      }
+
+      const serverIdsToAuth = new Set<string>();
+      const serverChanged = input.serverId !== undefined && nextServerId !== existing.server_id;
+      if (serverChanged && nextServerId) {
+        serverIdsToAuth.add(nextServerId);
+      }
+      if (input.items && input.items.length > 0) {
+        for (const candidate of input.items) {
+          const effServer = candidate.serverId !== undefined ? (candidate.serverId ?? null) : nextServerId;
+          if (effServer) serverIdsToAuth.add(effServer);
+        }
+      }
+      const linkedOrigin = settingEventLink && nextSourceEventId
+        ? { serverId: nextServerId, sessionName: nextSessionName }
+        : null;
+      if (params.authorizeEffectiveOrigin && (serverIdsToAuth.size > 0 || linkedOrigin)) {
+        const ok = await params.authorizeEffectiveOrigin({
+          tx,
+          serverIds: [...serverIdsToAuth],
+          linkedOrigin,
+        });
+        if (!ok) return { status: 'forbidden' };
+      }
+
+      const nextServerName = input.serverName !== undefined
+        ? (input.serverName ?? null)
+        : (serverChanged
+          ? await lookupServerName(tx, nextServerId, serverNameCache)
+          : (existing.server_name ?? (nextServerId && serverIdsToAuth.has(nextServerId)
+            ? await lookupServerName(tx, nextServerId, serverNameCache)
+            : null)));
 
       let resultItems: DeliverableItem[];
       if (input.items && input.items.length > 0) {
@@ -679,15 +713,37 @@ export async function recordDeliverable(
     }
 
     const id = randomUUID();
-    const serverId = input.serverId ?? null;
-    const serverName = input.serverName !== undefined
-      ? (input.serverName ?? null)
-      : await lookupServerName(tx, serverId, serverNameCache);
+    const serverId = input.serverId ?? params.restrictServerId ?? null;
+    const sessionName = input.sessionName ?? params.restrictSessionName ?? null;
     const pinned = Boolean(input.pinned);
     const pinnedAt = pinned ? now : null;
     const source: DeliverableSource = input.source ?? DELIVERABLE_SOURCES.MCP;
     const sourceEventId = input.sourceEventId ?? null;
     const sourceEventTs = sourceEventId ? (input.sourceEventTs ?? null) : null;
+
+    if (sourceEventId && (!serverId || !sessionName)) {
+      return { status: 'invalid', message: 'sourceEventId requires serverId and sessionName' };
+    }
+
+    const createServerIds = new Set<string>();
+    if (serverId) createServerIds.add(serverId);
+    for (const candidate of input.items) {
+      const effServer = candidate.serverId !== undefined ? (candidate.serverId ?? null) : serverId;
+      if (effServer) createServerIds.add(effServer);
+    }
+    const createLinkedOrigin = sourceEventId ? { serverId, sessionName } : null;
+    if (params.authorizeEffectiveOrigin && (createServerIds.size > 0 || createLinkedOrigin)) {
+      const ok = await params.authorizeEffectiveOrigin({
+        tx,
+        serverIds: [...createServerIds],
+        linkedOrigin: createLinkedOrigin,
+      });
+      if (!ok) return { status: 'forbidden' };
+    }
+
+    const serverName = input.serverName !== undefined
+      ? (input.serverName ?? null)
+      : await lookupServerName(tx, serverId, serverNameCache);
 
     const inserted = await tx.queryOne<DeliverableRow>(`
       INSERT INTO deliverables (
@@ -705,7 +761,7 @@ export async function recordDeliverable(
       params.userId,
       serverId,
       serverName,
-      input.sessionName ?? null,
+      sessionName,
       input.projectName ?? null,
       input.projectDir ?? null,
       sourceEventId,
@@ -741,6 +797,7 @@ export async function updateDeliverable(
     patch: UpdateDeliverableInput;
     restrictServerId?: string;
     restrictSessionName?: string;
+    authorizeEffectiveOrigin?: AuthorizeEffectiveOriginFn;
     now?: number;
   },
 ): Promise<UpdateDeliverableDbResult> {
@@ -780,6 +837,32 @@ export async function updateDeliverable(
         sourceEventId: patch.sourceEventId,
         sourceEventTs: patch.sourceEventTs,
       });
+
+    const settingEventLink =
+      (patch.sourceEventId !== undefined && patch.sourceEventId !== null)
+      || (patch.sourceEventTs !== undefined && patch.sourceEventTs !== null);
+    if (settingEventLink && nextSourceEventId && (!existing.server_id || !existing.session_name)) {
+      return { status: 'invalid', message: 'sourceEventId requires serverId and sessionName' };
+    }
+
+    const serverIdsToAuth = new Set<string>();
+    if (patch.items !== undefined) {
+      for (const candidate of patch.items) {
+        const effServer = candidate.serverId !== undefined ? (candidate.serverId ?? null) : existing.server_id;
+        if (effServer) serverIdsToAuth.add(effServer);
+      }
+    }
+    const linkedOrigin = settingEventLink && nextSourceEventId
+      ? { serverId: existing.server_id, sessionName: existing.session_name }
+      : null;
+    if (params.authorizeEffectiveOrigin && (serverIdsToAuth.size > 0 || linkedOrigin)) {
+      const ok = await params.authorizeEffectiveOrigin({
+        tx,
+        serverIds: [...serverIdsToAuth],
+        linkedOrigin,
+      });
+      if (!ok) return { status: 'forbidden' };
+    }
 
     let items: DeliverableItem[];
     if (patch.items !== undefined) {

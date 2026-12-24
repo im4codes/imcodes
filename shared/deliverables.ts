@@ -283,6 +283,21 @@ export function classifyDeliverableMediaCategory(
   return DELIVERABLE_MEDIA_CATEGORIES.OTHER;
 }
 
+function hasUnsafeJsonbCodeUnit(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0) return true;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function normalizeDeliverableTags(raw: unknown): string[] | null {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) return null;
@@ -292,6 +307,7 @@ export function normalizeDeliverableTags(raw: unknown): string[] | null {
     if (typeof entry !== 'string') return null;
     const tag = entry.trim();
     if (!tag) continue;
+    if (hasUnsafeJsonbCodeUnit(tag)) return null;
     if (tag.length > DELIVERABLE_LIMITS.MAX_TAG_CHARS) return null;
     const key = tag.toLowerCase();
     if (seen.has(key)) continue;

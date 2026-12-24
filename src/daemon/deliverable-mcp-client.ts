@@ -174,9 +174,11 @@ export async function deliverableMcpRecord(
 ): Promise<DeliverableRecordResult> {
   const endpoint = await getEndpoint(options);
   if ('status' in endpoint) return endpoint;
+  const shouldDefaultServerId =
+    input.serverId === undefined && !input.deliverableId && !input.dedupKey;
   const payload: RecordDeliverableInput = {
     ...input,
-    serverId: input.serverId ?? endpoint.serverId,
+    ...(shouldDefaultServerId ? { serverId: endpoint.serverId } : {}),
   };
   const res = await request(endpoint, 'POST', '', new URLSearchParams(), options, payload);
   if (res.status !== 'ok') return res;

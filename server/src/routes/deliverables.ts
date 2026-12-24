@@ -293,12 +293,16 @@ deliverablesRoutes.post(DELIVERABLES_SUBPATH, requireAuth(), async (c) => {
     return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD }, 400);
   }
 
-  const bodyServerIdRes = readOptionalBoundedString(body.serverId ?? c.req.query('serverId'), DELIVERABLE_LIMITS.MAX_ID_CHARS, true);
+  const routingServerId = c.req.query('serverId')?.trim() || undefined;
+  if (routingServerId && routingServerId.length > DELIVERABLE_LIMITS.MAX_ID_CHARS) {
+    return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid serverId' }, 400);
+  }
+  const bodyServerIdRes = readOptionalBoundedString(body.serverId, DELIVERABLE_LIMITS.MAX_ID_CHARS, true);
   if (!bodyServerIdRes.ok) return c.json({ error: DELIVERABLE_ERRORS.INVALID_PAYLOAD, detail: 'invalid serverId' }, 400);
-  const targetServerId = bodyServerIdRes.value ?? undefined;
 
+  // Separate pod-sticky routing query serverId from persisted body.serverId.
   const authority = await resolveDaemonCallerAuthority(c, {
-    targetServerId,
+    targetServerId: bodyServerIdRes.value ?? routingServerId,
     allowOwnerCrossServer: true,
   });
   if (!authority.ok) return daemonScopeFailure(c, authority);
@@ -392,33 +396,21 @@ deliverablesRoutes.post(DELIVERABLES_SUBPATH, requireAuth(), async (c) => {
     if (effectiveServerId && effectiveServerId !== authority.sourceServerId) {
       return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
     }
-    effectiveServerId = authority.sourceServerId;
     if (authority.claims.shareTarget.kind !== 'server') {
       restrictSessionName = authority.claims.sessionName;
       if (effectiveSessionName && effectiveSessionName !== authority.claims.sessionName) {
         return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
       }
-      effectiveSessionName = authority.claims.sessionName;
     }
   }
 
-  // Authorize every referenced server (parent + every child item) BEFORE DB reads server names.
-  const referencedServers: Array<string | null | undefined> = [
+  // Fast pre-check for explicitly supplied server IDs before DB lock/create.
+  const explicitServers: Array<string | null | undefined> = [
     effectiveServerId,
     ...(items ?? []).map((it) => it.serverId),
   ];
-  if (!await authorizeReferencedServers(c.env.DB, authority, referencedServers)) {
+  if (!await authorizeReferencedServers(c.env.DB, authority, explicitServers)) {
     return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
-  }
-
-  // Authorize linked message session when caller supplies event coordinates.
-  if (
-    (eventIdRes.value !== undefined && eventIdRes.value !== null)
-    || (sourceEventTs !== undefined && sourceEventTs !== null)
-  ) {
-    if (!await authorizeLinkedSession(c.env.DB, authority, effectiveServerId, effectiveSessionName)) {
-      return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
-    }
   }
 
   const input: RecordDeliverableInput = {
@@ -440,11 +432,21 @@ deliverablesRoutes.post(DELIVERABLES_SUBPATH, requireAuth(), async (c) => {
     ...(items !== undefined ? { items } : {}),
   };
 
+  // Authorize locked effective parent/inherited item servers and linked session inside transaction.
   const result = await recordDeliverable(c.env.DB, {
     userId: authority.actorUserId,
     input,
     restrictServerId,
     restrictSessionName,
+    authorizeEffectiveOrigin: async ({ tx, serverIds, linkedOrigin }) => {
+      if (serverIds.length > 0 && !await authorizeReferencedServers(tx, authority, serverIds)) {
+        return false;
+      }
+      if (linkedOrigin && !await authorizeLinkedSession(tx, authority, linkedOrigin.serverId, linkedOrigin.sessionName)) {
+        return false;
+      }
+      return true;
+    },
   });
   if (result.status === 'not_found') return c.json({ error: DELIVERABLE_ERRORS.NOT_FOUND }, 404);
   if (result.status === 'forbidden') return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
@@ -532,22 +534,22 @@ deliverablesRoutes.patch(`${DELIVERABLES_SUBPATH}/:id`, requireAuth(), async (c)
     patch.items = parsedItems.items;
   }
 
-  if (
-    (patch.sourceEventId !== undefined && patch.sourceEventId !== null)
-    || (patch.sourceEventTs !== undefined && patch.sourceEventTs !== null)
-  ) {
-    if (!await authorizeLinkedSession(c.env.DB, authority, existing.serverId, existing.sessionName)) {
-      return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
-    }
-  }
-
-  // Enforce participant scope inside the DB transaction row lock to eliminate TOCTOU.
+  // Enforce participant scope and authorize effective inherited servers/session inside the DB row lock.
   const result = await updateDeliverable(c.env.DB, {
     id,
     userId: authority.actorUserId,
     patch,
     restrictServerId,
     restrictSessionName,
+    authorizeEffectiveOrigin: async ({ tx, serverIds, linkedOrigin }) => {
+      if (serverIds.length > 0 && !await authorizeReferencedServers(tx, authority, serverIds)) {
+        return false;
+      }
+      if (linkedOrigin && !await authorizeLinkedSession(tx, authority, linkedOrigin.serverId, linkedOrigin.sessionName)) {
+        return false;
+      }
+      return true;
+    },
   });
   if (result.status === 'not_found') return c.json({ error: DELIVERABLE_ERRORS.NOT_FOUND }, 404);
   if (result.status === 'forbidden') return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);

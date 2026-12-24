@@ -12,7 +12,8 @@ import {
   recordDeliverable,
   updateDeliverable,
 } from '../src/db/deliverables.js';
-import { DELIVERABLE_ERRORS } from '../../shared/deliverables.js';
+import { DELIVERABLE_ERRORS, normalizeDeliverableTags } from '../../shared/deliverables.js';
+import { deliverableMcpRecord } from '../../src/daemon/deliverable-mcp-client.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIGRATION_161_PATH = resolve(__dirname, '../src/db/migrations/161_deliverables.sql');
@@ -173,6 +174,61 @@ describe('deliverables DB & migration 161 on real PostgreSQL', () => {
         expect(pinByKey.deliverable.sourceEventId).toBe('evt-10');
         expect(pinByKey.deliverable.sourceEventTs).toBe(999);
 
+        // Real deliverableMcpRecord from machine B (with ?serverId=srv-2) preserves machine A origin & event link.
+        const dbRef = db;
+        const { Hono } = await import('hono');
+        const { vi } = await import('vitest');
+        vi.doMock('../src/security/authorization.js', () => ({
+          requireAuth: () => async (c: { set: (k: string, v: string) => void }, next: () => Promise<void>) => {
+            c.set('userId', 'user-a');
+            c.set('role', 'member');
+            await next();
+          },
+          resolveServerRole: async () => 'owner',
+        }));
+        vi.doMock('../src/security/daemon-scope.js', () => ({
+          resolveDaemonCallerAuthority: async () => ({
+            ok: true,
+            kind: 'owner_daemon',
+            isDaemon: true,
+            userId: 'user-a',
+            actorUserId: 'user-a',
+            sourceServerId: 'srv-2',
+          }),
+          daemonScopeFailure: (c: { json: (b: unknown, s: number) => Response }, res: { error: string; status: number }) => (
+            c.json({ error: res.error }, res.status)
+          ),
+        }));
+        vi.doMock('../src/routes/timeline-session-access.js', () => ({
+          authorizeTimelineSession: async () => ({ ok: true }),
+        }));
+        const { deliverablesRoutes } = await import('../src/routes/deliverables.js');
+        const miniApp = new Hono<{ Bindings: { DB: typeof dbRef } }>();
+        miniApp.use('*', async (c, next) => {
+          if (!c.env) (c as unknown as { env: { DB: typeof dbRef } }).env = { DB: dbRef };
+          else c.env.DB = dbRef;
+          await next();
+        });
+        miniApp.route('/api', deliverablesRoutes);
+        const routeFetch: typeof fetch = async (url, init) => (
+          miniApp.request(String(url), init)
+        );
+        const crossRename = await deliverableMcpRecord(
+          { dedupKey: 'group:launch-v1', title: 'Launch Pack Renamed From B' },
+          { endpoint: { serverId: 'srv-2', workerUrl: 'http://local.test/', token: 'tok' }, fetchImpl: routeFetch },
+        );
+        expect(crossRename.status).toBe('ok');
+        if (crossRename.status !== 'ok') throw new Error('expected ok');
+        expect(crossRename.deliverable.serverId).toBe('srv-1');
+        expect(crossRename.deliverable.serverName).toBe('AlphaBox');
+        expect(crossRename.deliverable.sessionName).toBe('deck_proj_brain');
+        expect(crossRename.deliverable.sourceEventId).toBe('evt-10');
+        expect(crossRename.deliverable.sourceEventTs).toBe(999);
+        expect(crossRename.deliverable.title).toBe('Launch Pack Renamed From B');
+        vi.doUnmock('../src/security/authorization.js');
+        vi.doUnmock('../src/security/daemon-scope.js');
+        vi.doUnmock('../src/routes/timeline-session-access.js');
+
         const unknownKey = await recordDeliverable(db, {
           userId: 'user-a',
           now: 2150,
@@ -256,6 +312,92 @@ describe('deliverables DB & migration 161 on real PostgreSQL', () => {
         expect((await listDeliverables(db, { userId: 'user-a', query: 'say"hi' })).items.map((d) => d.id)).toEqual([c1.deliverable.id]);
         expect((await listDeliverables(db, { userId: 'user-a', query: '100%_tag' })).items.map((d) => d.id)).toEqual([c1.deliverable.id]);
         expect((await listDeliverables(db, { userId: 'user-a', query: '100XXtag' })).total).toBe(0);
+
+        // Write validation rejects NUL bytes; legacy NUL-escaped / malformed tags_json rows never 500 search.
+        expect(normalizeDeliverableTags(['ok', 'bad\0tag'])).toBeNull();
+        psqlExec('test_deliverables', ['-c', `
+          INSERT INTO deliverables (id, user_id, title, summary, tags_json, source, pinned, created_at, updated_at)
+          VALUES
+            ('legacy-nul', 'user-a', 'Legacy Nul Row', '', '["good","bad\\u0000tag"]', 'manual', FALSE, 10, 10),
+            ('legacy-bad-json', 'user-a', 'Legacy Bad JSON', '', '{not-json', 'manual', FALSE, 11, 11);
+        `]);
+        expect((await listDeliverables(db, { userId: 'user-a', query: 'Launch' })).items.map((d) => d.id)).toEqual([c1.deliverable.id]);
+        expect((await listDeliverables(db, { userId: 'user-a', query: 'Legacy Nul' })).items.map((d) => d.id)).toEqual(['legacy-nul']);
+        expect((await listDeliverables(db, { userId: 'user-a', query: 'Legacy Bad' })).items.map((d) => d.id)).toEqual(['legacy-bad-json']);
+        // NUL-containing tags_json is skipped safely without crashing or matching normal tag searches.
+        expect((await listDeliverables(db, { userId: 'user-a', query: 'good' })).total).toBe(0);
+        await db.execute("DELETE FROM deliverables WHERE id IN ('legacy-nul', 'legacy-bad-json')");
+
+        // Locked effective origin auth: partial eventId update authorizes locked row origin; inherited item server is authorized.
+        const eventWithoutOrigin = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2550,
+          input: {
+            title: 'Orphan Event',
+            sourceEventId: 'evt-orphan',
+            items: [{ kind: 'url', name: 'x', targetUrl: 'https://example.com' }],
+          },
+        });
+        expect(eventWithoutOrigin.status).toBe('invalid');
+
+        let seenOrigin: { serverIds: string[]; linkedOrigin: { serverId: string | null; sessionName: string | null } | null } | null = null;
+        const partialEventDenied = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2560,
+          input: { dedupKey: 'group:launch-v1', sourceEventId: 'evt-denied' },
+          authorizeEffectiveOrigin: async ({ serverIds, linkedOrigin }) => {
+            seenOrigin = { serverIds, linkedOrigin };
+            return false;
+          },
+        });
+        expect(partialEventDenied.status).toBe('forbidden');
+        expect(seenOrigin).toEqual({
+          serverIds: [],
+          linkedOrigin: { serverId: 'srv-1', sessionName: 'deck_proj_brain' },
+        });
+        expect((await getDeliverable(db, { id: c1.deliverable.id, userId: 'user-a' }))?.sourceEventId).toBe('evt-10');
+
+        seenOrigin = null;
+        const inheritedItemDenied = await updateDeliverable(db, {
+          id: c1.deliverable.id,
+          userId: 'user-a',
+          patch: { items: [{ kind: 'url', name: 'inherited', targetUrl: 'https://example.com/inh' }] },
+          authorizeEffectiveOrigin: async ({ serverIds, linkedOrigin }) => {
+            seenOrigin = { serverIds, linkedOrigin };
+            return false;
+          },
+        });
+        expect(inheritedItemDenied.status).toBe('forbidden');
+        expect(seenOrigin).toEqual({ serverIds: ['srv-1'], linkedOrigin: null });
+        expect((await getDeliverable(db, { id: c1.deliverable.id, userId: 'user-a' }))?.items).toHaveLength(2);
+
+        // Simulated concurrent session move: PATCH authorizes locked session_name ('deck_moved'), not pre-lock session.
+        await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2570,
+          input: { deliverableId: c1.deliverable.id, sessionName: 'deck_moved' },
+        });
+        seenOrigin = null;
+        const movedSessionPatch = await updateDeliverable(db, {
+          id: c1.deliverable.id,
+          userId: 'user-a',
+          patch: { sourceEventId: 'evt-stale-sess', sourceEventTs: 123 },
+          authorizeEffectiveOrigin: async ({ serverIds, linkedOrigin }) => {
+            seenOrigin = { serverIds, linkedOrigin };
+            return linkedOrigin?.sessionName === 'deck_proj_brain';
+          },
+        });
+        expect(movedSessionPatch.status).toBe('forbidden');
+        expect(seenOrigin).toEqual({
+          serverIds: [],
+          linkedOrigin: { serverId: 'srv-1', sessionName: 'deck_moved' },
+        });
+        // Restore original session for remaining snapshot test.
+        await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2580,
+          input: { deliverableId: c1.deliverable.id, sessionName: 'deck_proj_brain', sourceEventId: 'evt-10', sourceEventTs: 999 },
+        });
 
         // Scoped list calls without required coordinates fail closed in DB layer too.
         await expect(listDeliverables(db, { userId: 'user-a', scope: 'session' })).rejects.toThrow(DELIVERABLE_ERRORS.SCOPE_REQUIRED);

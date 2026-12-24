@@ -81,3 +81,33 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_deliverable_items_deliverable
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_deliverable_items_category
   ON deliverable_items (media_category, deliverable_id);
+
+-- Safe JSON array tag ILIKE matcher that tolerates legacy malformed/NUL-escaped rows
+-- without aborting search queries on jsonb cast errors.
+CREATE OR REPLACE FUNCTION deliverable_tags_match_ilike(tags_json TEXT, pattern TEXT)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  parsed JSONB;
+BEGIN
+  IF tags_json IS NULL OR tags_json = '' OR tags_json = '[]' THEN
+    RETURN FALSE;
+  END IF;
+  BEGIN
+    parsed := tags_json::jsonb;
+  EXCEPTION WHEN OTHERS THEN
+    RETURN FALSE;
+  END;
+  IF jsonb_typeof(parsed) <> 'array' THEN
+    RETURN FALSE;
+  END IF;
+  RETURN EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(parsed) AS elem
+    WHERE jsonb_typeof(elem) = 'string'
+      AND (elem #>> '{}') ILIKE pattern ESCAPE '\'
+  );
+END;
+$$;

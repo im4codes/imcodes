@@ -213,8 +213,22 @@ describe('deliverables routes', () => {
     expect(patchChild.status).toBe(403);
     expect(updateDeliverableMock).not.toHaveBeenCalled();
 
-    // POST message link referencing unauthorized timeline session
+    // POST message link referencing unauthorized timeline session is rejected inside locked authorizeEffectiveOrigin
     authorizeTimelineSessionMock.mockResolvedValueOnce({ ok: false });
+    recordDeliverableMock.mockImplementationOnce(async (_db: unknown, args: {
+      authorizeEffectiveOrigin?: (ctx: {
+        tx: unknown;
+        serverIds: string[];
+        linkedOrigin: { serverId: string | null; sessionName: string | null } | null;
+      }) => Promise<boolean>;
+    }) => {
+      const ok = await args.authorizeEffectiveOrigin?.({
+        tx: {},
+        serverIds: ['srv-owned'],
+        linkedOrigin: { serverId: 'srv-owned', sessionName: 'deck_revoked' },
+      });
+      return ok ? { status: 'ok', deliverable: sampleDeliverable(), created: true } : { status: 'forbidden' };
+    });
     const badSess = await app.request('/api/deliverables', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -228,7 +242,11 @@ describe('deliverables routes', () => {
       }),
     });
     expect(badSess.status).toBe(403);
-    expect(recordDeliverableMock).not.toHaveBeenCalled();
+    expect(authorizeTimelineSessionMock).toHaveBeenCalledWith(expect.anything(), {
+      serverId: 'srv-owned',
+      userId: 'user-1',
+      sessionName: 'deck_revoked',
+    });
   });
 
   it('allows dedupKey-based append and metadata-only updates without title or items at route layer', async () => {
@@ -263,6 +281,30 @@ describe('deliverables routes', () => {
       body: JSON.stringify({ dedupKey: 'group:unknown', pinned: true }),
     });
     expect(unknownKey.status).toBe(400);
+
+    // Routing query ?serverId=srv-b must NOT leak into persisted input.serverId when body omits serverId
+    recordDeliverableMock.mockClear();
+    recordDeliverableMock.mockResolvedValueOnce({ status: 'ok', deliverable: sampleDeliverable({ pinned: true }), created: false });
+    const crossPin = await app.request('/api/deliverables?serverId=srv-b', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ deliverableId: 'del-1', pinned: true }),
+    });
+    expect(crossPin.status).toBe(200);
+    const crossCall = recordDeliverableMock.mock.calls[0]?.[1] as { input: Record<string, unknown> };
+    expect(crossCall.input).not.toHaveProperty('serverId');
+
+    // Tags containing NUL byte are rejected with 400 before hitting DB
+    const nulTag = await app.request('/api/deliverables', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Bad Tag',
+        tags: ['ok', 'bad\0tag'],
+        items: [{ kind: 'url', name: 'Site', targetUrl: 'https://im.codes' }],
+      }),
+    });
+    expect(nulTag.status).toBe(400);
   });
 
   it('handles huge page numbers gracefully', async () => {
@@ -369,13 +411,14 @@ describe('deliverables routes', () => {
       body: JSON.stringify({ pinned: true }),
     });
     expect(patchRes.status).toBe(200);
-    expect(updateDeliverableMock).toHaveBeenCalledWith(expect.anything(), {
+    expect(updateDeliverableMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       id: 'del-1',
       userId: 'user-1',
       patch: { pinned: true },
       restrictServerId: undefined,
       restrictSessionName: undefined,
-    });
+      authorizeEffectiveOrigin: expect.any(Function),
+    }));
 
     const emptyPatchItems = await app.request('/api/deliverables/del-1', {
       method: 'PATCH',

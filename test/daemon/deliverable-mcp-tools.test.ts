@@ -262,4 +262,56 @@ describe('deliverable MCP tools', () => {
     const del2 = await deliverableMcpDelete('missing-2', { endpoint: ENDPOINT, fetchImpl: fetchMock });
     expect(del2).toEqual({ status: 'ok', deleted: false, id: 'missing-2', reason: DELIVERABLE_ERRORS.NOT_FOUND });
   });
+
+  it('keeps query routing serverId separate from body.serverId through real deliverableMcpRecord', async () => {
+    const sentBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      sentBodies.push({
+        url: String(url),
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify({ deliverable: sampleRecord(), created: false }), { status: 200 });
+    });
+    const endpointB: DeliverableServerEndpoint = {
+      serverId: 'srv-b',
+      workerUrl: 'https://example.test/',
+      token: 'owner-token',
+    };
+    const handlers = createDeliverableMcpToolHandlers(
+      makeCaller(root, { serverId: 'srv-b', sessionName: 'deck_b_brain' }),
+      {
+        latestEventLookup: async () => ({ eventId: 'evt-b', eventTs: 9999 }),
+        clientOptions: { endpoint: endpointB, fetchImpl: fetchMock },
+      },
+    );
+
+    // Metadata-only update by deliverableId from machine B
+    const pinRes = await handlers[DELIVERABLE_MCP_TOOLS.RECORD]({ deliverableId: 'del-a', pinned: true });
+    expect(pinRes.status).toBe('ok');
+    expect(sentBodies[0]!.url).toContain('serverId=srv-b');
+    expect(sentBodies[0]!.body).not.toHaveProperty('serverId');
+    expect(sentBodies[0]!.body).not.toHaveProperty('sessionName');
+    expect(sentBodies[0]!.body).not.toHaveProperty('sourceEventId');
+    expect(sentBodies[0]!.body).not.toHaveProperty('sourceEventTs');
+
+    // Metadata-only rename by groupKey from machine B
+    const renameRes = await handlers[DELIVERABLE_MCP_TOOLS.RECORD]({ groupKey: 'grp-a', title: 'Renamed From B' });
+    expect(renameRes.status).toBe('ok');
+    expect(sentBodies[1]!.url).toContain('serverId=srv-b');
+    expect(sentBodies[1]!.body).not.toHaveProperty('serverId');
+    expect(sentBodies[1]!.body).not.toHaveProperty('sessionName');
+
+    // Explicit null serverId is preserved verbatim; create without target defaults to endpoint.serverId
+    await deliverableMcpRecord(
+      { deliverableId: 'del-a', serverId: null, pinned: false },
+      { endpoint: endpointB, fetchImpl: fetchMock },
+    );
+    expect(sentBodies[2]!.body.serverId).toBeNull();
+
+    await deliverableMcpRecord(
+      { title: 'Brand New', items: [{ kind: 'url', name: 'Site', targetUrl: 'https://im.codes' }] },
+      { endpoint: endpointB, fetchImpl: fetchMock },
+    );
+    expect(sentBodies[3]!.body.serverId).toBe('srv-b');
+  });
 });
