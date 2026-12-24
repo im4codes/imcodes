@@ -295,7 +295,45 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       }
     }
 
-    // Regression assertions for zh-CN Pain 1 & Pain 5 messaging
+    // Regression assertions for Pain 1 (blocked/stuck clarity) & Pain 5 (foldable + real-time sync + phone-first) across all 7 languages
+    const enP1 = dom.window.document.querySelector('[data-i18n="p1_1"]')?.textContent ?? '';
+    const enP5 = dom.window.document.querySelector('[data-i18n="p5_1"]')?.textContent ?? '';
+    const blockedByLang: Record<string, string> = {
+      en: 'blocked',
+      'zh-CN': '卡住',
+      'zh-TW': '卡住',
+      ja: 'ブロック中',
+      ko: '막힘',
+      es: 'bloqueado',
+      ru: 'застопорилось',
+    };
+    const foldableByLang: Record<string, string> = {
+      en: 'Foldable',
+      'zh-CN': '折叠屏',
+      'zh-TW': '摺疊機',
+      ja: '折りたたみ',
+      ko: '폴더블',
+      es: 'Plegable',
+      ru: 'складными экранами',
+    };
+    const realtimeByLang: Record<string, string> = {
+      en: 'real time',
+      'zh-CN': '实时同步',
+      'zh-TW': '即時同步',
+      ja: 'リアルタイム同期',
+      ko: '실시간 동기화',
+      es: 'tiempo real',
+      ru: 'в реальном времени',
+    };
+    for (const lang of api.SUPPORTED) {
+      const p1 = lang === 'en' ? enP1 : api.I18N[lang].p1_1;
+      const p5 = lang === 'en' ? enP5 : api.I18N[lang].p5_1;
+      expect(p1, `${lang} p1_1 should express blocked/stuck`).toContain(blockedByLang[lang]);
+      expect(p1, `${lang} p1_1 should not weaken blocked to waiting`).not.toMatch(/待機中|대기\//);
+      expect(p5, `${lang} p5_1 should mention foldables`).toContain(foldableByLang[lang]);
+      expect(p5, `${lang} p5_1 should mention real-time sync`).toContain(realtimeByLang[lang]);
+      expect(p5, `${lang} p5_1 should mention Apple Watch`).toContain('Apple Watch');
+    }
     expect(api.I18N['zh-CN'].p1_1).toContain('谁在跑、谁卡住、谁干完一眼看清');
     expect(api.I18N['zh-CN'].p5_1).toContain('手机就是日常工作的核心');
     expect(api.I18N['zh-CN'].p5_1).toContain('脱离电脑');
