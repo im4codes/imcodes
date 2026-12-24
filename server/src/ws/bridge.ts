@@ -12966,11 +12966,54 @@ export class WsBridge {
     scheduleLiveActivityStateUpdate(this.db, this.pushEnv, this.daemonOwnerUserId, options);
   }
 
+  private isEffectivelyIncognitoForLiveActivity(sessionName: string): boolean {
+    if (this.incognitoSessions.has(sessionName)) return true;
+    let current = sessionName;
+    const visited = new Set<string>([current]);
+    while (true) {
+      const parent = this.activeSubSessions.get(current)?.parentSession;
+      if (!parent || visited.has(parent)) return false;
+      if (this.incognitoSessions.has(parent)) return true;
+      visited.add(parent);
+      current = parent;
+    }
+  }
+
+  private collectEffectiveIncognitoSessionNames(): string[] {
+    const names = new Set<string>(this.incognitoSessions);
+    for (const subName of this.activeSubSessions.keys()) {
+      if (this.isEffectivelyIncognitoForLiveActivity(subName)) {
+        names.add(subName);
+      }
+    }
+    for (const qName of this.pendingLiveActivityQuestions.keys()) {
+      if (this.isEffectivelyIncognitoForLiveActivity(qName)) {
+        names.add(qName);
+      }
+    }
+    return [...names];
+  }
+
   private markSessionIncognitoAndClearWaits(sessionName: string): boolean {
     const wasKnown = this.incognitoSessions.has(sessionName);
     this.incognitoSessions.add(sessionName);
     this.clearLiveActivitySessionTracking(sessionName, true);
-    const clearedWait = this.clearPendingLiveActivityQuestionState(sessionName, { force: true });
+    let clearedWait = this.clearPendingLiveActivityQuestionState(sessionName, { force: true });
+    // Inherit effective Live Activity privacy to descendant sub-sessions without
+    // permanently marking them explicitly incognito.
+    const candidates = new Set<string>([
+      ...this.activeSubSessions.keys(),
+      ...this.pendingLiveActivityQuestions.keys(),
+    ]);
+    for (const candidate of candidates) {
+      if (candidate === sessionName) continue;
+      if (this.isEffectivelyIncognitoForLiveActivity(candidate)) {
+        this.clearLiveActivitySessionTracking(candidate, true);
+        if (this.clearPendingLiveActivityQuestionState(candidate, { force: true })) {
+          clearedWait = true;
+        }
+      }
+    }
     return !wasKnown || clearedWait;
   }
 
@@ -13036,7 +13079,7 @@ export class WsBridge {
     const subSessions: BridgeLiveActivityServerSnapshot['subSessions'] = [];
     for (const sub of this.activeSubSessions.values()) {
       if (sub.isExecutionClone) continue;
-      if (this.incognitoSessions.has(sub.name) || (sub.parentSession && this.incognitoSessions.has(sub.parentSession))) {
+      if (this.isEffectivelyIncognitoForLiveActivity(sub.name)) {
         continue;
       }
       const isStructuralAuto =
@@ -13059,7 +13102,7 @@ export class WsBridge {
     }
     const pendingQuestions: NonNullable<BridgeLiveActivityServerSnapshot['pendingQuestions']> = [];
     for (const q of this.pendingLiveActivityQuestions.values()) {
-      if (this.incognitoSessions.has(q.sessionName)) continue;
+      if (this.isEffectivelyIncognitoForLiveActivity(q.sessionName)) continue;
       const suppressedAuto = Boolean(q.suppressedAuto || this.isSuppressedIdlePushSession(q.sessionName));
       pendingQuestions.push({
         serverId: this.serverId,
@@ -13082,12 +13125,13 @@ export class WsBridge {
           : {}),
       });
     }
+    const effectiveIncognitoNames = this.collectEffectiveIncognitoSessionNames();
     return {
       serverId: this.serverId,
       mainSessions,
       subSessions,
       pendingQuestions,
-      ...(this.incognitoSessions.size > 0 ? { incognitoSessionNames: [...this.incognitoSessions] } : {}),
+      ...(effectiveIncognitoNames.length > 0 ? { incognitoSessionNames: effectiveIncognitoNames } : {}),
     };
   }
 
@@ -14261,7 +14305,7 @@ export class WsBridge {
         if (rawEvent.type === 'tool.result') {
           this.resolveAskQuestionFromTimelineEvent(sessionId, rawEvent, isPrivate);
         }
-        if (rawEvent.type === 'ask.question' && !isPrivate) {
+        if (rawEvent.type === 'ask.question' && !isPrivate && !this.isEffectivelyIncognitoForLiveActivity(sessionId)) {
           const payload = rawEvent.payload && typeof rawEvent.payload === 'object'
             ? (rawEvent.payload as Record<string, unknown>)
             : {};
@@ -17232,6 +17276,12 @@ export class WsBridge {
         ...(execCloneMeta?.kind === EXECUTION_CLONE_KIND ? { isExecutionClone: true } : {}),
         ...(pairCreatedMeta?.autoCreated === true ? { isAutoCreatedPairSession: true } : {}),
       });
+      if (this.isEffectivelyIncognitoForLiveActivity(subSessionName)) {
+        this.clearLiveActivitySessionTracking(subSessionName, true);
+        if (this.clearPendingLiveActivityQuestionState(subSessionName, { force: true })) {
+          this.maybeScheduleLiveActivityUpdate();
+        }
+      }
       if ('contextNamespace' in msg) {
         const subIdentityProjectKey = sessionIdentityProjectKey({
           contextNamespace: msg.contextNamespace as { projectId?: unknown } | null | undefined,

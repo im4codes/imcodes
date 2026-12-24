@@ -10713,4 +10713,254 @@ describe('Live Activity pendingAsk lock-screen quick approval', () => {
     });
     expect(tBoundary.payloads[0]!.aps['content-state'].pendingAsk?.toolUseId).toBe(boundaryId);
   });
+
+  it('hides and purges associated manual sub-session waits when parent becomes incognito without permanently marking child incognito', async () => {
+    const serverToken = 'daemon-parent-incognito-tok';
+    const bridgeDb = {
+      query: vi.fn(async () => []),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: 'srv-parent-priv',
+            user_id: 'user-parent-priv',
+            name: 'Mac',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+            status: 'online',
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+    const bridge = WsBridge.get('srv-parent-priv');
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-parent-priv' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-parent-priv', name: 'Mac', status: 'online' }, scope: 'full', accessScope: 'owner', shareRole: 'owner' }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [
+        { serverId: 'srv-parent-priv', serverName: 'Mac', serverOnline: true, sessionName: 'deck_priv_parent', projectName: 'Priv', label: 'Priv Parent', state: 'idle', agentType: 'codex-sdk' },
+        { serverId: 'srv-parent-priv', serverName: 'Mac', serverOnline: true, sessionName: 'deck_pub_parent', projectName: 'Pub', label: 'Pub Parent', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+      servers: [{ id: 'srv-parent-priv', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+    const makeSubTokenRows = () => [{
+      ...makeTokenRows('user-parent-priv')[0]!,
+      push_notification_types: [PUSH_NOTIFICATION_TYPE_WAITING_INPUT, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+    }];
+
+    const daemonWs = new (class extends EventEmitter {
+      readyState = 1;
+      send(_data: string | Buffer, _opts?: unknown, cb?: () => void) { cb?.(); }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+    bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, makeEnv({ DB: bridgeDb }));
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-parent-priv', token: serverToken }));
+    await new Promise((r) => setTimeout(r, 25));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_priv_parent', project: 'Priv', label: 'Priv Parent', state: 'idle', agentType: 'codex-sdk' },
+        { name: 'deck_pub_parent', project: 'Pub', label: 'Pub Parent', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'manual_sub_real',
+      label: 'Manual Sub',
+      parentSession: 'deck_priv_parent',
+      sessionType: 'codex-sdk',
+      state: 'permission',
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 1. Sub-session gets ask.question while parent is public -> visible & signed
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-sub-priv-1',
+        sessionId: 'deck_sub_manual_sub_real',
+        ts: Date.now(),
+        seq: 1,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-sub-priv-1',
+          questions: [{ header: 'SubPriv', question: 'Hide child question?', options: [{ label: 'Yes (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    const snapBefore = bridge.getLiveActivitySessionsSnapshot();
+    expect(snapBefore.subSessions.map((s) => s.sessionName)).toContain('deck_sub_manual_sub_real');
+    expect(snapBefore.pendingQuestions?.map((q) => q.sessionName)).toContain('deck_sub_manual_sub_real');
+
+    const tBefore = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeSubTokenRows());
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-parent-priv',
+      transport: tBefore.transport,
+    });
+    expect(tBefore.payloads[0]!.aps['content-state'].pendingAsk?.sessionName).toBe('deck_sub_manual_sub_real');
+    expect(tBefore.payloads[0]!.aps['content-state'].pendingAsk?.toolUseId).toBe('tool-sub-priv-1');
+
+    // 2. Mark parent incognito -> child removed from subSessions & pendingQuestions, added to effective incognitoSessionNames, no backfill
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_priv_parent', project: 'Priv', label: 'Priv Parent', state: 'idle', agentType: 'codex-sdk', incognito: true },
+        { name: 'deck_pub_parent', project: 'Pub', label: 'Pub Parent', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    const snapHidden = bridge.getLiveActivitySessionsSnapshot();
+    expect(snapHidden.subSessions).toEqual([]);
+    expect(snapHidden.pendingQuestions).toEqual([]);
+    expect(snapHidden.incognitoSessionNames).toContain('deck_priv_parent');
+    expect(snapHidden.incognitoSessionNames).toContain('deck_sub_manual_sub_real');
+
+    const tHidden = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeSubTokenRows());
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-parent-priv',
+      transport: tHidden.transport,
+    });
+    expect(tHidden.payloads[0]!.aps['content-state'].urgentPrompt).toBeUndefined();
+    expect(tHidden.payloads[0]!.aps['content-state'].pendingAsk).toBeUndefined();
+
+    // 3. New question on child while parent is incognito is never captured or projected
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-sub-priv-2',
+        sessionId: 'deck_sub_manual_sub_real',
+        ts: Date.now(),
+        seq: 2,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-sub-priv-2',
+          questions: [{ header: 'SubPriv', question: 'Must stay hidden?', options: [{ label: 'Yes (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+
+    // 4. Unrelated public session keeps its own question & pendingAsk intact while parent is incognito
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-pub-ok-1',
+        sessionId: 'deck_pub_parent',
+        ts: Date.now(),
+        seq: 1,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-pub-ok-1',
+          questions: [{ header: 'Pub', question: 'Keep public question?', options: [{ label: 'Go (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    const tPub = makeTransport();
+    mockDb.query.mockResolvedValueOnce(makeSubTokenRows());
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, makeEnv(), {
+      userId: 'user-parent-priv',
+      transport: tPub.transport,
+    });
+    expect(tPub.payloads[0]!.aps['content-state'].pendingAsk?.sessionName).toBe('deck_pub_parent');
+    expect(tPub.payloads[0]!.aps['content-state'].pendingAsk?.toolUseId).toBe('tool-pub-ok-1');
+
+    // 5. Restoring parent to public does NOT resurrect old child waits, and allows NEW questions on child
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_priv_parent', project: 'Priv', label: 'Priv Parent', state: 'idle', agentType: 'codex-sdk', incognito: false },
+        { name: 'deck_pub_parent', project: 'Pub', label: 'Pub Parent', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    const snapRestored = bridge.getLiveActivitySessionsSnapshot();
+    expect(snapRestored.pendingQuestions?.map((q) => q.sessionName)).toEqual(['deck_pub_parent']);
+    expect(snapRestored.incognitoSessionNames).toBeUndefined();
+
+    // Child is NOT permanently marked incognito -> a new question after parent becomes public IS captured
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-sub-after-3',
+        sessionId: 'deck_sub_manual_sub_real',
+        ts: Date.now(),
+        seq: 3,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-sub-after-3',
+          questions: [{ header: 'After', question: 'New public child question?', options: [{ label: 'Yes (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.map((q) => q.sessionName)).toContain('deck_sub_manual_sub_real');
+
+    // 6. Reparenting that child under an incognito parent via subsession.sync clears its wait immediately
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [
+        { name: 'deck_priv_parent', project: 'Priv', label: 'Priv Parent', state: 'idle', agentType: 'codex-sdk', incognito: true },
+        { name: 'deck_pub_parent', project: 'Pub', label: 'Pub Parent', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'manual_sub_reparent',
+      label: 'Moved Sub',
+      parentSession: 'deck_pub_parent',
+      sessionType: 'codex-sdk',
+      state: 'permission',
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-sub-move-1',
+        sessionId: 'deck_sub_manual_sub_reparent',
+        ts: Date.now(),
+        seq: 1,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-sub-move-1',
+          questions: [{ header: 'Moved', question: 'Before reparent?', options: [{ label: 'Yes (Recommended)' }] }],
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.map((q) => q.sessionName)).toContain('deck_sub_manual_sub_reparent');
+    daemonWs.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'manual_sub_reparent',
+      label: 'Moved Sub',
+      parentSession: 'deck_priv_parent',
+      sessionType: 'codex-sdk',
+      state: 'permission',
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.map((q) => q.sessionName)).not.toContain('deck_sub_manual_sub_reparent');
+    expect(bridge.getLiveActivitySessionsSnapshot().incognitoSessionNames).toContain('deck_sub_manual_sub_reparent');
+  });
 });
