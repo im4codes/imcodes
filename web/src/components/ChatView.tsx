@@ -4499,6 +4499,22 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // and the chat thumbnail vanished while FileBrowser (the other copy) kept
   // working. There is now one shared loader, so a contract change cannot fix one
   // surface and silently break the other.
+  const attachmentGraceTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const clearAttachmentGraceTimer = useCallback((path: string) => {
+    const timer = attachmentGraceTimersRef.current.get(path);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      attachmentGraceTimersRef.current.delete(path);
+    }
+  }, []);
+  const clearAllAttachmentGraceTimers = useCallback(() => {
+    for (const timer of attachmentGraceTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    attachmentGraceTimersRef.current.clear();
+  }, []);
+  useEffect(() => clearAllAttachmentGraceTimers, [clearAllAttachmentGraceTimers]);
+
   const handleImagePreview = useMemo<ChatLocalImagePreviewLoader>(() => {
     const cacheScope = isIncognitoChat
       ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
@@ -4508,6 +4524,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       : (serverId ? `${cacheScope}:cwd:${workdir ?? ''}` : cacheScope);
     const resolveKey = (path: string) => buildChatImageCacheKey(cacheScope, path, workdir);
     const ATTACHMENT_PREVIEW_REVALIDATE_AFTER_MS = 10_000;
+    const persist = !isIncognitoChat;
     const loader: ChatLocalImagePreviewLoader = (path: string) => {
       const cacheKey = resolveKey(path);
       const localPreviewUrl = getAttachmentPreview(path);
@@ -4516,8 +4533,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           dataUrl: localPreviewUrl,
           alt: path.split(/[/\\]/).pop() || path,
           onLoadFailed: () => {
-            forgetAttachmentPreview(path);
-            invalidateChatLocalImagePreview(cacheKey);
+            forgetAttachmentPreview(path, localPreviewUrl);
+            invalidateChatLocalImagePreview(cacheKey, { persist });
           },
         });
       }
@@ -4538,12 +4555,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             ...result,
             // Evict on a real <img> failure so the retry calls fsReadFile again for a
             // fresh handle instead of replaying a dead URL.
-            onLoadFailed: () => invalidateChatLocalImagePreview(cacheKey),
+            onLoadFailed: () => invalidateChatLocalImagePreview(cacheKey, { persist }),
           }));
         },
         Date.now(),
         {
-          persist: !isIncognitoChat,
+          persist,
           materializeStream: true,
         },
       );
@@ -4558,15 +4575,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             dataUrl: localPreviewUrl,
             alt: path.split(/[/\\]/).pop() || path,
             onLoadFailed: () => {
-              forgetAttachmentPreview(path);
-              invalidateChatLocalImagePreview(cacheKey);
+              forgetAttachmentPreview(path, localPreviewUrl);
+              invalidateChatLocalImagePreview(cacheKey, { persist });
             },
           },
           isMaterialized: true,
           loaded: true,
         };
       }
-      return peekCachedChatLocalImagePreview(resolveKey(path), Date.now(), { persist: !isIncognitoChat });
+      return peekCachedChatLocalImagePreview(resolveKey(path), Date.now(), { persist });
     };
     loader.markLoaded = (path: string) => {
       markChatLocalImagePreviewLoaded(resolveKey(path));
@@ -4578,11 +4595,27 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const now = Date.now();
       const attachmentMeta = getAttachmentPreviewMeta(path);
       // Avoid redundant round-trips for freshly uploaded composer attachments
-      // unless explicitly forced (e.g. new assistant message or manual retry) or aged.
-      if (attachmentMeta && !opts?.force && now - attachmentMeta.createdAt < ATTACHMENT_PREVIEW_REVALIDATE_AFTER_MS) {
-        return Promise.resolve({ status: 'skipped_cooldown' });
+      // unless explicitly forced (e.g. new message, foreground return, or manual retry)
+      // or aged. Schedule one follow-up check when the grace window expires if still mounted.
+      if (attachmentMeta && !opts?.force) {
+        const elapsed = now - attachmentMeta.createdAt;
+        if (elapsed < ATTACHMENT_PREVIEW_REVALIDATE_AFTER_MS) {
+          if (!attachmentGraceTimersRef.current.has(path)) {
+            const delay = Math.max(0, ATTACHMENT_PREVIEW_REVALIDATE_AFTER_MS - elapsed);
+            const timer = setTimeout(() => {
+              attachmentGraceTimersRef.current.delete(path);
+              const subscribed = getSubscribedChatImagePathsForScope(cacheScope);
+              if (!subscribed.includes(path)) return;
+              void loader.revalidate?.(path);
+            }, delay);
+            attachmentGraceTimersRef.current.set(path, timer);
+          }
+          return Promise.resolve({ status: 'skipped_cooldown' });
+        }
       }
+      clearAttachmentGraceTimer(path);
       const cacheKey = resolveKey(path);
+      const capturedAttachmentUrl = attachmentMeta?.url;
       return revalidateCachedChatLocalImagePreview(
         cacheKey,
         (cachedVersion) => loadFsLocalImagePreview(ws, path, {
@@ -4597,10 +4630,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         now,
         {
           force: opts?.force,
-          persist: !isIncognitoChat,
+          persist,
           materializeStream: true,
-          onReplaced: attachmentMeta ? () => forgetAttachmentPreview(path) : undefined,
-          onDeleted: attachmentMeta ? () => forgetAttachmentPreview(path) : undefined,
+          hasVisibleFallback: Boolean(capturedAttachmentUrl),
+          onReplaced: capturedAttachmentUrl
+            ? () => { forgetAttachmentPreview(path, capturedAttachmentUrl); }
+            : undefined,
+          onDeleted: capturedAttachmentUrl
+            ? () => { forgetAttachmentPreview(path, capturedAttachmentUrl); }
+            : undefined,
         },
       );
     };
@@ -4608,50 +4646,206 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       subscribeChatLocalImagePreview(resolveKey(path), listener)
     );
     return loader;
-  }, [fileScopeSessionName, isIncognitoChat, serverId, sessionId, t, workdir, ws]);
+  }, [clearAttachmentGraceTimer, fileScopeSessionName, isIncognitoChat, serverId, sessionId, t, workdir, ws]);
 
-  // Force-revalidate currently mounted local image previews whenever a new
-  // assistant message arrives (or finishes streaming) referencing the same path
-  // or basename, so overwritten images refresh immediately without reload.
-  const seenAssistantEventKeysRef = useRef<Set<string> | null>(null);
-  const lastAssistantScopeRef = useRef<string | undefined>(undefined);
+  // Coalesced foreground resume revalidation for currently mounted local images
+  // (covers tab switches, app resume, and window focus without polling).
+  const lastResumeImageRevalidateAtRef = useRef(0);
   useEffect(() => {
-    const scope = handleImagePreview.scopeKey ?? '';
-    if (lastAssistantScopeRef.current !== scope) {
-      lastAssistantScopeRef.current = scope;
-      seenAssistantEventKeysRef.current = new Set(
-        events
-          .filter((ev) => ev.type === 'assistant.text' && !(ev.payload as { streaming?: boolean } | undefined)?.streaming)
-          .map((ev) => ev.eventId),
-      );
-      return;
-    }
-    const seen = seenAssistantEventKeysRef.current ?? (seenAssistantEventKeysRef.current = new Set());
     const cacheScope = isIncognitoChat
       ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
       : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
-    const subscribedPaths = getSubscribedChatImagePathsForScope(cacheScope);
-    if (subscribedPaths.length === 0) return;
+    const onForegroundResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastResumeImageRevalidateAtRef.current < 1_500) return;
+      const subscribedPaths = getSubscribedChatImagePathsForScope(cacheScope);
+      if (subscribedPaths.length === 0) return;
+      lastResumeImageRevalidateAtRef.current = now;
+      for (const targetPath of subscribedPaths) {
+        void handleImagePreview.revalidate?.(targetPath, { force: true });
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onForegroundResume);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onForegroundResume);
+      window.addEventListener('pageshow', onForegroundResume);
+    }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onForegroundResume);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onForegroundResume);
+        window.removeEventListener('pageshow', onForegroundResume);
+      }
+    };
+  }, [handleImagePreview, isIncognitoChat, serverId, sessionId]);
 
+  // Force-revalidate currently mounted local image previews whenever a new
+  // message (completed assistant.text or appended user.message with text/attachments)
+  // references the same path or basename, ignoring prepended history pagination.
+  // Scans strictly from the tail in O(1) for streaming updates and prepends so
+  // large virtualized chats never touch prefix slots on tail ticks.
+  const seenMessageEventKeysRef = useRef<Set<string> | null>(null);
+  const activeStreamingEventIndicesRef = useRef<Map<string, number>>(new Map());
+  const lastSeenTailEventIdRef = useRef<string | null>(null);
+  const maxSeenEventTsRef = useRef(0);
+  const priorImagePathsRef = useRef<Set<string>>(new Set());
+  const lastAssistantScopeRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const extractAttachmentPaths = (payload: Record<string, unknown> | undefined): string[] => {
+      const list = payload?.attachments;
+      if (!Array.isArray(list)) return [];
+      const out: string[] = [];
+      for (const item of list) {
+        const daemonPath = (item as { daemonPath?: unknown } | null)?.daemonPath;
+        if (typeof daemonPath === 'string' && daemonPath.length > 0) out.push(daemonPath);
+      }
+      return out;
+    };
+
+    const scope = handleImagePreview.scopeKey ?? '';
+    const cacheScope = isIncognitoChat
+      ? `incognito:${serverId ?? 'local'}:${sessionId ?? 'unknown'}`
+      : (serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`);
+
+    if (lastAssistantScopeRef.current !== scope) {
+      clearAllAttachmentGraceTimers();
+      lastAssistantScopeRef.current = scope;
+      const seen = new Set<string>();
+      const streaming = new Map<string, number>();
+      const priorPaths = new Set<string>(getSubscribedChatImagePathsForScope(cacheScope));
+      let maxTs = 0;
+      const len = events.length;
+      for (let i = 0; i < len; i += 1) {
+        const ev = events[i];
+        if (typeof ev.ts === 'number' && ev.ts > maxTs) maxTs = ev.ts;
+        const payload = ev.payload as Record<string, unknown> | undefined;
+        if (ev.type === 'assistant.text') {
+          if (payload?.streaming) {
+            streaming.set(ev.eventId, i);
+          } else {
+            seen.add(ev.eventId);
+          }
+        } else if (ev.type === 'user.message') {
+          seen.add(ev.eventId);
+          for (const p of extractAttachmentPaths(payload)) priorPaths.add(p);
+        }
+      }
+      seenMessageEventKeysRef.current = seen;
+      activeStreamingEventIndicesRef.current = streaming;
+      priorImagePathsRef.current = priorPaths;
+      lastSeenTailEventIdRef.current = len > 0 ? events[len - 1].eventId : null;
+      maxSeenEventTsRef.current = maxTs;
+      return;
+    }
+
+    const len = events.length;
+    if (len === 0) {
+      lastSeenTailEventIdRef.current = null;
+      return;
+    }
+
+    const seen = seenMessageEventKeysRef.current ?? (seenMessageEventKeysRef.current = new Set());
+    const streaming = activeStreamingEventIndicesRef.current;
+    const priorPaths = priorImagePathsRef.current;
+    const prevTailId = lastSeenTailEventIdRef.current;
+    const subscribedPaths = getSubscribedChatImagePathsForScope(cacheScope);
+    const now = Date.now();
     const toRevalidate = new Set<string>();
-    for (const ev of events) {
-      if (ev.type !== 'assistant.text') continue;
-      const payload = ev.payload as { text?: string; streaming?: boolean } | undefined;
-      if (payload?.streaming || seen.has(ev.eventId)) continue;
+
+    const inspectNewEvent = (ev: typeof events[number], isStreamingCompletion: boolean) => {
+      if (ev.type !== 'assistant.text' && ev.type !== 'user.message') return;
+      const payload = ev.payload as Record<string, unknown> | undefined;
+      if (ev.type === 'assistant.text' && payload?.streaming) return;
+      if (seen.has(ev.eventId)) return;
       seen.add(ev.eventId);
-      const text = typeof payload?.text === 'string' ? payload.text : '';
-      if (!text) continue;
-      for (const candidate of subscribedPaths) {
-        const base = candidate.split(/[/\\]/).pop() || candidate;
-        if (text.includes(candidate) || (base.length >= 3 && text.includes(base))) {
+      if (typeof ev.ts === 'number' && ev.ts > maxSeenEventTsRef.current) {
+        maxSeenEventTsRef.current = ev.ts;
+      }
+      const attachmentPaths = ev.type === 'user.message' ? extractAttachmentPaths(payload) : [];
+      if (subscribedPaths.length > 0 && (isStreamingCompletion || ev.type === 'assistant.text' || ev.type === 'user.message')) {
+        const text = typeof payload?.text === 'string' ? payload.text : '';
+        for (const candidate of subscribedPaths) {
+          const base = candidate.split(/[/\\]/).pop() || candidate;
+          const matchesText = text.length > 0 && (text.includes(candidate) || (base.length >= 3 && text.includes(base)));
+          const matchesAttachment = attachmentPaths.includes(candidate);
+          if (!matchesText && !matchesAttachment) continue;
+          if (ev.type === 'user.message') {
+            const attachmentMeta = getAttachmentPreviewMeta(candidate);
+            const isFreshFirstUpload = !priorPaths.has(candidate)
+              && Boolean(attachmentMeta)
+              && now - (attachmentMeta?.createdAt ?? now) < 10_000;
+            if (isFreshFirstUpload) continue;
+          }
           toRevalidate.add(candidate);
         }
       }
+      for (const p of attachmentPaths) priorPaths.add(p);
+    };
+
+    const tailEv = events[len - 1];
+    if (prevTailId !== null && tailEv.eventId === prevTailId) {
+      // Fast O(1) path: tail eventId unchanged (in-place streaming tick or prepended history pagination).
+      // Only inspect the tail event and any previously tracked streaming events at their last index.
+      if (tailEv.type === 'assistant.text') {
+        const payload = tailEv.payload as Record<string, unknown> | undefined;
+        if (payload?.streaming) {
+          streaming.set(tailEv.eventId, len - 1);
+        } else if (streaming.delete(tailEv.eventId)) {
+          inspectNewEvent(tailEv, true);
+        }
+      }
+      for (const [evId, idx] of [...streaming.entries()]) {
+        if (idx >= len) continue;
+        const candidate = events[idx];
+        if (candidate?.eventId !== evId) continue;
+        if (candidate.type === 'assistant.text' && !(candidate.payload as { streaming?: boolean } | undefined)?.streaming) {
+          streaming.delete(evId);
+          inspectNewEvent(candidate, true);
+        }
+      }
+    } else {
+      // Walk backwards from the tail to locate the previous tail eventId without touching older prefix slots.
+      let foundIdx = -1;
+      if (prevTailId !== null) {
+        const scanFloor = Math.max(0, len - 64);
+        for (let i = len - 1; i >= scanFloor; i -= 1) {
+          if (events[i].eventId === prevTailId) {
+            foundIdx = i;
+            break;
+          }
+        }
+      }
+      const startIdx = foundIdx >= 0 ? foundIdx + 1 : Math.max(0, len - 64);
+      const prevMaxTs = maxSeenEventTsRef.current;
+      for (let i = startIdx; i < len; i += 1) {
+        const ev = events[i];
+        const payload = ev.payload as Record<string, unknown> | undefined;
+        if (ev.type === 'assistant.text' && payload?.streaming) {
+          streaming.set(ev.eventId, i);
+          continue;
+        }
+        const evTs = typeof ev.ts === 'number' ? ev.ts : 0;
+        const wasStreaming = streaming.delete(ev.eventId);
+        if (foundIdx >= 0 || wasStreaming || evTs > prevMaxTs) {
+          inspectNewEvent(ev, wasStreaming);
+        }
+      }
+      lastSeenTailEventIdRef.current = tailEv.eventId;
     }
+
+    for (const candidate of subscribedPaths) {
+      priorPaths.add(candidate);
+    }
+
     for (const targetPath of toRevalidate) {
       void handleImagePreview.revalidate?.(targetPath, { force: true });
     }
-  }, [events, handleImagePreview, isIncognitoChat, serverId, sessionId]);
+  }, [clearAllAttachmentGraceTimers, events, handleImagePreview, isIncognitoChat, serverId, sessionId]);
 
   const handleDownload = useCallback<ChatPathDownloadHandler>(async (path: string) => {
     if (!serverId || !ws) throw new Error(t('upload.daemon_offline'));

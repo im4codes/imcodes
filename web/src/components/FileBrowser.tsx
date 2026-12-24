@@ -66,7 +66,7 @@ import { parseUnifiedDiff } from '@shared/unified-diff.js';
 import { isInternalUploadTempFilePath, isMarkdownFilePath } from '@shared/cloud-docs.js';
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { FS_SESSION_ROOT_PATH, FS_WRITE_ERROR } from '../../../src/shared/transport/fs.js';
-import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
+import { FS_READ_ERROR_CODES, isMissingFileReadError } from '../../../shared/fs-read-error-codes.js';
 import { resolveFilePreviewVersionFromResponse } from '../../../shared/file-preview-version.js';
 import { isPreviewHandleRefreshableFailure } from '../../../shared/direct-file-transfer.js';
 import { FileEditor, FileEditorContent } from './file-editor-lazy.js';
@@ -807,7 +807,7 @@ export function FileBrowser({
   const [previewViewMode, setPreviewViewMode] = useState<HtmlPreviewViewMode>(() => (
     initialPreviewViewMode ?? (autoPreviewPreferDiff ? 'diff' : 'source')
   ));
-  const [lightbox, setLightbox] = useState<{ src: string; fileName?: string; onDownload?: () => void | Promise<void> } | null>(null);
+  const [lightbox, setLightbox] = useState<{ path?: string; src: string; fileName?: string; onDownload?: () => void | Promise<void> } | null>(null);
   const [htmlFullscreenPreview, setHtmlFullscreenPreview] = useState<HtmlFullscreenPreviewState | null>(null);
   const closeHtmlFullscreenPreview = useCallback(() => {
     setHtmlFullscreenPreview(null);
@@ -1484,16 +1484,23 @@ export function FileBrowser({
             setPreview({ status: 'idle' });
             return;
           }
+          const isForbiddenError = msg.error === FS_READ_ERROR_CODES.FORBIDDEN_PATH
+            || msg.error === FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN;
+          const isMissingFileError = isMissingFileReadError(msg.error);
           if (pending.reason === 'refresh') {
+            if (isMissingFileError) {
+              previewRefreshBackoffUntilRef.current = 0;
+              if (revalidatedAutoPreviewRef.current === filePath) {
+                revalidatedAutoPreviewRef.current = null;
+              }
+              setLightbox((current) => (current && current.path === filePath ? null : current));
+              finishPreviewError(filePath, t('file_browser.preview_error'));
+              return;
+            }
             previewRefreshBackoffUntilRef.current = Date.now() + PREVIEW_REFRESH_FAILURE_BACKOFF_MS;
             return;
           }
           const officeErrorFallbackType = pending.forceNativeText ? null : getAutoOfficePreviewType(filePath);
-          const errorCodeOrMessage = String(msg.error ?? '');
-          const isForbiddenError = msg.error === FS_READ_ERROR_CODES.FORBIDDEN_PATH
-            || msg.error === FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN;
-          const isMissingFileError = msg.error === FS_READ_ERROR_CODES.PARENT_NOT_FOUND
-            || /not[_ -]?found|enoent|no such file/i.test(errorCodeOrMessage);
           const errDlId = msg.downloadId
             || (!isMissingFileError && !isForbiddenError ? fallbackNodeDownloadId : undefined);
           if (
@@ -1600,6 +1607,9 @@ export function FileBrowser({
               ...(msgSize !== undefined ? { size: msgSize } : {}),
               ...(msgMtimeMs !== undefined ? { mtimeMs: msgMtimeMs } : {}),
             });
+            setLightbox((current) => (current && current.path === filePath
+              ? { ...current, src: streamUrl }
+              : current));
           });
           return;
         }
@@ -3980,6 +3990,7 @@ export function FileBrowser({
                   : current));
               }}
               onClick={() => setLightbox({
+                path: preview.path,
                 src: preview.dataUrl,
                 fileName: preview.path.split(/[/\\]/).pop() || undefined,
                 onDownload: serverId && preview.downloadId ? () => downloadCurrentPreview() : undefined,

@@ -169,4 +169,163 @@ describe('FileBrowser same-path image preview conditional revalidation', () => {
       fileVersion: '100:1000',
     });
   });
+
+  it('evicts cached image preview and notifies parent on ENOENT/parent_not_found during refresh, then recovers when recreated', async () => {
+    const handlers = new Set<(msg: any) => void>();
+    let seq = 0;
+    const ws = {
+      connected: true,
+      onMessage: vi.fn((cb: (msg: any) => void) => {
+        handlers.add(cb);
+        return () => handlers.delete(cb);
+      }),
+      onDaemonCapabilitySnapshot: vi.fn(() => () => {}),
+      fsLs: vi.fn(() => 'ls-1'),
+      fsGitStatus: vi.fn(() => 'gs-1'),
+      fsGitDiff: vi.fn(() => 'gd-1'),
+      fsReadFile: vi.fn(() => `read-${++seq}`),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+
+    const previewUpdates: any[] = [];
+    const first = render(
+      <FileBrowser
+        ws={ws as any}
+        mode="file-single"
+        layout="panel"
+        serverId="srv-1"
+        sessionName="deck_test"
+        scopeToSessionRoot
+        autoPreviewPath="/repo/deleted.png"
+        initialPreview={{
+          status: 'image',
+          path: '/repo/deleted.png',
+          dataUrl: 'https://host/dl/old',
+          downloadId: 'old',
+          fileVersion: '100:1000',
+        }}
+        onConfirm={() => {}}
+        onPreviewStateChange={(u) => previewUpdates.push(u)}
+        hideFooter
+      />,
+    );
+
+    await waitFor(() => expect(ws.fsReadFile).toHaveBeenCalledTimes(1));
+    for (const h of handlers) {
+      h({
+        type: 'fs.read_response',
+        requestId: 'read-1',
+        path: '/repo/deleted.png',
+        status: 'error',
+        error: 'ENOENT',
+      });
+    }
+
+    await waitFor(() => {
+      expect(previewUpdates.some((u) => u.preview?.status === 'error' && u.path === '/repo/deleted.png')).toBe(true);
+      expect(first.container.querySelector('.fb-preview-error')).not.toBeNull();
+    });
+    const lastErrorPreview = previewUpdates[previewUpdates.length - 1].preview;
+    first.unmount();
+
+    // Recreated file: reopening with the cached error state re-fetches and displays the new image
+    render(
+      <FileBrowser
+        ws={ws as any}
+        mode="file-single"
+        layout="panel"
+        serverId="srv-1"
+        sessionName="deck_test"
+        scopeToSessionRoot
+        autoPreviewPath="/repo/deleted.png"
+        initialPreview={lastErrorPreview}
+        onConfirm={() => {}}
+        onPreviewStateChange={(u) => previewUpdates.push(u)}
+        hideFooter
+      />,
+    );
+
+    await waitFor(() => expect(ws.fsReadFile).toHaveBeenCalledTimes(2));
+    for (const h of handlers) {
+      h({
+        type: 'fs.read_response',
+        requestId: 'read-2',
+        path: '/repo/deleted.png',
+        status: 'ok',
+        previewMode: 'stream',
+        mimeType: 'image/png',
+        downloadId: 'recreated',
+        size: 300,
+        mtime: 3000,
+        mtimeMs: 3000,
+        fileVersion: '300:3000',
+      });
+    }
+
+    await waitFor(() => {
+      expect(previewUpdates.some((u) => (
+        u.preview?.status === 'image'
+        && u.preview?.dataUrl === 'https://host/dl/recreated'
+        && u.preview?.fileVersion === '300:3000'
+      ))).toBe(true);
+    });
+  });
+
+  it('keeps cached image visible on transient timeout error during refresh', async () => {
+    const handlers = new Set<(msg: any) => void>();
+    const ws = {
+      connected: true,
+      onMessage: vi.fn((cb: (msg: any) => void) => {
+        handlers.add(cb);
+        return () => handlers.delete(cb);
+      }),
+      onDaemonCapabilitySnapshot: vi.fn(() => () => {}),
+      fsLs: vi.fn(() => 'ls-1'),
+      fsGitStatus: vi.fn(() => 'gs-1'),
+      fsGitDiff: vi.fn(() => 'gd-1'),
+      fsReadFile: vi.fn(() => 'read-timeout'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+
+    const previewUpdates: any[] = [];
+    const { container } = render(
+      <FileBrowser
+        ws={ws as any}
+        mode="file-single"
+        layout="panel"
+        serverId="srv-1"
+        sessionName="deck_test"
+        scopeToSessionRoot
+        autoPreviewPath="/repo/slow.png"
+        initialPreview={{
+          status: 'image',
+          path: '/repo/slow.png',
+          dataUrl: 'https://host/dl/still-good',
+          downloadId: 'still-good',
+          fileVersion: '100:1000',
+        }}
+        onConfirm={() => {}}
+        onPreviewStateChange={(u) => previewUpdates.push(u)}
+        hideFooter
+      />,
+    );
+
+    await waitFor(() => expect(ws.fsReadFile).toHaveBeenCalledTimes(1));
+    for (const h of handlers) {
+      h({
+        type: 'fs.read_response',
+        requestId: 'read-timeout',
+        path: '/repo/slow.png',
+        status: 'error',
+        error: 'preview_bridge_timeout',
+      });
+    }
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(container.querySelector('.fb-preview-error')).toBeNull();
+    expect(previewUpdates[previewUpdates.length - 1]?.preview).toMatchObject({
+      status: 'image',
+      dataUrl: 'https://host/dl/still-good',
+    });
+  });
 });

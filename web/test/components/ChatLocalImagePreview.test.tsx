@@ -271,4 +271,43 @@ describe('ChatLocalImagePreview streamed load lifecycle (tsk_5rf R2)', () => {
       expect(document.querySelector('.fb-lightbox')).toBeNull();
     });
   });
+
+  it('ignores late initial load resolution/rejection after a broadcast already delivered a newer image, and ignores stale img.onError', async () => {
+    let resolveLoad!: (v: { dataUrl: string; alt?: string }) => void;
+    const listeners = new Set<(event: any) => void>();
+    const loader = Object.assign(
+      vi.fn(() => new Promise<{ dataUrl: string; alt?: string }>((resolve) => {
+        resolveLoad = resolve;
+      })),
+      {
+        subscribe: (_p: string, cb: (event: any) => void) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+        scopeKey: 'late-load-scope',
+      },
+    );
+
+    const { container } = render(<ChatLocalImagePreview path="/repo/race.png" loadImagePreview={loader} />);
+
+    // Broadcast newer image v2 BEFORE the initial load() resolves
+    for (const cb of listeners) {
+      cb({ kind: 'updated', result: { dataUrl: 'data:image/png;base64,V2=', alt: 'race.png' }, isMaterialized: true });
+    }
+    await waitFor(() => expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,V2='));
+
+    // Now the stale initial load resolves with v1 -> MUST be ignored
+    resolveLoad({ dataUrl: 'data:image/png;base64,V1=', alt: 'race.png' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,V2=');
+
+    // A stale img.onError whose src does not match the current preview MUST be ignored
+    const img = container.querySelector('img') as HTMLImageElement;
+    const origGetAttribute = img.getAttribute.bind(img);
+    img.getAttribute = (name: string) => (name === 'src' ? 'data:image/png;base64,V1=' : origGetAttribute(name));
+    fireEvent.error(img);
+    expect(container.querySelector('.chat-local-image-preview-error')).toBeNull();
+    img.getAttribute = origGetAttribute;
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,V2=');
+  });
 });

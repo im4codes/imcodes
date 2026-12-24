@@ -123,6 +123,8 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
   const onLoadFailedRef = useRef<(() => void) | undefined>(initialPeekRef.current?.onLoadFailed);
   const retainedPreviewUrlRef = useRef<string | undefined>(undefined);
   const retainedShownUrlRef = useRef<string | undefined>(undefined);
+  const broadcastSeqRef = useRef(0);
+  const shownBroadcastSeqRef = useRef(0);
 
   const syncRetainedPreviewUrl = useCallback((nextUrl: string | undefined) => {
     if (retainedPreviewUrlRef.current === nextUrl) return;
@@ -156,6 +158,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
 
     const unsubscribe = loadImagePreviewRef.current.subscribe?.(path, (event) => {
       if (cancelled) return;
+      broadcastSeqRef.current += 1;
       if (event.kind === 'deleted') {
         onLoadFailedRef.current = undefined;
         syncRetainedPreviewUrl(undefined);
@@ -191,10 +194,11 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
     syncRetainedPreviewUrl(undefined);
     setPreview({ status: 'loading' });
     onLoadFailedRef.current = undefined;
+    const loadSeq = broadcastSeqRef.current;
 
     loadImagePreviewRef.current(path)
       .then((result) => {
-        if (cancelled) return;
+        if (cancelled || broadcastSeqRef.current !== loadSeq) return;
         const dataUrl = typeof result === 'string' ? result : result.dataUrl;
         if (!dataUrl) {
           syncRetainedPreviewUrl(undefined);
@@ -217,7 +221,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && broadcastSeqRef.current === loadSeq) {
           syncRetainedPreviewUrl(undefined);
           setPreview({ status: 'error' });
         }
@@ -250,6 +254,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
     let cancelled = false;
     const unsubscribeShown = loadImagePreviewRef.current.subscribe?.(shownPath, (event) => {
       if (cancelled) return;
+      shownBroadcastSeqRef.current += 1;
       if (event.kind === 'deleted') {
         syncRetainedShownUrl(undefined);
         setShown({ status: 'error' });
@@ -275,9 +280,10 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
     }
     syncRetainedShownUrl(undefined);
     setShown({ status: 'loading' });
+    const shownLoadSeq = shownBroadcastSeqRef.current;
     loadImagePreviewRef.current(shownPath)
       .then((result) => {
-        if (cancelled) return;
+        if (cancelled || shownBroadcastSeqRef.current !== shownLoadSeq) return;
         const dataUrl = typeof result === 'string' ? result : result.dataUrl;
         if (!dataUrl) {
           syncRetainedShownUrl(undefined);
@@ -293,7 +299,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
         void loadImagePreviewRef.current.revalidate?.(shownPath);
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && shownBroadcastSeqRef.current === shownLoadSeq) {
           syncRetainedShownUrl(undefined);
           setShown({ status: 'error' });
         }
@@ -385,7 +391,10 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
               ? { status: 'ok', dataUrl: current.dataUrl, alt: current.alt }
               : current));
           }}
-          onError={() => {
+          onError={(e) => {
+            // Ignore late errors from an old src after a broadcast already replaced preview.dataUrl.
+            const failedSrc = e.currentTarget.getAttribute('src');
+            if (failedSrc && failedSrc !== preview.dataUrl) return;
             // A dead or expired handle must fail loudly, drop the element, and
             // evict the cached URL so the next attempt mints a fresh handle.
             const onLoadFailed = onLoadFailedRef.current;

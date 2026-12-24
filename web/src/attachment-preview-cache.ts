@@ -9,6 +9,11 @@
  * download URL.
  */
 
+import {
+  evictChatImagePreviewUrl,
+  trackChatImagePreviewUrl,
+} from './chat-image-preview-cache.js';
+
 const IMAGE_NAME_PATTERN = /\.(png|jpe?g|gif|webp|bmp|avif|heic|heif|svg)$/i;
 /** Enough for any realistic draft; the oldest URLs are revoked past this. */
 const MAX_CACHED_PREVIEWS = 40;
@@ -33,6 +38,7 @@ export function rememberAttachmentPreview(path: string, file: Blob & { name?: st
   // this preview belongs to (the transfer has already committed).
   let url: string;
   try { url = URL.createObjectURL(file); } catch { return; }
+  trackChatImagePreviewUrl(url);
   previews.set(path, { url, createdAt: Date.now() });
   while (previews.size > MAX_CACHED_PREVIEWS) {
     const oldest = previews.keys().next().value;
@@ -50,9 +56,18 @@ export function getAttachmentPreviewMeta(path: string): { url: string; createdAt
   return entry ? { url: entry.url, createdAt: entry.createdAt } : undefined;
 }
 
-export function forgetAttachmentPreview(path: string): void {
+/**
+ * Forget a cached attachment preview by path. When `expectedUrl` is provided,
+ * only removes it if the cached entry still matches that exact URL so a newer
+ * upload at the same path is never accidentally cleared. Revocation goes through
+ * the shared retain/release counter so mounted thumbnails and open Lightboxes
+ * never lose a URL while still displaying it.
+ */
+export function forgetAttachmentPreview(path: string, expectedUrl?: string): boolean {
   const entry = previews.get(path);
-  if (!entry) return;
+  if (!entry) return false;
+  if (expectedUrl !== undefined && entry.url !== expectedUrl) return false;
   previews.delete(path);
-  try { URL.revokeObjectURL(entry.url); } catch { /* already gone */ }
+  evictChatImagePreviewUrl(entry.url);
+  return true;
 }
