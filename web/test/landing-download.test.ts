@@ -82,6 +82,8 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     // Windows is no longer experimental & retired OpenSpec Auto Deliver is not promoted (all 7 languages)
     expect(landingHtml).not.toMatch(/experimental|试验性|試驗性|实验性|實驗性|実験的|실험적|экспериментал/i);
     expect(landingHtml).not.toMatch(/openspec|auto[\s-]?deliver/i);
+    // Pain 1 drops unfamiliar unread-badge / idle-flash jargon & Pain 5 centers phone-first computer-free control
+    expect(landingHtml).not.toMatch(/未读红点|未讀紅點|unread badges|idle flash|未读角标|未讀角標|空闲闪烁|空閒閃爍|未読バッジ|アイドル点滅|미읽음 배지|읽지 않은 배지|유휴 깜빡임/i);
 
     const dom = bootLanding({
       userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
@@ -114,6 +116,7 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     }
     expect(pillars[0].textContent).toContain('Aggregated Workbench');
     expect(pillars[0].textContent).toContain('Split View');
+    expect(pillars[0].textContent).toContain("what's running, blocked, or done");
     expect(pillars[1].textContent).toContain('windows, projects, servers, and model providers');
     expect(pillars[1].textContent).toContain('Cross-machine chat history');
     expect(pillars[2].textContent).toContain('7-day quota');
@@ -128,6 +131,8 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     expect(pillars[4].textContent).toContain('Open Computer Use');
     expect(pillars[4].textContent).toContain('UI-tree');
     expect(pillars[4].textContent).toContain('multi-step batch');
+    expect(pillars[4].textContent).toContain('phone is the core daily command center');
+    expect(pillars[4].textContent).toContain('leave your computer behind');
     const natNote = pillars[4].querySelector('.nat-note[data-i18n="p1_nat_note"]');
     expect(natNote).toBeTruthy();
     expect(natNote?.textContent).toContain('NAT1–NAT3');
@@ -289,6 +294,11 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
         expect(pdict[key], `missing PLATFORM_I18N["${lang}"]["${key}"]`).toBeTruthy();
       }
     }
+
+    // Regression assertions for zh-CN Pain 1 & Pain 5 messaging
+    expect(api.I18N['zh-CN'].p1_1).toContain('谁在跑、谁卡住、谁干完一眼看清');
+    expect(api.I18N['zh-CN'].p5_1).toContain('手机就是日常工作的核心');
+    expect(api.I18N['zh-CN'].p5_1).toContain('脱离电脑');
 
     dom.window.close();
   });

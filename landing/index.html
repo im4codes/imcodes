@@ -1205,7 +1205,7 @@ footer {
       <div class="pain-line" data-i18n="p1_pain"><strong>Pain:</strong> Running 5–10 projects across servers scatters dozens of terminal tabs and AI chats — you constantly lose track of what is blocked, finished, or still waiting on you.</div>
       <p class="pillar-desc" data-i18n="p1_desc">IM.codes replaces window chaos with a single Discord-style multi-server IM workspace built for parallel AI execution.</p>
       <ul class="pillar-points">
-        <li data-i18n="p1_1"><strong>Cross-server Aggregated Workbench:</strong> pull your active projects and task windows from any number of servers into one unified view for instant switching and task dispatch, backed by a multi-server sidebar, unread badges, and idle flash.</li>
+        <li data-i18n="p1_1"><strong>Cross-server Aggregated Workbench:</strong> pull your active projects and task windows from any number of servers into one unified view for instant switching and task dispatch, backed by a multi-server sidebar so you can see at a glance what's running, blocked, or done.</li>
         <li data-i18n="p1_2">Spawn threaded sub-sessions on the fly and use native Split View to steer Executor &amp; Auditor live side by side.</li>
         <li data-i18n="p1_3">Pin Files, Git Diffs, Repo Issues/PRs/CI, or any window to the sidebar — synced across desktop, web, tablet, and phone.</li>
       </ul>
@@ -1267,7 +1267,7 @@ footer {
       </div>
       <div class="pain-line" data-i18n="p5_pain"><strong>Pain:</strong> Remote desktops charge per seat, throttle speed, or fail behind NAT — and trap you at your desk when AI needs to touch real GUIs, browsers, or phones.</div>
       <ul class="pillar-points">
-        <li data-i18n="p5_1">Real-time sync across Desktop, Web, iPad, iPhone Duo/Foldable, native iOS/Android apps (Lock-Screen progress, streaming voice with custom hotwords), and Apple Watch wrist dispatch.</li>
+        <li data-i18n="p5_1"><strong>Your phone is the core daily command center — leave your computer behind completely.</strong> The full native iOS/Android app lets you dispatch tasks by streaming voice (custom hotwords) or text, approve decisions, track live progress &amp; Lock-Screen updates, review diffs/localhost, and take over 4K desktops — synced in real time with Desktop, Web, iPad, and iPhone Duo/Foldable, and even Apple Watch lets you dispatch from your wrist.</li>
         <li data-i18n="p5_2">Behind-NAT Rust Controlled Nodes (<code>imcodes-edge</code>, zero public IP/VPN) for scoped <code>exec_remote</code>, file transfer, and fast <strong>native UI-tree inspection + multi-step batch desktop automation</strong> (<code>computer_use_call</code>, far faster than slow single-step screenshot clicking; building on <a href="https://github.com/iFurySt/open-codex-computer-use">Open Computer Use</a>, Leo, MIT) plus CDP browser control.</li>
         <li data-i18n="p5_3">Built-in free <strong>4K Remote Desktop (AIDesk / AIDesk.to)</strong> across Windows, macOS &amp; Linux with up to a <strong>16-host Desktop Wall</strong>, mobile touch/virtual mouse, and instant human takeover.</li>
       </ul>
@@ -1834,7 +1834,7 @@ const I18N = {
     "p1_badge": "统一 AI Agent IM 工作台",
     "p1_pain": "<strong>痛点：</strong>多机并行 5–10 个项目时，几十个终端标签和聊天窗散落各处，根本分不清谁卡住了、谁做完了、谁在等你。",
     "p1_desc": "IM.codes 用类 Discord 的多服务器 IM 工作台取代混乱窗口，让多项目并行一目了然。",
-    "p1_1": "<strong>跨服务器聚合工作台</strong>：不管连着多少台服务器，把所有常用项目与任务窗口直接聚合到同一视图秒切派活，配合多服侧栏、未读角标与空闲闪烁一眼掌控全局。",
+    "p1_1": "<strong>跨服务器聚合工作台</strong>：不管连着多少台服务器，把所有常用项目与任务窗口直接聚合到同一视图秒切派活，配合多服侧栏，谁在跑、谁卡住、谁干完一眼看清。",
     "p1_2": "随时拉起子会话，原生<strong>并列查看</strong>左右实时指挥执行者与审计者。",
     "p1_3": "文件树、Git Diff、仓库 Issue/PR/CI 或任意窗口可钉选到侧栏，桌面/网页/平板/手机实时同步。",
     "p2_title": "记忆割裂、压缩失忆、跨机交接痛苦",
@@ -1856,7 +1856,7 @@ const I18N = {
     "p5_title": "跨机同时控 AI 与电脑 —— 隔着太平洋也能干活",
     "p5_badge": "AIDesk 4K · 内网受控节点",
     "p5_pain": "<strong>痛点：</strong>远桌软件按席位收费、限速或内网连不通；AI 需要操作真实桌面、浏览器或手机时又把人锁死在工位前。",
-    "p5_1": "桌面、网页、iPad、iPhone Duo/折叠屏、原生 iOS/Android App（锁屏进度条、自定义热词流式语音）与 Apple Watch 抬手派活全端实时同步。",
+    "p5_1": "<strong>手机就是日常工作的核心，完全可以脱离电脑</strong>——原生 iOS/Android App 随时语音（自定义热词流式语音）或文字派活、审批拍板、盯实时进度（锁屏同步刷新）、看 diff / 预览 localhost、接管 4K 远桌，与桌面/网页/iPad/iPhone Duo/折叠屏全端实时同步，连 Apple Watch 也能抬手派活。",
     "p5_2": "Rust 内网受控节点（<code>imcodes-edge</code>，免公网 IP/VPN）提供受限 <code>exec_remote</code>、文件传输，以及<strong>原生 UI 树读取 + 多步批量桌面操控</strong>（<code>computer_use_call</code>，远快于老式单步截屏点击；基于 <a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>，Leo，MIT 演进）与 CDP 浏览器自动化。",
     "p5_3": "内置免费 <strong>4K 远程桌面（AIDesk / AIDesk.to）</strong>，覆盖 Windows/macOS/Linux，最多支持 <strong>16 台远桌墙</strong>、手机触控与虚拟鼠标，人类随时一键接管。",
     "p6_title": "人不在电脑前，查代码、看 Diff 与预览 localhost 太麻烦",
@@ -2004,7 +2004,7 @@ const I18N = {
     "p1_badge": "統一 AI Agent IM 工作台",
     "p1_pain": "<strong>痛點：</strong>多機並行 5–10 個專案時，幾十個終端分頁與聊天窗散落各處，分不清誰卡住了、誰完成了、誰在等你。",
     "p1_desc": "IM.codes 用類 Discord 的多伺服器 IM 工作台取代混亂視窗，讓多專案並行一目了然。",
-    "p1_1": "<strong>跨伺服器聚合工作台</strong>：不管連著多少台伺服器，把所有常用專案與任務視窗直接聚合到同一檢視秒切派活，搭配多服側欄、未讀角標與閒置閃爍一眼掌控全局。",
+    "p1_1": "<strong>跨伺服器聚合工作台</strong>：不管連著多少台伺服器，把所有常用專案與任務視窗直接聚合到同一檢視秒切派活，搭配多服側欄，誰在跑、誰卡住、誰做完一眼看清。",
     "p1_2": "隨時開啟子會話，原生<strong>並列檢視</strong>左右即時指揮執行者與稽核者。",
     "p1_3": "檔案樹、Git Diff、儲存庫 Issue/PR/CI 或任意視窗皆可釘選到側欄，桌面/網頁/平板/手機即時同步。",
     "p2_title": "記憶割裂、壓縮失憶、跨機交接痛苦",
@@ -2026,7 +2026,7 @@ const I18N = {
     "p5_title": "跨機同時控 AI 與電腦 —— 隔著太平洋也能幹活",
     "p5_badge": "AIDesk 4K · 內網受控節點",
     "p5_pain": "<strong>痛點：</strong>遠端桌面依席位收費、限速或內網連不通；AI 需要操作真實桌面、瀏覽器或手機時又把人綁在座位上。",
-    "p5_1": "桌面、網頁、iPad、iPhone Duo/摺疊機、原生 iOS/Android App（鎖屏進度條、自訂熱詞串流語音）與 Apple Watch 抬手派工全端即時同步。",
+    "p5_1": "<strong>手機就是日常工作的核心，完全可以脫離電腦</strong>——原生 iOS/Android App 隨時語音（自訂熱詞串流語音）或文字派工、審批拍板、盯即時進度（鎖定畫面同步更新）、看 diff / 預覽 localhost、接管 4K 遠端桌面，與桌面/網頁/iPad/iPhone Duo/摺疊機全端即時同步，連 Apple Watch 也能抬手派工。",
     "p5_2": "Rust 內網受控節點（<code>imcodes-edge</code>，免公網 IP/VPN）提供受限 <code>exec_remote</code>、檔案傳輸，以及<strong>原生 UI 樹讀取 + 多步批次桌面操控</strong>（<code>computer_use_call</code>，遠快於傳統單步截圖點擊；基於 <a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>，Leo，MIT 演進）與 CDP 瀏覽器自動化。",
     "p5_3": "內建免費 <strong>4K 遠端桌面（AIDesk / AIDesk.to）</strong>，支援 Windows/macOS/Linux、最多 <strong>16 台遠桌牆</strong>、手機觸控與虛擬滑鼠，人類隨時一鍵接管。",
     "p6_title": "不在電腦前，查程式碼、看 Diff 與預覽 localhost 太麻煩",
@@ -2174,7 +2174,7 @@ const I18N = {
     "p1_badge": "統合 AI Agent IM ワークベンチ",
     "p1_pain": "<strong>課題：</strong>複数サーバーで 5〜10 プロジェクトを同時に回すと端末タブとチャット窓が増殖し、何が詰まり何が終わったか見失います。",
     "p1_desc": "Discord 風のマルチサーバー IM 画面で、すべての並列プロジェクトを一望できます。",
-    "p1_1": "<strong>サーバー横断アグリゲートワークベンチ</strong>：接続台数に関係なくよく使うプロジェクトとタスク窓口を 1 画面に集約して即切替・即指示。サイドバー・未読バッジ・アイドル点滅も完備。",
+    "p1_1": "<strong>サーバー横断アグリゲートワークベンチ</strong>：接続台数に関係なくよく使うプロジェクトとタスク窓口を 1 画面に集約して即切替・即指示。サイドバー付きで、実行中・待機中・完了が一目でわかります。",
     "p1_2": "サブセッションを即起動し、ネイティブ分割ビューで Executor と Auditor を左右に並べてリアルタイム操縦。",
     "p1_3": "ファイル・Git Diff・Issue/PR/CI・任意パネルをサイドバーにピン留めし、全端末で同期。",
     "p2_title": "記憶の分断、圧縮による忘却、マシン引継ぎの手間",
@@ -2196,7 +2196,7 @@ const I18N = {
     "p5_title": "AI と PC をマシン横断・海外からも同時操作",
     "p5_badge": "AIDesk 4K · NAT内制御ノード",
     "p5_pain": "<strong>課題：</strong>リモートデスクトップは席課金・帯域制限・NAT 越え失敗が多く、GUI・ブラウザ・実機スマホ操作のたびに机に縛られます。",
-    "p5_1": "デスクトップ / Web / iPad / iPhone Duo / iOS・Android ネイティブ（ロック画面進捗、カスタムホットワード音声認識）/ Apple Watch がリアルタイム同期。",
+    "p5_1": "<strong>スマホこそが日々の司令塔。PC を持ち歩かなくても完結します。</strong>ネイティブ iOS/Android アプリから音声（カスタムホットワード対応ストリーミング音声）やテキストでタスク指示・承認判断・進捗監視（ロック画面にも同期）・diff/localhost 確認・4K リモートデスクトップ操作まで可能。デスクトップ / Web / iPad / iPhone Duo とリアルタイム同期し、Apple Watch でも手首から指示できます。",
     "p5_2": "NAT 内 Rust 制御ノード（<code>imcodes-edge</code>、パブリック IP/VPN 不要）で <code>exec_remote</code>、ファイル転送、高速な<strong>ネイティブ UI ツリー解析＋マルチステップ一括デスクトップ操作</strong>（<code>computer_use_call</code>、遅い単発スクショ操作を大幅高速化；<a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>、Leo、MIT を基盤に拡張）＆CDP ブラウザ自動化を実行。",
     "p5_3": "無料の <strong>4K リモートデスクトップ（AIDesk / AIDesk.to）</strong>を内蔵。最大 <strong>16 台のデスクトップウォール</strong>、モバイル仮想マウス、いつでも人間が即座に引き継ぎ可能。",
     "p6_title": "離席中のコード確認・Git Diff・localhost プレビュー",
@@ -2344,7 +2344,7 @@ const I18N = {
     "p1_badge": "통합 AI Agent IM 워크벤치",
     "p1_pain": "<strong>문제:</strong> 여러 서버에서 5–10개 프로젝트를 동시에 돌리면 수십 개의 터미널 탭과 AI 채팅이 흩어져 무엇이 막혔고 끝났는지 놓치게 됩니다.",
     "p1_desc": "Discord 스타일 멀티 서버 IM 워크스페이스로 모든 병렬 작업을 한눈에 관리합니다.",
-    "p1_1": "<strong>크로스 서버 통합 워크벤치</strong>: 연결된 서버 수와 무관하게 자주 쓰는 프로젝트와 작업 창을 한 화면에 모아 즉시 전환·작업 지시하며 사이드바·미읽음 배지·유휴 알림을 제공합니다.",
+    "p1_1": "<strong>크로스 서버 통합 워크벤치</strong>: 연결된 서버 수와 무관하게 자주 쓰는 프로젝트와 작업 창을 한 화면에 모아 즉시 전환·작업 지시하며, 다중 서버 사이드바로 실행 중·대기/막힘·완료를 한눈에 확인합니다.",
     "p1_2": "하위 세션을 즉시 생성하고 기본 분할 뷰에서 Executor와 Auditor를 나란히 실시간 조종.",
     "p1_3": "파일, Git Diff, Issue/PR/CI 및 원하는 창을 사이드바에 고정해 모든 기기에서 동기화.",
     "p2_title": "분절된 메모리, 압축 망각, 번거로운 머신 인수인계",
@@ -2366,7 +2366,7 @@ const I18N = {
     "p5_title": "머신과 태평양을 넘어 AI와 컴퓨터를 동시에 제어",
     "p5_badge": "AIDesk 4K · NAT 내부 노드",
     "p5_pain": "<strong>문제:</strong> 원격 데스크톱은 좌석 과금·속도 제한·NAT 실패가 잦고, AI가 실제 GUI·브라우저·폰을 다뤄야 할 때 책상에 묶이게 됩니다.",
-    "p5_1": "데스크톱, 웹, iPad, iPhone Duo/폴더블, 네이티브 iOS/Android 앱(잠금 화면 진행률, 사용자 정의 핫워드 음성) 및 Apple Watch 실시간 동기화.",
+    "p5_1": "<strong>스마트폰이 곧 일상 업무의 핵심 컨트롤 센터입니다 — PC 없이도 완벽히 일할 수 있습니다.</strong> 네이티브 iOS/Android 앱에서 음성(사용자 정의 핫워드 스트리밍 음성)이나 텍스트로 작업 지시, 승인 결정, 실시간 진행 확인(잠금 화면 동기화), diff/localhost 리뷰, 4K 원격 데스크톱 제어까지 모두 가능하며 데스크톱·웹·iPad·iPhone Duo/폴더블과 실시간 동기화되고 Apple Watch로도 손목에서 바로 지시할 수 있습니다.",
     "p5_2": "NAT 내부 Rust 제어 노드(<code>imcodes-edge</code>, 공인 IP/VPN 불필요)로 <code>exec_remote</code>, 파일 전송, 고속 <strong>네이티브 UI 트리 탐색 + 다단계 일괄(배치) 데스크톱 자동화</strong>(<code>computer_use_call</code>, 느린 단일 스크린샷 클릭 대비 대폭 고속화; <a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>, Leo, MIT 기반 고도화) 및 CDP 브라우저 제어.",
     "p5_3": "무료 <strong>4K 원격 데스크톱(AIDesk / AIDesk.to)</strong> 내장, Windows/macOS/Linux 지원, 최대 <strong>16대 데스크톱 월</strong>, 모바일 가상 마우스 및 즉시 수동 제어 전환.",
     "p6_title": "자리 밖에서 코드·Git Diff·localhost 미리보기 확인",
@@ -2514,7 +2514,7 @@ const I18N = {
     "p1_badge": "Workbench IM Unificado",
     "p1_pain": "<strong>Problema:</strong> Ejecutar 5–10 proyectos entre servidores dispersa decenas de pestañas y chats — pierdes de vista qué está bloqueado, terminado o esperándote.",
     "p1_desc": "IM.codes sustituye el caos por un espacio IM multiservidor estilo Discord diseñado para ejecución paralela.",
-    "p1_1": "<strong>Espacio de trabajo agregado multiservidor</strong>: reúne tus proyectos y ventanas de tareas frecuentes desde cualquier número de servidores en una sola vista para cambiar y asignar tareas al instante, junto con barra lateral, contadores y avisos.",
+    "p1_1": "<strong>Espacio de trabajo agregado multiservidor</strong>: reúne tus proyectos y ventanas de tareas frecuentes desde cualquier número de servidores en una sola vista para cambiar y asignar tareas al instante, con barra lateral para ver de un vistazo qué está ejecutándose, bloqueado o terminado.",
     "p1_2": "Crea subsesiones al instante y usa Vista Dividida nativa para dirigir Executor y Auditor lado a lado.",
     "p1_3": "Fija Archivos, Git Diffs, Issues/PRs/CI o cualquier ventana en la barra lateral, sincronizada en todos tus dispositivos.",
     "p2_title": "Memoria aislada, amnesia al compactar y traspasos dolorosos",
@@ -2536,7 +2536,7 @@ const I18N = {
     "p5_title": "Controla IA y ordenadores entre máquinas — incluso al otro lado del Pacífico",
     "p5_badge": "AIDesk 4K · Nodos tras NAT",
     "p5_pain": "<strong>Problema:</strong> Los escritorios remotos cobran por puesto, limitan velocidad o fallan tras NAT, y te atan al escritorio cuando la IA necesita operar GUIs o navegadores reales.",
-    "p5_1": "Sincronización en vivo en Desktop, Web, iPad, iPhone Duo, apps nativas iOS/Android (progreso en pantalla bloqueada, voz con hotwords) y Apple Watch.",
+    "p5_1": "<strong>Tu teléfono es el centro de mando diario: puedes olvidarte por completo del ordenador.</strong> Las apps nativas iOS/Android permiten asignar tareas por voz (hotwords personalizados en streaming) o texto, aprobar decisiones, seguir el progreso en vivo (con pantalla bloqueada sincronizada), revisar diffs/localhost y controlar escritorios 4K — sincronizado en tiempo real con Desktop, Web, iPad e iPhone Duo/Plegable, e incluso Apple Watch permite despachar desde la muñeca.",
     "p5_2": "Nodos Controlados en Rust tras NAT (<code>imcodes-edge</code>, sin IP pública/VPN) para <code>exec_remote</code>, archivos y rápida <strong>inspección nativa del árbol UI + automatización de escritorio por lotes multipaso</strong> (<code>computer_use_call</code>, mucho más veloz que clics por captura paso a paso; evolucionado desde <a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>, Leo, MIT) y control CDP de navegador.",
     "p5_3": "<strong>Escritorio Remoto 4K gratuito (AIDesk / AIDesk.to)</strong> integrado en Windows/macOS/Linux con muro de hasta <strong>16 equipos</strong>, ratón virtual móvil y control humano inmediato.",
     "p6_title": "Revisar código, diffs de Git y vistas localhost lejos del escritorio",
@@ -2684,7 +2684,7 @@ const I18N = {
     "p1_badge": "Единый AI Agent IM",
     "p1_pain": "<strong>Боль:</strong> При ведении 5–10 проектов на серверах десятки вкладок терминала и чатов распадаются — вы теряете из виду, что заблокировано, готово или ждёт вас.",
     "p1_desc": "IM.codes заменяет хаос единым многосерверным IM-воркбенчем в стиле Discord для параллельной работы.",
-    "p1_1": "<strong>Единое агрегированное рабочее пространство</strong>: соберите активные проекты и окна задач со всех серверов в одном окне для мгновенного переключения и постановки задач, дополненном сайдбаром, счётчиками и уведомлениями.",
+    "p1_1": "<strong>Единое агрегированное рабочее пространство</strong>: соберите активные проекты и окна задач со всех серверов в одном окне для мгновенного переключения и постановки задач, а с боковой панелью с первого взгляда видно, что выполняется, что застопорилось и что завершено.",
     "p1_2": "Мгновенно запускайте подсессии и используйте нативный Split View для управления Executor и Auditor бок о бок.",
     "p1_3": "Закрепляйте файлы, Git Diff, Issues/PRs/CI и любые окна в сайдбаре с синхронизацией на всех устройствах.",
     "p2_title": "Разорванная память, амнезия при сжатии и тяжёлые передачи",
@@ -2706,7 +2706,7 @@ const I18N = {
     "p5_title": "Управляйте ИИ и компьютерами между машинами — хоть через океан",
     "p5_badge": "AIDesk 4K · Узлы за NAT",
     "p5_pain": "<strong>Боль:</strong> Удалённые рабочие столы берут плату за места, режут скорость или ломаются за NAT — и привязывают к столу, когда ИИ нужны реальные GUI, браузеры или смартфоны.",
-    "p5_1": "Синхронизация в реальном времени между Desktop, Web, iPad, iPhone Duo, нативными iOS/Android (прогресс на экране блокировки, голос с hotwords) и Apple Watch.",
+    "p5_1": "<strong>Смартфон — главный пульт управления на каждый день, компьютер можно вообще оставить дома.</strong> Нативные приложения iOS/Android позволяют ставить задачи голосом (потоковое распознавание с hotwords) или текстом, одобрять решения, следить за живым прогрессом (с обновлением на экране блокировки), проверять diff/localhost и перехватывать 4K-рабочий стол — всё синхронизируется с Desktop, Web, iPad и iPhone Duo/складными экранами, а с Apple Watch можно даже ставить задачи прямо с запястья.",
     "p5_2": "Rust-узлы за NAT (<code>imcodes-edge</code>, без белого IP/VPN) для <code>exec_remote</code>, передачи файлов и быстрой <strong>нативной инспекции дерева UI + многошаговой пакетной автоматизации рабочего стола</strong> (<code>computer_use_call</code>, намного быстрее медленных пошаговых скриншотов; развитие <a href=\"https://github.com/iFurySt/open-codex-computer-use\">Open Computer Use</a>, Leo, MIT) и управления браузером по CDP.",
     "p5_3": "Встроенный бесплатный <strong>4K удалённый рабочий стол (AIDesk / AIDesk.to)</strong> для Windows/macOS/Linux со стеной до <strong>16 хостов</strong>, виртуальной мышью на телефоне и мгновенным перехватом управления.",
     "p6_title": "Проверка кода, Git Diff и превью localhost вдали от стола",
