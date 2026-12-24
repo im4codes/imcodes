@@ -35,7 +35,18 @@ import {
   SUPERVISION_BRAIN_REVISION_RESET_FORBID,
 } from '../../shared/supervision-config.js';
 import { SUPERVISION_IMCODES_BACKGROUND_DOCS } from './imcodes-workflow-docs.js';
-import { TASK_PAIR_BRAIN_CONTRACT_ID, TASK_PAIR_EAGER_DEPENDS_ON_TOKEN, TASK_PAIR_INERT_AUTHORIZATION_RULE, TASK_PAIR_MULTI_PHASE_CRON_TOKEN, TASK_PAIR_PROJECT_PRECEDENCE_CLAUSE, TASK_PAIR_SPLIT_UNRELATED_TOKEN, TASK_PAIR_USER_FACING_TITLE_TOKEN, type TaskPairEngineState } from '../../shared/task-pair.js';
+import {
+  TASK_PAIR_BRAIN_CONTRACT_ID,
+  TASK_PAIR_EAGER_DEPENDS_ON_TOKEN,
+  TASK_PAIR_INERT_AUTHORIZATION_RULE,
+  TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_EXCEPTION,
+  TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_TOKEN,
+  TASK_PAIR_MULTI_PHASE_CRON_TOKEN,
+  TASK_PAIR_PROJECT_PRECEDENCE_CLAUSE,
+  TASK_PAIR_SPLIT_UNRELATED_TOKEN,
+  TASK_PAIR_USER_FACING_TITLE_TOKEN,
+  type TaskPairEngineState,
+} from '../../shared/task-pair.js';
 import { TASK_PAIR_WORKTREE_ONLY_WHEN_NECESSARY_TOKEN } from '../../shared/task-pair-workspace.js';
 import {
   CLOUD_DOC_OUTPUT_CONTRACT_ID,
@@ -301,6 +312,7 @@ export const BRAIN_PAIRS_SUPERVISED_WORK = {
   sameWork: 'append_to_the_same_executor_same_taskId',
   taskSplitting: TASK_PAIR_SPLIT_UNRELATED_TOKEN,
   multiPhaseCron: TASK_PAIR_MULTI_PHASE_CRON_TOKEN,
+  localPreviewFastPath: TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_TOKEN,
   eagerDependsOn: TASK_PAIR_EAGER_DEPENDS_ON_TOKEN,
   material: 'executor_workspace_on_READY_FOR_AUDIT_relayed_by_daemon_worktree_and_head_or_task_dir_path',
   workspace: `${TASK_PAIR_WORKTREE_ONLY_WHEN_NECESSARY_TOKEN}_removed_7d_after_end`,
@@ -409,6 +421,7 @@ function buildBrainSupervisedWorkDelegationContractObject() {
       'no_reply_capable_subsession_ready_or_queueable',
       'nondelegable_brain_identity_same_object_coordination_or_recovery',
       'pure_read_only_localization_or_immediate_safe_containment',
+      TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_EXCEPTION,
     ],
     exceptionReason: 'required',
     // Brain-only authority is a DUTY, not merely a permission.
@@ -565,6 +578,7 @@ export const BRAIN_MANUAL_AUDITED_WORK = {
     open: ['pair_create with brief/executor/auditor', 'pair_dispatch only when pair_create returns queued'],
     taskSplitting: TASK_PAIR_SPLIT_UNRELATED_TOKEN,
     multiPhaseCron: TASK_PAIR_MULTI_PHASE_CRON_TOKEN,
+    localPreviewFastPath: TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_TOKEN,
     eagerDependsOn: TASK_PAIR_EAGER_DEPENDS_ON_TOKEN,
     auditor: 'named_or_daemon_auto_pick',
     heartbeat: 'daemon_pair_heartbeat_when_supervision_on_see_pair_create_result',

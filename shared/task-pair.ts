@@ -1022,6 +1022,38 @@ export const TASK_PAIR_MULTI_PHASE_CRON_RULE: string =
 export const TASK_PAIR_MULTI_PHASE_CRON_TOKEN =
   'single_pair_no_cron_multi_phase_long_task_must_cron_create_self_keepalive_fallback_not_polling_min_20m_unless_special_user_request_scaled_by_complexity_completionPolicy_until_complete_auto_cancel_when_all_phases_done' as const;
 
+/**
+ * Owner rule: quick local/intranet static HTML previews or demos should be
+ * served directly from an isolated temporary/staging directory instead of
+ * over-triggering tracked repository edits, backend changes, git worktrees,
+ * or audited task pairs. Formal pair_create/worktree/audit flows start only
+ * once the user asks to land changes into the repository or deploy to prod.
+ */
+export const TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_RULE: string =
+  'Local/intranet static preview fast path (Brain): when the user asks to '
+  + 'preview, stage, or proxy static HTML/pages/demos on the local machine or '
+  + 'intranet (e.g. "内网部署/预览", "代理给我", "起个 HTML 看看"), treat it as '
+  + 'a throwaway staging preview rather than a formal repository upgrade or '
+  + 'production release. Do NOT edit tracked repository files, modify '
+  + 'backend/server code, create git worktrees, or launch audited task pairs '
+  + 'unless the user explicitly asks to land/merge changes into the repository '
+  + 'or deploy to production. Instead, copy or write the preview static files '
+  + 'in an isolated temporary/staging directory, start the lightest static HTTP '
+  + 'server (e.g. `python3 -m http.server` or a minimal daemon HTTP server '
+  + 'bound to `0.0.0.0:<port>`), and immediately return '
+  + '`http://127.0.0.1:<port>/` (for IM.codes local proxy) and the LAN URL. '
+  + 'Enter formal `pair_create` / worktree / audit workflows only after the '
+  + 'user reviews the preview and explicitly asks to apply/merge it into the '
+  + 'repository or production.';
+
+/** Compact snake_case token used by the Brain duty tables in supervision-prompts.ts. */
+export const TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_TOKEN =
+  'local_intranet_static_preview_in_isolated_temp_dir_no_repo_edit_no_worktree_no_pair_audit_until_user_approves_merge_or_prod' as const;
+
+/** Shared delegation exception key for lightweight local/intranet static previews. */
+export const TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_EXCEPTION =
+  'lightweight_local_intranet_static_preview_in_temp_dir' as const;
+
 /** Short liveness rule shown with Brain decision notices. */
 export const TASK_PAIR_BRAIN_REPLY_RESOLUTION_RULE: string =
   'A plain reply to the participant (including delegation_reply) resolves the wait and stops reminders.';
@@ -3486,6 +3518,7 @@ export function buildTaskPairMarkerContract(options: { nonDeveloperMode?: boolea
     TASK_PAIR_BRAIN_PAIR_CREATE_RULE,
     TASK_PAIR_SPLIT_UNRELATED_RULE,
     TASK_PAIR_MULTI_PHASE_CRON_RULE,
+    TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_RULE,
     TASK_PAIR_BRIEF_STRUCTURE_RULE,
     TASK_PAIR_ENVIRONMENT_PREFLIGHT_RULE,
     TASK_PAIR_BOUNDARY_AUDIT_RULE,
