@@ -2149,55 +2149,68 @@ async function filterTier3IntegratedCommits(
   // commit count past TIER3_MAX_RANGE_COMMITS cannot poison matches already present on origin/dev.
   const primaryRefNameSet = new Set<string>(PRIMARY_TASK_PAIR_INTEGRATION_REFS);
   const primaryRefs = integrationRefs.filter((entry) => primaryRefNameSet.has(entry.ref));
-  const primaryTipSet = new Set(primaryRefs.map((entry) => entry.tip));
-  const remainingRefs = integrationRefs.filter(
-    (entry) => !primaryRefNameSet.has(entry.ref) && !primaryTipSet.has(entry.tip),
-  );
+  const hasNonPrimaryRefs = primaryRefs.length < integrationRefs.length;
+
+  const tryMatchRefs = async (
+    targetRefs: readonly TaskPairBranchRef[],
+  ): Promise<{ matched: boolean; best: string[]; failed: boolean }> => {
+    const index = await getTier3BranchIndex(repoPath, targetRefs, anchor, cache);
+    if (!index) return { matched: false, best: currentBest, failed: true };
+    const result = await matchTier3AgainstRefs(
+      repoPath,
+      nonEvidenceAll,
+      currentBest,
+      commitMeta,
+      targetRefs,
+      index,
+      tier2UniqueByTip,
+      headSha,
+      commonDir,
+      rawCache,
+      cache,
+    );
+    return { matched: true, best: result.best, failed: result.failed };
+  };
 
   let primarySucceeded = false;
   if (primaryRefs.length > 0) {
-    const primaryIndex = await getTier3BranchIndex(repoPath, primaryRefs, anchor, cache);
-    if (primaryIndex) {
-      const stage1 = await matchTier3AgainstRefs(
-        repoPath,
-        nonEvidenceAll,
-        currentBest,
-        commitMeta,
-        primaryRefs,
-        primaryIndex,
-        tier2UniqueByTip,
-        headSha,
-        commonDir,
-        rawCache,
-        cache,
-      );
-      if (stage1.failed) return best;
-      if (stage1.best.length === 0) return [];
-      currentBest = stage1.best;
+    const grouped = await tryMatchRefs(primaryRefs);
+    if (grouped.matched) {
+      if (grouped.failed) return best;
+      if (grouped.best.length === 0) return [];
+      currentBest = grouped.best;
       primarySucceeded = true;
+    } else {
+      // Grouped primary scan truncated/failed (e.g. stale local `dev` + healthy `origin/dev`).
+      // Retry each unique primary tip individually in PRIMARY_TASK_PAIR_INTEGRATION_REFS order
+      // so one stale primary branch cannot poison another healthy primary ref.
+      const primaryByRef = new Map<string, TaskPairBranchRef>();
+      for (const entry of primaryRefs) {
+        if (!primaryByRef.has(entry.ref)) primaryByRef.set(entry.ref, entry);
+      }
+      const seenPrimaryTips = new Set<string>();
+      for (const name of PRIMARY_TASK_PAIR_INTEGRATION_REFS) {
+        const entry = primaryByRef.get(name);
+        if (!entry || seenPrimaryTips.has(entry.tip)) continue;
+        seenPrimaryTips.add(entry.tip);
+        const sameTipPrimaryRefs = primaryRefs.filter((ref) => ref.tip === entry.tip);
+        const single = await tryMatchRefs(sameTipPrimaryRefs);
+        if (!single.matched) continue;
+        if (single.failed) return best;
+        if (single.best.length === 0) return [];
+        if (single.best.length < currentBest.length) currentBest = single.best;
+        primarySucceeded = true;
+      }
     }
   }
 
-  // Stage 2: fall back to non-primary refs only if Stage 1 did not cover every non-evidence commit.
-  if (remainingRefs.length === 0) return primarySucceeded ? currentBest : best;
-  const remainingIndex = await getTier3BranchIndex(repoPath, remainingRefs, anchor, cache);
-  if (!remainingIndex) return primarySucceeded ? currentBest : best;
-
-  const stage2 = await matchTier3AgainstRefs(
-    repoPath,
-    nonEvidenceAll,
-    currentBest,
-    commitMeta,
-    remainingRefs,
-    remainingIndex,
-    tier2UniqueByTip,
-    headSha,
-    commonDir,
-    rawCache,
-    cache,
-  );
-  if (stage2.failed) return primarySucceeded ? currentBest : best;
-  return stage2.best;
+  // Stage 2: fall back to ALL non-ephemeral integrationRefs (preserving every ref name and
+  // snapshot tip, including non-primary aliases sharing a tip with a primary ref) only if
+  // Stage 1 did not cover every non-evidence commit.
+  if (!hasNonPrimaryRefs) return primarySucceeded ? currentBest : best;
+  const fallback = await tryMatchRefs(integrationRefs);
+  if (!fallback.matched || fallback.failed) return primarySucceeded ? currentBest : best;
+  return fallback.best;
 }
 
 class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {

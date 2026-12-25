@@ -2699,6 +2699,187 @@ describe('bounded supervision worktree GC', () => {
     setTier3BranchScanLimitsForTests(undefined);
   });
 
+  it('retries primary tips individually on truncation and preserves all refs in Tier-3 full fallback', async () => {
+    const targetFile = 'target.txt';
+    setTier3BranchScanLimitsForTests({ maxCommits: 5 });
+
+    // 5. Stale local `dev` (> maxCommits) MUST NOT truncate healthy `origin/dev` (<= maxCommits) containing real cherry-pick.
+    const staleDevRoot = await makeRoot('supervision-tier3-stale-dev-');
+    const sdRepo = join(staleDevRoot, 'repo');
+    await mkdir(sdRepo, { recursive: true });
+    const sdgit = (args: string[], cwd = sdRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    sdgit(['init', '-q', '-b', 'dev']);
+    sdgit(['config', 'user.email', 'gc@example.test']);
+    sdgit(['config', 'user.name', 'GC Test']);
+    await writeFile(join(sdRepo, targetFile), Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n') + '\n');
+    sdgit(['add', targetFile]);
+    sdgit(['commit', '-q', '-m', 'seed']);
+    const sdBase = sdgit(['rev-parse', 'HEAD']);
+
+    const wtSdPair = join(staleDevRoot, 'wtSdPair');
+    sdgit(['worktree', 'add', '--detach', '-q', wtSdPair, sdBase]);
+    await writeFile(
+      join(wtSdPair, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 10 ? 'line 10 sd merged' : `line ${i}`)).join('\n') + '\n',
+    );
+    sdgit(['add', targetFile], wtSdPair);
+    sdgit(['commit', '-q', '-m', 'fix: sd merged'], wtSdPair);
+    const sdPairSha = sdgit(['rev-parse', 'HEAD'], wtSdPair);
+
+    // origin/dev has only 2 commits (<= 5): context shift + shifted-context cherry-pick.
+    const wtSdOrigin = join(staleDevRoot, 'wtSdOrigin');
+    sdgit(['worktree', 'add', '--detach', '-q', wtSdOrigin, sdBase]);
+    await writeFile(
+      join(wtSdOrigin, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 8 || i === 9 ? `line ${i} shifted` : `line ${i}`)).join('\n') + '\n',
+    );
+    sdgit(['add', targetFile], wtSdOrigin);
+    sdgit(['commit', '-q', '-m', 'shift context'], wtSdOrigin);
+    await writeFile(
+      join(wtSdOrigin, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 8 || i === 9 ? `line ${i} shifted` : i === 10 ? 'line 10 sd merged' : `line ${i}`)).join('\n') + '\n',
+    );
+    sdgit(['add', targetFile], wtSdOrigin);
+    sdgit(['commit', '-q', '-m', 'fix: sd merged'], wtSdOrigin);
+    const sdOriginTip = sdgit(['rev-parse', 'HEAD'], wtSdOrigin);
+    sdgit(['update-ref', 'refs/remotes/origin/dev', sdOriginTip]);
+    expect(sdgit(['cherry', 'refs/remotes/origin/dev', sdPairSha])).toMatch(/^\+\s+/u);
+
+    // Local `dev` diverges from base with 6 commits (> 5), pushing combined primary tips to 8 > 5.
+    for (let i = 0; i < 6; i += 1) {
+      await writeFile(join(sdRepo, `stale-dev-${i}.txt`), `stale ${i}\n`);
+      sdgit(['add', `stale-dev-${i}.txt`]);
+      sdgit(['commit', '-q', '-m', `stale dev ${i}`]);
+    }
+    expect(Number.parseInt(sdgit(['rev-list', '--count', '--no-merges', 'refs/heads/dev', '--not', sdBase]), 10)).toBe(6);
+    expect(Number.parseInt(sdgit(['rev-list', '--count', '--no-merges', 'refs/remotes/origin/dev', '--not', sdBase]), 10)).toBe(2);
+    expect(Number.parseInt(sdgit(['rev-list', '--count', '--no-merges', '--branches', '--remotes', '--not', sdBase]), 10)).toBe(8);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtSdPair, sdBase)).toEqual([]);
+
+    // 6. Full-branch fallback MUST include primary refs so when primary (6) and full (8) both exceed maxCommits (5),
+    // a small non-primary branch `release/covered` (2) does NOT bypass full-branch truncation fail-safe.
+    const fbRoot = await makeRoot('supervision-tier3-full-fallback-');
+    const fbRepo = join(fbRoot, 'repo');
+    await mkdir(fbRepo, { recursive: true });
+    const fbgit = (args: string[], cwd = fbRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    fbgit(['init', '-q', '-b', 'dev']);
+    fbgit(['config', 'user.email', 'gc@example.test']);
+    fbgit(['config', 'user.name', 'GC Test']);
+    await writeFile(join(fbRepo, targetFile), Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n') + '\n');
+    fbgit(['add', targetFile]);
+    fbgit(['commit', '-q', '-m', 'seed']);
+    const fbBase = fbgit(['rev-parse', 'HEAD']);
+
+    const wtFbPair = join(fbRoot, 'wtFbPair');
+    fbgit(['worktree', 'add', '--detach', '-q', wtFbPair, fbBase]);
+    await writeFile(
+      join(wtFbPair, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 10 ? 'line 10 fb' : `line ${i}`)).join('\n') + '\n',
+    );
+    fbgit(['add', targetFile], wtFbPair);
+    fbgit(['commit', '-q', '-m', 'fix: fb edit'], wtFbPair);
+    const fbPairSha = fbgit(['rev-parse', 'HEAD'], wtFbPair);
+
+    // Primary `origin/dev` has 6 commits (> 5) without the edit.
+    for (let i = 0; i < 6; i += 1) {
+      await writeFile(join(fbRepo, `fb-dev-${i}.txt`), `dev ${i}\n`);
+      fbgit(['add', `fb-dev-${i}.txt`]);
+      fbgit(['commit', '-q', '-m', `fb dev ${i}`]);
+    }
+    fbgit(['update-ref', 'refs/remotes/origin/dev', fbgit(['rev-parse', 'HEAD'])]);
+    fbgit(['checkout', '-q', '--detach', fbgit(['rev-parse', 'HEAD'])]);
+    fbgit(['branch', '-D', 'dev']);
+
+    // `release/covered` alone has 2 commits (<= 5) with real shifted-context cherry-pick; total across all refs is 8 > 5.
+    fbgit(['branch', 'release/covered', fbBase]);
+    const wtFbRel = join(fbRoot, 'wtFbRel');
+    fbgit(['worktree', 'add', '-q', wtFbRel, 'release/covered']);
+    await writeFile(
+      join(wtFbRel, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 8 || i === 9 ? `line ${i} shifted` : `line ${i}`)).join('\n') + '\n',
+    );
+    fbgit(['add', targetFile], wtFbRel);
+    fbgit(['commit', '-q', '-m', 'rel shift'], wtFbRel);
+    await writeFile(
+      join(wtFbRel, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 8 || i === 9 ? `line ${i} shifted` : i === 10 ? 'line 10 fb' : `line ${i}`)).join('\n') + '\n',
+    );
+    fbgit(['add', targetFile], wtFbRel);
+    fbgit(['commit', '-q', '-m', 'fix: fb edit'], wtFbRel);
+    expect(fbgit(['cherry', 'release/covered', fbPairSha])).toMatch(/^\+\s+/u);
+    expect(Number.parseInt(fbgit(['rev-list', '--count', '--no-merges', '--branches', '--remotes', '--not', fbBase]), 10)).toBe(8);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtFbPair, fbBase)).toEqual([fbPairSha]);
+
+    // 7. Primary ref moving away mid-scan while a non-primary alias `release/covered` stays at the same
+    // integrated snapshot tip: Stage 2 full `integrationRefs` fallback MUST still match [].
+    const aliasRoot = await makeRoot('supervision-tier3-alias-move-');
+    const alRepo = join(aliasRoot, 'repo');
+    await mkdir(alRepo, { recursive: true });
+    const algit = (args: string[], cwd = alRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    algit(['init', '-q', '-b', 'dev']);
+    algit(['config', 'user.email', 'gc@example.test']);
+    algit(['config', 'user.name', 'GC Test']);
+    await writeFile(join(alRepo, targetFile), Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n') + '\n');
+    algit(['add', targetFile]);
+    algit(['commit', '-q', '-m', 'seed']);
+    const alBase = algit(['rev-parse', 'HEAD']);
+
+    const wtAlPair = join(aliasRoot, 'wtAlPair');
+    algit(['worktree', 'add', '--detach', '-q', wtAlPair, alBase]);
+    await writeFile(
+      join(wtAlPair, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 10 ? 'line 10 alias' : `line ${i}`)).join('\n') + '\n',
+    );
+    algit(['add', targetFile], wtAlPair);
+    algit(['commit', '-q', '-m', 'fix: alias edit'], wtAlPair);
+    const alPairSha = algit(['rev-parse', 'HEAD'], wtAlPair);
+
+    // Build an unrelated tip for origin/dev to move to during Stage 1.
+    const wtAlOther = join(aliasRoot, 'wtAlOther');
+    algit(['worktree', 'add', '--detach', '-q', wtAlOther, alBase]);
+    await writeFile(join(wtAlOther, 'other.txt'), 'moved away\n');
+    algit(['add', 'other.txt'], wtAlOther);
+    algit(['commit', '-q', '-m', 'unrelated tip'], wtAlOther);
+    const alMovedTip = algit(['rev-parse', 'HEAD'], wtAlOther);
+
+    // Integrated tip with context shift + shifted-context cherry-pick; both origin/dev and release/covered point here initially.
+    await writeFile(
+      join(alRepo, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 8 || i === 9 ? `line ${i} shifted` : `line ${i}`)).join('\n') + '\n',
+    );
+    algit(['add', targetFile]);
+    algit(['commit', '-q', '-m', 'alias shift']);
+    await writeFile(
+      join(alRepo, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 8 || i === 9 ? `line ${i} shifted` : i === 10 ? 'line 10 alias' : `line ${i}`)).join('\n') + '\n',
+    );
+    algit(['add', targetFile]);
+    algit(['commit', '-q', '-m', 'fix: alias edit']);
+    const alIntegratedTip = algit(['rev-parse', 'HEAD']);
+    algit(['update-ref', 'refs/remotes/origin/dev', alIntegratedTip]);
+    algit(['branch', 'release/covered', alIntegratedTip]);
+    algit(['checkout', '-q', '--detach', alIntegratedTip]);
+    algit(['branch', '-D', 'dev']);
+    expect(algit(['cherry', 'refs/remotes/origin/dev', alPairSha])).toMatch(/^\+\s+/u);
+
+    let movedOriginDev = false;
+    setTaskPairGitObserverForTests((ev) => {
+      if (!movedOriginDev && ev.phase === 'start' && ev.subcommand === 'log' && ev.args.includes('--stdin')) {
+        movedOriginDev = true;
+        algit(['update-ref', 'refs/remotes/origin/dev', alMovedTip]);
+      }
+    });
+    resetTaskPairCommitCacheForTests();
+    const aliasRes = await listTaskPairCommitsNotInAnyBranch(wtAlPair, alBase);
+    setTaskPairGitObserverForTests(undefined);
+    expect(movedOriginDev).toBe(true);
+    expect(aliasRes).toEqual([]);
+
+    setTier3BranchScanLimitsForTests(undefined);
+  });
+
   it('uses 0ms retention for cancelled task pairs in resolveTaskPairWorktree', async () => {
     const { taskPairWorkspaceRetentionMs } = await import('../../shared/task-pair.js');
     const now = Date.now();
