@@ -29,6 +29,13 @@ import {
   type ControlledMachineOperatorAccessRow,
 } from './machine-access.js';
 import { resolveHostCliControlPolicy } from './host-cli-control.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import {
+  MACHINE_ACTION_ADMISSION_CACHE_TTL_MS,
+  recordAdmissionExpiry,
+  withSubCacheLookup,
+  type CachedMachineActionAdmission,
+} from './machine-admission-cache.js';
 
 /** Active participant turn-grant idle ceiling; verified use slides expiry forward while owner grants remain bound to live WS/owner status. */
 export const TURN_AUTHORITY_TTL_MS = 30 * 60 * 1000;
@@ -718,6 +725,35 @@ export type SharedMachineAuthorityDecision =
 export type SharedMachineAuthorityInvalidReason = 'turn_authority_invalidated' | 'permission_denied';
 
 const invalidReasonForDecision = new WeakMap<object, SharedMachineAuthorityInvalidReason>();
+const sourceShareExpiryForDecision = new WeakMap<object, number>();
+const sourceShareExpiryForUser = new WeakMap<object, number>();
+
+function parseFiniteExpiryMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : undefined;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function cloneOperatorAccessRow(row: ControlledMachineOperatorAccessRow): ControlledMachineOperatorAccessRow {
+  return {
+    ...row,
+    ...(Array.isArray(row.team_ids) ? { team_ids: [...row.team_ids] } : {}),
+    ...(Array.isArray(row.team_names) ? { team_names: [...row.team_names] } : {}),
+    ...(Array.isArray(row.controlled_capabilities) ? { controlled_capabilities: [...row.controlled_capabilities] } : {}),
+  };
+}
+
+function clonePositiveAdmission(
+  admission: Extract<MachineActionAdmission, { ok: true }>,
+): Extract<MachineActionAdmission, { ok: true }> {
+  return {
+    ...admission,
+    target: cloneOperatorAccessRow(admission.target),
+  };
+}
 
 export function getSharedMachineAuthorityInvalidReason(
   decision: SharedMachineAuthorityDecision,
@@ -799,6 +835,7 @@ export async function resolveSharedMachineAuthority(
     || !targetCoversBinding(shareTarget, grant.sessionName, binding)) {
     return invalidAuthorityDecision('permission_denied');
   }
+  let sourceShareExpiresAt: number | undefined;
   if (grant.accessOrigin === 'server-member') {
     if (shareTarget.kind !== 'server') {
       deleteGrantByHash(tokenHash);
@@ -819,11 +856,12 @@ export async function resolveSharedMachineAuthority(
       deleteGrantByHash(tokenHash);
       return invalidAuthorityDecision('permission_denied');
     }
+    sourceShareExpiresAt = parseFiniteExpiryMs(coverage.nextCoverageRecheckAt);
   }
   if (!confirmAndSlideLocalGrantRecord(tokenHash, grant, now)) {
     return invalidAuthorityDecision('turn_authority_invalidated');
   }
-  return {
+  const decision: SharedMachineAuthorityDecision = {
     kind: 'participant',
     actorUserId: grant.actorUserId,
     sessionName: grant.sessionName,
@@ -834,6 +872,10 @@ export async function resolveSharedMachineAuthority(
     tokenHash: grant.tokenHash,
     grantCreatedAt: grant.createdAt,
   };
+  if (sourceShareExpiresAt !== undefined) {
+    sourceShareExpiryForDecision.set(decision, sourceShareExpiresAt);
+  }
+  return decision;
 }
 
 interface DetailedOperationalUser {
@@ -863,16 +905,18 @@ async function resolveMachineOperationalUserDetailed(
     return { ok: false, invalidReason: invalidReasonForDecision.get(delegated) ?? 'turn_authority_invalidated' };
   }
   if (delegated.kind === 'participant') {
-    return {
-      ok: true,
-      user: {
-        userId: input.sourceOwnerUserId,
-        delegatedActorUserId: delegated.actorUserId,
-        authorityKind: 'participant',
-        tokenHash: delegated.tokenHash,
-        grantCreatedAt: delegated.grantCreatedAt,
-      },
+    const user: DetailedOperationalUser = {
+      userId: input.sourceOwnerUserId,
+      delegatedActorUserId: delegated.actorUserId,
+      authorityKind: 'participant',
+      tokenHash: delegated.tokenHash,
+      grantCreatedAt: delegated.grantCreatedAt,
     };
+    const sourceShareExpiresAt = sourceShareExpiryForDecision.get(delegated);
+    if (sourceShareExpiresAt !== undefined) {
+      sourceShareExpiryForUser.set(user, sourceShareExpiresAt);
+    }
+    return { ok: true, user };
   }
   if (delegated.kind === 'owner') {
     return {
@@ -996,43 +1040,182 @@ export async function admitMachineAction(
   db: Database,
   input: MachineActionAdmissionInput,
 ): Promise<MachineActionAdmission> {
-  const operationalResolution = await resolveMachineOperationalUserDetailed(db, input);
-  // An invalid / expired / foreign turn authority never falls back to the owner.
-  if (!operationalResolution.ok) {
-    return {
-      ok: false,
-      reason: operationalResolution.invalidReason === 'turn_authority_invalidated'
-        ? MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
-        : MACHINE_DENIAL_REASON.NO_ACCESS,
-      accessSource: null,
-    };
+  let activeGrant: TurnAuthorityGrantRecord | undefined;
+  let cacheKey: string;
+  let initialUserIds: string[];
+  if (input.token) {
+    const tokenHash = sha256Hex(input.token);
+    const grant = getGrantStore().grantsByHash.get(tokenHash);
+    if (!grant || grant.serverId !== input.authenticatedSourceServerId) {
+      return {
+        ok: false,
+        reason: MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED,
+        accessSource: null,
+      };
+    }
+    if (grant.expiresAt !== null && grant.expiresAt <= input.now) {
+      deleteGrantByHash(tokenHash);
+      return {
+        ok: false,
+        reason: MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED,
+        accessSource: null,
+      };
+    }
+    if (grant.kind === 'owner' && input.sourceOwnerUserId && grant.actorUserId !== input.sourceOwnerUserId) {
+      return {
+        ok: false,
+        reason: MACHINE_DENIAL_REASON.NO_ACCESS,
+        accessSource: null,
+      };
+    }
+    activeGrant = grant;
+    cacheKey = `${input.authenticatedSourceServerId}\u0000${input.sourceOwnerUserId}\u0000${grant.actorUserId}\u0000${grant.kind}\u0000${grant.tokenHash}\u0000${grant.createdAt}\u0000${input.targetServerId}\u0000${input.action}`;
+    initialUserIds = [input.sourceOwnerUserId, grant.actorUserId];
+  } else {
+    cacheKey = `${input.authenticatedSourceServerId}\u0000${input.sourceOwnerUserId}\u0000${input.sourceOwnerUserId}\u0000absent\u0000${input.targetServerId}\u0000${input.action}`;
+    initialUserIds = [input.sourceOwnerUserId];
   }
-  const operational = operationalResolution.user;
-  const delegatedActorUserId = operational.delegatedActorUserId;
-  const deny = (reason: MachineDenialReason, accessSource: string | null): MachineActionAdmission => ({
-    ok: false, reason, accessSource, ...(delegatedActorUserId ? { delegatedActorUserId } : {}),
-  });
-  const cliPolicy = input.authenticatedSourceServerId
-    ? await resolveHostCliControlPolicy(db, {
-        sourceServerId: input.authenticatedSourceServerId,
-        sourceOwnerUserId: operational.userId,
-        authorityKind: operational.authorityKind,
-        now: input.now,
-      })
-    : { enabled: false as const };
-  if (cliPolicy.enabled) {
-    const target = await resolveHostCliControlledMachineOperatorAccess(
-      db,
-      cliPolicy,
-      input.targetServerId,
+
+  const pluginRef = getLoadedEnterpriseServerPlugin() ?? null;
+  let computedExpiresAt: number | undefined;
+  let computedTags: {
+    serverIds: string[];
+    userIds: string[];
+    teamIds: string[];
+    userIdsKnown: true;
+    teamIdsKnown: true;
+    flushOnTeamChange: boolean;
+  } | undefined;
+
+  const loadAdmission = async (): Promise<MachineActionAdmission> => {
+    const operationalResolution = await resolveMachineOperationalUserDetailed(db, input);
+    // An invalid / expired / foreign turn authority never falls back to the owner.
+    if (!operationalResolution.ok) {
+      return {
+        ok: false,
+        reason: operationalResolution.invalidReason === 'turn_authority_invalidated'
+          ? MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+          : MACHINE_DENIAL_REASON.NO_ACCESS,
+        accessSource: null,
+      };
+    }
+    const operational = operationalResolution.user;
+    const delegatedActorUserId = operational.delegatedActorUserId;
+    const deny = (reason: MachineDenialReason, accessSource: string | null): MachineActionAdmission => ({
+      ok: false, reason, accessSource, ...(delegatedActorUserId ? { delegatedActorUserId } : {}),
+    });
+    const sourceShareExpiresAt = sourceShareExpiryForUser.get(operational);
+
+    const recordPositiveMeta = (
+      target: ControlledMachineOperatorAccessRow,
+      opts?: { cliAuthorizedTeamIds?: readonly string[]; flushOnTeamChange?: boolean },
+    ) => {
+      const expiryCandidates = [input.now + MACHINE_ACTION_ADMISSION_CACHE_TTL_MS];
+      if (sourceShareExpiresAt !== undefined) expiryCandidates.push(sourceShareExpiresAt);
+      const targetExpiresAt = parseFiniteExpiryMs(target.access_expires_at);
+      if (targetExpiresAt !== undefined) expiryCandidates.push(targetExpiresAt);
+      if (activeGrant && activeGrant.kind === 'participant' && activeGrant.expiresAt !== null) {
+        expiryCandidates.push(activeGrant.expiresAt);
+      }
+      computedExpiresAt = Math.min(...expiryCandidates);
+
+      const serverIds = new Set<string>([input.targetServerId, target.id]);
+      if (input.authenticatedSourceServerId) serverIds.add(input.authenticatedSourceServerId);
+      if (target.host_server_id) serverIds.add(target.host_server_id);
+      const userIds = new Set<string>([input.sourceOwnerUserId, target.user_id]);
+      if (delegatedActorUserId) userIds.add(delegatedActorUserId);
+      const teamIds = new Set<string>(Array.isArray(target.team_ids) ? target.team_ids : []);
+      if (opts?.cliAuthorizedTeamIds) {
+        for (const id of opts.cliAuthorizedTeamIds) teamIds.add(id);
+      }
+      computedTags = {
+        serverIds: [...serverIds],
+        userIds: [...userIds],
+        teamIds: [...teamIds],
+        userIdsKnown: true,
+        teamIdsKnown: true,
+        flushOnTeamChange: opts?.flushOnTeamChange === true,
+      };
+    };
+
+    const cliPolicy = input.authenticatedSourceServerId
+      ? await resolveHostCliControlPolicy(db, {
+          sourceServerId: input.authenticatedSourceServerId,
+          sourceOwnerUserId: operational.userId,
+          authorityKind: operational.authorityKind,
+          now: input.now,
+        })
+      : { enabled: false as const };
+    if (cliPolicy.enabled) {
+      const target = await resolveHostCliControlledMachineOperatorAccess(
+        db,
+        cliPolicy,
+        input.targetServerId,
+      );
+      if (!target) return deny(MACHINE_DENIAL_REASON.NO_ACCESS, null);
+      const decision = evaluateMachineAction({
+        accessRole: target.access_role,
+        accessSource: target.access_source,
+        execGranted: target.exec_granted === true,
+        execEnabled: target.exec_enabled === true,
+        participantTurn: false,
+      }, input.action);
+      if (!decision.allowed) return deny(decision.reason, target.access_source);
+      if (operational.authorityKind !== 'absent' && operational.tokenHash && operational.grantCreatedAt !== undefined) {
+        const stillLive = reconfirmLocalTurnAuthorityGrantLiveness({
+          tokenHash: operational.tokenHash,
+          serverId: input.authenticatedSourceServerId,
+          expectedCreatedAt: operational.grantCreatedAt,
+          now: input.now,
+        });
+        if (!stillLive) return deny(MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED, null);
+      }
+      recordPositiveMeta(target, {
+        cliAuthorizedTeamIds: cliPolicy.authorizedTeamIds,
+        flushOnTeamChange: cliPolicy.mode === 'own_solo' || cliPolicy.authorizedTeamIds.length === 0,
+      });
+      const result: Extract<MachineActionAdmission, { ok: true }> = {
+        ok: true,
+        target,
+        cliControlBypassRateLimit: true,
+      };
+      if (computedExpiresAt !== undefined) recordAdmissionExpiry(result, computedExpiresAt);
+      return result;
+    }
+    // A shared or group-contributed source host must never use absent-header owner credentials
+    // to operate/execute against other devices or without explicit per-turn owner or participant authority.
+    if (
+      operational.authorityKind === 'absent'
+      && input.authenticatedSourceServerId
+      && await isSharedOrContributedServer(db, input.authenticatedSourceServerId, input.now)
+    ) {
+      return { ok: false, reason: MACHINE_DENIAL_REASON.NO_ACCESS, accessSource: null };
+    }
+    // Source session/project authority has already been verified. Resolve the
+    // actor's own target, never an intersection with the source owner's fleet.
+    const actingUserId = delegatedActorUserId ?? operational.userId;
+    const target = await resolveControlledMachineOperatorAccess(
+      db, actingUserId, input.targetServerId, input.now,
     );
     if (!target) return deny(MACHINE_DENIAL_REASON.NO_ACCESS, null);
+    if (
+      input.authenticatedSourceServerId
+      && await isPrivateDeviceBlockedForActorOnSource(db, {
+        sourceServerId: input.authenticatedSourceServerId,
+        actingUserId,
+        targetServerId: target.id,
+        targetOwnerUserId: target.user_id,
+        now: input.now,
+      })
+    ) {
+      return deny(MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST, target.access_source);
+    }
     const decision = evaluateMachineAction({
       accessRole: target.access_role,
       accessSource: target.access_source,
       execGranted: target.exec_granted === true,
       execEnabled: target.exec_enabled === true,
-      participantTurn: false,
+      participantTurn: Boolean(delegatedActorUserId),
     }, input.action);
     if (!decision.allowed) return deny(decision.reason, target.access_source);
     if (operational.authorityKind !== 'absent' && operational.tokenHash && operational.grantCreatedAt !== undefined) {
@@ -1044,58 +1227,78 @@ export async function admitMachineAction(
       });
       if (!stillLive) return deny(MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED, null);
     }
-    return {
+    recordPositiveMeta(target);
+    const result: Extract<MachineActionAdmission, { ok: true }> = {
       ok: true,
       target,
-      cliControlBypassRateLimit: true,
+      ...(delegatedActorUserId ? { delegatedActorUserId } : {}),
     };
-  }
-  // A shared or group-contributed source host must never use absent-header owner credentials
-  // to operate/execute against other devices or without explicit per-turn owner or participant authority.
-  if (
-    operational.authorityKind === 'absent'
-    && input.authenticatedSourceServerId
-    && await isSharedOrContributedServer(db, input.authenticatedSourceServerId, input.now)
-  ) {
-    return { ok: false, reason: MACHINE_DENIAL_REASON.NO_ACCESS, accessSource: null };
-  }
-  // Source session/project authority has already been verified. Resolve the
-  // actor's own target, never an intersection with the source owner's fleet.
-  const actingUserId = delegatedActorUserId ?? operational.userId;
-  const target = await resolveControlledMachineOperatorAccess(
-    db, actingUserId, input.targetServerId, input.now,
+    if (computedExpiresAt !== undefined) recordAdmissionExpiry(result, computedExpiresAt);
+    return result;
+  };
+
+  const initialServerIds = input.authenticatedSourceServerId
+    ? [input.authenticatedSourceServerId, input.targetServerId]
+    : [input.targetServerId];
+  const { result, hit, coalesced } = await withSubCacheLookup<CachedMachineActionAdmission, MachineActionAdmission>(
+    db,
+    'admission',
+    cacheKey,
+    input.now,
+    { serverIds: initialServerIds, userIds: initialUserIds, userIdsKnown: false, teamIdsKnown: false },
+    loadAdmission,
+    {
+      isValidHit: (cached) => cached.pluginRef === pluginRef && cached.expiresAt > input.now,
+      toCache: (res) => {
+        if (!res.ok || computedExpiresAt === undefined || !computedTags || computedExpiresAt <= input.now) {
+          return null;
+        }
+        return {
+          value: {
+            admission: clonePositiveAdmission(res),
+            pluginRef,
+            expiresAt: computedExpiresAt,
+          },
+          expiresAt: computedExpiresAt,
+          tags: computedTags,
+        };
+      },
+      fromCache: (cached) => {
+        const cloned = clonePositiveAdmission(cached.admission);
+        recordAdmissionExpiry(cloned, cached.expiresAt);
+        return cloned;
+      },
+    },
   );
-  if (!target) return deny(MACHINE_DENIAL_REASON.NO_ACCESS, null);
-  if (
-    input.authenticatedSourceServerId
-    && await isPrivateDeviceBlockedForActorOnSource(db, {
-      sourceServerId: input.authenticatedSourceServerId,
-      actingUserId,
-      targetServerId: target.id,
-      targetOwnerUserId: target.user_id,
-      now: input.now,
-    })
-  ) {
-    return deny(MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST, target.access_source);
-  }
-  const decision = evaluateMachineAction({
-    accessRole: target.access_role,
-    accessSource: target.access_source,
-    execGranted: target.exec_granted === true,
-    execEnabled: target.exec_enabled === true,
-    participantTurn: Boolean(delegatedActorUserId),
-  }, input.action);
-  if (!decision.allowed) return deny(decision.reason, target.access_source);
-  if (operational.authorityKind !== 'absent' && operational.tokenHash && operational.grantCreatedAt !== undefined) {
-    const stillLive = reconfirmLocalTurnAuthorityGrantLiveness({
-      tokenHash: operational.tokenHash,
+
+  if (hit && activeGrant) {
+    if (!confirmAndSlideLocalGrantRecord(activeGrant.tokenHash, activeGrant, input.now)) {
+      return {
+        ok: false,
+        reason: MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED,
+        accessSource: null,
+      };
+    }
+    if (!reconfirmLocalTurnAuthorityGrantLiveness({
+      tokenHash: activeGrant.tokenHash,
       serverId: input.authenticatedSourceServerId,
-      expectedCreatedAt: operational.grantCreatedAt,
+      expectedCreatedAt: activeGrant.createdAt,
       now: input.now,
-    });
-    if (!stillLive) return deny(MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED, null);
+    })) {
+      return {
+        ok: false,
+        reason: MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED,
+        accessSource: null,
+      };
+    }
   }
-  return { ok: true, target, ...(delegatedActorUserId ? { delegatedActorUserId } : {}) };
+
+  if (coalesced && result.ok) {
+    const cloned = clonePositiveAdmission(result);
+    if (computedExpiresAt !== undefined) recordAdmissionExpiry(cloned, computedExpiresAt);
+    return cloned;
+  }
+  return result;
 }
 
 /** The pre-split shape for callers that only need the target: null = refused. The action is required. */

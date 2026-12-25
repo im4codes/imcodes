@@ -7,6 +7,7 @@ import { requireAuth } from '../security/authorization.js';
 import { logAudit } from '../security/audit.js';
 import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import { MACHINE_ACTION, MACHINE_DENIAL_REASON, evaluateMachineAction, type MachineAccessSource } from '../../../shared/machine-access-policy.js';
 import { listMachineActionAudit } from '../security/machine-exec-audit.js';
 import {
@@ -829,6 +830,11 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
     ip,
     details: { serverId, teamId },
   }, c.env.DB).catch(() => {});
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId,
+    teamId,
+    reason: 'machine_group',
+  });
   await import('./server.js')
     .then(({ syncServerCliControlPolicyLive }) => syncServerCliControlPolicyLive(c.env.DB, serverId))
     .catch(() => {});
@@ -902,6 +908,10 @@ machinesRoutes.post('/:serverId/revoke', requireAuth(), async (c) => {
     [serverId, now, NODE_ROLE.CONTROLLED],
   );
   if (!row) return c.json({ error: 'not_found' }, 404);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId: row.id,
+    reason: 'machine_revoked',
+  });
   await daemonPodRebalancer.stopMachineExecution(c.env.DB, [row.id], true);
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({ userId, action: 'machine.revoke', ip, details: { serverId } }, c.env.DB).catch(() => {});
@@ -931,6 +941,10 @@ machinesRoutes.post('/:serverId/exec-enabled', requireAuth(), async (c) => {
     [serverId, parsed.data.enabled, NODE_ROLE.CONTROLLED],
   );
   if (!row) return c.json({ error: 'not_found' }, 404);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId,
+    reason: 'exec_enabled',
+  });
   if (!parsed.data.enabled) await daemonPodRebalancer.stopMachineExecution(c.env.DB, [serverId]);
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({
@@ -955,7 +969,13 @@ machinesRoutes.post('/exec-enabled', requireAuth(), async (c) => {
       RETURNING id`,
     [userId, NODE_ROLE.CONTROLLED],
   );
-  await daemonPodRebalancer.stopMachineExecution(c.env.DB, switched.map((device) => device.id));
+  const switchedIds = switched.map((device) => device.id);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    userId,
+    ...(switchedIds.length > 0 ? { serverIds: switchedIds } : {}),
+    reason: 'exec_disabled_all',
+  });
+  await daemonPodRebalancer.stopMachineExecution(c.env.DB, switchedIds);
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({
     userId,

@@ -9,6 +9,11 @@ import { resolveEffectiveTeamMemberships } from '../security/effective-team-memb
 import { activeUserExistsSql } from '../security/user-status.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
+import {
+  HOST_CLI_POLICY_CACHE_TTL_MS,
+  withSubCacheLookup,
+  type CachedHostCliPolicy,
+} from './machine-admission-cache.js';
 
 export type HostCliControlScopeMode = 'teams' | 'own_solo' | 'owner_and_teams';
 
@@ -214,6 +219,17 @@ export async function computeDefaultCliControlTeamIdsForServers(
   return result;
 }
 
+function cloneEnabledHostCliControlPolicy(
+  policy: Extract<HostCliControlPolicy, { enabled: true }>,
+): Extract<HostCliControlPolicy, { enabled: true }> {
+  return {
+    ...policy,
+    authorizedTeamIds: [...policy.authorizedTeamIds],
+    defaultTeamIds: [...policy.defaultTeamIds],
+    configuredTeamIds: policy.configuredTeamIds ? [...policy.configuredTeamIds] : null,
+  };
+}
+
 /**
  * Resolve runtime host CLI control policy from authoritative PostgreSQL state.
  * Shared human participant turns (`authorityKind === 'participant'`) and invalid
@@ -238,52 +254,90 @@ export async function resolveHostCliControlPolicy(
   ) {
     return { enabled: false };
   }
-  const ctx = await resolveHostCliControlContext(db, {
-    serverId: sourceServerId,
-    ownerUserId: sourceOwnerUserId,
-  });
-  if (!ctx || !ctx.enabled) {
-    return { enabled: false };
-  }
-
-  const plugin = getLoadedEnterpriseServerPlugin();
-  if (typeof plugin?.isEnterpriseUnrestrictedCliHost === 'function') {
-    const now = input.now ?? Date.now();
-    const unrestricted = await plugin.isEnterpriseUnrestrictedCliHost(db, {
-      serverId: ctx.serverId,
-      ownerUserId: ctx.ownerUserId,
-      now,
+  const now = input.now ?? Date.now();
+  const pluginRef = getLoadedEnterpriseServerPlugin() ?? null;
+  const loadPolicy = async (): Promise<HostCliControlPolicy> => {
+    const ctx = await resolveHostCliControlContext(db, {
+      serverId: sourceServerId,
+      ownerUserId: sourceOwnerUserId,
     });
-    if (unrestricted) {
-      const hasPersonalExposure = typeof plugin.filterPersonalShareBoundaryTeamIds === 'function'
-        ? await isSharedOrContributedServer(db, ctx.serverId, now)
-        : await hasActivePersonalShareGrants(db, ctx.serverId, now);
-      if (!hasPersonalExposure) {
+    if (!ctx || !ctx.enabled) {
+      return { enabled: false };
+    }
+
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (typeof plugin?.isEnterpriseUnrestrictedCliHost === 'function') {
+      const unrestricted = await plugin.isEnterpriseUnrestrictedCliHost(db, {
+        serverId: ctx.serverId,
+        ownerUserId: ctx.ownerUserId,
+        now,
+      });
+      if (unrestricted) {
+        const hasPersonalExposure = typeof plugin.filterPersonalShareBoundaryTeamIds === 'function'
+          ? await isSharedOrContributedServer(db, ctx.serverId, now)
+          : await hasActivePersonalShareGrants(db, ctx.serverId, now);
+        if (!hasPersonalExposure) {
+          return {
+            enabled: true,
+            serverId: ctx.serverId,
+            ownerUserId: ctx.ownerUserId,
+            mode: 'owner_and_teams',
+            authorizedTeamIds: ctx.effectiveTeamIds,
+            defaultTeamIds: ctx.defaultTeamIds,
+            configuredTeamIds: ctx.configuredTeamIds,
+            hasAnyGroup: ctx.hasAnyGroup,
+          };
+        }
+      }
+    }
+
+    if (ctx.configuredTeamIds !== null) {
+      if (ctx.configuredTeamIds.length > 0) {
+        const authorizedTeamIds = ctx.configuredTeamIds.filter((teamId) => ctx.effectiveTeamSet.has(teamId));
         return {
           enabled: true,
           serverId: ctx.serverId,
           ownerUserId: ctx.ownerUserId,
-          mode: 'owner_and_teams',
-          authorizedTeamIds: ctx.effectiveTeamIds,
+          mode: 'teams',
+          authorizedTeamIds,
           defaultTeamIds: ctx.defaultTeamIds,
           configuredTeamIds: ctx.configuredTeamIds,
           hasAnyGroup: ctx.hasAnyGroup,
         };
       }
+      if (ctx.hasAnyGroup) {
+        return {
+          enabled: true,
+          serverId: ctx.serverId,
+          ownerUserId: ctx.ownerUserId,
+          mode: 'teams',
+          authorizedTeamIds: [],
+          defaultTeamIds: ctx.defaultTeamIds,
+          configuredTeamIds: ctx.configuredTeamIds,
+          hasAnyGroup: true,
+        };
+      }
+      return {
+        enabled: true,
+        serverId: ctx.serverId,
+        ownerUserId: ctx.ownerUserId,
+        mode: 'own_solo',
+        authorizedTeamIds: [],
+        defaultTeamIds: [],
+        configuredTeamIds: ctx.configuredTeamIds,
+        hasAnyGroup: false,
+      };
     }
-  }
 
-  if (ctx.configuredTeamIds !== null) {
-    if (ctx.configuredTeamIds.length > 0) {
-      const authorizedTeamIds = ctx.configuredTeamIds.filter((teamId) => ctx.effectiveTeamSet.has(teamId));
+    if (ctx.defaultTeamIds.length > 0) {
       return {
         enabled: true,
         serverId: ctx.serverId,
         ownerUserId: ctx.ownerUserId,
         mode: 'teams',
-        authorizedTeamIds,
+        authorizedTeamIds: ctx.defaultTeamIds,
         defaultTeamIds: ctx.defaultTeamIds,
-        configuredTeamIds: ctx.configuredTeamIds,
+        configuredTeamIds: null,
         hasAnyGroup: ctx.hasAnyGroup,
       };
     }
@@ -294,8 +348,8 @@ export async function resolveHostCliControlPolicy(
         ownerUserId: ctx.ownerUserId,
         mode: 'teams',
         authorizedTeamIds: [],
-        defaultTeamIds: ctx.defaultTeamIds,
-        configuredTeamIds: ctx.configuredTeamIds,
+        defaultTeamIds: [],
+        configuredTeamIds: null,
         hasAnyGroup: true,
       };
     }
@@ -306,45 +360,38 @@ export async function resolveHostCliControlPolicy(
       mode: 'own_solo',
       authorizedTeamIds: [],
       defaultTeamIds: [],
-      configuredTeamIds: ctx.configuredTeamIds,
+      configuredTeamIds: null,
       hasAnyGroup: false,
     };
-  }
-
-  if (ctx.defaultTeamIds.length > 0) {
-    return {
-      enabled: true,
-      serverId: ctx.serverId,
-      ownerUserId: ctx.ownerUserId,
-      mode: 'teams',
-      authorizedTeamIds: ctx.defaultTeamIds,
-      defaultTeamIds: ctx.defaultTeamIds,
-      configuredTeamIds: null,
-      hasAnyGroup: ctx.hasAnyGroup,
-    };
-  }
-  if (ctx.hasAnyGroup) {
-    return {
-      enabled: true,
-      serverId: ctx.serverId,
-      ownerUserId: ctx.ownerUserId,
-      mode: 'teams',
-      authorizedTeamIds: [],
-      defaultTeamIds: [],
-      configuredTeamIds: null,
-      hasAnyGroup: true,
-    };
-  }
-  return {
-    enabled: true,
-    serverId: ctx.serverId,
-    ownerUserId: ctx.ownerUserId,
-    mode: 'own_solo',
-    authorizedTeamIds: [],
-    defaultTeamIds: [],
-    configuredTeamIds: null,
-    hasAnyGroup: false,
   };
+
+  const { result, coalesced } = await withSubCacheLookup<CachedHostCliPolicy, HostCliControlPolicy>(
+    db,
+    'hostCliPolicy',
+    `${sourceServerId}\u0000${sourceOwnerUserId}`,
+    now,
+    { serverIds: [sourceServerId], userIds: [sourceOwnerUserId], userIdsKnown: true, teamIdsKnown: false },
+    loadPolicy,
+    {
+      isValidHit: (cached) => cached.pluginRef === pluginRef,
+      toCache: (policy) => (policy.enabled
+        ? {
+            value: { policy: cloneEnabledHostCliControlPolicy(policy), pluginRef },
+            expiresAt: now + HOST_CLI_POLICY_CACHE_TTL_MS,
+            tags: {
+              serverIds: [sourceServerId],
+              userIds: [sourceOwnerUserId],
+              userIdsKnown: true,
+              teamIds: [...policy.authorizedTeamIds],
+              teamIdsKnown: true,
+              flushOnTeamChange: policy.mode === 'own_solo' || policy.authorizedTeamIds.length === 0,
+            },
+          }
+        : null),
+      fromCache: (cached) => cloneEnabledHostCliControlPolicy(cached.policy),
+    },
+  );
+  return coalesced && result.enabled ? cloneEnabledHostCliControlPolicy(result) : result;
 }
 
 /**

@@ -14,6 +14,7 @@ import {
 } from '../../../shared/api-key-bind.js';
 import { EPHEMERAL_BIND_JWT_TYPE } from '../../../shared/auth-token-types.js';
 import { WsBridge } from '../ws/bridge.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import { NODE_ROLE, NODE_ROLE_REFUSAL } from '../../../shared/remote-exec.js';
 import { z } from 'zod';
 
@@ -180,6 +181,7 @@ bindRoutes.post('/rebind', requireAuth({ refuseDaemonCredential: true, refuseCom
 
   const updated = await updateServerToken(c.env.DB, serverId, userId, tokenHash, serverName, keyId);
   if (!updated) return c.json({ error: 'not_found' }, 404);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, { serverId, userId, reason: 'token_rotated' });
 
   // Evict the existing daemon WebSocket so it must reconnect with the new token
   try { WsBridge.get(serverId).kickDaemon(); } catch { /* bridge may not exist yet */ }

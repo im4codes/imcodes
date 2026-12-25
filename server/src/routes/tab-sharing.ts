@@ -21,6 +21,7 @@ import {
 import { getDbSessionsByServer, getSubSessionsByServer } from '../db/queries.js';
 import { sanitizeServerRemarkForRead } from '../../../shared/server-remark.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import {
   authorizeTabShareGrantInTx,
   createOrUpdateShare,
@@ -628,6 +629,7 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
   });
   void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
   await Promise.all([
+    invalidateMachineAdmissionCacheAndNotify(c.env.DB, { serverId, userId: share.targetUserId, reason: 'share' }),
     import('./server.js').then(({ syncServerCliControlPolicyLive }) => syncServerCliControlPolicyLive(c.env.DB, serverId)).catch(() => {}),
     import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {}),
   ]);
@@ -676,6 +678,7 @@ tabSharingRoutes.patch('/server/:serverId/shares/:shareId', requireAuth(), async
   });
   void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
   await Promise.all([
+    invalidateMachineAdmissionCacheAndNotify(c.env.DB, { serverId, userId: share.targetUserId, reason: 'share' }),
     import('./server.js').then(({ syncServerCliControlPolicyLive }) => syncServerCliControlPolicyLive(c.env.DB, serverId)).catch(() => {}),
     import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {}),
   ]);
@@ -701,6 +704,7 @@ tabSharingRoutes.delete('/server/:serverId/shares/:shareId', requireAuth(), asyn
   });
   void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
   await Promise.all([
+    invalidateMachineAdmissionCacheAndNotify(c.env.DB, { serverId, userId: share.targetUserId, reason: 'share' }),
     import('./server.js').then(({ syncServerCliControlPolicyLive }) => syncServerCliControlPolicyLive(c.env.DB, serverId)).catch(() => {}),
     import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {}),
   ]);

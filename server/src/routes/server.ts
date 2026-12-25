@@ -26,6 +26,7 @@ import {
 } from '../db/queries.js';
 import { resolveServerMembershipRole, resolveServerRole } from '../security/authorization.js';
 import { resolveControlledMachineManagementAccess } from '../share/machine-access.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
 import { expandTeamWithAncestors, isTeamHierarchyPluginActive } from '../security/effective-team-membership.js';
 import {
@@ -528,6 +529,11 @@ export async function publishLatestCliControlPolicy(
       ?.setCliControlRuntimeStatus?.(enabled ? 'unconfirmed' : 'disabled');
   }
   const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
+  await invalidateMachineAdmissionCacheAndNotify(db, {
+    serverId,
+    userId,
+    reason: 'cli_control',
+  });
   if ((!sentLocally || !enabled || sharedHost) && rebalancer.isPgListening()) {
     await rebalancer.publishCliControlPolicyPush(db, { userId, serverId });
   }
@@ -1216,6 +1222,11 @@ serverRoutes.patch('/:id/my-private-device-policy', requireAuth({ refuseDaemonCr
     return c.json({ error: 'forbidden' }, 403);
   }
   await setServerPrivateDeviceBlock(c.env.DB, serverId, userId, parsed.data.blockPrivateDevices, now);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId,
+    userId,
+    reason: 'private_device_policy',
+  });
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   await logAudit({
     userId,
@@ -1290,6 +1301,11 @@ serverRoutes.delete('/:id', requireAuth(), async (c) => {
   }
   const deleted = await deleteServer(c.env.DB, serverId, userId);
   if (!deleted) return c.json({ error: 'not_found' }, 404);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId,
+    userId,
+    reason: 'server_deleted',
+  });
 
   // Notify daemon to self-destruct after DB ownership has been proven (best-effort — daemon may be offline)
   try {

@@ -11,6 +11,7 @@ import {
   isEffectiveTeamMembershipPluginActive,
 } from '../security/effective-team-membership.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import { invalidateMachineAdmissionCache } from '../share/machine-admission-cache.js';
 
 let podMachineGroupInvalidationEpoch = 0;
 
@@ -23,6 +24,13 @@ export function getMachineGroupInvalidationPodEpoch(): number {
 export async function applyMachineGroupInvalidation(db: Database, scope: MachineGroupInvalidationScope): Promise<void> {
   // Advance unconditionally before any await or bridge check so in-flight WS upgrades observe the invalidation even when no bridge exists yet.
   podMachineGroupInvalidationEpoch += 1;
+  const localTeamIds = collectMachineGroupScopeTeamIds(scope);
+  invalidateMachineAdmissionCache(db, {
+    ...(scope.serverId ? { serverId: scope.serverId } : {}),
+    ...(scope.actorId ? { userId: scope.actorId } : {}),
+    ...(localTeamIds.length > 0 ? { teamIds: localTeamIds } : {}),
+    reason: 'machine_group',
+  });
   const local = [...WsBridge.getAll().keys()];
   let targets: string[] = [];
   if (scope.serverId) {

@@ -51,7 +51,13 @@ import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../../shared/shared-machine-authority.js';
-import { admitMachineAction } from '../share/shared-machine-authority.js';
+import { admitMachineAction, isTurnAuthorityGrantActive } from '../share/shared-machine-authority.js';
+import {
+  captureMachineAdmissionEpoch,
+  getAdmissionExpiry,
+  isMachineAdmissionSnapshotFresh,
+  type MachineAdmissionEpochSnapshot,
+} from '../share/machine-admission-cache.js';
 import { gateMachineAction } from '../security/machine-action-gate.js';
 import { MACHINE_ACTION, MACHINE_ACTION_RATE_LIMIT, MACHINE_DENIAL_REASON } from '../../../shared/machine-access-policy.js';
 import { resolveMachineTargetServerId } from '../share/machine-access.js';
@@ -268,6 +274,81 @@ function assertHttpEnvelopeWithinCap(envelope: unknown): void {
   }
 }
 
+function parseFiniteAccessExpiry(raw: unknown): number | undefined {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : undefined;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+async function verifyAdmissionAfterIntent(
+  c: Pick<Context<{ Bindings: Env }>, 'env' | 'header'>,
+  params: {
+    admissionInput: {
+      token: string | undefined;
+      signingKey: string;
+      authenticatedSourceServerId: string;
+      sourceOwnerUserId: string;
+      targetServerId: string;
+      action: typeof MACHINE_ACTION.EXEC;
+      now: number;
+    };
+    operational: {
+      target: { user_id: string; access_expires_at: number | null };
+      delegatedActorUserId?: string;
+    };
+    snapshotBefore: MachineAdmissionEpochSnapshot;
+    intentStore?: ExecIntentStore;
+    correlationId: string;
+    targetId: string;
+    logLabel: string;
+  },
+): Promise<{ ok: true } | { ok: false; reason: MachineExecHttpReason; error: string }> {
+  const nowAfterIntent = Date.now();
+  const targetAccessExpiry = parseFiniteAccessExpiry(params.operational.target.access_expires_at);
+  const admissionExpiry = getAdmissionExpiry(params.operational);
+  const tokenLive = !params.admissionInput.token || isTurnAuthorityGrantActive(params.admissionInput.token, nowAfterIntent);
+  const expiryValid = (targetAccessExpiry === undefined || targetAccessExpiry > nowAfterIntent)
+    && (admissionExpiry === undefined || admissionExpiry > nowAfterIntent);
+  const snapshotFresh = isMachineAdmissionSnapshotFresh(c.env.DB, params.snapshotBefore, {
+    sourceServerId: params.admissionInput.authenticatedSourceServerId,
+    targetServerId: params.targetId,
+    userId: params.admissionInput.sourceOwnerUserId,
+    targetOwnerUserId: params.operational.target.user_id === params.admissionInput.sourceOwnerUserId
+      ? params.admissionInput.sourceOwnerUserId
+      : undefined,
+    delegatedActorUserId: params.operational.delegatedActorUserId,
+  });
+
+  if (tokenLive && expiryValid && snapshotFresh) {
+    return { ok: true };
+  }
+
+  // Fallback kill-switch recheck: something invalidated, expired, or changed while intent was being persisted.
+  const recheck = await admitMachineAction(c.env.DB, { ...params.admissionInput, now: nowAfterIntent });
+  if (!recheck.ok) {
+    if (params.intentStore) {
+      await params.intentStore.settle(c.env.DB, params.correlationId, 'not_dispatched', {
+        exitCode: null,
+        timedOut: false,
+        durationMs: 0,
+      }).catch((err) => logger.error({ serverId: params.targetId, correlationId: params.correlationId, err }, params.logLabel));
+    }
+    if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+      c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+    }
+    const recheckReason: MachineExecHttpReason = recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
+      ? 'exec_disabled'
+      : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+        ? 'scoped_auth'
+        : 'target_forbidden';
+    return { ok: false, reason: recheckReason, error: recheck.reason };
+  }
+  return { ok: true };
+}
+
 /**
  * `POST /api/machine/exec?serverId=<target>` — the source (a FULL daemon) runs a
  * one-shot command on an owned or Participant-shared CONTROLLED target. `?serverId=` is the target /
@@ -333,6 +414,11 @@ export function createMachineExecRoutes(
       action: MACHINE_ACTION.EXEC,
       now,
     };
+    const snapshotBefore = captureMachineAdmissionEpoch(c.env.DB, {
+      sourceServerId,
+      targetServerId: targetId,
+      userId,
+    });
     // Operating a device is not executing on it: the owner, or an explicit execute grant, on a turn the owner's own request started
     // (shared/machine-access-policy.ts). Refused attempts are audited and rate limited here, the same as allowed ones.
     const gate = await gateMachineAction(c.env.DB, { ...admissionInput, payload: { commandSha256, commandLength: commandLengthBytes } });
@@ -363,23 +449,18 @@ export function createMachineExecRoutes(
       }
     }
 
-    // Kill switch: the owner may have switched exec off (or revoked the grant) while the intent was being persisted. Nothing is sent
-    // after that: the access is read once more, immediately before the dispatch.
-    const recheck = await admitMachineAction(c.env.DB, { ...admissionInput, now: Date.now() });
-    if (!recheck.ok) {
-      if (intentStore) {
-        await intentStore.settle(c.env.DB, correlationId, 'not_dispatched', { exitCode: null, timedOut: false, durationMs: 0 })
-          .catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle a refused exec intent'));
-      }
-      if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
-        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
-      }
-      const recheckReason = recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
-        ? 'exec_disabled'
-        : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
-          ? 'scoped_auth'
-          : 'target_forbidden';
-      return c.json(preDispatchEnvelope(recheckReason), 403);
+    // Kill switch: skip the duplicate DB recheck on steady-state unchanged epochs; fall back to DB immediately on any invalidation or expiry.
+    const recheckOutcome = await verifyAdmissionAfterIntent(c, {
+      admissionInput,
+      operational,
+      snapshotBefore,
+      intentStore,
+      correlationId,
+      targetId,
+      logLabel: 'Failed to settle a refused exec intent',
+    });
+    if (!recheckOutcome.ok) {
+      return c.json(preDispatchEnvelope(recheckOutcome.reason), 403);
     }
 
     const nodeTimeout = Math.min(v.value.timeoutMs ?? REMOTE_EXEC_DEFAULT_TIMEOUT_MS, REMOTE_EXEC_MAX_TIMEOUT_MS);
@@ -515,6 +596,11 @@ export function createMachineExecRoutes(
       action: MACHINE_ACTION.EXEC,
       now,
     };
+    const snapshotBefore = captureMachineAdmissionEpoch(c.env.DB, {
+      sourceServerId,
+      targetServerId: targetId,
+      userId,
+    });
     const gate = await gateMachineAction(c.env.DB, {
       ...admissionInput,
       payload: { commandSha256, commandLength: commandLengthBytes },
@@ -547,21 +633,17 @@ export function createMachineExecRoutes(
       }
     }
 
-    const recheck = await admitMachineAction(c.env.DB, { ...admissionInput, now: Date.now() });
-    if (!recheck.ok) {
-      if (intentStore) {
-        await intentStore.settle(c.env.DB, correlationId, 'not_dispatched', { exitCode: null, timedOut: false, durationMs: 0 })
-          .catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle refused exec control intent'));
-      }
-      if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
-        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
-      }
-      const recheckReason = recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
-        ? 'exec_disabled'
-        : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
-          ? 'scoped_auth'
-          : 'target_forbidden';
-      return { ok: false, response: c.json({ ok: false, reason: recheckReason, error: recheck.reason }, 403) };
+    const recheckOutcome = await verifyAdmissionAfterIntent(c, {
+      admissionInput,
+      operational,
+      snapshotBefore,
+      intentStore,
+      correlationId,
+      targetId,
+      logLabel: 'Failed to settle refused exec control intent',
+    });
+    if (!recheckOutcome.ok) {
+      return { ok: false, response: c.json({ ok: false, reason: recheckOutcome.reason, error: recheckOutcome.error }, 403) };
     }
 
     return { ok: true, targetId };

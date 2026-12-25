@@ -24,6 +24,7 @@ import { requireAuth } from '../security/authorization.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { ANONYMOUS_USER_ID } from '../../../shared/anonymous-qr-auth.js';
 import { closeConnectionsOfInactiveUsers, revokeAccountEverywhere } from '../ws/account-watch.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { EmailServiceError, getEmailConfigStatus, sendEmail } from '../services/email.js';
 import {
@@ -116,8 +117,12 @@ adminRoutes.post('/users/:id/approve', async (c) => {
   if (txResult.kind === 'deny') {
     return c.json(txResult.reason ? { error: txResult.error, reason: txResult.reason } : { error: txResult.error }, txResult.status);
   }
-  if (txResult.kind === 'handled') return c.json(txResult.body, txResult.status as 200);
+  if (txResult.kind === 'handled') {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, { userId: targetId, reason: 'account_status' });
+    return c.json(txResult.body, txResult.status as 200);
+  }
 
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, { userId: targetId, reason: 'account_status' });
   await logAudit({ userId: adminUserId, action: 'admin.approve_user', ip, details: { targetId, previousStatus: txResult.previousStatus } }, c.env.DB);
   return c.json({ ok: true });
 });
@@ -189,6 +194,7 @@ adminRoutes.post('/users/:id/disable', async (c) => {
 
   // This replica's live sockets (browser terminals, share participants, the user's daemons) close now;
   // other replicas were notified via PG NOTIFY and catch up on reconnect/interval sweeps.
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, { userId: targetId, reason: 'account_disabled' });
   const closed = await closeConnectionsOfInactiveUsers(c.env.DB).catch(() => ({ inactiveUsers: 0, browserSockets: 0, daemons: 0 }));
   await globalTaskHub.notifyAccessChanged(c.env.DB, {}).catch(() => {});
   await logAudit({
@@ -266,6 +272,7 @@ adminRoutes.delete('/users/:id', async (c) => {
   }
 
   await revokeAccountEverywhere(c.env.DB, targetId, { kind: 'delete' }).catch(() => undefined);
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, { userId: targetId, reason: 'account_deleted' });
   await closeConnectionsOfInactiveUsers(c.env.DB).catch(() => undefined);
   await logAudit({ userId: adminUserId, action: 'admin.delete_user', ip, details: { targetId } }, c.env.DB);
   return c.json({ ok: true });

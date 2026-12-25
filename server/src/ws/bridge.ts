@@ -28,6 +28,7 @@ import {
 } from '../../../shared/session-incognito-types.js';
 import { withSessionPrivacy } from '../../../shared/session-incognito-context.js';
 import { machineGroupInvalidationReady, machineGroupInvalidationRevision } from '../services/machine-group-invalidation.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import {
   CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
@@ -15082,6 +15083,7 @@ export class WsBridge {
               // re-open — so the same id coming back restored the recipient's
               // access with no fresh authorization. See revokeSharesForSubSession.
               void revokeSharesForSubSession(this.db!, { serverId: this.serverId, subSessionId: id, now: Date.now() })
+                .then(() => invalidateMachineAdmissionCacheAndNotify(this.db!, { serverId: this.serverId, reason: 'share' }))
                 .catch((err: unknown) => logger.warn({ err, serverId: this.serverId, subSessionId: id }, 'Failed to revoke shares for closed sub-session'));
               void this.revalidateShareSocketsForTarget({ kind: 'subsession', serverId: this.serverId, subSessionId: id });
             })

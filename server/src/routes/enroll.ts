@@ -6,6 +6,7 @@ import {
 import { activeUserExistsSql } from '../security/user-status.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { enforceDaemonTokenRoute } from '../security/daemon-token-policy.js';
+import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 import { Hono, type Context } from 'hono';
 import {
   assertEnterpriseSchemaGuardInTx,
@@ -3365,6 +3366,11 @@ enrollRoutes.post('/v2/redeem', async (c) => {
     },
   }, c.env.DB).catch(() => {});
   if (result.kind === 'created') {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+      serverId: result.serverId,
+      userId: result.userId,
+      reason: 'enroll_created',
+    });
     scheduleDeviceBindNotification(c.env.DB, c.env, {
       userId: result.userId,
       serverId: result.serverId,
@@ -3595,6 +3601,11 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
     },
   }, c.env.DB);
   if (result.kind === 'created') {
+    await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+      serverId: result.serverId,
+      userId,
+      reason: 'enroll_created',
+    });
     scheduleDeviceBindNotification(c.env.DB, c.env, {
       userId,
       serverId: result.serverId,
