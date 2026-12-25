@@ -1620,6 +1620,7 @@ export function CloudDocsMainChatFloat({
               onRemoteDesktopClick={onRemoteDesktopClick}
               agentType={session.agentType}
               onResendFailed={handleResendFailed}
+              deliverablesEnabled
               hideFilePanel
               hideTaskPairPanel
             />

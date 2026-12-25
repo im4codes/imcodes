@@ -2084,4 +2084,25 @@ describe('CloudDocsMainChatFloat', () => {
     fireEvent.click(restoredFab);
     expect(screen.getByTestId('cloud-docs-mini-chat')).toBeTruthy();
   });
+
+  it('enables deliverables without enabling message pins and routes quoted deliverables into the floating chat composer', () => {
+    const { ws } = createSharedMockWs();
+    const mainChat = makeMainChatContext(ws);
+    render(<CloudDocsMainChatFloat mainChat={mainChat} />);
+    fireEvent.click(screen.getByTestId('cloud-docs-main-chat-fab'));
+
+    const latestProps = chatViewPropsSpy.mock.calls.at(-1)?.[0] as {
+      deliverablesEnabled?: boolean;
+      messagePinsEnabled?: boolean;
+      onQuote?: (text: string) => void;
+    };
+    expect(latestProps.deliverablesEnabled).toBe(true);
+    expect(latestProps.messagePinsEnabled).toBeFalsy();
+    expect(typeof latestProps.onQuote).toBe('function');
+
+    act(() => {
+      latestProps.onQuote!('[CloudDoc: Spec.docx | id=cdoc_spec1]');
+    });
+    expect(screen.getByTestId('mini-quote-pill-0').textContent).toContain('[CloudDoc: Spec.docx | id=cdoc_spec1]');
+  });
 });

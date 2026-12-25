@@ -369,6 +369,8 @@ interface Props {
   onLoadMessageContext?: (eventId: string, eventTs: number) => Promise<boolean>;
   /** Compact pinned panels reuse ChatView but intentionally omit message-pin chrome. */
   messagePinsEnabled?: boolean;
+  /** Independently enable deliverables chrome & inline capsules (defaults to messagePinsEnabled). */
+  deliverablesEnabled?: boolean;
   /** Sub-session windows scope the task-pair panel to their own assignments. */
   scopeTaskPairs?: boolean;
   /** Isolated split-executor visit; independent of the canonical session filter. */
@@ -4015,7 +4017,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -4156,7 +4158,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const pinsEnabled = messagePinsEnabled && !preview && !!serverId && !!sessionId;
   const messagePins = useMessagePins(serverId, sessionId, pinsEnabled);
   const machinePresence = useContext(ChatMachinePresenceContext);
-  const deliverablesEnabled = pinsEnabled;
+  const deliverablesEnabled = (deliverablesEnabledProp ?? messagePinsEnabled) && !preview && !!serverId && !!sessionId;
   const [headerPopover, setHeaderPopover] = useState<'pins' | 'deliverables' | null>(null);
   const [focusDeliverableId, setFocusDeliverableId] = useState<string | null>(null);
   const [deliverableActionNotice, setDeliverableActionNotice] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);

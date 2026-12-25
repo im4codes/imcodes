@@ -1168,6 +1168,97 @@ describe('deliverable-quote helpers', () => {
       'Q4 Summary\nFinal numbers\n- /work/a.txt\n- [CloudDoc: Plan.docx | id=cdoc_plan123] — v2',
     );
   });
+
+  it('preserves local paths with internal control characters reversibly and blocks unsafe URL schemes anywhere in display text', () => {
+    const rec = makeDeliverable({ id: 'del_edge', title: 'Preview (javascript:example)', summary: 'Note (vbscript:msgbox(1))', serverId: 'srv_1' });
+
+    // Local paths containing tab, newline, or surrounding quotes round-trip uniquely via JSON.parse
+    const tabPath = '/work/source\tartifact.txt';
+    const plainConcat = '/work/sourceartifact.txt';
+    const newlinePath = '/work/dir\nline2/report.txt';
+    const quotedPath = '"/work/source\\tartifact.txt"';
+
+    const tabQuoted = formatDeliverableItemQuote(
+      makeItem({ id: 'p1', name: 'artifact.txt', targetPath: tabPath, serverId: 'srv_2', serverName: 'srv_b' }),
+      rec,
+      { currentServerId: 'srv_1' },
+    );
+    expect(tabQuoted).toBe(`[srv_b (srv_2)] ${JSON.stringify(tabPath)}`);
+    expect(JSON.parse(tabQuoted.replace(/^\[srv_b \(srv_2\)\] /, ''))).toBe(tabPath);
+    expect(tabQuoted).not.toContain(plainConcat);
+
+    const plainQuoted = formatDeliverableItemQuote(
+      makeItem({ id: 'p2', name: 'sourceartifact.txt', targetPath: plainConcat, serverId: 'srv_2', serverName: 'srv_b' }),
+      rec,
+      { currentServerId: 'srv_1' },
+    );
+    expect(plainQuoted).toBe(`[srv_b (srv_2)] ${plainConcat}`);
+    expect(plainQuoted).not.toBe(tabQuoted);
+
+    const nlQuoted = formatDeliverableItemQuote(
+      makeItem({ id: 'p3', name: 'report.txt', targetPath: newlinePath, serverId: 'srv_2', serverName: null }),
+      rec,
+      { currentServerId: 'srv_1' },
+    );
+    expect(nlQuoted).toBe(`[srv_2] ${JSON.stringify(newlinePath)}`);
+    expect(JSON.parse(nlQuoted.replace(/^\[srv_2\] /, ''))).toBe(newlinePath);
+
+    const literalQuoted = formatDeliverableItemQuote(
+      makeItem({ id: 'p4', name: 'quoted', targetPath: quotedPath, serverId: 'srv_1' }),
+      rec,
+      { currentServerId: 'srv_1' },
+    );
+    expect(literalQuoted).toBe(JSON.stringify(quotedPath));
+    expect(JSON.parse(literalQuoted)).toBe(quotedPath);
+
+    // Unsafe schemes embedded with prefixes, parens, mixed case, or tab/zero-width obfuscation are stripped
+    const safeHttps = 'https://example.test/deliverable';
+    const unsafeDisplayNames = [
+      'Preview (javascript:example)',
+      'Docs [JAVASCRIPT:alert(1)]',
+      'Note (vbscript:msgbox(1))',
+      'Preview (data:text/html,<script>1</script>)',
+      'Preview (DATA:,hello)',
+      'Preview (data:)',
+      'Preview (java\tscript:void(0))',
+      'Preview (javascript\u200b:void(0))',
+    ];
+    for (const badName of unsafeDisplayNames) {
+      const urlItem = makeItem({
+        id: 'u_bad_name',
+        kind: DELIVERABLE_ITEM_KINDS.URL,
+        name: badName,
+        note: 'See (javascript:badnote)',
+        targetPath: null,
+        targetUrl: safeHttps,
+      });
+      expect(formatDeliverableItemQuote(urlItem, rec)).toBe(safeHttps);
+      const singleRec = makeDeliverable({ id: 'del_u', title: badName, summary: 'Click (data:text/html,x)', items: [urlItem] });
+      expect(formatDeliverableQuote(singleRec)).toBe(safeHttps);
+      const bundleRec = makeDeliverable({
+        id: 'del_ub',
+        title: badName,
+        summary: 'Safe summary',
+        items: [makeItem({ id: 'ok1', name: 'a.txt', targetPath: '/work/a.txt', serverId: 'srv_1' }), urlItem],
+      });
+      expect(formatDeliverableQuote(bundleRec)).toBe(`Safe summary\n- /work/a.txt\n- ${safeHttps}`);
+    }
+
+    // Legitimate display names remain intact
+    for (const goodName of ['Data: Q4 Metrics', 'JavaScript Guide', 'metadata:overview', 'API Reference: v2']) {
+      const urlItem = makeItem({
+        id: 'u_ok_name',
+        kind: DELIVERABLE_ITEM_KINDS.URL,
+        name: goodName,
+        targetPath: null,
+        targetUrl: safeHttps,
+      });
+      expect(formatDeliverableItemQuote(urlItem, rec)).toBe(`${goodName}: ${safeHttps}`);
+    }
+
+    // Empty-items deliverable with only unsafe title/summary is not quotable
+    expect(isDeliverableQuotable(makeDeliverable({ id: 'del_empty_bad', title: 'Preview (javascript:example)', summary: '', items: [] }))).toBe(false);
+  });
 });
 
 describe('DeliverableInlineCapsules', () => {
@@ -1720,5 +1811,72 @@ describe('ChatView deliverable entry-point integration', () => {
       const capsule = view.container.querySelector('[data-testid="deliverable-capsule"]');
       expect(capsule?.textContent).toContain('Makefile');
     });
+  });
+
+  it('enables deliverables and inline capsule quoting independently when messagePinsEnabled is false (floating docs chat mode)', async () => {
+    const floatDoc = makeDeliverable({
+      id: 'del_float_1',
+      title: 'Float Spec.docx',
+      serverId: 'srv_1',
+      sessionName: 'deck_float',
+      sourceEventId: 'evt_float_1',
+      sourceEventTs: 20_000,
+      items: [makeItem({
+        id: 'fi_1',
+        kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC,
+        name: 'Float Spec.docx',
+        targetPath: null,
+        cloudDocId: 'cdoc_float123',
+        mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.CLOUD_DOC,
+      })],
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [floatDoc],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+
+    const onQuote = vi.fn();
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'evt_float_1',
+        type: 'assistant.text',
+        ts: 20_000,
+        epoch: 1,
+        seq: 1,
+        sessionId: 'deck_float',
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: 'Ready: [CloudDoc: Float Spec.docx | id=cdoc_float123]', streaming: false },
+      },
+    ];
+
+    const view = render(h(ChatView, {
+      events,
+      loading: false,
+      sessionId: 'deck_float',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: false,
+      deliverablesEnabled: true,
+      onQuote,
+    }));
+
+    // Pins stay hidden while deliverables trigger & inline capsule render
+    expect(view.queryByTestId('message-pins-trigger')).toBeNull();
+    expect(view.getByTestId('deliverables-trigger')).toBeTruthy();
+
+    const capQuoteBtn = await waitFor(() => view.getByTestId('deliverable-capsule-quote-btn'));
+    fireEvent.click(capQuoteBtn);
+    expect(onQuote).toHaveBeenCalledWith('[CloudDoc: Float Spec.docx | id=cdoc_float123]\nAll final artifacts');
+
+    // Expand inline capsule and quote from footer
+    onQuote.mockClear();
+    fireEvent.click(view.getByTestId('deliverable-capsule').querySelector('.deliverable-capsule-toggle')!);
+    fireEvent.click(view.getByTestId('deliverable-expanded-card').querySelector('[data-testid="deliverable-quote-btn"]')!);
+    expect(onQuote).toHaveBeenCalledWith('[CloudDoc: Float Spec.docx | id=cdoc_float123]\nAll final artifacts');
   });
 });
