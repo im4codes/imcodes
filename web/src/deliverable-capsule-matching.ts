@@ -1,5 +1,7 @@
 import { DELIVERABLE_SOURCES, type DeliverableRecord } from '@shared/deliverables.js';
 
+const MCP_EVENT_ANCHOR_TOLERANCE_MS = 1_500;
+
 export interface DeliverableTimelineAnchorItem {
   key: string;
   type: 'event' | 'assistant-block' | 'tool-group' | 'tool-activity' | 'supervision-status-run' | 'history-gap';
@@ -8,6 +10,7 @@ export interface DeliverableTimelineAnchorItem {
   eventType?: string;
   isTaskPairAutomation?: boolean;
   isTaskPairTimelineEvent?: boolean;
+  isTaskPairNotification?: boolean;
   hasLinkedEvents?: boolean;
   ts?: number;
   lastTs?: number;
@@ -25,14 +28,26 @@ export interface DeliverableAnchorResolution {
   eventId?: string;
 }
 
+interface AssistantBlockAnchor {
+  key: string;
+  turnIndex: number;
+  startTs: number;
+  endTs: number;
+  order: number;
+  eventId?: string;
+}
+
 interface TurnBucket {
   index: number;
   startTs: number;
-  assistantBlocks: Array<{ key: string; startTs: number; endTs: number; order: number; eventId?: string }>;
+  assistantBlocks: AssistantBlockAnchor[];
 }
 
 function isRenderableCapsuleHost(item: DeliverableTimelineAnchorItem): boolean {
-  if (item.type === 'assistant-block') return true;
+  if (item.type === 'assistant-block') {
+    // Task-pair notification cards render as TaskPairEventChip rather than AI reply bubbles.
+    return !item.isTaskPairNotification;
+  }
   if (item.type === 'event') {
     if (item.isTaskPairTimelineEvent) return false;
     return true;
@@ -54,6 +69,7 @@ function buildTurnsAndIndices(
   fullEvents?: readonly DeliverableTimelineEventRef[],
 ) {
   const renderableEventIdToKey = new Map<string, string>();
+  const assistantBlockByKey = new Map<string, AssistantBlockAnchor>();
   const eventIdToTurn = new Map<string, number>();
   const eventIdToOrder = new Map<string, number>();
   const turns: TurnBucket[] = [{ index: 0, startTs: 0, assistantBlocks: [] }];
@@ -93,13 +109,16 @@ function buildTurnsAndIndices(
         }
       }
       if (item.type === 'assistant-block') {
-        currentTurn.assistantBlocks.push({
+        const block: AssistantBlockAnchor = {
           key: item.key,
+          turnIndex: currentTurn.index,
           startTs,
           endTs,
           order: itemOrder,
           eventId: item.eventIds?.[0] ?? item.eventId,
-        });
+        };
+        currentTurn.assistantBlocks.push(block);
+        assistantBlockByKey.set(item.key, block);
       }
     }
 
@@ -152,6 +171,7 @@ function buildTurnsAndIndices(
 
   return {
     renderableEventIdToKey,
+    assistantBlockByKey,
     eventIdToTurn,
     eventIdToOrder,
     hiddenEventIdToTurn,
@@ -277,7 +297,27 @@ function resolveSingleWithIndices(
   const eid = record.sourceEventId?.trim();
   if (eid) {
     const exactKey = idx.renderableEventIdToKey.get(eid);
-    if (exactKey) return { itemKey: exactKey, eventId: eid };
+    if (exactKey) {
+      // Historical MCP deliverables may have been bound to the prior completed reply
+      // before the current turn's final reply was emitted. Redirect only when there
+      // is a later non-task-pair assistant reply in the same turn active at record time;
+      // otherwise keep the original block so old records never vanish.
+      if (record.source === DELIVERABLE_SOURCES.MCP && Number.isFinite(record.createdAt) && record.createdAt > 0) {
+        const block = idx.assistantBlockByKey.get(exactKey);
+        if (block && block.endTs > 0 && record.createdAt - block.endTs > MCP_EVENT_ANCHOR_TOLERANCE_MS) {
+          const turn = idx.turns[block.turnIndex];
+          const minEndTs = record.createdAt - MCP_EVENT_ANCHOR_TOLERANCE_MS;
+          if (turn) {
+            for (const candidate of turn.assistantBlocks) {
+              if (candidate.order > block.order && candidate.endTs >= minEndTs) {
+                return { itemKey: candidate.key, eventId: candidate.eventId };
+              }
+            }
+          }
+        }
+      }
+      return { itemKey: exactKey, eventId: eid };
+    }
 
     // Manual bookmarks with an explicit sourceEventId must remain pending when
     // the exact message is missing/unloaded instead of attaching to an unrelated turn.
@@ -350,13 +390,15 @@ export function matchDeliverablesToTimelineItems(
     else result.set(key, [record]);
   };
 
-  // Pass 1: exact sourceEventId match on renderable capsule hosts.
+  // Pass 1: exact sourceEventId match on renderable capsule hosts
+  // (sharing resolveSingleWithIndices so historical MCP mis-bind redirection matches jump resolution).
   for (const record of deliverables) {
     if (!belongsToSession(record, serverId, sessionName)) continue;
     const eid = record.sourceEventId?.trim();
     if (!eid) continue;
-    const matchedKey = idx.renderableEventIdToKey.get(eid);
-    if (matchedKey) push(matchedKey, record);
+    if (!idx.renderableEventIdToKey.has(eid)) continue;
+    const resolved = resolveSingleWithIndices(record, idx, options);
+    if (resolved) push(resolved.itemKey, record);
   }
 
   // Pass 2: turn-bounded fallback for AI/MCP deliverables (and manual items without sourceEventId).

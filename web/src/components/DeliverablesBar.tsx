@@ -12,7 +12,11 @@ import {
   type DeliverableScope,
   type UpdateDeliverableInput,
 } from '@shared/deliverables.js';
-import { formatDeliverableCountSup, subscribeDeliverablesChanged } from '../deliverable-navigation.js';
+import {
+  canJumpToDeliverableSource,
+  formatDeliverableCountSup,
+  subscribeDeliverablesChanged,
+} from '../deliverable-navigation.js';
 import { getDeliverable } from '../api/deliverables.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { copyToClipboard } from '../util/clipboard.js';
@@ -732,7 +736,7 @@ export function DeliverablesBar({
     const confirmingDelete = confirmDeleteId === rec.id;
     const isFocused = isFocusedSection || focusDeliverableId === rec.id;
     const previewChips = isBundle ? rec.items.slice(0, PREVIEW_CHIP_LIMIT) : [];
-    const canJump = Boolean(rec.sourceEventId && rec.sessionName && rec.serverId);
+    const canJump = canJumpToDeliverableSource(rec);
     const cardQuotable = isDeliverableQuotable(rec);
     const displayServerName = (isPrimaryLocal ? primaryItem?.serverName : rec.serverName)
       || serverInfo?.name

@@ -13948,6 +13948,12 @@ html[data-theme="light"] .deliverable-action-btn.is-danger {
   color: #b91c1c;
   border-color: rgba(220, 38, 38, 0.3);
 }
+html[data-theme="light"] .deliverable-capsule-row.is-embedded {
+  border-top-color: rgba(15, 23, 42, 0.12);
+}
+html[data-theme="light"] .chat-user.chat-user-origin-user .deliverable-capsule-row.is-embedded {
+  border-top-color: rgba(2, 132, 199, 0.22);
+}
 html[data-theme="light"] .deliverable-capsule {
   background: rgba(224, 242, 254, 0.9);
   border-color: rgba(2, 132, 199, 0.36);

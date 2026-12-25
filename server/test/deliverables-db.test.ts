@@ -433,6 +433,113 @@ describe('deliverables DB & migration 161 on real PostgreSQL', () => {
         // Subsequent read confirms delete committed.
         expect(await getDeliverable(db, { id: c1.deliverable.id, userId: 'user-a' })).toBeNull();
 
+        // Create with independent sourceEventTs and no sourceEventId preserves timestamp.
+        const tsOnlyCreate = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2900,
+          input: {
+            title: 'Timestamp Only MCP',
+            dedupKey: 'group:ts-only-mcp',
+            serverId: 'srv-1',
+            sessionName: 'deck_proj_brain',
+            sourceEventId: null,
+            sourceEventTs: 42_000,
+            items: [{ kind: 'url', name: 'Report', targetUrl: 'https://im.codes/report' }],
+          },
+        });
+        expect(tsOnlyCreate.status).toBe('ok');
+        if (tsOnlyCreate.status !== 'ok') throw new Error('expected ok');
+        expect(tsOnlyCreate.deliverable.sourceEventId).toBeNull();
+        expect(tsOnlyCreate.deliverable.sourceEventTs).toBe(42_000);
+
+        // Metadata-only update preserves independent timestamp without sourceEventId.
+        const tsOnlyPin = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2910,
+          input: { dedupKey: 'group:ts-only-mcp', pinned: true },
+        });
+        expect(tsOnlyPin.status).toBe('ok');
+        if (tsOnlyPin.status !== 'ok') throw new Error('expected ok');
+        expect(tsOnlyPin.deliverable.sourceEventId).toBeNull();
+        expect(tsOnlyPin.deliverable.sourceEventTs).toBe(42_000);
+
+        // Re-delivering same groupKey with an old eventId and new items + explicit sourceEventId: null + new ts
+        // clears stale sourceEventId and keeps the new independent timestamp.
+        const seedWithOldEvent = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2920,
+          input: {
+            title: 'Group Re-deliver',
+            dedupKey: 'group:redeliver-ts',
+            serverId: 'srv-1',
+            sessionName: 'deck_proj_brain',
+            sourceEventId: 'evt-old-1',
+            sourceEventTs: 10_000,
+            items: [{ kind: 'url', name: 'Old', targetUrl: 'https://im.codes/old' }],
+          },
+        });
+        if (seedWithOldEvent.status !== 'ok') throw new Error('expected ok');
+        const redeliverNullId = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2930,
+          input: {
+            dedupKey: 'group:redeliver-ts',
+            serverId: 'srv-1',
+            sessionName: 'deck_proj_brain',
+            sourceEventId: null,
+            sourceEventTs: 55_000,
+            appendItems: true,
+            items: [{ kind: 'url', name: 'New', targetUrl: 'https://im.codes/new' }],
+          },
+        });
+        expect(redeliverNullId.status).toBe('ok');
+        if (redeliverNullId.status !== 'ok') throw new Error('expected ok');
+        expect(redeliverNullId.deliverable.sourceEventId).toBeNull();
+        expect(redeliverNullId.deliverable.sourceEventTs).toBe(55_000);
+
+        // Same-groupKey re-delivery from an older daemon omitting sourceEventId while supplying
+        // new items + a new sourceEventTs also clears the stale sourceEventId rather than mixing them.
+        await updateDeliverable(db, {
+          id: seedWithOldEvent.deliverable.id,
+          userId: 'user-a',
+          now: 2940,
+          patch: { sourceEventId: 'evt-old-2', sourceEventTs: 12_000 },
+        });
+        const redeliverOmittedId = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2950,
+          input: {
+            dedupKey: 'group:redeliver-ts',
+            serverId: 'srv-1',
+            sessionName: 'deck_proj_brain',
+            sourceEventTs: 66_000,
+            items: [{ kind: 'url', name: 'Latest', targetUrl: 'https://im.codes/latest' }],
+          },
+        });
+        expect(redeliverOmittedId.status).toBe('ok');
+        if (redeliverOmittedId.status !== 'ok') throw new Error('expected ok');
+        expect(redeliverOmittedId.deliverable.sourceEventId).toBeNull();
+        expect(redeliverOmittedId.deliverable.sourceEventTs).toBe(66_000);
+
+        // Moving origin with an explicit independent timestamp clears old sourceEventId and keeps new ts.
+        const movedWithTs = await recordDeliverable(db, {
+          userId: 'user-a',
+          now: 2960,
+          input: {
+            deliverableId: seedWithOldEvent.deliverable.id,
+            sessionName: 'deck_other_sess',
+            sourceEventTs: 77_000,
+          },
+        });
+        expect(movedWithTs.status).toBe('ok');
+        if (movedWithTs.status !== 'ok') throw new Error('expected ok');
+        expect(movedWithTs.deliverable.sessionName).toBe('deck_other_sess');
+        expect(movedWithTs.deliverable.sourceEventId).toBeNull();
+        expect(movedWithTs.deliverable.sourceEventTs).toBe(77_000);
+
+        await deleteDeliverable(db, { id: tsOnlyCreate.deliverable.id, userId: 'user-a' });
+        await deleteDeliverable(db, { id: seedWithOldEvent.deliverable.id, userId: 'user-a' });
+
         // Record fresh item to verify ON DELETE SET NULL and idempotent delete.
         const fresh = await recordDeliverable(db, {
           userId: 'user-a',

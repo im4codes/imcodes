@@ -36,6 +36,7 @@ export interface DeliverableInlineCapsulesProps {
   onQuoteDeliverable?: (deliverable: DeliverableRecord) => void;
   onQuoteItem?: (item: DeliverableItem, deliverable: DeliverableRecord) => void;
   mutating?: boolean;
+  embedded?: boolean;
 }
 
 export function DeliverableInlineCapsules({
@@ -46,6 +47,7 @@ export function DeliverableInlineCapsules({
   onQuoteDeliverable,
   onQuoteItem,
   mutating = false,
+  embedded = false,
 }: DeliverableInlineCapsulesProps) {
   const { t } = useTranslation();
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -63,7 +65,7 @@ export function DeliverableInlineCapsules({
 
   return (
     <div
-      class="deliverable-capsule-row"
+      class={`deliverable-capsule-row${embedded ? ' is-embedded' : ''}`}
       data-testid="deliverable-capsule-row"
       data-copy-ignore="true"
       onClick={(e) => e.stopPropagation()}

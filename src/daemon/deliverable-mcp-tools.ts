@@ -25,7 +25,6 @@ import {
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
-import { timelineStore } from './timeline-store.js';
 import {
   deliverableMcpDelete,
   deliverableMcpList,
@@ -36,15 +35,12 @@ import {
 type ToolResult = Record<string, unknown>;
 type ToolHandler = (input?: unknown) => Promise<ToolResult>;
 
-const LATEST_EVENT_LOOKUP_TIMEOUT_MS = 500;
-
 export interface DeliverableMcpToolDeps {
   clientOptions?: DeliverableMcpClientOptions;
   recordDeliverable?: typeof deliverableMcpRecord;
   listDeliverables?: typeof deliverableMcpList;
   deleteDeliverable?: typeof deliverableMcpDelete;
   statImpl?: (targetPath: string) => Promise<{ isFile(): boolean; isDirectory(): boolean; size: number }>;
-  latestEventLookup?: (sessionName: string) => Promise<{ eventId: string; eventTs: number } | null>;
 }
 
 const descriptions: Readonly<Record<DeliverableMcpToolName, string>> = {
@@ -110,35 +106,6 @@ function asRecord(input: unknown): Record<string, unknown> {
 function textArg(args: Record<string, unknown>, key: string): string | undefined {
   const value = args[key];
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
-}
-
-async function defaultLatestEventLookup(sessionName: string): Promise<{ eventId: string; eventTs: number } | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const queryPromise = timelineStore.readCompletedTextTail(sessionName, 1);
-    const timeoutPromise = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), LATEST_EVENT_LOOKUP_TIMEOUT_MS);
-      timer.unref?.();
-    });
-    const events = await Promise.race([queryPromise, timeoutPromise]);
-    if (!Array.isArray(events) || events.length === 0) return null;
-    const latest = events[events.length - 1];
-    if (
-      latest
-      && typeof latest.eventId === 'string'
-      && latest.eventId.trim()
-      && typeof latest.ts === 'number'
-      && Number.isSafeInteger(latest.ts)
-      && latest.ts >= 0
-    ) {
-      return { eventId: latest.eventId.trim(), eventTs: latest.ts };
-    }
-    return null;
-  } catch {
-    return null;
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
 }
 
 async function resolveAndValidateItem(
@@ -245,7 +212,6 @@ export function createDeliverableMcpToolHandlers(
   const listFn = deps.listDeliverables ?? deliverableMcpList;
   const deleteFn = deps.deleteDeliverable ?? deliverableMcpDelete;
   const statFn = deps.statImpl ?? (async (targetPath: string) => fsStat(targetPath));
-  const latestEventLookup = deps.latestEventLookup ?? defaultLatestEventLookup;
 
   const handlers: Record<DeliverableMcpToolName, ToolHandler> = {
     [DELIVERABLE_MCP_TOOLS.RECORD]: async (input) => {
@@ -311,17 +277,21 @@ export function createDeliverableMcpToolHandlers(
       const explicitEventTs = typeof args.eventTs === 'number' && Number.isSafeInteger(args.eventTs) && args.eventTs >= 0
         ? args.eventTs
         : undefined;
-      const isMetadataOnlyUpdate = hasExistingTarget && resolvedItems.length === 0 && !explicitEventId;
+      const isMetadataOnlyUpdate = hasExistingTarget
+        && resolvedItems.length === 0
+        && !explicitEventId
+        && explicitEventTs === undefined;
 
-      let sourceEventId = explicitEventId;
-      let sourceEventTs = explicitEventTs;
-      if (!isMetadataOnlyUpdate && !sourceEventId && caller.sessionName) {
-        const latest = await latestEventLookup(caller.sessionName);
-        if (latest) {
-          sourceEventId = latest.eventId;
-          sourceEventTs = latest.eventTs;
-        }
-      }
+      // Never grab the prior completed reply as sourceEventId when eventId is omitted:
+      // mid-turn record_deliverable belongs to the upcoming final reply of this turn.
+      // Explicitly send sourceEventId: null on re-delivery without eventId so an existing
+      // groupKey record cannot keep a stale eventId alongside the new timestamp.
+      const sourceEventId = isMetadataOnlyUpdate
+        ? undefined
+        : (explicitEventId ?? null);
+      const sourceEventTs = isMetadataOnlyUpdate
+        ? undefined
+        : (explicitEventId ? explicitEventTs : (explicitEventTs ?? Date.now()));
 
       // Preserve original origin/event coordinates on metadata-only updates (e.g., rename/pin from another session).
       const includeOrigin = !isMetadataOnlyUpdate;
@@ -341,7 +311,7 @@ export function createDeliverableMcpToolHandlers(
           projectName: caller.projectName ?? null,
           projectDir: caller.projectRoot ?? null,
         } : {}),
-        ...(sourceEventId ? { sourceEventId } : {}),
+        ...(sourceEventId !== undefined ? { sourceEventId } : {}),
         ...(sourceEventTs !== undefined ? { sourceEventTs } : {}),
         ...(resolvedItems.length > 0 ? { items: resolvedItems } : {}),
       }, options) as unknown as ToolResult;

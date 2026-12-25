@@ -17,12 +17,20 @@ export interface DeliverableSourceJumpRequest {
   createdAt: number;
   serverId: string;
   sessionName: string;
-  eventId: string;
+  eventId?: string | null;
   eventTs?: number | null;
   sourceSessionName?: string | null;
   deliverableId?: string;
   source?: DeliverableSource;
   recordCreatedAt?: number;
+}
+
+export function canJumpToDeliverableSource(
+  rec: Pick<DeliverableRecord, 'sourceEventId' | 'sourceEventTs' | 'serverId' | 'sessionName'>,
+): boolean {
+  const hasEventId = typeof rec.sourceEventId === 'string' && rec.sourceEventId.trim().length > 0;
+  const hasEventTs = typeof rec.sourceEventTs === 'number' && Number.isFinite(rec.sourceEventTs) && rec.sourceEventTs > 0;
+  return Boolean((hasEventId || hasEventTs) && rec.sessionName && rec.serverId);
 }
 
 export interface DeliverableOpenRemoteRequest {
@@ -114,9 +122,12 @@ export function peekPendingDeliverableSourceJump(): DeliverableSourceJumpRequest
   return pendingSourceJump;
 }
 
-export function clearPendingDeliverableSourceJump(eventIdOrRequestId: string): void {
-  if (!pendingSourceJump) return;
-  if (pendingSourceJump.requestId === eventIdOrRequestId || pendingSourceJump.eventId === eventIdOrRequestId) {
+export function clearPendingDeliverableSourceJump(eventIdOrRequestId: string | null | undefined): void {
+  if (!pendingSourceJump || !eventIdOrRequestId) return;
+  if (
+    pendingSourceJump.requestId === eventIdOrRequestId
+    || (pendingSourceJump.eventId && pendingSourceJump.eventId === eventIdOrRequestId)
+  ) {
     pendingSourceJump = null;
   }
 }

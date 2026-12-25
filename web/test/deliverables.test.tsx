@@ -42,6 +42,8 @@ import {
   isDeliverableQuotable,
 } from '../src/util/deliverable-quote.js';
 import { ChatView } from '../src/components/ChatView.js';
+import { domNodeToPlainText } from '../src/util/dom-to-text.js';
+import { TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import type { TimelineEvent, WsClient } from '../src/ws-client.js';
 
 const showToolCallsPref = vi.hoisted(() => ({ value: true }));
@@ -1886,8 +1888,8 @@ describe('ChatView deliverable entry-point integration', () => {
     expect(view.container.querySelector('[data-event-id="evt_a_8000"]')?.classList.contains('chat-pin-located')).toBe(false);
     const capsules = view.container.querySelectorAll('[data-testid="deliverable-capsule"]');
     expect(capsules).toHaveLength(1);
-    expect(view.container.querySelector('[data-event-id="evt_a_8000"]')?.closest('.chat-deliverable-host')?.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
-    expect(view.container.querySelector('[data-event-id="evt_a_1500"]')?.closest('.chat-deliverable-host')?.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-event-id="evt_a_8000"]')?.closest('.chat-event.chat-assistant')?.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
+    expect(view.container.querySelector('[data-event-id="evt_a_1500"]')?.closest('.chat-event.chat-assistant')?.querySelector('[data-testid="deliverable-capsule"]')).not.toBeNull();
     expect(peekPendingDeliverableSourceJump()).toBeNull();
   });
 
@@ -2223,5 +2225,171 @@ describe('ChatView deliverable entry-point integration', () => {
     expect(latest!.counts).toEqual({ total: 0, pinned: 0, currentSession: 0 });
     expect(latest!.loading).toBe(false);
     expect(latest!.error).toBeNull();
+  });
+
+  it('embeds mid-turn MCP deliverables (new empty eventId and historical mis-bound eventId) inside the final reply bubble and skips task-pair cards', async () => {
+    const t170118 = 1_735_117_278_000;
+    const t170200 = 1_735_117_320_000;
+    const t170300 = 1_735_117_380_000;
+    const t170400 = 1_735_117_440_000;
+    const t170900 = 1_735_117_740_000;
+    const t170905 = 1_735_117_745_000;
+
+    // Unit check: matching and jump resolution agree identically for both new empty-eventId
+    // and historical mis-bound MCP deliverables, skipping task-pair notification cards.
+    const anchorItems = [
+      { key: 'evt_prev_170118', type: 'assistant-block' as const, eventIds: ['evt_prev_170118'], ts: t170118 - 5_000, lastTs: t170118 },
+      { key: 'evt_tp_1', type: 'assistant-block' as const, eventIds: ['evt_tp_1'], isTaskPairNotification: true, ts: t170200, lastTs: t170200 },
+      { key: 'evt_tp_2', type: 'event' as const, eventId: 'evt_tp_2', eventType: TASK_PAIR_TIMELINE_EVENT, isTaskPairTimelineEvent: true, ts: t170300, lastTs: t170300 },
+      { key: 'evt_tp_3', type: 'assistant-block' as const, eventIds: ['evt_tp_3'], isTaskPairNotification: true, ts: t170400, lastTs: t170400 },
+      { key: 'evt_final_170905', type: 'assistant-block' as const, eventIds: ['evt_final_170905'], ts: t170905, lastTs: t170905 },
+    ];
+    const newMcp = makeDeliverable({
+      id: 'del_new_mcp',
+      title: 'Release APK',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: t170900,
+      createdAt: t170900,
+    });
+    const historicalMisboundMcp = makeDeliverable({
+      id: 'del_hist_mcp',
+      title: 'Changelog PDF',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: 'evt_prev_170118',
+      sourceEventTs: t170118,
+      createdAt: t170900,
+    });
+    const manualOnOld = makeDeliverable({
+      id: 'del_manual_old',
+      title: 'Manual Old Bookmark',
+      source: DELIVERABLE_SOURCES.MANUAL,
+      sourceEventId: 'evt_prev_170118',
+      sourceEventTs: t170118,
+      createdAt: t170900,
+    });
+    const mapped = matchDeliverablesToTimelineItems(
+      [newMcp, historicalMisboundMcp, manualOnOld],
+      anchorItems,
+      'srv_1',
+      'deck_demo_brain',
+    );
+    expect(mapped.get('evt_final_170905')?.map((d) => d.id).sort()).toEqual(['del_hist_mcp', 'del_new_mcp']);
+    expect(mapped.get('evt_prev_170118')?.map((d) => d.id)).toEqual(['del_manual_old']);
+    expect(mapped.get('evt_tp_1')).toBeUndefined();
+    expect(mapped.get('evt_tp_2')).toBeUndefined();
+    expect(mapped.get('evt_tp_3')).toBeUndefined();
+    expect(resolveDeliverableAnchorTarget(newMcp, anchorItems, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_final_170905');
+    expect(resolveDeliverableAnchorTarget(historicalMisboundMcp, anchorItems, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_final_170905');
+    expect(resolveDeliverableAnchorTarget(manualOnOld, anchorItems, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_prev_170118');
+
+    // Historical MCP deliverable pointing to a message with NO newer reply stays attached (never vanishes).
+    const loneHistoryItems = anchorItems.slice(0, 1);
+    const loneMapped = matchDeliverablesToTimelineItems([historicalMisboundMcp], loneHistoryItems, 'srv_1', 'deck_demo_brain');
+    expect(loneMapped.get('evt_prev_170118')?.map((d) => d.id)).toEqual(['del_hist_mcp']);
+
+    // Streaming reply immediately carries the mid-turn deliverable without jumping to the prior reply.
+    const streamingItems = [
+      anchorItems[0]!,
+      { key: 'evt_streaming_170905', type: 'assistant-block' as const, eventIds: ['evt_streaming_170905'], ts: t170905, lastTs: t170905 },
+    ];
+    expect(matchDeliverablesToTimelineItems([newMcp], streamingItems, 'srv_1', 'deck_demo_brain').get('evt_streaming_170905')?.map((d) => d.id)).toEqual(['del_new_mcp']);
+
+    // Full ChatView DOM verification (screenshot repro + bubble embedding + copy ignore + no-eventId jump button).
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [newMcp, historicalMisboundMcp],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 2, pinned: 0, currentSession: 2 },
+    });
+    const events: TimelineEvent[] = [
+      { eventId: 'evt_u_1', type: 'user.message', ts: t170118 - 10_000, source: 'user', confidence: 'high', payload: { text: 'Ship release' } },
+      { eventId: 'evt_prev_170118', type: 'assistant.text', ts: t170118, source: 'daemon', confidence: 'high', payload: { text: 'Earlier status update' } },
+      { eventId: 'evt_tp_1', type: TASK_PAIR_TIMELINE_EVENT, ts: t170200, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_1', verb: 'STARTED', title: 'Build APK' } },
+      { eventId: 'evt_tp_2', type: TASK_PAIR_TIMELINE_EVENT, ts: t170300, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_1', verb: 'PASS', title: 'Build APK' } },
+      { eventId: 'evt_tp_3', type: TASK_PAIR_TIMELINE_EVENT, ts: t170400, source: 'daemon', confidence: 'high', payload: { taskId: 'tsk_1', verb: 'DONE', title: 'Build APK' } },
+      { eventId: 'evt_final_170905', type: 'assistant.text', ts: t170905, source: 'daemon', confidence: 'high', payload: { text: 'Final delivery summary' } },
+    ];
+    const view = render(h(ChatView, {
+      events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    await waitFor(() => expect(view.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2));
+    const prevBubble = view.container.querySelector('[data-event-id="evt_prev_170118"]') as HTMLElement;
+    const finalBubble = view.container.querySelector('[data-event-id="evt_final_170905"]') as HTMLElement;
+    expect(prevBubble.querySelector('[data-testid="deliverable-capsule"]')).toBeNull();
+    expect(finalBubble.classList.contains('chat-assistant')).toBe(true);
+    const capsuleRow = finalBubble.querySelector('[data-testid="deliverable-capsule-row"]') as HTMLElement;
+    expect(capsuleRow).not.toBeNull();
+    expect(capsuleRow.classList.contains('is-embedded')).toBe(true);
+    expect(finalBubble.contains(capsuleRow)).toBe(true);
+    expect(finalBubble.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(2);
+    // Copy text ignores embedded deliverable capsule labels/buttons.
+    const copied = domNodeToPlainText(finalBubble);
+    expect(copied).toContain('Final delivery summary');
+    expect(copied).not.toContain('Release APK');
+    expect(copied).not.toContain('Changelog PDF');
+
+    // No-sourceEventId MCP deliverable still exposes the jump button and highlights the final bubble.
+    fireEvent.click(await view.findByTestId('deliverables-trigger'));
+    const cards = await view.findAllByTestId('deliverables-card');
+    const newMcpCard = cards.find((card) => card.getAttribute('data-deliverable-id') === 'del_new_mcp')!;
+    const jumpBtn = Array.from(newMcpCard.querySelectorAll('button')).find((b) => b.textContent?.includes('deliverables.jumpToSource'))!;
+    expect(jumpBtn).toBeTruthy();
+    fireEvent.click(jumpBtn);
+    await waitFor(() => {
+      expect(finalBubble.classList.contains('chat-pin-located')).toBe(true);
+    });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
+
+  it('embeds user message deliverables inside .chat-event.chat-user and excludes them from copied text', async () => {
+    const userDeliv = makeDeliverable({
+      id: 'del_user_msg',
+      title: 'User Spec Sheet',
+      source: DELIVERABLE_SOURCES.MANUAL,
+      sourceEventId: 'evt_u_embed',
+      sourceEventTs: 50_000,
+      createdAt: 50_000,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [userDeliv],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+    const events: TimelineEvent[] = [
+      { eventId: 'evt_u_embed', type: 'user.message', ts: 50_000, source: 'user', confidence: 'high', payload: { text: 'Please review this spec' } },
+    ];
+    const view = render(h(ChatView, {
+      events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    await waitFor(() => expect(view.container.querySelectorAll('[data-testid="deliverable-capsule"]')).toHaveLength(1));
+    const userBubble = view.container.querySelector('[data-event-id="evt_u_embed"]') as HTMLElement;
+    expect(userBubble.classList.contains('chat-user')).toBe(true);
+    const capsuleRow = userBubble.querySelector('[data-testid="deliverable-capsule-row"]') as HTMLElement;
+    expect(capsuleRow).not.toBeNull();
+    expect(capsuleRow.classList.contains('is-embedded')).toBe(true);
+    expect(userBubble.contains(capsuleRow)).toBe(true);
+    const copied = domNodeToPlainText(userBubble);
+    expect(copied).toContain('Please review this spec');
+    expect(copied).not.toContain('User Spec Sheet');
   });
 });

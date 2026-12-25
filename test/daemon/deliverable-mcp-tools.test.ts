@@ -101,58 +101,60 @@ describe('deliverable MCP tools', () => {
     }
   });
 
-  it('auto-populates latest event on create, preserves origin on metadata-only update, and supports groupKey without title', async () => {
-    const recordDeliverable = vi.fn<typeof deliverableMcpRecord>(async (input) => ({
-      status: 'ok',
-      deliverable: sampleRecord({ title: input.title ?? 'Demo' }),
-      created: true,
-    }));
-    const latestEventLookup = vi.fn(async () => ({ eventId: 'evt-auto-1', eventTs: 7777 }));
-    const handlers = createDeliverableMcpToolHandlers(makeCaller(root), { recordDeliverable, latestEventLookup });
+  it('records current timestamp without prior eventId on create/re-delivery, preserves origin on metadata-only update, and supports groupKey without title', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_735_117_740_000);
+    try {
+      const recordDeliverable = vi.fn<typeof deliverableMcpRecord>(async (input) => ({
+        status: 'ok',
+        deliverable: sampleRecord({ title: input.title ?? 'Demo' }),
+        created: true,
+      }));
+      const handlers = createDeliverableMcpToolHandlers(makeCaller(root), { recordDeliverable });
 
-    // Create without explicit eventId -> auto-links latest timeline event
-    const created = await handlers[DELIVERABLE_MCP_TOOLS.RECORD]({
-      title: 'Auto Linked',
-      path: 'demo.mp4',
-    });
-    expect(created.status).toBe('ok');
-    expect(latestEventLookup).toHaveBeenCalledWith('deck_proj_brain');
-    expect(recordDeliverable).toHaveBeenLastCalledWith(expect.objectContaining({
-      sourceEventId: 'evt-auto-1',
-      sourceEventTs: 7777,
-      serverId: 'srv-1',
-      sessionName: 'deck_proj_brain',
-    }), {});
+      // Create without explicit eventId -> records current call timestamp with explicit sourceEventId: null
+      const created = await handlers[DELIVERABLE_MCP_TOOLS.RECORD]({
+        title: 'Mid-turn Deliverable',
+        path: 'demo.mp4',
+      });
+      expect(created.status).toBe('ok');
+      expect(recordDeliverable).toHaveBeenLastCalledWith(expect.objectContaining({
+        sourceEventId: null,
+        sourceEventTs: 1_735_117_740_000,
+        serverId: 'srv-1',
+        sessionName: 'deck_proj_brain',
+      }), {});
 
-    // Metadata-only update by groupKey WITHOUT title/items preserves original origin/event (does NOT inject caller session/server/event!)
-    latestEventLookup.mockClear();
-    const pinOnly = await handlers[DELIVERABLE_MCP_TOOLS.RECORD]({
-      groupKey: 'release-v1',
-      pinned: true,
-    });
-    expect(pinOnly.status).toBe('ok');
-    expect(latestEventLookup).not.toHaveBeenCalled();
-    const pinPayload = recordDeliverable.mock.calls.at(-1)?.[0] as Record<string, unknown>;
-    expect(pinPayload.dedupKey).toBe('release-v1');
-    expect(pinPayload.pinned).toBe(true);
-    expect(pinPayload).not.toHaveProperty('serverId');
-    expect(pinPayload).not.toHaveProperty('sessionName');
-    expect(pinPayload).not.toHaveProperty('sourceEventId');
-    expect(pinPayload).not.toHaveProperty('sourceEventTs');
+      // Metadata-only update by groupKey WITHOUT title/items preserves original origin/event (does NOT inject caller session/server/event!)
+      const pinOnly = await handlers[DELIVERABLE_MCP_TOOLS.RECORD]({
+        groupKey: 'release-v1',
+        pinned: true,
+      });
+      expect(pinOnly.status).toBe('ok');
+      const pinPayload = recordDeliverable.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+      expect(pinPayload.dedupKey).toBe('release-v1');
+      expect(pinPayload.pinned).toBe(true);
+      expect(pinPayload).not.toHaveProperty('serverId');
+      expect(pinPayload).not.toHaveProperty('sessionName');
+      expect(pinPayload).not.toHaveProperty('sourceEventId');
+      expect(pinPayload).not.toHaveProperty('sourceEventTs');
 
-    // appendItems by groupKey without title works cleanly
-    const appendByKey = await handlers[DELIVERABLE_MCP_TOOLS.RECORD]({
-      groupKey: 'release-v1',
-      appendItems: true,
-      items: [{ url: 'https://im.codes/demo', name: 'Live Demo' }],
-    });
-    expect(appendByKey.status).toBe('ok');
-    expect(recordDeliverable).toHaveBeenLastCalledWith(expect.objectContaining({
-      dedupKey: 'release-v1',
-      appendItems: true,
-      sourceEventId: 'evt-auto-1',
-      sourceEventTs: 7777,
-    }), {});
+      // appendItems by groupKey without title/eventId sends sourceEventId: null + current timestamp
+      nowSpy.mockReturnValue(1_735_117_800_000);
+      const appendByKey = await handlers[DELIVERABLE_MCP_TOOLS.RECORD]({
+        groupKey: 'release-v1',
+        appendItems: true,
+        items: [{ url: 'https://im.codes/demo', name: 'Live Demo' }],
+      });
+      expect(appendByKey.status).toBe('ok');
+      expect(recordDeliverable).toHaveBeenLastCalledWith(expect.objectContaining({
+        dedupKey: 'release-v1',
+        appendItems: true,
+        sourceEventId: null,
+        sourceEventTs: 1_735_117_800_000,
+      }), {});
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it('resolves relative local paths, stats size/type, rejects missing paths and unsafe URLs', async () => {
@@ -163,7 +165,6 @@ describe('deliverable MCP tools', () => {
     }));
     const handlers = createDeliverableMcpToolHandlers(makeCaller(root), {
       recordDeliverable,
-      latestEventLookup: async () => null,
     });
 
     const single = await handlers[DELIVERABLE_MCP_TOOLS.RECORD]({
@@ -280,7 +281,6 @@ describe('deliverable MCP tools', () => {
     const handlers = createDeliverableMcpToolHandlers(
       makeCaller(root, { serverId: 'srv-b', sessionName: 'deck_b_brain' }),
       {
-        latestEventLookup: async () => ({ eventId: 'evt-b', eventTs: 9999 }),
         clientOptions: { endpoint: endpointB, fetchImpl: fetchMock },
       },
     );
