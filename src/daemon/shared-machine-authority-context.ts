@@ -296,59 +296,6 @@ function isAnyTreeSessionStillActive(rootSessionName: string, entry: TreeAuthori
   return false;
 }
 
-function doesOwnerRefreshTreePersistAcrossDisconnect(rootSessionName: string, entry: TreeAuthorityState): boolean {
-  if (entry.activeSessions.size > 0) return true;
-  const originName = entry.ownerRefreshSessionName ?? rootSessionName;
-  const originRecord = getSession(originName);
-  if (originRecord) {
-    if (originRecord.state === 'stopped') return false;
-    if (entry.ownerRefreshIdentity) {
-      return Boolean(
-        originRecord.sessionInstanceId
-        && originRecord.runtimeEpoch
-        && originRecord.sessionInstanceId === entry.ownerRefreshIdentity.sessionInstanceId
-        && originRecord.runtimeEpoch === entry.ownerRefreshIdentity.runtimeEpoch,
-      );
-    }
-    return true;
-  }
-  for (const s of listSessions()) {
-    if (s.state !== 'stopped' && resolveDaemonRootSessionName(s.name) === rootSessionName) {
-      if (
-        entry.ownerRefreshSessionName === s.name
-        && entry.ownerRefreshIdentity
-        && (
-          s.sessionInstanceId !== entry.ownerRefreshIdentity.sessionInstanceId
-          || s.runtimeEpoch !== entry.ownerRefreshIdentity.runtimeEpoch
-        )
-      ) {
-        return false;
-      }
-      return true;
-    }
-  }
-  for (const sName of windows.keys()) {
-    if (resolveDaemonRootSessionName(sName) === rootSessionName) return true;
-  }
-  return false;
-}
-
-function isOwnerRefreshLockActiveForCaller(
-  tree: {
-    ownerRefreshState?: 'pending' | 'denied';
-    ownerRefreshSessionName?: string | null;
-    ownerRefreshIdentity?: RuntimeIdentity | null;
-  },
-  sessionName: string,
-  identity: RuntimeIdentity | null,
-): boolean {
-  if (tree.ownerRefreshState !== 'pending' && tree.ownerRefreshState !== 'denied') return false;
-  if (tree.ownerRefreshSessionName && tree.ownerRefreshIdentity && identity && sessionName === tree.ownerRefreshSessionName) {
-    return sameIdentity(tree.ownerRefreshIdentity, identity);
-  }
-  return true;
-}
-
 function hasParticipantWindowInTree(rootSessionName: string): boolean {
   for (const [sName, win] of windows.entries()) {
     if (win.participants.size > 0 && resolveDaemonRootSessionName(sName) === rootSessionName) {
@@ -746,7 +693,6 @@ export function bindTreeTurnAuthority(
     const canRecoverNonHumanMixedToOwner = !explicitConflict
       && !incomingIsStaleSuperseded
       && normalizedIncoming.kind === 'owner'
-      && Boolean(incomingAuthority)
       && existing.kind === 'mixed'
       && existing.hasHumanParticipant !== true
       && !conflictsWithOther
@@ -1562,26 +1508,9 @@ export function clearAllDaemonTurnAuthoritiesOnDisconnect(hooks?: {
       }
     }
     entry.pendingRevokeHashes.clear();
-    const preserveOwnerRefreshLock = Boolean(
-      entry.kind === 'owner'
-      && (entry.ownerRefreshState === 'pending' || entry.ownerRefreshState === 'denied')
-      && doesOwnerRefreshTreePersistAcrossDisconnect(rootSessionName, entry),
-    );
-    if ((entry.kind === 'owner' && !preserveOwnerRefreshLock) || (!preserveOwnerRefreshLock && !isAnyTreeSessionStillActive(rootSessionName, entry))) {
+    if (entry.kind === 'owner' || !isAnyTreeSessionStillActive(rootSessionName, entry)) {
       treeAuthorities.delete(rootSessionName);
-      if (!preserveOwnerRefreshLock) {
-        purgeOwnerGrantLineageForTree(rootSessionName);
-      }
-    } else if (preserveOwnerRefreshLock) {
-      entry.authority = null;
-      entry.tokenHash = null;
-      entry.linkGeneration = undefined;
-      if (entry.ownerRefreshState === 'pending') {
-        entry.ownerRefreshState = 'denied';
-        entry.ownerRefreshReason = 'ws_disconnected';
-      }
-      entry.generation = ++globalTreeGeneration;
-      entry.updatedAt = Date.now();
+      purgeOwnerGrantLineageForTree(rootSessionName);
     } else {
       entry.authority = null;
       entry.tokenHash = null;
@@ -1927,16 +1856,8 @@ export function resolveCanonicalTurnAuthority(input: {
           ...(!treeHasHumanParticipant ? { hasHumanParticipant: false } : {}),
         };
       }
-      if (isOwnerRefreshLockActiveForCaller(tree, input.sessionName, input.identity)) {
-        return {
-          required: true,
-          isParticipantScoped: false,
-          actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
-          actorUserId: null,
-          authority: null,
-        };
-      }
       // Same verified owner in the same tree inherits the live tree authority across turns.
+      // Never locally lock owner turns when `tree.authority` is null; let the server decide.
       return tree.authority
         ? {
             required: false,
@@ -1957,15 +1878,6 @@ export function resolveCanonicalTurnAuthority(input: {
         actorUserId: tree.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
         authority: tree.authority,
         ...(!treeHasHumanParticipant ? { hasHumanParticipant: false } : {}),
-      };
-    }
-    if (isOwnerRefreshLockActiveForCaller(tree, input.sessionName, input.identity)) {
-      return {
-        required: true,
-        isParticipantScoped: false,
-        actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
-        actorUserId: null,
-        authority: null,
       };
     }
     return tree.authority
@@ -2049,10 +1961,6 @@ export function readProcessSharedMachineAuthority(
       required: true,
       authority: local.authority,
     };
-  }
-  const tree = readActiveTreeAuthorityForSession(sessionName);
-  if (tree?.kind === 'owner' && isOwnerRefreshLockActiveForCaller(tree, sessionName, identity)) {
-    return { required: true, authority: null };
   }
   if (local.state === 'owner' && local.authority) {
     return { required: false, actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER, authority: local.authority };

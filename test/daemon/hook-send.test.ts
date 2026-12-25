@@ -1601,11 +1601,8 @@ describe('Hook server /send endpoint', () => {
       expect(lunaDispatches[0]?.message).toContain('微信告警：未确认主机正常投递');
       expect(lunaDispatches[0]?.options).toMatchObject({
         [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
-        sharedActor: {
-          actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-          effectiveActorRole: 'participant',
-        },
       });
+      expect((lunaDispatches[0]?.options as Record<string, unknown> | undefined)?.sharedActor).toBeUndefined();
 
       // 2. Confirmed shared host (`sharedHost: true`) ALSO delivers normally to idle Luna with external provenance.
       setDaemonCliControlEnabled(false, { sharedHost: true });
@@ -1649,11 +1646,8 @@ describe('Hook server /send endpoint', () => {
       expect(lunaDispatches).toHaveLength(3);
       expect(lunaDispatches[2]?.options).toMatchObject({
         [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
-        sharedActor: {
-          actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-          effectiveActorRole: 'participant',
-        },
       });
+      expect((lunaDispatches[2]?.options as Record<string, unknown> | undefined)?.sharedActor).toBeUndefined();
 
       // 4. Busy process Luna (`state: 'running'`) queues cleanly on shared host too.
       setDaemonCliControlEnabled(false, { sharedHost: true });

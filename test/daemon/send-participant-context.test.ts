@@ -283,7 +283,7 @@ describe('dispatch of a participant-stamped message', () => {
       now: () => 1234,
     };
 
-    // External CLI targeting transport session runs under restricted participant role with zero machine authority
+    // External CLI targeting transport session is no longer stamped as a synthetic participant turn
     const tRes = await dispatchHookSend({
       from: IMCODES_EXTERNAL_CLI_SENDER,
       targetRecords: [transportTarget],
@@ -292,15 +292,11 @@ describe('dispatch of a participant-stamped message', () => {
     }, deps);
     expect(tRes.delivered).toEqual([transportTarget.name]);
     const tMeta = transportSend.mock.calls[0]![4] as Record<string, unknown>;
-    expect(tMeta.sharedActor).toMatchObject({
-      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-      effectiveActorRole: 'participant',
-      origin: 'server-member',
-    });
+    expect(tMeta.sharedActor).toBeUndefined();
     expect(tMeta.sharedMachineAuthority).toBeUndefined();
     expect(tMeta.ownerMachineAuthority).toBeUndefined();
 
-    // Unregistered arbitrary `from: "cli"` targeting process session also binds restricted participant activity
+    // Unregistered arbitrary `from: "cli"` targeting process session leaves authority absent (server decides)
     const pRes = await dispatchHookSend({
       from: 'cli',
       targetRecords: [processTarget],
@@ -311,12 +307,8 @@ describe('dispatch of a participant-stamped message', () => {
     expect(readProcessSharedMachineAuthority(processTarget.name, {
       sessionInstanceId: processTarget.sessionInstanceId!,
       runtimeEpoch: processTarget.runtimeEpoch!,
-    })).toEqual({ required: true, authority: null });
-    expect(readSenderParticipantTurn(processTarget.name)).toEqual({
-      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-      authority: null,
-      pureExternalCli: true,
-    });
+    })).toEqual({ required: false, authority: null });
+    expect(readSenderParticipantTurn(processTarget.name)).toBeNull();
     expect(readSenderOwnerMachineAuthority(processTarget.name)).toBeNull();
 
     // Streamable HTTP execution_pool handlers must reject restricted participant turns even without invokeDaemonTool
@@ -458,20 +450,14 @@ describe('dispatch of a participant-stamped message', () => {
       'msg-mix-1',
       1000,
     );
-    expect(stampedToTransport.sharedActor).toMatchObject({
-      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-      effectiveActorRole: 'participant',
-    });
+    expect(stampedToTransport.sharedActor?.effectiveActorRole).not.toBe('participant');
     await dispatchSessionMessage(receiverTransport, 'relay to transport', {
       dispatchId: 'd-mix-t' as never,
       messageId: 'm-mix-t' as never,
       ...stampedToTransport,
     } as never);
     const sentMeta = transportSend.mock.calls.at(-1)![4] as Record<string, unknown>;
-    expect(sentMeta.sharedActor).toMatchObject({
-      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-      effectiveActorRole: 'participant',
-    });
+    expect((sentMeta.sharedActor as { effectiveActorRole?: string } | undefined)?.effectiveActorRole).not.toBe('participant');
 
     const stampedToProc = buildServerMemberSharedActorOption(
       { userId: 'owner-1', sessionName: sender.name, projectName: 'proj', projectRoot: '/repo' },
@@ -480,20 +466,13 @@ describe('dispatch of a participant-stamped message', () => {
       'msg-mix-2',
       1001,
     );
-    expect(stampedToProc.sharedActor).toMatchObject({
-      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-      effectiveActorRole: 'participant',
-    });
+    expect(stampedToProc.sharedActor?.effectiveActorRole).not.toBe('participant');
     await dispatchSessionMessage(receiverProc, 'relay to process', {
       dispatchId: 'd-mix-p' as never,
       messageId: 'm-mix-p' as never,
       ...stampedToProc,
     } as never);
-    expect(readSenderParticipantTurn(receiverProc.name)).toEqual({
-      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-      authority: null,
-      pureExternalCli: true,
-    });
+    expect(readSenderParticipantTurn(receiverProc.name)).toBeNull();
 
     // Contrast: mixing a real human collaborator with external CLI must fail closed with ambiguous 'participant' and hasHumanParticipant=true
     const humanSender = record('deck_proj_w4', { runtimeType: 'process', agentType: 'claude-code' });

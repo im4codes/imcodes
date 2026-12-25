@@ -765,15 +765,15 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
     const countBeforeMixed = testServer.requestLogs.length;
     const mixedRes = await postRpc(procSession, {
       tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
-      input: { content: 'Mixed turn must fail closed', targetScope: 'project_shared' },
+      input: { content: 'Mixed turn must be rejected by server', targetScope: 'project_shared' },
     });
     expect(mixedRes.status).toBe(200);
     expect(mixedRes.body).toMatchObject({
       ok: true,
       result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN },
     });
-    expect(String((mixedRes.body.result as { message?: string }).message ?? '')).toContain('shared_machine_authority_unavailable');
-    expect(testServer.requestLogs.length).toBe(countBeforeMixed);
+    expect(String((mixedRes.body.result as { message?: string }).message ?? '')).toContain('shared_host_daemon_authority_required');
+    expect(testServer.requestLogs.length).toBeGreaterThan(countBeforeMixed);
     expect(testServer.projections.size).toBe(0);
 
     // 2. Idle-cleared window -> absent authority -> shared host rejects 403 shared_host_daemon_authority_required

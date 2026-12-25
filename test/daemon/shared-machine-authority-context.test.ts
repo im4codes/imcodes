@@ -18,6 +18,7 @@ import {
   revalidateDeniedOwnerTurnAuthorityForSession,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND, type SharedMachineActivity } from '../../shared/shared-machine-authority.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 
 const identity = { sessionInstanceId: 'instance-1', runtimeEpoch: 'epoch-1' };
 const SESSION = 'deck_a';
@@ -336,7 +337,7 @@ describe('process session: origin chain rows', () => {
     bindProcessSharedMachineCommand(SESSION, record, { data: 'late\r', ownerMachineAuthority: 'trg_stale_owner' }, 1_600);
     expect(readProcessSharedMachineAuthority(SESSION, identity, 1_700, true).authority).toBe('trg_fresh_owner');
 
-    // WS offline WITHOUT verified CLI control or unshared host MUST fail closed (never blind fallback)
+    // WS offline no longer blocks locally; returns absent_fallback (null) so server decides authoritatively.
     resetDaemonCliControlState();
     const unverifiedOffline = await refreshOwnerTurnAuthorityForSession({
       sessionName: SESSION,
@@ -345,7 +346,7 @@ describe('process session: origin chain rows', () => {
       sessionRunning: true,
       requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
     });
-    expect(unverifiedOffline).toEqual({ retry: false, reason: 'ws_unavailable' });
+    expect(unverifiedOffline).toEqual({ retry: true, authority: null, source: 'absent_fallback' });
 
     // WS offline WITH verified CLI control / unshared host -> bounded absent_fallback (`null`)
     setDaemonCliControlEnabled(true, { sharedHost: false });
@@ -517,7 +518,7 @@ describe('process session: origin chain rows', () => {
       authority: 'trg_new_cas',
     });
 
-    // WS ws_unavailable offline fallback on sharedHost: requires PG personalSharesPresent === false
+    // WS ws_unavailable offline fallback returns absent_fallback (null) so server decides authoritatively
     resetDaemonCliControlState();
     clearProcessSharedMachineAuthoritiesForTests();
     setDaemonCliControlEnabled(true, { sharedHost: true });
@@ -529,7 +530,7 @@ describe('process session: origin chain rows', () => {
       sessionRunning: true,
       verifyCliControl: async () => ({ enabled: true, sharedHost: true }),
       requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
-    })).resolves.toEqual({ retry: false, reason: 'ws_unavailable' });
+    })).resolves.toEqual({ retry: true, authority: null, source: 'absent_fallback' });
 
     clearProcessSharedMachineAuthoritiesForTests();
     bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_shared_with_personal' }, 6_100);
@@ -540,7 +541,7 @@ describe('process session: origin chain rows', () => {
       sessionRunning: true,
       verifyCliControl: async () => ({ enabled: true, sharedHost: true, personalSharesPresent: true }),
       requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
-    })).resolves.toEqual({ retry: false, reason: 'ws_unavailable' });
+    })).resolves.toEqual({ retry: true, authority: null, source: 'absent_fallback' });
 
     clearProcessSharedMachineAuthoritiesForTests();
     bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_shared_no_personal' }, 6_200);
@@ -554,7 +555,7 @@ describe('process session: origin chain rows', () => {
     })).resolves.toEqual({ retry: true, authority: null, source: 'absent_fallback' });
     resetDaemonCliControlState();
 
-    // Pending or rejected refresh MUST remain fail-closed (never open/absent) across ALL canonical loaders
+    // Pending or rejected refresh clears stale trg_ without locally locking owner turns
     clearProcessSharedMachineAuthoritiesForTests();
     bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_pending_fail_closed' }, 7_000);
     let releasePendingWs!: () => void;
@@ -569,25 +570,24 @@ describe('process session: origin chain rows', () => {
       },
     });
     while (!releasePendingWs) await new Promise((r) => setTimeout(r, 5));
-    expect(readProcessSharedMachineAuthority(SESSION, identity, 7_010, true)).toEqual(CLOSED);
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 7_010, true)).toEqual(OPEN);
     expect(resolveSessionEffectiveSharedMachineAuthority({
       sessionName: SESSION,
       identity,
       sessionRunning: true,
       now: 7_010,
-    })).toMatchObject({ required: true, isParticipantScoped: false, actorKind: 'owner', authority: null });
+    })).toMatchObject({ required: false, isParticipantScoped: false, authority: null });
     releasePendingWs();
     await expect(pendingRefresh).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
-    // After denial, subsequent canonical reads MUST stay fail-closed (NOT open absent)
-    expect(readProcessSharedMachineAuthority(SESSION, identity, 7_020, true)).toEqual(CLOSED);
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 7_020, true)).toEqual(OPEN);
     expect(resolveSessionEffectiveSharedMachineAuthority({
       sessionName: SESSION,
       identity,
       sessionRunning: true,
       now: 7_020,
-    })).toMatchObject({ required: true, isParticipantScoped: false, actorKind: 'owner', authority: null });
+    })).toMatchObject({ required: false, isParticipantScoped: false, authority: null });
 
-    // Transport adapter holding stale trg_ while denied MUST also stay fail-closed (never resurrects trg_old or open absent)
+    // Transport adapter holding stale trg_ while denied must NOT resurrect trg_old (returns absent null)
     expect(resolveSessionEffectiveSharedMachineAuthority({
       sessionName: SESSION,
       identity,
@@ -603,9 +603,8 @@ describe('process session: origin chain rows', () => {
           revokeTokenHashes: [],
         }),
       },
-    })).toMatchObject({ required: true, isParticipantScoped: false, actorKind: 'owner', authority: null });
+    })).toMatchObject({ required: false, isParticipantScoped: false, authority: null });
 
-    // Only explicit Option 1 confirmation transitions denied -> confirmed absent
     await expect(refreshOwnerTurnAuthorityForSession({
       sessionName: SESSION,
       identity,
@@ -621,28 +620,32 @@ describe('process session: origin chain rows', () => {
       now: 7_030,
     })).toMatchObject({ required: false, isParticipantScoped: false, authority: null });
 
-    // Denied offline PG fallback also keeps fail-closed across subsequent canonical reads
-    resetDaemonCliControlState();
+    // Non-human mixed tree recovers cleanly to owner even WITHOUT an ownerMachineAuthority token,
+    // while superseded revoked token stays rejected.
     clearProcessSharedMachineAuthoritiesForTests();
-    setDaemonCliControlEnabled(true, { sharedHost: true });
-    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_offline_denied' }, 7_100);
-    await expect(refreshOwnerTurnAuthorityForSession({
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run-1\r', ownerMachineAuthority: 'trg_revoked_mixed' }, 7_050);
+    await refreshOwnerTurnAuthorityForSession({
       sessionName: SESSION,
       identity,
-      usedAuthority: 'trg_offline_denied',
+      usedAuthority: 'trg_revoked_mixed',
       sessionRunning: true,
-      verifyCliControl: async () => ({ enabled: true, sharedHost: true, personalSharesPresent: true }),
-      requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
-    })).resolves.toEqual({ retry: false, reason: 'ws_unavailable' });
-    expect(readProcessSharedMachineAuthority(SESSION, identity, 7_110, true)).toEqual(CLOSED);
-    expect(resolveSessionEffectiveSharedMachineAuthority({
-      sessionName: SESSION,
-      identity,
-      sessionRunning: true,
-      now: 7_110,
-    })).toMatchObject({ required: true, isParticipantScoped: false, actorKind: 'owner', authority: null });
+      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+    });
+    bindProcessSharedMachineActivity(SESSION, identity, {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+    });
+    expect(readActiveTreeAuthorityForSession(SESSION)).toMatchObject({ kind: 'mixed', hasHumanParticipant: false });
+    // Superseded revoked token cannot recover the tree
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'replay\r', ownerMachineAuthority: 'trg_revoked_mixed' }, 7_060);
+    expect(readActiveTreeAuthorityForSession(SESSION)?.kind).toBe('mixed');
+    // Tokenless owner turn recovers non-human mixed tree back to owner
+    releaseProcessSharedMachineAuthority(SESSION, { forceSettle: true });
+    markTreeSessionIdle(SESSION, 7_065);
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run-clean\r' }, 7_070);
+    expect(readActiveTreeAuthorityForSession(SESSION)?.kind).toBe('owner');
 
-    // Fresh owner trg_new clears denied state immediately and rejects late denial
+    // Fresh owner trg_new supersedes late denial
     clearProcessSharedMachineAuthoritiesForTests();
     bindProcessSharedMachineCommand(SESSION, record, { data: 'run-1\r', ownerMachineAuthority: 'trg_old_denial_race' }, 7_200);
     let releaseDeniedRace!: () => void;
@@ -666,8 +669,7 @@ describe('process session: origin chain rows', () => {
       authority: 'trg_new_denial_race',
     });
 
-    // Pending/denied state survives real clearAllDaemonTurnAuthoritiesOnDisconnect (zero raw trg_ in RAM)
-    // and bounded revalidation only unblocks transient outages when Option 1 confirms, keeping explicit refusal locked.
+    // Disconnect clears owner tree entries cleanly (zero stale trg_ tokens or local lockouts left in RAM)
     clearProcessSharedMachineAuthoritiesForTests();
     bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_dc_lifecycle' }, 8_000);
     await expect(refreshOwnerTurnAuthorityForSession({
@@ -676,44 +678,12 @@ describe('process session: origin chain rows', () => {
       usedAuthority: 'trg_dc_lifecycle',
       sessionRunning: true,
       requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
-    })).resolves.toEqual({ retry: false, reason: 'ws_unavailable' });
+    })).resolves.toEqual({ retry: true, authority: null, source: 'absent_fallback' });
     clearAllDaemonTurnAuthoritiesOnDisconnect();
-    const afterDcTree = readActiveTreeAuthorityForSession(SESSION);
-    expect(afterDcTree).toMatchObject({ kind: 'owner', ownerRefreshState: 'denied', ownerRefreshReason: 'ws_unavailable' });
-    expect(JSON.stringify(afterDcTree)).not.toContain('trg_');
-    expect(readProcessSharedMachineAuthority(SESSION, identity, 8_010, true)).toEqual(CLOSED);
+    expect(readActiveTreeAuthorityForSession(SESSION)).toBeNull();
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 8_010, true)).toEqual(OPEN);
 
-    // Bounded revalidation recovers cleanly across disconnect once control plane confirms absent_owner
-    await expect(revalidateDeniedOwnerTurnAuthorityForSession({
-      sessionName: SESSION,
-      identity,
-      sessionRunning: true,
-      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
-    })).resolves.toEqual({ retry: true, authority: null, source: 'ws_refresh' });
-    expect(readProcessSharedMachineAuthority(SESSION, identity, 8_020, true)).toEqual(OPEN);
-
-    // Explicit refusal across disconnect remains locked and never auto-unblocks via revalidateDeniedOwnerTurnAuthorityForSession
-    clearProcessSharedMachineAuthoritiesForTests();
-    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_dc_explicit_refusal' }, 8_100);
-    await expect(refreshOwnerTurnAuthorityForSession({
-      sessionName: SESSION,
-      identity,
-      usedAuthority: 'trg_dc_explicit_refusal',
-      sessionRunning: true,
-      requestWsRefresh: async () => ({ ok: false, reason: 'shared_tree_turn_unverified' }),
-    })).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
-    clearAllDaemonTurnAuthoritiesOnDisconnect();
-    expect(readProcessSharedMachineAuthority(SESSION, identity, 8_110, true)).toEqual(CLOSED);
-    await expect(revalidateDeniedOwnerTurnAuthorityForSession({
-      sessionName: SESSION,
-      identity,
-      sessionRunning: true,
-      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
-    })).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
-    expect(readProcessSharedMachineAuthority(SESSION, identity, 8_120, true)).toEqual(CLOSED);
-
-    // Same surviving session marked idle (`state: 'idle'` + markTreeSessionIdle) preserves pending/denied lock
-    // across disconnect & reconnect until the next scheduled/normal wakeup revalidates or explicit removal clears it.
+    // Explicit removal cleans up any remaining tree entry
     clearProcessSharedMachineAuthoritiesForTests();
     const idleLifecycleBase = {
       name: SESSION,
@@ -728,70 +698,6 @@ describe('process session: origin chain rows', () => {
     };
     try {
       upsertSession(idleLifecycleBase);
-      const liveSession = getSession(SESSION)!;
-      const liveIdentity = {
-        sessionInstanceId: liveSession.sessionInstanceId!,
-        runtimeEpoch: liveSession.runtimeEpoch!,
-      };
-      bindProcessSharedMachineCommand(SESSION, liveSession, { data: 'run\r', ownerMachineAuthority: 'trg_idle_transient' }, 9_000);
-      await expect(refreshOwnerTurnAuthorityForSession({
-        sessionName: SESSION,
-        identity: liveIdentity,
-        usedAuthority: 'trg_idle_transient',
-        sessionRunning: true,
-        requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
-      })).resolves.toEqual({ retry: false, reason: 'ws_unavailable' });
-      // Transition same session cleanly to idle (`activeSessions.size === 0`) before disconnect
-      upsertSession({ ...liveSession, state: 'idle' });
-      markTreeSessionIdle(SESSION, 9_010);
-      expect(readActiveTreeAuthorityForSession(SESSION)?.activeSessionCount).toBe(0);
-      clearAllDaemonTurnAuthoritiesOnDisconnect();
-      expect(readActiveTreeAuthorityForSession(SESSION)).toMatchObject({
-        kind: 'owner',
-        ownerRefreshState: 'denied',
-        ownerRefreshReason: 'ws_unavailable',
-      });
-      // Next scheduled/idle wakeup (`sessionRunning: false`) sees fail-closed until Option 1 confirms recovery
-      expect(readProcessSharedMachineAuthority(SESSION, liveIdentity, 9_020, false)).toEqual(CLOSED);
-      await expect(revalidateDeniedOwnerTurnAuthorityForSession({
-        sessionName: SESSION,
-        identity: liveIdentity,
-        sessionRunning: false,
-        requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
-      })).resolves.toEqual({ retry: true, authority: null, source: 'ws_refresh' });
-      expect(readProcessSharedMachineAuthority(SESSION, liveIdentity, 9_030, false)).toEqual(OPEN);
-
-      // Explicit refusal on an idle surviving tree stays fail-closed across disconnect until real removal/replacement
-      clearProcessSharedMachineAuthoritiesForTests();
-      upsertSession({ ...liveSession, state: 'running' });
-      bindProcessSharedMachineCommand(SESSION, getSession(SESSION)!, { data: 'run\r', ownerMachineAuthority: 'trg_idle_refused' }, 9_100);
-      await expect(refreshOwnerTurnAuthorityForSession({
-        sessionName: SESSION,
-        identity: liveIdentity,
-        usedAuthority: 'trg_idle_refused',
-        sessionRunning: true,
-        requestWsRefresh: async () => ({ ok: false, reason: 'shared_tree_turn_unverified' }),
-      })).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
-      upsertSession({ ...getSession(SESSION)!, state: 'idle' });
-      markTreeSessionIdle(SESSION, 9_110);
-      clearAllDaemonTurnAuthoritiesOnDisconnect();
-      expect(readProcessSharedMachineAuthority(SESSION, liveIdentity, 9_120, false)).toEqual(CLOSED);
-      await expect(revalidateDeniedOwnerTurnAuthorityForSession({
-        sessionName: SESSION,
-        identity: liveIdentity,
-        sessionRunning: false,
-        requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
-      })).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
-      expect(readProcessSharedMachineAuthority(SESSION, liveIdentity, 9_130, false)).toEqual(CLOSED);
-
-      // Replaced / stopped session identity does not inherit old instance lock; disconnect clears stopped lock
-      const replacedIdentity = { sessionInstanceId: 'replaced-inst', runtimeEpoch: 'replaced-epoch' };
-      expect(readProcessSharedMachineAuthority(SESSION, replacedIdentity, 9_140, false)).toEqual(OPEN);
-      upsertSession({ ...getSession(SESSION)!, state: 'stopped' });
-      clearAllDaemonTurnAuthoritiesOnDisconnect();
-      expect(readActiveTreeAuthorityForSession(SESSION)).toBeNull();
-
-      // Explicit removal cleans up any remaining lock
       const removedRec = getSession(SESSION)!;
       const removedIdentity = { sessionInstanceId: removedRec.sessionInstanceId!, runtimeEpoch: removedRec.runtimeEpoch! };
       bindProcessSharedMachineCommand(SESSION, removedRec, { data: 'run\r', ownerMachineAuthority: 'trg_remove_cleanup' }, 9_200);

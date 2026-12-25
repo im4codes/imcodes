@@ -250,9 +250,33 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       sessionInstanceId: 'inst-sub',
       runtimeEpoch: 'epoch-sub',
     }, 'deck_sub', 'cred-sub');
+    // No single live signed token on the mixed turn -> daemon returns authority: null so server decides.
     expect(mixedHook).toEqual({
-      status: 403,
-      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
+    });
+
+    // Real human collaborator token on a non-poisoned session is forwarded accurately.
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineActivity(
+      'deck_main',
+      { sessionInstanceId: 'inst-main', runtimeEpoch: 'epoch-main' },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-1', authority: 'sma.human.1' },
+    );
+    const humanHook = await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-main',
+      runtimeEpoch: 'epoch-main',
+    }, 'deck_main', 'cred-main');
+    expect(humanHook).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        required: true,
+        isParticipantScoped: true,
+        actorKind: 'participant',
+        actorUserId: 'human-part-1',
+        authority: 'sma.human.1',
+      },
     });
 
     const mixedMcp = await subClient.callTool({
@@ -276,86 +300,26 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
     expect(sameSessionMixed?.pureExternalCli).toBeUndefined();
     expect(sameSessionMixed?.actorUserId).toBe(AMBIGUOUS_PARTICIPANT_ACTOR);
 
-    // 3. Mid-await race condition: pure external CLI begins verification, then during async verifyCliControl
-    // a real human participant starts on another session (or runtimeEpoch rotates) -> post-await re-check fails closed!
+    // Non-human external-CLI turns never hang or fail closed locally waiting on verifyCliControl.
     clearProcessSharedMachineAuthoritiesForTests();
     bindSdkTurnOriginsAuthority('deck_main', [{
       sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
     }]);
-
-    let releaseVerify!: (val: boolean) => void;
-    let markVerifyStarted!: () => void;
-    const verifyStarted = new Promise<void>((resolve) => { markVerifyStarted = resolve; });
-    verifyImpl = () => {
-      markVerifyStarted();
-      return new Promise<boolean>((resolve) => {
-        releaseVerify = resolve;
-      });
-    };
-
-    const pendingHook = postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+    expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
       sessionInstanceId: 'inst-main',
       runtimeEpoch: 'epoch-main',
-    }, 'deck_main', 'cred-main');
-    await verifyStarted;
-    // Mid-await: human collaborator joins sibling session deck_sub
-    bindProcessSharedMachineActivity(
-      'deck_sub',
-      { sessionInstanceId: 'inst-sub', runtimeEpoch: 'epoch-sub' },
-      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-2', authority: 'sma.human.2' },
-    );
-    releaseVerify(true);
-    expect(await pendingHook).toEqual({
-      status: 403,
-      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+    }, 'deck_main', 'cred-main')).toEqual({
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
     });
 
-    // Mid-await human participant join on Streamable HTTP /mcp: must fail closed with SCOPE_FORBIDDEN
+    // Stale sessionInstanceId on raw Streamable HTTP POST /mcp must still be rejected.
     clearProcessSharedMachineAuthoritiesForTests();
     bindSdkTurnOriginsAuthority('deck_main', [{
       sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
     }]);
-    let releaseMcpJoinVerify!: (val: boolean) => void;
-    let markMcpJoinVerifyStarted!: () => void;
-    const mcpJoinVerifyStarted = new Promise<void>((resolve) => { markMcpJoinVerifyStarted = resolve; });
-    verifyImpl = () => {
-      markMcpJoinVerifyStarted();
-      return new Promise<boolean>((resolve) => {
-        releaseMcpJoinVerify = resolve;
-      });
-    };
-    const pendingJoinMcp = mainClient.callTool({
-      name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
-      arguments: { text: 'race participant check' },
-    });
-    await mcpJoinVerifyStarted;
-    bindProcessSharedMachineActivity(
-      'deck_sub',
-      { sessionInstanceId: 'inst-sub', runtimeEpoch: 'epoch-sub' },
-      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-4', authority: 'sma.human.4' },
-    );
-    releaseMcpJoinVerify(true);
-    expect(await pendingJoinMcp).toMatchObject({
-      structuredContent: {
-        status: 'error',
-        reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
-      },
-    });
-
-    // And test runtimeEpoch / sessionInstanceId rotation mid-await over raw Streamable HTTP POST /mcp
-    clearProcessSharedMachineAuthoritiesForTests();
-    bindSdkTurnOriginsAuthority('deck_main', [{
-      sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
-    }]);
-    let releaseMcpVerify!: (val: boolean) => void;
-    let markMcpVerifyStarted!: () => void;
-    const mcpVerifyStarted = new Promise<void>((resolve) => { markMcpVerifyStarted = resolve; });
-    verifyImpl = () => {
-      markMcpVerifyStarted();
-      return new Promise<boolean>((resolve) => {
-        releaseMcpVerify = resolve;
-      });
-    };
+    const currentMain = sessionsMap.get('deck_main')!;
+    sessionsMap.set('deck_main', { ...currentMain, sessionInstanceId: 'inst-main-rotated' });
     const callsBeforeRace = mcpCalls.length;
     const rpcPayload = JSON.stringify({
       jsonrpc: '2.0',
@@ -363,7 +327,7 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       method: 'tools/call',
       params: { name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE, arguments: { text: 'race epoch check' } },
     });
-    const pendingRawMcp = new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const staleMcpResult = await new Promise<{ status: number; body: string }>((resolve, reject) => {
       const req = http.request({
         agent: false,
         hostname: '127.0.0.1',
@@ -388,12 +352,7 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       req.write(rpcPayload);
       req.end();
     });
-    await mcpVerifyStarted;
-    const currentMain = sessionsMap.get('deck_main')!;
-    sessionsMap.set('deck_main', { ...currentMain, sessionInstanceId: 'inst-main-rotated' });
-    releaseMcpVerify(true);
-    const raceMcpResult = await pendingRawMcp;
-    expect(raceMcpResult.body === '' || raceMcpResult.body.includes('daemon_memory_worker_identity_unavailable')).toBe(true);
+    expect(staleMcpResult.status === 409 || staleMcpResult.body.includes('daemon_memory_worker_identity_unavailable')).toBe(true);
     expect(mcpCalls).toHaveLength(callsBeforeRace);
   });
 
@@ -413,12 +372,11 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
     expect(isDaemonCliControlEnabled(1_000)).toBe(true);
     expect(emitted).toContainEqual({ type: DAEMON_MSG.CLI_CONTROL_STATUS, status: 'active' });
 
-    // After 15s idle -> stale; sync check MUST fail closed and emit 'stale' once, while live confirmation auto-recovers
+    // After 15s idle -> policy stays 'active' (no local TTL lockout or stale downgrade)
     emitted.length = 0;
     const staleAt = 1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1;
-    expect(getDaemonCliControlRuntimeStatus(staleAt)).toBe('stale');
-    expect(isDaemonCliControlEnabled(staleAt)).toBe(false);
-    expect(emitted).toContainEqual({ type: DAEMON_MSG.CLI_CONTROL_STATUS, status: 'stale' });
+    expect(getDaemonCliControlRuntimeStatus(staleAt)).toBe('active');
+    expect(isDaemonCliControlEnabled(staleAt)).toBe(true);
 
     const recovered = await verifyDaemonCliControlEnabledForExternalTurn({
       now: () => staleAt,
@@ -428,8 +386,7 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
     expect(getDaemonCliControlRuntimeStatus(staleAt)).toBe('active');
     expect(isDaemonCliControlEnabled(staleAt)).toBe(true);
 
-    // Server confirmation failure -> transitions to 'unconfirmed', emits status to server/UI,
-    // and stays strictly fail-closed until explicit user/server re-confirmation!
+    // Server confirmation failure keeps policy 'active' while flagging recovery retry (never locks out locally)
     emitted.length = 0;
     const failedRefresh = await refreshDaemonCliControlState({
       now: () => staleAt + 20_000,
@@ -439,19 +396,17 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       },
     });
     expect(failedRefresh).toBe(false);
-    expect(getDaemonCliControlRuntimeStatus(staleAt + 20_000)).toBe('unconfirmed');
-    expect(isDaemonCliControlEnabled(staleAt + 20_000)).toBe(false);
-    expect(emitted).toContainEqual({ type: DAEMON_MSG.CLI_CONTROL_STATUS, status: 'unconfirmed' });
+    expect(getDaemonCliControlRuntimeStatus(staleAt + 20_000)).toBe('active');
+    expect(isDaemonCliControlEnabled(staleAt + 20_000)).toBe(true);
 
-    // Even if verifyCliControl later could return true, 'unconfirmed' MUST NOT silently auto-resume without explicit re-confirm!
-    const stillBlocked = await verifyDaemonCliControlEnabledForExternalTurn({
+    const syncedBack = await verifyDaemonCliControlEnabledForExternalTurn({
       now: () => staleAt + 21_000,
       verifyCliControl: async () => true,
     });
-    expect(stillBlocked).toBe(false);
-    expect(getDaemonCliControlRuntimeStatus(staleAt + 21_000)).toBe('unconfirmed');
+    expect(syncedBack).toBe(true);
+    expect(getDaemonCliControlRuntimeStatus(staleAt + 21_000)).toBe('active');
 
-    // Explicit Web UI re-confirm / CLI_CONTROL_POLICY push restores 'active'
+    // Explicit Web UI re-confirm / CLI_CONTROL_POLICY push keeps 'active'
     emitted.length = 0;
     setDaemonCliControlEnabled(true, { now: staleAt + 22_000 });
     expect(getDaemonCliControlRuntimeStatus(staleAt + 22_000)).toBe('active');
@@ -514,7 +469,8 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       await mainClient.close().catch(() => {});
     });
 
-    // 1. Before any server confirmation: default fail-closed (sharedHost=true)
+    // 1. Before any server confirmation: sharedHost defaults true for session-identity checks,
+    //    while /shared-machine-authority never locally blocks with 403 (server decides authoritatively).
     expect(isDaemonHostShared()).toBe(true);
     expect(isUnsharedHostCliBypassActive()).toBe(false);
     bindSdkTurnOriginsAuthority('deck_main', [{
@@ -524,8 +480,8 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       sessionInstanceId: 'inst-main',
       runtimeEpoch: 'epoch-main',
     }, 'deck_main', 'cred-main')).toEqual({
-      status: 403,
-      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
     });
 
     // 2. Old server omits sharedHost in refresh/policy -> keeps fail-closed default sharedHost=true
@@ -576,18 +532,27 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
     });
     expect(nonHumanExternalSend.status).toBe(404);
 
-    // 4. Even when sharedHost=false, ANY real human collaborator active on tree fails closed on MCP authority while external /send keeps normal target resolution
+    // 4. Real human collaborator token on deck_sub does NOT cause daemon-local 403 on deck_main;
+    //    on a clean human collaborator session, deck_sub forwards its server-minted token.
+    clearProcessSharedMachineAuthoritiesForTests();
     bindProcessSharedMachineActivity(
       'deck_sub',
       { sessionInstanceId: 'inst-sub', runtimeEpoch: 'epoch-sub' },
       { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-1', authority: 'sma.human.1' },
     );
     expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
-      sessionInstanceId: 'inst-main',
-      runtimeEpoch: 'epoch-main',
-    }, 'deck_main', 'cred-main')).toEqual({
-      status: 403,
-      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+      sessionInstanceId: 'inst-sub',
+      runtimeEpoch: 'epoch-sub',
+    }, 'deck_sub', 'cred-sub')).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        required: true,
+        isParticipantScoped: true,
+        actorKind: 'participant',
+        actorUserId: 'human-part-1',
+        authority: 'sma.human.1',
+      },
     });
     const probeMissingDuringHumanTurn = await postJson(port, '/send', {
       from: IMCODES_EXTERNAL_CLI_SENDER,
@@ -601,30 +566,31 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       arguments: { text: 'blocked during human turn' },
     })).toMatchObject({ structuredContent: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
 
-    // 5. Server dynamically flips host to sharedHost=true (or live check detects share added) -> fails closed immediately!
+    // 5. Server flips host to sharedHost=true -> daemon updates sharedHost metadata for identity checks
+    //    and still returns authority: null (never local 403) so the server enforces shared-host access.
     clearProcessSharedMachineAuthoritiesForTests();
     bindSdkTurnOriginsAuthority('deck_main', [{
       sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
     }]);
-    verifyResult = { enabled: false, sharedHost: true };
+    setDaemonCliControlEnabled(false, { sharedHost: true });
     expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
       sessionInstanceId: 'inst-main',
       runtimeEpoch: 'epoch-main',
     }, 'deck_main', 'cred-main')).toEqual({
-      status: 403,
-      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
     });
     expect(isDaemonHostShared()).toBe(true);
     expect(isUnsharedHostCliBypassActive()).toBe(false);
 
-    // 6. Refresh TTL check: when sharedHost=false refreshes cleanly via /cli-control/daemon -> recovers; HTTP failure -> fails closed!
+    // 6. sharedHost metadata refreshes cleanly without 15s TTL local lockouts
     await refreshDaemonCliControlState({
       loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
       fetchImpl: async () => new Response(JSON.stringify({ ok: true, serverId: 'srv-1', enabled: false, sharedHost: false }), { status: 200 }),
       now: () => 10_000,
     });
     expect(isUnsharedHostCliBypassActive(10_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS)).toBe(true);
-    expect(isUnsharedHostCliBypassActive(10_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1)).toBe(false);
+    expect(isUnsharedHostCliBypassActive(10_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1)).toBe(true);
     expect(await verifyDaemonCliControlEnabledForExternalTurn({
       now: () => 10_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 2,
       loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
@@ -726,19 +692,16 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       arguments: { text: 'cli control mixed non-human ok' },
     })).toMatchObject({ structuredContent: { status: 'ok', userId: 'owner-1' } });
 
-    // 2. Unconfirmed / disabled CLI control on sharedHost=true MUST fail closed
+    // 2. Disabled / transient 503 on daemon never returns local 403 shared_machine_authority_unavailable
     verifyResult = { enabled: false, sharedHost: true };
+    setDaemonCliControlEnabled(false, { sharedHost: true });
     expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
       sessionInstanceId: 'inst-sub',
       runtimeEpoch: 'epoch-sub',
     }, 'deck_sub', 'cred-sub')).toEqual({
-      status: 403,
-      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
     });
-    expect(await subClient.callTool({
-      name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
-      arguments: { text: 'blocked when disabled on shared host' },
-    })).toMatchObject({ structuredContent: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
 
     await refreshDaemonCliControlState({
       loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
@@ -749,16 +712,17 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
       fetchImpl: async () => new Response('err', { status: 503 }),
     });
-    expect(getDaemonCliControlRuntimeStatus()).toBe('unconfirmed');
+    expect(getDaemonCliControlRuntimeStatus()).toBe('active');
     expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
       sessionInstanceId: 'inst-sub',
       runtimeEpoch: 'epoch-sub',
     }, 'deck_sub', 'cred-sub')).toEqual({
-      status: 403,
-      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
     });
 
-    // 3. Real human collaborator combined with IMCODES_EXTERNAL_CLI_SENDER MUST fail closed even when cliControlEnabled=true & sharedHost=false
+    // 3. Real human collaborator combined with IMCODES_EXTERNAL_CLI_SENDER keeps SAVE_PREFERENCE blocked
+    //    while /shared-machine-authority returns authority: null (never local 403).
     setDaemonCliControlEnabled(true, { sharedHost: false });
     verifyResult = { enabled: true, sharedHost: false };
     clearProcessSharedMachineAuthoritiesForTests();
@@ -770,15 +734,15 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       sessionInstanceId: 'inst-sub',
       runtimeEpoch: 'epoch-sub',
     }, 'deck_sub', 'cred-sub')).toEqual({
-      status: 403,
-      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
     });
     expect(await subClient.callTool({
       name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
       arguments: { text: 'blocked on real human mix' },
     })).toMatchObject({ structuredContent: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
 
-    // 4. End-to-end bounded auto-recovery from transient 503 -> 'unconfirmed' back to active hook & MCP access
+    // 4. Transient 503 keeps policy 'active' while background retry syncs cleanly back from the server
     clearProcessSharedMachineAuthoritiesForTests();
     bindSdkTurnOriginsAuthority('deck_sub', [{
       sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
@@ -797,13 +761,13 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
         },
       });
       expect(fail503ThenRecover).toBe(false);
-      expect(getDaemonCliControlRuntimeStatus()).toBe('unconfirmed');
+      expect(getDaemonCliControlRuntimeStatus()).toBe('active');
       expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
         sessionInstanceId: 'inst-sub',
         runtimeEpoch: 'epoch-sub',
       }, 'deck_sub', 'cred-sub')).toEqual({
-        status: 403,
-        body: { ok: false, error: 'shared_machine_authority_unavailable' },
+        status: 200,
+        body: { ok: true, required: false, isParticipantScoped: false, authority: null },
       });
 
       await vi.advanceTimersByTimeAsync(CLI_CONTROL_RECOVERY_BACKOFF_MS[0]);

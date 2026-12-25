@@ -243,22 +243,18 @@ export function buildServerMemberSharedActorOption(
   if (!caller.sessionName || !isValidImcodesSessionName(caller.sessionName)) return {};
   const senderTurn = readSenderParticipantTurn(caller.sessionName);
   if (senderTurn) {
-    // Non-human external-CLI turns (including local mixed owner + __imcodes_external_cli__
-    // trees with hasHumanParticipant === false) must preserve IMCODES_EXTERNAL_CLI_SENDER
-    // rather than stamping `'participant'`, which would otherwise escalate the receiver's
-    // tree to `hasHumanParticipant: true`.
-    const actorUserId = (
-      senderTurn.pureExternalCli === true
-      || senderTurn.hasHumanParticipant === false
-      || senderTurn.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
-    )
-      ? IMCODES_EXTERNAL_CLI_SENDER
-      : senderTurn.actorUserId;
-    const stamped = buildServerMemberActorEnvelope(caller, callerRecord, target, actionId, now, actorUserId, 'participant');
-    return {
-      sharedActor: stamped,
-      ...(senderTurn.authority ? { sharedMachineAuthority: senderTurn.authority } : {}),
-    };
+    const isRealHumanParticipantTurn = senderTurn.pureExternalCli !== true
+      && senderTurn.hasHumanParticipant !== false
+      && senderTurn.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER;
+    // Only propagate real human shared collaborator turns (never poison receiving
+    // session trees with local non-human external-CLI participant envelopes).
+    if (isRealHumanParticipantTurn) {
+      const stamped = buildServerMemberActorEnvelope(caller, callerRecord, target, actionId, now, senderTurn.actorUserId, 'participant');
+      return {
+        sharedActor: stamped,
+        ...(senderTurn.authority ? { sharedMachineAuthority: senderTurn.authority } : {}),
+      };
+    }
   }
   const ownerAuthority = readSenderOwnerMachineAuthority(caller.sessionName);
   const attachActor = shouldAttachServerMemberActor(caller.sessionName, callerRecord, target);
@@ -270,28 +266,17 @@ export function buildServerMemberSharedActorOption(
 }
 
 /**
- * External CLI (`imcodes send` without a managed session identity) must stay usable for
- * local collaboration and restricted cron creation while running the receiving turn under
- * least-privilege participant restriction with zero machine/owner authority.
+ * Local external CLI (`imcodes send` without a managed session identity) is no longer
+ * stamped as a synthetic `participant` turn that poisons receiving session trees.
+ * The server (`server/src/share/`) is the sole authoritative security boundary.
  */
 export function buildExternalCliSharedActorOption(
-  from: string,
-  target: SessionRecord,
-  actionId: string,
-  now: number,
+  _from: string,
+  _target: SessionRecord,
+  _actionId: string,
+  _now: number,
 ): SessionDispatchActorOption {
-  const actorDisplay = from.trim() || IMCODES_EXTERNAL_CLI_SENDER;
-  return {
-    sharedActor: buildServerMemberActorEnvelope(
-      { userId: IMCODES_EXTERNAL_CLI_SENDER, sessionName: actorDisplay },
-      undefined,
-      target,
-      actionId,
-      now,
-      IMCODES_EXTERNAL_CLI_SENDER,
-      'participant',
-    ),
-  };
+  return {};
 }
 
 function buildServerMemberActorEnvelope(
