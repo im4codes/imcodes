@@ -1979,7 +1979,7 @@ describe('bounded supervision worktree GC', () => {
     expect(await listTaskPairCommitsNotInAnyBranch(wtAncestor, base)).toEqual([]);
     expect(logCallsFast).toHaveLength(0);
 
-    // 10. Sweep cache shares a single Tier-3 branch scan across multiple worktrees
+    // 10. Sweep cache shares Tier-3 branch scans across multiple worktrees (1 primary scan + 1 fallback scan when wt4 misses primary)
     const cache = createTaskPairBranchPatchCache();
     cache.registerWorktreeBase(wt1, base);
     cache.registerWorktreeBase(wt4, base);
@@ -1996,7 +1996,7 @@ describe('bounded supervision worktree GC', () => {
     ]);
     expect(r1).toEqual([]);
     expect(r4).toEqual([c4]);
-    expect(branchScanCalls).toHaveLength(1);
+    expect(branchScanCalls).toHaveLength(2);
 
     // 11. Same subject + same file set with DIFFERENT content MUST NOT match (retained!)
     const wtSameFile = join(root, 'wtSameFile');
@@ -2429,10 +2429,12 @@ describe('bounded supervision worktree GC', () => {
     expect(await listTaskPairCommitsNotInAnyBranch(wtMiss, base, { cache: hitCache })).toEqual([cMiss]);
     const wtMiss2 = join(root, 'wtMiss2');
     git(['worktree', 'add', '--detach', '-q', wtMiss2, base]);
-    await writeFile(join(wtMiss2, 'big.txt'), makePayload('pair_only', 'target = pair_only'));
+    // Distinct payload ensures a distinct commit SHA even within the same second so it enters Tier-3 (not worktreeResultCache).
+    await writeFile(join(wtMiss2, 'big.txt'), makePayload('pair_only_2', 'target = pair_only_2'));
     git(['add', 'big.txt'], wtMiss2);
     git(['commit', '-q', '-m', 'Update big file'], wtMiss2);
     const cMiss2 = git(['rev-parse', 'HEAD'], wtMiss2);
+    expect(cMiss2).not.toBe(cMiss);
     expect(await listTaskPairCommitsNotInAnyBranch(wtMiss2, base, { cache: hitCache })).toEqual([cMiss2]);
     const hitStats = getTier3RawCacheStatsForTests(hitCache);
     expect(hitStats.hits).toBeGreaterThan(0);
@@ -2547,6 +2549,153 @@ describe('bounded supervision worktree GC', () => {
       expect(afterStats.inFlightBytes).toBe(0);
       expect(afterStats.peakBytes).toBeLessThanOrEqual(budget);
     }
+    setTier3BranchScanLimitsForTests(undefined);
+  });
+
+  it('checks primary integration refs first in Tier-3 so stale branches past maxCommits do not block origin/dev matches', async () => {
+    const root = await makeRoot('supervision-tier3-primary-first-');
+    const repo = join(root, 'repo');
+    await mkdir(repo, { recursive: true });
+    const git = (args: string[], cwd = repo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+
+    const targetFile = 'target.txt';
+    await writeFile(join(repo, targetFile), Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n') + '\n');
+    git(['add', targetFile]);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    // Build two pair worktrees whose edits are cherry-picked onto origin/dev with shifted context (git cherry = `+`).
+    const makePairEdit = async (name: string, lineIdx: number, content: string, subject: string) => {
+      const wt = join(root, name);
+      git(['worktree', 'add', '--detach', '-q', wt, base]);
+      await writeFile(
+        join(wt, targetFile),
+        Array.from({ length: 20 }, (_, i) => (i === lineIdx ? content : `line ${i}`)).join('\n') + '\n',
+      );
+      git(['add', targetFile], wt);
+      git(['commit', '-q', '-m', subject], wt);
+      return { wt, sha: git(['rev-parse', 'HEAD'], wt) };
+    };
+    const p1 = await makePairEdit('wtPrimary1', 10, 'line 10 merged', 'fix: merged line 10');
+    const p2 = await makePairEdit('wtPrimary2', 15, 'line 15 merged', 'fix: merged line 15');
+
+    // Also build a genuinely unmerged pair commit (absent from origin/dev and stale branches).
+    const pUnmerged = await makePairEdit('wtUnmerged', 18, 'line 18 unmerged', 'fix: never merged');
+
+    // Move dev (and origin/dev) by 3 commits (<= maxCommits 5): context shift + two shifted-context cherry-picks.
+    await writeFile(
+      join(repo, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 8 || i === 9 || i === 13 || i === 14 ? `line ${i} moved` : `line ${i}`)).join('\n') + '\n',
+    );
+    git(['add', targetFile]);
+    git(['commit', '-q', '-m', 'shift context']);
+    await writeFile(
+      join(repo, targetFile),
+      Array.from({ length: 20 }, (_, i) => {
+        if (i === 8 || i === 9 || i === 13 || i === 14) return `line ${i} moved`;
+        if (i === 10) return 'line 10 merged';
+        return `line ${i}`;
+      }).join('\n') + '\n',
+    );
+    git(['add', targetFile]);
+    git(['commit', '-q', '-m', 'fix: merged line 10']);
+    await writeFile(
+      join(repo, targetFile),
+      Array.from({ length: 20 }, (_, i) => {
+        if (i === 8 || i === 9 || i === 13 || i === 14) return `line ${i} moved`;
+        if (i === 10) return 'line 10 merged';
+        if (i === 15) return 'line 15 merged';
+        return `line ${i}`;
+      }).join('\n') + '\n',
+    );
+    git(['add', targetFile]);
+    git(['commit', '-q', '-m', 'fix: merged line 15']);
+    const devTip = git(['rev-parse', 'HEAD']);
+    git(['update-ref', 'refs/remotes/origin/dev', devTip]);
+    // Keep only origin/dev as the primary ref (delete local dev head to mirror remote-only origin/dev check).
+    git(['checkout', '-q', '--detach', devTip]);
+    git(['branch', '-D', 'dev']);
+
+    expect(git(['cherry', 'refs/remotes/origin/dev', p1.sha])).toMatch(/^\+\s+/u);
+    expect(git(['cherry', 'refs/remotes/origin/dev', p2.sha])).toMatch(/^\+\s+/u);
+
+    // Create unrelated non-ephemeral stale branch with 7 commits (> maxCommits 5) so combined scan MUST truncate.
+    git(['branch', 'stale/old', base]);
+    const wtStale = join(root, 'wtStale');
+    git(['worktree', 'add', '-q', wtStale, 'stale/old']);
+    for (let i = 0; i < 7; i += 1) {
+      await writeFile(join(wtStale, `stale-${i}.txt`), `stale ${i}\n`);
+      git(['add', `stale-${i}.txt`], wtStale);
+      git(['commit', '-q', '-m', `stale commit ${i}`], wtStale);
+    }
+
+    // Create partial branch holding commit B of a 2-commit pair whose commit A is on origin/dev.
+    const wtPartial = join(root, 'wtPartial');
+    git(['worktree', 'add', '--detach', '-q', wtPartial, base]);
+    await writeFile(
+      join(wtPartial, targetFile),
+      Array.from({ length: 20 }, (_, i) => (i === 10 ? 'line 10 merged' : `line ${i}`)).join('\n') + '\n',
+    );
+    git(['add', targetFile], wtPartial);
+    git(['commit', '-q', '-m', 'fix: merged line 10'], wtPartial);
+    const cPartialA = git(['rev-parse', 'HEAD'], wtPartial);
+    await writeFile(join(wtPartial, 'only-feature.txt'), 'feature only\n');
+    git(['add', 'only-feature.txt'], wtPartial);
+    git(['commit', '-q', '-m', 'feat: partial only'], wtPartial);
+    const cPartialOnly = git(['rev-parse', 'HEAD'], wtPartial);
+    git(['branch', 'feature/partial', base]);
+    const wtFeatPartial = join(root, 'wtFeatPartial');
+    git(['worktree', 'add', '-q', wtFeatPartial, 'feature/partial']);
+    git(['cherry-pick', cPartialOnly], wtFeatPartial);
+
+    setTier3BranchScanLimitsForTests({ maxCommits: 5 });
+    // Sanity check: combined non-ephemeral commit count exceeds maxCommits=5 while origin/dev is <= 5.
+    expect(Number.parseInt(git(['rev-list', '--count', '--no-merges', '--branches', '--remotes', '--not', base]), 10)).toBeGreaterThan(5);
+    expect(Number.parseInt(git(['rev-list', '--count', '--no-merges', 'refs/remotes/origin/dev', '--not', base]), 10)).toBeLessThanOrEqual(5);
+
+    // 1. Multi-worktree sweep reuses the cached primaryRefs index (only 1 `log --stdin` call, no stale-branch scan).
+    const scanCalls: string[][] = [];
+    setTaskPairGitObserverForTests((ev) => {
+      if (ev.phase === 'start' && ev.subcommand === 'log' && ev.args.includes('--stdin')) {
+        scanCalls.push([...ev.args]);
+      }
+    });
+    const sweepCache = createTaskPairBranchPatchCache();
+    sweepCache.registerWorktreeBase(p1.wt, base);
+    sweepCache.registerWorktreeBase(p2.wt, base);
+    resetTaskPairCommitCacheForTests();
+    const [res1, res2] = await Promise.all([
+      listTaskPairCommitsNotInAnyBranch(p1.wt, base, { cache: sweepCache }),
+      listTaskPairCommitsNotInAnyBranch(p2.wt, base, { cache: sweepCache }),
+    ]);
+    expect(res1).toEqual([]);
+    expect(res2).toEqual([]);
+    expect(scanCalls).toHaveLength(1);
+    setTaskPairGitObserverForTests(undefined);
+
+    // 2. Genuinely unmerged commit is still retained (fail-safe preserved when stale branch truncates).
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(pUnmerged.wt, base)).toEqual([pUnmerged.sha]);
+
+    // 3. Single-branch full-coverage invariant: commit A on origin/dev + commit B only on feature/partial -> MUST NOT return [].
+    // (Tier-2 matches commit B on feature/partial leaving [cPartialA]; Stage 1 checks origin/dev which misses commit B.)
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtPartial, base)).toEqual([cPartialA]);
+
+    // 4. When origin/dev itself exceeds maxCommits (> 5) and no other branch covers the commit, MUST fail safe and retain.
+    for (let i = 0; i < 4; i += 1) {
+      await writeFile(join(repo, `dev-extra-${i}.txt`), `extra ${i}\n`);
+      git(['add', `dev-extra-${i}.txt`]);
+      git(['commit', '-q', '-m', `dev extra ${i}`]);
+    }
+    git(['update-ref', 'refs/remotes/origin/dev', git(['rev-parse', 'HEAD'])]);
+    expect(Number.parseInt(git(['rev-list', '--count', '--no-merges', 'refs/remotes/origin/dev', '--not', base]), 10)).toBeGreaterThan(5);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(p1.wt, base)).toEqual([p1.sha]);
+
     setTier3BranchScanLimitsForTests(undefined);
   });
 

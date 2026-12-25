@@ -2007,42 +2007,25 @@ async function getTier3BranchIndex(
   return next;
 }
 
-async function filterTier3IntegratedCommits(
+async function matchTier3AgainstRefs(
   repoPath: string,
-  pairCommits: readonly string[],
-  best: string[],
-  integrationRefs: readonly TaskPairBranchRef[],
+  nonEvidenceAll: readonly string[],
+  startingBest: string[],
+  commitMeta: ReadonlyMap<string, Tier3CommitMeta>,
+  targetRefs: readonly TaskPairBranchRef[],
+  branchIndex: Tier3BranchIndex,
   tier2UniqueByTip: Map<string, Set<string>>,
-  baseSha: string,
   headSha: string,
-  topPrimaryTip: string | undefined,
-  precomputedAnchor: string | undefined,
+  commonDir: string,
+  rawCache: Tier3RawByteCache,
   cache?: TaskPairBranchPatchCacheImpl,
-): Promise<string[]> {
-  if (best.length === 0 || integrationRefs.length === 0) return best;
-  const allToRead = [...new Set([...pairCommits, ...best])];
-  const commitMeta = await readTier3CommitMetadata(repoPath, allToRead);
-  if (!commitMeta) return best;
-
-  const isEvidenceHash = (hash: string) => commitMeta.get(hash.toLowerCase())?.isEvidence === true;
-  const nonEvidenceAll = pairCommits.filter((hash) => !isEvidenceHash(hash));
-  if (nonEvidenceAll.length === 0) return [];
-  let currentBest = best.filter((hash) => !isEvidenceHash(hash));
-  if (currentBest.length === 0) return [];
-
-  const anchor = precomputedAnchor !== undefined
-    ? precomputedAnchor
-    : await resolveEffectivePatchAnchor(repoPath, baseSha, headSha, topPrimaryTip);
-  const branchIndex = await getTier3BranchIndex(repoPath, integrationRefs, anchor, cache);
-  if (!branchIndex) return best;
-
-  const commonDir = await resolveGitCommonDir(repoPath, cache);
-  const rawCache = cache?.tier3RawCache ?? new Tier3RawByteCache();
-  const integrationRefSet = new Set(integrationRefs.map((entry) => entry.ref));
+): Promise<{ best: string[]; failed: boolean }> {
+  let currentBest = startingBest;
+  const targetRefSet = new Set(targetRefs.map((entry) => entry.ref));
   const coveredRefsByCommit = new Map<string, Set<string>>();
   const candidateRefNames = new Set<string>();
   const refsByName = new Map<string, TaskPairBranchRef[]>();
-  for (const entry of integrationRefs) {
+  for (const entry of targetRefs) {
     const list = refsByName.get(entry.ref);
     if (list) list.push(entry);
     else refsByName.set(entry.ref, [entry]);
@@ -2086,11 +2069,11 @@ async function filterTier3IntegratedCommits(
     }
     if (matchedBranchShas.size === 0) continue;
     const containing = await listBranchesContainingAnyCommit(repoPath, [...matchedBranchShas], cache);
-    if (!containing) return best;
+    if (!containing) return { best: startingBest, failed: true };
     const validRefs = new Set<string>();
     for (const ref of containing) {
-      if (!integrationRefSet.has(ref)) continue;
-      // Verify against the immutable snapshot tip SHA captured in `integrationRefs` (not live ref state)
+      if (!targetRefSet.has(ref)) continue;
+      // Verify against the immutable snapshot tip SHA captured in `targetRefs` (not live ref state)
       // so a branch moving mid-scan can never splice Tier-2 and Tier-3 coverage from two different tips.
       const snapshotEntries = refsByName.get(ref) ?? [];
       let containedInSnapshot = false;
@@ -2111,13 +2094,13 @@ async function filterTier3IntegratedCommits(
     if (validRefs.size > 0) coveredRefsByCommit.set(hash, validRefs);
   }
 
-  if (candidateRefNames.size === 0) return currentBest;
+  if (candidateRefNames.size === 0) return { best: currentBest, failed: false };
 
   // Evaluate single-branch coverage per non-ephemeral ref tip (never union matches across unrelated branches).
-  const candidateRefs = dedupeBranchRefsByTip(integrationRefs.filter((entry) => candidateRefNames.has(entry.ref)));
+  const candidateRefs = dedupeBranchRefsByTip(targetRefs.filter((entry) => candidateRefNames.has(entry.ref)));
   for (const entry of [...candidateRefs.primaryRefs, ...candidateRefs.remainingRefs]) {
     const uncoveredByTier3 = nonEvidenceAll.filter((hash) => !coveredRefsByCommit.get(hash)?.has(entry.ref));
-    if (uncoveredByTier3.length === 0) return [];
+    if (uncoveredByTier3.length === 0) return { best: [], failed: false };
     let uniqueSet = tier2UniqueByTip.get(entry.tip);
     if (!uniqueSet) {
       const cherry = await CHERRY_SEMAPHORE.run(() => runGit(repoPath, ['cherry', entry.tip, headSha]));
@@ -2126,11 +2109,95 @@ async function filterTier3IntegratedCommits(
       tier2UniqueByTip.set(entry.tip, uniqueSet);
     }
     const stillMissing = uncoveredByTier3.filter((hash) => uniqueSet!.has(hash));
-    if (stillMissing.length === 0) return [];
+    if (stillMissing.length === 0) return { best: [], failed: false };
     if (stillMissing.length < currentBest.length) currentBest = stillMissing;
   }
 
-  return currentBest;
+  return { best: currentBest, failed: false };
+}
+
+async function filterTier3IntegratedCommits(
+  repoPath: string,
+  pairCommits: readonly string[],
+  best: string[],
+  integrationRefs: readonly TaskPairBranchRef[],
+  tier2UniqueByTip: Map<string, Set<string>>,
+  baseSha: string,
+  headSha: string,
+  topPrimaryTip: string | undefined,
+  precomputedAnchor: string | undefined,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<string[]> {
+  if (best.length === 0 || integrationRefs.length === 0) return best;
+  const allToRead = [...new Set([...pairCommits, ...best])];
+  const commitMeta = await readTier3CommitMetadata(repoPath, allToRead);
+  if (!commitMeta) return best;
+
+  const isEvidenceHash = (hash: string) => commitMeta.get(hash.toLowerCase())?.isEvidence === true;
+  const nonEvidenceAll = pairCommits.filter((hash) => !isEvidenceHash(hash));
+  if (nonEvidenceAll.length === 0) return [];
+  let currentBest = best.filter((hash) => !isEvidenceHash(hash));
+  if (currentBest.length === 0) return [];
+
+  const anchor = precomputedAnchor !== undefined
+    ? precomputedAnchor
+    : await resolveEffectivePatchAnchor(repoPath, baseSha, headSha, topPrimaryTip);
+  const commonDir = await resolveGitCommonDir(repoPath, cache);
+  const rawCache = cache?.tier3RawCache ?? new Tier3RawByteCache();
+
+  // Stage 1: scan primary integration refs first so unrelated stale branches pushing the combined
+  // commit count past TIER3_MAX_RANGE_COMMITS cannot poison matches already present on origin/dev.
+  const primaryRefNameSet = new Set<string>(PRIMARY_TASK_PAIR_INTEGRATION_REFS);
+  const primaryRefs = integrationRefs.filter((entry) => primaryRefNameSet.has(entry.ref));
+  const primaryTipSet = new Set(primaryRefs.map((entry) => entry.tip));
+  const remainingRefs = integrationRefs.filter(
+    (entry) => !primaryRefNameSet.has(entry.ref) && !primaryTipSet.has(entry.tip),
+  );
+
+  let primarySucceeded = false;
+  if (primaryRefs.length > 0) {
+    const primaryIndex = await getTier3BranchIndex(repoPath, primaryRefs, anchor, cache);
+    if (primaryIndex) {
+      const stage1 = await matchTier3AgainstRefs(
+        repoPath,
+        nonEvidenceAll,
+        currentBest,
+        commitMeta,
+        primaryRefs,
+        primaryIndex,
+        tier2UniqueByTip,
+        headSha,
+        commonDir,
+        rawCache,
+        cache,
+      );
+      if (stage1.failed) return best;
+      if (stage1.best.length === 0) return [];
+      currentBest = stage1.best;
+      primarySucceeded = true;
+    }
+  }
+
+  // Stage 2: fall back to non-primary refs only if Stage 1 did not cover every non-evidence commit.
+  if (remainingRefs.length === 0) return primarySucceeded ? currentBest : best;
+  const remainingIndex = await getTier3BranchIndex(repoPath, remainingRefs, anchor, cache);
+  if (!remainingIndex) return primarySucceeded ? currentBest : best;
+
+  const stage2 = await matchTier3AgainstRefs(
+    repoPath,
+    nonEvidenceAll,
+    currentBest,
+    commitMeta,
+    remainingRefs,
+    remainingIndex,
+    tier2UniqueByTip,
+    headSha,
+    commonDir,
+    rawCache,
+    cache,
+  );
+  if (stage2.failed) return primarySucceeded ? currentBest : best;
+  return stage2.best;
 }
 
 class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
