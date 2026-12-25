@@ -37,7 +37,8 @@ import { repoCache, RepoCache } from '../repo/cache.js';
 import { ServerLink, setServerLinkDisconnectSecurityHandler, setServerLinkReconnectResyncHandler } from './server-link.js';
 import { DaemonRemoteDesktop } from './remote-desktop-daemon.js';
 import { closeDaemonRemoteDesktop, refreshDaemonRemoteDesktop, setDaemonRemoteDesktop } from './remote-desktop-registry.js';
-import { handleWebCommand, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions } from './command-handler.js';
+import { handleWebCommand, handoffSessionConversation, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions } from './command-handler.js';
+import { getActiveServerLink } from './active-server-link.js';
 import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
 import {
   cancelPendingCollabDrainRetry,
@@ -2782,6 +2783,9 @@ const DEFAULT_AGY_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS = 12 * 60_000;
 const AGY_STALE_ACTIVE_WORK_CEILING_MS = 20 * 60_000;
 const AGY_STALE_RETRY_COOLDOWN_MS = 60_000;
 const AGY_STALE_MAX_RETRY_ATTEMPTS = 3;
+const AGY_STALE_HANDOFF_WINDOW_MS = 30 * 60_000;
+const AGY_STALE_HANDOFF_MAX_PER_WINDOW = 2;
+const AGY_STALE_HANDOFF_COOLDOWN_MS = 5 * 60_000;
 const CODEX_QUOTA_REFRESH_MS = 60_000;
 const CONTEXT_REPLICATION_POLL_MS = 30_000;
 const CONTEXT_MATERIALIZATION_POLL_MS = 15_000;
@@ -2801,6 +2805,52 @@ interface AgyWatchdogGenerationState {
   completed: boolean;
 }
 const agyAutoContinuedActivityGenerations = new Map<string, AgyWatchdogGenerationState>();
+const agyWatchdogHandoffTimestamps = new Map<string, number[]>();
+const agyWatchdogInFlight = new Set<string>();
+
+function pruneAgyHandoffTimestamps(sessionName: string, nowMs: number): number[] {
+  const cutoff = nowMs - AGY_STALE_HANDOFF_WINDOW_MS;
+  const pruned = (agyWatchdogHandoffTimestamps.get(sessionName) ?? []).filter((ts) => ts > cutoff);
+  if (pruned.length === 0) {
+    agyWatchdogHandoffTimestamps.delete(sessionName);
+  } else {
+    agyWatchdogHandoffTimestamps.set(sessionName, pruned);
+  }
+  return pruned;
+}
+
+function checkAgyWatchdogHandoffBudget(
+  sessionName: string,
+  nowMs: number,
+): { allowed: true } | { allowed: false; reason: 'window_limit' | 'cooldown' } {
+  const timestamps = pruneAgyHandoffTimestamps(sessionName, nowMs);
+  if (timestamps.length >= AGY_STALE_HANDOFF_MAX_PER_WINDOW) {
+    return { allowed: false, reason: 'window_limit' };
+  }
+  const last = timestamps.at(-1);
+  if (last !== undefined && nowMs - last < AGY_STALE_HANDOFF_COOLDOWN_MS) {
+    return { allowed: false, reason: 'cooldown' };
+  }
+  return { allowed: true };
+}
+
+function recordAgyWatchdogHandoffAttempt(sessionName: string, nowMs: number): void {
+  const timestamps = pruneAgyHandoffTimestamps(sessionName, nowMs);
+  timestamps.push(nowMs);
+  agyWatchdogHandoffTimestamps.set(sessionName, timestamps);
+  while (agyWatchdogHandoffTimestamps.size > 512) {
+    const oldest = agyWatchdogHandoffTimestamps.keys().next().value;
+    if (oldest === undefined) break;
+    agyWatchdogHandoffTimestamps.delete(oldest);
+  }
+}
+
+/** Test helper: reset in-memory AGY watchdog generation and handoff rate-limit state. */
+export function resetAgyWatchdogStateForTests(): void {
+  agyAutoContinuedActivityGenerations.clear();
+  agyWatchdogHandoffTimestamps.clear();
+  agyWatchdogInFlight.clear();
+}
 
 function recordAgyGenerationAttempt(generationKey: string, state: AgyWatchdogGenerationState): void {
   agyAutoContinuedActivityGenerations.set(generationKey, state);
@@ -3330,6 +3380,7 @@ export async function recoverAgyStalledSession(
   nowMs = Date.now(),
 ): Promise<boolean> {
   if (!isAgyTransportSession(s)) return false;
+  if (agyWatchdogInFlight.has(s.name)) return false;
   const runtime = getTransportRuntime(s.name);
   if (!runtime) return false;
   if (runtime.hasPendingAskQuestion?.()) return false;
@@ -3387,99 +3438,178 @@ export async function recoverAgyStalledSession(
     if (nowMs - existingAttempt.lastAttemptAt < AGY_STALE_RETRY_COOLDOWN_MS) return false;
   }
 
-  const attemptState: AgyWatchdogGenerationState = {
-    attempts: (existingAttempt?.attempts ?? 0) + 1,
-    lastAttemptAt: nowMs,
-    completed: false,
-  };
-  recordAgyGenerationAttempt(generationKey, attemptState);
-
-  const replayedEntries = runtime.requeueUnacknowledgedActiveAppendsFront?.() ?? [];
-  const effectiveWaitMs = appendTimedOut && backgroundSilenceMs === null ? unackedAgeMs : effectiveSilenceMs;
-  const minutes = Math.max(1, Math.round(effectiveWaitMs / 60_000));
-
-  logger.warn(
-    {
-      sessionName: s.name,
-      generationKey,
-      attempt: attemptState.attempts,
-      providerSilenceMs,
-      backgroundSilenceMs,
-      effectiveSilenceMs,
-      staleMs,
-      activeWorkCeilingMs,
-      unackedCount,
-      unackedAgeMs,
-      replayedCount: replayedEntries.length,
-      diagnostic,
-    },
-    'agy watchdog stopping stalled active turn and recovering automatically',
-  );
-  if (!existingAttempt) {
-    timelineEmitter.emit(
-      s.name,
-      'assistant.text',
-      {
-        ...attachDaemonUserNotice(
-          DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_RECOVERED,
-          `⚠️ Antigravity watchdog stopped a stalled turn after ${minutes} minute(s) without output and resumed automatically.`,
-          { minutes },
-        ),
-        streaming: false,
-        automation: true,
-        memoryExcluded: true,
-      },
-      { source: 'daemon', confidence: 'high' },
-    );
-  }
-
+  agyWatchdogInFlight.add(s.name);
   try {
-    if (replayedEntries.length > 0) {
-      await runtime.cancel({ origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
-      attemptState.completed = true;
-      return true;
-    }
+    const attemptState: AgyWatchdogGenerationState = {
+      attempts: (existingAttempt?.attempts ?? 0) + 1,
+      lastAttemptAt: nowMs,
+      completed: false,
+    };
+    recordAgyGenerationAttempt(generationKey, attemptState);
 
-    const hadActiveDispatch = diagnostic.activeDispatchCount > 0 || diagnostic.sending;
-    if (!hadActiveDispatch) {
-      await runtime.cancel({ origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
-    }
+    const effectiveWaitMs = appendTimedOut && backgroundSilenceMs === null ? unackedAgeMs : effectiveSilenceMs;
+    const minutes = Math.max(1, Math.round(effectiveWaitMs / 60_000));
+    const sessionRecord = getSession(s.name);
+    const handoffEligibility: { allowed: true } | { allowed: false; reason: 'window_limit' | 'cooldown' | 'incognito' | 'missing_session' } = !sessionRecord
+      ? { allowed: false, reason: 'missing_session' }
+      : isIncognitoSession(sessionRecord)
+        ? { allowed: false, reason: 'incognito' }
+        : checkAgyWatchdogHandoffBudget(s.name, nowMs);
 
-    const commandId = `auto-agy-stale-continue:${generationKey}`;
-    timelineEmitter.emit(
-      s.name,
-      'user.message',
-      {
-        text: 'continue',
-        clientMessageId: commandId,
-        allowDuplicate: true,
-        [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
-      },
-      { source: 'daemon', confidence: 'high', eventId: `transport-user:${commandId}` },
-    );
-    const sendResult = runtime.send('continue', commandId, undefined, undefined, {
-      queuePlacement: 'front',
-      timelineCommitted: true,
-      messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
-    });
-    if (sendResult !== 'sent' && sendResult !== 'queued') {
+    if (handoffEligibility.allowed && sessionRecord) {
+      recordAgyWatchdogHandoffAttempt(s.name, nowMs);
       logger.warn(
-        { sessionName: s.name, generationKey, attempt: attemptState.attempts, sendResult },
-        'agy watchdog recovery send was not accepted; keeping generation eligible for retry',
+        {
+          sessionName: s.name,
+          generationKey,
+          attempt: attemptState.attempts,
+          providerSilenceMs,
+          backgroundSilenceMs,
+          effectiveSilenceMs,
+          staleMs,
+          activeWorkCeilingMs,
+          unackedCount,
+          unackedAgeMs,
+          diagnostic,
+        },
+        'agy watchdog handing off stalled active turn to a fresh session with forced auto-continuation',
+      );
+      try {
+        await handoffSessionConversation(
+          sessionRecord,
+          (getActiveServerLink() as ServerLink | null) ?? undefined,
+          undefined,
+          {
+            forceAutoContinue: true,
+            preservePendingMessages: true,
+            cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+            noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED,
+            noticeParams: { minutes },
+            noticeFallbackText: `⚠️ Antigravity watchdog stopped a stalled turn after ${minutes} minute(s) without output, handed off to a fresh conversation, and resumed automatically.`,
+          },
+        );
+        attemptState.completed = true;
+        return true;
+      } catch (err) {
+        logger.warn(
+          { err, sessionName: s.name, generationKey, attempt: attemptState.attempts },
+          'agy watchdog handoff failed; falling back to cancel + continue recovery',
+        );
+      }
+    }
+
+    const fallbackRuntime = getTransportRuntime(s.name);
+    if (!fallbackRuntime) {
+      logger.warn(
+        { sessionName: s.name, generationKey, attempt: attemptState.attempts },
+        'agy watchdog fallback runtime unavailable after handoff failure; keeping generation eligible for retry',
       );
       return false;
     }
-    if (sendResult === 'queued' && hadActiveDispatch) {
-      await runtime.cancel({ origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
-    }
-    attemptState.completed = true;
-    return true;
-  } catch (err) {
+
+    const replayedEntries = fallbackRuntime.requeueUnacknowledgedActiveAppendsFront?.() ?? [];
+    const fallbackReason = handoffEligibility.allowed ? 'handoff_failed' : handoffEligibility.reason;
+    const isRateLimitedFallback = fallbackReason === 'window_limit' || fallbackReason === 'cooldown';
+
     logger.warn(
-      { err, sessionName: s.name, generationKey, attempt: attemptState.attempts },
-      'agy watchdog recovery failed; keeping generation eligible for retry',
+      {
+        sessionName: s.name,
+        generationKey,
+        attempt: attemptState.attempts,
+        fallbackReason,
+        providerSilenceMs,
+        backgroundSilenceMs,
+        effectiveSilenceMs,
+        staleMs,
+        activeWorkCeilingMs,
+        unackedCount,
+        unackedAgeMs,
+        replayedCount: replayedEntries.length,
+        diagnostic,
+      },
+      'agy watchdog stopping stalled active turn and recovering automatically',
     );
-    return false;
+    if (!existingAttempt) {
+      const noticePayload = isRateLimitedFallback
+        ? attachDaemonUserNotice(
+            DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_LIMIT_REACHED,
+            `⚠️ Antigravity watchdog hit the automatic handoff limit (${AGY_STALE_HANDOFF_MAX_PER_WINDOW} in ${AGY_STALE_HANDOFF_WINDOW_MS / 60_000} minutes); fell back to stopping the stalled turn and sending \`continue\`.`,
+            {
+              limit: AGY_STALE_HANDOFF_MAX_PER_WINDOW,
+              minutes: AGY_STALE_HANDOFF_WINDOW_MS / 60_000,
+            },
+          )
+        : attachDaemonUserNotice(
+            DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_RECOVERED,
+            `⚠️ Antigravity watchdog stopped a stalled turn after ${minutes} minute(s) without output and resumed automatically.`,
+            { minutes },
+          );
+      timelineEmitter.emit(
+        s.name,
+        'assistant.text',
+        {
+          ...noticePayload,
+          streaming: false,
+          automation: true,
+          memoryExcluded: true,
+        },
+        { source: 'daemon', confidence: 'high' },
+      );
+    }
+
+    try {
+      const hasPreservedPending = replayedEntries.length > 0
+        || (fallbackRuntime !== runtime && (fallbackRuntime.pendingCount ?? 0) > 0)
+        || (fallbackRuntime.pendingCount ?? 0) > 0;
+      if (replayedEntries.length > 0 || (handoffEligibility.allowed && hasPreservedPending)) {
+        await fallbackRuntime.cancel({ origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
+        attemptState.completed = true;
+        return true;
+      }
+
+      const hadActiveDispatch = diagnostic.activeDispatchCount > 0 || diagnostic.sending;
+      if (!hadActiveDispatch) {
+        await fallbackRuntime.cancel({ origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
+      }
+
+      const commandId = `auto-agy-stale-continue:${generationKey}`;
+      timelineEmitter.emit(
+        s.name,
+        'user.message',
+        {
+          text: 'continue',
+          clientMessageId: commandId,
+          allowDuplicate: true,
+          [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
+        },
+        { source: 'daemon', confidence: 'high', eventId: `transport-user:${commandId}` },
+      );
+      const sendResult = fallbackRuntime.send('continue', commandId, undefined, undefined, {
+        queuePlacement: 'front',
+        timelineCommitted: true,
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      });
+      if (sendResult !== 'sent' && sendResult !== 'queued') {
+        logger.warn(
+          { sessionName: s.name, generationKey, attempt: attemptState.attempts, sendResult },
+          'agy watchdog recovery send was not accepted; keeping generation eligible for retry',
+        );
+        return false;
+      }
+      if (sendResult === 'queued' && hadActiveDispatch) {
+        await fallbackRuntime.cancel({ origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
+      }
+      attemptState.completed = true;
+      return true;
+    } catch (err) {
+      logger.warn(
+        { err, sessionName: s.name, generationKey, attempt: attemptState.attempts },
+        'agy watchdog recovery failed; keeping generation eligible for retry',
+      );
+      return false;
+    }
+  } finally {
+    agyWatchdogInFlight.delete(s.name);
   }
 }
 

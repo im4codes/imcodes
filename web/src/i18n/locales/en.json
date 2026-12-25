@@ -410,6 +410,8 @@
       "supervision_continue_failed": "⚠️ Automation could not continue the task. Manual continuation is required.",
       "codex_watchdog_recovered": "⚠️ Codex watchdog stopped a stale turn after {{minutes}} minutes with no activity and sent `continue`.",
       "agy_watchdog_recovered": "⚠️ Antigravity watchdog stopped a stalled turn after {{minutes}} minute(s) without output and resumed automatically.",
+      "agy_watchdog_handoff_recovered": "⚠️ Antigravity watchdog stopped a stalled turn after {{minutes}} minute(s) without output, handed off to a fresh conversation, and resumed automatically.",
+      "agy_watchdog_handoff_limit_reached": "⚠️ Antigravity watchdog hit the automatic handoff limit ({{limit}} in {{minutes}} minutes); fell back to stopping the stalled turn and sending `continue`.",
       "memory_watchdog_recovered": "⚠️ Memory compression watchdog stopped a stale turn after {{minutes}} minutes and sent `continue`.",
       "transport_recovery_stopped": "⚠️ Transport recovery stopped after {{limit}} automatic restart attempts in {{minutes}} minutes.",
       "transport_recovering": "⏳ The provider is recovering; {{count}} queued message(s) will be resent automatically.",

@@ -410,6 +410,8 @@
       "supervision_continue_failed": "⚠️ タスクを自動で続行できませんでした。手動で続行してください。",
       "codex_watchdog_recovered": "⚠️ Codex ウォッチドッグが {{minutes}} 分間動きのないターンを停止し、`continue` を送信しました。",
       "agy_watchdog_recovered": "⚠️ Antigravity ウォッチドッグが {{minutes}} 分間出力のない停滞ターンを停止し、自動再開しました。",
+      "agy_watchdog_handoff_recovered": "⚠️ Antigravity ウォッチドッグが {{minutes}} 分間出力のない停滞ターンを停止し、新しい会話へ引き継いで自動再開しました。",
+      "agy_watchdog_handoff_limit_reached": "⚠️ Antigravity ウォッチドッグの自動引き継ぎ上限（{{minutes}} 分間に {{limit}} 回）に達したため、停滞ターンの停止と `continue` 送信にフォールバックしました。",
       "memory_watchdog_recovered": "⚠️ メモリ圧縮ウォッチドッグが {{minutes}} 分間停止したターンを終了し、`continue` を送信しました。",
       "transport_recovery_stopped": "⚠️ {{minutes}} 分間に {{limit}} 回自動再起動したため、転送の復旧を停止しました。",
       "transport_recovering": "⏳ プロバイダーを復旧中です。キュー内の {{count}} 件を自動再送します。",

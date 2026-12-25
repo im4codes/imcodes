@@ -6057,6 +6057,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   async kill(options: {
     preserveTransportQueue?: boolean;
     detachProviderSession?: boolean;
+    cancelOrigin?: ProviderCancelOrigin;
   } = {}): Promise<void> {
     this.stopCodexRolloutBackstop();
     if (this._backgroundSubagentWakeTimer) clearTimeout(this._backgroundSubagentWakeTimer);
@@ -6074,6 +6075,20 @@ export class TransportSessionRuntime implements SessionRuntime {
     try {
       if (this._providerSessionId || pendingCloseSid) {
         const sidToClose = this._providerSessionId ?? pendingCloseSid!;
+        if (options.cancelOrigin && this.provider.cancel) {
+          let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              Promise.resolve(this.provider.cancel(sidToClose, { origin: options.cancelOrigin })).catch(() => {}),
+              new Promise<void>((resolve) => {
+                cancelTimer = setTimeout(resolve, 2_000);
+                cancelTimer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (cancelTimer) clearTimeout(cancelTimer);
+          }
+        }
         if (options.detachProviderSession && this.provider.detachSession) {
           await this.provider.detachSession(sidToClose);
         } else {

@@ -163,11 +163,23 @@ function preserveEntries(
   return { preservedCount, rejectedCount };
 }
 
+export interface PreserveTransportRuntimeQueuesOptions {
+  /** Include active in-flight dispatch entries (default true for crash/reconnect recovery). */
+  includeActive?: boolean;
+  /** Additional front-ordered entries (e.g. already-requeued unacked active appends). */
+  extraEntries?: readonly PendingTransportMessage[];
+}
+
 export function preserveTransportRuntimeQueuesToResend(
   sessionName: string,
   runtime: TransportSessionRuntime,
+  options?: PreserveTransportRuntimeQueuesOptions,
 ): TransportRuntimeQueuePreservationResult {
-  const activeEntries = runtime.activeDispatchEntriesForResend ?? runtime.activeDispatchEntries ?? [];
+  const includeActive = options?.includeActive !== false;
+  const activeEntries = includeActive
+    ? (runtime.activeDispatchEntriesForResend ?? runtime.activeDispatchEntries ?? [])
+    : [];
+  const extraEntries = options?.extraEntries ? [...options.extraEntries] : [];
   const pendingEntries = runtime.pendingEntriesForResend ?? runtime.pendingEntries ?? [];
   const beforeCount = getResendCount(sessionName);
   const existingIds = new Set(getResendEntries(sessionName)
@@ -188,6 +200,9 @@ export function preserveTransportRuntimeQueuesToResend(
   const active = preserveEntries(
     sessionName, activeEntries, seenSnapshotIds, existingIds, legacyByCommandId, recipient, durableStatuses,
   );
+  const extra = preserveEntries(
+    sessionName, extraEntries, seenSnapshotIds, existingIds, legacyByCommandId, recipient, durableStatuses,
+  );
   const pending = preserveEntries(
     sessionName, pendingEntries, seenSnapshotIds, existingIds, legacyByCommandId, recipient, durableStatuses,
   );
@@ -195,9 +210,9 @@ export function preserveTransportRuntimeQueuesToResend(
   return {
     beforeCount,
     afterCount,
-    preservedCount: active.preservedCount + pending.preservedCount,
-    rejectedCount: active.rejectedCount + pending.rejectedCount,
+    preservedCount: active.preservedCount + extra.preservedCount + pending.preservedCount,
+    rejectedCount: active.rejectedCount + extra.rejectedCount + pending.rejectedCount,
     activeCount: activeEntries.length,
-    pendingCount: pendingEntries.length,
+    pendingCount: extraEntries.length + pendingEntries.length,
   };
 }

@@ -35,6 +35,8 @@ export const DAEMON_USER_NOTICE_CODE = {
   SUPERVISION_CONTINUE_FAILED: 'supervision_continue_failed',
   CODEX_WATCHDOG_RECOVERED: 'codex_watchdog_recovered',
   AGY_WATCHDOG_RECOVERED: 'agy_watchdog_recovered',
+  AGY_WATCHDOG_HANDOFF_RECOVERED: 'agy_watchdog_handoff_recovered',
+  AGY_WATCHDOG_HANDOFF_LIMIT_REACHED: 'agy_watchdog_handoff_limit_reached',
   MEMORY_WATCHDOG_RECOVERED: 'memory_watchdog_recovered',
   TRANSPORT_RECOVERY_STOPPED: 'transport_recovery_stopped',
   TRANSPORT_RECOVERING: 'transport_recovering',
@@ -89,6 +91,8 @@ export const DAEMON_USER_NOTICE_PARAM_KEYS: Readonly<Partial<Record<DaemonUserNo
   [DAEMON_USER_NOTICE_CODE.SUPERVISION_CONTINUE_HARD_LIMIT]: ['limit'],
   [DAEMON_USER_NOTICE_CODE.CODEX_WATCHDOG_RECOVERED]: ['minutes'],
   [DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_RECOVERED]: ['minutes'],
+  [DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED]: ['minutes'],
+  [DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_LIMIT_REACHED]: ['limit', 'minutes'],
   [DAEMON_USER_NOTICE_CODE.MEMORY_WATCHDOG_RECOVERED]: ['minutes'],
   [DAEMON_USER_NOTICE_CODE.TRANSPORT_RECOVERY_STOPPED]: ['limit', 'minutes'],
   [DAEMON_USER_NOTICE_CODE.TRANSPORT_RECOVERING]: ['count', 'detail'],
@@ -223,6 +227,10 @@ export function formatDaemonUserNoticeEnglish(
       return `Codex watchdog stopped a stale turn after ${numberParam(params, 'minutes')} minutes with no activity and sent \`continue\`.`;
     case DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_RECOVERED:
       return `Antigravity watchdog stopped a stalled turn after ${numberParam(params, 'minutes')} minute(s) without output and resumed automatically.`;
+    case DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED:
+      return `Antigravity watchdog stopped a stalled turn after ${numberParam(params, 'minutes')} minute(s) without output, handed off to a fresh conversation, and resumed automatically.`;
+    case DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_LIMIT_REACHED:
+      return `Antigravity watchdog hit the automatic handoff limit (${numberParam(params, 'limit')} in ${numberParam(params, 'minutes')} minutes); fell back to stopping the stalled turn and sending \`continue\`.`;
     case DAEMON_USER_NOTICE_CODE.MEMORY_WATCHDOG_RECOVERED:
       return `Memory compression watchdog stopped a stale turn after ${numberParam(params, 'minutes')} minutes and sent \`continue\`.`;
     case DAEMON_USER_NOTICE_CODE.TRANSPORT_RECOVERY_STOPPED:

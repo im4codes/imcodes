@@ -22,6 +22,8 @@ import { DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
 
 const runtimeRef = vi.hoisted(() => ({ current: undefined as TransportSessionRuntime | undefined }));
 const timelineEmitMock = vi.hoisted(() => vi.fn());
+const sessionRecordsRef = vi.hoisted(() => new Map<string, any>());
+const handoffSessionConversationMock = vi.hoisted(() => vi.fn());
 
 vi.mock('../../src/daemon/timeline-store.js', () => ({
   timelineStore: {
@@ -51,8 +53,19 @@ vi.mock('../../src/agent/session-manager.js', async (importOriginal) => ({
   getTransportRuntime: () => runtimeRef.current,
 }));
 
+vi.mock('../../src/store/session-store.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/store/session-store.js')>()),
+  getSession: (name: string) => sessionRecordsRef.get(name),
+}));
+
+vi.mock('../../src/daemon/command-handler.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/daemon/command-handler.js')>()),
+  handoffSessionConversation: handoffSessionConversationMock,
+}));
+
 const {
   recoverAgyStalledSession,
+  resetAgyWatchdogStateForTests,
   runSessionWatchdogRecoverySweep,
   shouldRunGenericSilentActiveTurnRecovery,
 } = await import('../../src/daemon/lifecycle.js');
@@ -181,6 +194,10 @@ describe('agy stale active-turn watchdog', () => {
   beforeEach(async () => {
     resetTransportQueueStoreForTests();
     resetContextStoreClientForTests();
+    resetAgyWatchdogStateForTests();
+    sessionRecordsRef.clear();
+    handoffSessionConversationMock.mockReset();
+    handoffSessionConversationMock.mockResolvedValue(undefined);
     timelineEmitMock.mockReset();
     uniqueCounter += 1;
     const sessionName = `${SESSION}_${uniqueCounter}`;
@@ -837,5 +854,255 @@ describe('agy stale active-turn watchdog', () => {
       await realRuntime.kill().catch(() => {});
       await provider.disconnect().catch(() => {});
     }
+  });
+
+  it('hands off non-incognito stalled agy-sdk sessions with forceAutoContinue and guards against concurrent duplicate handoffs', async () => {
+    const t0 = 1_700_700_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(t0);
+    const rec = {
+      name: config.sessionKey,
+      projectName: 'agy_watchdog',
+      role: 'brain',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport',
+      state: 'running',
+      projectDir: '/tmp/agy-wd',
+      sessionInstanceId: 'inst-wd-1',
+    };
+    sessionRecordsRef.set(config.sessionKey, rec);
+
+    expect(runtime.send('initial prompt', 'cmd-handoff-1')).toBe('sent');
+    await waitForSendCount(mock.provider.send, 1);
+    await flushDispatch();
+
+    let resolveHandoff!: () => void;
+    handoffSessionConversationMock.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveHandoff = resolve; }),
+    );
+
+    const t12 = t0 + 12 * 60_000;
+    nowSpy.mockReturnValue(t12);
+    const p1 = recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t12);
+    const p2 = recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t12 + 1_000);
+    await flushDispatch();
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
+    expect(await p2).toBe(false);
+    resolveHandoff();
+    expect(await p1).toBe(true);
+
+    expect(handoffSessionConversationMock).toHaveBeenCalledWith(
+      rec,
+      undefined,
+      undefined,
+      expect.objectContaining({
+        forceAutoContinue: true,
+        preservePendingMessages: true,
+        cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+        noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED,
+        noticeParams: { minutes: 12 },
+      }),
+    );
+    // Did not fall back to cancel + continue in the old session.
+    expect(mock.provider.cancel).not.toHaveBeenCalled();
+    expect(mock.provider.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to cancel + continue for incognito sessions and when handoff throws without losing replayed unacked appends', async () => {
+    const t0 = 1_700_750_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(t0);
+
+    // 1) Incognito session -> skips handoff, emits AGY_WATCHDOG_RECOVERED, runs cancel + continue.
+    sessionRecordsRef.set(config.sessionKey, {
+      name: config.sessionKey,
+      projectName: 'agy_watchdog',
+      role: 'brain',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport',
+      state: 'running',
+      projectDir: '/tmp/agy-wd',
+      incognito: true,
+    });
+    expect(runtime.send('incognito work', 'cmd-incog')).toBe('sent');
+    await waitForSendCount(mock.provider.send, 1);
+    await flushDispatch();
+
+    nowSpy.mockReturnValue(t0 + 12 * 60_000);
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 12 * 60_000)).toBe(true);
+    expect(handoffSessionConversationMock).not.toHaveBeenCalled();
+    expect(mock.provider.cancel).toHaveBeenCalledWith('agy-sess-1', { origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
+    await waitForSendCount(mock.provider.send, 2);
+    expect(mock.provider.send).toHaveBeenLastCalledWith('agy-sess-1', expect.objectContaining({ userMessage: 'continue' }));
+
+    // 2) Non-incognito session where handoff throws with an unacked steering prompt -> falls back cleanly & replays append without duplicate continue.
+    const failSession = `${config.sessionKey}_handoff_err`;
+    const failMock = makeAgyMockProvider();
+    const failRuntime = new TransportSessionRuntime(failMock.provider, failSession);
+    await failRuntime.initialize({ sessionKey: failSession });
+    runtimeRef.current = failRuntime;
+    sessionRecordsRef.set(failSession, {
+      name: failSession,
+      projectName: 'agy_watchdog',
+      role: 'brain',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport',
+      state: 'running',
+      projectDir: '/tmp/agy-wd',
+    });
+    try {
+      nowSpy.mockReturnValue(t0);
+      expect(failRuntime.send('work before handoff fail', 'cmd-fail-base')).toBe('sent');
+      await waitForSendCount(failMock.provider.send, 1);
+      await flushDispatch();
+      expect(failRuntime.send('keep this steer', 'steer-keep-1', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        timelineCommitted: true,
+      })).toBe('queued');
+      for (let i = 0; i < 50 && failRuntime.getDiagnosticSnapshot(t0).unacknowledgedActiveAppendCount !== 1; i++) {
+        await flushDispatch();
+      }
+      handoffSessionConversationMock.mockRejectedValueOnce(new Error('handoff launch failed'));
+      timelineEmitMock.mockClear();
+
+      nowSpy.mockReturnValue(t0 + 12 * 60_000);
+      expect(await recoverAgyStalledSession({ name: failSession, agentType: 'agy-sdk' }, t0 + 12 * 60_000)).toBe(true);
+      expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
+      expect(failMock.provider.cancel).toHaveBeenCalledWith('agy-sess-1', { origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
+      await waitForSendCount(failMock.provider.send, 2);
+      expect(failMock.provider.send).toHaveBeenLastCalledWith('agy-sess-1', expect.objectContaining({
+        userMessage: 'keep this steer',
+      }));
+      expect(timelineEmitMock).toHaveBeenCalledWith(
+        failSession,
+        'assistant.text',
+        expect.objectContaining({ noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_RECOVERED }),
+        expect.objectContaining({ source: 'daemon' }),
+      );
+    } finally {
+      await failRuntime.kill().catch(() => {});
+    }
+  });
+
+  it('enforces per-session sliding-window cooldown and limit across fresh activity generations', async () => {
+    const t0 = 1_700_800_000_000;
+    const rec = {
+      name: config.sessionKey,
+      projectName: 'agy_watchdog',
+      role: 'brain',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport',
+      state: 'running',
+      projectDir: '/tmp/agy-wd',
+      sessionInstanceId: 'inst-rate-1',
+    };
+    sessionRecordsRef.set(config.sessionKey, rec);
+
+    let currentGen = 'gen-1';
+    const cancelSpy = vi.fn(async () => undefined);
+    const sendSpy = vi.fn(() => 'sent' as const);
+    runtimeRef.current = {
+      getDiagnosticSnapshot: () => ({
+        status: 'streaming',
+        sending: true,
+        pendingCount: 0,
+        pendingVersion: 1,
+        activeDispatchCount: 1,
+        stalePendingRecoveryActive: false,
+        providerSessionBound: true,
+        lastActivityAt: t0,
+        lastActivityAgeMs: 720_000,
+        lastProviderOutputAt: t0,
+        lastProviderOutputAgeMs: 720_000,
+        providerOutputSilenceMs: 720_000,
+        unacknowledgedActiveAppendCount: 0,
+        oldestUnacknowledgedActiveAppendAt: null,
+        activityGeneration: currentGen,
+        blockingWorkCount: 0,
+        backgroundWorkCount: 0,
+        activeToolCount: 0,
+        busyReasons: [],
+      }),
+      requeueUnacknowledgedActiveAppendsFront: () => [],
+      send: sendSpy,
+      cancel: cancelSpy,
+    } as unknown as TransportSessionRuntime;
+
+    // 1) t=0m: 1st handoff allowed.
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0)).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
+
+    // 2) t=3m (new generation, inside 5m cooldown): blocked -> falls back to cancel + continue with limit notice.
+    currentGen = 'gen-2';
+    timelineEmitMock.mockClear();
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 3 * 60_000)).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(timelineEmitMock).toHaveBeenCalledWith(
+      config.sessionKey,
+      'assistant.text',
+      expect.objectContaining({
+        noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_LIMIT_REACHED,
+        noticeParams: { limit: 2, minutes: 30 },
+      }),
+      expect.objectContaining({ source: 'daemon' }),
+    );
+
+    // 3) t=6m (new generation, past 5m cooldown, 1/2 in 30m window): 2nd handoff allowed.
+    currentGen = 'gen-3';
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 6 * 60_000)).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(2);
+
+    // 4) t=15m (new generation, past 5m cooldown, 2/2 in 30m window): blocked -> falls back with limit notice.
+    currentGen = 'gen-4';
+    timelineEmitMock.mockClear();
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 15 * 60_000)).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(2);
+    expect(sendSpy).toHaveBeenCalledTimes(2);
+    expect(timelineEmitMock).toHaveBeenCalledWith(
+      config.sessionKey,
+      'assistant.text',
+      expect.objectContaining({
+        noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_LIMIT_REACHED,
+        noticeParams: { limit: 2, minutes: 30 },
+      }),
+      expect.objectContaining({ source: 'daemon' }),
+    );
+
+    // 5) t=31m (oldest handoff at t=0m expired past 30m window, only t=6m remains): handoff allowed again.
+    currentGen = 'gen-5';
+    expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 31 * 60_000)).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('TransportSessionRuntime.kill with cancelOrigin and preserveTransportQueue cancels before endSession without draining pending work into the dying session', async () => {
+    const order: string[] = [];
+    const customMock = makeAgyMockProvider();
+    customMock.provider.cancel = vi.fn(async (sid, opts) => {
+      order.push(`cancel:${opts?.origin}`);
+      customMock.fireError(sid);
+    });
+    customMock.provider.endSession = vi.fn(async () => {
+      order.push('endSession');
+    });
+
+    const killSessionName = `${config.sessionKey}_kill_handoff`;
+    const killRuntime = new TransportSessionRuntime(customMock.provider, killSessionName);
+    await killRuntime.initialize({ sessionKey: killSessionName });
+    expect(killRuntime.send('stalled turn', 'cmd-kill-base')).toBe('sent');
+    await waitForSendCount(customMock.provider.send, 1);
+    expect(killRuntime.send('queued during stall', 'cmd-kill-q1')).toBe('queued');
+    expect(killRuntime.pendingCount).toBe(1);
+
+    await killRuntime.kill({
+      preserveTransportQueue: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+    });
+
+    expect(order).toEqual([`cancel:${PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG}`, 'endSession']);
+    // Queued message must NOT have been drained into the dying old session.
+    expect(customMock.provider.send).toHaveBeenCalledTimes(1);
+    // Durable SQLite queue entry survives kill(preserveTransportQueue: true).
+    const { getTransportQueueStore } = await import('../../src/daemon/transport-queue-store.js');
+    const snap = getTransportQueueStore().readSnapshot(killSessionName);
+    expect(snap.pendingMessageEntries.map((e) => e.clientMessageId)).toContain('cmd-kill-q1');
   });
 });

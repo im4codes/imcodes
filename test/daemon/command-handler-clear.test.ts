@@ -82,6 +82,9 @@ vi.mock('../../src/daemon/supervision-broker.js', () => ({ supervisionBroker: { 
 vi.mock('../../src/daemon/supervision-automation.js', () => ({ supervisionAutomation: { init: vi.fn(), setServerLink: vi.fn(), cancelSession: vi.fn(), cancelForUserStop: vi.fn(), queueTaskIntent: vi.fn(), updateQueuedTaskIntent: vi.fn(), removeQueuedTaskIntent: vi.fn(), registerTaskIntent: vi.fn(), applySnapshotUpdate: vi.fn() } }));
 
 import { handleWebCommand, handoffSessionConversation, clearTransportConversation, stopSessionNow } from '../../src/daemon/command-handler.js';
+import { PROVIDER_CANCEL_ORIGINS } from '../../src/agent/transport-provider.js';
+import { clearResend, enqueueResend, getResendEntries } from '../../src/daemon/transport-resend-queue.js';
+import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 
 const flushAsync = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -1147,5 +1150,266 @@ describe('process session /clear handling', () => {
     await ownerRace;
     expect(emitMock).not.toHaveBeenCalled();
     expect(freshAfterStop.send).not.toHaveBeenCalled();
+  });
+
+  it('watchdog handoff forces auto-continuation even when session was idle or handoff pack build is empty/fails', async () => {
+    resetTransportQueueStoreForTests();
+    const rec = {
+      name: 'deck_proj_agy_watchdog_force',
+      projectName: 'proj',
+      role: 'brain',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport' as const,
+      state: 'idle' as const,
+      projectDir: '/proj',
+      sessionInstanceId: 'inst-wd-force-1',
+    };
+    const idleOldRuntime = {
+      sending: false,
+      pendingCount: 0,
+      getStatus: vi.fn(() => 'idle'),
+      getDiagnosticSnapshot: vi.fn(() => ({
+        sending: false,
+        activeDispatchCount: 0,
+        blockingWorkCount: 0,
+        status: 'idle',
+      })),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+    const freshRuntime = {
+      sending: false,
+      pendingCount: 0,
+      getStatus: vi.fn(() => 'idle'),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+    getSessionMock.mockReturnValue(rec);
+    getTransportRuntimeMock.mockReturnValue(idleOldRuntime);
+    waitForPendingHandoffBuildMock.mockResolvedValueOnce({ tracked: true, pack: undefined });
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getTransportRuntimeMock.mockReturnValue(freshRuntime);
+    });
+
+    await handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED,
+      noticeParams: { minutes: 12 },
+      noticeFallbackText: '⚠️ Antigravity watchdog handed off after 12 minute(s).',
+    });
+
+    expect(relaunchSessionWithSettingsMock).toHaveBeenLastCalledWith(
+      rec,
+      { fresh: true, handoff: true },
+      { cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG },
+    );
+    expect(emitMock).toHaveBeenCalledWith(
+      rec.name,
+      'assistant.text',
+      expect.objectContaining({
+        noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED,
+        noticeParams: { minutes: 12 },
+      }),
+      expect.objectContaining({ source: 'daemon' }),
+    );
+    expect(freshRuntime.send).toHaveBeenCalledTimes(1);
+    expect(freshRuntime.send).toHaveBeenCalledWith(
+      'Continue the interrupted work.',
+      expect.stringMatching(/^handoff-continue-/),
+      undefined,
+      undefined,
+      expect.objectContaining({
+        queuePlacement: 'front',
+        timelineCommitted: true,
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      }),
+    );
+
+    // Pack build rejection/timeout still forces fallback auto-continuation.
+    freshRuntime.send.mockClear();
+    emitMock.mockClear();
+    getTransportRuntimeMock.mockReturnValue(idleOldRuntime);
+    waitForPendingHandoffBuildMock.mockRejectedValueOnce(new Error('handoff build timeout'));
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getTransportRuntimeMock.mockReturnValue(freshRuntime);
+    });
+
+    await handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+    });
+    expect(freshRuntime.send).toHaveBeenCalledTimes(1);
+    expect(freshRuntime.send).toHaveBeenCalledWith(
+      'Continue the interrupted work.',
+      expect.stringMatching(/^handoff-continue-/),
+      undefined,
+      undefined,
+      expect.objectContaining({ messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM }),
+    );
+  });
+
+  it('watchdog handoff preserves replayed unacked appends, pending queue, and existing resend entries in order without active stall prompt or duplicate continue', async () => {
+    resetTransportQueueStoreForTests();
+    const rec = {
+      name: 'deck_proj_agy_watchdog_preserve',
+      projectName: 'proj',
+      role: 'brain',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport' as const,
+      state: 'running' as const,
+      projectDir: '/proj',
+      sessionInstanceId: 'inst-wd-pres-1',
+      runtimeEpoch: 'epoch-wd-1',
+    };
+    clearResend(rec.name);
+    enqueueResend(rec.name, {
+      recipient: { sessionInstanceId: rec.sessionInstanceId, runtimeEpoch: rec.runtimeEpoch },
+      text: 'existing resend msg',
+      commandId: 'resend-0',
+      clientMessageId: 'resend-0',
+      queuedAt: Date.now(),
+    });
+
+    const replayedEntry = {
+      text: 'unacked steer 1',
+      clientMessageId: 'steer-1',
+      timelineCommitted: true,
+      historyCommitted: true,
+      messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+      attachments: [{ path: '/tmp/a.png', name: 'a.png', mimeType: 'image/png', size: 12 }],
+    };
+    const pendingEntry = {
+      text: 'queued user 2',
+      clientMessageId: 'queued-2',
+      messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+      attachments: [{ path: '/tmp/b.png', name: 'b.png', mimeType: 'image/png', size: 24 }],
+    };
+    const stalledActiveEntry = {
+      text: 'original stalled prompt MUST NOT replay',
+      clientMessageId: 'active-stall-0',
+    };
+
+    const oldRuntime = {
+      sending: true,
+      pendingCount: 1,
+      recipientIdentity: { sessionInstanceId: rec.sessionInstanceId, runtimeEpoch: rec.runtimeEpoch },
+      activeDispatchEntriesForResend: [stalledActiveEntry],
+      pendingEntriesForResend: [replayedEntry, pendingEntry],
+      requeueUnacknowledgedActiveAppendsFront: vi.fn(() => [replayedEntry]),
+      getStatus: vi.fn(() => 'streaming'),
+      getDiagnosticSnapshot: vi.fn(() => ({
+        sending: true,
+        activeDispatchCount: 1,
+        blockingWorkCount: 0,
+        status: 'streaming',
+      })),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+    const newActiveRuntime = {
+      sending: true,
+      pendingCount: 1,
+      getStatus: vi.fn(() => 'streaming'),
+      getDiagnosticSnapshot: vi.fn(() => ({
+        sending: true,
+        activeDispatchCount: 1,
+        blockingWorkCount: 0,
+        status: 'streaming',
+      })),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+
+    getSessionMock.mockReturnValue(rec);
+    getTransportRuntimeMock.mockReturnValue(oldRuntime);
+    let capturedResendOrder: ReturnType<typeof getResendEntries> = [];
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      capturedResendOrder = getResendEntries(rec.name);
+      getTransportRuntimeMock.mockReturnValue(newActiveRuntime);
+    });
+
+    await handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED,
+      noticeParams: { minutes: 12 },
+    });
+
+    expect(oldRuntime.requeueUnacknowledgedActiveAppendsFront).toHaveBeenCalledTimes(1);
+    expect(relaunchSessionWithSettingsMock).toHaveBeenLastCalledWith(
+      rec,
+      { fresh: true, handoff: true },
+      { preserveTransportQueue: true, cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG },
+    );
+    expect(capturedResendOrder.map((e) => e.clientMessageId)).toEqual(['resend-0', 'steer-1', 'queued-2']);
+    expect(capturedResendOrder.some((e) => e.clientMessageId === 'active-stall-0')).toBe(false);
+    expect(capturedResendOrder.find((e) => e.clientMessageId === 'steer-1')).toMatchObject({
+      timelineCommitted: true,
+      historyCommitted: true,
+      messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+      attachments: replayedEntry.attachments,
+    });
+    expect(capturedResendOrder.find((e) => e.clientMessageId === 'queued-2')).toMatchObject({
+      messageOrigin: CHAT_MESSAGE_ORIGINS.USER,
+      attachments: pendingEntry.attachments,
+    });
+    // New runtime already has preserved work in flight -> NO duplicate HANDOFF_AUTO_CONTINUE_PROMPT sent, no idle emitted.
+    expect(newActiveRuntime.send).not.toHaveBeenCalled();
+    expect(emitMock).not.toHaveBeenCalledWith(rec.name, 'session.state', { state: 'idle' }, expect.anything());
+    clearResend(rec.name);
+
+    // If preserved messages failed to resume work on the new runtime (all dropped/expired, resend empty & new runtime idle),
+    // forceAutoContinue still sends fallback continuation so session never stays silently idle.
+    emitMock.mockClear();
+    const idleNewRuntime = {
+      sending: false,
+      pendingCount: 0,
+      getStatus: vi.fn(() => 'idle'),
+      getDiagnosticSnapshot: vi.fn(() => ({
+        sending: false,
+        activeDispatchCount: 0,
+        blockingWorkCount: 0,
+        status: 'idle',
+      })),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+    getTransportRuntimeMock.mockReturnValue(oldRuntime);
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      clearResend(rec.name);
+      getTransportRuntimeMock.mockReturnValue(idleNewRuntime);
+    });
+    await handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+    });
+    expect(idleNewRuntime.send).toHaveBeenCalledTimes(1);
+
+    // User /stop during watchdog handoff relaunch still suppresses forced auto-continuation.
+    emitMock.mockClear();
+    idleNewRuntime.send.mockClear();
+    let resolveStoppedRelaunch!: () => void;
+    relaunchSessionWithSettingsMock.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveStoppedRelaunch = resolve; }),
+    );
+    getTransportRuntimeMock.mockReturnValue(oldRuntime);
+    const stoppedRace = handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+    });
+    await flushAsync();
+    getTransportRuntimeMock.mockReturnValue(idleNewRuntime);
+    stopSessionNow(rec.name);
+    resolveStoppedRelaunch();
+    await stoppedRace;
+    expect(idleNewRuntime.send).not.toHaveBeenCalled();
+    expect(emitMock).toHaveBeenCalledWith(rec.name, 'session.state', { state: 'idle' }, expect.objectContaining({ source: 'daemon' }));
+    clearResend(rec.name);
   });
 });

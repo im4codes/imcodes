@@ -157,7 +157,7 @@ import { getDefaultTimelineDetailStore } from './timeline-detail-store.js';
 import { isUserDeletedTimelineEvent } from '../shared/timeline/merge.js';
 import { TIMELINE_HISTORY_CONTENT_TYPES, TIMELINE_HISTORY_STATE_TYPES, type MemoryContextTimelinePayload, type TimelineEvent, type TimelineEventType } from '../shared/timeline/types.js';
 import { emitSessionInlineError } from './session-error.js';
-import { attachDaemonUserNotice, createDaemonUserNoticePayload, DAEMON_USER_NOTICE_CODE, type DaemonUserNoticeCode } from '../../shared/daemon-user-notices.js';
+import { attachDaemonUserNotice, createDaemonUserNoticePayload, DAEMON_USER_NOTICE_CODE, type DaemonUserNoticeCode, type DaemonUserNoticeParams } from '../../shared/daemon-user-notices.js';
 import { enqueueResend, getResendCount, getResendEntries, clearResend, recipientFromSessionRecord } from './transport-resend-queue.js';
 import { preserveTransportRuntimeQueuesToResend } from './transport-resend-preservation.js';
 import { buildTransportQueueSnapshotPayload, transportQueueSnapshotToPayload } from './transport-queue-projection.js';
@@ -315,7 +315,7 @@ import {
   AGY_UNRECOVERABLE_SESSION_MESSAGE,
   isUnrecoverableAgySession,
 } from '../../shared/agy-agent.js';
-import { PROVIDER_ERROR_CODES } from '../agent/transport-provider.js';
+import { PROVIDER_ERROR_CODES, type ProviderCancelOrigin } from '../agent/transport-provider.js';
 import { refreshCodexQuotaMetadataForSessions } from './codex-quota-refresh.js';
 import { fetchCodexResetCredits, consumeCodexResetCredit } from '../agent/codex-reset-credits.js';
 import { setAgyBankedResetsOptIn, listAgyBankedResets, claimAgyBankedReset } from '../agent/agy-banked-resets.js';
@@ -990,6 +990,7 @@ let cloudDocSummaryActive = false;
 let cloudDocSummaryHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 const DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS = 15_000;
 const HANDOFF_AUTO_CONTINUE_PROMPT = 'Continue the interrupted work from the handoff context above.';
+const HANDOFF_FALLBACK_AUTO_CONTINUE_PROMPT = 'Continue the interrupted work.';
 
 function getSessionManagerOptional<K extends keyof typeof sessionManagerMod>(
   name: K,
@@ -1698,6 +1699,7 @@ async function finalizeConversationReset(
   expectedResetToken?: number,
   options?: {
     noticeCode?: DaemonUserNoticeCode;
+    noticeParams?: DaemonUserNoticeParams;
     noticeFallbackText?: string;
     emitIdle?: boolean;
     deferMetadataSync?: boolean;
@@ -1738,7 +1740,7 @@ async function finalizeConversationReset(
   const noticeCode = options?.noticeCode ?? DAEMON_USER_NOTICE_CODE.CONVERSATION_STARTED;
   const noticeFallbackText = options?.noticeFallbackText ?? 'Started a fresh conversation';
   timelineEmitter.emit(sessionName, 'assistant.text', {
-    ...attachDaemonUserNotice(noticeCode, noticeFallbackText),
+    ...attachDaemonUserNotice(noticeCode, noticeFallbackText, options?.noticeParams),
     streaming: false,
     memoryExcluded: true,
   }, { source: 'daemon', confidence: 'high' });
@@ -1789,14 +1791,37 @@ function isSessionActiveBeforeHandoff(record: SessionRecord): boolean {
   return states.some((state) => isWorkingSessionState(state));
 }
 
+function hasLiveWorkAfterWatchdogHandoff(sessionName: string): boolean {
+  if (getResendCount(sessionName) > 0) return true;
+  const runtime = getTransportRuntime(sessionName);
+  if (!runtime) return false;
+  if (runtime.sending) return true;
+  if ((runtime.pendingCount ?? 0) > 0) return true;
+  if (typeof runtime.getDiagnosticSnapshot === 'function') {
+    const diag = runtime.getDiagnosticSnapshot(Date.now(), { sampleBackgroundProgress: false });
+    if (diag.sending || diag.activeDispatchCount > 0 || isWorkingSessionState(diag.status)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function dispatchHandoffAutoContinuation(opts: {
   sessionName: string;
   expectedInstanceId?: string;
   expectedResetToken: number;
   expectedStopGeneration: number;
   serverLink?: ServerLink;
+  forceContinueOnEmptyPack?: boolean;
 }): Promise<void> {
-  const { sessionName, expectedInstanceId, expectedResetToken, expectedStopGeneration, serverLink } = opts;
+  const {
+    sessionName,
+    expectedInstanceId,
+    expectedResetToken,
+    expectedStopGeneration,
+    serverLink,
+    forceContinueOnEmptyPack = false,
+  } = opts;
   const isStillValid = (): boolean => {
     if (!isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) return false;
     if ((sessionHandoffStopGenerations.get(sessionName) ?? 0) !== expectedStopGeneration) return false;
@@ -1819,19 +1844,35 @@ async function dispatchHandoffAutoContinuation(opts: {
   const continueCommandId = `handoff-continue-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
   try {
+    let packMissing = false;
     const waitForBuild = getSessionManagerOptional('waitForPendingHandoffBuild');
     if (typeof waitForBuild === 'function') {
-      const handoffBuild = await waitForBuild(sessionName);
-      if (!isStillValid()) {
-        settleTerminalStateIfOwnerCurrent();
-        return;
-      }
-      if (handoffBuild.tracked && !handoffBuild.pack) {
-        logger.warn({ sessionName }, 'Active /handoff pack build yielded no context; settling session idle without auto-continuation');
-        settleTerminalStateIfOwnerCurrent();
-        return;
+      try {
+        const handoffBuild = await waitForBuild(sessionName);
+        if (!isStillValid()) {
+          settleTerminalStateIfOwnerCurrent();
+          return;
+        }
+        if (handoffBuild.tracked && !handoffBuild.pack) {
+          if (!forceContinueOnEmptyPack) {
+            logger.warn({ sessionName }, 'Active /handoff pack build yielded no context; settling session idle without auto-continuation');
+            settleTerminalStateIfOwnerCurrent();
+            return;
+          }
+          packMissing = true;
+          logger.warn({ sessionName }, 'Watchdog /handoff pack build yielded no context; forcing auto-continuation');
+        }
+      } catch (err) {
+        if (!forceContinueOnEmptyPack) throw err;
+        if (!isStillValid()) {
+          settleTerminalStateIfOwnerCurrent();
+          return;
+        }
+        packMissing = true;
+        logger.warn({ sessionName, err }, 'Watchdog /handoff pack build failed; forcing auto-continuation');
       }
     }
+    const continuePrompt = packMissing ? HANDOFF_FALLBACK_AUTO_CONTINUE_PROMPT : HANDOFF_AUTO_CONTINUE_PROMPT;
     if (isTransport) {
       const runtime = getTransportRuntime(sessionName);
       if (!runtime) {
@@ -1841,14 +1882,14 @@ async function dispatchHandoffAutoContinuation(opts: {
         sessionName,
         'user.message',
         {
-          text: HANDOFF_AUTO_CONTINUE_PROMPT,
+          text: continuePrompt,
           clientMessageId: continueCommandId,
           allowDuplicate: true,
           [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
         },
         { source: 'daemon', confidence: 'high', eventId: `transport-user:${continueCommandId}` },
       );
-      runtime.send(HANDOFF_AUTO_CONTINUE_PROMPT, continueCommandId, undefined, undefined, {
+      runtime.send(continuePrompt, continueCommandId, undefined, undefined, {
         queuePlacement: 'front',
         timelineCommitted: true,
         messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
@@ -1862,17 +1903,17 @@ async function dispatchHandoffAutoContinuation(opts: {
         settleTerminalStateIfOwnerCurrent();
         return;
       }
-      const outcome = await sendProcessSessionMessageForAutomation(sessionName, HANDOFF_AUTO_CONTINUE_PROMPT, {
+      const outcome = await sendProcessSessionMessageForAutomation(sessionName, continuePrompt, {
         commandId: continueCommandId,
         ackAlreadySent: true,
         verbatim: true,
         suppressTimeline: true,
-        consumePendingHandoff: true,
-        requirePendingHandoff: true,
+        consumePendingHandoff: !packMissing,
+        requirePendingHandoff: !packMissing,
         beforeTyping: () => isStillValid(),
         onTyped: () => {
           timelineEmitter.emit(sessionName, 'user.message', {
-            text: HANDOFF_AUTO_CONTINUE_PROMPT,
+            text: continuePrompt,
             commandId: continueCommandId,
             allowDuplicate: true,
             [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
@@ -1967,6 +2008,19 @@ export async function clearTransportConversation(
   await finalizeConversationReset(sessionName, serverLink, record.sessionInstanceId, token);
 }
 
+export interface HandoffSessionConversationOptions {
+  /** Force automatic continuation after handoff even if the session settled idle before relaunch or the handoff pack build yielded empty/failed. */
+  forceAutoContinue?: boolean;
+  /** Preserve unacknowledged active appends, pending runtime messages, and existing resend entries across the fresh relaunch instead of calling clearResend(). */
+  preservePendingMessages?: boolean;
+  /** Provider cancel origin forwarded to runtime.kill() before ending the old session. */
+  cancelOrigin?: ProviderCancelOrigin;
+  /** Optional notice override (e.g. watchdog handoff recovery). */
+  noticeCode?: DaemonUserNoticeCode;
+  noticeParams?: DaemonUserNoticeParams;
+  noticeFallbackText?: string;
+}
+
 /**
  * `/handoff` for transport and process sessions: reset the provider
  * conversation (`fresh: true`) like `/clear` while attaching a bounded handoff
@@ -1976,6 +2030,7 @@ export async function handoffSessionConversation(
   record: SessionRecord,
   serverLink?: ServerLink,
   resetToken?: number,
+  options?: HandoffSessionConversationOptions,
 ): Promise<void> {
   if (isIncognitoSession(record)) {
     throw new Error('Incognito sessions do not support cross-vendor handoff.');
@@ -1984,13 +2039,42 @@ export async function handoffSessionConversation(
   const token = admitAndAllocateSessionResetToken(sessionName, record.sessionInstanceId, resetToken);
   const stopGeneration = sessionHandoffStopGenerations.get(sessionName) ?? 0;
   const wasBusy = isSessionActiveBeforeHandoff(record);
+  const forceAutoContinue = options?.forceAutoContinue === true;
+  const preservePendingMessages = options?.preservePendingMessages === true;
+  let preservedQueueCount = 0;
   await runSerializedSessionReset(sessionName, record, async (currentRecord) => {
-    clearResend(sessionName);
+    if (preservePendingMessages) {
+      const oldRuntime = getTransportRuntime(sessionName);
+      if (oldRuntime) {
+        const replayedEntries = oldRuntime.requeueUnacknowledgedActiveAppendsFront?.() ?? [];
+        const preservation = preserveTransportRuntimeQueuesToResend(sessionName, oldRuntime, {
+          includeActive: false,
+          extraEntries: replayedEntries,
+        });
+        preservedQueueCount = preservation.afterCount;
+      } else {
+        preservedQueueCount = getResendCount(sessionName);
+      }
+    } else {
+      clearResend(sessionName);
+    }
+    const relaunchOptions = (preservedQueueCount > 0 || options?.cancelOrigin)
+      ? {
+          ...(preservedQueueCount > 0 ? { preserveTransportQueue: true } : {}),
+          ...(options?.cancelOrigin ? { cancelOrigin: options.cancelOrigin } : {}),
+        }
+      : undefined;
     const runWithDeferred = getSessionManagerOptional('runWithDeferredProcessHandoffDelivery');
     if (typeof runWithDeferred === 'function') {
       await runWithDeferred(sessionName, async () => {
-        await relaunchSessionWithSettings(currentRecord, { fresh: true, handoff: true });
+        if (relaunchOptions) {
+          await relaunchSessionWithSettings(currentRecord, { fresh: true, handoff: true }, relaunchOptions);
+        } else {
+          await relaunchSessionWithSettings(currentRecord, { fresh: true, handoff: true });
+        }
       });
+    } else if (relaunchOptions) {
+      await relaunchSessionWithSettings(currentRecord, { fresh: true, handoff: true }, relaunchOptions);
     } else {
       await relaunchSessionWithSettings(currentRecord, { fresh: true, handoff: true });
     }
@@ -2007,11 +2091,15 @@ export async function handoffSessionConversation(
     }
     return;
   }
-  const shouldAutoContinue = wasBusy;
+  const hasPreservedWork = preservePendingMessages
+    && preservedQueueCount > 0
+    && hasLiveWorkAfterWatchdogHandoff(sessionName);
+  const shouldAutoContinue = (forceAutoContinue || wasBusy) && !hasPreservedWork;
   const finalized = await finalizeConversationReset(sessionName, serverLink, record.sessionInstanceId, token, {
-    noticeCode: DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED,
-    noticeFallbackText: 'New conversation handed off.',
-    emitIdle: !shouldAutoContinue,
+    noticeCode: options?.noticeCode ?? DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED,
+    ...(options?.noticeParams ? { noticeParams: options.noticeParams } : {}),
+    noticeFallbackText: options?.noticeFallbackText ?? 'New conversation handed off.',
+    emitIdle: !shouldAutoContinue && !hasPreservedWork,
     deferMetadataSync: shouldAutoContinue,
   });
   if (!finalized || !shouldAutoContinue) {
@@ -2023,6 +2111,7 @@ export async function handoffSessionConversation(
     expectedResetToken: token,
     expectedStopGeneration: stopGeneration,
     serverLink,
+    ...(forceAutoContinue ? { forceContinueOnEmptyPack: true } : {}),
   });
 }
 

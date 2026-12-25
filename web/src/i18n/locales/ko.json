@@ -410,6 +410,8 @@
       "supervision_continue_failed": "⚠️ 작업을 자동으로 계속하지 못했습니다. 수동으로 계속하세요.",
       "codex_watchdog_recovered": "⚠️ Codex 감시기가 {{minutes}}분간 활동이 없는 턴을 중지하고 `continue`를 보냈습니다.",
       "agy_watchdog_recovered": "⚠️ Antigravity 감시기가 {{minutes}}분간 출력이 없는 정체 턴을 중지하고 자동 재개했습니다.",
+      "agy_watchdog_handoff_recovered": "⚠️ Antigravity 감시기가 {{minutes}}분간 출력이 없는 정체 턴을 중지하고 새 대화로 전환하여 자동 재개했습니다.",
+      "agy_watchdog_handoff_limit_reached": "⚠️ Antigravity 감시기 자동 핸드오프 한도({{minutes}}분 내 {{limit}}회)에 도달하여 정체 턴 중지 후 `continue` 전송으로 대체했습니다.",
       "memory_watchdog_recovered": "⚠️ 메모리 압축 감시기가 {{minutes}}분간 멈춘 턴을 중지하고 `continue`를 보냈습니다.",
       "transport_recovery_stopped": "⚠️ {{minutes}}분 동안 {{limit}}회 자동 재시작한 뒤 전송 복구를 중지했습니다.",
       "transport_recovering": "⏳ 공급자를 복구 중입니다. 대기 메시지 {{count}}개를 자동 재전송합니다.",

@@ -410,6 +410,8 @@
       "supervision_continue_failed": "⚠️ 自动化无法继续任务，需要手动继续。",
       "codex_watchdog_recovered": "⚠️ Codex 看门狗检测到 {{minutes}} 分钟无活动，已停止过期轮次并发送 `continue`。",
       "agy_watchdog_recovered": "⚠️ Antigravity 看门狗检测到 {{minutes}} 分钟无响应输出，已停止卡死轮次并自动恢复执行。",
+      "agy_watchdog_handoff_recovered": "⚠️ Antigravity 看门狗检测到 {{minutes}} 分钟无响应输出，已停止卡死轮次、切换新会话并自动续跑。",
+      "agy_watchdog_handoff_limit_reached": "⚠️ Antigravity 看门狗已达到自动切换新会话上限（{{minutes}} 分钟内 {{limit}} 次），已降级为停止卡死轮次并发送 `continue`。",
       "memory_watchdog_recovered": "⚠️ 记忆压缩看门狗检测到 {{minutes}} 分钟停滞，已停止该轮次并发送 `continue`。",
       "transport_recovery_stopped": "⚠️ 传输恢复在 {{minutes}} 分钟内自动重启 {{limit}} 次后停止。",
       "transport_recovering": "⏳ 提供商正在恢复；{{count}} 条排队消息将在恢复后自动重发。",

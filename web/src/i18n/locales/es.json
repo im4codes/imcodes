@@ -410,6 +410,8 @@
       "supervision_continue_failed": "⚠️ No se pudo continuar la tarea. Debes continuar manualmente.",
       "codex_watchdog_recovered": "⚠️ El monitor de Codex detuvo un turno inactivo tras {{minutes}} minutos y envió `continue`.",
       "agy_watchdog_recovered": "⚠️ El monitor de Antigravity detuvo un turno bloqueado tras {{minutes}} minuto(s) sin salida y lo reanudó automáticamente.",
+      "agy_watchdog_handoff_recovered": "⚠️ El monitor de Antigravity detuvo un turno bloqueado tras {{minutes}} minuto(s) sin salida, cambió a una nueva conversación y reanudó automáticamente.",
+      "agy_watchdog_handoff_limit_reached": "⚠️ El monitor de Antigravity alcanzó el límite de traspasos automáticos ({{limit}} en {{minutes}} minutos); volvió a detener el turno bloqueado y enviar `continue`.",
       "memory_watchdog_recovered": "⚠️ El monitor de compresión detuvo un turno atascado tras {{minutes}} minutos y envió `continue`.",
       "transport_recovery_stopped": "⚠️ La recuperación se detuvo tras {{limit}} reinicios automáticos en {{minutes}} minutos.",
       "transport_recovering": "⏳ El proveedor se está recuperando; {{count}} mensaje(s) en cola se reenviarán automáticamente.",

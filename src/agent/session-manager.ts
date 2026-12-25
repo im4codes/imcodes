@@ -50,6 +50,7 @@ import {
 } from './transport-restore-backoff.js';
 import {
   PROVIDER_ERROR_CODES,
+  type ProviderCancelOrigin,
   type RemoteSessionInfo,
   type SessionInfoUpdate,
   type TransportProvider,
@@ -1794,7 +1795,7 @@ const cancelledTransportStarts = new WeakSet<Promise<void>>();
 
 export async function stopTransportRuntimeSession(
   sessionName: string,
-  options: { preserveTransportQueue?: boolean } = {},
+  options: { preserveTransportQueue?: boolean; cancelOrigin?: ProviderCancelOrigin } = {},
 ): Promise<void> {
   // Stop must also fence a launch/restore whose provider id has not bound yet.
   for (const pending of [transportLaunchInFlight.get(sessionName), transportSessionRestoreInFlight.get(sessionName)]) {
@@ -1805,7 +1806,7 @@ export async function stopTransportRuntimeSession(
 
 async function detachTransportRuntimeSession(
   sessionName: string,
-  options: { preserveTransportQueue?: boolean } = {},
+  options: { preserveTransportQueue?: boolean; cancelOrigin?: ProviderCancelOrigin } = {},
 ): Promise<void> {
   clearTransportResendAuthorityRetry(sessionName);
   notifySessionTeardown(sessionName);
@@ -1817,7 +1818,10 @@ async function detachTransportRuntimeSession(
   await transportRuntime.kill(options);
 }
 
-async function teardownSessionRuntime(record: SessionRecord): Promise<void> {
+async function teardownSessionRuntime(
+  record: SessionRecord,
+  options?: { preserveTransportQueue?: boolean; cancelOrigin?: ProviderCancelOrigin },
+): Promise<void> {
   stopStructuredWatchers(record.name);
   unregisterSessionCodexProxyRoute(record.name, {
     expectedOwnerToken: buildSessionProxyOwnerToken(record),
@@ -1825,7 +1829,13 @@ async function teardownSessionRuntime(record: SessionRecord): Promise<void> {
   });
   const transportRuntime = transportRuntimes.get(record.name);
   if (transportRuntime) {
-    await stopTransportRuntimeSession(record.name).catch(() => {});
+    const stopOptions = options?.preserveTransportQueue || options?.cancelOrigin
+      ? {
+          ...(options.preserveTransportQueue ? { preserveTransportQueue: true } : {}),
+          ...(options.cancelOrigin ? { cancelOrigin: options.cancelOrigin } : {}),
+        }
+      : undefined;
+    await stopTransportRuntimeSession(record.name, stopOptions).catch(() => {});
     return;
   }
   if (rustPtyHost.hasSession(record.name)) {
@@ -1957,7 +1967,13 @@ function isPresetCompatibleAgentSwitch(sourceAgentType: string, targetAgentType:
 export async function relaunchSessionWithSettings(
   record: SessionRecord,
   overrides: SessionRelaunchOverrides = {},
-  options?: { deadlineAt?: number; preserveRestoreBackoffOnFailure?: boolean; beforeLaunchCommit?: () => boolean },
+  options?: {
+    deadlineAt?: number;
+    preserveRestoreBackoffOnFailure?: boolean;
+    beforeLaunchCommit?: () => boolean;
+    preserveTransportQueue?: boolean;
+    cancelOrigin?: ProviderCancelOrigin;
+  },
 ): Promise<void> {
   assertBeforeRestartDeadline(options?.deadlineAt);
   const deferProcessHandoffDelivery = (deferredProcessHandoffSessions.get(record.name) ?? 0) > 0;
@@ -2099,7 +2115,10 @@ export async function relaunchSessionWithSettings(
     && record.providerSessionId.length > 0;
 
   assertBeforeRestartDeadline(options?.deadlineAt);
-  await teardownSessionRuntime(record);
+  await teardownSessionRuntime(record, {
+    preserveTransportQueue: options?.preserveTransportQueue,
+    cancelOrigin: options?.cancelOrigin,
+  });
   assertSessionOwnership();
 
   let preparedTransportRuntime: TransportSessionRuntime | undefined;

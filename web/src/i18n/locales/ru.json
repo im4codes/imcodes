@@ -410,6 +410,8 @@
       "supervision_continue_failed": "⚠️ Не удалось продолжить задачу. Требуется ручное продолжение.",
       "codex_watchdog_recovered": "⚠️ Контроль Codex остановил зависший ход после {{minutes}} минут бездействия и отправил `continue`.",
       "agy_watchdog_recovered": "⚠️ Контроль Antigravity остановил зависший ход после {{minutes}} мин. без ответа и автоматически возобновил работу.",
+      "agy_watchdog_handoff_recovered": "⚠️ Контроль Antigravity остановил зависший ход после {{minutes}} мин. без ответа, передал контекст в новый диалог и автоматически продолжил работу.",
+      "agy_watchdog_handoff_limit_reached": "⚠️ Достигнут лимит автоматических передач Antigravity ({{limit}} за {{minutes}} мин.); выполнен переход к остановке зависшего хода и отправке `continue`.",
       "memory_watchdog_recovered": "⚠️ Контроль сжатия памяти остановил зависший ход через {{minutes}} минут и отправил `continue`.",
       "transport_recovery_stopped": "⚠️ Восстановление остановлено после {{limit}} автоперезапусков за {{minutes}} минут.",
       "transport_recovering": "⏳ Провайдер восстанавливается; {{count}} сообщений из очереди будут отправлены повторно.",
