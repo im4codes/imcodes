@@ -6254,4 +6254,169 @@ describe('App Workspace Aggregate integration', () => {
     expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_beta_delayed_agg_1');
     __resetDeliverableNavigationForTests();
   }, 20_000);
+
+  it('routes deliverable source jumps to authorized online shared main and sub-session targets without offline error or scrollToBottom, while rejecting explicitly offline shared servers', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableSourceJump,
+      requestDeliverableSourceJump,
+      subscribeDeliverableActionNotice,
+    } = await import('../src/deliverable-navigation.js');
+    __resetDeliverableNavigationForTests();
+    const now = Date.now();
+    sharedEntriesState.push(
+      {
+        id: 'entry-shared-b',
+        shareId: 'sh-shared-b',
+        role: 'participant',
+        status: 'active',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        target: { kind: 'main', sessionName: 'deck_shared_b' },
+        targetLabel: 'Shared B',
+        serverStatus: 'active',
+        lastHeartbeatAt: now,
+      },
+      {
+        id: 'entry-shared-sub',
+        shareId: 'sh-shared-sub',
+        role: 'participant',
+        status: 'active',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        target: { kind: 'subsession', subSessionId: 'shchild1' },
+        parentSessionName: 'deck_shared_b',
+        targetLabel: 'Shared Child',
+        serverStatus: 'active',
+        lastHeartbeatAt: now,
+      },
+      {
+        id: 'entry-shared-offline',
+        shareId: 'sh-shared-offline',
+        role: 'participant',
+        status: 'active',
+        serverId: 'srv-shared-off',
+        serverName: 'Offline Partner',
+        target: { kind: 'main', sessionName: 'deck_shared_off' },
+        targetLabel: 'Shared Off',
+        serverStatus: 'offline',
+        lastHeartbeatAt: now - 300_000,
+      },
+    );
+    const origFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/shares/open')) {
+        const body = init?.body ? JSON.parse(String(init.body)) as { target: Record<string, unknown> } : { target: {} };
+        const target = body.target;
+        if (target.kind === 'subsession' && target.subSessionId === 'shchild1') {
+          openedShareTargets.push(target);
+          return makeJsonResponse({
+            server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+            target: { serverId: 'srv-shared', kind: 'subsession', subSessionId: 'shchild1' },
+            coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['entry-shared-sub'] },
+            sessions: [{ sessionName: 'deck_shared_b', title: 'Shared B', state: 'idle', agentType: 'claude-code' }],
+            subSessions: [{
+              subSessionId: 'shchild1',
+              sessionName: 'deck_sub_shchild1',
+              parentSessionName: 'deck_shared_b',
+              title: 'Shared Child',
+              state: 'idle',
+              agentType: 'claude-code',
+              runtimeType: 'transport',
+            }],
+          });
+        }
+      }
+      return origFetch(input, init);
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('workspace-tab-server-srv-shared::deck_shared_b')).toBeTruthy();
+    });
+    chatScrollBottomCalls.length = 0;
+
+    const notices: Array<{ message: string; tone?: string }> = [];
+    const unsubNotice = subscribeDeliverableActionNotice((d) => notices.push({ message: d.message, tone: d.tone }));
+    try {
+      // 1. Authorized online shared main Workspace tab (not opened yet).
+      act(() => {
+        requestDeliverableSourceJump({
+          serverId: 'srv-shared',
+          sessionName: 'deck_shared_b',
+          eventId: 'evt_shared_main_1',
+          sourceSessionName: 'deck_alpha_brain',
+        });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(openedShareTargets).toContainEqual({ kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' });
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(notices).toHaveLength(0);
+      expect(chatScrollBottomCalls.filter((c) => c.id === 'deck_shared_b')).toHaveLength(0);
+      expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_shared_main_1');
+      __resetDeliverableNavigationForTests();
+
+      // 2. Direct authorized online shared sub-session (not opened yet).
+      chatScrollBottomCalls.length = 0;
+      act(() => {
+        requestDeliverableSourceJump({
+          serverId: 'srv-shared',
+          sessionName: 'deck_sub_shchild1',
+          eventId: 'evt_shared_sub_1',
+          sourceSessionName: 'deck_shared_b',
+        });
+      });
+      await waitFor(() => {
+        expect(openedShareTargets.some((t) => t.kind === 'subsession' && t.subSessionId === 'shchild1')).toBe(true);
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('subsession-window-shchild1').getAttribute('data-visible')).toBe('true');
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(openedShareTargets.some((t) => t.kind === 'subsession' && t.subSessionId === 'shchild1')).toBe(true);
+      expect(notices).toHaveLength(0);
+      expect(chatScrollBottomCalls.filter((c) => c.id === 'shchild1')).toHaveLength(0);
+      expect(chatScrollBottomCalls.filter((c) => c.id === 'deck_shared_b')).toHaveLength(0);
+      expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_shared_sub_1');
+      __resetDeliverableNavigationForTests();
+
+      // 3. Explicitly offline shared server emits offline notice without calling /api/shares/open.
+      const opensBeforeOffline = openedShareTargets.length;
+      act(() => {
+        requestDeliverableSourceJump({
+          serverId: 'srv-shared-off',
+          sessionName: 'deck_shared_off',
+          eventId: 'evt_shared_off_1',
+        });
+      });
+      await waitFor(() => {
+        expect(notices.some((n) => n.tone === 'error')).toBe(true);
+      });
+      expect(openedShareTargets).toHaveLength(opensBeforeOffline);
+      expect(peekPendingDeliverableSourceJump()).toBeNull();
+    } finally {
+      unsubNotice();
+    }
+  }, 20_000);
 });

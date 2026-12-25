@@ -6018,9 +6018,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     if (targetServerId !== serverId) {
       const serverInfo = deliverableServers.find((s) => s.id === targetServerId);
-      if (!serverInfo || serverInfo.online === false) {
+      // Only short-circuit when the local presence snapshot explicitly knows this server is offline;
+      // unknown IDs may be authorized shared/companion servers resolved by app.tsx.
+      if (serverInfo && serverInfo.online === false) {
         showDeliverableNotice(t('deliverables.serverOffline', {
-          server: serverInfo?.name || rec.serverName || targetServerId,
+          server: serverInfo.name || rec.serverName || targetServerId,
         }), 'error');
         return;
       }

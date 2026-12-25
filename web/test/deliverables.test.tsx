@@ -2137,4 +2137,45 @@ describe('ChatView deliverable entry-point integration', () => {
     });
     expect(peekPendingDeliverableSourceJump()).toBeNull();
   });
+
+  it('forwards cross-server jump for a serverId absent from local deliverableServers instead of rejecting it as offline', async () => {
+    const sharedRec = makeDeliverable({
+      id: 'del_shared_remote',
+      serverId: 'srv_shared_remote',
+      serverName: 'Partner Box',
+      sessionName: 'deck_shared_b',
+      sourceEventId: 'evt_shared_remote_1',
+      sourceEventTs: 40_000,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [sharedRec],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+
+    const view = render(h(ChatView, {
+      events: [],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_alpha_brain',
+      serverId: 'srv_local',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    const trigger = await view.findByTestId('deliverables-trigger');
+    fireEvent.click(trigger);
+    const jumpBtn = await view.findByText('deliverables.jumpToSource');
+    fireEvent.click(jumpBtn);
+
+    await waitFor(() => {
+      expect(peekPendingDeliverableSourceJump()?.serverId).toBe('srv_shared_remote');
+    });
+    expect(peekPendingDeliverableSourceJump()?.sessionName).toBe('deck_shared_b');
+    expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_shared_remote_1');
+    expect(view.container.textContent).not.toContain('deliverables.serverOffline');
+  });
 });
