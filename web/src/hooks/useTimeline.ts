@@ -1,5 +1,9 @@
 import { INCOGNITO_TIMELINE_PAYLOAD, isIncognitoSession } from '@shared/session-incognito-types.js';
-import { TASK_PAIR_AUTOMATION_KIND } from '@shared/task-pair.js';
+import {
+  MCP_EVENT_ANCHOR_TOLERANCE_MS,
+  isDeliverableTurnBoundaryEvent,
+  isQualifiedDeliverableReplyEvent,
+} from '../deliverable-capsule-matching.js';
 import {
   clearIncognitoTimelineRegistry,
   isIncognitoTimelineSession,
@@ -6007,59 +6011,52 @@ export function useTimeline(
       if (cacheKeyRef.current !== requestedKey || !beforeResult) return false;
       const preceding = beforeResult.events.filter(isTimelineHistoryEvent);
 
-      // The history API returns the newest N events in a range. To obtain the
-      // events immediately after an old pin, grow a bounded time window until
-      // it contains a successor; if the window itself overflows, shrink it
-      // until all rows fit and the ascending response really starts beside the
-      // anchor rather than at the newest edge of a huge conversation.
-      let following: TimelineEvent[] = [];
-      let spanMs = 60_000;
-      let emptyLowerSpanMs = 0;
-      let overflowingUpperSpanMs: number | null = null;
-      const newestUsefulTs = Math.max(eventTs + 2, Date.now() + 1);
-      for (let attempt = 0; attempt < 32; attempt += 1) {
-        const beforeTs = Math.min(newestUsefulTs, eventTs + spanMs);
-        const afterResult = await fetchTimelineHistoryHttp(serverId, sessionId, {
-          afterTs: Math.max(0, eventTs - 1),
-          beforeTs,
-          limit: MAX_FORWARD_PAGE_EVENTS,
-          timeoutMs: 12_000,
-          ...accountScopeOpts,
-        });
-        if (cacheKeyRef.current !== requestedKey || !afterResult) break;
-        const inWindow = afterResult.events.filter(isTimelineHistoryEvent);
-        if (afterResult.hasMore) {
-          overflowingUpperSpanMs = spanMs;
-          if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
-          spanMs = Math.max(
-            emptyLowerSpanMs + 1,
-            Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2),
-          );
-          continue;
-        }
-        const anchorIndex = normalizedEventId
-          ? inWindow.findIndex((event) => event.eventId === normalizedEventId)
-          : -1;
-        following = (anchorIndex >= 0
-          ? inWindow.slice(anchorIndex + 1)
-          : inWindow.filter((event) => (normalizedEventId ? event.ts > eventTs : event.ts >= eventTs)))
-          .slice(0, MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_AFTER);
-        if (following.length > 0 || beforeTs >= newestUsefulTs) break;
-        emptyLowerSpanMs = spanMs;
-        if (overflowingUpperSpanMs !== null) {
-          if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
-          spanMs = Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2);
-        } else {
-          spanMs = Math.min(
-            newestUsefulTs - eventTs,
-            Math.max(spanMs + 1, spanMs * 8),
-          );
-        }
-      }
-
-      if (cacheKeyRef.current !== requestedKey) return false;
+      // The history API returns the newest N events in a range.
       let context: TimelineEvent[];
+      const newestUsefulTs = Math.max(eventTs + 2, Date.now() + 1);
       if (normalizedEventId) {
+        let following: TimelineEvent[] = [];
+        let spanMs = 60_000;
+        let emptyLowerSpanMs = 0;
+        let overflowingUpperSpanMs: number | null = null;
+        for (let attempt = 0; attempt < 32; attempt += 1) {
+          const beforeTs = Math.min(newestUsefulTs, eventTs + spanMs);
+          const afterResult = await fetchTimelineHistoryHttp(serverId, sessionId, {
+            afterTs: Math.max(0, eventTs - 1),
+            beforeTs,
+            limit: MAX_FORWARD_PAGE_EVENTS,
+            timeoutMs: 12_000,
+            ...accountScopeOpts,
+          });
+          if (cacheKeyRef.current !== requestedKey || !afterResult) break;
+          const inWindow = afterResult.events.filter(isTimelineHistoryEvent);
+          if (afterResult.hasMore) {
+            overflowingUpperSpanMs = spanMs;
+            if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
+            spanMs = Math.max(
+              emptyLowerSpanMs + 1,
+              Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2),
+            );
+            continue;
+          }
+          const anchorIndex = inWindow.findIndex((event) => event.eventId === normalizedEventId);
+          following = (anchorIndex >= 0
+            ? inWindow.slice(anchorIndex + 1)
+            : inWindow.filter((event) => event.ts > eventTs))
+            .slice(0, MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_AFTER);
+          if (following.length > 0 || beforeTs >= newestUsefulTs) break;
+          emptyLowerSpanMs = spanMs;
+          if (overflowingUpperSpanMs !== null) {
+            if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
+            spanMs = Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2);
+          } else {
+            spanMs = Math.min(
+              newestUsefulTs - eventTs,
+              Math.max(spanMs + 1, spanMs * 8),
+            );
+          }
+        }
+        if (cacheKeyRef.current !== requestedKey) return false;
         const anchorIndex = preceding.findIndex((event) => event.eventId === normalizedEventId);
         if (anchorIndex < 0) return false;
         context = [
@@ -6067,18 +6064,17 @@ export function useTimeline(
           ...following,
         ];
       } else {
-        // Timestamp-only context lookup (e.g. new MCP deliverables without sourceEventId):
-        // include the owning turn boundary (latest non-automation user.message <= eventTs)
-        // plus any candidate events near eventTs and following replies, deduplicated by eventId.
-        const minCandidateTs = Math.max(0, eventTs - 1_500);
-        const hasNearPreceding = preceding.some((ev) => ev.ts >= minCandidateTs);
-        if (!hasNearPreceding && following.length === 0) return false;
+        // Timestamp-only context lookup (new MCP deliverables without sourceEventId):
+        // scan forward across bounded pages past intermediate tool/task-pair events until
+        // either a qualified assistant reply or the next real user.message boundary is found.
+        // Never treat arbitrary tool events as complete and never bridge across gaps to later turns.
+        const MAX_TS_CONTEXT_PAGES = 16;
+        const MAX_TS_CONTEXT_EVENTS = 600;
+        const minCandidateTs = Math.max(0, eventTs - MCP_EVENT_ANCHOR_TOLERANCE_MS);
         let turnStartIdx = -1;
         for (let i = preceding.length - 1; i >= 0; i -= 1) {
           const ev = preceding[i]!;
-          const isTurnBoundary = ev.type === 'user.message'
-            && !(ev.payload?.automation === true && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND);
-          if (isTurnBoundary && ev.ts <= eventTs) {
+          if (isDeliverableTurnBoundaryEvent(ev) && ev.ts <= eventTs) {
             turnStartIdx = i;
             break;
           }
@@ -6086,9 +6082,91 @@ export function useTimeline(
         const beforeSliceStart = turnStartIdx >= 0
           ? Math.min(turnStartIdx, Math.max(0, preceding.length - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE))
           : Math.max(0, preceding.length - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE);
+        const precedingSlice = preceding.slice(beforeSliceStart);
+        const hasPrecedingQualifiedReply = precedingSlice.some(
+          (ev) => ev.ts >= minCandidateTs && isQualifiedDeliverableReplyEvent(ev),
+        );
+
+        const collectedFollowing: TimelineEvent[] = [];
+        const seenFollowingIds = new Set<string>();
+        let foundQualifiedReply = hasPrecedingQualifiedReply;
+        let hitTurnBoundary = false;
+
+        if (!foundQualifiedReply) {
+          let cursorAfterTs = Math.max(0, eventTs - 1);
+          let spanMs = 60_000;
+          let emptyLowerSpanMs = 0;
+          let overflowingUpperSpanMs: number | null = null;
+          for (let req = 0; req < MAX_TS_CONTEXT_PAGES && collectedFollowing.length < MAX_TS_CONTEXT_EVENTS; req += 1) {
+            const beforeTs = Math.min(newestUsefulTs, cursorAfterTs + spanMs + 1);
+            const afterResult = await fetchTimelineHistoryHttp(serverId, sessionId, {
+              afterTs: cursorAfterTs,
+              beforeTs,
+              limit: MAX_FORWARD_PAGE_EVENTS,
+              timeoutMs: 12_000,
+              ...accountScopeOpts,
+            });
+            if (cacheKeyRef.current !== requestedKey || !afterResult) return false;
+            const inWindow = afterResult.events
+              .filter(isTimelineHistoryEvent)
+              .sort((a, b) => a.ts - b.ts);
+            if (afterResult.hasMore) {
+              overflowingUpperSpanMs = spanMs;
+              if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) break;
+              spanMs = Math.max(
+                emptyLowerSpanMs + 1,
+                Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2),
+              );
+              continue;
+            }
+            for (const ev of inWindow) {
+              if (seenFollowingIds.has(ev.eventId)) continue;
+              seenFollowingIds.add(ev.eventId);
+              if (ev.ts < eventTs) continue;
+              if (isDeliverableTurnBoundaryEvent(ev)) {
+                hitTurnBoundary = true;
+                break;
+              }
+              if (collectedFollowing.length < MAX_TS_CONTEXT_EVENTS) {
+                collectedFollowing.push(ev);
+              }
+              if (isQualifiedDeliverableReplyEvent(ev)) {
+                foundQualifiedReply = true;
+                break;
+              }
+            }
+            if (foundQualifiedReply || hitTurnBoundary || beforeTs >= newestUsefulTs) break;
+            if (overflowingUpperSpanMs !== null) {
+              emptyLowerSpanMs = spanMs;
+              if (overflowingUpperSpanMs - emptyLowerSpanMs <= 1) {
+                // Advance past the dense slice we just consumed rather than stalling.
+                cursorAfterTs = Math.max(cursorAfterTs, beforeTs - 2);
+                emptyLowerSpanMs = 0;
+                overflowingUpperSpanMs = null;
+                spanMs = 60_000;
+              } else {
+                spanMs = Math.floor((emptyLowerSpanMs + overflowingUpperSpanMs) / 2);
+              }
+            } else if (inWindow.length > 0) {
+              cursorAfterTs = Math.max(cursorAfterTs, beforeTs - 2);
+              emptyLowerSpanMs = 0;
+              spanMs = Math.min(newestUsefulTs - cursorAfterTs, Math.max(60_000, spanMs * 2));
+            } else {
+              emptyLowerSpanMs = spanMs;
+              spanMs = Math.min(
+                newestUsefulTs - cursorAfterTs,
+                Math.max(spanMs + 1, spanMs * 8),
+              );
+            }
+          }
+        }
+
+        if (cacheKeyRef.current !== requestedKey) return false;
+        if (!foundQualifiedReply) return false;
+
         const seenIds = new Set<string>();
         context = [];
-        for (const ev of [...preceding.slice(beforeSliceStart), ...following]) {
+        for (const ev of [...precedingSlice, ...collectedFollowing]) {
           if (seenIds.has(ev.eventId)) continue;
           seenIds.add(ev.eventId);
           context.push(ev);

@@ -4228,13 +4228,30 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     recordCreatedAt?: number;
   } | null>(null);
   const [tsLocateRevision, setTsLocateRevision] = useState(0);
-  const tsLocateLoadAttemptRef = useRef<{ key: string; status: 'loading' | 'done' | 'failed' } | null>(null);
+  const nextLocalDeliverableLocateIdRef = useRef(1);
+  const mountedRef = useRef(true);
+  const activeLocateScopeRef = useRef<{ requestId: string; sessionScope: string } | null>(null);
+  const tsLocateLoadAttemptRef = useRef<{
+    requestId: string;
+    sessionScope: string;
+    status: 'loading' | 'done' | 'failed';
+    promise: Promise<boolean>;
+  } | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeLocateScopeRef.current = null;
+      tsLocateLoadAttemptRef.current = null;
+    };
+  }, []);
   const [filePanelRevealDir, setFilePanelRevealDir] = useState<string | null>(null);
   useEffect(() => {
     setHeaderPopover(null);
     setFocusDeliverableId(null);
     setDeliverableActionNotice(null);
     setPendingDeliverableLocate(null);
+    activeLocateScopeRef.current = null;
     tsLocateLoadAttemptRef.current = null;
     setFilePanelRevealDir(null);
   }, [sessionId, serverId]);
@@ -6084,6 +6101,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       pendingEngageFollowRef.current = false;
       pendingGrowthRepinRef.current = false;
       setPendingDeliverableLocate({
+        requestId: `dloc_${nextLocalDeliverableLocateIdRef.current++}`,
         eventId: normalizedEventId,
         eventTs: rec.sourceEventTs,
         record: rec,
@@ -6259,7 +6277,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         pendingEngageFollowRef.current = false;
         pendingGrowthRepinRef.current = false;
         setPendingDeliverableLocate({
-          requestId: req.requestId,
+          requestId: req.requestId || `dloc_${nextLocalDeliverableLocateIdRef.current++}`,
           eventId: req.eventId ?? null,
           eventTs: req.eventTs,
           deliverableId: req.deliverableId,
@@ -6274,8 +6292,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, [deliverablesEnabled, serverId, sessionId, visible]);
 
   useEffect(() => {
-    if (!pendingDeliverableLocate) return undefined;
-    const clearKey = pendingDeliverableLocate.requestId ?? pendingDeliverableLocate.eventId ?? null;
+    if (!pendingDeliverableLocate) {
+      activeLocateScopeRef.current = null;
+      return undefined;
+    }
+    const requestId = pendingDeliverableLocate.requestId
+      ?? pendingDeliverableLocate.eventId
+      ?? `dloc_${nextLocalDeliverableLocateIdRef.current++}`;
+    const sessionScope = `${serverId ?? ''}\u0001${sessionId ?? ''}`;
+    activeLocateScopeRef.current = { requestId, sessionScope };
+    const clearKey = requestId;
     const normalizedEventId = typeof pendingDeliverableLocate.eventId === 'string' && pendingDeliverableLocate.eventId.trim().length > 0
       ? pendingDeliverableLocate.eventId.trim()
       : null;
@@ -6372,40 +6398,58 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
 
       // Next, if history may hold the owning turn/reply, fetch timestamp-bounded context once per request.
-      const requestScopeKey = `${serverId ?? ''}\u0001${sessionId ?? ''}\u0001${clearKey ?? ''}\u0001${anchorTs}`;
+      // Bind promise completion strictly to (requestId, sessionScope, mountedRef) rather than effect cleanup
+      // so ordinary streaming rerenders never strand an in-flight locate request.
       if (onLoadMessageContext && (hasOlderHistory || rawSourceEvents.length === 0 || rawSourceEvents[0]!.ts > anchorTs)) {
         const priorAttempt = tsLocateLoadAttemptRef.current;
-        if (!priorAttempt || priorAttempt.key !== requestScopeKey) {
-          tsLocateLoadAttemptRef.current = { key: requestScopeKey, status: 'loading' };
-          let cancelled = false;
-          void onLoadMessageContext(null, anchorTs).then((loaded) => {
-            if (cancelled || tsLocateLoadAttemptRef.current?.key !== requestScopeKey) return;
+        if (!priorAttempt || priorAttempt.requestId !== requestId || priorAttempt.sessionScope !== sessionScope) {
+          const isCurrent = () => (
+            mountedRef.current
+            && activeLocateScopeRef.current?.requestId === requestId
+            && activeLocateScopeRef.current?.sessionScope === sessionScope
+            && tsLocateLoadAttemptRef.current?.requestId === requestId
+            && tsLocateLoadAttemptRef.current?.sessionScope === sessionScope
+          );
+          const finalizeFailure = () => {
+            if (!isCurrent()) return;
+            tsLocateLoadAttemptRef.current = null;
+            activeLocateScopeRef.current = null;
+            clearPendingDeliverableSourceJump(clearKey);
+            setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
+            showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+          };
+          const promise = Promise.resolve().then(() => onLoadMessageContext(null, anchorTs));
+          tsLocateLoadAttemptRef.current = {
+            requestId,
+            sessionScope,
+            status: 'loading',
+            promise,
+          };
+          void promise.then((loaded) => {
+            if (!isCurrent()) return;
             if (!loaded) {
-              tsLocateLoadAttemptRef.current = { key: requestScopeKey, status: 'failed' };
-              clearPendingDeliverableSourceJump(clearKey);
-              setPendingDeliverableLocate(null);
-              showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+              finalizeFailure();
               return;
             }
-            tsLocateLoadAttemptRef.current = { key: requestScopeKey, status: 'done' };
+            tsLocateLoadAttemptRef.current = {
+              requestId,
+              sessionScope,
+              status: 'done',
+              promise,
+            };
             setTsLocateRevision((n) => n + 1);
-          }).catch(() => {
-            if (cancelled || tsLocateLoadAttemptRef.current?.key !== requestScopeKey) return;
-            tsLocateLoadAttemptRef.current = { key: requestScopeKey, status: 'failed' };
-            clearPendingDeliverableSourceJump(clearKey);
-            setPendingDeliverableLocate(null);
-            showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+          }, () => {
+            finalizeFailure();
           });
-          return () => {
-            cancelled = true;
-          };
+          return undefined;
         }
         if (priorAttempt.status === 'loading') return undefined;
       }
 
       tsLocateLoadAttemptRef.current = null;
+      activeLocateScopeRef.current = null;
       clearPendingDeliverableSourceJump(clearKey);
-      setPendingDeliverableLocate(null);
+      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
       showDeliverableNotice(t('deliverables.locateFailed'), 'error');
       return undefined;
     }
@@ -6415,10 +6459,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       target.classList.add('chat-pin-located');
       window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
       clearPendingDeliverableSourceJump(clearKey);
-      setPendingDeliverableLocate(null);
+      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
     }, () => {
       clearPendingDeliverableSourceJump(clearKey);
-      setPendingDeliverableLocate(null);
+      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
       showDeliverableNotice(t('deliverables.locateFailed'), 'error');
     }, pendingDeliverableLocate.eventTs ?? undefined);
   }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, viewItems, workdir]);

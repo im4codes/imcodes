@@ -1,6 +1,28 @@
 import { DELIVERABLE_SOURCES, type DeliverableRecord } from '@shared/deliverables.js';
+import { TASK_PAIR_AUTOMATION_KIND } from '@shared/task-pair.js';
+import { parseTaskPairNotification } from '@shared/task-pair-notification.js';
 
-const MCP_EVENT_ANCHOR_TOLERANCE_MS = 1_500;
+export const MCP_EVENT_ANCHOR_TOLERANCE_MS = 1_500;
+
+export function isDeliverableTurnBoundaryEvent(ev: {
+  type: string;
+  payload?: Record<string, unknown>;
+}): boolean {
+  return ev.type === 'user.message'
+    && !(ev.payload?.automation === true && ev.payload?.automationKind === TASK_PAIR_AUTOMATION_KIND);
+}
+
+export function isQualifiedDeliverableReplyEvent(ev: {
+  type: string;
+  hidden?: boolean;
+  payload?: Record<string, unknown>;
+}): boolean {
+  if (ev.hidden || ev.type !== 'assistant.text') return false;
+  if (ev.payload?.taskPairNotification) return false;
+  const text = typeof ev.payload?.text === 'string' ? ev.payload.text : '';
+  if (parseTaskPairNotification(text)) return false;
+  return text.trim().length > 0 || Boolean(ev.payload?.executionState);
+}
 
 export interface DeliverableTimelineAnchorItem {
   key: string;
@@ -231,6 +253,7 @@ function pickFallbackBlockForTimestamp(
   turns: readonly TurnBucket[],
   anchorTs: number,
   toleranceMs = 0,
+  allowSameTurnFallback = false,
 ): { key: string; eventId?: string } | null {
   if (turns.length === 0) return null;
   const turn = findTurnForAnchorTs(turns, anchorTs);
@@ -238,12 +261,20 @@ function pickFallbackBlockForTimestamp(
 
   if (turn.assistantBlocks.length > 0) {
     // Select the first non-task-pair assistant block in this turn that ends at or after
-    // anchorTs - toleranceMs. If no qualified reply has arrived yet, return null so
-    // timestamp-only MCP deliverables wait for the upcoming reply instead of flashing
-    // onto an earlier completed message.
+    // anchorTs - toleranceMs. New timestamp-only MCP records wait (return null) until a
+    // qualified reply arrives instead of flashing onto an earlier completed message.
     const minEndTs = toleranceMs > 0 ? Math.max(0, anchorTs - toleranceMs) : anchorTs;
     for (const b of turn.assistantBlocks) {
       if (b.endTs >= minEndTs) return b;
+    }
+    // Legacy dual-null MCP records (both sourceEventId and sourceEventTs missing from
+    // pre-fix DB rows) keep their same-turn fallback so closed turns never lose capsules.
+    if (allowSameTurnFallback) {
+      for (let i = turn.assistantBlocks.length - 1; i >= 0; i -= 1) {
+        if (turn.assistantBlocks[i]!.startTs <= anchorTs) {
+          return turn.assistantBlocks[i]!;
+        }
+      }
     }
   }
 
@@ -341,9 +372,10 @@ function resolveSingleWithIndices(
   }
 
   // Fallback for AI/MCP deliverables (and manual items) with no sourceEventId at all.
-  const anchorTs = typeof record.sourceEventTs === 'number' && Number.isFinite(record.sourceEventTs) && record.sourceEventTs > 0
-    ? record.sourceEventTs
-    : record.createdAt;
+  const hasExplicitEventTs = typeof record.sourceEventTs === 'number'
+    && Number.isFinite(record.sourceEventTs)
+    && record.sourceEventTs > 0;
+  const anchorTs = hasExplicitEventTs ? record.sourceEventTs! : record.createdAt;
   if (!Number.isFinite(anchorTs) || anchorTs <= 0) return null;
   // Never attach an older deliverable onto the first visible reply when the
   // deliverable predates the loaded/visible window.
@@ -351,7 +383,10 @@ function resolveSingleWithIndices(
     return null;
   }
   const toleranceMs = record.source === DELIVERABLE_SOURCES.MCP ? MCP_EVENT_ANCHOR_TOLERANCE_MS : 0;
-  const block = pickFallbackBlockForTimestamp(idx.turns, anchorTs, toleranceMs);
+  // Only legacy dual-null MCP records (neither sourceEventId nor sourceEventTs saved)
+  // may fall back to an earlier reply in the same turn when no newer reply exists.
+  const allowSameTurnFallback = record.source === DELIVERABLE_SOURCES.MCP && !hasExplicitEventTs;
+  const block = pickFallbackBlockForTimestamp(idx.turns, anchorTs, toleranceMs, allowSameTurnFallback);
   return block ? { itemKey: block.key, eventId: block.eventId } : null;
 }
 

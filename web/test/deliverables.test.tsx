@@ -2704,4 +2704,156 @@ describe('ChatView deliverable entry-point integration', () => {
     }, { timeout: 2_000 });
     expect(peekPendingDeliverableSourceJump()).toBeNull();
   });
+
+  it('survives streaming rerenders during timestamp-only context load, supports retries after false/reject, and ignores stale completions', async () => {
+    const recA = makeDeliverable({
+      id: 'del_race_a',
+      title: 'Race Pack A',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 1_200,
+      createdAt: 1_200,
+    });
+    const recB = makeDeliverable({
+      id: 'del_race_b',
+      title: 'Race Pack B',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 2_200,
+      createdAt: 2_200,
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [recA, recB],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 2, pinned: 0, currentSession: 2 },
+    });
+
+    const recent: TimelineEvent[] = [
+      { eventId: 'evt_r1', type: 'assistant.text', ts: 20_000, source: 'daemon', confidence: 'high', payload: { text: 'Recent' } },
+    ];
+    const oldTurnB: TimelineEvent[] = [
+      { eventId: 'evt_ub', type: 'user.message', ts: 2_000, source: 'user', confidence: 'high', payload: { text: 'Ask B' } },
+      { eventId: 'evt_fb', type: 'assistant.text', ts: 2_500, source: 'daemon', confidence: 'high', payload: { text: 'Answer B' } },
+    ];
+
+    const pendingCalls: Array<{
+      ts: number;
+      resolve: (v: boolean) => void;
+      reject: (e: unknown) => void;
+    }> = [];
+    const onLoadMessageContext = vi.fn((eid: string | null, ts: number) => {
+      expect(eid).toBeNull();
+      return new Promise<boolean>((resolve, reject) => {
+        pendingCalls.push({ ts, resolve, reject });
+      });
+    });
+
+    const view = render(h(ChatView, {
+      events: recent,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+
+    const clickJump = async (delivId: string) => {
+      fireEvent.click(await view.findByTestId('deliverables-trigger'));
+      const cards = await view.findAllByTestId('deliverables-card');
+      const card = cards.find((c) => c.getAttribute('data-deliverable-id') === delivId)!;
+      const btn = Array.from(card.querySelectorAll('button')).find((b) => b.textContent?.includes('deliverables.jumpToSource'))!;
+      fireEvent.click(btn);
+    };
+
+    // 1. Click A, append a streaming message while load is in-flight, then resolve false -> must fail & clear cleanly.
+    await clickJump('del_race_a');
+    await waitFor(() => expect(pendingCalls).toHaveLength(1));
+    view.rerender(h(ChatView, {
+      events: [
+        ...recent,
+        { eventId: 'evt_stream_mid', type: 'assistant.text', ts: 20_500, source: 'daemon', confidence: 'high', payload: { text: 'Streaming...', streaming: true } },
+      ],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+    pendingCalls[0]!.resolve(false);
+    await waitFor(() => expect(view.container.textContent).toContain('deliverables.locateFailed'));
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+
+    // 2. Retry SAME deliverable A -> must issue a fresh request; reject -> must finalize failure cleanly.
+    await clickJump('del_race_a');
+    await waitFor(() => expect(pendingCalls).toHaveLength(2));
+    pendingCalls[1]!.reject(new Error('network_down'));
+    await waitFor(() => expect(onLoadMessageContext).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(peekPendingDeliverableSourceJump()).toBeNull());
+
+    // 3. Start A, replace with B before A settles -> A settling false must NOT clear B; B locates cleanly.
+    await clickJump('del_race_a');
+    await waitFor(() => expect(pendingCalls).toHaveLength(3));
+    await clickJump('del_race_b');
+    await waitFor(() => expect(pendingCalls).toHaveLength(4));
+    expect(pendingCalls[3]!.ts).toBe(2_200);
+    pendingCalls[2]!.resolve(false);
+    // B must still resolve and highlight evt_fb when its own load succeeds.
+    view.rerender(h(ChatView, {
+      events: [...oldTurnB, ...recent],
+      loading: false,
+      visible: true,
+      sessionId: 'deck_demo_brain',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+    pendingCalls[3]!.resolve(true);
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-event-id="evt_fb"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
+
+  it('preserves legacy dual-null MCP records in closed turns while keeping new timestamp-only MCP records unattached', () => {
+    const closedTurn = [
+      { key: 'u0', type: 'event' as const, eventId: 'evt_u0', eventType: 'user.message', ts: 1_000, lastTs: 1_000 },
+      { key: 'b0', type: 'assistant-block' as const, eventIds: ['evt_b0'], ts: 1_900, lastTs: 2_000 },
+      { key: 'u1', type: 'event' as const, eventId: 'evt_u1', eventType: 'user.message', ts: 12_000, lastTs: 12_000 },
+    ];
+    const legacyDualNull = makeDeliverable({
+      id: 'del_legacy_dual_null',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: null,
+      createdAt: 9_000,
+    });
+    const newTsOnly = makeDeliverable({
+      id: 'del_new_ts_only',
+      source: DELIVERABLE_SOURCES.MCP,
+      sourceEventId: null,
+      sourceEventTs: 9_000,
+      createdAt: 9_000,
+    });
+
+    const mapped = matchDeliverablesToTimelineItems(
+      [legacyDualNull, newTsOnly],
+      closedTurn,
+      'srv_1',
+      'deck_demo_brain',
+    );
+    expect(mapped.get('b0')?.map((d) => d.id)).toEqual(['del_legacy_dual_null']);
+    expect(resolveDeliverableAnchorTarget(legacyDualNull, closedTurn, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_b0');
+    expect(resolveDeliverableAnchorTarget(newTsOnly, closedTurn, 'srv_1', 'deck_demo_brain')).toBeNull();
+  });
 });

@@ -177,8 +177,8 @@ describe('useTimeline pinned-message context loading', () => {
         }
         return {
           events: [
-            { ...event('turn-user', 9_000, 'ship it', sessionName), type: 'user.message' as const },
-            event('turn-old-reply', 9_200, 'earlier note', sessionName),
+            { ...event('turn-user', 7_500, 'ship it', sessionName), type: 'user.message' as const },
+            event('turn-old-reply', 8_000, 'earlier note', sessionName),
           ],
           hasMore: false,
         };
@@ -212,5 +212,145 @@ describe('useTimeline pinned-message context loading', () => {
       expect(ids).toContain('turn-user');
       expect(ids).toContain('turn-final');
     });
+  });
+
+  it('scans timestamp-only context past tool/task events across >60s and >20 events, and refuses to cross turn boundaries', async () => {
+    const { resolveDeliverableAnchorTarget } = await import('../src/deliverable-capsule-matching.js');
+    const { DELIVERABLE_SOURCES } = await import('@shared/deliverables.js');
+
+    // Case A: tool.result at +1s inside first 60s window; real reply at +65s.
+    const sessionA = 'deck_pin_ts_65s';
+    fetchHistoryMock.mockImplementation(async (
+      _serverId: string,
+      _sessionName: string,
+      options: { afterTs?: number; beforeTs?: number },
+    ) => {
+      if (options.afterTs === undefined) {
+        return {
+          events: [{ ...event('a-user', 9_000, 'go', sessionA), type: 'user.message' as const }],
+          hasMore: false,
+        };
+      }
+      const after = options.afterTs ?? 0;
+      const before = options.beforeTs ?? 0;
+      const rows = [
+        { ...event('a-tool', 11_000, 'tool output', sessionA), type: 'tool.result' as const },
+        event('a-reply', 75_000, 'final 65s reply', sessionA),
+      ].filter((e) => e.ts > after && e.ts < before);
+      return { events: rows, hasMore: false };
+    });
+    let tlA: ReturnType<typeof useTimeline> | null = null;
+    function ProbeA() {
+      tlA = useTimeline(sessionA, null, 'srv-pin-context', { isActiveSession: false });
+      return <div data-testid="events-a">{tlA.events.map((i) => i.eventId).join('|')}</div>;
+    }
+    const viewA = render(<ProbeA />);
+    await act(async () => {
+      await expect(tlA!.loadMessageContext(null, 10_000)).resolves.toBe(true);
+    });
+    await waitFor(() => expect(screen.getByTestId('events-a').textContent).toContain('a-reply'));
+    const anchorA = resolveDeliverableAnchorTarget(
+      {
+        id: 'd-a',
+        serverId: 'srv-pin-context',
+        serverName: null,
+        sessionName: sessionA,
+        projectName: null,
+        projectDir: null,
+        sourceEventId: null,
+        sourceEventTs: 10_000,
+        title: 'A',
+        summary: '',
+        tags: [],
+        dedupKey: null,
+        source: DELIVERABLE_SOURCES.MCP,
+        pinned: false,
+        pinnedAt: null,
+        createdAt: 10_000,
+        updatedAt: 10_000,
+        items: [],
+      },
+      tlA!.events.map((ev) => ({
+        key: ev.eventId,
+        type: ev.type === 'assistant.text' ? 'assistant-block' as const : 'event' as const,
+        eventId: ev.eventId,
+        eventIds: [ev.eventId],
+        eventType: ev.type,
+        ts: ev.ts,
+        lastTs: ev.ts,
+      })),
+      'srv-pin-context',
+      sessionA,
+    );
+    expect(anchorA?.eventId).toBe('a-reply');
+    viewA.unmount();
+
+    // Case B: 22 intermediate tool/task events before final reply inside 60s.
+    const sessionB = 'deck_pin_ts_22tools';
+    const manyTools = Array.from({ length: 22 }, (_, i) => ({
+      ...event(`b-tool-${i}`, 10_100 + i * 100, `tool ${i}`, sessionB),
+      type: i % 2 === 0 ? 'tool.call' as const : 'tool.result' as const,
+    }));
+    fetchHistoryMock.mockImplementation(async (
+      _serverId: string,
+      _sessionName: string,
+      options: { afterTs?: number; beforeTs?: number },
+    ) => {
+      if (options.afterTs === undefined) {
+        return {
+          events: [{ ...event('b-user', 9_000, 'go', sessionB), type: 'user.message' as const }],
+          hasMore: false,
+        };
+      }
+      return {
+        events: [...manyTools, event('b-reply', 15_000, 'final after 22 tools', sessionB)],
+        hasMore: false,
+      };
+    });
+    let tlB: ReturnType<typeof useTimeline> | null = null;
+    function ProbeB() {
+      tlB = useTimeline(sessionB, null, 'srv-pin-context', { isActiveSession: false });
+      return <div data-testid="events-b">{tlB.events.map((i) => i.eventId).join('|')}</div>;
+    }
+    const viewB = render(<ProbeB />);
+    await act(async () => {
+      await expect(tlB!.loadMessageContext(null, 10_000)).resolves.toBe(true);
+    });
+    await waitFor(() => expect(screen.getByTestId('events-b').textContent).toContain('b-reply'));
+    viewB.unmount();
+
+    // Case C: next user.message boundary arrives before any qualified reply -> returns false (no cross-turn match).
+    const sessionC = 'deck_pin_ts_boundary';
+    fetchHistoryMock.mockImplementation(async (
+      _serverId: string,
+      _sessionName: string,
+      options: { afterTs?: number; beforeTs?: number },
+    ) => {
+      if (options.afterTs === undefined) {
+        return {
+          events: [{ ...event('c-user', 9_000, 'go', sessionC), type: 'user.message' as const }],
+          hasMore: false,
+        };
+      }
+      return {
+        events: [
+          { ...event('c-tool', 10_500, 'tool', sessionC), type: 'tool.result' as const },
+          { ...event('c-next-user', 11_000, 'next turn', sessionC), type: 'user.message' as const },
+          event('c-other-reply', 11_500, 'unrelated next turn reply', sessionC),
+        ],
+        hasMore: false,
+      };
+    });
+    let tlC: ReturnType<typeof useTimeline> | null = null;
+    function ProbeC() {
+      tlC = useTimeline(sessionC, null, 'srv-pin-context', { isActiveSession: false });
+      return <div data-testid="events-c">{tlC.events.map((i) => i.eventId).join('|')}</div>;
+    }
+    const viewC = render(<ProbeC />);
+    await act(async () => {
+      await expect(tlC!.loadMessageContext(null, 10_000)).resolves.toBe(false);
+    });
+    expect(screen.getByTestId('events-c').textContent).not.toContain('c-other-reply');
+    viewC.unmount();
   });
 });
