@@ -1713,6 +1713,9 @@ interface TcpTunnelSessionState {
   closed: boolean;
   pausedUplink: boolean;
   uplinkDrainTimer: ReturnType<typeof setTimeout> | null;
+  pausedDownlink: boolean;
+  pausedDownlinkStreamIds: Set<number>;
+  downlinkDrainTimer: ReturnType<typeof setTimeout> | null;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   connToStream: Map<number, number>;
   drainingStreams: Set<number>;
@@ -22344,10 +22347,108 @@ export class WsBridge {
     return Math.max(0, limits.bridgeWsHardCapBytes - headroom);
   }
 
+  private getDownlinkHighWaterBytes(limits: TcpTunnelRuntimeLimits): number {
+    const normalBudget = this.getEffectiveTcpFrameBudget(limits, 'normal');
+    return Math.max(1, Math.min(limits.bridgeWsHighWaterBytes, Math.floor(normalBudget / 2)));
+  }
+
+  private sendDaemonDownlinkControlFrame(
+    streamId: number,
+    op: typeof TCP_TUNNEL_OP.PAUSE | typeof TCP_TUNNEL_OP.RESUME,
+    expectedGeneration: number,
+  ): 'sent' | 'saturated' | 'send_failed' | 'offline' {
+    const res = this.trySendDaemonTcpFrameBudgeted(
+      null,
+      packDaemonTcpTunnelFrame(streamId, op),
+      'close',
+      expectedGeneration,
+    );
+    if (res === 'send_failed') {
+      this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed', terminate: true });
+    }
+    return res;
+  }
+
+  private pauseTcpTunnelDownlinkStream(session: TcpTunnelSessionState, streamId: number): void {
+    if (
+      session.closed
+      || !this.isSessionActiveForCurrentDaemon(session)
+      || session.pausedDownlinkStreamIds.has(streamId)
+    ) {
+      return;
+    }
+    const stream = this.tcpTunnelStreams.get(streamId);
+    if (!stream || stream.session !== session || stream.daemonFin || stream.finCompleted || stream.pendingAbort) {
+      return;
+    }
+    const res = this.sendDaemonDownlinkControlFrame(streamId, TCP_TUNNEL_OP.PAUSE, session.daemonGeneration);
+    if (res === 'sent') {
+      session.pausedDownlinkStreamIds.add(streamId);
+    }
+  }
+
+  private scheduleTcpTunnelDownlinkResume(session: TcpTunnelSessionState): void {
+    if (session.closed || session.downlinkDrainTimer) return;
+    const timer = setTimeout(() => {
+      session.downlinkDrainTimer = null;
+      if (session.closed || !this.isSessionActiveForCurrentDaemon(session)) {
+        session.pausedDownlink = false;
+        session.pausedDownlinkStreamIds.clear();
+        return;
+      }
+      const limits = this.getTcpTunnelLimits();
+      const resumeAt = Math.floor(this.getDownlinkHighWaterBytes(limits) / 2);
+      const buffered = typeof session.ws.bufferedAmount === 'number' ? session.ws.bufferedAmount : 0;
+      if (buffered < resumeAt) {
+        session.pausedDownlink = false;
+        for (const streamId of [...session.pausedDownlinkStreamIds]) {
+          const stream = this.tcpTunnelStreams.get(streamId);
+          if (
+            !stream
+            || stream.session !== session
+            || stream.daemonFin
+            || stream.finCompleted
+            || stream.pendingAbort
+          ) {
+            session.pausedDownlinkStreamIds.delete(streamId);
+            continue;
+          }
+          const res = this.sendDaemonDownlinkControlFrame(streamId, TCP_TUNNEL_OP.RESUME, session.daemonGeneration);
+          if (res === 'sent' || res === 'offline') {
+            session.pausedDownlinkStreamIds.delete(streamId);
+          }
+        }
+        if (session.pausedDownlinkStreamIds.size > 0 && !session.closed && this.isSessionActiveForCurrentDaemon(session)) {
+          this.scheduleTcpTunnelDownlinkResume(session);
+        }
+        return;
+      }
+      this.scheduleTcpTunnelDownlinkResume(session);
+    }, 20);
+    timer.unref?.();
+    session.downlinkDrainTimer = timer;
+  }
+
+  private maybePauseTcpTunnelDownlink(
+    session: TcpTunnelSessionState,
+    projectedBuffered: number,
+    limits: TcpTunnelRuntimeLimits,
+  ): void {
+    if (session.closed || !this.isSessionActiveForCurrentDaemon(session)) return;
+    const highWater = this.getDownlinkHighWaterBytes(limits);
+    if (projectedBuffered < highWater) return;
+    session.pausedDownlink = true;
+    for (const streamId of session.connToStream.values()) {
+      this.pauseTcpTunnelDownlinkStream(session, streamId);
+    }
+    this.scheduleTcpTunnelDownlinkResume(session);
+  }
+
   private sendClientTcpFrame(
     session: TcpTunnelSessionState,
     frame: Uint8Array,
     priority: TcpTunnelFramePriority = 'normal',
+    isData = false,
   ): boolean {
     if (session.ws.readyState !== WebSocket.OPEN) return false;
     const limits = this.getTcpTunnelLimits();
@@ -22361,6 +22462,11 @@ export class WsBridge {
     }
     try {
       session.ws.send(frame);
+      if (isData && priority === 'normal') {
+        const afterBuffered = typeof session.ws.bufferedAmount === 'number' ? session.ws.bufferedAmount : 0;
+        const projectedBuffered = Math.max(buffered + frame.byteLength, afterBuffered);
+        this.maybePauseTcpTunnelDownlink(session, projectedBuffered, limits);
+      }
       return true;
     } catch {
       this.cleanupTcpTunnelSession(session);
@@ -22492,6 +22598,7 @@ export class WsBridge {
       session.connToStream.delete(stream.connId);
     }
     session.drainingStreams.delete(stream.streamId);
+    session.pausedDownlinkStreamIds.delete(stream.streamId);
     const canNotifyDaemon =
       this.isDaemonConnected()
       && session.daemonGeneration === this.daemonGeneration
@@ -22532,6 +22639,7 @@ export class WsBridge {
       stream.session.connToStream.delete(stream.connId);
     }
     stream.session.drainingStreams.add(stream.streamId);
+    stream.session.pausedDownlinkStreamIds.delete(stream.streamId);
   }
 
   private releaseStreamCompletely(stream: TcpTunnelStreamState): void {
@@ -22539,6 +22647,7 @@ export class WsBridge {
       stream.session.connToStream.delete(stream.connId);
     }
     stream.session.drainingStreams.delete(stream.streamId);
+    stream.session.pausedDownlinkStreamIds.delete(stream.streamId);
     this.tcpTunnelStreams.delete(stream.streamId);
   }
 
@@ -22654,6 +22763,9 @@ export class WsBridge {
       closed: false,
       pausedUplink: false,
       uplinkDrainTimer: null,
+      pausedDownlink: false,
+      pausedDownlinkStreamIds: new Set(),
+      downlinkDrainTimer: null,
       expiryTimer: null,
       connToStream: new Map(),
       drainingStreams: new Set(),
@@ -22860,13 +22972,16 @@ export class WsBridge {
     if (parsed.op === TCP_TUNNEL_OP.OPENED) {
       if (stream.finCompleted) return;
       this.sendClientTcpFrame(session, packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.OPENED), 'normal');
+      if (session.pausedDownlink) {
+        this.pauseTcpTunnelDownlinkStream(session, stream.streamId);
+      }
       return;
     }
 
     if (parsed.op === TCP_TUNNEL_OP.DATA) {
       if (stream.daemonFin || stream.finCompleted) return;
       const clientFrame = packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.DATA, parsed.payload);
-      this.sendClientTcpFrame(session, clientFrame, 'normal');
+      this.sendClientTcpFrame(session, clientFrame, 'normal', true);
       return;
     }
 
@@ -22902,6 +23017,12 @@ export class WsBridge {
       clearTimeout(session.uplinkDrainTimer);
       session.uplinkDrainTimer = null;
     }
+    if (session.downlinkDrainTimer) {
+      clearTimeout(session.downlinkDrainTimer);
+      session.downlinkDrainTimer = null;
+    }
+    session.pausedDownlink = false;
+    session.pausedDownlinkStreamIds.clear();
     if (session.expiryTimer) {
       clearTimeout(session.expiryTimer);
       session.expiryTimer = null;

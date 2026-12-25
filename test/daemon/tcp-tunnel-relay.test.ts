@@ -433,4 +433,88 @@ describe('daemon tcp-tunnel-relay', () => {
     expect(drainedBytes).toBe(sentBytesB);
     expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(0);
   });
+
+  it('pauses and resumes local socket reads independently for server PAUSE/RESUME and WS backpressure', async () => {
+    const serverSockets: net.Socket[] = [];
+    const producerServer = net.createServer((sock) => {
+      serverSockets.push(sock);
+    });
+    await new Promise<void>((resolve) => producerServer.listen(0, '127.0.0.1', resolve));
+    const port = (producerServer.address() as net.AddressInfo).port;
+    const fake = createFakeLink();
+    cleanups.push(async () => {
+      cleanupTcpTunnelsForLink(fake.link);
+      for (const s of serverSockets) s.destroy();
+      await new Promise<void>((resolve) => producerServer.close(() => resolve()));
+    });
+
+    const clientSockets: net.Socket[] = [];
+    const origCreateConnection = net.createConnection;
+    const spy = vi.spyOn(net, 'createConnection').mockImplementation(((
+      ...args: Parameters<typeof net.createConnection>
+    ) => {
+      const sock = origCreateConnection.apply(net, args);
+      clientSockets.push(sock);
+      return sock;
+    }) as typeof net.createConnection);
+    cleanups.push(() => spy.mockRestore());
+
+    const dataBytesFor = (streamId: number) => fake.frames
+      .filter((f) => f.streamId === streamId && f.op === TCP_TUNNEL_OP.DATA)
+      .reduce((sum, f) => sum + f.payload.byteLength, 0);
+
+    // Case 1: Server PAUSE halts reads; RESUME delivers all buffered bytes.
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(51, port)), fake.link);
+    await fake.waitForFrame((f) => f.streamId === 51 && f.op === TCP_TUNNEL_OP.OPENED);
+    const sock1 = clientSockets[0]!;
+    expect(handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelFrame(51, TCP_TUNNEL_OP.PAUSE)), fake.link)).toBe(true);
+    expect(sock1.isPaused()).toBe(true);
+
+    const payload1 = Buffer.alloc(32 * 1024, 0x42);
+    serverSockets[0]!.write(payload1);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(dataBytesFor(51)).toBe(0);
+
+    expect(handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelFrame(51, TCP_TUNNEL_OP.RESUME)), fake.link)).toBe(true);
+    await vi.waitFor(() => expect(dataBytesFor(51)).toBe(payload1.length));
+
+    // Case 2: Both pausedByBackpressure and pausedByServer active:
+    // clearing WS bufferedAmount must NOT resume while pausedByServer is true,
+    // and RESUME must NOT resume while pausedByBackpressure is still true.
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(52, port)), fake.link);
+    await fake.waitForFrame((f) => f.streamId === 52 && f.op === TCP_TUNNEL_OP.OPENED);
+    const sock2 = clientSockets[1]!;
+
+    fake.setBufferedAmount(TCP_TUNNEL_LIMITS.MAX_WS_BUFFERED_BYTES + 1024);
+    serverSockets[1]!.write(Buffer.alloc(16 * 1024, 0x43));
+    await vi.waitFor(() => expect(dataBytesFor(52)).toBe(16 * 1024));
+    expect(sock2.isPaused()).toBe(true);
+
+    // Server sends PAUSE while local WS backpressure is active
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelFrame(52, TCP_TUNNEL_OP.PAUSE)), fake.link);
+    // Drain local WS buffer -> must remain paused because pausedByServer is still true
+    fake.setBufferedAmount(0);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(sock2.isPaused()).toBe(true);
+
+    // Now send RESUME -> must resume and deliver next chunk
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelFrame(52, TCP_TUNNEL_OP.RESUME)), fake.link);
+    expect(sock2.isPaused()).toBe(false);
+    serverSockets[1]!.write(Buffer.alloc(8 * 1024, 0x44));
+    await vi.waitFor(() => expect(dataBytesFor(52)).toBe(24 * 1024));
+
+    // Subcase 2b: RESUME while pausedByBackpressure is STILL active must NOT resume early
+    fake.setBufferedAmount(TCP_TUNNEL_LIMITS.MAX_WS_BUFFERED_BYTES + 1024);
+    serverSockets[1]!.write(Buffer.alloc(8 * 1024, 0x45));
+    await vi.waitFor(() => expect(dataBytesFor(52)).toBe(32 * 1024));
+    expect(sock2.isPaused()).toBe(true);
+
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelFrame(52, TCP_TUNNEL_OP.PAUSE)), fake.link);
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelFrame(52, TCP_TUNNEL_OP.RESUME)), fake.link);
+    // pausedByBackpressure still above threshold -> must stay paused!
+    expect(sock2.isPaused()).toBe(true);
+
+    fake.setBufferedAmount(0);
+    await vi.waitFor(() => expect(sock2.isPaused()).toBe(false), { timeout: 1000 });
+  });
 });
