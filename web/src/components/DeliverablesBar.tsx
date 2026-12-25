@@ -642,7 +642,8 @@ export function DeliverablesBar({
     });
   }, [expanded, focusDeliverableId]);
 
-  const supText = formatDeliverableCountSup(counts.total);
+  const badgeCount = currentSessionName ? counts.currentSession : counts.total;
+  const supText = formatDeliverableCountSup(badgeCount);
 
   const serverOnlineMap = new Map<string, { name?: string; online?: boolean }>();
   for (const s of servers) serverOnlineMap.set(s.id, { name: s.name, online: s.online });
@@ -707,10 +708,10 @@ export function DeliverablesBar({
   };
 
   const scopeOptions: Array<{ id: DeliverableScope; label: string; disabled: boolean }> = [
-    { id: DELIVERABLE_SCOPES.ALL, label: t('deliverables.scope_all'), disabled: false },
-    { id: DELIVERABLE_SCOPES.SERVER, label: t('deliverables.scope_server'), disabled: !currentServerId },
-    { id: DELIVERABLE_SCOPES.PROJECT, label: t('deliverables.scope_project'), disabled: !currentProjectDir },
     { id: DELIVERABLE_SCOPES.SESSION, label: t('deliverables.scope_session'), disabled: !currentSessionName },
+    { id: DELIVERABLE_SCOPES.PROJECT, label: t('deliverables.scope_project'), disabled: !currentProjectDir },
+    { id: DELIVERABLE_SCOPES.SERVER, label: t('deliverables.scope_server'), disabled: !currentServerId },
+    { id: DELIVERABLE_SCOPES.ALL, label: t('deliverables.scope_all'), disabled: false },
   ];
 
   const filtersActive = query.trim().length > 0 || category !== 'all' || pinnedOnly;
@@ -1277,8 +1278,8 @@ export function DeliverablesBar({
         class="deliverables-trigger"
         data-testid="deliverables-trigger"
         aria-expanded={expanded}
-        aria-label={t('deliverables.summary', { count: counts.total })}
-        title={t('deliverables.summary', { count: counts.total })}
+        aria-label={t('deliverables.summary', { count: badgeCount })}
+        title={t('deliverables.summary', { count: badgeCount })}
         onClick={() => onExpandedChange(!expanded)}
       >
         <span class="deliverables-trigger-icon" aria-hidden="true">📦</span>

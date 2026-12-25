@@ -3114,7 +3114,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       rawPrefill?: string,
       timeoutMs?: number,
       nativeProOrigin?: NativeProOrigin,
-      options?: { preferWorkspaceAggregate?: boolean },
+      options?: {
+        preferWorkspaceAggregate?: boolean;
+        bypassAggregateHydrationWait?: boolean;
+        scrollToBottom?: boolean;
+      },
     ) => void
   >(() => {});
   const dismissNotificationBlockingViewsRef = useRef<() => void>(() => {});
@@ -9041,6 +9045,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     taskQuote?: PendingTaskQuotePayload;
     collapseTarget?: PendingTaskPanelCollapseTarget;
     collapseOverlay?: boolean;
+    scrollToBottom?: boolean;
     timeoutMs?: number;
     nativeProOrigin?: NativeProOrigin;
     preferWorkspaceAggregate?: boolean;
@@ -17068,7 +17073,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       if (req.serverId !== selectedServerId) {
-        const dest = servers.find((s) => s.id === req.serverId);
+        const dest = serversRef.current.find((s) => s.id === req.serverId);
         if (!dest || dest.status === 'offline') {
           clearPendingDeliverableSourceJump(req.requestId);
           emitDeliverableActionNotice({
@@ -17081,12 +17086,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           });
           return;
         }
-        void handleSelectServer(dest.id, dest.name, { targetSessionName: req.sessionName });
-        return;
       }
-      const target = resolveNavigationSubSession(req.sessionName, subSessionsRef.current);
-      navigateToSession(req.sessionName, undefined, { scrollToBottom: false });
-      if (!target.isSubSession && req.sourceSessionName) {
+      const targetIsSub = req.serverId === selectedServerId
+        ? resolveNavigationSubSession(req.sessionName, subSessionsRef.current).isSubSession
+        : isSubSessionName(req.sessionName);
+      navigateToTargetServerAndSessionRef.current(
+        req.serverId,
+        req.sessionName,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          preferWorkspaceAggregate: aggregateViewActiveRef.current,
+          scrollToBottom: false,
+        },
+      );
+      if (!targetIsSub && req.sourceSessionName) {
         const sourceSub = subSessionsRef.current.find((candidate) => (
           candidate.sessionName === req.sourceSessionName
         ));
@@ -17097,7 +17115,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const pending = peekPendingDeliverableSourceJump();
     if (pending && pending.serverId === selectedServerId) handleSourceJump(pending);
     return unsubscribe;
-  }, [activeSession, handleSelectServer, minimizeSubSessionWindow, navigateToSession, resolveNavigationSubSession, selectedServerId, servers, trans]);
+  }, [activeSession, minimizeSubSessionWindow, resolveNavigationSubSession, selectedServerId, trans]);
 
   useEffect(() => {
     const applyRemoteOpen = (req: DeliverableOpenRemoteRequest) => {
@@ -17393,6 +17411,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...(pendingNav.taskQuote ? { taskQuote: pendingNav.taskQuote } : {}),
         ...(pendingNav.collapseTarget ? { collapseTarget: pendingNav.collapseTarget } : {}),
         ...(pendingNav.collapseOverlay ? { collapseOverlay: pendingNav.collapseOverlay } : {}),
+        ...(pendingNav.scrollToBottom !== undefined ? { scrollToBottom: pendingNav.scrollToBottom } : {}),
       };
       if (target.isSubSession) {
         if (!subSessionsAuthoritativelyLoaded) return;
@@ -17454,6 +17473,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ...(pendingNav.taskQuote ? { taskQuote: pendingNav.taskQuote } : {}),
       ...(pendingNav.collapseTarget ? { collapseTarget: pendingNav.collapseTarget } : {}),
       ...(pendingNav.collapseOverlay ? { collapseOverlay: pendingNav.collapseOverlay } : {}),
+      ...(pendingNav.scrollToBottom !== undefined ? { scrollToBottom: pendingNav.scrollToBottom } : {}),
     };
     if (target.isSubSession) {
       if (!target.sub) return;
@@ -17558,7 +17578,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     rawPrefill?: string,
     timeoutMs?: number,
     nativeProOrigin?: NativeProOrigin,
-    options?: { preferWorkspaceAggregate?: boolean; bypassAggregateHydrationWait?: boolean },
+    options?: {
+      preferWorkspaceAggregate?: boolean;
+      bypassAggregateHydrationWait?: boolean;
+      scrollToBottom?: boolean;
+    },
   ) => {
     if (nativeProOrigin && !isNativeProOriginActive(nativeProOrigin)) {
       return;
@@ -17622,6 +17646,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ...(rawPrefill ? { rawPrefill } : {}),
           ...(taskQuote ? { taskQuote } : {}),
           ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
+          ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(nativeProOrigin ? { nativeProOrigin } : {}),
           ...(opts?.preferAggregate ? { preferWorkspaceAggregate: true } : {}),
@@ -17778,6 +17803,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               ...(rawPrefill ? { rawPrefill } : {}),
               ...(taskQuote ? { taskQuote } : {}),
               ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
+              ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
               ...(timeoutMs !== undefined ? { timeoutMs } : {}),
               ...(nativeProOrigin ? { nativeProOrigin } : {}),
               preserveSingleServerMemory: true,
@@ -18053,6 +18079,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...(rawPrefill ? { rawPrefill } : {}),
         ...(taskQuote ? { taskQuote } : {}),
         ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
+        ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(nativeProOrigin ? { nativeProOrigin } : {}),
         ...(aggregateMatch ? { preserveSingleServerMemory: true } : {}),

@@ -98,12 +98,22 @@ export function useDeliverables({
   enabled = true,
   refreshSignal = 0,
 }: UseDeliverablesOptions): UseDeliverablesResult {
-  const [scope, setScopeState] = useState<DeliverableScope>(DELIVERABLE_SCOPES.ALL);
+  const defaultScope: DeliverableScope = sessionName ? DELIVERABLE_SCOPES.SESSION : DELIVERABLE_SCOPES.ALL;
+  const windowKey = `${serverId ?? ''}\0${sessionName ?? ''}`;
+  const [scopeState, setScopeState] = useState<{ windowKey: string; scope: DeliverableScope }>(() => ({
+    windowKey,
+    scope: defaultScope,
+  }));
+  const scope: DeliverableScope = scopeState.windowKey === windowKey ? scopeState.scope : defaultScope;
   const [category, setCategoryState] = useState<DeliverableFilterCategory>(DELIVERABLE_FILTER_CATEGORIES.ALL);
   const [pinnedOnly, setPinnedOnlyState] = useState(false);
   const [query, setQueryState] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [page, setPageState] = useState(1);
+  const [pageState, setPageStateRaw] = useState<{ windowKey: string; page: number }>(() => ({
+    windowKey,
+    page: 1,
+  }));
+  const page = pageState.windowKey === windowKey ? pageState.page : 1;
   const pageSize = DELIVERABLE_LIMITS.DEFAULT_PAGE_SIZE;
 
   const [items, setItems] = useState<DeliverableRecord[]>([]);
@@ -119,6 +129,7 @@ export function useDeliverables({
   const identityKey = `${enabled ? 1 : 0}|${serverId ?? ''}|${sessionName ?? ''}|${projectDir ?? ''}`;
   const identityRef = useRef(identityKey);
   const prevIdentityRef = useRef(identityKey);
+  const windowKeyRef = useRef(windowKey);
   const mountedRef = useRef(true);
   const listSeqRef = useRef(0);
   const sessionSeqRef = useRef(0);
@@ -127,6 +138,7 @@ export function useDeliverables({
   const prevSignalRef = useRef<number | string>(refreshSignal);
 
   identityRef.current = identityKey;
+  windowKeyRef.current = windowKey;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -147,16 +159,17 @@ export function useDeliverables({
   }
 
   const setScope = useCallback((next: DeliverableScope) => {
-    setScopeState(next);
-    setPageState(1);
+    const key = windowKeyRef.current;
+    setScopeState({ windowKey: key, scope: next });
+    setPageStateRaw({ windowKey: key, page: 1 });
   }, []);
   const setCategory = useCallback((next: DeliverableFilterCategory) => {
     setCategoryState(next);
-    setPageState(1);
+    setPageStateRaw({ windowKey: windowKeyRef.current, page: 1 });
   }, []);
   const setPinnedOnly = useCallback((next: boolean) => {
     setPinnedOnlyState(next);
-    setPageState(1);
+    setPageStateRaw({ windowKey: windowKeyRef.current, page: 1 });
   }, []);
   const setQuery = useCallback((next: string) => {
     setQueryState(next);
@@ -164,11 +177,11 @@ export function useDeliverables({
     searchTimerRef.current = window.setTimeout(() => {
       searchTimerRef.current = null;
       setDebouncedQuery(next.trim());
-      setPageState(1);
+      setPageStateRaw({ windowKey: windowKeyRef.current, page: 1 });
     }, SEARCH_DEBOUNCE_MS);
   }, []);
   const setPage = useCallback((next: number) => {
-    setPageState(Math.max(1, Math.floor(next)));
+    setPageStateRaw({ windowKey: windowKeyRef.current, page: Math.max(1, Math.floor(next)) });
   }, []);
 
   const fetchPanelList = useCallback(async () => {
@@ -209,7 +222,8 @@ export function useDeliverables({
       if (page > nextTotalPages) {
         // Clamp out-of-range page (e.g. after deleting the last row on the last page)
         // and let the resulting effect re-fetch the new valid last page.
-        setPageState(nextTotalPages);
+        const capturedWindowKey = windowKeyRef.current;
+        setPageStateRaw((curr) => (curr.windowKey === capturedWindowKey ? { windowKey: capturedWindowKey, page: nextTotalPages } : curr));
         setError(null);
         return;
       }
@@ -435,6 +449,7 @@ export function useDeliverables({
 
   const remove = useCallback(async (id: string): Promise<boolean> => {
     const capturedIdentity = identityRef.current;
+    const capturedWindowKey = windowKeyRef.current;
     setMutating(true);
     setError(null);
     try {
@@ -444,7 +459,11 @@ export function useDeliverables({
           setItems((prev) => {
             const next = prev.filter((d) => d.id !== id);
             if (prev.length > 0 && next.length === 0 && page > 1) {
-              setPageState((curr) => Math.max(1, curr - 1));
+              setPageStateRaw((curr) => (
+                curr.windowKey === capturedWindowKey
+                  ? { windowKey: capturedWindowKey, page: Math.max(1, curr.page - 1) }
+                  : curr
+              ));
             }
             return next;
           });
@@ -453,7 +472,11 @@ export function useDeliverables({
             const nextTotal = Math.max(0, prev - 1);
             const nextTotalPages = Math.max(1, Math.ceil(nextTotal / pageSize));
             setTotalPages(nextTotalPages);
-            setPageState((curr) => Math.min(curr, nextTotalPages));
+            setPageStateRaw((curr) => (
+              curr.windowKey === capturedWindowKey
+                ? { windowKey: capturedWindowKey, page: Math.min(curr.page, nextTotalPages) }
+                : curr
+            ));
             return nextTotal;
           });
         }

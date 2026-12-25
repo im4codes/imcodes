@@ -6193,7 +6193,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, [pendingPinnedLocate, revealEvent, renderedRevision]);
 
   useEffect(() => {
-    if (!deliverablesEnabled || !sessionId || !serverId) return undefined;
+    // Wait until this kept-alive tab is visible before consuming a pending source jump;
+    // hidden tabs have zero-height virtualizers and must not drop the jump prematurely.
+    if (!deliverablesEnabled || !visible || !sessionId || !serverId) return undefined;
     const handleJump = (req: {
       serverId: string;
       sessionName: string;
@@ -6220,7 +6222,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const pending = peekPendingDeliverableSourceJump();
     if (pending) handleJump(pending);
     return subscribeDeliverableSourceJump(handleJump);
-  }, [deliverablesEnabled, serverId, sessionId]);
+  }, [deliverablesEnabled, serverId, sessionId, visible]);
 
   useEffect(() => {
     if (!pendingDeliverableLocate) return undefined;

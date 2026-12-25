@@ -6028,4 +6028,89 @@ describe('App Workspace Aggregate integration', () => {
       expect(companionSessionRequests.some((r) => r.expectedUser === 'user-comp-2' && r.auth === 'Bearer tok_comp_2')).toBe(true);
     }, 20_000);
   });
+
+  it('routes deliverable source jumps across sessions, servers, and Aggregate Workspace, and emits offline notice on dead server', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableSourceJump,
+      requestDeliverableSourceJump,
+      subscribeDeliverableActionNotice,
+    } = await import('../src/deliverable-navigation.js');
+    __resetDeliverableNavigationForTests();
+    srv1SessionsState.push(
+      { name: 'deck_alpha_other', project_name: 'alpha-other', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'Alpha Other' },
+    );
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // 1. Offline / missing server jump clears pending jump and emits an error notice.
+    const notices: Array<{ message: string; tone?: string }> = [];
+    const unsubNotice = subscribeDeliverableActionNotice((d) => notices.push({ message: d.message, tone: d.tone }));
+    try {
+      act(() => {
+        requestDeliverableSourceJump({
+          serverId: 'srv-offline-missing',
+          sessionName: 'deck_missing_brain',
+          eventId: 'evt_dead_1',
+        });
+      });
+      await waitFor(() => {
+        expect(notices.some((n) => n.tone === 'error')).toBe(true);
+      });
+      expect(peekPendingDeliverableSourceJump()).toBeNull();
+    } finally {
+      unsubNotice();
+    }
+
+    // 2. Single-server mode same-server jump switches session cleanly and preserves pending jump for target ChatView.
+    act(() => {
+      requestDeliverableSourceJump({
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_other',
+        eventId: 'evt_alpha_other_1',
+        sourceSessionName: 'deck_alpha_brain',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_other').getAttribute('data-active')).toBe('true');
+    });
+    expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_alpha_other_1');
+    __resetDeliverableNavigationForTests();
+
+    // 3. Aggregate Workspace mode cross-server jump (srv-1 -> pinned srv-2::deck_beta_brain)
+    // keeps Workspace active and switches to deck_beta_brain without dropping pending jump.
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    });
+
+    act(() => {
+      requestDeliverableSourceJump({
+        serverId: 'srv-2',
+        sessionName: 'deck_beta_brain',
+        eventId: 'evt_beta_src_1',
+        sourceSessionName: 'deck_alpha_other',
+      });
+    });
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true);
+    });
+    act(() => {
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({ type: 'session.event', event: 'connected' });
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({ type: 'session_list', sessions: srv2SessionsState });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
+    expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_beta_src_1');
+    __resetDeliverableNavigationForTests();
+  }, 20_000);
 });

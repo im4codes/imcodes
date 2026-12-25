@@ -476,18 +476,44 @@ describe('DeliverablesBar', () => {
     onClearFocus: vi.fn(),
   });
 
-  it('hides superscript at 0 and displays 99+ above 99', () => {
+  it('orders scope tabs SESSION-first, defaults badge to currentSession, and falls back to total without sessionName', () => {
     const props = baseProps();
     const view0 = render(h(DeliverablesBar, props));
     expect(view0.queryByTestId('deliverables-count-sup')).toBeNull();
     cleanup();
 
-    const view99 = render(h(DeliverablesBar, { ...props, counts: { total: 99, pinned: 0, currentSession: 0 } }));
+    const viewSessionCount = render(h(DeliverablesBar, {
+      ...props,
+      expanded: true,
+      scope: DELIVERABLE_SCOPES.SESSION,
+      counts: { total: 42, pinned: 1, currentSession: 7 },
+    }));
+    expect(viewSessionCount.getByTestId('deliverables-count-sup').textContent).toBe('7');
+    const tabLabels = viewSessionCount.getAllByRole('tab').map((el) => el.textContent);
+    expect(tabLabels).toEqual([
+      'deliverables.scope_session',
+      'deliverables.scope_project',
+      'deliverables.scope_server',
+      'deliverables.scope_all',
+    ]);
+    expect(viewSessionCount.getAllByRole('tab')[0]!.getAttribute('aria-selected')).toBe('true');
+    cleanup();
+
+    const view99 = render(h(DeliverablesBar, { ...props, counts: { total: 150, pinned: 0, currentSession: 99 } }));
     expect(view99.getByTestId('deliverables-count-sup').textContent).toBe('99');
     cleanup();
 
-    const view100 = render(h(DeliverablesBar, { ...props, counts: { total: 100, pinned: 0, currentSession: 0 } }));
+    const view100 = render(h(DeliverablesBar, { ...props, counts: { total: 150, pinned: 0, currentSession: 100 } }));
     expect(view100.getByTestId('deliverables-count-sup').textContent).toBe('99+');
+    cleanup();
+
+    // Without currentSessionName, badge falls back to counts.total
+    const viewNoSession = render(h(DeliverablesBar, {
+      ...props,
+      currentSessionName: null,
+      counts: { total: 12, pinned: 0, currentSession: 0 },
+    }));
+    expect(viewNoSession.getByTestId('deliverables-count-sup').textContent).toBe('12');
   });
 
   it('clamps --deliverables-panel-max-h to the visible .chat-main and visualViewport bounds on mobile, and cleans up on close/unmount', () => {
@@ -1500,7 +1526,7 @@ describe('ChatMarkdown deliverable bookmark action', () => {
 });
 
 describe('useDeliverables hook', () => {
-  it('loads all session pages past 200 items, clamps page after delete, and ignores stale disable/session writes', async () => {
+  it('defaults scope to SESSION (fallback ALL without sessionName), resets scope/page on window switch, loads all session pages past 200 items, clamps page after delete, and ignores stale disable/session writes', async () => {
     apiMocks.listDeliverables.mockImplementation(async (params: { scope?: string; page?: number }) => {
       if (params.scope === DELIVERABLE_SCOPES.SESSION) {
         const p = params.page ?? 1;
@@ -1537,13 +1563,14 @@ describe('useDeliverables hook', () => {
     apiMocks.deleteDeliverable.mockResolvedValue(true);
 
     let hookApi!: ReturnType<typeof useDeliverables>;
-    function Harness({ enabled = true, sessionName = 'deck_demo_brain', refreshSignal = 'init' }: {
+    function Harness({ enabled = true, serverId = 'srv_1', sessionName = 'deck_demo_brain', refreshSignal = 'init' }: {
       enabled?: boolean;
-      sessionName?: string;
+      serverId?: string | null;
+      sessionName?: string | null;
       refreshSignal?: string;
     }) {
       hookApi = useDeliverables({
-        serverId: 'srv_1',
+        serverId,
         sessionName,
         projectDir: '/work',
         enabled,
@@ -1553,12 +1580,16 @@ describe('useDeliverables hook', () => {
     }
 
     const view = render(h(Harness, {}));
-    await waitFor(() => expect(view.getByTestId('state').textContent).toBe('220:1:2'));
+    // Defaults to SESSION scope when sessionName is set.
+    expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.SESSION);
+    await waitFor(() => expect(view.getByTestId('state').textContent).toBe('220:1:5'));
     // Deleted child sub-item on online parent must NOT pollute savedLocalPaths for parent server.
     expect(hookApi.savedLocalPaths.has(localDeliverablePathLookupKey('srv_1', '/work/deleted-child.pdf'))).toBe(false);
     expect(hookApi.savedLocalPaths.has(localDeliverablePathLookupKey('srv_1', '/work/s_5_0.pdf'))).toBe(true);
 
-    // Move to page 2 and delete last item -> page clamps back to 1.
+    // Switch to ALL scope (2 pages), move to page 2 and delete last item -> page clamps back to 1.
+    hookApi.setScope(DELIVERABLE_SCOPES.ALL);
+    await waitFor(() => expect(view.getByTestId('state').textContent).toBe('220:1:2'));
     hookApi.setPage(2);
     await waitFor(() => expect(view.getByTestId('state').textContent).toBe('220:2:2'));
     await hookApi.remove('panel_p2');
@@ -1569,7 +1600,11 @@ describe('useDeliverables hook', () => {
     view.rerender(h(Harness, { refreshSignal: '10|r:evt_tool:ok:0:d:42' }));
     await waitFor(() => expect(apiMocks.listDeliverables.mock.calls.length).toBeGreaterThan(callsBefore), { timeout: 2_000 });
 
-    // Stale record response after session switch must not pollute the new session.
+    // Stale record response after session switch must not pollute the new session,
+    // and scope/page immediately reset to SESSION / 1 on window switch.
+    hookApi.setScope(DELIVERABLE_SCOPES.ALL);
+    hookApi.setPage(2);
+    await waitFor(() => expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.ALL));
     let resolveRecord!: (v: unknown) => void;
     apiMocks.recordDeliverable.mockReturnValueOnce(new Promise((res) => { resolveRecord = res; }));
     const recordPromise = hookApi.record({
@@ -1588,10 +1623,16 @@ describe('useDeliverables hook', () => {
       counts: { total: 0, pinned: 0, currentSession: 0 },
     });
     view.rerender(h(Harness, { sessionName: 'deck_other_brain' }));
+    expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.SESSION);
+    expect(hookApi.page).toBe(1);
     await waitFor(() => expect(hookApi.sessionDeliverables).toHaveLength(0));
     resolveRecord({ deliverable: makeDeliverable({ id: 'old_rec', sessionName: 'deck_demo_brain' }), created: true });
     await recordPromise;
     expect(hookApi.sessionDeliverables.some((d) => d.id === 'old_rec')).toBe(false);
+
+    // Without sessionName, scope falls back to ALL.
+    view.rerender(h(Harness, { sessionName: null }));
+    expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.ALL);
 
     // Disable cancels in-flight fetch response.
     let resolveSlow!: (v: unknown) => void;
@@ -1920,5 +1961,71 @@ describe('ChatView deliverable entry-point integration', () => {
     fireEvent.click(view.getByTestId('deliverable-capsule').querySelector('.deliverable-capsule-toggle')!);
     fireEvent.click(view.getByTestId('deliverable-expanded-card').querySelector('[data-testid="deliverable-quote-btn"]')!);
     expect(onQuote).toHaveBeenCalledWith('[CloudDoc: Float Spec.docx | id=cdoc_float123]\nAll final artifacts');
+  });
+
+  it('keeps pendingDeliverableSourceJump unconsumed while target ChatView is hidden and locates once visible becomes true', async () => {
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'evt_hidden_src',
+        type: 'assistant.text',
+        ts: 30_000,
+        epoch: 1,
+        seq: 1,
+        sessionId: 'deck_hidden_target',
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: 'Located deliverable output', streaming: false },
+      },
+    ];
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 0, pinned: 0, currentSession: 0 },
+    });
+
+    const view = render(h(ChatView, {
+      events,
+      loading: false,
+      visible: false,
+      sessionId: 'deck_hidden_target',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    const jumpReq = requestDeliverableSourceJump({
+      serverId: 'srv_1',
+      sessionName: 'deck_hidden_target',
+      eventId: 'evt_hidden_src',
+      eventTs: 30_000,
+      deliverableId: 'del_hidden_1',
+      source: DELIVERABLE_SOURCES.MANUAL,
+      recordCreatedAt: 30_500,
+    });
+
+    // While hidden, the pending jump must NOT be consumed or cleared.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(peekPendingDeliverableSourceJump()?.requestId).toBe(jumpReq.requestId);
+    expect(view.container.querySelector('.chat-pin-located')).toBeNull();
+
+    // Once the kept-alive tab becomes visible, it consumes and highlights the source message.
+    view.rerender(h(ChatView, {
+      events,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_hidden_target',
+      serverId: 'srv_1',
+      workdir: '/project',
+      messagePinsEnabled: true,
+    }));
+
+    await waitFor(() => {
+      const target = view.container.querySelector('[data-event-id="evt_hidden_src"]');
+      expect(target?.classList.contains('chat-pin-located')).toBe(true);
+    });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
   });
 });
