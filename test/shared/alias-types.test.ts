@@ -4,10 +4,14 @@ import {
   ALIAS_VALUE_MAX,
   ALIAS_REASONS,
   ALIAS_DESCRIPTION_MAX,
+  ALIAS_MARKER_PREFIX,
   buildAliasMarker,
   buildAliasLegendLine,
   normalizeAliasValueForStorage,
   parseAliasMarkers,
+  parseAliasReferenceTag,
+  scanAliasReferenceAt,
+  splitTextByAliasReferences,
   validateAliasDescription,
   validateAliasName,
   validateAliasValue,
@@ -87,5 +91,51 @@ describe('marker + legend builders', () => {
   });
   it('single-lines the legend value', () => {
     expect(buildAliasLegendLine('x', 'a\nb\tc')).toBe(';;(x): a b c');
+  });
+});
+
+describe('alias linear scanner', () => {
+  it('exports the canonical prefix and parses exact alias tags', () => {
+    expect(ALIAS_MARKER_PREFIX).toBe(';;(');
+    expect(parseAliasReferenceTag(';;(prod_key)')).toEqual({ name: 'prod_key', raw: ';;(prod_key)' });
+    expect(parseAliasReferenceTag('  ;;(win服务器)  ')).toEqual({ name: 'win服务器', raw: ';;(win服务器)' });
+    // NFD decomposed "e\u0301" normalizes to NFC "é".
+    expect(parseAliasReferenceTag(';;(cle\u0301)')).toEqual({ name: 'clé', raw: ';;(cle\u0301)' });
+    for (const bad of [
+      '',
+      ';;()',
+      ';;(has space)',
+      ';;(a:b)',
+      ';;(a(b))',
+      ';;(unclosed',
+      `;;(${'a'.repeat(ALIAS_NAME_MAX + 1)})`,
+      ';;(ok) extra',
+      'prefix ;;(ok)',
+    ]) {
+      expect(parseAliasReferenceTag(bad)).toBeNull();
+    }
+  });
+
+  it('splits adjacent and mixed alias references with exact offsets and recovers after malformed openers', () => {
+    const input = 'a ;;(k1);;(k2) bad ;;(x;;(ok) ;;() ;;(a b) ;;(a:b) ;;(a(b)) ;;(unclosed';
+    const segs = splitTextByAliasReferences(input);
+    const aliases = segs.filter((s) => s.type === 'alias');
+    expect(aliases.map((s) => ({ name: s.name, value: s.value, start: s.start, end: s.end }))).toEqual([
+      { name: 'k1', value: ';;(k1)', start: 2, end: 8 },
+      { name: 'k2', value: ';;(k2)', start: 8, end: 14 },
+      { name: 'ok', value: ';;(ok)', start: 23, end: 29 },
+    ]);
+    expect(segs.map((s) => s.value).join('')).toBe(input);
+  });
+
+  it('stays linear on adversarial repeated openers and oversized bodies', () => {
+    const repeated = ';;('.repeat(5_000) + ';;(end)';
+    const res = splitTextByAliasReferences(repeated);
+    expect(res.filter((s) => s.type === 'alias').map((s) => s.name)).toEqual(['end']);
+    expect(res.map((s) => s.value).join('')).toBe(repeated);
+
+    const oversized = `;;(${'a'.repeat(500)}) ;;(ok)`;
+    expect(scanAliasReferenceAt(oversized, 0).matched).toBe(false);
+    expect(splitTextByAliasReferences(oversized).filter((s) => s.type === 'alias').map((s) => s.name)).toEqual(['ok']);
   });
 });

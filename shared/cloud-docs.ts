@@ -983,6 +983,7 @@ export interface CloudDocFileUpdateResponse {
   bytesWritten: number;
 }
 
+export const CLOUD_DOC_CITATION_PREFIX = '[CloudDoc:' as const;
 export const CLOUD_DOC_CHAT_CITATION_PATTERN = '[CloudDoc: <name> | id=<docId>]' as const;
 
 export function sanitizeCloudDocQuoteName(raw: string): string {

@@ -1,6 +1,7 @@
 import type { WorkspaceBounds, WindowGeometry } from './desktop-window-maximize.js';
 import { getFrontmostSubSessionId, type MutableDesktopWindowStack } from './window-stack.js';
 import {
+  CLOUD_DOC_CITATION_PREFIX,
   formatCloudDocCitation,
   sanitizeCloudDocCitationId,
   sanitizeCloudDocQuoteName,
@@ -335,7 +336,7 @@ export function findPairedCloudDocIdInTrailingText(followingText: string): strin
 
 /** Split text by `[CloudDoc: <name> | id=<docId>]` quote tags first (before URL/path parsing). */
 export function splitTextByCloudDocQuoteTags(text: string): CloudDocTextSegment[] {
-  if (!text.includes('[CloudDoc:')) {
+  if (!text.includes(CLOUD_DOC_CITATION_PREFIX)) {
     return text ? [{ type: 'text', value: text, start: 0, end: text.length }] : [];
   }
   const segments: CloudDocTextSegment[] = [];

@@ -2178,4 +2178,122 @@ describe('inline emStrong/del scan budget', () => {
       expect(actualAnnotations, tc.label).toEqual(tc.annotations);
     }
   });
+
+  it('renders alias chips and unified copy + quote actions for all 5 reference families in markdown, codespan, and tables', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    const onCloudDocClick = vi.fn();
+    const onRemoteDesktopClick = vi.fn();
+    const onRemoteDesktopQuote = vi.fn();
+
+    try {
+      const md = [
+        '[CloudDoc: plan.md | id=cdoc_abc123];;(prod_key)::(srv1)-(k1)$$(skill1@team/repo)[RemoteDesktop: Mac | id=6000000001]',
+        '',
+        'Backticks: `;;(bt_alias)` and `::(srv2)-(bt_srv)` and `$$(bt_skill)`',
+        '',
+        'Invalid: ;;() ;;(has space) ;;(a:b) ;;(a(b)) ;;(unclosed',
+        '',
+        '| Alias | Doc |',
+        '| --- | --- |',
+        '| ;;(win服务器) | [CloudDoc: spec.docx | id=cdoc_spec1] |',
+      ].join('\n');
+
+      const { container, rerender } = render(
+        <ChatMarkdown
+          text={md}
+          onCloudDocClick={onCloudDocClick}
+          onRemoteDesktopClick={onRemoteDesktopClick}
+          onRemoteDesktopQuote={onRemoteDesktopQuote}
+        />,
+      );
+
+      // Alias chips display name only and copy/quote `;;(name)`
+      const aliasChips = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-testid="chat-alias-ref-chip"]'));
+      expect(aliasChips.map((el) => el.getAttribute('data-alias-name'))).toEqual(['prod_key', 'bt_alias', 'win服务器']);
+      expect(aliasChips[0]?.textContent?.trim()).toBe('prod_key');
+      expect(aliasChips[0]?.getAttribute('data-copy-text')).toBe(';;(prod_key)');
+
+      // Invalid aliases stay plain text
+      expect(container.textContent).toContain(';;()');
+      expect(container.textContent).toContain(';;(has space)');
+      expect(container.textContent).toContain(';;(a:b)');
+      expect(container.textContent).toContain(';;(a(b))');
+      expect(container.textContent).toContain(';;(unclosed');
+
+      // Backticked skill stays <code> per existing contract
+      expect(Array.from(container.querySelectorAll('p code.chat-inline-code')).some((el) => el.textContent === '$$(bt_skill)')).toBe(true);
+
+      // CloudDoc quote chip exposes canonical data-copy-text
+      const cloudChip = container.querySelector<HTMLButtonElement>('[data-testid="chat-cloud-doc-link"]');
+      expect(cloudChip?.getAttribute('data-copy-text')).toBe('[CloudDoc: plan.md | id=cdoc_abc123]');
+
+      // Unified trailing copy + quote buttons exist on all 5 families
+      const quoteExpectations: Array<[string, string]> = [
+        ['chat-cloud-doc-quote-btn', '[CloudDoc: plan.md | id=cdoc_abc123]'],
+        ['chat-alias-ref-quote-btn', ';;(prod_key)'],
+        ['chat-server-ref-quote-btn', '::(srv1)-(k1)'],
+        ['chat-skill-quote-btn', '$$(skill1@team/repo)'],
+        ['chat-remote-desktop-quote-btn', '^^(6000000001)-(Mac)'],
+      ];
+      for (const [testId, expected] of quoteExpectations) {
+        const btn = container.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`);
+        expect(btn, testId).not.toBeNull();
+        expect(btn?.getAttribute('data-copy-ignore')).toBe('true');
+        fireEvent.click(btn!);
+        expect(onRemoteDesktopQuote).toHaveBeenCalledWith(expected);
+      }
+
+      const copyExpectations: Array<[string, string]> = [
+        ['chat-cloud-doc-copy-btn', '[CloudDoc: plan.md | id=cdoc_abc123]'],
+        ['chat-alias-ref-copy-btn', ';;(prod_key)'],
+        ['chat-server-ref-copy-btn', '::(srv1)-(k1)'],
+        ['chat-skill-copy-btn', '$$(skill1@team/repo)'],
+        ['chat-remote-desktop-copy-btn', '^^(6000000001)-(Mac)'],
+      ];
+      for (const [testId, expected] of copyExpectations) {
+        const btn = container.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`);
+        expect(btn, testId).not.toBeNull();
+        expect(btn?.getAttribute('data-copy-ignore')).toBe('true');
+        await act(async () => {
+          fireEvent.click(btn!);
+        });
+        expect(writeText).toHaveBeenCalledWith(expected);
+      }
+
+      // Clicking alias chip itself also copies canonical marker
+      await act(async () => {
+        fireEvent.click(aliasChips[0]!);
+      });
+      expect(writeText).toHaveBeenCalledWith(';;(prod_key)');
+      await waitFor(() => expect(aliasChips[0]?.classList.contains('is-copied')).toBe(true));
+
+      // dom-to-text selection copy strips trailing chrome buttons and keeps canonical markers
+      const copiedPlain = domNodeToPlainText(container);
+      expect(copiedPlain).toContain('[CloudDoc: plan.md | id=cdoc_abc123] ;;(prod_key) ::(srv1)-(k1) $$(skill1@team/repo) ^^(6000000001)-(Mac)');
+      expect(copiedPlain).toContain(';;(win服务器)\t[CloudDoc: spec.docx | id=cdoc_spec1]');
+
+      // Without onRemoteDesktopQuote (preview/read-only), quote buttons are omitted while copy buttons stay
+      rerender(
+        <ChatMarkdown
+          text="[CloudDoc: plan.md | id=cdoc_abc123] ;;(prod_key) ::(srv1)-(k1) $$(skill1) ^^(6000000001)-(Mac)"
+        />,
+      );
+      for (const [testId] of quoteExpectations) {
+        expect(container.querySelector(`[data-testid="${testId}"]`), testId).toBeNull();
+      }
+      for (const [testId] of copyExpectations) {
+        expect(container.querySelector(`[data-testid="${testId}"]`), testId).not.toBeNull();
+      }
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
 });

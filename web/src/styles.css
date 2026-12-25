@@ -17965,6 +17965,59 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+.chat-alias-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  margin: 1px 2px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.46);
+  background: rgba(245, 158, 11, 0.16);
+  color: #fef3c7;
+  font: inherit;
+  font-size: 0.92em;
+  line-height: 1.35;
+  vertical-align: middle;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.chat-alias-ref-chip:hover {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: rgba(251, 191, 36, 0.72);
+}
+.chat-alias-ref-chip:focus-visible {
+  outline: 1px solid #fcd34d;
+  outline-offset: 1px;
+}
+.chat-alias-ref-chip.is-copied {
+  border-color: rgba(52, 211, 153, 0.65);
+  background: rgba(16, 185, 129, 0.18);
+  color: #a7f3d0;
+}
+.chat-alias-ref-chip-icon {
+  flex-shrink: 0;
+  width: 13px;
+  height: 13px;
+  color: #fcd34d;
+}
+.chat-alias-ref-chip.is-copied .chat-alias-ref-chip-icon {
+  color: #34d399;
+}
+.chat-alias-ref-chip-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.chat-remote-desktop-actions-wrap > .chat-cloud-doc-chip,
+.chat-remote-desktop-actions-wrap > .chat-server-ref-chip,
+.chat-remote-desktop-actions-wrap > .chat-skill-chip,
+.chat-remote-desktop-actions-wrap > .chat-alias-ref-chip {
+  margin: 0;
+}
 .chat-view [data-copy-ignore="true"],
 [data-copy-ignore="true"],
 .chat-dl-btn,

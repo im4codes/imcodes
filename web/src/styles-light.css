@@ -12774,6 +12774,44 @@ html[data-theme="light"] .chat-server-ref-chip-label {
   color: inherit;
 }
 
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-alias-ref-chip,
+html[data-theme="light"] .chat-alias-ref-chip {
+  background-color: #fffbeb;
+  background-image: linear-gradient(170deg, rgba(255, 255, 255, 0.92), rgba(254, 243, 199, 0.86));
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-alias-ref-chip:hover,
+html[data-theme="light"] .chat-alias-ref-chip:hover {
+  background-color: #fef3c7;
+  background-image: none;
+  border-color: rgba(180, 83, 9, 0.62);
+  color: #78350f;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-alias-ref-chip.is-copied,
+html[data-theme="light"] .chat-alias-ref-chip.is-copied {
+  background-color: #d1fae5;
+  background-image: none;
+  border-color: rgba(5, 150, 105, 0.62);
+  color: #065f46;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-alias-ref-chip .chat-alias-ref-chip-icon,
+html[data-theme="light"] .chat-alias-ref-chip .chat-alias-ref-chip-icon {
+  color: #d97706;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-alias-ref-chip.is-copied .chat-alias-ref-chip-icon,
+html[data-theme="light"] .chat-alias-ref-chip.is-copied .chat-alias-ref-chip-icon {
+  color: #047857;
+}
+
+html[data-theme="light"] .chat-alias-ref-chip-label {
+  color: inherit;
+}
+
 /* ── 24. Light Mode Tab Capsules, Badges, Unified Card Corners, Bottom Dock Separation & Resize Handles ── */
 
 /* Tab capsules & badges: crisp inner placement, symmetric 4-corner rounding, and Pro/Android/iOS parity */
