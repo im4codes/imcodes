@@ -57,11 +57,19 @@ import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
 import {
   isGitAncestor,
   isGitWorkTreeAt as isGitWorkTree,
+  probeGitWorkTree,
   resolveDependencyBase,
   resolveGitCommit as resolveCommit,
+  type DependencyBaseGitDeps,
   type DependencyPairLike,
 } from './dependency-base.js';
+import type { TaskPairDependencySource } from '../../../shared/task-pair-suspension.js';
 import { getTaskPairStore } from './store.js';
+
+export interface TaskPairDependencyUpdate {
+  base?: string;
+  sources: TaskPairDependencySource[];
+}
 
 export function gitBranch(repoPath: string): Promise<string | undefined> {
   return new Promise((resolve) => execFile('git', ['-C', repoPath, 'symbolic-ref', '--short', '-q', 'HEAD'], { timeout: GIT_PROBE_TIMEOUT_MS }, (error, stdout) => {
@@ -103,6 +111,8 @@ type WorkspaceRevisionLookup =
     incrementalBase?: string;
     source: TaskPairWorkspaceRevisionSource;
     branch?: string;
+    /** Freshly re-verified dependency base/sources from live upstream state. */
+    dependencyUpdate?: TaskPairDependencyUpdate;
   }
   | {
     ok: false;
@@ -128,6 +138,7 @@ async function resolveWorkspaceRebuildRevision(
   project: string,
   projectRoot: string,
   pair: TaskPairState,
+  gitDeps?: DependencyBaseGitDeps,
 ): Promise<WorkspaceRevisionLookup> {
   const existingBaseRef = pair.workspace?.base
     ?? pair.material?.base
@@ -198,6 +209,7 @@ async function resolveWorkspaceRebuildRevision(
       projectRoot,
       deps: liveDeps,
       requireSingleBase: true,
+      gitDeps,
     });
     if (!rechecked.ok) {
       return {
@@ -206,12 +218,16 @@ async function resolveWorkspaceRebuildRevision(
         detail: rechecked.detail,
       };
     }
+    const dependencyUpdate: TaskPairDependencyUpdate = {
+      ...(rechecked.base ? { base: rechecked.base } : {}),
+      sources: rechecked.sources,
+    };
     if (rechecked.base) {
-      return { ok: true, revision: rechecked.base, source: 'dependencyBase' };
+      return { ok: true, revision: rechecked.base, source: 'dependencyBase', dependencyUpdate };
     }
     const revision = await resolveCommit(projectRoot, 'HEAD');
     return revision
-      ? { ok: true, revision, source: 'default' }
+      ? { ok: true, revision, source: 'default', dependencyUpdate }
       : { ok: false, reason: 'empty_repo', detail: 'repository has no commits' };
   }
   if (recordedDepBase) {
@@ -234,10 +250,10 @@ async function resolveWorkspaceRebuildRevision(
     if (integrated) {
       const headRevision = await resolveCommit(projectRoot, 'HEAD');
       return headRevision
-        ? { ok: true, revision: headRevision, source: 'default' }
+        ? { ok: true, revision: headRevision, source: 'default', dependencyUpdate: { sources: [] } }
         : { ok: false, reason: 'empty_repo', detail: 'repository has no commits' };
     }
-    return { ok: true, revision, source: 'dependencyBase' };
+    return { ok: true, revision, source: 'dependencyBase', dependencyUpdate: { base: revision, sources: [] } };
   }
   const revision = await resolveCommit(projectRoot, 'HEAD');
   return revision
@@ -275,6 +291,8 @@ export type TaskPairWorkspaceProvision =
     workingDir?: string;
     /** For Brain, once: the project was turned into a local repository. */
     brainNotice?: string;
+    /** Freshly re-verified dependency base/sources to persist alongside the new workspace. */
+    dependencyUpdate?: TaskPairDependencyUpdate;
   }
   | { ok: false; detail: string; dependencyBlocked?: boolean };
 
@@ -315,6 +333,8 @@ export interface TaskPairWorkspaceDeps {
   isBusy?: (sessionName: string) => boolean;
   /** Rehome: does any live process have its working directory inside `path`? */
   hasProcessInside?: (path: string) => Promise<boolean>;
+  /** Optional override for the 3-state git worktree probe (used by tests). */
+  probeGitWorkTree?: (repoRoot: string) => Promise<'git' | 'not_git' | 'error'>;
   /** Release: decide exactly as a real release would (same checks, same answer) but remove nothing; `removed` then means "would be removed". */
   dryRun?: boolean;
 }
@@ -438,7 +458,27 @@ export async function provisionTaskPairWorkspace(
       ? { ...scratch, nonGit: pair.workspace.nonGit, workingDir: pair.workspace.nonGit.projectRoot }
       : { ...scratch, nonGit: pair.workspace.nonGit };
   }
-  const alreadyGit = await isGitWorkTree(projectRoot);
+  const requiresGitBase = Boolean(
+    pair.requestedBaseCommit
+    || pair.scheduling?.resolvedDependencyBase
+    || pair.scheduling?.resolvedDependencySources?.some((src) => !src.dismissed && (src.worktree || src.head)),
+  );
+  const gitProbe = await (deps.probeGitWorkTree ?? probeGitWorkTree)(projectRoot);
+  if (gitProbe === 'error' && requiresGitBase) {
+    return {
+      ok: false,
+      detail: `could not probe git repository state in ${projectRoot}; refusing to fall back to a non-git workspace or bypass baseCommit/dependency verification`,
+      dependencyBlocked: true,
+    };
+  }
+  if (gitProbe === 'not_git' && pair.requestedBaseCommit) {
+    return {
+      ok: false,
+      detail: `project directory is not a git repository: ${projectRoot}; cannot satisfy requested baseCommit "${pair.requestedBaseCommit}"`,
+      dependencyBlocked: true,
+    };
+  }
+  const alreadyGit = gitProbe === 'git';
   if (!alreadyGit) {
     // A container (home directory, volume root, a directory holding other projects) is never made a repo, cloned or edited in place.
     const others = deps.otherProjectDirs ?? listSessions().map((record) => record.projectDir).filter((dir): dir is string => Boolean(dir));
@@ -469,7 +509,12 @@ export async function provisionTaskPairWorkspace(
     }
   }
   const assignmentId = taskPairWorktreeName(pair.taskId);
-  const resolved = await resolveWorkspaceRebuildRevision(project, projectRoot, pair);
+  const resolved = await resolveWorkspaceRebuildRevision(
+    project,
+    projectRoot,
+    pair,
+    deps.probeGitWorkTree ? { probeGitWorkTree: deps.probeGitWorkTree } : undefined,
+  );
   if (!resolved.ok) {
     // Only a git repo with zero commits falls back to a task directory; missing
     // explicit/dependency bases and dependency conflicts MUST fail closed.
@@ -505,6 +550,7 @@ export async function provisionTaskPairWorkspace(
   return {
     ok: true, kind: 'worktree', path: result.worktreePath, base: baseRevision, source: resolved.source, ...(branch ? { branch } : {}),
     ...(nonGit ? { nonGit } : {}), ...(brainNotice ? { brainNotice } : {}),
+    ...(resolved.dependencyUpdate ? { dependencyUpdate: resolved.dependencyUpdate } : {}),
   };
 }
 

@@ -180,6 +180,7 @@ export async function resolveDependencyBase(input: {
   const { projectRoot, deps, requireSingleBase, gitDeps = {} } = input;
   const sources: TaskPairDependencySource[] = [];
   const codeCandidates: Array<{ taskId: string; title?: string; rawHead: string; worktree?: string }> = [];
+  const codeMissingHead: Array<{ taskId: string; title?: string; worktree?: string }> = [];
 
   for (const dep of deps) {
     const state = dep.state;
@@ -201,7 +202,7 @@ export async function resolveDependencyBase(input: {
       continue;
     }
 
-    if (!isCodeWorktreeDependency(state) || !rawHead) {
+    if (!isCodeWorktreeDependency(state)) {
       sources.push({
         taskId: state.taskId,
         ...(title ? { title } : {}),
@@ -211,10 +212,22 @@ export async function resolveDependencyBase(input: {
       continue;
     }
 
+    if (!rawHead) {
+      codeMissingHead.push({ taskId: state.taskId, title, worktree });
+      continue;
+    }
+
     codeCandidates.push({ taskId: state.taskId, title, rawHead, worktree });
   }
 
   if (!requireSingleBase) {
+    for (const missing of codeMissingHead) {
+      sources.push({
+        taskId: missing.taskId,
+        ...(missing.title ? { title: missing.title } : {}),
+        ...(missing.worktree ? { worktree: missing.worktree } : {}),
+      });
+    }
     for (const candidate of codeCandidates) {
       sources.push({
         taskId: candidate.taskId,
@@ -226,23 +239,7 @@ export async function resolveDependencyBase(input: {
     return { ok: true, base: undefined, sources };
   }
 
-  // If a non-dismissed code worktree dependency actually passed audit but has
-  // no recorded commit head, fail closed instead of silently branching from HEAD.
-  for (const dep of deps) {
-    const state = dep.state;
-    if (state.integrationDismissedAt !== undefined) continue;
-    const rawHead = state.material?.head ?? state.workspace?.lastHead;
-    if (isCodeWorktreeDependency(state) && !rawHead && state.passRound !== undefined) {
-      return {
-        ok: false,
-        reason: 'missing_commit',
-        detail: `upstream ${state.taskId} passed as a code worktree but has no recorded commit head; refusing to fall back silently to an older HEAD`,
-        sources,
-      };
-    }
-  }
-
-  if (codeCandidates.length === 0) {
+  if (codeCandidates.length === 0 && codeMissingHead.length === 0) {
     return { ok: true, base: undefined, sources };
   }
 
@@ -254,6 +251,13 @@ export async function resolveDependencyBase(input: {
         ? ((await gitDeps.isGitWorkTree(projectRoot)) ? 'git' : 'not_git')
         : await probeGitWorkTree(projectRoot);
   if (probe === 'error') {
+    for (const missing of codeMissingHead) {
+      sources.push({
+        taskId: missing.taskId,
+        ...(missing.title ? { title: missing.title } : {}),
+        ...(missing.worktree ? { worktree: missing.worktree } : {}),
+      });
+    }
     for (const candidate of codeCandidates) {
       sources.push({
         taskId: candidate.taskId,
@@ -270,6 +274,13 @@ export async function resolveDependencyBase(input: {
     };
   }
   if (probe !== 'git' || !projectRoot) {
+    for (const missing of codeMissingHead) {
+      sources.push({
+        taskId: missing.taskId,
+        ...(missing.title ? { title: missing.title } : {}),
+        ...(missing.worktree ? { worktree: missing.worktree } : {}),
+      });
+    }
     for (const candidate of codeCandidates) {
       sources.push({
         taskId: candidate.taskId,
@@ -283,6 +294,33 @@ export async function resolveDependencyBase(input: {
   }
 
   const resolveCommit = gitDeps.resolveCommit ?? resolveGitCommit;
+  // For any non-dismissed code worktree upstream missing cached material.head /
+  // workspace.lastHead (including auditor=none pairs accepted directly by Brain),
+  // read HEAD from its live authoritative worktree instead of skipping it.
+  // If no reliable commit can be resolved, fail closed with missing_commit.
+  for (const missing of codeMissingHead) {
+    const liveHead = missing.worktree ? await resolveCommit(missing.worktree, 'HEAD') : undefined;
+    if (!liveHead) {
+      sources.push({
+        taskId: missing.taskId,
+        ...(missing.title ? { title: missing.title } : {}),
+        ...(missing.worktree ? { worktree: missing.worktree } : {}),
+      });
+      return {
+        ok: false,
+        reason: 'missing_commit',
+        detail: `upstream ${missing.taskId} is a code worktree with no recorded commit head and no readable worktree HEAD; refusing to fall back silently to an older HEAD`,
+        sources,
+      };
+    }
+    codeCandidates.push({
+      taskId: missing.taskId,
+      title: missing.title,
+      rawHead: liveHead,
+      worktree: missing.worktree,
+    });
+  }
+
   const checkAncestor = gitDeps.isAncestor ?? isGitAncestor;
   const unintegrated: Array<{ taskId: string; head: string }> = [];
 

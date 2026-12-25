@@ -2710,6 +2710,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         now: this.#now(),
         eventId: `queue:${project}:${pair.taskId}:dispatch:${this.#now()}`,
         ...(prepared.workspace ? { preparedWorkspace: prepared.workspace } : {}),
+        ...(prepared.dependencyUpdate ? { preparedDependencyUpdate: prepared.dependencyUpdate } : {}),
       });
       const dispatchedStored = this.#healStaleCapacityFlags(project, pair.taskId) ?? store.getPair(project, pair.taskId);
       const dispatched = dispatchedStored?.state;

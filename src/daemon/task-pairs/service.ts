@@ -119,7 +119,18 @@ import { resolveTaskPairMaterial, verifyTaskPairRoundBase } from './material.js'
 import { formatPossibleSilentRevertWarning, inspectPossibleSilentRevert, isRewrittenHead } from './rebase-revert-guard.js';
 import { applyBackCow, hasUnfinishedApplyBack, rollbackApplyBack, undoApplyBack } from './non-git.js';
 import { mergePairIntoProject } from './git-init.js';
-import { copyTaskPairOutput, describeKeptTaskPairWorkspace, gitBranch as gitBranchOf, listTaskPairSiblingWorktrees, provisionTaskPairWorkspace, releaseTaskPairWorkspace, rehomeTaskPairWorkspace, type TaskPairWorkspaceRelease, type TaskPairWorkspaceRevisionSource } from './workspace.js';
+import {
+  copyTaskPairOutput,
+  describeKeptTaskPairWorkspace,
+  gitBranch as gitBranchOf,
+  listTaskPairSiblingWorktrees,
+  provisionTaskPairWorkspace,
+  releaseTaskPairWorkspace,
+  rehomeTaskPairWorkspace,
+  type TaskPairDependencyUpdate,
+  type TaskPairWorkspaceRelease,
+  type TaskPairWorkspaceRevisionSource,
+} from './workspace.js';
 import { createTaskPairBranchPatchCache, type TaskPairBranchPatchCache } from '../supervision-worktree-gc.js';
 import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderOwnerMachineAuthority, readSenderParticipantTurn } from '../sender-participant-turn.js';
 import { isCliControlExternalTurnBypassable } from '../cli-control-state.js';
@@ -245,6 +256,8 @@ export interface ApplyMarkerInput {
   trustedEventAttrs?: Record<string, string>;
   /** Internal pre-provisioned workspace committed atomically with a queue admission DISPATCH. */
   preparedWorkspace?: TaskPairWorkspace;
+  /** Re-verified dependency base/sources produced alongside `preparedWorkspace`. */
+  preparedDependencyUpdate?: TaskPairDependencyUpdate;
 }
 
 export interface TaskPairBriefDelivery {
@@ -1177,8 +1190,9 @@ export class TaskPairService {
         && transition.toStatus !== undefined
         && !isTerminalTaskPairStatus(transition.toStatus);
       const workspace = transition.pair.workspace;
-      const withPrepared = input.preparedWorkspace && (!workspace || workspace.status === 'removed')
-        ? { ...transition.pair, workspace: input.preparedWorkspace }
+      const applyPreparedWorkspace = Boolean(input.preparedWorkspace && (!workspace || workspace.status === 'removed'));
+      const withPrepared = applyPreparedWorkspace
+        ? { ...transition.pair, workspace: input.preparedWorkspace! }
         : transition.pair;
       const pairToSave = reopensWorkspace && workspace
         ? {
@@ -1190,6 +1204,9 @@ export class TaskPairService {
         expectedRevision: existing?.revision,
         event,
         liveness: this.#livenessAfterMarker(existing?.liveness, transition, role, now),
+        ...(applyPreparedWorkspace && input.preparedDependencyUpdate
+          ? { resolvedDependencyUpdate: { ...input.preparedDependencyUpdate, at: now } }
+          : {}),
         ...((autoReleaseTerminal || autoReleasePassed)
           ? {
               releaseResourceClaimsAt: now,
@@ -2464,7 +2481,14 @@ export class TaskPairService {
     taskId: string,
     overrides: { executor?: string; auditor?: string } = {},
   ): Promise<
-    | { ok: true; workspace?: TaskPairWorkspace; created?: boolean; nonGit?: TaskPairNonGitInfo; brainNotice?: string }
+    | {
+      ok: true;
+      workspace?: TaskPairWorkspace;
+      created?: boolean;
+      nonGit?: TaskPairNonGitInfo;
+      brainNotice?: string;
+      dependencyUpdate?: TaskPairDependencyUpdate;
+    }
     | { ok: false; detail: string; dependencyBlocked?: boolean }
   > {
     const store = getTaskPairStore();
@@ -2522,6 +2546,7 @@ export class TaskPairService {
       },
       ...(provision.nonGit ? { nonGit: provision.nonGit } : {}),
       ...(provision.brainNotice ? { brainNotice: provision.brainNotice } : {}),
+      ...(provision.dependencyUpdate ? { dependencyUpdate: provision.dependencyUpdate } : {}),
     };
   }
 
@@ -2607,15 +2632,19 @@ export class TaskPairService {
     if (latest.state.executor !== current.executor || isTerminalTaskPairStatus(latest.state.status)
       || (latest.state.workspace && latest.state.workspace.status !== 'removed')) return latest.state;
     if (!prepared.ok || !prepared.workspace) return latest.state;
+    const now = Date.now();
     const next: TaskPairState = {
       ...latest.state,
       workspace: prepared.workspace,
     };
-    store.savePair(project, next, { expectedRevision: latest.revision });
+    const saved = store.savePair(project, next, {
+      expectedRevision: latest.revision,
+      ...(prepared.dependencyUpdate ? { resolvedDependencyUpdate: { ...prepared.dependencyUpdate, at: now } } : {}),
+    });
     if (prepared.created && prepared.nonGit) {
-      await this.notifyNonGitWorkspaceProvisioned(project, next, prepared.nonGit, prepared.brainNotice);
+      await this.notifyNonGitWorkspaceProvisioned(project, saved.state, prepared.nonGit, prepared.brainNotice);
     }
-    return next;
+    return saved.state;
   }
 
   /**
