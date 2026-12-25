@@ -265,6 +265,69 @@ describe('composer-inline-tokens', () => {
     expect(extracted).toBe(text);
   });
 
+  it('expands partial DOM ranges starting or ending inside a chip label to full canonical markers', () => {
+    const alias = ';;(deploy_key)';
+    const text = `pre ${alias} post`;
+    const root = document.createElement('div');
+    renderTextIntoComposerElement(root, text);
+
+    const chip = root.querySelector(`.${COMPOSER_TOKEN_CHIP_CLASS}`)!;
+    const labelText = chip.querySelector('.chat-alias-ref-chip-label')!.firstChild!;
+    const postText = root.lastChild!;
+
+    // Start strictly inside chip label, extend into trailing text
+    const r = document.createRange();
+    r.setStart(labelText, 2);
+    r.setEnd(postText, 3);
+    const extracted = extractComposerSelectionRawText(
+      root,
+      r,
+      (el) => readComposerElementText(el, { preserveEditingLines: true }),
+      (el, targetNode, targetOffset, chipBias = 'end') => {
+        let off = 0;
+        let stopped = false;
+        const walk = (n: Node) => {
+          if (stopped) return;
+          if (n.nodeType === Node.TEXT_NODE) {
+            const full = n.textContent ?? '';
+            off += (n === targetNode ? full.slice(0, targetOffset) : full).length;
+            if (n === targetNode) stopped = true;
+            return;
+          }
+          if (n.nodeType === Node.ELEMENT_NODE) {
+            const elem = n as HTMLElement;
+            const raw = elem.getAttribute(COMPOSER_TOKEN_RAW_ATTR);
+            if (raw !== null) {
+              if (targetNode === elem && targetOffset === 0) {
+                stopped = true;
+                return;
+              }
+              if (targetNode === elem && targetOffset >= elem.childNodes.length) {
+                off += raw.length;
+                stopped = true;
+                return;
+              }
+              if (targetNode === elem || elem.contains(targetNode)) {
+                if (chipBias === 'end') off += raw.length;
+                stopped = true;
+                return;
+              }
+              off += raw.length;
+              return;
+            }
+            for (let i = 0; i < elem.childNodes.length; i += 1) {
+              walk(elem.childNodes[i]!);
+              if (stopped) return;
+            }
+          }
+        };
+        walk(el);
+        return off;
+      },
+    );
+    expect(extracted).toBe(`${alias} po`);
+  });
+
   it('handles creating single chips directly for every token kind and stays O(n) for dozens of chips', () => {
     const segs = splitInlineReferenceTokens(ALL_FIVE_TOKENS.map((t) => t.raw).join(' '))
       .filter((s): s is InlineReferenceTokenSegment => s.type === 'token');

@@ -319,4 +319,155 @@ describe('SessionControls inline reference capsules', () => {
     });
     expect(readComposerElementText(input)).toBe(raw);
   });
+
+  it('expands partial selections starting, ending, or contained inside chip labels on copy, cut, and beforeinput', async () => {
+    const t1 = '[CloudDoc: a.md | id=cdoc_1]';
+    const t2 = ';;(deploy_key)';
+    const raw = `hi ${t1}${t2} end`;
+    const { container } = render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected
+        serverId="srv_1"
+        activeSession={makeSession()}
+        quickData={quickData}
+        pendingPrefillText={raw}
+      />,
+    );
+
+    const input = container.querySelector('.controls-input') as HTMLElement;
+    await waitFor(() => expect(input.querySelectorAll(`.${COMPOSER_TOKEN_CHIP_CLASS}`)).toHaveLength(2));
+
+    const selectAndCopy = (range: Range) => {
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      const store: Record<string, string> = {};
+      const ev = new Event('copy', { bubbles: true, cancelable: true }) as ClipboardEvent;
+      Object.defineProperty(ev, 'clipboardData', {
+        value: { setData: (k: string, v: string) => { store[k] = v; } },
+      });
+      input.dispatchEvent(ev);
+      return { ev, text: store['text/plain'] };
+    };
+
+    const chips = input.querySelectorAll<HTMLElement>(`.${COMPOSER_TOKEN_CHIP_CLASS}`);
+    const t1Label = chips[0]!.querySelector('.chat-cloud-doc-label')!.firstChild!;
+    const t2Label = chips[1]!.querySelector('.chat-alias-ref-chip-label')!.firstChild!;
+    const leadText = input.firstChild!;
+    const trailText = input.lastChild!;
+
+    // 1. Inside alias label -> outside trailing text
+    const r1 = document.createRange();
+    r1.setStart(t2Label, 2);
+    r1.setEnd(trailText, 3);
+    const c1 = selectAndCopy(r1);
+    expect(c1.ev.defaultPrevented).toBe(true);
+    expect(c1.text).toBe(`${t2} en`);
+
+    // 2. Outside leading text -> inside t1 label
+    const r2 = document.createRange();
+    r2.setStart(leadText, 1);
+    r2.setEnd(t1Label, 2);
+    const c2 = selectAndCopy(r2);
+    expect(c2.ev.defaultPrevented).toBe(true);
+    expect(c2.text).toBe(`i ${t1}`);
+
+    // 3. Completely inside t2 label (must NOT touch adjacent t1)
+    const r3 = document.createRange();
+    r3.setStart(t2Label, 1);
+    r3.setEnd(t2Label, 5);
+    const c3 = selectAndCopy(r3);
+    expect(c3.ev.defaultPrevented).toBe(true);
+    expect(c3.text).toBe(t2);
+
+    // 4. Mobile beforeinput with non-collapsed getTargetRanges() strictly inside t2 label deletes ONLY t2
+    const bi = new Event('beforeinput', { bubbles: true, cancelable: true }) as InputEvent;
+    Object.defineProperty(bi, 'inputType', { value: 'deleteContentBackward' });
+    Object.defineProperty(bi, 'getTargetRanges', {
+      value: () => [{ startContainer: t2Label, startOffset: 1, endContainer: t2Label, endOffset: 5 }],
+    });
+    input.dispatchEvent(bi);
+    expect(bi.defaultPrevented).toBe(true);
+    expect(readComposerElementText(input)).toBe(`hi ${t1} end`);
+    expect(input.querySelectorAll(`.${COMPOSER_TOKEN_CHIP_CLASS}`)).toHaveLength(1);
+
+    // 5. Cut starting inside remaining chip label extends to full chip + trailing text
+    const chipAfter = input.querySelector<HTMLElement>(`.${COMPOSER_TOKEN_CHIP_CLASS}`)!;
+    const labelAfter = chipAfter.querySelector('.chat-cloud-doc-label')!.firstChild!;
+    const trailAfter = input.lastChild!;
+    const rCut = document.createRange();
+    rCut.setStart(labelAfter, 1);
+    rCut.setEnd(trailAfter, 2);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(rCut);
+    const cutStore: Record<string, string> = {};
+    const cutEv = new Event('cut', { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(cutEv, 'clipboardData', {
+      value: { setData: (k: string, v: string) => { cutStore[k] = v; } },
+    });
+    input.dispatchEvent(cutEv);
+    expect(cutEv.defaultPrevented).toBe(true);
+    expect(cutStore['text/plain']).toBe(`${t1} e`);
+    expect(readComposerElementText(input)).toBe('hi nd');
+    expect(input.querySelectorAll(`.${COMPOSER_TOKEN_CHIP_CLASS}`)).toHaveLength(0);
+  });
+
+  it('guards cut against IME composition without rebuilding DOM, then allows atomic cut after compositionend', async () => {
+    const t1 = ';;(deploy_key)';
+    const raw = `pre ${t1} post`;
+    const { container } = render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected
+        serverId="srv_1"
+        activeSession={makeSession()}
+        quickData={quickData}
+        pendingPrefillText={raw}
+      />,
+    );
+
+    const input = container.querySelector('.controls-input') as HTMLElement;
+    await waitFor(() => expect(input.querySelectorAll(`.${COMPOSER_TOKEN_CHIP_CLASS}`)).toHaveLength(1));
+
+    const chipBefore = input.querySelector<HTMLElement>(`.${COMPOSER_TOKEN_CHIP_CLASS}`)!;
+    const labelNode = chipBefore.querySelector('.chat-alias-ref-chip-label')!.firstChild!;
+    const range = document.createRange();
+    range.setStart(labelNode, 1);
+    range.setEnd(input.lastChild!, 3);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    // During IME composition: cut MUST NOT preventDefault or rebuild DOM
+    input.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    const cutDuringImeStore: Record<string, string> = {};
+    const cutDuringIme = new Event('cut', { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(cutDuringIme, 'clipboardData', {
+      value: { setData: (k: string, v: string) => { cutDuringImeStore[k] = v; } },
+    });
+    input.dispatchEvent(cutDuringIme);
+
+    expect(cutDuringIme.defaultPrevented).toBe(false);
+    expect(cutDuringImeStore['text/plain']).toBeUndefined();
+    expect(input.querySelector(`.${COMPOSER_TOKEN_CHIP_CLASS}`)).toBe(chipBefore);
+    expect(readComposerElementText(input)).toBe(raw);
+
+    // After compositionend: the exact same cut writes canonical raw text and deletes atomically
+    input.dispatchEvent(new Event('compositionend', { bubbles: true }));
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const cutAfterImeStore: Record<string, string> = {};
+    const cutAfterIme = new Event('cut', { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(cutAfterIme, 'clipboardData', {
+      value: { setData: (k: string, v: string) => { cutAfterImeStore[k] = v; } },
+    });
+    input.dispatchEvent(cutAfterIme);
+
+    expect(cutAfterIme.defaultPrevented).toBe(true);
+    expect(cutAfterImeStore['text/plain']).toBe(`${t1} po`);
+    expect(readComposerElementText(input)).toBe('pre st');
+    expect(input.querySelectorAll(`.${COMPOSER_TOKEN_CHIP_CLASS}`)).toHaveLength(0);
+  });
 });

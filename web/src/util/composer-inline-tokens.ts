@@ -613,19 +613,23 @@ export function rangeIntersectsComposerToken(root: HTMLElement, range: Range): b
 /**
  * Extract the canonical raw text (preserving exact markers such as
  * `[CloudDoc: a.md | id=cdoc_1]` and `;;(my_key)`) for a DOM Range inside `root`.
+ *
+ * Non-collapsed ranges bias `start` to the chip start and `end` to the chip end
+ * so selections starting, ending, or contained inside a chip expand to cover the
+ * entire canonical marker rather than dropping it.
  */
 export function extractComposerSelectionRawText(
   root: HTMLElement,
   range: Range,
   readText: (root: HTMLElement) => string,
-  measureOffset: (root: HTMLElement, targetNode: Node, targetOffset: number) => number,
+  measureOffset: (root: HTMLElement, targetNode: Node, targetOffset: number, chipBias?: 'start' | 'end') => number,
 ): string {
   if (range.collapsed || !root.contains(range.startContainer) || !root.contains(range.endContainer)) {
     return '';
   }
   const fullText = readText(root);
-  const start = measureOffset(root, range.startContainer, range.startOffset);
-  const end = measureOffset(root, range.endContainer, range.endOffset);
+  const start = measureOffset(root, range.startContainer, range.startOffset, 'start');
+  const end = measureOffset(root, range.endContainer, range.endOffset, 'end');
   const expanded = expandSelectionToTokenBoundaries(fullText, start, end);
   return fullText.slice(expanded.start, expanded.end);
 }

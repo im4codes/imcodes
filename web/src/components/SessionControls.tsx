@@ -97,7 +97,7 @@ import {
   appendComposerSegmentNodes,
   computeAtomicTokenDeletion,
   computeTokenCaretJump,
-  extractComposerSelectionRawText,
+  expandSelectionToTokenBoundaries,
   findClosestComposerTokenElement,
   isComposerTokenElement,
   needsComposerTokenDomSync,
@@ -2396,7 +2396,12 @@ function setComposerElementText(
   renderTextIntoComposerElement(root, text, options);
 }
 
-function measureComposerOffsetAtPoint(root: HTMLElement, targetNode: Node, targetOffset: number): number {
+function measureComposerOffsetAtPoint(
+  root: HTMLElement,
+  targetNode: Node,
+  targetOffset: number,
+  chipBias: 'start' | 'end' = 'end',
+): number {
   let length = 0;
   let pendingBlockBreak = false;
   let hasContentBeforeBlock = false;
@@ -2434,8 +2439,18 @@ function measureComposerOffsetAtPoint(root: HTMLElement, targetNode: Node, targe
         stopped = true;
         return;
       }
-      if (targetNode === element || element.contains(targetNode)) {
+      if (targetNode === element && targetOffset >= element.childNodes.length) {
         length += tokenRaw.length;
+        stopped = true;
+        return;
+      }
+      if (targetNode === element || element.contains(targetNode)) {
+        // Points strictly inside an atomic chip (label text node, icon SVG, etc.):
+        // bias 'start' maps to the chip's start boundary so non-collapsed selections
+        // never drop a partially overlapped chip; bias 'end' maps to the chip's end.
+        if (chipBias === 'end') {
+          length += tokenRaw.length;
+        }
         stopped = true;
         return;
       }
@@ -2494,20 +2509,29 @@ function measureComposerOffsetAtPoint(root: HTMLElement, targetNode: Node, targe
   return length;
 }
 
+function measureComposerRangeOffsets(
+  root: HTMLElement,
+  range: Pick<AbstractRange, 'startContainer' | 'startOffset' | 'endContainer' | 'endOffset'>,
+): { start: number; end: number } | null {
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) {
+    return null;
+  }
+  const isCollapsed = range.startContainer === range.endContainer && range.startOffset === range.endOffset;
+  if (isCollapsed) {
+    const off = measureComposerOffsetAtPoint(root, range.startContainer, range.startOffset, 'end');
+    return { start: off, end: off };
+  }
+  const start = measureComposerOffsetAtPoint(root, range.startContainer, range.startOffset, 'start');
+  const end = measureComposerOffsetAtPoint(root, range.endContainer, range.endOffset, 'end');
+  return start <= end ? { start, end } : { start: end, end: start };
+}
+
 function getComposerSelectionOffsets(root: HTMLElement): { start: number; end: number } | null {
   if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return null;
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return null;
   try {
-    const range = sel.getRangeAt(0);
-    if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) {
-      return null;
-    }
-    const start = measureComposerOffsetAtPoint(root, range.startContainer, range.startOffset);
-    const end = range.collapsed
-      ? start
-      : measureComposerOffsetAtPoint(root, range.endContainer, range.endOffset);
-    return start <= end ? { start, end } : { start: end, end: start };
+    return measureComposerRangeOffsets(root, sel.getRangeAt(0));
   } catch {
     return null;
   }
@@ -13488,13 +13512,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (typeof ie.getTargetRanges === 'function') {
       const targetRanges = ie.getTargetRanges();
       if (targetRanges && targetRanges.length > 0) {
-        const tr = targetRanges[0]!;
-        if (el.contains(tr.startContainer) && el.contains(tr.endContainer)) {
-          const start = measureComposerOffsetAtPoint(el, tr.startContainer, tr.startOffset);
-          const isCollapsed = tr.startContainer === tr.endContainer && tr.startOffset === tr.endOffset;
-          const end = isCollapsed ? start : measureComposerOffsetAtPoint(el, tr.endContainer, tr.endOffset);
-          sel = start <= end ? { start, end } : { start: end, end: start };
-        }
+        const mapped = measureComposerRangeOffsets(el, targetRanges[0]!);
+        if (mapped) sel = mapped;
       }
     }
     if (!sel) return;
@@ -13507,6 +13526,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const handleComposerCopyOrCut = (event: Event, isCut: boolean) => {
     const ce = event as ClipboardEvent;
+    if (isCut && (imeComposingRef.current || (ce as Event & { isComposing?: boolean }).isComposing === true)) {
+      return;
+    }
     const el = divRef.current;
     if (!el || typeof window === 'undefined' || typeof window.getSelection !== 'function') return;
     const sel = window.getSelection();
@@ -13514,20 +13536,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const range = sel.getRangeAt(0);
     if (range.collapsed || !el.contains(range.startContainer) || !el.contains(range.endContainer)) return;
     if (!rangeIntersectsComposerToken(el, range)) return;
-    const raw = extractComposerSelectionRawText(
-      el,
-      range,
-      (root) => readComposerElementText(root, { preserveEditingLines: true }),
-      measureComposerOffsetAtPoint,
-    );
+    const mapped = measureComposerRangeOffsets(el, range);
+    if (!mapped) return;
+    const currentText = readComposerElementText(el, { preserveEditingLines: true });
+    const expanded = expandSelectionToTokenBoundaries(currentText, mapped.start, mapped.end);
+    const raw = currentText.slice(expanded.start, expanded.end);
     if (ce.clipboardData) {
       ce.clipboardData.setData('text/plain', raw);
       ce.preventDefault();
       if (isCut) {
-        const currentText = readComposerElementText(el, { preserveEditingLines: true });
-        const start = measureComposerOffsetAtPoint(el, range.startContainer, range.startOffset);
-        const end = measureComposerOffsetAtPoint(el, range.endContainer, range.endOffset);
-        const deletion = computeAtomicTokenDeletion(currentText, start, end, 'backward');
+        const deletion = computeAtomicTokenDeletion(currentText, mapped.start, mapped.end, 'backward');
         if (deletion) {
           applyAtomicComposerDeletion(el, deletion.nextText, deletion.nextCaret);
         }
