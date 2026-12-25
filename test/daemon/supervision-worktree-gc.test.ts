@@ -16,6 +16,7 @@ import {
   runSupervisionWorktreeGc,
   setTaskPairCacheBoundsForTests,
   setTaskPairGitObserverForTests,
+  setTier3BranchScanLimitsForTests,
   type SupervisionWorktreeGitInspection,
   type SupervisionWorktreeMetadata,
   type SupervisionWorktreeRegistryReference,
@@ -31,6 +32,7 @@ const roots: string[] = [];
 
 afterEach(async () => {
   setTaskPairGitObserverForTests(undefined);
+  setTier3BranchScanLimitsForTests(undefined);
   resetTaskPairCommitCacheForTests();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
@@ -1789,5 +1791,224 @@ describe('bounded supervision worktree GC', () => {
     resetTaskPairCommitCacheForTests();
     expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
     expect(abaEnded).toBe(true);
+  });
+
+  it('recognizes shifted-context cherry-picks without -x, cherry-pick -x with edited subject, evidence commits, Unicode paths, and fails safe on collisions/ephemeral/truncation', async () => {
+    const root = await makeRoot('supervision-tier3-');
+    const repo = join(root, 'repo');
+    await mkdir(repo, { recursive: true });
+    const git = (args: string[], cwd = repo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+    const unicodeFile = 'src/中文 文件.txt';
+    await mkdir(join(repo, 'src'), { recursive: true });
+    await writeFile(join(repo, unicodeFile), Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n') + '\n');
+    await writeFile(join(repo, 'other.txt'), 'a\nb\nc\n');
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    // Move dev so hunk context around line 10 shifts (making `git cherry` report `+`).
+    await writeFile(
+      join(repo, unicodeFile),
+      Array.from({ length: 20 }, (_, i) => (i === 8 ? 'line 8 moved' : i === 9 ? 'line 9 moved' : `line ${i}`)).join('\n') + '\n',
+    );
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'dev moves context']);
+
+    // 1. Shifted-context cherry-pick WITHOUT -x (subject + exact sorted Unicode file set match)
+    const wt1 = join(root, 'wt1');
+    git(['worktree', 'add', '--detach', '-q', wt1, base]);
+    await writeFile(
+      join(wt1, unicodeFile),
+      Array.from({ length: 20 }, (_, i) => (i === 10 ? 'line 10 pair edit' : `line ${i}`)).join('\n') + '\n',
+    );
+    git(['add', '-A'], wt1);
+    git(['commit', '-q', '-m', 'fix(unicode): edit line 10'], wt1);
+    const c1 = git(['rev-parse', 'HEAD'], wt1);
+
+    // Apply same logical edit onto moved dev with a brand new SHA & no -x trailer (changed patch-id!).
+    await writeFile(
+      join(repo, unicodeFile),
+      Array.from({ length: 20 }, (_, i) => {
+        if (i === 8) return 'line 8 moved';
+        if (i === 9) return 'line 9 moved';
+        if (i === 10) return 'line 10 pair edit';
+        return `line ${i}`;
+      }).join('\n') + '\n',
+    );
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'fix(unicode): edit line 10']);
+    // Sanity check: git cherry actually marks c1 as unmerged (`+`)!
+    expect(git(['cherry', 'dev', c1])).toMatch(/^\+\s+/u);
+
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt1, base)).toEqual([]);
+
+    // 2. Truncation / buffer cap fails safe (keeps commit rather than falsely returning [])
+    setTier3BranchScanLimitsForTests({ maxBufferBytes: 16 });
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt1, base)).toEqual([c1]);
+    setTier3BranchScanLimitsForTests(undefined);
+
+    // 3. `cherry-pick -x` carrying `(cherry picked from commit <sha>)` matches even if subject was rewritten
+    const wt2 = join(root, 'wt2');
+    git(['worktree', 'add', '--detach', '-q', wt2, base]);
+    await writeFile(join(wt2, 'x-picked.txt'), 'from wt2\n');
+    git(['add', '-A'], wt2);
+    git(['commit', '-q', '-m', 'original wt2 subject'], wt2);
+    const c2 = git(['rev-parse', 'HEAD'], wt2);
+    await writeFile(join(repo, 'x-picked.txt'), 'from wt2 reworded\n');
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'completely reworded subject', '-m', `(cherry picked from commit ${c2})`]);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt2, base)).toEqual([]);
+
+    // 4. evidence: commits are skipped; [evidence, realUnmerged] still returns [realUnmerged]
+    const wt3 = join(root, 'wt3');
+    git(['worktree', 'add', '--detach', '-q', wt3, base]);
+    await writeFile(join(wt3, 'ev.log'), 'log\n');
+    git(['add', '-A'], wt3);
+    git(['commit', '-q', '-m', 'evidence: validation logs'], wt3);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt3, base)).toEqual([]);
+
+    await writeFile(join(wt3, 'real.txt'), 'unmerged\n');
+    git(['add', '-A'], wt3);
+    git(['commit', '-q', '-m', 'real unmerged commit'], wt3);
+    const cReal = git(['rev-parse', 'HEAD'], wt3);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt3, base)).toEqual([cReal]);
+
+    // 5. Same generic subject touching different files (including renames) MUST NOT match
+    await writeFile(join(repo, 'diff-a.txt'), 'dev side\n');
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'fix tests']);
+    const wt4 = join(root, 'wt4');
+    git(['worktree', 'add', '--detach', '-q', wt4, base]);
+    await writeFile(join(wt4, 'diff-b.txt'), 'pair side\n');
+    git(['add', '-A'], wt4);
+    git(['commit', '-q', '-m', 'fix tests'], wt4);
+    const c4 = git(['rev-parse', 'HEAD'], wt4);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt4, base)).toEqual([c4]);
+
+    // 6. Empty-diff commit with identical subject and no -x / patch-id MUST NOT match
+    git(['commit', '-q', '--allow-empty', '-m', 'empty marker']);
+    const wt5 = join(root, 'wt5');
+    git(['worktree', 'add', '--detach', '-q', wt5, base]);
+    git(['commit', '-q', '--allow-empty', '-m', 'empty marker'], wt5);
+    const c5 = git(['rev-parse', 'HEAD'], wt5);
+    // Note: git cherry gives empty commits identical patch-id when both are empty, so verify non-empty vs empty collision:
+    await writeFile(join(wt5, 'nonempty-vs-empty.txt'), 'x\n');
+    git(['add', '-A'], wt5);
+    git(['commit', '-q', '-m', 'empty marker'], wt5);
+    const c5NonEmpty = git(['rev-parse', 'HEAD'], wt5);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt5, base)).toEqual([c5NonEmpty]);
+    expect(c5).toBeTruthy();
+
+    // 7. Matching commit ONLY on ephemeral pair/* branch MUST NOT match
+    const wt6 = join(root, 'wt6');
+    git(['worktree', 'add', '--detach', '-q', wt6, base]);
+    await writeFile(join(wt6, 'eph.txt'), 'pair only\n');
+    git(['add', '-A'], wt6);
+    git(['commit', '-q', '-m', 'ephemeral only edit'], wt6);
+    const c6 = git(['rev-parse', 'HEAD'], wt6);
+    git(['branch', 'pair/sibling', base]);
+    const wtEph = join(root, 'wtEph');
+    git(['worktree', 'add', '-q', wtEph, 'pair/sibling']);
+    await writeFile(join(wtEph, 'eph.txt'), 'pair only variant\n');
+    git(['add', '-A'], wtEph);
+    git(['commit', '-q', '-m', 'ephemeral only edit'], wtEph);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt6, base)).toEqual([c6]);
+
+    // 8. Multi-commit pair: 1 matched by patch-id, 1 matched by Tier-3 subject+files on SAME branch -> []
+    const wt7 = join(root, 'wt7');
+    git(['worktree', 'add', '--detach', '-q', wt7, base]);
+    await writeFile(join(wt7, 'patch-match.txt'), 'exact patch\n');
+    git(['add', '-A'], wt7);
+    git(['commit', '-q', '-m', 'patch match commit'], wt7);
+    const c7Patch = git(['rev-parse', 'HEAD'], wt7);
+    git(['cherry-pick', c7Patch]);
+    await writeFile(
+      join(wt7, unicodeFile),
+      Array.from({ length: 20 }, (_, i) => (i === 10 ? 'line 10 pair edit' : `line ${i}`)).join('\n') + '\n',
+    );
+    git(['add', '-A'], wt7);
+    git(['commit', '-q', '-m', 'fix(unicode): edit line 10'], wt7);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt7, base)).toEqual([]);
+
+    // 8b. Split multi-commit pair across DIFFERENT branches (cSplit1 on dev, cSplit2 on feature) -> MUST NOT return []
+    git(['branch', 'split-feat', base]);
+    const wtSplitFeat = join(root, 'wtSplitFeat');
+    git(['worktree', 'add', '-q', wtSplitFeat, 'split-feat']);
+    await writeFile(join(wtSplitFeat, 'split-two.txt'), 'two\n');
+    git(['add', '-A'], wtSplitFeat);
+    git(['commit', '-q', '-m', 'split feat two'], wtSplitFeat);
+    const wtSplit = join(root, 'wtSplit');
+    git(['worktree', 'add', '--detach', '-q', wtSplit, base]);
+    await writeFile(join(wtSplit, 'split-one.txt'), 'one\n');
+    git(['add', '-A'], wtSplit);
+    git(['commit', '-q', '-m', 'split feat one'], wtSplit);
+    const cSplit1 = git(['rev-parse', 'HEAD'], wtSplit);
+    git(['cherry-pick', cSplit1]);
+    await writeFile(join(wtSplit, 'split-two.txt'), 'two variant\n');
+    git(['add', '-A'], wtSplit);
+    git(['commit', '-q', '-m', 'split feat two'], wtSplit);
+    const cSplit2 = git(['rev-parse', 'HEAD'], wtSplit);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtSplit, base)).toEqual([cSplit2]);
+
+    // 9. Fast path: Tier-1 ancestor match runs ZERO git log calls
+    const logCallsFast: string[][] = [];
+    setTaskPairGitObserverForTests((ev) => {
+      if (ev.phase === 'start' && ev.subcommand === 'log') logCallsFast.push([...ev.args]);
+    });
+    const wtAncestor = join(root, 'wtAncestor');
+    git(['worktree', 'add', '--detach', '-q', wtAncestor, 'dev']);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtAncestor, base)).toEqual([]);
+    expect(logCallsFast).toHaveLength(0);
+
+    // 10. Sweep cache shares a single Tier-3 branch scan across multiple worktrees
+    const cache = createTaskPairBranchPatchCache();
+    cache.registerWorktreeBase(wt1, base);
+    cache.registerWorktreeBase(wt4, base);
+    const branchScanCalls: string[][] = [];
+    setTaskPairGitObserverForTests((ev) => {
+      if (ev.phase === 'start' && ev.subcommand === 'log' && ev.args.includes('--stdin')) {
+        branchScanCalls.push([...ev.args]);
+      }
+    });
+    resetTaskPairCommitCacheForTests();
+    const [r1, r4] = await Promise.all([
+      listTaskPairCommitsNotInAnyBranch(wt1, base, { cache }),
+      listTaskPairCommitsNotInAnyBranch(wt4, base, { cache }),
+    ]);
+    expect(r1).toEqual([]);
+    expect(r4).toEqual([c4]);
+    expect(branchScanCalls).toHaveLength(1);
+  });
+
+  it('uses 0ms retention for cancelled task pairs in resolveTaskPairWorktree', async () => {
+    const { taskPairWorkspaceRetentionMs } = await import('../../shared/task-pair.js');
+    const now = Date.now();
+    expect(taskPairWorkspaceRetentionMs({
+      status: 'cancelled',
+      workspace: { kind: 'worktree', path: '/tmp/w', base: 'a'.repeat(40), status: 'ended', createdAt: now, endedAt: now },
+    })).toBe(0);
+    expect(taskPairWorkspaceRetentionMs({
+      status: 'done',
+      workspace: { kind: 'worktree', path: '/tmp/w', base: 'a'.repeat(40), status: 'ended', createdAt: now, endedAt: now },
+    }, 5_000)).toBe(5_000);
+    expect(taskPairWorkspaceRetentionMs({
+      status: 'done',
+      workspace: { kind: 'dir', path: '/tmp/d', status: 'ended', createdAt: now, endedAt: now },
+    }, 5_000)).toBe(48 * 60 * 60_000);
   });
 });

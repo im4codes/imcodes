@@ -59,8 +59,7 @@ import {
   TASK_PAIR_WORKSPACE_NONE,
   TASK_PAIR_WORKSPACE_REPAIR_STATUSES,
   TASK_PAIR_WORKSPACE_EVENT_VERB,
-  TASK_PAIR_DONE_WORKSPACE_RETENTION_MS,
-  TASK_PAIR_WORKSPACE_RETENTION_MS,
+  taskPairWorkspaceRetentionMs,
   TASK_PAIR_WORKSPACE_KEPT_DIGEST_INTERVAL_MS,
   TASK_PAIR_WORKSPACE_KEPT_DIGEST_MAX_LISTED,
   TASK_PAIR_WORKSPACE_KEPT_DIGEST_REASON,
@@ -2821,6 +2820,7 @@ export class TaskPairService {
     if (!pair.workspace) return false;
     const current = getTaskPairStore().getPair(project, pair.taskId);
     if (!current) return false;
+    if (current.state.integrationDismissedAt !== undefined) return false;
     const previous = current.liveness;
     const same = previous.workspaceKeptReminderKey === this.#workspaceKeptKey(pair, reason);
     if (same && previous.workspaceKeptReminderDeliveredAt !== undefined) return false;
@@ -2884,6 +2884,7 @@ export class TaskPairService {
       const open = store.listEndedWorkspacePairs().filter((stored) => {
         const workspace = stored.state.workspace;
         return stored.project === group.project && stored.state.brain === group.brain && workspace?.status === 'kept'
+          && stored.state.integrationDismissedAt === undefined
           && stored.liveness.workspaceKeptReminderDeliveredAt !== undefined
           && stored.liveness.workspaceKeptReminderKey?.endsWith(`\u0000${TASK_PAIR_WORKSPACE_KEPT_NOTICE_VERSION}`) === true;
       });
@@ -2937,9 +2938,7 @@ export class TaskPairService {
       // Immediate DONE retention applies only to git worktrees. COW/dir
       // workspaces still need their post-terminal copy-back/undo/conflict
       // evidence window before the normal retention sweep may remove them.
-      const retentionMs = pair.status === 'cancelled' ? 0
-        : workspace.kind === 'worktree' && !workspace.nonGit ? TASK_PAIR_DONE_WORKSPACE_RETENTION_MS
-          : TASK_PAIR_WORKSPACE_RETENTION_MS;
+      const retentionMs = taskPairWorkspaceRetentionMs(pair);
       if (now - (workspace.endedAt ?? pair.updatedAt) < retentionMs) continue;
       try {
         const outcome = await this.#releaseEndedWorkspace(stored, now, retentionMs, false, branchPatchCache);
@@ -3041,9 +3040,7 @@ export class TaskPairService {
       const workspace = pair.workspace!;
       const endedAt = workspace.endedAt ?? pair.updatedAt;
       const base = { taskId: pair.taskId, title: pair.title ?? null, status: pair.status, kind: workspace.kind, path: workspace.path, endedAt };
-      const retentionMs = pair.status === 'cancelled' ? 0
-        : workspace.kind === 'worktree' && !workspace.nonGit ? options.minAgeMs
-          : Math.max(options.minAgeMs, TASK_PAIR_WORKSPACE_RETENTION_MS);
+      const retentionMs = taskPairWorkspaceRetentionMs(pair, options.minAgeMs);
       if (now - endedAt < retentionMs) return { ...base, action: 'too_recent' };
       try {
         const outcome = await this.#releaseEndedWorkspace(stored, now, retentionMs, options.dryRun, branchPatchCache);

@@ -16,7 +16,11 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { TASK_PAIR_WORKTREE_PREFIX } from '../../shared/task-pair.js';
+import {
+  TASK_PAIR_CHERRY_PICK_FROM_RE,
+  TASK_PAIR_EVIDENCE_COMMIT_PREFIX,
+  TASK_PAIR_WORKTREE_PREFIX,
+} from '../../shared/task-pair.js';
 import type { SupervisionRetentionGcResult } from './supervision-retention-gc.js';
 import {
   SUPERVISION_QUARANTINE_GRACE_MS,
@@ -858,6 +862,347 @@ interface CommonDirPatchIndex {
   patchIdToCommits: Promise<Map<string, string[]> | undefined>;
 }
 
+interface Tier3BranchIndex {
+  subjectFilesKeyToShas: Map<string, string[]>;
+  pickedFromEntries: Array<{ src: string; sha: string }>;
+}
+
+interface CommonDirTier3Index {
+  anchor: string | undefined;
+  index: Promise<Tier3BranchIndex | undefined>;
+}
+
+const TIER3_MAX_RANGE_COMMITS = 3_000;
+const TIER3_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+const TIER3_TIMEOUT_MS = 10_000;
+
+let tier3MaxCommitsForTests: number | undefined;
+let tier3MaxBufferBytesForTests: number | undefined;
+let tier3TimeoutMsForTests: number | undefined;
+
+/** Override Tier-3 cherry-pick scan bounds in unit tests; pass undefined to restore defaults. */
+export function setTier3BranchScanLimitsForTests(limits?: {
+  maxCommits?: number;
+  maxBufferBytes?: number;
+  timeoutMs?: number;
+}): void {
+  tier3MaxCommitsForTests = limits?.maxCommits;
+  tier3MaxBufferBytesForTests = limits?.maxBufferBytes;
+  tier3TimeoutMsForTests = limits?.timeoutMs;
+}
+
+interface Tier3CommitMeta {
+  subject: string;
+  isEvidence: boolean;
+  files: string[];
+}
+
+function makeSubjectFilesKey(subject: string, sortedFiles: readonly string[]): string {
+  return `${subject}\0${sortedFiles.join('\0')}`;
+}
+
+function parseNameOnlyLines(raw: string): string[] {
+  const files: string[] = [];
+  for (const line of raw.split('\n')) {
+    const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (clean.length > 0) files.push(clean);
+  }
+  files.sort();
+  return files;
+}
+
+async function readTier3CommitMetadata(
+  repoPath: string,
+  commits: readonly string[],
+): Promise<Map<string, Tier3CommitMeta> | undefined> {
+  if (commits.length === 0) return new Map();
+  const timeoutMs = tier3TimeoutMsForTests ?? TIER3_TIMEOUT_MS;
+  const maxBuffer = tier3MaxBufferBytesForTests ?? TIER3_MAX_BUFFER_BYTES;
+  const endObserve = observeGitStart('log', ['--no-walk', '--no-renames', '--name-only']);
+  try {
+    const result = await execFileAsync(
+      'git',
+      [
+        '-c', 'core.quotePath=false',
+        'log',
+        '--no-walk',
+        '--no-renames',
+        '--format=%x1e%H%x1f%s%x1d',
+        '--name-only',
+        ...commits,
+      ],
+      { cwd: repoPath, timeout: timeoutMs, maxBuffer, encoding: 'utf8' },
+    );
+    const meta = new Map<string, Tier3CommitMeta>();
+    for (const record of result.stdout.split('\x1e')) {
+      if (!record) continue;
+      const filesSep = record.lastIndexOf('\x1d');
+      if (filesSep < 0) return undefined;
+      const header = record.slice(0, filesSep);
+      const filesRaw = record.slice(filesSep + 1);
+      const subjSep = header.indexOf('\x1f');
+      if (subjSep < 0) return undefined;
+      const sha = header.slice(0, subjSep).trim().toLowerCase();
+      const subject = header.slice(subjSep + 1).trim();
+      if (!sha) continue;
+      meta.set(sha, {
+        subject,
+        isEvidence: subject.toLowerCase().startsWith(TASK_PAIR_EVIDENCE_COMMIT_PREFIX),
+        files: parseNameOnlyLines(filesRaw),
+      });
+    }
+    return meta;
+  } catch {
+    return undefined;
+  } finally {
+    endObserve();
+  }
+}
+
+function streamTier3BranchIndex(
+  repoPath: string,
+  snapshotTips: readonly string[],
+  anchor: string | undefined,
+): Promise<Tier3BranchIndex | undefined> {
+  if (snapshotTips.length === 0) {
+    return Promise.resolve({ subjectFilesKeyToShas: new Map(), pickedFromEntries: [] });
+  }
+  const maxCommits = tier3MaxCommitsForTests ?? TIER3_MAX_RANGE_COMMITS;
+  const maxBuffer = tier3MaxBufferBytesForTests ?? TIER3_MAX_BUFFER_BYTES;
+  const timeoutMs = tier3TimeoutMsForTests ?? TIER3_TIMEOUT_MS;
+  return new Promise((resolvePromise) => {
+    const args = [
+      '-c', 'core.quotePath=false',
+      'log',
+      '--stdin',
+      '--no-merges',
+      '--no-renames',
+      `--max-count=${maxCommits}`,
+      '--format=%x1e%H%x1f%s%x1f%b%x1d',
+      '--name-only',
+    ];
+    const endObserve = observeGitStart('log', args);
+    const child = spawn('git', ['-C', repoPath, ...args], { stdio: ['pipe', 'pipe', 'ignore'] });
+    let settled = false;
+    let totalBytes = 0;
+    const chunks: Buffer[] = [];
+    const finish = (result: Tier3BranchIndex | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      endObserve();
+      resolvePromise(result);
+    };
+    const killChild = () => {
+      try { if (!child.killed && child.exitCode === null) child.kill('SIGKILL'); } catch { /* ignore */ }
+    };
+    const timer = setTimeout(() => {
+      killChild();
+      finish(undefined);
+    }, timeoutMs);
+    timer.unref?.();
+    if (!child.stdout || !child.stdin) {
+      killChild();
+      finish(undefined);
+      return;
+    }
+    child.stdin.on('error', () => { /* ignore EPIPE if child exits early */ });
+    const stdinLines = [...snapshotTips, ...(anchor ? [`^${anchor}`] : [])];
+    child.stdin.end(`${stdinLines.join('\n')}\n`);
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBuffer) {
+        killChild();
+        finish(undefined);
+        return;
+      }
+      chunks.push(buf);
+    });
+    child.on('error', () => { killChild(); finish(undefined); });
+    child.on('close', (code) => {
+      if (code !== 0) {
+        finish(undefined);
+        return;
+      }
+      const stdout = Buffer.concat(chunks).toString('utf8');
+      const subjectFilesKeyToShas = new Map<string, string[]>();
+      const pickedFromEntries: Array<{ src: string; sha: string }> = [];
+      for (const record of stdout.split('\x1e')) {
+        if (!record) continue;
+        const filesSep = record.lastIndexOf('\x1d');
+        if (filesSep < 0) {
+          finish(undefined);
+          return;
+        }
+        const header = record.slice(0, filesSep);
+        const filesRaw = record.slice(filesSep + 1);
+        const shaSep = header.indexOf('\x1f');
+        if (shaSep < 0) {
+          finish(undefined);
+          return;
+        }
+        const branchSha = header.slice(0, shaSep).trim().toLowerCase();
+        const rest = header.slice(shaSep + 1);
+        const bodySep = rest.indexOf('\x1f');
+        if (bodySep < 0 || !branchSha) {
+          finish(undefined);
+          return;
+        }
+        const subject = rest.slice(0, bodySep).trim();
+        const body = rest.slice(bodySep + 1);
+        for (const match of body.matchAll(TASK_PAIR_CHERRY_PICK_FROM_RE)) {
+          const src = match[1]!.toLowerCase();
+          if (src.length >= 7) pickedFromEntries.push({ src, sha: branchSha });
+        }
+        if (subject.length > 0) {
+          const files = parseNameOnlyLines(filesRaw);
+          if (files.length > 0) {
+            const key = makeSubjectFilesKey(subject, files);
+            const list = subjectFilesKeyToShas.get(key);
+            if (list) list.push(branchSha);
+            else subjectFilesKeyToShas.set(key, [branchSha]);
+          }
+        }
+      }
+      finish({ subjectFilesKeyToShas, pickedFromEntries });
+    });
+  });
+}
+
+async function getTier3BranchIndex(
+  repoPath: string,
+  integrationRefs: readonly TaskPairBranchRef[],
+  anchorRevision: string | undefined,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<Tier3BranchIndex | undefined> {
+  const snapshotTips = [...new Set(integrationRefs.map((entry) => entry.tip))];
+  if (snapshotTips.length === 0) {
+    return { subjectFilesKeyToShas: new Map(), pickedFromEntries: [] };
+  }
+  if (!cache) return streamTier3BranchIndex(repoPath, snapshotTips, anchorRevision);
+
+  const commonDir = await resolveGitCommonDir(repoPath, cache);
+  const tipsDigest = computeBranchRefsDigest(integrationRefs);
+  const cacheKey = `${commonDir}\0${tipsDigest}`;
+  const runSerialized = async (): Promise<Tier3BranchIndex | undefined> => {
+    const existing = cache.tier3IndexByCommonDirTips.get(cacheKey);
+    if (existing) {
+      await existing.index;
+      if (existing.anchor === undefined) return existing.index;
+      if (anchorRevision) {
+        const isAncestor = await runGit(repoPath, ['merge-base', '--is-ancestor', existing.anchor, anchorRevision]);
+        if (isAncestor.ok) return existing.index;
+      }
+    }
+    const seededBases: string[] = [];
+    if (anchorRevision) seededBases.push(anchorRevision);
+    if (existing?.anchor) seededBases.push(existing.anchor);
+    const registeredBases = await Promise.all(
+      cache.registeredWorktrees.map(async (item) => (
+        (await resolveGitCommonDir(item.worktreePath, cache)) === commonDir ? item.baseRevision : undefined
+      )),
+    );
+    for (const base of registeredBases) {
+      if (base) seededBases.push(base);
+    }
+    const anchor = anchorRevision === undefined
+      ? undefined
+      : await resolveCommonAnchor(repoPath, seededBases);
+    const indexPromise = streamTier3BranchIndex(repoPath, snapshotTips, anchor);
+    cache.tier3IndexByCommonDirTips.set(cacheKey, { anchor, index: indexPromise });
+    return indexPromise;
+  };
+  const tail = cache.tier3IndexBuildTailByCommonDirTips.get(cacheKey) ?? Promise.resolve();
+  const next = tail.then(runSerialized);
+  cache.tier3IndexBuildTailByCommonDirTips.set(cacheKey, next.then(() => undefined, () => undefined));
+  return next;
+}
+
+async function filterTier3IntegratedCommits(
+  repoPath: string,
+  pairCommits: readonly string[],
+  best: string[],
+  integrationRefs: readonly TaskPairBranchRef[],
+  tier2UniqueByTip: Map<string, Set<string>>,
+  baseSha: string,
+  headSha: string,
+  topPrimaryTip: string | undefined,
+  precomputedAnchor: string | undefined,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<string[]> {
+  if (best.length === 0 || integrationRefs.length === 0) return best;
+  const allToRead = [...new Set([...pairCommits, ...best])];
+  const commitMeta = await readTier3CommitMetadata(repoPath, allToRead);
+  if (!commitMeta) return best;
+
+  const isEvidenceHash = (hash: string) => commitMeta.get(hash.toLowerCase())?.isEvidence === true;
+  const nonEvidenceAll = pairCommits.filter((hash) => !isEvidenceHash(hash));
+  if (nonEvidenceAll.length === 0) return [];
+  let currentBest = best.filter((hash) => !isEvidenceHash(hash));
+  if (currentBest.length === 0) return [];
+
+  const anchor = precomputedAnchor !== undefined
+    ? precomputedAnchor
+    : await resolveEffectivePatchAnchor(repoPath, baseSha, headSha, topPrimaryTip);
+  const branchIndex = await getTier3BranchIndex(repoPath, integrationRefs, anchor, cache);
+  if (!branchIndex) return best;
+
+  const integrationRefSet = new Set(integrationRefs.map((entry) => entry.ref));
+  const coveredRefsByCommit = new Map<string, Set<string>>();
+  const candidateRefNames = new Set<string>();
+
+  for (const hash of nonEvidenceAll) {
+    const lowerHash = hash.toLowerCase();
+    const meta = commitMeta.get(lowerHash);
+    if (!meta) continue;
+    const matchedBranchShas = new Set<string>();
+    for (const entry of branchIndex.pickedFromEntries) {
+      if (entry.src.length >= 7 && (lowerHash.startsWith(entry.src) || entry.src.startsWith(lowerHash))) {
+        matchedBranchShas.add(entry.sha);
+      }
+    }
+    if (meta.subject.length > 0 && meta.files.length > 0) {
+      const shas = branchIndex.subjectFilesKeyToShas.get(makeSubjectFilesKey(meta.subject, meta.files));
+      if (shas) {
+        for (const sha of shas) matchedBranchShas.add(sha);
+      }
+    }
+    if (matchedBranchShas.size === 0) continue;
+    const containing = await listBranchesContainingAnyCommit(repoPath, [...matchedBranchShas], cache);
+    if (!containing) return best;
+    const validRefs = new Set<string>();
+    for (const ref of containing) {
+      if (integrationRefSet.has(ref)) {
+        validRefs.add(ref);
+        candidateRefNames.add(ref);
+      }
+    }
+    if (validRefs.size > 0) coveredRefsByCommit.set(hash, validRefs);
+  }
+
+  if (candidateRefNames.size === 0) return currentBest;
+
+  // Evaluate single-branch coverage per non-ephemeral ref tip (never union matches across unrelated branches).
+  const candidateRefs = dedupeBranchRefsByTip(integrationRefs.filter((entry) => candidateRefNames.has(entry.ref)));
+  for (const entry of [...candidateRefs.primaryRefs, ...candidateRefs.remainingRefs]) {
+    const uncoveredByTier3 = nonEvidenceAll.filter((hash) => !coveredRefsByCommit.get(hash)?.has(entry.ref));
+    if (uncoveredByTier3.length === 0) return [];
+    let uniqueSet = tier2UniqueByTip.get(entry.tip);
+    if (!uniqueSet) {
+      const cherry = await CHERRY_SEMAPHORE.run(() => runGit(repoPath, ['cherry', entry.tip, headSha]));
+      if (!cherry.ok) continue;
+      uniqueSet = parseGitCherryUnique(cherry.stdout);
+      tier2UniqueByTip.set(entry.tip, uniqueSet);
+    }
+    const stillMissing = uncoveredByTier3.filter((hash) => uniqueSet!.has(hash));
+    if (stillMissing.length === 0) return [];
+    if (stillMissing.length < currentBest.length) currentBest = stillMissing;
+  }
+
+  return currentBest;
+}
+
 class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
   readonly commonDirPromises = new Map<string, Promise<string | undefined>>();
   readonly branchRefsByCommonDir = new Map<string, Promise<TaskPairBranchRefListing | undefined>>();
@@ -865,6 +1210,8 @@ class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
   readonly containsRefsByCommonDirKey = new Map<string, Promise<Set<string> | undefined>>();
   readonly patchIndexByCommonDir = new Map<string, CommonDirPatchIndex>();
   readonly patchIndexBuildTailByCommonDir = new Map<string, Promise<void>>();
+  readonly tier3IndexByCommonDirTips = new Map<string, CommonDirTier3Index>();
+  readonly tier3IndexBuildTailByCommonDirTips = new Map<string, Promise<void>>();
   readonly registeredWorktrees: Array<{ worktreePath: string; baseRevision: string }> = [];
 
   registerWorktreeBase(worktreePath: string, baseRevision: string): void {
@@ -1073,6 +1420,7 @@ async function checkRefsWithCherry(
   hashes: readonly string[],
   initialBest: string[],
   concurrency = 1,
+  uniqueByTip?: Map<string, Set<string>>,
 ): Promise<string[]> {
   let best = initialBest;
   if (refs.length === 0 || best.length === 0) return best;
@@ -1085,6 +1433,7 @@ async function checkRefsWithCherry(
       const cherry = await runLimitedCherry(entry.tip);
       if (!cherry.ok) continue;
       const unique = parseGitCherryUnique(cherry.stdout);
+      uniqueByTip?.set(entry.tip, unique);
       const uniquePairCommits = hashes.filter((hash) => unique.has(hash));
       if (uniquePairCommits.length === 0) return [];
       if (uniquePairCommits.length < best.length) best = uniquePairCommits;
@@ -1101,6 +1450,7 @@ async function checkRefsWithCherry(
       const cherry = await runLimitedCherry(entry.tip);
       if (stopped || !cherry.ok) continue;
       const unique = parseGitCherryUnique(cherry.stdout);
+      uniqueByTip?.set(entry.tip, unique);
       const uniquePairCommits = hashes.filter((hash) => unique.has(hash));
       if (uniquePairCommits.length === 0) {
         best = [];
@@ -1451,22 +1801,51 @@ export async function listTaskPairCommitsNotInAnyBranch(
 
     const { primaryRefs, remainingRefs } = dedupeBranchRefsByTip(integrationRefs);
     const allDedupedRefs = [...primaryRefs, ...remainingRefs];
+    const topPrimaryTip = primaryRefs[0]?.tip;
+    const tier2UniqueByTip = new Map<string, Set<string>>();
+    const applyTier3 = (pairCommits: readonly string[], remaining: string[], precomputedAnchor?: string) => (
+      remaining.length === 0
+        ? Promise.resolve([])
+        : filterTier3IntegratedCommits(
+            repoPath,
+            pairCommits,
+            remaining,
+            integrationRefs,
+            tier2UniqueByTip,
+            baseSha,
+            headSha,
+            topPrimaryTip,
+            precomputedAnchor,
+            cache,
+          )
+    );
+
     if (allDedupedRefs.length <= 8) {
-      const best = await checkRefsWithCherry(repoPath, headSha, primaryRefs, hashes, hashes, 1);
-      if (best.length === 0 || remainingRefs.length === 0) return best;
-      return checkRefsWithCherry(repoPath, headSha, remainingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY);
+      let best = await checkRefsWithCherry(repoPath, headSha, primaryRefs, hashes, hashes, 1, tier2UniqueByTip);
+      if (best.length === 0) return [];
+      if (remainingRefs.length > 0) {
+        best = await checkRefsWithCherry(repoPath, headSha, remainingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY, tier2UniqueByTip);
+      }
+      return applyTier3(hashes, best);
     }
 
     const primarySet = new Set(primaryRefs);
-    const fallbackRefs = async (initialBest: string[], refsToCheck: readonly TaskPairBranchRef[]) => {
+    const fallbackRefs = async (
+      pairCommits: readonly string[],
+      initialBest: string[],
+      refsToCheck: readonly TaskPairBranchRef[],
+      precomputedAnchor?: string,
+    ) => {
       const orderedPrimary = refsToCheck.filter((entry) => primarySet.has(entry));
       const orderedRemaining = refsToCheck.filter((entry) => !primarySet.has(entry));
-      const currentBest = await checkRefsWithCherry(repoPath, headSha, orderedPrimary, hashes, initialBest, 1);
-      if (currentBest.length === 0 || orderedRemaining.length === 0) return currentBest;
-      return checkRefsWithCherry(repoPath, headSha, orderedRemaining, hashes, currentBest, CHERRY_FALLBACK_CONCURRENCY);
+      let currentBest = await checkRefsWithCherry(repoPath, headSha, orderedPrimary, hashes, initialBest, 1, tier2UniqueByTip);
+      if (currentBest.length === 0) return [];
+      if (orderedRemaining.length > 0) {
+        currentBest = await checkRefsWithCherry(repoPath, headSha, orderedRemaining, hashes, currentBest, CHERRY_FALLBACK_CONCURRENCY, tier2UniqueByTip);
+      }
+      return applyTier3(pairCommits, currentBest, precomputedAnchor);
     };
 
-    const topPrimaryTip = primaryRefs[0]?.tip;
     const nonMergeResult = await runGit(repoPath, [
       'rev-list',
       '--reverse',
@@ -1474,24 +1853,25 @@ export async function listTaskPairCommitsNotInAnyBranch(
       `${baseSha}..${headSha}`,
       ...(topPrimaryTip ? ['--not', topPrimaryTip] : []),
     ]);
-    if (!nonMergeResult.ok) return fallbackRefs(hashes, allDedupedRefs);
+    if (!nonMergeResult.ok) return fallbackRefs(hashes, hashes, allDedupedRefs);
     const nonMergeHashes = nonMergeResult.stdout.trim().split(/\s+/u).filter(Boolean);
     if (nonMergeHashes.length === 0) return [];
 
     const nonMergeSet = new Set(nonMergeHashes);
-    let best = hashes.filter((hash) => nonMergeSet.has(hash));
+    const pairNonMergeCommits = hashes.filter((hash) => nonMergeSet.has(hash));
+    let best = pairNonMergeCommits;
     let uncheckedRefs = allDedupedRefs;
 
     const effectiveAnchor = await resolveEffectivePatchAnchor(repoPath, baseSha, headSha, topPrimaryTip);
 
     const headPatchIds = await resolveCommitPatchIds(repoPath, best);
     if (!headPatchIds) {
-      return fallbackRefs(best, uncheckedRefs);
+      return fallbackRefs(pairNonMergeCommits, best, uncheckedRefs, effectiveAnchor);
     }
 
     const patchIndex = await getBranchPatchIndex(repoPath, effectiveAnchor, cache);
     if (!patchIndex) {
-      return fallbackRefs(best, uncheckedRefs);
+      return fallbackRefs(pairNonMergeCommits, best, uncheckedRefs, effectiveAnchor);
     }
 
     const collectMatchingBranchShas = (targetHashes: readonly string[]) => {
@@ -1506,31 +1886,32 @@ export async function listTaskPairCommitsNotInAnyBranch(
     };
 
     let matchingBranchShas = collectMatchingBranchShas(best);
-    if (matchingBranchShas.size === 0) return best;
+    if (matchingBranchShas.size === 0) return applyTier3(pairNonMergeCommits, best, effectiveAnchor);
 
     let candidateRefNames = await listBranchesContainingAnyCommit(repoPath, [...matchingBranchShas], cache);
     if (!candidateRefNames) {
-      return fallbackRefs(best, uncheckedRefs);
+      return fallbackRefs(pairNonMergeCommits, best, uncheckedRefs, effectiveAnchor);
     }
     let matchingRefs = uncheckedRefs.filter((entry) => candidateRefNames!.has(entry.ref));
-    if (matchingRefs.length === 0) return best;
+    if (matchingRefs.length === 0) return applyTier3(pairNonMergeCommits, best, effectiveAnchor);
 
     if (matchingRefs.length > 2 && primaryRefs.length > 0 && candidateRefNames.has(primaryRefs[0]!.ref)) {
       const topPrimary = primaryRefs[0]!;
-      best = await checkRefsWithCherry(repoPath, headSha, [topPrimary], hashes, best, 1);
+      best = await checkRefsWithCherry(repoPath, headSha, [topPrimary], hashes, best, 1, tier2UniqueByTip);
       if (best.length === 0) return [];
       uncheckedRefs = uncheckedRefs.filter((entry) => entry.ref !== topPrimary.ref);
       matchingBranchShas = collectMatchingBranchShas(best);
-      if (matchingBranchShas.size === 0) return best;
+      if (matchingBranchShas.size === 0) return applyTier3(pairNonMergeCommits, best, effectiveAnchor);
       candidateRefNames = await listBranchesContainingAnyCommit(repoPath, [...matchingBranchShas], cache);
       if (!candidateRefNames) {
-        return fallbackRefs(best, uncheckedRefs);
+        return fallbackRefs(pairNonMergeCommits, best, uncheckedRefs, effectiveAnchor);
       }
       matchingRefs = uncheckedRefs.filter((entry) => candidateRefNames!.has(entry.ref));
-      if (matchingRefs.length === 0) return best;
+      if (matchingRefs.length === 0) return applyTier3(pairNonMergeCommits, best, effectiveAnchor);
     }
 
-    return checkRefsWithCherry(repoPath, headSha, matchingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY);
+    best = await checkRefsWithCherry(repoPath, headSha, matchingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY, tier2UniqueByTip);
+    return applyTier3(pairNonMergeCommits, best, effectiveAnchor);
   };
 
   if (!canUseResultCache) {

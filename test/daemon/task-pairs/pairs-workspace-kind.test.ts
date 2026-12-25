@@ -472,16 +472,16 @@ describe('pair_workspace_gc (on-demand cleanup of ended pairs)', () => {
     const emptyCommitUnpushed = await endedPair('worktree', 'gc-many-empty-unpushed', 'cancel');
     const emptyWt = pair(emptyCommitUnpushed).workspace!.path;
     const nonEmptyPart = commitFile(emptyWt, 'real.txt', 'real\n', 'non-empty commit');
-    git(emptyWt, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '--allow-empty', '-qm', 'evidence: empty unpushed');
+    git(emptyWt, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '--allow-empty', '-qm', 'empty unpushed');
     git(project, 'checkout', '-q', 'bulk/b30');
     git(project, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'cherry-pick', nonEmptyPart);
     git(project, 'checkout', '-q', '-');
 
     const emptyCommitMatched = await endedPair('worktree', 'gc-many-empty-matched', 'cancel');
     const emptyMatchedWt = pair(emptyCommitMatched).workspace!.path;
-    git(emptyMatchedWt, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '--allow-empty', '-qm', 'evidence: empty matched');
+    git(emptyMatchedWt, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '--allow-empty', '-qm', 'empty matched');
     git(project, 'checkout', '-q', 'bulk/b35');
-    git(project, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '--allow-empty', '-qm', 'evidence: empty on branch');
+    git(project, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '--allow-empty', '-qm', 'empty on branch');
     git(project, 'checkout', '-q', '-');
 
     const lockedTree = await endedPair('worktree', 'gc-many-locked', 'cancel');

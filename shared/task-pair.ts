@@ -230,6 +230,17 @@ export const TASK_PAIR_WORKSPACE_RETENTION_MS = 48 * 60 * 60_000;
 /** A clean, merged DONE workspace is eligible for the terminal sweep immediately. */
 export const TASK_PAIR_DONE_WORKSPACE_RETENTION_MS = 0;
 
+/** Effective retention window for a terminal pair's workspace (`cancelled` is always immediately eligible). */
+export function taskPairWorkspaceRetentionMs(
+  pair: Pick<TaskPairState, 'status' | 'workspace'>,
+  doneWorktreeRetentionMs = TASK_PAIR_DONE_WORKSPACE_RETENTION_MS,
+): number {
+  if (pair.status === 'cancelled') return 0;
+  const workspace = pair.workspace;
+  if (workspace?.kind === 'worktree' && !workspace.nonGit) return doneWorktreeRetentionMs;
+  return Math.max(doneWorktreeRetentionMs, TASK_PAIR_WORKSPACE_RETENTION_MS);
+}
+
 /**
  * Brain notices whose SUBJECT is a pair that has already ended (its workspace was kept, its deliverable was not
  * copied). A daemon-authored pair message that waits in a transport queue is dropped at drain time once its pair is
@@ -520,6 +531,8 @@ export const TASK_PAIR_OVERLAP_IGNORED_BASENAMES = [
 export const TASK_PAIR_INTEGRATION_REF_ENV = 'IMCODES_PAIR_INTEGRATION_REF' as const;
 /** Commits whose subject starts with this prefix are evidence, never integrated, and do not count as unintegrated work. */
 export const TASK_PAIR_EVIDENCE_COMMIT_PREFIX = 'evidence:' as const;
+/** Matches git's `cherry-pick -x` trailer carrying the source commit SHA (7..64 hex chars). */
+export const TASK_PAIR_CHERRY_PICK_FROM_RE = /\(cherry picked from commit ([0-9a-f]{7,64})\)/giu;
 /** `DONE <taskId> integration=dismiss` (or CANCEL) from Brain on a finished pair ends its unintegrated-DONE reminders. */
 export const TASK_PAIR_INTEGRATION_ATTR = 'integration' as const;
 export const TASK_PAIR_INTEGRATION_DISMISS_VALUE = 'dismiss' as const;
