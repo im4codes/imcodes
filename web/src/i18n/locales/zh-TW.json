@@ -4105,7 +4105,7 @@
       "processingModeLabel": "選擇模式",
       "processingModeAuto": "自動適配目前使用的 Agent",
       "processingModeManual": "手動指定",
-      "processingModeAutoHint": "自動匹配目前活躍 Agent 對應的低檔模型（codex -> gpt-6-luna，claude-code -> haiku，agy -> gemini-3.8-flash-low，opencode -> opencode/big-pickle，openclaw -> 預設）。",
+      "processingModeAutoHint": "自動模式下優先使用可用的 codex -> gpt-6-luna，不可用時匹配目前活躍 Agent 對應的低檔模型（agy -> gemini-4-hydrogen-low，claude-code -> haiku，opencode -> opencode/big-pickle，openclaw -> 預設）。",
       "processingSavedMode": "已儲存的選擇模式",
       "processingPrimaryCardTitle": "主要處理路徑",
       "processingPrimaryBackend": "主 SDK / 後端",

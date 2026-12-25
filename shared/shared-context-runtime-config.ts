@@ -40,7 +40,7 @@ export const DEFAULT_PRIMARY_CONTEXT_BACKEND: SharedContextRuntimeBackend = 'cod
 export const DEFAULT_MEMORY_PRIMARY_CONTEXT_MODEL = 'gpt-6-luna';
 export const DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND: SharedContextRuntimeBackend = 'codex-sdk';
 export const DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL = 'gpt-6-luna';
-export const DEFAULT_AGY_CONTEXT_MODEL = 'gemini-3.8-flash-low';
+export const DEFAULT_AGY_CONTEXT_MODEL = 'gemini-4-hydrogen-low';
 export const DEFAULT_OPENCODE_CONTEXT_MODEL = 'opencode/big-pickle';
 export const DEFAULT_OPENCLAW_CONTEXT_MODEL = 'default';
 export const DEFAULT_SERVER_PROXY_CONTEXT_MODEL = 'default';
@@ -532,6 +532,15 @@ export function buildSharedContextRuntimeConfigSnapshot(
 export interface SharedContextUsageContext {
   sessionAgentType?: string | null;
   activeSessionAgentTypes?: ReadonlyArray<string | null | undefined>;
+  /** Backends known to be connected/available on this host (used for codex-sdk priority and auto fallback). */
+  availableBackends?: ReadonlyArray<string | null | undefined>;
+}
+
+export interface CompressionRuntimeTier {
+  backend: SharedContextRuntimeBackend;
+  model: string;
+  preset?: string;
+  usedBackup: boolean;
 }
 
 export function mapAgentTypeToSharedContextRuntimeSelection(
@@ -574,6 +583,46 @@ export function mapAgentTypeToSharedContextRuntimeSelection(
   }
 }
 
+function collectOrderedAutoCandidates(
+  usage?: SharedContextUsageContext,
+): Array<{ backend: SharedContextRuntimeBackend; model: string }> {
+  const seenBackends = new Set<SharedContextRuntimeBackend>();
+  const rawCandidates: Array<{ backend: SharedContextRuntimeBackend; model: string }> = [];
+  for (const rawAgentType of [
+    usage?.sessionAgentType,
+    ...(usage?.activeSessionAgentTypes ?? []),
+    ...(usage?.availableBackends ?? []),
+  ]) {
+    const mapped = mapAgentTypeToSharedContextRuntimeSelection(rawAgentType);
+    if (!mapped || seenBackends.has(mapped.backend)) continue;
+    seenBackends.add(mapped.backend);
+    rawCandidates.push(mapped);
+  }
+  const preferredIndex = rawCandidates.findIndex((candidate) => candidate.backend === DEFAULT_PRIMARY_CONTEXT_BACKEND);
+  if (preferredIndex > 0) {
+    const [preferred] = rawCandidates.splice(preferredIndex, 1);
+    rawCandidates.unshift(preferred!);
+  }
+  return rawCandidates;
+}
+
+/**
+ * Build the cost-ordered, deduplicated auto-fallback candidate chain from live
+ * session/host usage signals. Always prioritizes `codex-sdk / gpt-6-luna` when
+ * available or active, followed by the current session backend and other
+ * active/available backends.
+ */
+export function buildAutoFallbackCompressionTiers(
+  usage?: SharedContextUsageContext,
+): CompressionRuntimeTier[] {
+  return collectOrderedAutoCandidates(usage).map((candidate) => ({
+    backend: candidate.backend,
+    model: candidate.model,
+    preset: undefined,
+    usedBackup: true,
+  }));
+}
+
 export function resolveEffectiveSharedContextRuntimeConfig(
   config: ContextModelConfig,
   usage?: SharedContextUsageContext,
@@ -581,14 +630,7 @@ export function resolveEffectiveSharedContextRuntimeConfig(
   if (config.modelSelectionMode === 'manual') {
     return config;
   }
-  const seenBackends = new Set<SharedContextRuntimeBackend>();
-  const candidates: Array<{ backend: SharedContextRuntimeBackend; model: string }> = [];
-  for (const rawAgentType of [usage?.sessionAgentType, ...(usage?.activeSessionAgentTypes ?? [])]) {
-    const mapped = mapAgentTypeToSharedContextRuntimeSelection(rawAgentType);
-    if (!mapped || seenBackends.has(mapped.backend)) continue;
-    seenBackends.add(mapped.backend);
-    candidates.push(mapped);
-  }
+  const candidates = collectOrderedAutoCandidates(usage);
   const primary = candidates[0] ?? {
     backend: DEFAULT_PRIMARY_CONTEXT_BACKEND,
     model: DEFAULT_PRIMARY_CONTEXT_RUNTIME_MODEL,

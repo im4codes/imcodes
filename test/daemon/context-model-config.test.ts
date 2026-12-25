@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_AGY_CONTEXT_MODEL } from '../../shared/shared-context-runtime-config.js';
 import { getContextModelConfig, setContextModelRuntimeConfig } from '../../src/context/context-model-config.js';
 
 describe('context-model-config', () => {
@@ -75,7 +76,7 @@ describe('context-model-config', () => {
       primaryContextModel: 'sonnet',
       primaryContextPreset: undefined,
       backupContextBackend: 'agy-sdk',
-      backupContextModel: 'gemini-3.8-flash-low',
+      backupContextModel: DEFAULT_AGY_CONTEXT_MODEL,
       backupContextPreset: undefined,
       memoryRecallMinScore: 0.4,
       memoryScoringWeights: {

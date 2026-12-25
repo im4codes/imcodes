@@ -4105,7 +4105,7 @@
       "processingModeLabel": "Selection mode",
       "processingModeAuto": "Auto (adapt to active agent)",
       "processingModeManual": "Manual",
-      "processingModeAutoHint": "Automatically selects the matching low-tier model for the active agent (codex -> gpt-6-luna, claude-code -> haiku, agy -> gemini-3.8-flash-low, opencode -> opencode/big-pickle, openclaw -> default).",
+      "processingModeAutoHint": "Automatically prefers codex -> gpt-6-luna when available, otherwise selects the matching low-tier model for the active agent (agy -> gemini-4-hydrogen-low, claude-code -> haiku, opencode -> opencode/big-pickle, openclaw -> default).",
       "processingSavedMode": "Saved selection mode",
       "processingPrimaryCardTitle": "Primary processing path",
       "processingPrimaryBackend": "Primary SDK / backend",

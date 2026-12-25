@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { __testing__ } from '../../src/context/summary-compressor.js';
+import { AGY_FALLBACK_MODEL_IDS, isAgyModelId, normalizeAgyModelId } from '../../shared/agy-agent.js';
+import { DEFAULT_AGY_CONTEXT_MODEL } from '../../shared/shared-context-runtime-config.js';
+import { selectLightestCompressionModel } from '../../shared/supervision-execution-pool.js';
 
-const { classifyCompressionError } = __testing__;
+const {
+  classifyCompressionError,
+  isModelUnavailableForFallback,
+  selectFallbackCompressionModel,
+} = __testing__;
 
 /**
  * Regression: missing-agent-CLI errors must classify as PERMANENT (not retryable).
@@ -90,5 +97,159 @@ describe('classifyCompressionError — agent CLI missing is permanent', () => {
     // shapes count.
     const c = classifyCompressionError(new Error('binary content too large for prompt'));
     expect(c.code).not.toBe('agent_missing');
+  });
+});
+
+describe('classifyCompressionError — model-unavailable CONFIG_ERROR is permanent model error', () => {
+  it('classifies exact Antigravity unavailable model CONFIG_ERROR as non-retryable model error', () => {
+    const err = new Error('Provider error: CONFIG_ERROR — Selected Antigravity model is unavailable; choose a supported model and retry.');
+    expect(classifyCompressionError(err)).toEqual({ retryable: false, code: 'model' });
+    expect(isModelUnavailableForFallback(err)).toBe(true);
+  });
+
+  it('classifies other model-unavailable shapes as permanent model errors while keeping auth/quota/agent_missing distinct', () => {
+    expect(classifyCompressionError(new Error('CONFIG_ERROR — invalid model specified'))).toEqual({ retryable: false, code: 'model' });
+    expect(classifyCompressionError(new Error('CONFIG_ERROR — unknown model'))).toEqual({ retryable: false, code: 'model' });
+    expect(classifyCompressionError(new Error('CONFIG_ERROR — unsupported model'))).toEqual({ retryable: false, code: 'model' });
+    expect(classifyCompressionError(new Error('Selected custom model is unavailable'))).toEqual({ retryable: false, code: 'model' });
+
+    expect(classifyCompressionError(new Error('CONFIG_ERROR — apiKey is required'))).toEqual({ retryable: false, code: 'auth' });
+    expect(classifyCompressionError(new Error('CONFIG_ERROR — API key is required'))).toEqual({ retryable: false, code: 'auth' });
+    expect(classifyCompressionError(new Error('CONFIG_ERROR — not authenticated'))).toEqual({ retryable: false, code: 'auth' });
+    expect(classifyCompressionError(new Error('CONFIG_ERROR — binary not found'))).toEqual({ retryable: false, code: 'agent_missing' });
+    expect(classifyCompressionError(new Error('CONFIG_ERROR — quota exceeded'))).toEqual({ retryable: false, code: 'quota' });
+
+    // Must NOT misclassify auth method CONFIG_ERROR as model error.
+    const authMethodErr = new Error('CONFIG_ERROR — unsupported authentication method');
+    expect(classifyCompressionError(authMethodErr).code).not.toBe('model');
+    expect(isModelUnavailableForFallback(authMethodErr)).toBe(false);
+
+    // Server proxy unavailable is permanent model error but must NOT trigger catalog fallback.
+    const proxyErr = new Error('compression_proxy_unavailable (503)');
+    expect(classifyCompressionError(proxyErr)).toEqual({ retryable: false, code: 'model' });
+    expect(isModelUnavailableForFallback(proxyErr)).toBe(false);
+  });
+
+  it('selectFallbackCompressionModel ignores static-fallback, excludes failed models, and prefers lightweight candidates', () => {
+    expect(selectFallbackCompressionModel('agy-sdk', null, new Set())).toBeNull();
+    expect(selectFallbackCompressionModel('agy-sdk', {
+      models: [{ id: DEFAULT_AGY_CONTEXT_MODEL }],
+      defaultModel: DEFAULT_AGY_CONTEXT_MODEL,
+      modelCatalogSource: 'static-fallback',
+    }, new Set())).toBeNull();
+
+    // Prefers DEFAULT_AGY_CONTEXT_MODEL for agy-sdk when available
+    expect(selectFallbackCompressionModel('agy-sdk', {
+      models: [
+        { id: 'gemini-4-carbon-high' },
+        { id: 'gemini-3.9-flash-low' },
+        { id: DEFAULT_AGY_CONTEXT_MODEL },
+      ],
+      defaultModel: 'gemini-4-carbon-high',
+      modelCatalogSource: 'live',
+    }, new Set(['gemini-3.8-flash-low']))).toBe(DEFAULT_AGY_CONTEXT_MODEL);
+
+    // Tier-first (secondary beats flagship): carbon-high (secondary) beats helium-low (flagship),
+    // while carbon-low beats carbon-high within the same tier.
+    expect(selectFallbackCompressionModel('agy-sdk', {
+      models: [
+        { id: 'gemini-4-carbon-high' },
+        { id: 'gemini-4-helium-low' },
+        { id: DEFAULT_AGY_CONTEXT_MODEL },
+      ],
+      defaultModel: 'gemini-4-carbon-high',
+      modelCatalogSource: 'live',
+    }, new Set([DEFAULT_AGY_CONTEXT_MODEL.toUpperCase()]))).toBe('gemini-4-carbon-high');
+    expect(selectFallbackCompressionModel('agy-sdk', {
+      models: [
+        { id: 'gemini-4-carbon-high' },
+        { id: 'gemini-4-carbon-low' },
+        { id: DEFAULT_AGY_CONTEXT_MODEL },
+      ],
+      defaultModel: 'gemini-4-carbon-high',
+      modelCatalogSource: 'live',
+    }, new Set([DEFAULT_AGY_CONTEXT_MODEL.toUpperCase()]))).toBe('gemini-4-carbon-low');
+
+    // Falls back to generic *-low, then defaultModel, then first remaining model
+    expect(selectFallbackCompressionModel('codex-sdk', {
+      models: [{ id: 'model-a' }, { id: 'model-b-low' }],
+      defaultModel: 'model-a',
+      modelCatalogSource: 'live',
+    }, new Set())).toBe('model-b-low');
+
+    expect(selectFallbackCompressionModel('codex-sdk', {
+      models: [{ id: 'model-a' }, { id: 'model-b' }],
+      defaultModel: 'model-b',
+      modelCatalogSource: 'live',
+    }, new Set())).toBe('model-b');
+
+    expect(selectFallbackCompressionModel('codex-sdk', {
+      models: [{ id: 'model-a' }, { id: 'model-b' }],
+      modelCatalogSource: 'live',
+    }, new Set(['model-a']))).toBe('model-b');
+  });
+
+  it('keeps historical gemini-3.8-flash-low recognition and fallback catalog compatibility intact', () => {
+    expect(AGY_FALLBACK_MODEL_IDS).toContain('gemini-3.8-flash-low');
+    expect(isAgyModelId('gemini-3.8-flash-low')).toBe(true);
+    expect(normalizeAgyModelId('gemini-3.8-flash-low')).toBe('gemini-3.8-flash-low');
+  });
+
+  it('selectLightestCompressionModel picks gemini-4-hydrogen-low from real agy models and handles retirements/unknowns', () => {
+    const realAgyModels = [
+      'gemini-4-neon-high',
+      'gemini-4-neon-low',
+      'gemini-4-carbon-high',
+      'gemini-4-carbon-low',
+      'gemini-4-helium-high',
+      'gemini-4-helium-low',
+      'gemini-4-hydrogen-high',
+      'gemini-4-hydrogen-medium',
+      'gemini-4-hydrogen-low',
+      'claude-haiku-4-5',
+      'orchestrator-neon',
+    ];
+    expect(selectLightestCompressionModel('agy-sdk', realAgyModels)).toBe('gemini-4-hydrogen-low');
+
+    // When hydrogen-low is retired, picks next lightest Gemini -low (carbon-low), excluding orchestrator & Claude.
+    const withoutHydrogenLow = realAgyModels.filter((id) => id !== 'gemini-4-hydrogen-low');
+    expect(selectLightestCompressionModel('agy-sdk', withoutHydrogenLow)).toBe('gemini-4-carbon-low');
+
+    // Unknown lightweight new model (gemini-5-lithium-low) ranks ahead of secondary/flagship models,
+    // while heavyweight unknown (gemini-5-pro-low) does not outrank secondary.
+    expect(selectLightestCompressionModel('agy-sdk', [
+      'gemini-4-neon-low',
+      'gemini-4-carbon-low',
+      'gemini-5-lithium-low',
+      'gemini-5-pro-low',
+    ])).toBe('gemini-5-lithium-low');
+    expect(selectLightestCompressionModel('agy-sdk', [
+      'gemini-4-neon-low',
+      'gemini-4-carbon-low',
+      'gemini-5-pro-low',
+    ])).toBe('gemini-4-carbon-low');
+
+    // codex-sdk and claude-code-sdk pick lightest economy models.
+    expect(selectLightestCompressionModel('codex-sdk', [
+      'gpt-6-astra',
+      'gpt-6-sol',
+      'gpt-6-luna',
+      'gpt-5.4-mini',
+    ], { preferredModel: 'gpt-6-luna' })).toBe('gpt-6-luna');
+    expect(selectLightestCompressionModel('codex-sdk', [
+      'gpt-6-astra',
+      'gpt-6-sol',
+      'gpt-6-luna',
+      'gpt-5.4-mini',
+    ], { preferredModel: 'gpt-6-luna', excludedModels: ['gpt-6-luna'] })).toBe('gpt-5.4-mini');
+    expect(selectLightestCompressionModel('claude-code-sdk', [
+      'claude-opus-4-7',
+      'claude-sonnet-4-6',
+      'claude-haiku-4-5',
+    ])).toBe('claude-haiku-4-5');
+
+    // Empty or static-fallback catalogs return undefined.
+    expect(selectLightestCompressionModel('agy-sdk', [])).toBeUndefined();
+    expect(selectLightestCompressionModel('agy-sdk', realAgyModels, { modelCatalogSource: 'static-fallback' })).toBeUndefined();
   });
 });

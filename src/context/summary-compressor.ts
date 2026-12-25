@@ -10,8 +10,8 @@
  * Manual compaction can still use the detailed handoff structure.
  * - Primary/backup failover with automatic recovery
  */
-import type { ContextModelConfig, LocalContextEvent } from '../../shared/context-types.js';
-import type { TransportProvider, ProviderError } from '../agent/transport-provider.js';
+import type { ContextModelConfig, LocalContextEvent, SharedContextRuntimeBackend } from '../../shared/context-types.js';
+import type { TransportProvider, ProviderError, ProviderModelList } from '../agent/transport-provider.js';
 import type { AgentMessage } from '../../shared/agent-message.js';
 import { randomUUID } from 'node:crypto';
 import logger from '../util/logger.js';
@@ -29,6 +29,11 @@ import { ensurePinnedNotesSection, redactSummaryPreservingPinned } from '../util
 import { incrementCounter } from '../util/metrics.js';
 import { warnOncePerHour } from '../util/rate-limited-warn.js';
 import { getContextModelConfig } from './context-model-config.js';
+import {
+  DEFAULT_CONTEXT_MODEL_BY_BACKEND,
+  type CompressionRuntimeTier,
+} from '../../shared/shared-context-runtime-config.js';
+import { selectLightestCompressionModel } from '../../shared/supervision-execution-pool.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import {
   buildCloudDocAutoSummaryPrompts,
@@ -53,6 +58,8 @@ export interface CompressionInput {
   watchdogSessionName?: string;
   watchdogTrigger?: string;
   watchdogEventCount?: number;
+  /** Optional cost-ordered fallback SDK tiers tried after primary/backup fail or open. */
+  autoFallbackTiers?: readonly CompressionRuntimeTier[];
 }
 
 export interface CompressionResult {
@@ -196,9 +203,20 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
   // Permanent errors — don't retry. Retrying these used to hold the global
   // compression lane for minutes and made daemon upgrades look stuck.
-  if (msg.includes('invalid api key') || msg.includes('401') || msg.includes('403') || msg.includes('unauthorized') || msg.includes('forbidden')) return { retryable: false, code: 'auth' };
-  if (msg.includes('model not found') || msg.includes('not supported') || msg.includes('compression_proxy_unavailable')) return { retryable: false, code: 'model' };
-  if (msg.includes('invalid session')) return { retryable: false, code: 'session' };
+  if (
+    msg.includes('invalid api key')
+    || msg.includes('invalid apikey')
+    || msg.includes('api key is required')
+    || msg.includes('apikey is required')
+    || msg.includes('not authenticated')
+    || msg.includes('authentication required')
+    || msg.includes('401')
+    || msg.includes('403')
+    || msg.includes('unauthorized')
+    || msg.includes('forbidden')
+  ) {
+    return { retryable: false, code: 'auth' };
+  }
   if (
     msg.includes('quota')
     || msg.includes('rate limit')
@@ -246,10 +264,108 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
   ) {
     return { retryable: false, code: 'agent_missing' };
   }
+  if (
+    msg.includes('model not found')
+    || msg.includes('not supported')
+    || msg.includes('compression_proxy_unavailable')
+    || msg.includes('model is unavailable')
+    || msg.includes('invalid model')
+    || msg.includes('unknown model')
+    || msg.includes('unsupported model')
+    || /selected\s+.+\s+model\s+is\s+unavailable/.test(msg)
+    || (
+      msg.includes('config_error')
+      && /\b(model|unsupported|unavailable)\b/.test(msg)
+      && !/\b(key|apikey|api_key|auth|authentication|token|credential|binary|quota|rate)\b/.test(msg)
+    )
+  ) {
+    return { retryable: false, code: 'model' };
+  }
+  if (msg.includes('invalid session')) return { retryable: false, code: 'session' };
   if (msg.includes('timed out') || msg.includes('timeout')) return { retryable: true, code: 'timeout' };
   if (msg.includes('empty response')) return { retryable: true, code: 'empty_response' };
   // Everything else (network, 5xx, transient provider failure) is retryable.
   return { retryable: true, code: 'transient' };
+}
+
+function isModelUnavailableForFallback(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  if (msg.includes('compression_proxy_unavailable')) return false;
+  return classifyCompressionError(err).code === 'model';
+}
+
+function canAttemptDynamicModelFallback(selection: CompressionBackendSelection): boolean {
+  return selection.backend !== 'server-proxy'
+    && selection.backend !== 'claude-code-sdk'
+    && !selection.preset?.trim();
+}
+
+function selectFallbackCompressionModel(
+  backend: string,
+  catalog: ProviderModelList | null | undefined,
+  failedModels: ReadonlySet<string>,
+): string | null {
+  if (!catalog || catalog.modelCatalogSource === 'static-fallback' || !catalog.models?.length) {
+    return null;
+  }
+  const preferredModel = DEFAULT_CONTEXT_MODEL_BY_BACKEND[backend as SharedContextRuntimeBackend];
+  return selectLightestCompressionModel(
+    backend,
+    catalog.models.map((entry) => entry?.id ?? ''),
+    {
+      preferredModel,
+      defaultModel: catalog.defaultModel,
+      excludedModels: failedModels,
+      modelCatalogSource: catalog.modelCatalogSource,
+    },
+  ) ?? null;
+}
+
+function buildCompressionExecutionTiers(
+  modelConfig: ContextModelConfig,
+  autoFallbackTiers?: readonly CompressionRuntimeTier[],
+): CompressionRuntimeTier[] {
+  const seen = new Set<string>();
+  const tiers: CompressionRuntimeTier[] = [];
+  const pushDistinct = (tier: CompressionRuntimeTier) => {
+    const key = `${tier.backend}\0${tier.model}\0${tier.preset ?? ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    tiers.push(tier);
+  };
+
+  pushDistinct({
+    backend: modelConfig.primaryContextBackend,
+    model: modelConfig.primaryContextModel,
+    preset: modelConfig.primaryContextPreset,
+    usedBackup: false,
+  });
+
+  if (modelConfig.backupContextBackend && modelConfig.backupContextModel) {
+    pushDistinct({
+      backend: modelConfig.backupContextBackend,
+      model: modelConfig.backupContextModel,
+      preset: modelConfig.backupContextPreset,
+      usedBackup: true,
+    });
+  }
+
+  for (const fallback of autoFallbackTiers ?? []) {
+    if (!fallback?.backend || !fallback?.model) continue;
+    pushDistinct({
+      backend: fallback.backend,
+      model: fallback.model,
+      preset: fallback.preset,
+      usedBackup: true,
+    });
+  }
+
+  return tiers;
+}
+
+interface CompressionModelFallbackState {
+  attempted: boolean;
+  failedModels: Set<string>;
 }
 
 /** Classify error as retryable (transient) or permanent. */
@@ -285,6 +401,8 @@ export interface SummarizeTextWithCompressionModelInput {
   fetchImpl?: typeof fetch;
   /** Optional gate invoked inside the exclusive compression lane slot before any provider call. */
   beforeExecute?: () => Promise<boolean>;
+  /** Optional cost-ordered fallback SDK tiers tried after primary/backup fail or open. */
+  autoFallbackTiers?: readonly CompressionRuntimeTier[];
 }
 
 const SERVER_PROXY_TIMEOUT_MS = 30_000;
@@ -358,7 +476,9 @@ async function sendViaServerProxy(
 /**
  * Try a backend with transient-error retries.
  * Retries with exponential backoff + jitter on transient errors.
- * Permanent errors (auth, model not found) fail fast.
+ * Permanent errors (auth, model not found) fail fast; model-unavailable errors
+ * on non-preset transport backends perform at most one immediate fallback from
+ * the provider's live model catalog before failing over.
  */
 async function sendWithRetry(
   prompt: string,
@@ -366,11 +486,52 @@ async function sendWithRetry(
   callOptions?: ProviderCallOptions,
 ): Promise<{ text: string; model?: string }> {
   let lastErr: unknown;
-  for (let attempt = 0; attempt <= MAX_RETRIES_PER_BACKEND; attempt++) {
+  let currentSelection = selection;
+  const fallbackState: CompressionModelFallbackState = {
+    attempted: false,
+    failedModels: new Set<string>(),
+  };
+  let attempt = 0;
+  while (attempt <= MAX_RETRIES_PER_BACKEND) {
     try {
-      return await sendToProvider(selection, prompt, callOptions);
+      return await sendToProvider(currentSelection, prompt, callOptions, fallbackState);
     } catch (err) {
       lastErr = err;
+      const failedModel = currentSelection.model?.trim();
+      if (failedModel) {
+        fallbackState.failedModels.add(failedModel);
+      }
+      if (
+        !fallbackState.attempted
+        && canAttemptDynamicModelFallback(currentSelection)
+        && isModelUnavailableForFallback(err)
+      ) {
+        fallbackState.attempted = true;
+        if (callOptions?.purpose !== 'cloud_doc_summary') {
+          await shutdownCompressionProvider();
+        }
+        try {
+          const { ensureProviderConnected } = await import('../agent/provider-registry.js');
+          const provider = await ensureProviderConnected(currentSelection.backend, {});
+          const catalog = await provider.listModels?.(true).catch(() => null);
+          const fallbackModel = selectFallbackCompressionModel(
+            currentSelection.backend,
+            catalog,
+            fallbackState.failedModels,
+          );
+          if (fallbackModel) {
+            fallbackState.failedModels.add(fallbackModel);
+            logger.warn(
+              { err, backend: currentSelection.backend, failedModel, fallbackModel },
+              'Compression model unavailable; retrying once with fallback model from live catalog',
+            );
+            currentSelection = { ...currentSelection, model: fallbackModel };
+            continue;
+          }
+        } catch {
+          // Best-effort catalog probe; fall through to normal permanent failure.
+        }
+      }
       const classification = classifyCompressionError(err);
       if (!classification.retryable || attempt === MAX_RETRIES_PER_BACKEND) {
         // Surface "agent CLI missing" loudly + actionably the FIRST time it
@@ -379,22 +540,23 @@ async function sendWithRetry(
         // memory recall) makes the missing CLI a visible problem.
         if (classification.code === 'agent_missing') {
           warnOncePerHour('mem.compression.agent_missing', {
-            backend: selection.backend,
+            backend: currentSelection.backend,
             error: err instanceof Error ? err.message : String(err),
-            hint: agentInstallHint(selection.backend),
+            hint: agentInstallHint(currentSelection.backend),
           });
-          incrementCounter('mem.compression.agent_missing', { backend: selection.backend });
+          incrementCounter('mem.compression.agent_missing', { backend: currentSelection.backend });
         }
         throw err;
       }
       // Tear down and retry with fresh provider
-      if (selection.backend !== 'server-proxy') {
+      if (currentSelection.backend !== 'server-proxy' && callOptions?.purpose !== 'cloud_doc_summary') {
         await shutdownCompressionProvider();
       }
       const delay = Math.min(RETRY_BASE_DELAY_MS * Math.pow(2, attempt), RETRY_MAX_DELAY_MS)
         + Math.random() * 500;
-      logger.warn({ err, backend: selection.backend, attempt: attempt + 1, delay }, 'SDK compression retry after transient error');
+      logger.warn({ err, backend: currentSelection.backend, attempt: attempt + 1, delay }, 'SDK compression retry after transient error');
       await sleep(delay);
+      attempt += 1;
     }
   }
   throw lastErr;
@@ -437,6 +599,8 @@ export const __testing__ = {
   recordSuccess,
   recordFailure,
   classifyCompressionError,
+  isModelUnavailableForFallback,
+  selectFallbackCompressionModel,
   truncateEventText,
   trimToTokenBudget,
 };
@@ -804,10 +968,9 @@ async function compressWithSdkInner(input: CompressionInput): Promise<Compressio
   // none of the serialization, token counting and prompt building below.
   // Doing that work anyway -- for every materialization target, while a
   // backend is down for up to 30 minutes -- was pure main-thread waste.
+  const executionTiers = buildCompressionExecutionTiers(modelConfig, input.autoFallbackTiers);
   const probeNow = Date.now();
-  const anyTierCallable = breakerWouldAllow(modelConfig.primaryContextBackend, probeNow)
-    || Boolean(modelConfig.backupContextBackend && modelConfig.backupContextModel
-      && breakerWouldAllow(modelConfig.backupContextBackend, probeNow));
+  const anyTierCallable = executionTiers.some((tier) => breakerWouldAllow(tier.backend, probeNow));
   if (!anyTierCallable) {
     logger.debug({ backend: modelConfig.primaryContextBackend }, 'All compression backends open — local fallback');
     const fallbackSummary = ensurePinnedNotesSection(
@@ -840,7 +1003,7 @@ ${serializedEvents}`);
     purpose: 'memory_compression',
     systemPrompt: COMPRESSOR_SYSTEM_PROMPT,
     maxTokens: targetTokens,
-  });
+  }, executionTiers);
   if (executed.ok) {
     const summary = finalizeCompressionSummary(executed.text, mode, input.pinnedNotes ?? [], extraRedactPatterns);
     return {
@@ -880,38 +1043,14 @@ async function executeWithPrimaryAndBackupBreaker(
   modelConfig: ContextModelConfig,
   prompt: string,
   callOptions?: ProviderCallOptions,
+  tiersOverride?: readonly CompressionRuntimeTier[],
 ): Promise<
   | { ok: true; text: string; model: string; backend: string; usedBackup: boolean }
   | { ok: false; lastErr: unknown }
 > {
   const now = Date.now();
   let lastErr: unknown;
-
-  const isDistinctBackup = Boolean(
-    modelConfig.backupContextBackend
-    && modelConfig.backupContextModel
-    && (
-      modelConfig.backupContextBackend !== modelConfig.primaryContextBackend
-      || modelConfig.backupContextModel !== modelConfig.primaryContextModel
-      || (modelConfig.backupContextPreset ?? '') !== (modelConfig.primaryContextPreset ?? '')
-    ),
-  );
-  const tiers: Array<{ backend: ContextModelConfig['primaryContextBackend']; model: string; preset?: string; usedBackup: boolean }> = [
-    {
-      backend: modelConfig.primaryContextBackend,
-      model: modelConfig.primaryContextModel,
-      preset: modelConfig.primaryContextPreset,
-      usedBackup: false,
-    },
-    ...(isDistinctBackup
-      ? [{
-          backend: modelConfig.backupContextBackend!,
-          model: modelConfig.backupContextModel!,
-          preset: modelConfig.backupContextPreset,
-          usedBackup: true,
-        }]
-      : []),
-  ];
+  const tiers = tiersOverride ?? buildCompressionExecutionTiers(modelConfig);
 
   for (const tier of tiers) {
     if (!canCall(tier.backend, now)) {
@@ -964,10 +1103,9 @@ export async function summarizeTextWithCompressionModel(
       if (!allowed) return null;
     }
     const modelConfig = input.modelConfig ?? getContextModelConfig();
+    const executionTiers = buildCompressionExecutionTiers(modelConfig, input.autoFallbackTiers);
     const probeNow = Date.now();
-    const anyTierCallable = breakerWouldAllow(modelConfig.primaryContextBackend, probeNow)
-      || Boolean(modelConfig.backupContextBackend && modelConfig.backupContextModel
-        && breakerWouldAllow(modelConfig.backupContextBackend, probeNow));
+    const anyTierCallable = executionTiers.some((tier) => breakerWouldAllow(tier.backend, probeNow));
     if (!anyTierCallable) return null;
 
     const { systemPrompt, userPrompt } = buildCloudDocAutoSummaryPrompts(safeTitle || input.title, safeContent, maxChars);
@@ -977,7 +1115,7 @@ export async function summarizeTextWithCompressionModel(
       maxTokens: 120,
       serverProxyCredentials: input.serverProxyCredentials,
       fetchImpl: input.fetchImpl,
-    });
+    }, executionTiers);
     if (!executed.ok) return null;
     const summary = sanitizeCloudDocAutoAiSummary(executed.text, maxChars);
     if (!summary) return null;
@@ -1020,6 +1158,7 @@ async function sendToProvider(
   selection: CompressionBackendSelection,
   prompt: string,
   callOptions?: ProviderCallOptions,
+  fallbackState?: CompressionModelFallbackState,
 ): Promise<{ text: string; model?: string }> {
   if (selection.backend === 'server-proxy') {
     return sendViaServerProxy(prompt, callOptions);
@@ -1048,13 +1187,54 @@ async function sendToProvider(
   }
 
   // Other backends: use the transport provider's send/onComplete flow.
-  const sessionConfig = await resolveCompressionProviderSessionConfig(selection);
+  let resolvedSelection = selection;
+  let sessionConfig = await resolveCompressionProviderSessionConfig(resolvedSelection);
+  let effectiveModel = resolvedSelection.model?.trim() || undefined;
   const isIsolatedDocSummary = callOptions?.purpose === 'cloud_doc_summary';
   let provider: TransportProvider;
   let sessionId: string;
+
+  const maybeSubstituteFromCachedCatalog = async (candidateProvider: TransportProvider): Promise<void> => {
+    if (
+      !canAttemptDynamicModelFallback(resolvedSelection)
+      || !fallbackState
+      || fallbackState.attempted
+      || !sessionConfig.agentId
+    ) {
+      return;
+    }
+    const cachedCatalog = (candidateProvider as { getCachedModels?: () => ProviderModelList | null }).getCachedModels?.() ?? null;
+    if (!cachedCatalog || cachedCatalog.modelCatalogSource === 'static-fallback' || !cachedCatalog.models?.length) {
+      return;
+    }
+    const configuredId = sessionConfig.agentId.trim();
+    const normalizedConfigured = configuredId.toLowerCase();
+    const isPresent = cachedCatalog.models.some((m) => m?.id?.trim().toLowerCase() === normalizedConfigured);
+    if (isPresent) return;
+
+    fallbackState.failedModels.add(configuredId);
+    const fallbackModel = selectFallbackCompressionModel(
+      resolvedSelection.backend,
+      cachedCatalog,
+      fallbackState.failedModels,
+    );
+    if (!fallbackModel) return;
+
+    fallbackState.attempted = true;
+    fallbackState.failedModels.add(fallbackModel);
+    logger.warn(
+      { backend: resolvedSelection.backend, configuredModel: configuredId, fallbackModel },
+      'Configured compression model missing from live catalog; falling back once to available model',
+    );
+    resolvedSelection = { ...resolvedSelection, model: fallbackModel };
+    effectiveModel = fallbackModel;
+    sessionConfig = await resolveCompressionProviderSessionConfig(resolvedSelection);
+  };
+
   if (isIsolatedDocSummary) {
     const { ensureProviderConnected } = await import('../agent/provider-registry.js');
-    provider = await ensureProviderConnected(selection.backend, {});
+    provider = await ensureProviderConnected(resolvedSelection.backend, {});
+    await maybeSubstituteFromCachedCatalog(provider);
     sessionId = await provider.createSession({
       sessionKey: randomUUID(),
       fresh: true,
@@ -1067,7 +1247,19 @@ async function sendToProvider(
     });
     markEphemeralProviderSid(sessionId);
   } else {
-    const acquired = await getCompressionProvider(selection.backend, sessionConfig);
+    if (activeProvider && activeSessionId && activeBackendKey === sessionConfig.cacheKey) {
+      await maybeSubstituteFromCachedCatalog(activeProvider);
+    } else if (
+      canAttemptDynamicModelFallback(resolvedSelection)
+      && fallbackState
+      && !fallbackState.attempted
+      && sessionConfig.agentId
+    ) {
+      const { ensureProviderConnected } = await import('../agent/provider-registry.js');
+      const candidate = await ensureProviderConnected(resolvedSelection.backend, {});
+      await maybeSubstituteFromCachedCatalog(candidate);
+    }
+    const acquired = await getCompressionProvider(resolvedSelection.backend, sessionConfig);
     provider = acquired.provider;
     sessionId = acquired.sessionId;
   }
@@ -1089,7 +1281,7 @@ async function sendToProvider(
     } catch { /* best-effort isolated session cleanup */ }
   };
 
-  return new Promise<{ text: string }>((resolve, reject) => {
+  return new Promise<{ text: string; model?: string }>((resolve, reject) => {
     const timer = setTimeout(() => {
       offComplete(); offError();
       void (isIsolatedDocSummary ? cleanupIsolatedDocSession() : shutdownCompressionProvider()).catch(() => { /* best-effort */ });
@@ -1102,7 +1294,7 @@ async function sendToProvider(
       const text = typeof message.content === 'string' ? message.content.trim() : '';
       void cleanupIsolatedDocSession().finally(() => {
         if (!text) { reject(new Error('Provider returned empty response')); return; }
-        resolve({ text });
+        resolve({ text, ...(effectiveModel ? { model: effectiveModel } : {}) });
       });
     });
 

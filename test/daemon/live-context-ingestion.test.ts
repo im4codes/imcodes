@@ -1,3 +1,4 @@
+import { DEFAULT_AGY_CONTEXT_MODEL } from '../../shared/shared-context-runtime-config.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import type { TimelineEvent } from '../../src/daemon/timeline-event.js';
@@ -1364,7 +1365,7 @@ describe('LiveContextIngestion', () => {
       primaryContextBackend: 'claude-code-sdk',
       primaryContextModel: 'haiku',
       backupContextBackend: 'agy-sdk',
-      backupContextModel: 'gemini-3.8-flash-low',
+      backupContextModel: DEFAULT_AGY_CONTEXT_MODEL,
     });
   });
 });
