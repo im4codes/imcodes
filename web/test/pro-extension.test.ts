@@ -8,6 +8,7 @@ import {
   buildLiveOverviewFingerprint,
   buildNativeProActiveItems,
   checkCanAddCustomServer,
+  dismissNativeProResolvedAsk,
   getCachedNativeProLiveOverview,
   getCachedNativeProTaskSummary,
   getNativeProLiveActivityPreferences,
@@ -3652,5 +3653,48 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(appSrc).toContain('shouldSuppressLiveActivityCompletionForPreferences({');
     expect(appSrc).toContain('allowedNotificationTypes: pushPreferences');
     expect(appSrc).toMatch(/snapshotKey\s*=\s*JSON\.stringify\([\s\S]*?suppressCompletionAlert[\s\S]*?activeItems\]\)/);
+  });
+
+  it('dismissNativeProResolvedAsk invokes optional plugin method, validates required fields, and fails soft', async () => {
+    const dismissSpy = vi.fn(async () => undefined);
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { dismissResolvedAsk: dismissSpy } },
+    };
+
+    // Missing toolUseId & eventId -> no-op.
+    await dismissNativeProResolvedAsk({ serverId: 'srv-a', sessionName: 'deck_main_brain' });
+    expect(dismissSpy).not.toHaveBeenCalled();
+
+    // Valid call forwards normalized payload.
+    await dismissNativeProResolvedAsk({
+      serverId: ' srv-a ',
+      sessionName: ' deck_main_brain ',
+      toolUseId: ' toolu_1 ',
+      eventId: ' evt_1 ',
+      resolvedAt: 12345,
+    });
+    expect(dismissSpy).toHaveBeenCalledWith({
+      serverId: 'srv-a',
+      sessionName: 'deck_main_brain',
+      toolUseId: 'toolu_1',
+      eventId: 'evt_1',
+      resolvedAt: 12345,
+    });
+
+    // Throwing plugin fails soft.
+    dismissSpy.mockRejectedValueOnce(new Error('plugin error'));
+    await expect(
+      dismissNativeProResolvedAsk({ serverId: 'srv-a', sessionName: 'deck_main_brain', toolUseId: 'toolu_2' }),
+    ).resolves.toBeUndefined();
+
+    // Missing optional method -> silent no-op.
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: {} },
+    };
+    await expect(
+      dismissNativeProResolvedAsk({ serverId: 'srv-a', sessionName: 'deck_main_brain', toolUseId: 'toolu_3' }),
+    ).resolves.toBeUndefined();
   });
 });

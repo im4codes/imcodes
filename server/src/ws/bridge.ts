@@ -12862,16 +12862,28 @@ export class WsBridge {
         }, isPrivate);
         return;
       }
-      if (known.askKind === 'native' && isCompletedNativeAskToolResultPayload(payload)) {
-        const answerText = readAnsweredNativeAskToolResultText(payload);
-        this.recordAndBroadcastAskAnswerResolved({
-          sessionName,
-          ...(known.toolUseId ?? resultId ? { toolUseId: known.toolUseId ?? resultId } : {}),
-          ...(known.eventId ? { eventId: known.eventId } : {}),
-          ...(answerText ? { answer: answerText } : {}),
-          disposition: 'answered',
-          resolvedAt: Date.now(),
-        }, isPrivate);
+      if (known.askKind === 'mcp' || known.askKind === 'native') {
+        if (known.askKind === 'mcp' && isFailedToolResultPayload(payload)) {
+          this.recordAndBroadcastAskAnswerResolved({
+            sessionName,
+            ...(known.toolUseId ?? resultId ? { toolUseId: known.toolUseId ?? resultId } : {}),
+            ...(known.eventId ? { eventId: known.eventId } : {}),
+            disposition: 'dismissed',
+            resolvedAt: Date.now(),
+          }, isPrivate);
+          return;
+        }
+        if (isCompletedNativeAskToolResultPayload(payload)) {
+          const answerText = readAnsweredNativeAskToolResultText(payload);
+          this.recordAndBroadcastAskAnswerResolved({
+            sessionName,
+            ...(known.toolUseId ?? resultId ? { toolUseId: known.toolUseId ?? resultId } : {}),
+            ...(known.eventId ? { eventId: known.eventId } : {}),
+            ...(answerText ? { answer: answerText } : {}),
+            disposition: 'answered',
+            resolvedAt: Date.now(),
+          }, isPrivate);
+        }
       }
     }
   }
@@ -12930,6 +12942,34 @@ export class WsBridge {
       } catch {
         this.browserSockets.delete(bs);
       }
+    }
+    void globalTaskHub.notifyAskAnswerResolved(this.db ?? null, {
+      serverId: this.serverId,
+      ...(this.daemonOwnerUserId ? { ownerUserId: this.daemonOwnerUserId } : {}),
+      isPrivate,
+      item: mergedItem,
+    }).catch((err) => {
+      logger.warn({ serverId: this.serverId, err }, 'Failed to broadcast ask.answer.resolved via globalTaskHub');
+    });
+    if (!isPrivate && this.db && this.pushEnv && this.daemonOwnerUserId) {
+      const targetDb = this.db;
+      const pushEnv = this.pushEnv;
+      const ownerUserId = this.daemonOwnerUserId;
+      void import('../routes/push.js')
+        .then(({ dispatchAskResolvedSilentPush }) => dispatchAskResolvedSilentPush(
+          {
+            userId: ownerUserId,
+            serverId: this.serverId,
+            sessionName: mergedItem.sessionName,
+            ...(mergedItem.toolUseId ? { toolUseId: mergedItem.toolUseId } : {}),
+            ...(mergedItem.eventId ? { eventId: mergedItem.eventId } : {}),
+            resolvedAt: mergedItem.resolvedAt,
+          },
+          { ...pushEnv, DB: targetDb },
+        ))
+        .catch((err) => {
+          logger.warn({ serverId: this.serverId, err }, 'Failed to dispatch ask.answer.resolved silent push');
+        });
     }
   }
 

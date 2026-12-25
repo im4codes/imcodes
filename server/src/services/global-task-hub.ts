@@ -20,6 +20,11 @@ import {
   type ServerDocUpdatedEvent,
 } from '../../../shared/global-task-mode.js';
 import type { PushNotificationType } from '../../../shared/push-notifications.js';
+import {
+  ASK_ANSWER_RESOLVED_MSG,
+  resolveAskQuestionKey,
+  type AskAnswerResolvedItem,
+} from '../../../shared/ask-answer.js';
 import type { Database } from '../db/client.js';
 import { pushStreamHub, type PushStreamHub } from './push-stream-hub.js';
 import { scheduleLiveActivityStateUpdate } from './live-activity-push.js';
@@ -322,6 +327,13 @@ type GlobalTaskNotifyEnvelope =
   }
   | { kind: 'server_state'; serverId: string; online: boolean; ts: number }
   | {
+    kind: 'ask_answer_resolved';
+    serverId: string;
+    ownerUserId?: string;
+    isPrivate: boolean;
+    item: AskAnswerResolvedItem;
+  }
+  | {
     kind: 'notification';
     userId: string;
     eventId: string;
@@ -330,6 +342,7 @@ type GlobalTaskNotifyEnvelope =
     notificationType?: PushNotificationType;
     serverId?: string;
     session?: string;
+    toolUseId?: string;
     taskId?: string;
     eventType?: string;
     ts: number;
@@ -2268,6 +2281,102 @@ export class GlobalTaskHub {
     }
   }
 
+  async notifyAskAnswerResolved(
+    db: Database | null,
+    input: {
+      serverId: string;
+      ownerUserId?: string;
+      isPrivate: boolean;
+      item: AskAnswerResolvedItem;
+    },
+  ): Promise<void> {
+    const serverId = typeof input.serverId === 'string' ? input.serverId.trim() : '';
+    const sessionName = typeof input.item?.sessionName === 'string' ? input.item.sessionName.trim() : '';
+    const toolUseId = typeof input.item?.toolUseId === 'string' && input.item.toolUseId.trim()
+      ? input.item.toolUseId.trim()
+      : undefined;
+    const eventId = typeof input.item?.eventId === 'string' && input.item.eventId.trim()
+      ? input.item.eventId.trim()
+      : undefined;
+    if (!serverId || !sessionName || !resolveAskQuestionKey(toolUseId, eventId)) return;
+
+    const ownerUserId = typeof input.ownerUserId === 'string' && input.ownerUserId.trim()
+      ? input.ownerUserId.trim()
+      : undefined;
+    const isPrivate = Boolean(input.isPrivate);
+    const disposition = input.item.disposition === 'dismissed' ? 'dismissed' : 'answered';
+    const resolvedAt = typeof input.item.resolvedAt === 'number' && Number.isFinite(input.item.resolvedAt)
+      ? input.item.resolvedAt
+      : Date.now();
+    const rawAnswer = typeof input.item.answer === 'string' && input.item.answer.length > 0
+      ? input.item.answer
+      : undefined;
+
+    const baseItem: AskAnswerResolvedItem = {
+      sessionName,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(eventId ? { eventId } : {}),
+      disposition,
+      resolvedAt,
+    };
+    const fullItem: AskAnswerResolvedItem = {
+      ...baseItem,
+      ...(rawAnswer !== undefined ? { answer: rawAnswer } : {}),
+    };
+    const baseEnvelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'ask_answer_resolved' }> = {
+      kind: 'ask_answer_resolved',
+      serverId,
+      ...(ownerUserId ? { ownerUserId } : {}),
+      isPrivate,
+      item: baseItem,
+    };
+
+    let notifyEnvelope = {
+      ...baseEnvelope,
+      item: fullItem,
+    };
+    let notifyJson = JSON.stringify(notifyEnvelope);
+    if (utf8Encoder.encode(notifyJson).length > GLOBAL_TASK_PG_NOTIFY_MAX_BYTES) {
+      if (rawAnswer !== undefined) {
+        const boundedAnswerJson = serializeBoundedPgNotifyPayload(
+          { ...baseEnvelope, answer: rawAnswer },
+          'answer',
+          GLOBAL_TASK_PG_NOTIFY_MAX_BYTES,
+        );
+        try {
+          const parsedAnswer = JSON.parse(boundedAnswerJson) as { answer?: string };
+          const boundedAnswer = typeof parsedAnswer.answer === 'string' && parsedAnswer.answer.length > 0
+            ? parsedAnswer.answer
+            : undefined;
+          notifyEnvelope = {
+            ...baseEnvelope,
+            item: {
+              ...baseItem,
+              ...(boundedAnswer !== undefined ? { answer: boundedAnswer } : {}),
+            },
+          };
+          notifyJson = JSON.stringify(notifyEnvelope);
+        } catch {
+          notifyEnvelope = baseEnvelope;
+          notifyJson = JSON.stringify(baseEnvelope);
+        }
+      }
+      if (utf8Encoder.encode(notifyJson).length > GLOBAL_TASK_PG_NOTIFY_MAX_BYTES) {
+        notifyEnvelope = baseEnvelope;
+        notifyJson = JSON.stringify(baseEnvelope);
+      }
+    }
+
+    const activeDb = db ?? this.db ?? null;
+    if (utf8Encoder.encode(notifyJson).length <= GLOBAL_TASK_PG_NOTIFY_MAX_BYTES) {
+      await emitGlobalTaskPgNotify(activeDb, notifyJson);
+    }
+
+    if (!this.pgListening) {
+      await this.broadcastAskAnswerResolved(notifyEnvelope);
+    }
+  }
+
   async notifyPushNotification(
     db: Database | null,
     input: {
@@ -2278,6 +2387,7 @@ export class GlobalTaskHub {
       notificationType?: PushNotificationType;
       serverId?: string;
       session?: string;
+      toolUseId?: string;
       taskId?: string;
       eventType?: string;
       ts?: number;
@@ -2296,6 +2406,7 @@ export class GlobalTaskHub {
       ...(input.notificationType ? { notificationType: input.notificationType } : {}),
       ...(input.serverId ? { serverId: truncateGlobalBrainText(input.serverId, MAX_NOTIFICATION_DATA_FIELD_CHARS) } : {}),
       ...(input.session ? { session: truncateGlobalBrainText(input.session, MAX_NOTIFICATION_DATA_FIELD_CHARS) } : {}),
+      ...(input.toolUseId ? { toolUseId: truncateGlobalBrainText(input.toolUseId, MAX_NOTIFICATION_DATA_FIELD_CHARS) } : {}),
       ...(input.taskId ? { taskId: truncateGlobalBrainText(input.taskId, MAX_NOTIFICATION_DATA_FIELD_CHARS) } : {}),
       ...(input.eventType ? { eventType: truncateGlobalBrainText(input.eventType, MAX_NOTIFICATION_DATA_FIELD_CHARS) } : {}),
       ts: Number(input.ts ?? Date.now()) || Date.now(),
@@ -2312,6 +2423,7 @@ export class GlobalTaskHub {
         ...(parsed.notificationType ? { notificationType: parsed.notificationType } : {}),
         ...(parsed.serverId ? { serverId: parsed.serverId } : {}),
         ...(parsed.session ? { session: parsed.session } : {}),
+        ...(parsed.toolUseId ? { toolUseId: parsed.toolUseId } : {}),
         ...(parsed.taskId ? { taskId: parsed.taskId } : {}),
         ...(parsed.eventType ? { eventType: parsed.eventType } : {}),
         ts: parsed.ts,
@@ -2453,6 +2565,38 @@ export class GlobalTaskHub {
       return;
     }
 
+    if (parsed.kind === 'ask_answer_resolved' && parsed.serverId && parsed.item) {
+      const sessionName = typeof parsed.item.sessionName === 'string' ? parsed.item.sessionName.trim() : '';
+      const toolUseId = typeof parsed.item.toolUseId === 'string' && parsed.item.toolUseId.trim()
+        ? parsed.item.toolUseId.trim()
+        : undefined;
+      const eventId = typeof parsed.item.eventId === 'string' && parsed.item.eventId.trim()
+        ? parsed.item.eventId.trim()
+        : undefined;
+      if (!sessionName || !resolveAskQuestionKey(toolUseId, eventId)) return;
+      await this.broadcastAskAnswerResolved({
+        kind: 'ask_answer_resolved',
+        serverId: parsed.serverId,
+        ...(typeof parsed.ownerUserId === 'string' && parsed.ownerUserId.trim()
+          ? { ownerUserId: parsed.ownerUserId.trim() }
+          : {}),
+        isPrivate: Boolean(parsed.isPrivate),
+        item: {
+          sessionName,
+          ...(toolUseId ? { toolUseId } : {}),
+          ...(eventId ? { eventId } : {}),
+          ...(typeof parsed.item.answer === 'string' && parsed.item.answer.length > 0
+            ? { answer: parsed.item.answer }
+            : {}),
+          disposition: parsed.item.disposition === 'dismissed' ? 'dismissed' : 'answered',
+          resolvedAt: typeof parsed.item.resolvedAt === 'number' && Number.isFinite(parsed.item.resolvedAt)
+            ? parsed.item.resolvedAt
+            : Date.now(),
+        },
+      });
+      return;
+    }
+
     if (parsed.kind === 'notification') {
       if (!parsed.userId || !parsed.eventId || !parsed.title) return;
       await this.broadcastUserNotification(parsed.userId, {
@@ -2462,6 +2606,7 @@ export class GlobalTaskHub {
         ...(parsed.notificationType ? { notificationType: parsed.notificationType } : {}),
         ...(parsed.serverId ? { serverId: parsed.serverId } : {}),
         ...(parsed.session ? { session: parsed.session } : {}),
+        ...(parsed.toolUseId ? { toolUseId: parsed.toolUseId } : {}),
         ...(parsed.taskId ? { taskId: parsed.taskId } : {}),
         ...(parsed.eventType ? { eventType: parsed.eventType } : {}),
         ts: Number(parsed.ts ?? Date.now()) || Date.now(),
@@ -3306,6 +3451,53 @@ export class GlobalTaskHub {
     const frame: GlobalTaskServerFrame = { type: GLOBAL_TASK_MODE_MSG.SERVER_STATE, serverId, online };
     for (const rec of recipients) {
       if (!this.canDeliverVerifiedRecipient(rec, serverId, false)) continue;
+      safeSendWs(rec.sub.ws, frame);
+    }
+  }
+
+  private async broadcastAskAnswerResolved(
+    envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'ask_answer_resolved' }>,
+  ): Promise<void> {
+    const frame: GlobalTaskServerFrame = {
+      type: ASK_ANSWER_RESOLVED_MSG,
+      serverId: envelope.serverId,
+      sessionName: envelope.item.sessionName,
+      ...(envelope.item.toolUseId ? { toolUseId: envelope.item.toolUseId } : {}),
+      ...(envelope.item.eventId ? { eventId: envelope.item.eventId } : {}),
+      ...(envelope.item.answer !== undefined ? { answer: envelope.item.answer } : {}),
+      disposition: envelope.item.disposition,
+      resolvedAt: envelope.item.resolvedAt,
+    };
+
+    if (envelope.isPrivate) {
+      if (!envelope.ownerUserId) return;
+      const candidates = [...this.clients.values()].filter(
+        (sub) => sub.ws.readyState === WebSocket.OPEN && sub.userId === envelope.ownerUserId,
+      );
+      if (candidates.length === 0) return;
+      const activeDb = candidates[0]!.db;
+      const userAccess = await loadUserAccess(activeDb, envelope.ownerUserId);
+      const decision = evaluateUserAccess(userAccess, undefined);
+      if (!decision.ok) {
+        for (const sub of candidates) {
+          this.clients.delete(sub.ws);
+          try { sub.ws.close(1008, 'account_inactive'); } catch { /* ignore */ }
+        }
+        return;
+      }
+      for (const sub of candidates) {
+        if (this.clients.has(sub.ws) && sub.ws.readyState === WebSocket.OPEN) {
+          safeSendWs(sub.ws, frame);
+        }
+      }
+      return;
+    }
+
+    const recipients = await this.collectAuthorizedRecipients(envelope.serverId, false);
+    if (recipients.length === 0) return;
+    for (const rec of recipients) {
+      if (rec.entry.accessScope === 'org_oversight' && !rec.entry.sessionRoles?.has(envelope.item.sessionName)) continue;
+      if (!this.canDeliverVerifiedRecipient(rec, envelope.serverId, true, envelope.item.sessionName)) continue;
       safeSendWs(rec.sub.ws, frame);
     }
   }

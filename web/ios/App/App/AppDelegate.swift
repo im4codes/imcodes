@@ -392,12 +392,115 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     // ── Push Notifications ──────────────────────────────────────────────────
+    static let askAnswerResolvedNotificationName = Notification.Name("imcodes.askAnswerResolved")
+    static let askAnswerResolvedPushType = "ask.answer.resolved"
+
+    static func matchesDeliveredAskNotification(
+        deliveredUserInfo: [AnyHashable: Any],
+        serverId: String,
+        session: String,
+        toolUseId: String,
+        eventId: String,
+        expectedUserId: String
+    ) -> Bool {
+        let deliveredServerId = (deliveredUserInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let deliveredSession = (deliveredUserInfo["session"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard deliveredServerId == serverId, deliveredSession == session else { return false }
+
+        let deliveredUserId = (deliveredUserInfo["userId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !expectedUserId.isEmpty && !deliveredUserId.isEmpty && deliveredUserId != expectedUserId {
+            return false
+        }
+
+        let deliveredToolUseId = (deliveredUserInfo["toolUseId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let deliveredEventId = (deliveredUserInfo["eventId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let matchesTool = !toolUseId.isEmpty && !deliveredToolUseId.isEmpty && deliveredToolUseId == toolUseId
+        let matchesEvent = !eventId.isEmpty && !deliveredEventId.isEmpty && deliveredEventId == eventId
+        return matchesTool || matchesEvent
+    }
+
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         NotificationCenter.default.post(name: .capacitorDidRegisterForRemoteNotifications, object: deviceToken)
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         NotificationCenter.default.post(name: .capacitorDidFailToRegisterForRemoteNotifications, object: error)
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        guard (userInfo["type"] as? String) == Self.askAnswerResolvedPushType else {
+            completionHandler(.noData)
+            return
+        }
+        let serverId = (userInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let session = (userInfo["session"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let toolUseId = (userInfo["toolUseId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let eventId = (userInfo["eventId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !serverId.isEmpty, !session.isEmpty, (!toolUseId.isEmpty || !eventId.isEmpty) else {
+            completionHandler(.noData)
+            return
+        }
+
+        let payloadUserId = (userInfo["userId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawOrigin = (userInfo["serverOrigin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let payloadOrigin = NotificationReplyAuthStore.normalizeServerUrl(rawOrigin.isEmpty ? nil : rawOrigin)
+        var effectiveExpectedUserId = payloadUserId
+        if let creds = NotificationReplyAuthStore.load() {
+            if !payloadUserId.isEmpty && payloadUserId != creds.userId {
+                completionHandler(.noData)
+                return
+            }
+            if !rawOrigin.isEmpty && payloadOrigin != creds.serverUrl {
+                completionHandler(.noData)
+                return
+            }
+            if effectiveExpectedUserId.isEmpty {
+                effectiveExpectedUserId = creds.userId
+            }
+        }
+
+        var sanitizedInfo: [String: Any] = [
+            "serverId": serverId,
+            "session": session,
+        ]
+        if !toolUseId.isEmpty { sanitizedInfo["toolUseId"] = toolUseId }
+        if !eventId.isEmpty { sanitizedInfo["eventId"] = eventId }
+        if !payloadUserId.isEmpty { sanitizedInfo["userId"] = payloadUserId }
+        if let payloadOrigin { sanitizedInfo["serverOrigin"] = payloadOrigin }
+        if let resolvedAt = userInfo["resolvedAt"] as? NSNumber {
+            sanitizedInfo["resolvedAt"] = resolvedAt.doubleValue
+        }
+
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { notifications in
+            let matchingIds = notifications
+                .filter { notification in
+                    Self.matchesDeliveredAskNotification(
+                        deliveredUserInfo: notification.request.content.userInfo,
+                        serverId: serverId,
+                        session: session,
+                        toolUseId: toolUseId,
+                        eventId: eventId,
+                        expectedUserId: effectiveExpectedUserId
+                    )
+                }
+                .map { $0.request.identifier }
+            if !matchingIds.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: matchingIds)
+            }
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(
+                    name: Self.askAnswerResolvedNotificationName,
+                    object: nil,
+                    userInfo: sanitizedInfo
+                )
+                completionHandler(.newData)
+            }
+        }
     }
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {

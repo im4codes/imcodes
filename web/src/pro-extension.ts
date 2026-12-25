@@ -188,6 +188,13 @@ export interface NativeProPluginContract {
     maxSummaryCharacters?: number;
   }) => Promise<{ summary?: string; summarized?: boolean }>;
   updateLiveActivity?: (args: NativeProLiveActivitySnapshot) => Promise<void>;
+  dismissResolvedAsk?: (args: {
+    serverId: string;
+    sessionName: string;
+    toolUseId?: string;
+    eventId?: string;
+    resolvedAt?: number;
+  }) => Promise<void>;
   getLiveActivityPreferences?: () => Promise<{ mainSessionsOnly?: boolean }>;
   setLiveActivityPreferences?: (args: { mainSessionsOnly: boolean; locale?: string }) => Promise<void>;
   getLiveActivityPushTokens?: () => Promise<NativeProLiveActivityTokenPayload>;
@@ -217,6 +224,37 @@ function getNativeProPlugin(): NativeProPluginContract | null {
 
 export function hasNativeProPlugin(): boolean {
   return getNativeProPlugin() !== null;
+}
+
+export async function dismissNativeProResolvedAsk(args: {
+  serverId: string;
+  sessionName: string;
+  toolUseId?: string;
+  eventId?: string;
+  resolvedAt?: number;
+}): Promise<void> {
+  const serverId = typeof args.serverId === 'string' ? args.serverId.trim() : '';
+  const sessionName = typeof args.sessionName === 'string' ? args.sessionName.trim() : '';
+  const toolUseId = typeof args.toolUseId === 'string' && args.toolUseId.trim()
+    ? args.toolUseId.trim()
+    : undefined;
+  const eventId = typeof args.eventId === 'string' && args.eventId.trim()
+    ? args.eventId.trim()
+    : undefined;
+  if (!serverId || !sessionName || (!toolUseId && !eventId)) return;
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.dismissResolvedAsk !== 'function') return;
+  try {
+    await plugin.dismissResolvedAsk({
+      serverId,
+      sessionName,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(typeof args.resolvedAt === 'number' && Number.isFinite(args.resolvedAt) ? { resolvedAt: args.resolvedAt } : {}),
+    });
+  } catch {
+    // Optional plugin cleanup must never throw or block resolution handling.
+  }
 }
 
 export async function checkCanAddCustomServer(

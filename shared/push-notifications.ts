@@ -133,6 +133,7 @@ export const ALLOWED_APNS_BUNDLE_IDS = ['com.im.codes', 'app.imcodes'] as const;
 export const APNS_BUNDLE_ID_RE = /^[A-Za-z0-9.-]{1,200}$/;
 export const LIVE_ACTIVITY_APNS_TOPIC_SUFFIX = '.push-type.liveactivity' as const;
 export const APNS_PUSH_TYPE_ALERT = 'alert' as const;
+export const APNS_PUSH_TYPE_BACKGROUND = 'background' as const;
 export const APNS_PUSH_TYPE_LIVE_ACTIVITY = 'liveactivity' as const;
 export const PUSH_RELAY_KIND_LIVE_ACTIVITY = 'liveactivity' as const;
 export const LIVE_ACTIVITY_ATTRIBUTES_TYPE = 'IMCodesProLiveAttributes' as const;

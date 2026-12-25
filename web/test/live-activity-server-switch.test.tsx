@@ -212,6 +212,7 @@ vi.mock('../src/global-task-mode-store.js', async (importOriginal) => {
         globalTaskSubscribers.add(fn);
         return () => { globalTaskSubscribers.delete(fn); };
       }),
+      subscribeAskAnswerResolved: vi.fn(() => () => undefined),
     },
   };
 });

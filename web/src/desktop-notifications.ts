@@ -1,5 +1,6 @@
 import type { GlobalTaskNotificationEvent } from '@shared/global-task-mode.js';
 import {
+  PUSH_DATA_TYPE_ASK_QUESTION,
   isPushEnabledForServer,
   isPushTypeAllowedForPayload,
   shouldBypassServerPushMute,
@@ -17,6 +18,8 @@ export const DESKTOP_NOTIFICATION_PREFS_CHANGED_EVENT = 'imcodes:desktop-notific
 
 const SEEN_NOTIFICATION_TTL_MS = 2 * 60 * 1000;
 const MAX_SEEN_NOTIFICATION_IDS = 500;
+const ACTIVE_ASK_NOTIFICATION_TTL_MS = 30 * 60 * 1000;
+const MAX_ACTIVE_ASK_NOTIFICATIONS = 200;
 
 export type DesktopNotificationPermission = NotificationPermission | 'unsupported';
 
@@ -26,7 +29,17 @@ export interface DesktopNotificationContext {
   accessibleServerIds?: readonly string[];
 }
 
+interface TrackedDesktopAskNotification {
+  notification: Notification;
+  serverId: string;
+  session: string;
+  toolUseId?: string;
+  eventId?: string;
+  createdAt: number;
+}
+
 const seenNotificationIds = new Map<string, number>();
+const activeAskNotifications = new Map<string, TrackedDesktopAskNotification>();
 const enabledListeners = new Set<(enabled: boolean) => void>();
 
 export function isElectronPcApp(): boolean {
@@ -192,6 +205,45 @@ export function shouldShowDesktopNotification(
   return true;
 }
 
+function pruneActiveAskNotifications(now: number): void {
+  for (const [key, entry] of activeAskNotifications) {
+    if (now - entry.createdAt > ACTIVE_ASK_NOTIFICATION_TTL_MS) {
+      activeAskNotifications.delete(key);
+    }
+  }
+  while (activeAskNotifications.size > MAX_ACTIVE_ASK_NOTIFICATIONS) {
+    const oldest = activeAskNotifications.keys().next().value;
+    if (oldest === undefined) break;
+    activeAskNotifications.delete(oldest);
+  }
+}
+
+export function closeDesktopAskNotification(target: {
+  serverId?: string | null;
+  session?: string | null;
+  toolUseId?: string | null;
+  eventId?: string | null;
+}): number {
+  const serverId = typeof target.serverId === 'string' ? target.serverId.trim() : '';
+  const session = typeof target.session === 'string' ? target.session.trim() : '';
+  const toolUseId = typeof target.toolUseId === 'string' ? target.toolUseId.trim() : '';
+  const eventId = typeof target.eventId === 'string' ? target.eventId.trim() : '';
+  if (!serverId || !session || (!toolUseId && !eventId)) return 0;
+
+  pruneActiveAskNotifications(Date.now());
+  let closed = 0;
+  for (const [key, entry] of [...activeAskNotifications.entries()]) {
+    if (entry.serverId !== serverId || entry.session !== session) continue;
+    const matchesTool = Boolean(toolUseId && entry.toolUseId && entry.toolUseId === toolUseId);
+    const matchesEvent = Boolean(eventId && entry.eventId && entry.eventId === eventId);
+    if (!matchesTool && !matchesEvent) continue;
+    activeAskNotifications.delete(key);
+    closed += 1;
+    try { entry.notification.close?.(); } catch { /* ignore */ }
+  }
+  return closed;
+}
+
 export function showDesktopNotification(
   event: GlobalTaskNotificationEvent,
   context: DesktopNotificationContext = {},
@@ -200,6 +252,7 @@ export function showDesktopNotification(
 
   const now = Date.now();
   pruneSeenNotifications(now);
+  pruneActiveAskNotifications(now);
   if (seenNotificationIds.has(event.eventId)) return null;
   seenNotificationIds.set(event.eventId, now);
 
@@ -208,7 +261,37 @@ export function showDesktopNotification(
       body: event.body,
       tag: event.eventId,
     });
+    const isAskNotification = event.eventType === PUSH_DATA_TYPE_ASK_QUESTION;
+    const trackServerId = typeof event.serverId === 'string' ? event.serverId.trim() : '';
+    const trackSession = typeof event.session === 'string' ? event.session.trim() : '';
+    const trackToolUseId = typeof event.toolUseId === 'string' && event.toolUseId.trim()
+      ? event.toolUseId.trim()
+      : undefined;
+    const trackEventId = typeof event.eventId === 'string' && event.eventId.trim()
+      ? event.eventId.trim()
+      : undefined;
+    const trackKey = isAskNotification && trackServerId && trackSession && (trackToolUseId || trackEventId)
+      ? event.eventId
+      : null;
+    if (trackKey) {
+      activeAskNotifications.set(trackKey, {
+        notification,
+        serverId: trackServerId,
+        session: trackSession,
+        ...(trackToolUseId ? { toolUseId: trackToolUseId } : {}),
+        ...(trackEventId ? { eventId: trackEventId } : {}),
+        createdAt: now,
+      });
+      const prevOnClose = notification.onclose;
+      notification.onclose = function onClose(ev: Event) {
+        activeAskNotifications.delete(trackKey);
+        if (typeof prevOnClose === 'function') {
+          prevOnClose.call(this, ev);
+        }
+      };
+    }
     notification.onclick = () => {
+      if (trackKey) activeAskNotifications.delete(trackKey);
       handleDesktopNotificationClick(event);
       try { notification.close?.(); } catch { /* ignore */ }
     };
@@ -220,5 +303,6 @@ export function showDesktopNotification(
 
 export function resetDesktopNotificationsForTests(): void {
   seenNotificationIds.clear();
+  activeAskNotifications.clear();
   enabledListeners.clear();
 }

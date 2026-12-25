@@ -1,4 +1,8 @@
 import type { PushNotificationType } from './push-notifications.js';
+import {
+  ASK_ANSWER_RESOLVED_MSG,
+  type AskQuestionResolvedDisposition,
+} from './ask-answer.js';
 import { QUICK_DATA_UPDATED_MSG, type QuickDataUpdatedMessage } from './quick-data.js';
 import { isUsableTaskPairTitle } from './supervision-task-identity.js';
 
@@ -71,6 +75,7 @@ export const GLOBAL_TASK_MODE_MSG = {
   BRAIN_STATE: 'global_tasks.brain_state',
   NOTIFICATION: 'global_tasks.notification',
   SERVER_STATE: 'global_tasks.server_state',
+  ASK_ANSWER_RESOLVED: ASK_ANSWER_RESOLVED_MSG,
   PONG: 'pong',
 } as const;
 
@@ -225,6 +230,7 @@ export interface GlobalTaskNotificationEvent {
   notificationType?: PushNotificationType;
   serverId?: string;
   session?: string;
+  toolUseId?: string;
   taskId?: string;
   eventType?: string;
   ts: number;
@@ -332,6 +338,17 @@ export interface ServerDocUpdatedEvent {
   ts: number;
 }
 
+export interface GlobalTaskAskAnswerResolvedFrame {
+  type: typeof ASK_ANSWER_RESOLVED_MSG;
+  serverId: string;
+  sessionName: string;
+  toolUseId?: string;
+  eventId?: string;
+  answer?: string;
+  disposition: AskQuestionResolvedDisposition;
+  resolvedAt: number;
+}
+
 export type GlobalTaskServerFrame =
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.SNAPSHOT } & GlobalTaskSnapshotResponse)
   | { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT; task: GlobalTaskSummaryRow }
@@ -339,6 +356,7 @@ export type GlobalTaskServerFrame =
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.BRAIN_STATE } & GlobalTaskBrainStateEvent)
   | { type: typeof GLOBAL_TASK_MODE_MSG.NOTIFICATION; event: GlobalTaskNotificationEvent }
   | { type: typeof GLOBAL_TASK_MODE_MSG.SERVER_STATE; serverId: string; online: boolean }
+  | GlobalTaskAskAnswerResolvedFrame
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK; docId: string; docVersion: number; saveSeq: number; editorRoomId?: string }
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED } & CloudDocUpdatedEvent)
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_OP } & CloudDocLiveOpEvent)

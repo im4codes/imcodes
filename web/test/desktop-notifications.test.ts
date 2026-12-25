@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   LEGACY_DEFAULT_PUSH_NOTIFICATION_TYPES,
+  PUSH_DATA_TYPE_ASK_QUESTION,
   PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
@@ -16,6 +17,7 @@ import {
 } from '@shared/push-notifications.js';
 import {
   canReceiveDesktopNotifications,
+  closeDesktopAskNotification,
   requestDesktopNotificationPermission,
   resetDesktopNotificationsForTests,
   setLocalDesktopNotificationsEnabled,
@@ -390,5 +392,58 @@ describe('desktop-notifications', () => {
         ts: 14,
       }),
     ).toBe(true);
+  });
+
+  it('closes only the matching active ask.question desktop notification across same-session and cross-server questions', () => {
+    setLocalPushEnabledServers(['srv-1', 'srv-2']);
+    setLocalPushNotificationPreferences([PUSH_NOTIFICATION_TYPE_WAITING_INPUT]);
+
+    const q1 = showDesktopNotification({
+      eventId: 'evt-ask-1',
+      title: 'Srv1 · Q1',
+      body: 'First?',
+      notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      eventType: PUSH_DATA_TYPE_ASK_QUESTION,
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId: 'tu_1',
+      ts: 100,
+    });
+    const q2 = showDesktopNotification({
+      eventId: 'evt-ask-2',
+      title: 'Srv1 · Q2',
+      body: 'Second?',
+      notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      eventType: PUSH_DATA_TYPE_ASK_QUESTION,
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId: 'tu_2',
+      ts: 101,
+    });
+    const qOtherServer = showDesktopNotification({
+      eventId: 'evt-ask-other',
+      title: 'Srv2 · Q1',
+      body: 'Other server?',
+      notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      eventType: PUSH_DATA_TYPE_ASK_QUESTION,
+      serverId: 'srv-2',
+      session: 'deck_proj_brain',
+      toolUseId: 'tu_1',
+      ts: 102,
+    });
+    expect(q1).toBeTruthy();
+    expect(q2).toBeTruthy();
+    expect(qOtherServer).toBeTruthy();
+
+    // Resolving srv-1 tu_1 must close ONLY q1 — never q2 or srv-2's same-session tu_1.
+    expect(closeDesktopAskNotification({ serverId: 'srv-1', session: 'deck_proj_brain', toolUseId: 'tu_1' })).toBe(1);
+    expect(q1!.close).toHaveBeenCalledTimes(1);
+    expect(q2!.close).not.toHaveBeenCalled();
+    expect(qOtherServer!.close).not.toHaveBeenCalled();
+
+    // EventId-only match closes q2 cleanly.
+    expect(closeDesktopAskNotification({ serverId: 'srv-1', session: 'deck_proj_brain', eventId: 'evt-ask-2' })).toBe(1);
+    expect(q2!.close).toHaveBeenCalledTimes(1);
+    expect(qOtherServer!.close).not.toHaveBeenCalled();
   });
 });

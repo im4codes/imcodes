@@ -758,6 +758,7 @@ import {
 } from '@shared/live-activity.js';
 import {
   PRO_ENTITLEMENT_CHANGED_EVENT,
+  dismissNativeProResolvedAsk,
   getNativeProLiveActivityPreferences,
   hasNativeProPlugin,
   noteNativeProLiveActivityPreferenceConfirmed,
@@ -772,6 +773,7 @@ import {
   updateNativeProLiveActivity,
 } from './pro-extension.js';
 import { useNativeProTrialOnboarding } from './pro-trial-onboarding.js';
+import { closeDesktopAskNotification } from './desktop-notifications.js';
 import { useNativeProEntitlement } from './hooks/useNativeProUnlocked.js';
 import { ShareTargetModal } from './components/ShareTargetModal.js';
 import { releaseSharedFilesForFiles } from './services/share-receiver.js';
@@ -11862,12 +11864,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     keys: ReadonlyArray<string>,
     disposition: AskQuestionDisposition,
     deferRevUpdate = false,
+    serverIdOverride?: string | null,
   ): { map: ReadonlyMap<string, AskQuestionDisposition> | undefined; changed: boolean } => {
-    const serverId = selectedServerIdRef.current ?? '';
+    const serverId = serverIdOverride !== undefined
+      ? (serverIdOverride ?? '')
+      : (selectedServerIdRef.current ?? '');
+    const isCurrentServer = serverId === (selectedServerIdRef.current ?? '');
     const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
     const isIncognito = Boolean(serverId && isIncognitoTimelineSession(serverId, sessionName))
-      || subSessionsRef.current.some((s) => s.sessionName === sessionName && s.incognito === true)
-      || sessionsRef.current.some((s) => s.name === sessionName && s.incognito === true);
+      || (isCurrentServer && (
+        subSessionsRef.current.some((s) => s.sessionName === sessionName && s.incognito === true)
+        || sessionsRef.current.some((s) => s.name === sessionName && s.incognito === true)
+      ));
     const base = getDismissedQuestionsForServer(serverId);
     let workingMap = base;
     let changed = false;
@@ -12056,6 +12064,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
           ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
         });
+        if (activeServerId) {
+          void dismissNativeProResolvedAsk({
+            serverId: activeServerId,
+            sessionName,
+            ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
+            ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
+          });
+          closeDesktopAskNotification({
+            serverId: activeServerId,
+            session: sessionName,
+            ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
+            ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
+          });
+        }
       }
     }
     const rememberDismissal = (key: string, deferRev = false) =>
@@ -12103,6 +12125,99 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return changed ? next : prev;
     });
   }, [recordQuestionClosures]);
+
+  const applyResolvedAskQuestion = useCallback((
+    targetServerId: string | null | undefined,
+    item: AskAnswerResolvedItem,
+  ): void => {
+    const resolvedServerId = typeof targetServerId === 'string' ? targetServerId.trim() : '';
+    const resolvedSessionName = typeof item.sessionName === 'string' ? item.sessionName.trim() : '';
+    if (!resolvedServerId || !resolvedSessionName) return;
+    const resolvedToolUseId = typeof item.toolUseId === 'string' ? item.toolUseId.trim() : '';
+    const resolvedEventId = typeof item.eventId === 'string' ? item.eventId.trim() : '';
+    if (!hasPendingQuestionIdentity(resolvedToolUseId, resolvedEventId || undefined)) return;
+    const resolvedAnswer = typeof item.answer === 'string' ? item.answer.trim() : '';
+    const disposition = item.disposition === 'dismissed' ? 'dismissed' : 'answered';
+    const closureDisposition: AskQuestionDisposition = disposition === 'dismissed' ? 'inline_dismissed' : disposition;
+    const cardKey = getPendingQuestionKey(resolvedSessionName, resolvedToolUseId, resolvedEventId || undefined);
+
+    pendingNotificationClearsRef.current.delete(JSON.stringify([resolvedServerId, resolvedSessionName, cardKey]));
+    void clearDeliveredAskQuestionNotifications({
+      serverId: resolvedServerId,
+      session: resolvedSessionName,
+      ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+      ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
+    });
+    void dismissNativeProResolvedAsk({
+      serverId: resolvedServerId,
+      sessionName: resolvedSessionName,
+      ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+      ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
+      ...(typeof item.resolvedAt === 'number' && Number.isFinite(item.resolvedAt) ? { resolvedAt: item.resolvedAt } : {}),
+    });
+    closeDesktopAskNotification({
+      serverId: resolvedServerId,
+      session: resolvedSessionName,
+      ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+      ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
+    });
+
+    if (disposition === 'answered' && resolvedAnswer) {
+      recordSubmittedQuestionAnswer(
+        resolvedServerId,
+        resolvedSessionName,
+        resolvedToolUseId,
+        resolvedEventId || undefined,
+        resolvedAnswer,
+        true,
+        true,
+      );
+    } else {
+      markAuthoritativeQuestion(
+        resolvedServerId,
+        resolvedSessionName,
+        resolvedToolUseId,
+        resolvedEventId || undefined,
+        true,
+      );
+    }
+
+    if (resolvedServerId === selectedServerIdRef.current) {
+      askAnswerTrackerRef.current?.cancelMatchingQuestion({
+        serverId: resolvedServerId,
+        sessionName: resolvedSessionName,
+        ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+        ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
+      });
+      setAskAnswerFailure((prev) => {
+        if (!prev || prev.sessionName !== resolvedSessionName) return prev;
+        if (prev.serverId && prev.serverId !== resolvedServerId) return prev;
+        const prevToolId = prev.toolUseId.trim();
+        const prevEventId = prev.eventId?.trim() ?? '';
+        const matchesTool = Boolean(resolvedToolUseId && prevToolId && resolvedToolUseId === prevToolId);
+        const matchesEvent = Boolean(resolvedEventId && prevEventId && resolvedEventId === prevEventId);
+        return (matchesTool || matchesEvent) ? null : prev;
+      });
+      dismissPendingQuestionCard(
+        resolvedSessionName,
+        resolvedToolUseId,
+        resolvedEventId || undefined,
+        closureDisposition,
+      );
+    } else {
+      recordQuestionClosures(resolvedSessionName, [cardKey], closureDisposition, false, resolvedServerId);
+    }
+  }, [dismissPendingQuestionCard, markAuthoritativeQuestion, recordQuestionClosures, recordSubmittedQuestionAnswer]);
+
+  const applyResolvedAskQuestionRef = useRef(applyResolvedAskQuestion);
+  applyResolvedAskQuestionRef.current = applyResolvedAskQuestion;
+
+  useEffect(() => {
+    if (!auth) return;
+    return globalTaskModeStore.subscribeAskAnswerResolved((frame) => {
+      applyResolvedAskQuestionRef.current(frame.serverId, frame);
+    });
+  }, [auth]);
 
   const cancelPendingQuestion = useCallback((
     sessionName: string,
@@ -13008,53 +13123,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
 
     const applyResolvedAskQuestionFromRemote = (item: AskAnswerResolvedItem): void => {
-      const resolvedSessionName = typeof item.sessionName === 'string' ? item.sessionName.trim() : '';
-      if (!resolvedSessionName) return;
-      const resolvedToolUseId = typeof item.toolUseId === 'string' ? item.toolUseId.trim() : '';
-      const resolvedEventId = typeof item.eventId === 'string' ? item.eventId.trim() : '';
-      if (!hasPendingQuestionIdentity(resolvedToolUseId, resolvedEventId || undefined)) return;
-      const resolvedAnswer = typeof item.answer === 'string' ? item.answer.trim() : '';
-      const disposition = item.disposition === 'dismissed' ? 'dismissed' : 'answered';
-      askAnswerTrackerRef.current?.cancelMatchingQuestion({
-        serverId: targetServerId,
-        sessionName: resolvedSessionName,
-        ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
-        ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
-      });
-      setAskAnswerFailure((prev) => {
-        if (!prev || prev.sessionName !== resolvedSessionName) return prev;
-        if (prev.serverId && prev.serverId !== targetServerId) return prev;
-        const prevToolId = prev.toolUseId.trim();
-        const prevEventId = prev.eventId?.trim() ?? '';
-        const matchesTool = Boolean(resolvedToolUseId && prevToolId && resolvedToolUseId === prevToolId);
-        const matchesEvent = Boolean(resolvedEventId && prevEventId && resolvedEventId === prevEventId);
-        return (matchesTool || matchesEvent) ? null : prev;
-      });
-      if (disposition === 'answered' && resolvedAnswer) {
-        recordSubmittedQuestionAnswer(
-          targetServerId,
-          resolvedSessionName,
-          resolvedToolUseId,
-          resolvedEventId || undefined,
-          resolvedAnswer,
-          true,
-          true,
-        );
-      } else {
-        markAuthoritativeQuestion(
-          targetServerId,
-          resolvedSessionName,
-          resolvedToolUseId,
-          resolvedEventId || undefined,
-          true,
-        );
-      }
-      dismissPendingQuestionCard(
-        resolvedSessionName,
-        resolvedToolUseId,
-        resolvedEventId || undefined,
-        disposition === 'dismissed' ? 'inline_dismissed' : disposition,
-      );
+      applyResolvedAskQuestionRef.current(targetServerId, item);
     };
 
     const unsub = ws.onMessage((msg) => {
@@ -21160,7 +21229,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ]);
 
   useEffect(() => {
-    if (!auth || (!aggregateViewActive && !showWorkspacePicker)) return;
+    if (!auth || (!aggregateViewActive && !showWorkspacePicker && !isNative())) return;
     return globalTaskModeStore.acquire();
   }, [auth, aggregateViewActive, showWorkspacePicker]);
 
