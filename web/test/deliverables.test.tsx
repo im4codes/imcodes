@@ -1651,6 +1651,115 @@ describe('useDeliverables hook', () => {
     expect(hookApi.items).toHaveLength(0);
     expect(hookApi.sessionDeliverables).toHaveLength(0);
   });
+
+  it('isolates scope, filters, page, items, and counts per window generation across A -> B -> A without leaking stale responses', async () => {
+    const deferredByKey: Record<string, Array<(v: unknown) => void>> = {};
+    const calls: Array<{ scope?: string; page?: number; sessionName?: string }> = [];
+    const queueDeferred = (key: string) => new Promise((resolve) => {
+      if (!deferredByKey[key]) deferredByKey[key] = [];
+      deferredByKey[key]!.push(resolve);
+    });
+    const resolveKey = (key: string, value: unknown) => {
+      for (const fn of deferredByKey[key] ?? []) fn(value);
+      deferredByKey[key] = [];
+    };
+
+    apiMocks.listDeliverables.mockImplementation((params: { scope?: string; page?: number; sessionName?: string }) => {
+      calls.push({ scope: params.scope, page: params.page, sessionName: params.sessionName });
+      const key = `${params.sessionName ?? ''}:${params.scope ?? ''}:${params.page ?? 0}`;
+      return queueDeferred(key);
+    });
+
+    let hookApi!: ReturnType<typeof useDeliverables>;
+    function Harness({ sessionName }: { sessionName: string }) {
+      hookApi = useDeliverables({
+        serverId: 'srv_1',
+        sessionName,
+        projectDir: '/work',
+        enabled: true,
+      });
+      return h('div', { 'data-testid': 'win-state' }, `${hookApi.scope}:${hookApi.page}:${hookApi.counts.currentSession}:${hookApi.items.map((i) => i.id).join(',')}`);
+    }
+
+    // 1. Window A starts at SESSION page 1, then user selects ALL page 2 with filters.
+    const view = render(h(Harness, { sessionName: 'deck_win_a' }));
+    await waitFor(() => expect(deferredByKey['deck_win_a:session:1']?.length).toBeGreaterThan(0));
+    resolveKey('deck_win_a:session:1', {
+      items: [makeDeliverable({ id: 'a_s1', sessionName: 'deck_win_a' })],
+      total: 27,
+      page: 1,
+      pageSize: 20,
+      totalPages: 2,
+      counts: { total: 27, pinned: 1, currentSession: 27 },
+    });
+    await waitFor(() => expect(hookApi.counts.currentSession).toBe(27));
+
+    hookApi.setScope(DELIVERABLE_SCOPES.ALL);
+    await waitFor(() => expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.ALL));
+    hookApi.setCategory(DELIVERABLE_MEDIA_CATEGORIES.CODE);
+    hookApi.setPinnedOnly(true);
+    hookApi.setPage(2);
+    await waitFor(() => expect(hookApi.page).toBe(2));
+    await waitFor(() => expect(deferredByKey['deck_win_a:all:2']?.length).toBeGreaterThan(0));
+    resolveKey('deck_win_a:all:2', {
+      items: [makeDeliverable({ id: 'a_all_p2', sessionName: 'deck_win_a' })],
+      total: 27,
+      page: 2,
+      pageSize: 20,
+      totalPages: 2,
+      counts: { total: 27, pinned: 1, currentSession: 27 },
+    });
+    await waitFor(() => expect(hookApi.items.map((i) => i.id)).toEqual(['a_all_p2']));
+
+    // 2. Switch to Window B while B's response is still pending:
+    // scope/page/filters reset immediately and A's items/counts MUST NOT leak.
+    calls.length = 0;
+    view.rerender(h(Harness, { sessionName: 'deck_win_b' }));
+    expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.SESSION);
+    expect(hookApi.page).toBe(1);
+    expect(hookApi.category).toBe('all');
+    expect(hookApi.pinnedOnly).toBe(false);
+    expect(hookApi.items).toHaveLength(0);
+    expect(hookApi.counts).toEqual({ total: 0, pinned: 0, currentSession: 0 });
+    expect(hookApi.loading).toBe(true);
+    await waitFor(() => {
+      expect(calls.some((c) => c.sessionName === 'deck_win_b' && c.scope === DELIVERABLE_SCOPES.SESSION && c.page === 1)).toBe(true);
+    });
+
+    // 3. Switch back to Window A WITHOUT touching B:
+    // A MUST NOT resurrect old ALL page 2 or old items/counts, and delayed B MUST be ignored.
+    view.rerender(h(Harness, { sessionName: 'deck_win_a' }));
+    expect(hookApi.scope).toBe(DELIVERABLE_SCOPES.SESSION);
+    expect(hookApi.page).toBe(1);
+    expect(hookApi.category).toBe('all');
+    expect(hookApi.pinnedOnly).toBe(false);
+    expect(hookApi.items).toHaveLength(0);
+    expect(hookApi.counts).toEqual({ total: 0, pinned: 0, currentSession: 0 });
+
+    resolveKey('deck_win_b:session:1', {
+      items: [makeDeliverable({ id: 'b_stale', sessionName: 'deck_win_b' })],
+      total: 99,
+      page: 1,
+      pageSize: 20,
+      totalPages: 2,
+      counts: { total: 99, pinned: 0, currentSession: 99 },
+    });
+    await Promise.resolve();
+    expect(hookApi.items).toHaveLength(0);
+    expect(hookApi.counts.currentSession).toBe(0);
+
+    await waitFor(() => expect(deferredByKey['deck_win_a:session:1']?.length).toBeGreaterThan(0));
+    resolveKey('deck_win_a:session:1', {
+      items: [makeDeliverable({ id: 'a_fresh', sessionName: 'deck_win_a' })],
+      total: 3,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 27, pinned: 1, currentSession: 3 },
+    });
+    await waitFor(() => expect(hookApi.items.map((i) => i.id)).toEqual(['a_fresh']));
+    expect(hookApi.counts.currentSession).toBe(3);
+  });
 });
 
 describe('ChatView deliverable entry-point integration', () => {

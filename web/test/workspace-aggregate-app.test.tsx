@@ -32,6 +32,7 @@ const {
   appUrlListeners,
   watchCommandHandlers,
   taskModeHandlers,
+  chatScrollBottomCalls,
 } = vi.hoisted(() => ({
   nativeState: {
     isNative: false,
@@ -60,6 +61,7 @@ const {
   taskModeHandlers: {
     onJumpToSession: null as null | ((serverId: string, sessionName: string, taskContext?: Record<string, unknown>) => void),
   },
+  chatScrollBottomCalls: [] as Array<{ kind: 'main' | 'sub'; id: string }>,
 }));
 
 vi.mock('react-i18next', () => {
@@ -232,26 +234,46 @@ vi.mock('../src/components/SessionPane.js', () => ({
     <div data-testid={`session-pane-${session.name}`} data-active={String(Boolean(isActive))} />
   ),
 }));
-vi.mock('../src/components/StableSessionPane.js', () => ({
-  StableSessionPane: ({ isActive, session, pendingPrefillText, pendingTaskQuote }: any) => (
-    <div
-      data-testid={`session-pane-${session.name}`}
-      data-active={String(Boolean(isActive))}
-      data-pending-prefill={pendingPrefillText ?? ''}
-      data-task-quote={pendingTaskQuote?.quote ?? ''}
-    />
-  ),
-}));
-vi.mock('../src/components/StableSubSessionWindow.js', () => ({
-  StableSubSessionWindow: ({ sub, visible, pendingPrefillText, pendingTaskQuote }: any) => (
-    <div
-      data-testid={`subsession-window-${sub.id}`}
-      data-visible={String(Boolean(visible))}
-      data-pending-prefill={pendingPrefillText ?? ''}
-      data-task-quote={pendingTaskQuote?.quote ?? ''}
-    />
-  ),
-}));
+vi.mock('../src/components/StableSessionPane.js', async () => {
+  const { useEffect } = await import('preact/hooks');
+  return {
+    StableSessionPane: ({ isActive, session, pendingPrefillText, pendingTaskQuote, onChatScrollFn }: any) => {
+      useEffect(() => {
+        onChatScrollFn?.(() => {
+          chatScrollBottomCalls.push({ kind: 'main', id: session.name });
+        });
+      }, [onChatScrollFn, session.name]);
+      return (
+        <div
+          data-testid={`session-pane-${session.name}`}
+          data-active={String(Boolean(isActive))}
+          data-pending-prefill={pendingPrefillText ?? ''}
+          data-task-quote={pendingTaskQuote?.quote ?? ''}
+        />
+      );
+    },
+  };
+});
+vi.mock('../src/components/StableSubSessionWindow.js', async () => {
+  const { useEffect } = await import('preact/hooks');
+  return {
+    StableSubSessionWindow: ({ sub, visible, pendingPrefillText, pendingTaskQuote, onChatScrollFn }: any) => {
+      useEffect(() => {
+        onChatScrollFn?.(() => {
+          chatScrollBottomCalls.push({ kind: 'sub', id: sub.id });
+        });
+      }, [onChatScrollFn, sub.id]);
+      return (
+        <div
+          data-testid={`subsession-window-${sub.id}`}
+          data-visible={String(Boolean(visible))}
+          data-pending-prefill={pendingPrefillText ?? ''}
+          data-task-quote={pendingTaskQuote?.quote ?? ''}
+        />
+      );
+    },
+  };
+});
 vi.mock('../src/components/SubSessionBar.js', () => ({
   SUBSESSION_BAR_COLLAPSED_STORAGE_KEY: 'subsession_bar_collapsed',
   SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY: 'rcc_subcard_collapsed_default_v2',
@@ -6085,11 +6107,14 @@ describe('App Workspace Aggregate integration', () => {
     __resetDeliverableNavigationForTests();
 
     // 3. Aggregate Workspace mode cross-server jump (srv-1 -> pinned srv-2::deck_beta_brain)
-    // keeps Workspace active and switches to deck_beta_brain without dropping pending jump.
+    // keeps Workspace active, switches to deck_beta_brain, suppresses scrollToBottom across
+    // pre-activation and pendingNav recovery, and preserves pending jump.
     fireEvent.click(await screen.findByTestId('server-icon-workspace'));
     await waitFor(() => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
     });
+    await new Promise((r) => setTimeout(r, 40));
+    chatScrollBottomCalls.length = 0;
 
     act(() => {
       requestDeliverableSourceJump({
@@ -6110,7 +6135,123 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
       expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
     });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(chatScrollBottomCalls.filter((c) => c.id === 'deck_beta_brain')).toHaveLength(0);
     expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_beta_src_1');
+    __resetDeliverableNavigationForTests();
+
+    // 4. Delayed same-server sub-session arrival (not in subSessions yet when jump fires)
+    // must keep scrollToBottom: false through pendingNav retry and open the sub-session window.
+    chatScrollBottomCalls.length = 0;
+    act(() => {
+      requestDeliverableSourceJump({
+        serverId: 'srv-2',
+        sessionName: 'deck_sub_beta_late',
+        eventId: 'evt_beta_sub_src_1',
+        sourceSessionName: 'deck_beta_brain',
+      });
+    });
+    // Hydrate late sub-session via the real daemon WS subsession.created event.
+    act(() => {
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({
+        type: 'subsession.created',
+        id: 'beta_late',
+        sessionName: 'deck_sub_beta_late',
+        sessionType: 'codex-sdk',
+        runtimeType: 'transport',
+        providerId: 'codex-sdk',
+        cwd: '/tmp/beta',
+        label: 'Beta Late Sub',
+        parentSession: 'deck_beta_brain',
+        state: 'idle',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('subsession-window-beta_late').getAttribute('data-visible')).toBe('true');
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(chatScrollBottomCalls.filter((c) => c.id === 'beta_late')).toHaveLength(0);
+    expect(chatScrollBottomCalls.filter((c) => c.id === 'deck_beta_brain')).toHaveLength(0);
+    expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_beta_sub_src_1');
+    __resetDeliverableNavigationForTests();
+  }, 20_000);
+
+  it('preserves scrollToBottom: false across awaitingTargetDispatch when aggregate manifest hydration is delayed', async () => {
+    const {
+      __resetDeliverableNavigationForTests,
+      peekPendingDeliverableSourceJump,
+      requestDeliverableSourceJump,
+    } = await import('../src/deliverable-navigation.js');
+    __resetDeliverableNavigationForTests();
+    const baseFetch = fetchMock.getMockImplementation()!;
+    let resolveDelayedPref!: (res: Response) => void;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes(`/api/preferences/${encodeURIComponent(WORKSPACE_AGGREGATE_PREF_KEY)}`)) {
+        return await new Promise<Response>((resolve) => {
+          resolveDelayedPref = resolve;
+        });
+      }
+      return baseFetch(input, init);
+    });
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(resolveDelayedPref).toBeTypeOf('function');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // Enter Workspace mode while the aggregate manifest preference is still unhydrated.
+    const wsBtn = await screen.findByTestId('server-icon-workspace');
+    fireEvent.click(wsBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    });
+    chatScrollBottomCalls.length = 0;
+
+    // Trigger cross-server deliverable jump before aggregate manifest hydrates -> hits awaitingTargetDispatch.
+    act(() => {
+      requestDeliverableSourceJump({
+        serverId: 'srv-2',
+        sessionName: 'deck_beta_brain',
+        eventId: 'evt_beta_delayed_agg_1',
+        sourceSessionName: 'deck_alpha_brain',
+      });
+    });
+
+    // Now hydrate aggregate manifest containing srv-1::deck_alpha_brain and srv-2::deck_beta_brain.
+    fetchMock.mockImplementation(baseFetch);
+    act(() => {
+      resolveDelayedPref(makeJsonResponse({
+        value: JSON.stringify({
+          v: {
+            version: 1,
+            items: [
+              { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+              { serverId: 'srv-2', sessionName: 'deck_beta_brain', serverName: 'srv-2', label: 'Beta', project: 'beta', agentType: 'codex-sdk', addedAt: 2 },
+            ],
+          },
+          t: Date.now(),
+        }),
+      }));
+    });
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true);
+    });
+    act(() => {
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({ type: 'session.event', event: 'connected' });
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({ type: 'session_list', sessions: srv2SessionsState });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(chatScrollBottomCalls.filter((c) => c.id === 'deck_beta_brain')).toHaveLength(0);
+    expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_beta_delayed_agg_1');
     __resetDeliverableNavigationForTests();
   }, 20_000);
 });

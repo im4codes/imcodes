@@ -16082,6 +16082,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       prefetchedSessions?: SessionInfo[];
       preserveAggregateView?: boolean;
       skipLeavePersist?: boolean;
+      scrollToBottom?: boolean;
     },
   ) => {
     flushPendingTimelineSnapshotWrites();
@@ -16146,7 +16147,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sharedHashRestoreStartedRef.current = true;
     setSharedHashRestorePending(false);
     if (selectedServerIdRef.current !== serverId) {
-      pendingServerSwitchScrollRef.current = serverId;
+      pendingServerSwitchScrollRef.current = options?.scrollToBottom === false ? null : serverId;
     }
     const targetAccountUserId = ownedServerIdsRef.current.has(serverId)
       ? null
@@ -16193,7 +16194,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         sessionName: preserveAgg || isIncogExplicit ? null : explicitTarget,
         sharedEntryId: null,
       };
-      setActiveSession(explicitTarget, preserveAgg ? { remember: false, preserveSingleServerMemory: true } : undefined);
+      setActiveSession(explicitTarget, {
+        ...(preserveAgg ? { remember: false, preserveSingleServerMemory: true } : {}),
+        ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
+      });
       if (!preserveAgg && !isIncogExplicit && navigableSwitchNames.includes(explicitTarget)) {
         writeServerSession(serverId, explicitTarget);
       }
@@ -16212,7 +16216,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const switchToOwnedServerInApp = useCallback((
     serverId: string,
     serverName?: string | null,
-    options?: { targetSessionName?: string; preserveAggregateView?: boolean; skipLeavePersist?: boolean },
+    options?: { targetSessionName?: string; preserveAggregateView?: boolean; skipLeavePersist?: boolean; scrollToBottom?: boolean },
   ) => {
     ownedSwitchIntentGenRef.current += 1;
     ownedSwitchInFlightRef.current = null;
@@ -16231,6 +16235,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       preserveAutoFocusState?: boolean;
       focusGuardAlreadyArmed?: boolean;
       dismissOverlays?: boolean;
+      scrollToBottom?: boolean;
     },
   ) => {
     if (!options?.preserveAutoFocusState && !options?.focusGuardAlreadyArmed) {
@@ -16303,6 +16308,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           setActiveSession(options.targetSessionName, {
             remember: !options?.preserveAggregateView,
             preserveSingleServerMemory: Boolean(options?.preserveAggregateView),
+            ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
           });
         } else if (!options?.preserveAggregateView) {
           recordExplicitMainSessionChoice(serverId, options.targetSessionName);
@@ -16948,6 +16954,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ...(options?.rawPrefill ? { rawPrefill: options.rawPrefill } : {}),
           ...(options?.taskQuote ? { taskQuote: options.taskQuote } : {}),
           ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
+          ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
           ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
           ...(options?.nativeProOrigin ? { nativeProOrigin: options.nativeProOrigin } : {}),
         });
@@ -17261,12 +17268,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         pendingNav.rawPrefill,
         pendingNav.timeoutMs,
         pendingNav.nativeProOrigin,
-        pendingNav.preferWorkspaceAggregate
+        (pendingNav.preferWorkspaceAggregate || pendingNav.scrollToBottom !== undefined)
           ? {
-              preferWorkspaceAggregate: true,
-              ...((pendingNav.awaitingAggregateHydration || pendingNav.bypassAggregateHydrationWait)
+              ...(pendingNav.preferWorkspaceAggregate ? { preferWorkspaceAggregate: true } : {}),
+              ...(pendingNav.preferWorkspaceAggregate && (pendingNav.awaitingAggregateHydration || pendingNav.bypassAggregateHydrationWait)
                 ? { bypassAggregateHydrationWait: true }
                 : {}),
+              ...(pendingNav.scrollToBottom !== undefined ? { scrollToBottom: pendingNav.scrollToBottom } : {}),
             }
           : undefined,
       );
@@ -17844,6 +17852,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             targetSessionName: aggregateMatch.mainSessionName,
             preserveAggregateView: true,
             skipLeavePersist: true,
+            ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
           });
         }
         return;
@@ -18023,8 +18032,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           preferAggregate: true,
           ...(options?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
         });
-        void handleSelectServer(sid, undefined, wasAggregateView
-          ? { preserveAggregateView: true, skipLeavePersist: true }
+        void handleSelectServer(sid, undefined, (wasAggregateView || options?.scrollToBottom !== undefined)
+          ? {
+              ...(wasAggregateView ? { preserveAggregateView: true, skipLeavePersist: true } : {}),
+              ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
+            }
           : undefined);
         return;
       }
@@ -18048,7 +18060,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...(options?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
       });
       if (needsServerSwitch && sid) {
-        void handleSelectServer(sid, undefined, wasAggregateView ? { skipLeavePersist: true } : undefined);
+        void handleSelectServer(sid, undefined, (wasAggregateView || options?.scrollToBottom !== undefined)
+          ? {
+              ...(wasAggregateView ? { skipLeavePersist: true } : {}),
+              ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
+            }
+          : undefined);
       }
       return;
     }
