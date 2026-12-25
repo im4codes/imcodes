@@ -10477,7 +10477,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setDesktopFileBrowserMaximized(false);
     setDeliverableFileRevealRequest(null);
     setDeliverableFileBrowserMaximized(false);
-    setPreviewFromRevealNonce(null);
+    setPreviewFromReveal(null);
     const activeOpenOnReset = peekPendingDeliverableOpenRemote() ?? dispatchedDeliverableOpenRemoteRef.current;
     if (activeOpenOnReset && (!preservePendingNavForServerId || activeOpenOnReset.serverId !== preservePendingNavForServerId)) {
       cancelDeliverableOpenRemoteIntent(activeOpenOnReset.requestId);
@@ -20815,7 +20815,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowDesktopFileBrowser(false);
     setDeliverableFileRevealRequest(null);
     setDeliverableFileBrowserMaximized(false);
-    setPreviewFromRevealNonce(null);
+    setPreviewFromReveal(null);
     cancelDeliverableOpenRemoteIntent();
     setShowDesktopLocalWebPreview(false);
     setShowDiscussionsPage(false);
