@@ -4646,5 +4646,9 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/\.deliverables-panel\.is-compact\s+\.deliverables-scroll-body\s*\{[^}]*overflow-y:\s*auto;/);
     expect(css).toMatch(/\.deliverables-panel\.is-compact\s+\.deliverables-tabs-row\s*\{[^}]*flex-wrap:\s*nowrap;/);
     expect(css).toMatch(/\.deliverables-panel\.is-compact\s+\.deliverables-pagination\s*\{[^}]*flex-wrap:\s*nowrap;/);
+
+    // Inline capsule quote button stays compact & themed in both dark and light modes
+    expect(css).toMatch(/\.deliverable-capsule-quote-btn,\s*\.deliverable-capsule-preview-btn\s*\{[^}]*flex:\s*0\s+0\s+auto;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.deliverable-capsule-quote-btn,/);
   });
 });

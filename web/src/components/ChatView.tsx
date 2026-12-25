@@ -219,6 +219,10 @@ import {
   subscribeDeliverableSourceJump,
 } from '../deliverable-navigation.js';
 import { inspectLocalPathMetadata } from '../util/deliverable-file-download.js';
+import {
+  formatDeliverableItemQuote,
+  formatDeliverableQuote,
+} from '../util/deliverable-quote.js';
 import { ChatMachinePresenceContext } from '../chat-machine-presence.js';
 import { FileTypeIcon } from './FileTypeIcon.js';
 import { FontPrefsDropdown, useFontPrefs, DEFAULT_CHAT_FONT } from './FontPrefsDropdown.js';
@@ -6060,6 +6064,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setFocusDeliverableId(rec.id);
     setHeaderPopover('deliverables');
   }, []);
+  const deliverableQuoteCtx = useMemo(() => ({
+    currentServerId: serverId,
+    resolveServerName: (id: string) => deliverableServers.find((s) => s.id === id)?.name,
+  }), [deliverableServers, serverId]);
+  const handleQuoteDeliverable = useCallback((rec: DeliverableRecord) => {
+    if (preview || !onQuote) return;
+    const text = formatDeliverableQuote(rec, deliverableQuoteCtx);
+    if (text) onQuote(text);
+  }, [deliverableQuoteCtx, onQuote, preview]);
+  const handleQuoteDeliverableItem = useCallback((item: DeliverableItem, rec: DeliverableRecord) => {
+    if (preview || !onQuote) return;
+    const text = formatDeliverableItemQuote(item, rec, deliverableQuoteCtx);
+    if (text) onQuote(text);
+  }, [deliverableQuoteCtx, onQuote, preview]);
   const renderedRevision = useMemo(
     () => `${getRenderedViewRevision(displayViewItems)}:${nonDeveloperMode ? 'nd' : 'dev'}:${showToolCalls ? 'tools' : 'notools'}`,
     [displayViewItems, nonDeveloperMode, showToolCalls],
@@ -8760,6 +8778,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 onPageChange={deliverables.setPage}
                 onOpenItem={handleOpenDeliverableItem}
                 onJumpToSource={handleJumpToDeliverableSource}
+                onQuote={!preview ? onQuote : undefined}
                 onUpdate={deliverables.update}
                 onTogglePin={(rec) => deliverables.togglePin(rec)}
                 onDelete={deliverables.remove}
@@ -9181,6 +9200,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                       onOpenItem={handleOpenDeliverableItem}
                       onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
                       onOpenInPanel={handleOpenDeliverableInPanel}
+                      onQuoteDeliverable={!preview && onQuote ? handleQuoteDeliverable : undefined}
+                      onQuoteItem={!preview && onQuote ? handleQuoteDeliverableItem : undefined}
                       mutating={deliverables.mutating}
                     />
                   )}
@@ -9233,6 +9254,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                       onOpenItem={handleOpenDeliverableItem}
                       onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
                       onOpenInPanel={handleOpenDeliverableInPanel}
+                      onQuoteDeliverable={!preview && onQuote ? handleQuoteDeliverable : undefined}
+                      onQuoteItem={!preview && onQuote ? handleQuoteDeliverableItem : undefined}
                       mutating={deliverables.mutating}
                     />
                   </div>
@@ -9297,6 +9320,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                       onOpenItem={handleOpenDeliverableItem}
                       onTogglePin={(rec) => { void deliverables.togglePin(rec); }}
                       onOpenInPanel={handleOpenDeliverableInPanel}
+                      onQuoteDeliverable={!preview && onQuote ? handleQuoteDeliverable : undefined}
+                      onQuoteItem={!preview && onQuote ? handleQuoteDeliverableItem : undefined}
                       mutating={deliverables.mutating}
                     />
                   )}

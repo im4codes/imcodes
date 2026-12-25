@@ -13906,6 +13906,7 @@ html[data-theme="light"] .deliverable-capsule-toggle {
 html[data-theme="light"] .deliverable-capsule-meta {
   color: #0369a1;
 }
+html[data-theme="light"] .deliverable-capsule-quote-btn,
 html[data-theme="light"] .deliverable-capsule-preview-btn {
   background: rgba(2, 132, 199, 0.12);
   border-left-color: rgba(2, 132, 199, 0.25);

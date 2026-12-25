@@ -17,6 +17,12 @@ import { getDeliverable } from '../api/deliverables.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { copyToClipboard } from '../util/clipboard.js';
 import { getActiveCssZoom, getDomRectToLayoutScale, UI_SCALE_EVENT } from '../ui-scale.js';
+import {
+  formatDeliverableItemQuote,
+  formatDeliverableQuote,
+  isDeliverableItemQuotable,
+  isDeliverableQuotable,
+} from '../util/deliverable-quote.js';
 import { DeliverableItemGlyph } from './DeliverableInlineCapsules.js';
 
 export interface DeliverableServerInfo {
@@ -54,6 +60,7 @@ export interface DeliverablesBarProps {
   onPageChange: (page: number) => void;
   onOpenItem: (item: DeliverableItem, deliverable: DeliverableRecord, mode: 'preview' | 'reveal' | 'download') => void;
   onJumpToSource: (deliverable: DeliverableRecord) => void;
+  onQuote?: (text: string) => void;
   onUpdate: (id: string, patch: UpdateDeliverableInput) => Promise<DeliverableRecord | null>;
   onTogglePin: (deliverable: DeliverableRecord) => void | Promise<DeliverableRecord | null>;
   onDelete: (id: string) => Promise<boolean>;
@@ -282,6 +289,7 @@ export function DeliverablesBar({
   onPageChange,
   onOpenItem,
   onJumpToSource,
+  onQuote,
   onUpdate,
   onTogglePin,
   onDelete,
@@ -638,6 +646,10 @@ export function DeliverablesBar({
 
   const serverOnlineMap = new Map<string, { name?: string; online?: boolean }>();
   for (const s of servers) serverOnlineMap.set(s.id, { name: s.name, online: s.online });
+  const quoteCtx = {
+    currentServerId,
+    resolveServerName: (id: string) => serverOnlineMap.get(id)?.name,
+  };
 
   const startEdit = (rec: DeliverableRecord) => {
     setConfirmDeleteId(null);
@@ -720,6 +732,7 @@ export function DeliverablesBar({
     const isFocused = isFocusedSection || focusDeliverableId === rec.id;
     const previewChips = isBundle ? rec.items.slice(0, PREVIEW_CHIP_LIMIT) : [];
     const canJump = Boolean(rec.sourceEventId && rec.sessionName && rec.serverId);
+    const cardQuotable = isDeliverableQuotable(rec);
     const displayServerName = (isPrimaryLocal ? primaryItem?.serverName : rec.serverName)
       || serverInfo?.name
       || (itemServerId && itemServerId !== currentServerId ? itemServerId : null);
@@ -867,6 +880,8 @@ export function DeliverablesBar({
                     const isLocal = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
                       || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
                     const itemMissingServer = isLocal && !item.serverId;
+                    const itemQuotable = isDeliverableItemQuotable(item);
+                    const showLocalBtns = isLocal && !itemMissingServer;
                     return (
                       <li key={item.id} class="deliverable-expanded-item">
                         <button
@@ -891,9 +906,27 @@ export function DeliverablesBar({
                             <span class="deliverable-item-size">{formatByteSize(item.sizeBytes)}</span>
                           )}
                         </button>
-                        {isLocal && !itemMissingServer && (
+                        {(showLocalBtns || Boolean(onQuote)) && (
                           <div class="deliverable-item-btns">
-                            {item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE && (
+                            {onQuote && (
+                              <button
+                                type="button"
+                                class="deliverable-mini-btn"
+                                data-testid="deliverable-item-quote-btn"
+                                disabled={!itemQuotable}
+                                title={t('deliverables.quoteItem')}
+                                aria-label={t('deliverables.quoteItem')}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (!itemQuotable) return;
+                                  const text = formatDeliverableItemQuote(item, rec, quoteCtx);
+                                  if (!text) return;
+                                  onQuote(text);
+                                  onExpandedChange(false);
+                                }}
+                              >💬</button>
+                            )}
+                            {showLocalBtns && item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE && (
                               <button
                                 type="button"
                                 class="deliverable-mini-btn"
@@ -902,13 +935,15 @@ export function DeliverablesBar({
                                 onClick={() => onOpenItem(item, rec, 'download')}
                               >⬇</button>
                             )}
-                            <button
-                              type="button"
-                              class="deliverable-mini-btn"
-                              title={t('deliverables.revealInFolder')}
-                              aria-label={t('deliverables.revealInFolder')}
-                              onClick={() => onOpenItem(item, rec, 'reveal')}
-                            >📂</button>
+                            {showLocalBtns && (
+                              <button
+                                type="button"
+                                class="deliverable-mini-btn"
+                                title={t('deliverables.revealInFolder')}
+                                aria-label={t('deliverables.revealInFolder')}
+                                onClick={() => onOpenItem(item, rec, 'reveal')}
+                              >📂</button>
+                            )}
                           </div>
                         )}
                       </li>
@@ -936,6 +971,24 @@ export function DeliverablesBar({
             </div>
 
             <div class="deliverables-card-actions">
+              {onQuote && (
+                <button
+                  type="button"
+                  class="deliverable-action-btn"
+                  data-testid="deliverable-quote-btn"
+                  disabled={!cardQuotable}
+                  title={t('deliverables.quoteDeliverable')}
+                  onClick={() => {
+                    if (!cardQuotable) return;
+                    const text = formatDeliverableQuote(rec, quoteCtx);
+                    if (!text) return;
+                    onQuote(text);
+                    onExpandedChange(false);
+                  }}
+                >
+                  💬 {t('common.quote')}
+                </button>
+              )}
               {canJump && (
                 <button
                   type="button"

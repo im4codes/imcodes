@@ -10437,6 +10437,8 @@ html.pro-unlocked .login-brand-logo {
   background: rgba(120, 53, 15, 0.26);
 }
 .deliverable-capsule-toggle {
+  flex: 1 1 auto;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -10462,8 +10464,10 @@ html.pro-unlocked .login-brand-logo {
 .deliverable-capsule-caret {
   opacity: 0.75;
 }
+.deliverable-capsule-quote-btn,
 .deliverable-capsule-preview-btn {
-  padding: 3px 9px;
+  flex: 0 0 auto;
+  white-space: nowrap;
   border: 0;
   border-left: 1px solid rgba(56, 189, 248, 0.28);
   background: rgba(56, 189, 248, 0.14);
@@ -10472,8 +10476,20 @@ html.pro-unlocked .login-brand-logo {
   font-size: 11px;
   cursor: pointer;
 }
-.deliverable-capsule-preview-btn:hover {
+.deliverable-capsule-quote-btn {
+  padding: 3px 7px;
+}
+.deliverable-capsule-preview-btn {
+  padding: 3px 9px;
+}
+.deliverable-capsule-quote-btn:hover:not(:disabled),
+.deliverable-capsule-preview-btn:hover:not(:disabled) {
   background: rgba(56, 189, 248, 0.26);
+}
+.deliverable-capsule-quote-btn:disabled,
+.deliverable-capsule-preview-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .deliverable-expanded-card {
   width: min(560px, 100%);

@@ -35,6 +35,12 @@ import { ChatDeliverableBookmarkContext } from '../src/chat-path-actions.js';
 import { ChatMarkdown } from '../src/components/ChatMarkdown.js';
 import { localDeliverablePathLookupKey, useDeliverables } from '../src/hooks/useDeliverables.js';
 import { inspectLocalPathMetadata } from '../src/util/deliverable-file-download.js';
+import {
+  formatDeliverableItemQuote,
+  formatDeliverableQuote,
+  isDeliverableItemQuotable,
+  isDeliverableQuotable,
+} from '../src/util/deliverable-quote.js';
 import { ChatView } from '../src/components/ChatView.js';
 import type { TimelineEvent, WsClient } from '../src/ws-client.js';
 
@@ -989,6 +995,179 @@ describe('DeliverablesBar', () => {
     fireEvent.click(view.getByText('deliverables.pagePrev'));
     expect(props.onPageChange).toHaveBeenCalledWith(1);
   });
+
+  it('supports quoting whole deliverables and expanded sub-items, disables unsafe URLs, and hides quote controls without onQuote', () => {
+    const localItem = makeItem({
+      id: 'q_local',
+      kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+      name: 'report.pdf',
+      targetPath: '/out/report.pdf',
+      serverId: 'srv_2',
+      serverName: 'Mac Mini',
+      note: 'Final PDF',
+    });
+    const deletedLocalItem = makeItem({
+      id: 'q_deleted',
+      kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
+      name: 'old.txt',
+      targetPath: '/out/old.txt',
+      serverId: null,
+      serverName: null,
+    });
+    const cloudDocItem = makeItem({
+      id: 'q_doc',
+      kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC,
+      name: 'Summary.docx',
+      targetPath: null,
+      cloudDocId: 'cdoc_xyz789',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.CLOUD_DOC,
+    });
+    const safeUrlItem = makeItem({
+      id: 'q_url',
+      kind: DELIVERABLE_ITEM_KINDS.URL,
+      name: 'Docs',
+      targetPath: null,
+      targetUrl: 'https://example.com/docs',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.URL,
+    });
+    const unsafeUrlItem = makeItem({
+      id: 'q_bad_url',
+      kind: DELIVERABLE_ITEM_KINDS.URL,
+      name: 'Evil Link',
+      targetPath: null,
+      targetUrl: 'javascript:alert(1)',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.URL,
+    });
+    const bundle = makeDeliverable({
+      id: 'del_quote_bundle',
+      title: 'Release Bundle',
+      summary: 'All outputs',
+      serverId: 'srv_1',
+      items: [localItem, deletedLocalItem, cloudDocItem, safeUrlItem, unsafeUrlItem],
+    });
+    const singleBadUrl = makeDeliverable({
+      id: 'del_quote_bad',
+      title: 'Bad Single',
+      items: [unsafeUrlItem],
+    });
+
+    // Without onQuote, quote buttons are hidden
+    const noQuoteView = render(h(DeliverablesBar, {
+      ...baseProps(),
+      expanded: true,
+      items: [bundle],
+    }));
+    expect(noQuoteView.queryAllByTestId('deliverable-quote-btn')).toHaveLength(0);
+    cleanup();
+
+    const onQuote = vi.fn();
+    const onExpandedChange = vi.fn();
+    const view = render(h(DeliverablesBar, {
+      ...baseProps(),
+      expanded: true,
+      currentServerId: 'srv_1',
+      servers: [
+        { id: 'srv_1', name: 'Local', online: true },
+        { id: 'srv_2', name: 'Mac Mini', online: true },
+      ],
+      items: [bundle, singleBadUrl],
+      onQuote,
+      onExpandedChange,
+    }));
+
+    const cardQuoteBtns = view.getAllByTestId('deliverable-quote-btn') as HTMLButtonElement[];
+    expect(cardQuoteBtns).toHaveLength(2);
+    expect(cardQuoteBtns[0]!.disabled).toBe(false);
+    expect(cardQuoteBtns[1]!.disabled).toBe(true);
+
+    // Whole bundle quote
+    fireEvent.click(cardQuoteBtns[0]!);
+    expect(onQuote).toHaveBeenCalledTimes(1);
+    const wholeText = onQuote.mock.calls[0]![0] as string;
+    expect(wholeText).toContain('Release Bundle');
+    expect(wholeText).toContain('All outputs');
+    expect(wholeText).toContain('[Mac Mini (srv_2)] /out/report.pdf — Final PDF');
+    expect(wholeText).toContain('- /out/old.txt');
+    expect(wholeText).not.toContain('[Local (srv_1)] /out/old.txt');
+    expect(wholeText).toContain('[CloudDoc: Summary.docx | id=cdoc_xyz789]');
+    expect(wholeText).toContain('Docs: https://example.com/docs');
+    expect(wholeText).not.toContain('javascript:');
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    // Expand bundle and quote individual sub-items
+    fireEvent.click(view.getByText('deliverables.expandAll({"count":5})'));
+    const itemQuoteBtns = view.getAllByTestId('deliverable-item-quote-btn') as HTMLButtonElement[];
+    expect(itemQuoteBtns).toHaveLength(5);
+    expect(itemQuoteBtns[4]!.disabled).toBe(true);
+
+    onQuote.mockClear();
+    onExpandedChange.mockClear();
+    fireEvent.click(itemQuoteBtns[0]!);
+    expect(onQuote).toHaveBeenCalledWith('[Mac Mini (srv_2)] /out/report.pdf — Final PDF');
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    onQuote.mockClear();
+    onExpandedChange.mockClear();
+    fireEvent.click(itemQuoteBtns[1]!);
+    expect(onQuote).toHaveBeenCalledWith('/out/old.txt');
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    onQuote.mockClear();
+    onExpandedChange.mockClear();
+    fireEvent.click(itemQuoteBtns[2]!);
+    expect(onQuote).toHaveBeenCalledWith('[CloudDoc: Summary.docx | id=cdoc_xyz789]');
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    onQuote.mockClear();
+    onExpandedChange.mockClear();
+    fireEvent.click(itemQuoteBtns[3]!);
+    expect(onQuote).toHaveBeenCalledWith('Docs: https://example.com/docs');
+    expect(onExpandedChange).toHaveBeenCalledWith(false);
+
+    // Clicking disabled unsafe URL item quote does nothing
+    onQuote.mockClear();
+    fireEvent.click(itemQuoteBtns[4]!);
+    expect(onQuote).not.toHaveBeenCalled();
+  });
+});
+
+describe('deliverable-quote helpers', () => {
+  it('formats local, cross-server, dir, CloudDoc, safe/unsafe URLs, and sanitizes control characters', () => {
+    const rec = makeDeliverable({
+      id: 'del_fmt',
+      title: 'Q4\nSummary',
+      summary: 'Final\tnumbers',
+      serverId: 'srv_1',
+    });
+    const localSame = makeItem({ id: 'f1', name: 'a.txt', targetPath: '/work/a.txt', serverId: 'srv_1' });
+    const localRemote = makeItem({ id: 'f2', name: 'b.txt', targetPath: '/work/b.txt', serverId: 'srv_2', serverName: null });
+    const localDir = makeItem({ id: 'f3', kind: DELIVERABLE_ITEM_KINDS.LOCAL_DIR, name: 'dist', targetPath: '/work/dist', serverId: 'srv_2', serverName: 'Builder' });
+    const deletedLocal = makeItem({ id: 'f4', name: 'gone.txt', targetPath: '/work/gone.txt', serverId: null, serverName: null });
+    const cloudDoc = makeItem({ id: 'f5', kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC, name: 'Plan.docx', targetPath: null, cloudDocId: 'cdoc_plan123', note: 'v2' });
+    const safeUrl = makeItem({ id: 'f6', kind: DELIVERABLE_ITEM_KINDS.URL, name: 'Preview', targetPath: null, targetUrl: 'https://example.com/p' });
+    const dataUrl = makeItem({ id: 'f7', kind: DELIVERABLE_ITEM_KINDS.URL, name: 'data:text/html,boom', targetPath: null, targetUrl: 'data:text/html,<script>1</script>' });
+
+    const ctx = { currentServerId: 'srv_1', resolveServerName: (id: string) => (id === 'srv_2' ? 'Build Host' : undefined) };
+    expect(formatDeliverableItemQuote(localSame, rec, ctx)).toBe('/work/a.txt');
+    expect(formatDeliverableItemQuote(localRemote, rec, ctx)).toBe('[Build Host (srv_2)] /work/b.txt');
+    expect(formatDeliverableItemQuote(localDir, rec, ctx)).toBe('[Builder (srv_2)] /work/dist');
+    expect(formatDeliverableItemQuote(deletedLocal, rec, ctx)).toBe('/work/gone.txt');
+    expect(formatDeliverableItemQuote(cloudDoc, rec, ctx)).toBe('[CloudDoc: Plan.docx | id=cdoc_plan123] — v2');
+    expect(formatDeliverableItemQuote(safeUrl, rec, ctx)).toBe('Preview: https://example.com/p');
+    expect(formatDeliverableItemQuote(dataUrl, rec, ctx)).toBe('');
+    expect(isDeliverableItemQuotable(dataUrl)).toBe(false);
+    expect(isDeliverableQuotable(makeDeliverable({ id: 'del_d', items: [dataUrl] }))).toBe(false);
+
+    // Single CloudDoc keeps canonical token intact and sanitizes title/summary newlines
+    const singleDocRec = makeDeliverable({ id: 'del_doc', title: 'Plan.docx', summary: 'One\nline', items: [cloudDoc] });
+    expect(formatDeliverableQuote(singleDocRec, ctx)).toBe('[CloudDoc: Plan.docx | id=cdoc_plan123] — v2\nOne line');
+
+    // Bundle skips unsafe item with unsafe name completely
+    const mixedBundle = makeDeliverable({ id: 'del_mix', title: 'Q4\nSummary', summary: 'Final\tnumbers', items: [localSame, dataUrl, cloudDoc] });
+    expect(formatDeliverableQuote(mixedBundle, ctx)).toBe(
+      'Q4 Summary\nFinal numbers\n- /work/a.txt\n- [CloudDoc: Plan.docx | id=cdoc_plan123] — v2',
+    );
+  });
 });
 
 describe('DeliverableInlineCapsules', () => {
@@ -1033,6 +1212,104 @@ describe('DeliverableInlineCapsules', () => {
 
     fireEvent.click(view.getByText(/deliverables\.collapse/));
     expect(view.queryByTestId('deliverable-expanded-card')).toBeNull();
+  });
+
+  it('supports quoting from collapsed capsules, expanded cards, and per-item rows while stopping propagation', () => {
+    const localItem = makeItem({ id: 'ci_1', name: 'build.zip', targetPath: '/out/build.zip', serverId: 'srv_1' });
+    const cloudDocItem = makeItem({
+      id: 'ci_2',
+      kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC,
+      name: 'Notes.docx',
+      targetPath: null,
+      cloudDocId: 'cdoc_notes1',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.CLOUD_DOC,
+    });
+    const safeUrlItem = makeItem({
+      id: 'ci_3',
+      kind: DELIVERABLE_ITEM_KINDS.URL,
+      name: 'Demo',
+      targetPath: null,
+      targetUrl: 'https://example.com/demo',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.URL,
+    });
+    const badUrlItem = makeItem({
+      id: 'ci_4',
+      kind: DELIVERABLE_ITEM_KINDS.URL,
+      name: 'Bad',
+      targetPath: null,
+      targetUrl: 'javascript:alert(1)',
+      mediaCategory: DELIVERABLE_MEDIA_CATEGORIES.URL,
+    });
+    const bundle = makeDeliverable({
+      id: 'del_cap_q',
+      title: 'Cap Bundle',
+      items: [localItem, cloudDocItem, safeUrlItem, badUrlItem],
+    });
+    const badSingle = makeDeliverable({
+      id: 'del_cap_bad',
+      title: 'Bad Cap',
+      items: [badUrlItem],
+    });
+
+    // Hidden when quote callbacks are omitted (e.g. preview mode)
+    const noQuote = render(h(DeliverableInlineCapsules, {
+      deliverables: [bundle],
+      onOpenItem: vi.fn(),
+      onTogglePin: vi.fn(),
+      onOpenInPanel: vi.fn(),
+    }));
+    expect(noQuote.queryAllByTestId('deliverable-capsule-quote-btn')).toHaveLength(0);
+    cleanup();
+
+    const parentClick = vi.fn();
+    const onQuoteDeliverable = vi.fn();
+    const onQuoteItem = vi.fn();
+    const wrapper = document.createElement('div');
+    wrapper.addEventListener('click', parentClick);
+    document.body.appendChild(wrapper);
+    try {
+      const view = render(h(DeliverableInlineCapsules, {
+        deliverables: [bundle, badSingle],
+        onOpenItem: vi.fn(),
+        onTogglePin: vi.fn(),
+        onOpenInPanel: vi.fn(),
+        onQuoteDeliverable,
+        onQuoteItem,
+      }), { container: wrapper });
+
+      const capQuoteBtns = view.getAllByTestId('deliverable-capsule-quote-btn') as HTMLButtonElement[];
+      expect(capQuoteBtns).toHaveLength(2);
+      expect(capQuoteBtns[0]!.disabled).toBe(false);
+      expect(capQuoteBtns[1]!.disabled).toBe(true);
+
+      fireEvent.click(capQuoteBtns[0]!);
+      expect(onQuoteDeliverable).toHaveBeenCalledWith(bundle);
+      expect(parentClick).not.toHaveBeenCalled();
+      // Should NOT have toggled expanded state
+      expect(view.queryByTestId('deliverable-expanded-card')).toBeNull();
+
+      // Expand and quote whole bundle + sub-items
+      fireEvent.click(view.getAllByTestId('deliverable-capsule')[0]!.querySelector('.deliverable-capsule-toggle')!);
+      const expandedQuoteBtn = view.getByTestId('deliverable-quote-btn') as HTMLButtonElement;
+      onQuoteDeliverable.mockClear();
+      fireEvent.click(expandedQuoteBtn);
+      expect(onQuoteDeliverable).toHaveBeenCalledWith(bundle);
+      expect(parentClick).not.toHaveBeenCalled();
+
+      const itemQuoteBtns = view.getAllByTestId('deliverable-item-quote-btn') as HTMLButtonElement[];
+      expect(itemQuoteBtns).toHaveLength(4);
+      expect(itemQuoteBtns[3]!.disabled).toBe(true);
+      fireEvent.click(itemQuoteBtns[1]!);
+      expect(onQuoteItem).toHaveBeenCalledWith(cloudDocItem, bundle);
+      expect(parentClick).not.toHaveBeenCalled();
+      fireEvent.click(itemQuoteBtns[2]!);
+      expect(onQuoteItem).toHaveBeenCalledWith(safeUrlItem, bundle);
+      onQuoteItem.mockClear();
+      fireEvent.click(itemQuoteBtns[3]!);
+      expect(onQuoteItem).not.toHaveBeenCalled();
+    } finally {
+      wrapper.remove();
+    }
   });
 });
 

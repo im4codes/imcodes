@@ -7,6 +7,10 @@ import {
   type DeliverableRecord,
 } from '@shared/deliverables.js';
 import { formatByteSize } from '../util/byte-size.js';
+import {
+  isDeliverableItemQuotable,
+  isDeliverableQuotable,
+} from '../util/deliverable-quote.js';
 import { FileTypeIcon } from './FileTypeIcon.js';
 import { CloudDocsGlyphIcon } from './CloudDocsGlyphIcon.js';
 
@@ -29,6 +33,8 @@ export interface DeliverableInlineCapsulesProps {
   onOpenItem: (item: DeliverableItem, deliverable: DeliverableRecord, mode: 'preview' | 'reveal' | 'download') => void;
   onTogglePin: (deliverable: DeliverableRecord) => void;
   onOpenInPanel: (deliverable: DeliverableRecord) => void;
+  onQuoteDeliverable?: (deliverable: DeliverableRecord) => void;
+  onQuoteItem?: (item: DeliverableItem, deliverable: DeliverableRecord) => void;
   mutating?: boolean;
 }
 
@@ -37,6 +43,8 @@ export function DeliverableInlineCapsules({
   onOpenItem,
   onTogglePin,
   onOpenInPanel,
+  onQuoteDeliverable,
+  onQuoteItem,
   mutating = false,
 }: DeliverableInlineCapsulesProps) {
   const { t } = useTranslation();
@@ -69,6 +77,7 @@ export function DeliverableInlineCapsules({
           : null;
         const isSafeSingleUrl = !primaryItem || primaryItem.kind !== DELIVERABLE_ITEM_KINDS.URL
           || (primaryItem.targetUrl ? isSafeDeliverableUrl(primaryItem.targetUrl) : false);
+        const cardQuotable = isDeliverableQuotable(rec);
 
         if (!expanded) {
           return (
@@ -97,6 +106,23 @@ export function DeliverableInlineCapsules({
                 </span>
                 <span class="deliverable-capsule-caret" aria-hidden="true">▾</span>
               </button>
+              {onQuoteDeliverable && (
+                <button
+                  type="button"
+                  class="deliverable-capsule-quote-btn"
+                  data-testid="deliverable-capsule-quote-btn"
+                  disabled={!cardQuotable}
+                  title={t('deliverables.quoteDeliverable')}
+                  aria-label={t('deliverables.quoteDeliverable')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!cardQuotable) return;
+                    onQuoteDeliverable(rec);
+                  }}
+                >
+                  💬
+                </button>
+              )}
               {!isBundle && primaryItem && isSafeSingleUrl && !(
                 (primaryItem.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE || primaryItem.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR)
                 && !primaryItem.serverId
@@ -159,6 +185,8 @@ export function DeliverableInlineCapsules({
                 const isLocalFile = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
                 // Check the item's own persisted serverId (never fall back to parent rec.serverId).
                 const missingServer = isLocal && !item.serverId;
+                const itemQuotable = isDeliverableItemQuotable(item);
+                const showLocalBtns = isLocal && !missingServer;
                 return (
                   <li key={item.id} class="deliverable-expanded-item">
                     <button
@@ -183,9 +211,24 @@ export function DeliverableInlineCapsules({
                         <span class="deliverable-item-size">{formatByteSize(item.sizeBytes)}</span>
                       )}
                     </button>
-                    {isLocal && !missingServer && (
+                    {(showLocalBtns || Boolean(onQuoteItem)) && (
                       <div class="deliverable-item-btns">
-                        {isLocalFile && (
+                        {onQuoteItem && (
+                          <button
+                            type="button"
+                            class="deliverable-mini-btn"
+                            data-testid="deliverable-item-quote-btn"
+                            disabled={!itemQuotable}
+                            title={t('deliverables.quoteItem')}
+                            aria-label={t('deliverables.quoteItem')}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (!itemQuotable) return;
+                              onQuoteItem(item, rec);
+                            }}
+                          >💬</button>
+                        )}
+                        {showLocalBtns && isLocalFile && (
                           <button
                             type="button"
                             class="deliverable-mini-btn"
@@ -194,13 +237,15 @@ export function DeliverableInlineCapsules({
                             onClick={() => onOpenItem(item, rec, 'download')}
                           >⬇</button>
                         )}
-                        <button
-                          type="button"
-                          class="deliverable-mini-btn"
-                          title={t('deliverables.revealInFolder')}
-                          aria-label={t('deliverables.revealInFolder')}
-                          onClick={() => onOpenItem(item, rec, 'reveal')}
-                        >📂</button>
+                        {showLocalBtns && (
+                          <button
+                            type="button"
+                            class="deliverable-mini-btn"
+                            title={t('deliverables.revealInFolder')}
+                            aria-label={t('deliverables.revealInFolder')}
+                            onClick={() => onOpenItem(item, rec, 'reveal')}
+                          >📂</button>
+                        )}
                       </div>
                     )}
                   </li>
@@ -209,6 +254,21 @@ export function DeliverableInlineCapsules({
             </ul>
 
             <div class="deliverable-expanded-foot">
+              {onQuoteDeliverable && (
+                <button
+                  type="button"
+                  class="deliverable-action-btn"
+                  data-testid="deliverable-quote-btn"
+                  disabled={!cardQuotable}
+                  title={t('deliverables.quoteDeliverable')}
+                  onClick={() => {
+                    if (!cardQuotable) return;
+                    onQuoteDeliverable(rec);
+                  }}
+                >
+                  💬 {t('common.quote')}
+                </button>
+              )}
               <button
                 type="button"
                 class="deliverable-action-btn"

@@ -7263,6 +7263,8 @@
     "download": "下载",
     "revealInFolder": "定位目录",
     "copyPath": "复制路径",
+    "quoteDeliverable": "引用交付物",
+    "quoteItem": "引用此项",
     "pin": "置顶",
     "unpin": "取消置顶",
     "edit": "编辑",
