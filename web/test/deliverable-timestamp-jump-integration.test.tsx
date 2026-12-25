@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
 import { DELIVERABLE_ITEM_KINDS, DELIVERABLE_MEDIA_CATEGORIES, DELIVERABLE_SOURCES, type DeliverableRecord } from '@shared/deliverables.js';
+import { TIMELINE_MESSAGES } from '@shared/timeline-protocol.js';
 
 const fetchHistoryMock = vi.hoisted(() => vi.fn());
 const apiMocks = vi.hoisted(() => ({
@@ -443,5 +444,251 @@ describe('Deliverable timestamp-only jump integration (real useTimeline + ChatVi
     // Least-recently-used fragment #0 (10_000..10_500) must have been evicted alongside its events.
     expect(tl!.events.some((ev) => ev.eventId === 'l_a_0')).toBe(false);
     expect(tl!.loadedTimelineRanges?.some((r) => r.startTs === 1_000 && r.endTs === 1_500)).toBe(true);
+  });
+
+  it('extends loaded ranges when an interleaved loadOlderEvents page closes the gap and preserves ordinary-page rows across later context loads', async () => {
+    const sPage = 'deck_seq_page_gap_brain';
+    const fullHistory: TimelineEvent[] = [
+      makeEvent('p_userA', 'user.message', 1_000, 'Question A', sPage),
+      makeEvent('p_fa', 'assistant.text', 1_500, 'Answer A', sPage),
+      makeEvent('p_userB', 'user.message', 2_000, 'Question B', sPage),
+      makeEvent('p_fb', 'assistant.text', 2_500, 'Answer B', sPage),
+      makeEvent('p_userRecent', 'user.message', 20_000, 'Recent ask', sPage),
+      makeEvent('p_recent', 'assistant.text', 20_100, 'Recent reply', sPage),
+    ];
+    ingestTimelineEventForCache(fullHistory[4]!, serverId);
+    ingestTimelineEventForCache(fullHistory[5]!, serverId);
+
+    const listeners = new Set<(msg: Record<string, unknown>) => void>();
+    let capturedReqId = '';
+    let capturedBeforeTs: number | undefined;
+    const fakeWs = {
+      connected: true,
+      serverId,
+      protocolVersion: 3,
+      supportsTimelineProtocolRevision: () => true,
+      subscribeTimeline: () => () => {},
+      onMessage: (fn: (msg: Record<string, unknown>) => void) => {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+      sendTimelinePageRequest: (_sess: string, cursor: { beforeTs?: number }) => {
+        capturedReqId = 'req_older_page_1';
+        capturedBeforeTs = cursor.beforeTs;
+        return capturedReqId;
+      },
+      sendTimelineHistoryRequest: () => null,
+      sendTimelineReplayRequest: () => null,
+      getExplicitAccountUserId: () => undefined,
+    } as unknown as import('../src/ws-client.js').WsClient;
+
+    fetchHistoryMock.mockImplementation(async (
+      _sid: string,
+      _sess: string,
+      options: { afterTs?: number; beforeTs?: number },
+    ) => {
+      const before = options.beforeTs ?? Number.POSITIVE_INFINITY;
+      const rows = options.afterTs === undefined
+        ? fullHistory.filter((ev) => ev.ts < before)
+        : fullHistory.filter((ev) => ev.ts > options.afterTs! && ev.ts < before);
+      return { events: rows, hasMore: false };
+    });
+
+    const pDelivA = makeDeliverable('p_del_A', 'Pack A', 1_200, serverId, sPage);
+    const pDelivB = makeDeliverable('p_del_B', 'Pack B', 2_200, serverId, sPage);
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [pDelivA, pDelivB],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 2, pinned: 0, currentSession: 2 },
+    });
+
+    let tl: ReturnType<typeof useTimeline> | null = null;
+    function PageHarness() {
+      tl = useTimeline(sPage, fakeWs, serverId, { isActiveSession: false });
+      return h(ChatView, {
+        events: tl.events,
+        loading: tl.loading,
+        visible: true,
+        sessionId: sPage,
+        serverId,
+        workdir: '/project',
+        hasOlderHistory: tl.hasOlderHistory,
+        onLoadMessageContext: tl.loadMessageContext,
+        loadedTimelineRanges: tl.loadedTimelineRanges,
+        messagePinsEnabled: true,
+      });
+    }
+
+    const v = render(h(PageHarness, {}));
+    // 1. Start loadOlderEvents BEFORE clicking A (matches exact interleaved order).
+    tl!.loadOlderEvents();
+    expect(capturedBeforeTs).toBe(20_000);
+
+    // 2. Click A@1200 -> merges disjoint [1000, 1500] while page request is still in-flight.
+    fireEvent.click(await v.findByTestId('deliverables-trigger'));
+    const cards = await v.findAllByTestId('deliverables-card');
+    const cardA = cards.find((c) => c.getAttribute('data-deliverable-id') === 'p_del_A')!;
+    fireEvent.click(Array.from(cardA.querySelectorAll('button')).find((b) => b.textContent?.includes('deliverables.jumpToSource'))!);
+    await waitFor(() => {
+      expect(v.container.querySelector('[data-event-id="p_fa"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+
+    // 3. Now deliver the ordinary backward PAGE closing the gap with hasMore: false.
+    const pageMsg = {
+      type: TIMELINE_MESSAGES.PAGE,
+      sessionName: sPage,
+      requestId: capturedReqId,
+      events: fullHistory.slice(0, 4),
+      hasMore: false,
+      epoch: 1,
+      seq: 1,
+    };
+    for (const fn of listeners) fn(pageMsg);
+
+    // p_fb MUST display p_del_B immediately WITHOUT clicking B!
+    await waitFor(() => {
+      const fb = v.container.querySelector('[data-event-id="p_fb"]');
+      expect(Array.from(fb?.querySelectorAll('[data-testid="deliverable-capsule"]') ?? []).map((el) => el.getAttribute('data-deliverable-id'))).toEqual(['p_del_B']);
+    }, { timeout: 2_000 });
+
+    // 4. Clicking B locates p_fb directly with zero extra HTTP context request.
+    const httpCallsBeforeB = fetchHistoryMock.mock.calls.length;
+    fireEvent.click(await v.findByTestId('deliverables-trigger'));
+    const cards2 = await v.findAllByTestId('deliverables-card');
+    const cardB = cards2.find((c) => c.getAttribute('data-deliverable-id') === 'p_del_B')!;
+    fireEvent.click(Array.from(cardB.querySelectorAll('button')).find((b) => b.textContent?.includes('deliverables.jumpToSource'))!);
+    await waitFor(() => {
+      expect(v.container.querySelector('[data-event-id="p_fb"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 2_000 });
+    expect(fetchHistoryMock.mock.calls.length).toBe(httpCallsBeforeB);
+
+    // 5. Subsequent unrelated context load must preserve the ordinary-page events (p_fb still present).
+    await tl!.loadMessageContext(null, 1_200);
+    expect(tl!.events.some((ev) => ev.eventId === 'p_fb')).toBe(true);
+    v.unmount();
+  });
+
+  it('merges partial hasMore:true older pages into the open tail and preserves ordinary-page rows across LRU fragment eviction', async () => {
+    const sPartial = 'deck_seq_page_partial_lru_brain';
+    const tailUser = makeEvent('pl_userRecent', 'user.message', 200_000, 'Recent ask', sPartial);
+    const tailReply = makeEvent('pl_recent', 'assistant.text', 200_100, 'Recent reply', sPartial);
+    const pageUserB = makeEvent('pl_userB', 'user.message', 100_000, 'Question B', sPartial);
+    const pageFb = makeEvent('pl_fb', 'assistant.text', 100_500, 'Answer B', sPartial);
+    ingestTimelineEventForCache(tailUser, serverId);
+    ingestTimelineEventForCache(tailReply, serverId);
+
+    const listeners = new Set<(msg: Record<string, unknown>) => void>();
+    let capturedReqId = '';
+    const fakeWs = {
+      connected: true,
+      serverId,
+      protocolVersion: 3,
+      supportsTimelineProtocolRevision: () => true,
+      subscribeTimeline: () => () => {},
+      onMessage: (fn: (msg: Record<string, unknown>) => void) => {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+      sendTimelinePageRequest: () => {
+        capturedReqId = 'req_older_partial_1';
+        return capturedReqId;
+      },
+      sendTimelineHistoryRequest: () => null,
+      sendTimelineReplayRequest: () => null,
+      getExplicitAccountUserId: () => undefined,
+    } as unknown as import('../src/ws-client.js').WsClient;
+
+    // Disjoint pools for fragment 0..16 in [1000..17500], completely disjoint from pageUserB/pageFb@100000.
+    const pool = Array.from({ length: 17 }, (_, i) => {
+      const base = (i + 1) * 1_000;
+      return {
+        start: base,
+        end: base + 500,
+        events: [
+          makeEvent(`pl_u_${i}`, 'user.message', base, `Ask ${i}`, sPartial),
+          makeEvent(`pl_f_${i}`, 'assistant.text', base + 500, `Reply ${i}`, sPartial),
+        ],
+      };
+    });
+    fetchHistoryMock.mockImplementation(async (
+      _sid: string,
+      _sess: string,
+      options: { afterTs?: number; beforeTs?: number },
+    ) => {
+      const targetTs = options.afterTs !== undefined ? options.afterTs + 1 : (options.beforeTs ?? 0) - 1;
+      const owner = pool.find((f) => targetTs >= f.start && targetTs <= f.end);
+      const source = owner ? owner.events : [];
+      const before = options.beforeTs ?? Number.POSITIVE_INFINITY;
+      const rows = options.afterTs === undefined
+        ? source.filter((ev) => ev.ts < before)
+        : source.filter((ev) => ev.ts > options.afterTs! && ev.ts < before);
+      return { events: rows, hasMore: false };
+    });
+
+    const delivB = makeDeliverable('pl_del_B', 'Pack B', 100_200, serverId, sPartial);
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [delivB],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+
+    let tl: ReturnType<typeof useTimeline> | null = null;
+    function PartialHarness() {
+      tl = useTimeline(sPartial, fakeWs, serverId, { isActiveSession: false });
+      return h(ChatView, {
+        events: tl.events,
+        loading: tl.loading,
+        visible: true,
+        sessionId: sPartial,
+        serverId,
+        workdir: '/project',
+        hasOlderHistory: tl.hasOlderHistory,
+        onLoadMessageContext: tl.loadMessageContext,
+        loadedTimelineRanges: tl.loadedTimelineRanges,
+        messagePinsEnabled: true,
+      });
+    }
+
+    const v = render(h(PartialHarness, {}));
+    // 1. Start loadOlderEvents before fragment 0 creates loadedRangesByCacheKey.
+    tl!.loadOlderEvents();
+    expect(capturedReqId).toBe('req_older_partial_1');
+
+    // 2. Load fragment 0 ([1000, 1500]) while the older page request is in-flight.
+    await tl!.loadMessageContext(null, 1_200);
+    expect(tl!.loadedTimelineRanges?.some((r) => r.startTs === 1_000 && r.endTs === 1_500)).toBe(true);
+
+    // 3. Deliver partial older page (hasMore: true) covering [100000, 200000).
+    for (const fn of listeners) {
+      fn({
+        type: TIMELINE_MESSAGES.PAGE,
+        sessionName: sPartial,
+        requestId: capturedReqId,
+        events: [pageUserB, pageFb],
+        hasMore: true,
+        epoch: 1,
+        seq: 1,
+      });
+    }
+    await waitFor(() => {
+      const fb = v.container.querySelector('[data-event-id="pl_fb"]');
+      expect(Array.from(fb?.querySelectorAll('[data-testid="deliverable-capsule"]') ?? []).map((el) => el.getAttribute('data-deliverable-id'))).toEqual(['pl_del_B']);
+    }, { timeout: 2_000 });
+    expect(tl!.loadedTimelineRanges?.some((r) => r.startTs === 100_000 && r.endTs === Number.POSITIVE_INFINITY)).toBe(true);
+
+    // 4. Load 16 more disjoint fragments (total 17) to force LRU eviction of fragment 0.
+    for (let i = 1; i < 17; i += 1) {
+      await tl!.loadMessageContext(null, (i + 1) * 1_000 + 200);
+    }
+    expect(tl!.events.some((ev) => ev.eventId === 'pl_f_0')).toBe(false);
+    expect(tl!.events.some((ev) => ev.eventId === 'pl_fb')).toBe(true);
+    expect(tl!.loadedTimelineRanges?.some((r) => r.startTs === 100_000 && r.endTs === Number.POSITIVE_INFINITY)).toBe(true);
+    v.unmount();
   });
 });

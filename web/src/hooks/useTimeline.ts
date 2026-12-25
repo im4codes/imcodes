@@ -51,6 +51,25 @@ function extendLoadedRangesForIngestedEvent(cacheKey: string, eventTs: number): 
     }),
   );
 }
+
+/**
+ * Extend tracked contiguous ranges when a real backward history page commits.
+ * Never widens across an unreturned gap or a failed/deferred/canceled page.
+ */
+function recordLoadedContiguousRange(
+  cacheKey: string,
+  range: LoadedTimelineRange,
+  exhaustedOlder: boolean,
+): void {
+  const existing = loadedRangesByCacheKey.get(cacheKey);
+  if (!existing || existing.length === 0) return;
+  const next = mergeLoadedTimelineRanges(existing, range);
+  if (exhaustedOlder && next.length === 1 && next[0]!.endTs === Number.POSITIVE_INFINITY) {
+    loadedRangesByCacheKey.delete(cacheKey);
+    return;
+  }
+  loadedRangesByCacheKey.set(cacheKey, next);
+}
 import {
   clearIncognitoTimelineRegistry,
   isIncognitoTimelineSession,
@@ -3970,6 +3989,7 @@ export function useTimeline(
   const replayRequestIdRef = useRef<string | null>(null);
   const historyRequestIdRef = useRef<string | null>(null);
   const olderRequestIdRef = useRef<string | null>(null);
+  const olderRequestCursorTsRef = useRef<number | null>(null);
   const olderCursorRef = useRef<TimelineCursor | null>(null);
   // Tracks the last newer cursor put on the wire.  A filtered summary page
   // can contain no events while still reporting hasMore; repeating its cursor
@@ -5674,6 +5694,7 @@ export function useTimeline(
   const resetOlderState = useCallback(() => {
     loadingOlderRef.current = false;
     olderRequestIdRef.current = null;
+    olderRequestCursorTsRef.current = null;
     if (olderTimeoutRef.current) { clearTimeout(olderTimeoutRef.current); olderTimeoutRef.current = null; }
     setLoadingOlder(false);
   }, []);
@@ -5715,6 +5736,9 @@ export function useTimeline(
     const reqId = ws.sendTimelinePageRequest(sessionId, cursor, MAX_MEMORY_EVENTS);
     if (reqId) clearCompactedOlderRequestStale(cacheKeyRef.current, reqId);
     olderRequestIdRef.current = reqId;
+    olderRequestCursorTsRef.current = typeof cursor.beforeTs === 'number' && Number.isFinite(cursor.beforeTs)
+      ? cursor.beforeTs
+      : null;
     // Timeout: if response never arrives (packet loss, disconnect), reset after 10s
     if (olderTimeoutRef.current) clearTimeout(olderTimeoutRef.current);
     olderTimeoutRef.current = setTimeout(resetOlderState, 10_000);
@@ -6286,6 +6310,7 @@ export function useTimeline(
             accessSeq: nextLoadedRangeAccessSeq++,
           };
           const existingRanges = loadedRangesByCacheKey.get(activeKey);
+          const priorFinite = (existingRanges ?? []).filter((r) => r.endTs !== Number.POSITIVE_INFINITY);
           let nextRanges: LoadedTimelineRange[];
           if (existingRanges && existingRanges.length > 0) {
             nextRanges = mergeLoadedTimelineRanges(existingRanges, contextRange);
@@ -6296,9 +6321,16 @@ export function useTimeline(
               : [contextRange];
           }
           contextIsDisjoint = nextRanges.some((r) => r.endTs !== Number.POSITIVE_INFINITY);
-          // Prune events that belonged only to evicted finite fragments so memory matches ranges.
-          const syncedEvents = contextIsDisjoint
-            ? merged.filter((ev) => nextRanges.some((r) => ev.ts >= r.startTs && ev.ts <= r.endTs))
+          // Prune ONLY events belonging exclusively to finite fragments actually evicted
+          // by LRU; never drop ordinary history-page rows that were loaded outside a fragment.
+          const evictedRanges = priorFinite.filter(
+            (old) => !nextRanges.some((nr) => nr.startTs <= old.startTs && nr.endTs >= old.endTs),
+          );
+          const syncedEvents = evictedRanges.length > 0
+            ? merged.filter((ev) => {
+              if (nextRanges.some((r) => ev.ts >= r.startTs && ev.ts <= r.endTs)) return true;
+              return !evictedRanges.some((r) => ev.ts >= r.startTs && ev.ts <= r.endTs);
+            })
             : merged;
           const surviving = nextRanges.filter((r) => (
             r.endTs === Number.POSITIVE_INFINITY
@@ -8175,13 +8207,38 @@ export function useTimeline(
 
         // Handle backward pagination response
         if (msg.requestId && msg.requestId === olderRequestIdRef.current) {
+          const responseCacheKey = cacheKeyRef.current;
+          const requestCursorTs = olderRequestCursorTsRef.current;
+          const responseHasMore = msg.hasMore;
           updateHistoryStep('older', 'done', 'older');
           resetOlderState();
           recordTimelineResponse(msg, 'older');
           const olderCursor = getOlderTimelineCursor(msg);
           if (hasStructuredOlderPage(msg) && olderCursor) olderCursorRef.current = olderCursor;
           if (acceptedEvents.length > 0) {
-            mergeHistoryEventsYielding(acceptedEvents, getMaxHistoryEvents());
+            const markOlderRangeComplete = !shouldPreserveOlderAvailability && responseCacheKey
+              ? () => {
+                if (cacheKeyRef.current !== responseCacheKey) return;
+                let minTs = Number.POSITIVE_INFINITY;
+                let maxTs = Number.NEGATIVE_INFINITY;
+                for (const ev of acceptedEvents) {
+                  if (typeof ev.ts === 'number' && Number.isFinite(ev.ts)) {
+                    if (ev.ts < minTs) minTs = ev.ts;
+                    if (ev.ts > maxTs) maxTs = ev.ts;
+                  }
+                }
+                if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) return;
+                const exhaustedOlder = responseHasMore === false;
+                const startTs = exhaustedOlder ? 0 : minTs;
+                const endTs = requestCursorTs !== null && requestCursorTs >= maxTs ? requestCursorTs : maxTs;
+                recordLoadedContiguousRange(responseCacheKey, { startTs, endTs }, exhaustedOlder);
+              }
+              : undefined;
+            mergeHistoryEventsYielding(
+              acceptedEvents,
+              getMaxHistoryEvents(),
+              markOlderRangeComplete ? { onComplete: markOlderRangeComplete } : undefined,
+            );
           }
           if (shouldPreserveOlderAvailability) {
             return;
