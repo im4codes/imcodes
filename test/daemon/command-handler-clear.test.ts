@@ -1203,7 +1203,12 @@ describe('process session /clear handling', () => {
     expect(relaunchSessionWithSettingsMock).toHaveBeenLastCalledWith(
       rec,
       { fresh: true, handoff: true },
-      { cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG },
+      expect.objectContaining({
+        cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+        preserveTransportQueue: true,
+        preserveLiveQueueAtTeardown: true,
+        preserveQueueTracker: expect.any(Object),
+      }),
     );
     expect(emitMock).toHaveBeenCalledWith(
       rec.name,
@@ -1343,7 +1348,12 @@ describe('process session /clear handling', () => {
     expect(relaunchSessionWithSettingsMock).toHaveBeenLastCalledWith(
       rec,
       { fresh: true, handoff: true },
-      { preserveTransportQueue: true, cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG },
+      expect.objectContaining({
+        preserveTransportQueue: true,
+        preserveLiveQueueAtTeardown: true,
+        preserveQueueTracker: expect.any(Object),
+        cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      }),
     );
     expect(capturedResendOrder.map((e) => e.clientMessageId)).toEqual(['resend-0', 'steer-1', 'queued-2']);
     expect(capturedResendOrder.some((e) => e.clientMessageId === 'active-stall-0')).toBe(false);
@@ -1411,5 +1421,172 @@ describe('process session /clear handling', () => {
     expect(idleNewRuntime.send).not.toHaveBeenCalled();
     expect(emitMock).toHaveBeenCalledWith(rec.name, 'session.state', { state: 'idle' }, expect.objectContaining({ source: 'daemon' }));
     clearResend(rec.name);
+  });
+
+  it('watchdog handoff handles late messages arriving during pack build or drained during launch, rejects incomplete preservation before teardown, and reports structured outcomes on stop/reject/failure', async () => {
+    resetTransportQueueStoreForTests();
+    const rec = {
+      name: 'deck_proj_agy_watchdog_late',
+      projectName: 'proj',
+      role: 'brain',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport' as const,
+      state: 'running' as const,
+      projectDir: '/proj',
+      sessionInstanceId: 'inst-wd-late-1',
+      runtimeEpoch: 'epoch-wd-late-1',
+    };
+    const emptyOldRuntime = {
+      sending: true,
+      pendingCount: 0,
+      recipientIdentity: { sessionInstanceId: rec.sessionInstanceId, runtimeEpoch: rec.runtimeEpoch },
+      activeDispatchEntriesForResend: [],
+      pendingEntriesForResend: [],
+      requeueUnacknowledgedActiveAppendsFront: vi.fn(() => []),
+      getStatus: vi.fn(() => 'streaming'),
+      getDiagnosticSnapshot: vi.fn(() => ({
+        sending: true,
+        activeDispatchCount: 1,
+        blockingWorkCount: 0,
+        status: 'streaming',
+      })),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+    const lateActiveNewRuntime = {
+      sending: false,
+      pendingCount: 0,
+      getStatus: vi.fn(() => 'idle'),
+      getDiagnosticSnapshot: vi.fn(() => ({
+        sending: false,
+        activeDispatchCount: 0,
+        blockingWorkCount: 0,
+        status: 'idle',
+      })),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+
+    // 1) Initial snapshot EMPTY; late message arrives while awaiting pack build -> NO duplicate continue!
+    getSessionMock.mockReturnValue(rec);
+    getTransportRuntimeMock.mockReturnValue(emptyOldRuntime);
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getTransportRuntimeMock.mockReturnValue(lateActiveNewRuntime);
+    });
+    waitForPendingHandoffBuildMock.mockImplementationOnce(async () => {
+      lateActiveNewRuntime.sending = true;
+      return { tracked: true, pack: { summary: 'ctx' } };
+    });
+    const outcomes1: unknown[] = [];
+    await handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      onOutcome: (o) => outcomes1.push(o),
+    });
+    expect(outcomes1).toEqual([{ status: 'completed' }]);
+    expect(lateActiveNewRuntime.send).not.toHaveBeenCalled();
+
+    // 2) Initial snapshot EMPTY; late message drained during launch (tracker.drainedCount = 1) even though new runtime is now idle -> NO duplicate continue!
+    lateActiveNewRuntime.sending = false;
+    lateActiveNewRuntime.send.mockClear();
+    getTransportRuntimeMock.mockReturnValue(emptyOldRuntime);
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async (_r: any, _ov: any, opts: any) => {
+      if (opts?.preserveQueueTracker) opts.preserveQueueTracker.drainedCount = 1;
+      getTransportRuntimeMock.mockReturnValue(lateActiveNewRuntime);
+    });
+    const outcomes2: unknown[] = [];
+    await handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      onOutcome: (o) => outcomes2.push(o),
+    });
+    expect(outcomes2).toEqual([{ status: 'completed' }]);
+    expect(lateActiveNewRuntime.send).not.toHaveBeenCalled();
+
+    // 3) Pre-check rejectedCount > 0 (idempotency conflict) -> aborts BEFORE relaunch with failed_pre_teardown.
+    clearResend(rec.name);
+    enqueueResend(rec.name, {
+      recipient: { sessionInstanceId: rec.sessionInstanceId, runtimeEpoch: rec.runtimeEpoch },
+      text: 'existing different payload',
+      commandId: 'conflict-1',
+      clientMessageId: 'conflict-1',
+      queuedAt: Date.now(),
+    });
+    const conflictOldRuntime = {
+      ...emptyOldRuntime,
+      pendingCount: 1,
+      pendingEntriesForResend: [{
+        text: 'conflicting new payload',
+        clientMessageId: 'conflict-1',
+        targetMachineNodeId: '1234567890',
+      }],
+    };
+    relaunchSessionWithSettingsMock.mockClear();
+    getTransportRuntimeMock.mockReturnValue(conflictOldRuntime);
+    const outcomes3: unknown[] = [];
+    await handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      onOutcome: (o) => outcomes3.push(o),
+    });
+    expect(relaunchSessionWithSettingsMock).not.toHaveBeenCalled();
+    expect(outcomes3).toEqual([expect.objectContaining({ status: 'failed_pre_teardown' })]);
+    clearResend(rec.name);
+
+    // 4) Relaunch rejects after /stop -> reports aborted (never failed_pre_teardown/failed_post_teardown!).
+    let rejectStopped!: (err: Error) => void;
+    relaunchSessionWithSettingsMock.mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => { rejectStopped = reject; }),
+    );
+    getTransportRuntimeMock.mockReturnValue(emptyOldRuntime);
+    const outcomes4: unknown[] = [];
+    const stopRejectPromise = handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      onOutcome: (o) => outcomes4.push(o),
+    });
+    await flushAsync();
+    stopSessionNow(rec.name);
+    rejectStopped(new Error('launch cancelled by stop'));
+    await stopRejectPromise;
+    expect(outcomes4).toEqual([{ status: 'aborted' }]);
+
+    // 5) Relaunch rejects after tornDown = true -> reports failed_post_teardown.
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async (_r: any, _ov: any, opts: any) => {
+      if (opts?.preserveQueueTracker) opts.preserveQueueTracker.tornDown = true;
+      throw new Error('provider init failed');
+    });
+    getSessionMock.mockReturnValue(rec);
+    getTransportRuntimeMock.mockReturnValue(emptyOldRuntime);
+    const outcomes5: unknown[] = [];
+    await handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      onOutcome: (o) => outcomes5.push(o),
+    });
+    expect(outcomes5).toEqual([expect.objectContaining({ status: 'failed_post_teardown' })]);
+
+    // 6) New runtime.send throws -> reports continuation_failed (never completed!).
+    const throwingNewRuntime = {
+      ...lateActiveNewRuntime,
+      send: vi.fn(() => { throw new Error('send boom'); }),
+    };
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getTransportRuntimeMock.mockReturnValue(throwingNewRuntime);
+    });
+    getTransportRuntimeMock.mockReturnValue(emptyOldRuntime);
+    const outcomes6: unknown[] = [];
+    await handoffSessionConversation(rec as any, serverLink as any, undefined, {
+      forceAutoContinue: true,
+      preservePendingMessages: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+      onOutcome: (o) => outcomes6.push(o),
+    });
+    expect(outcomes6).toEqual([expect.objectContaining({ status: 'continuation_failed' })]);
   });
 });

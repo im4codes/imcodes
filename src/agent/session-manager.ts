@@ -1616,6 +1616,14 @@ export interface LaunchOpts extends SessionIncognitoConfig {
   preparedProcessLaunch?: PreparedProcessPresetLaunch;
   /** Internal: preflight-validated Codex SDK preset snapshot resolved before teardown and reused on launch. */
   preparedCodexPresetLaunch?: PreparedCodexPresetLaunch;
+  /** Internal: tracks queue preservation and drain counts across a watchdog handoff relaunch. */
+  preserveQueueTracker?: HandoffQueueTracker;
+}
+
+export interface HandoffQueueTracker {
+  capturedCount: number;
+  drainedCount: number;
+  tornDown: boolean;
 }
 
 export class RestartBeforeStartTimeoutError extends Error {
@@ -1795,7 +1803,12 @@ const cancelledTransportStarts = new WeakSet<Promise<void>>();
 
 export async function stopTransportRuntimeSession(
   sessionName: string,
-  options: { preserveTransportQueue?: boolean; cancelOrigin?: ProviderCancelOrigin } = {},
+  options: {
+    preserveTransportQueue?: boolean;
+    cancelOrigin?: ProviderCancelOrigin;
+    preserveLiveQueueAtTeardown?: boolean;
+    preserveQueueTracker?: HandoffQueueTracker;
+  } = {},
 ): Promise<void> {
   // Stop must also fence a launch/restore whose provider id has not bound yet.
   for (const pending of [transportLaunchInFlight.get(sessionName), transportSessionRestoreInFlight.get(sessionName)]) {
@@ -1806,7 +1819,12 @@ export async function stopTransportRuntimeSession(
 
 async function detachTransportRuntimeSession(
   sessionName: string,
-  options: { preserveTransportQueue?: boolean; cancelOrigin?: ProviderCancelOrigin } = {},
+  options: {
+    preserveTransportQueue?: boolean;
+    cancelOrigin?: ProviderCancelOrigin;
+    preserveLiveQueueAtTeardown?: boolean;
+    preserveQueueTracker?: HandoffQueueTracker;
+  } = {},
 ): Promise<void> {
   clearTransportResendAuthorityRetry(sessionName);
   notifySessionTeardown(sessionName);
@@ -1815,12 +1833,46 @@ async function detachTransportRuntimeSession(
   const providerSid = transportRuntime.providerSessionId;
   transportRuntimes.delete(sessionName);
   if (providerSid) unregisterProviderRoute(providerSid);
-  await transportRuntime.kill(options);
+  let preserveTransportQueue = options.preserveTransportQueue === true;
+  if (options.preserveLiveQueueAtTeardown) {
+    // Seal and transfer any unacknowledged appends or late-arriving pending messages
+    // synchronously after removing the runtime from `transportRuntimes` (zero await gap).
+    const replayed = transportRuntime.requeueUnacknowledgedActiveAppendsFront?.() ?? [];
+    const preservation = preserveTransportRuntimeQueuesToResend(sessionName, transportRuntime, {
+      includeActive: false,
+      extraEntries: replayed,
+      preserveExistingOnFull: true,
+    });
+    if (preservation.rejectedCount > 0 || preservation.evictedCount > 0) {
+      transportRuntimes.set(sessionName, transportRuntime);
+      if (providerSid) registerProviderRoute(providerSid, sessionName);
+      throw new Error(
+        `Queue preservation incomplete for ${sessionName} (rejected=${preservation.rejectedCount}, evicted=${preservation.evictedCount})`,
+      );
+    }
+    if (options.preserveQueueTracker) {
+      options.preserveQueueTracker.capturedCount += preservation.preservedCount;
+    }
+    preserveTransportQueue = true;
+  }
+  if (options.preserveQueueTracker) {
+    options.preserveQueueTracker.tornDown = true;
+  }
+  const killOptions = {
+    ...(preserveTransportQueue ? { preserveTransportQueue: true } : {}),
+    ...(options.cancelOrigin ? { cancelOrigin: options.cancelOrigin } : {}),
+  };
+  await transportRuntime.kill(killOptions);
 }
 
 async function teardownSessionRuntime(
   record: SessionRecord,
-  options?: { preserveTransportQueue?: boolean; cancelOrigin?: ProviderCancelOrigin },
+  options?: {
+    preserveTransportQueue?: boolean;
+    cancelOrigin?: ProviderCancelOrigin;
+    preserveLiveQueueAtTeardown?: boolean;
+    preserveQueueTracker?: HandoffQueueTracker;
+  },
 ): Promise<void> {
   stopStructuredWatchers(record.name);
   unregisterSessionCodexProxyRoute(record.name, {
@@ -1829,14 +1881,19 @@ async function teardownSessionRuntime(
   });
   const transportRuntime = transportRuntimes.get(record.name);
   if (transportRuntime) {
-    const stopOptions = options?.preserveTransportQueue || options?.cancelOrigin
+    const stopOptions = options?.preserveTransportQueue || options?.cancelOrigin || options?.preserveLiveQueueAtTeardown || options?.preserveQueueTracker
       ? {
           ...(options.preserveTransportQueue ? { preserveTransportQueue: true } : {}),
           ...(options.cancelOrigin ? { cancelOrigin: options.cancelOrigin } : {}),
+          ...(options.preserveLiveQueueAtTeardown ? { preserveLiveQueueAtTeardown: true } : {}),
+          ...(options.preserveQueueTracker ? { preserveQueueTracker: options.preserveQueueTracker } : {}),
         }
       : undefined;
-    await stopTransportRuntimeSession(record.name, stopOptions).catch(() => {});
+    await stopTransportRuntimeSession(record.name, stopOptions);
     return;
+  }
+  if (options?.preserveQueueTracker) {
+    options.preserveQueueTracker.tornDown = true;
   }
   if (rustPtyHost.hasSession(record.name)) {
     await rustPtyHost.closeSession(record.name, 'teardown').catch(() => {});
@@ -1973,6 +2030,8 @@ export async function relaunchSessionWithSettings(
     beforeLaunchCommit?: () => boolean;
     preserveTransportQueue?: boolean;
     cancelOrigin?: ProviderCancelOrigin;
+    preserveLiveQueueAtTeardown?: boolean;
+    preserveQueueTracker?: HandoffQueueTracker;
   },
 ): Promise<void> {
   assertBeforeRestartDeadline(options?.deadlineAt);
@@ -2118,6 +2177,8 @@ export async function relaunchSessionWithSettings(
   await teardownSessionRuntime(record, {
     preserveTransportQueue: options?.preserveTransportQueue,
     cancelOrigin: options?.cancelOrigin,
+    preserveLiveQueueAtTeardown: options?.preserveLiveQueueAtTeardown,
+    preserveQueueTracker: options?.preserveQueueTracker,
   });
   assertSessionOwnership();
 
@@ -2206,6 +2267,7 @@ export async function relaunchSessionWithSettings(
       handoffLaunchGeneration: launchGeneration,
       ...(options?.preserveRestoreBackoffOnFailure ? { preserveRestoreBackoffOnFailure: true } : {}),
       ...(options?.beforeLaunchCommit ? { beforeLaunchCommit: options.beforeLaunchCommit } : {}),
+      ...(options?.preserveQueueTracker ? { preserveQueueTracker: options.preserveQueueTracker } : {}),
       ...(handoffPromise ? {
         preparePendingHandoff: (rt: TransportSessionRuntime) => {
           preparedTransportRuntime = rt;
@@ -2711,15 +2773,15 @@ async function drainTransportResendQueueIntoRuntime(
   runtime: TransportSessionRuntime,
   sessionName: string,
   context: 'reconnect' | 'launch' | 'provider-ready' | 'explicit-dispatch' | 'authority-retry',
-): Promise<void> {
+): Promise<number> {
   const pendingCount = getResendCount(sessionName);
   if (pendingCount === 0) {
     clearTransportResendAuthorityRetry(sessionName);
-    return;
+    return 0;
   }
   logger.info({ session: sessionName, pendingCount, context }, 'Draining transport resend queue');
   try {
-    await drainResend(
+    const dispatched = await drainResend(
       sessionName,
       async (entry, ownership) => {
         const admission = resolveTransportQueueEntryAdmission(sessionName, entry);
@@ -2839,9 +2901,11 @@ async function drainTransportResendQueueIntoRuntime(
     } else {
       clearTransportResendAuthorityRetry(sessionName);
     }
+    return dispatched;
   } catch (err) {
     logger.warn({ err, session: sessionName, context }, 'transport resend drain failed');
     if (getResendCount(sessionName) > 0) scheduleTransportResendAuthorityRetry(runtime, sessionName);
+    return 0;
   }
 }
 
@@ -2855,6 +2919,7 @@ async function recoverPersistedTransportQueue(
   runtime: TransportSessionRuntime,
   sessionName: string,
   context: 'reconnect' | 'launch',
+  preserveQueueTracker?: HandoffQueueTracker,
 ): Promise<number> {
   const recipient = runtime.recipientIdentity;
   const hadLegacyRows = getTransportQueueStore().hasLegacyRecipientRows(sessionName);
@@ -2870,7 +2935,10 @@ async function recoverPersistedTransportQueue(
   // messages; leave it quarantined until its lease expires, when the durable
   // queue can retry it under the same clientMessageId.
   getTransportQueueStore().restoreExpiredHandoffs(sessionName, Date.now());
-  await drainTransportResendQueueIntoRuntime(runtime, sessionName, context);
+  const dispatched = await drainTransportResendQueueIntoRuntime(runtime, sessionName, context);
+  if (preserveQueueTracker && dispatched > 0) {
+    preserveQueueTracker.drainedCount += dispatched;
+  }
   // Launch historically relies on the resend holder and may contain queue rows
   // whose ids are not represented identically in older resend records. Reading
   // all already-owned rows again would duplicate them. Only the newly-adopted
@@ -2882,8 +2950,11 @@ async function recoverPersistedTransportQueue(
   if (recoveredPending > 0) {
     logger.info({ session: sessionName, recovered: recoveredPending, context }, 'Rehydrated queued transport messages from SQLite');
     runtime.drainPendingIfIdle(`sqlite-${context}-rehydrate`);
+    if (preserveQueueTracker) {
+      preserveQueueTracker.drainedCount += recoveredPending;
+    }
   }
-  return recoveredPending;
+  return dispatched + recoveredPending;
 }
 
 /** Drain control traffic that was deliberately persisted before delivery. */
@@ -6205,7 +6276,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   // The old runtime has been killed and cannot complete any lease it left.
   // Reclaim those old-generation handoffs before this runtime creates new ones;
   // the durable attempt counter bounds repeated relaunch recovery.
-  await recoverPersistedTransportQueue(runtime, name, 'launch');
+  await recoverPersistedTransportQueue(runtime, name, 'launch', opts.preserveQueueTracker);
 }
 
 interface TransportRecoveryEntry {

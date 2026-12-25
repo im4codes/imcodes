@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { PendingTransportMessage, TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
-import { clearAllResend, enqueueResend, getResendEntries } from '../../src/daemon/transport-resend-queue.js';
+import { clearAllResend, drainResend, enqueueDurableResend, enqueueResend, getResendEntries, MAX_RESEND_ENTRIES } from '../../src/daemon/transport-resend-queue.js';
 import { preserveTransportRuntimeQueuesToResend } from '../../src/daemon/transport-resend-preservation.js';
 import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';
+import { deliverTransportResendEntry } from '../../src/agent/transport-resend-delivery.js';
+import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import { PROVIDER_CANCEL_ORIGINS } from '../../src/agent/transport-provider.js';
 
 function runtimeSnapshot(
   activeDispatchEntries: PendingTransportMessage[],
@@ -338,5 +341,127 @@ describe('preserveTransportRuntimeQueuesToResend', () => {
         askAnswerCommandId: 'cmd-ask-attr-new',
       }),
     ]);
+  });
+
+  it('preserves targetMachineNodeId, attachments, and askQuestionAutoNudge from real SQLite enqueueDurableResend through runtime kill and single drain delivery', async () => {
+    const sessionName = 'deck_preserve_target_node_real';
+    const recipient = { sessionInstanceId: 'inst-target-1', runtimeEpoch: 'epoch-target-1' };
+    const attachment = { path: '/tmp/target.png', name: 'target.png', mimeType: 'image/png', size: 42 };
+    const store = getTransportQueueStore();
+    store.reset(sessionName, 'user_clear');
+
+    const enqueued = enqueueDurableResend(sessionName, {
+      recipient,
+      clientMessageId: 'msg-target-node-1',
+      commandId: 'msg-target-node-1',
+      text: 'run remote targeted command',
+      targetMachineNodeId: '1234567890',
+      attachments: [attachment],
+      askQuestionAutoNudge: true,
+      queuedAt: Date.now(),
+    });
+    expect(enqueued.accepted).toBe(true);
+
+    const provider = {
+      id: 'agy-sdk',
+      connectionMode: 'local-sdk' as const,
+      sessionOwnership: 'provider' as const,
+      capabilities: {
+        streaming: true,
+        toolCalling: true,
+        approval: false,
+        sessionRestore: true,
+        multiTurn: true,
+        attachments: true,
+      },
+      connect: async () => {},
+      disconnect: async () => {},
+      createSession: async () => 'sid-target-1',
+      endSession: async () => {},
+      cancel: async () => {},
+      send: async () => {},
+      onDelta: () => () => {},
+      onComplete: () => () => {},
+      onError: () => () => {},
+      onStatus: () => () => {},
+      onToolCall: () => () => {},
+    };
+    const oldRuntime = new TransportSessionRuntime(provider, sessionName, recipient);
+    await oldRuntime.initialize({
+      sessionKey: sessionName,
+      sessionInstanceId: recipient.sessionInstanceId,
+      runtimeEpoch: recipient.runtimeEpoch,
+    });
+    // Rehydrate durable row into oldRuntime's in-memory pending queue.
+    expect(oldRuntime.rehydratePendingFromStore('startup')).toBe(1);
+
+    const result = preserveTransportRuntimeQueuesToResend(sessionName, oldRuntime, {
+      includeActive: false,
+      preserveExistingOnFull: true,
+    });
+    expect(result).toMatchObject({
+      preservedCount: 1,
+      rejectedCount: 0,
+      evictedCount: 0,
+      afterCount: 1,
+    });
+
+    await oldRuntime.kill({
+      preserveTransportQueue: true,
+      cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+    });
+
+    // Durable row survives kill(preserveTransportQueue: true) and drains once with full metadata.
+    const deliveredCalls: Array<{ text: string; id: string; attachments: unknown; metadata: unknown }> = [];
+    const mockNewRuntime = {
+      appendExternalMessageToActiveTurn: async () => 'fallback' as const,
+      send: (text: string, id?: string, attachments?: unknown, _preamble?: string, metadata?: unknown) => {
+        deliveredCalls.push({ text, id: id ?? '', attachments, metadata });
+        return 'sent' as const;
+      },
+    };
+    const dispatched = await drainResend(
+      sessionName,
+      (entry, ownership) => deliverTransportResendEntry(mockNewRuntime, entry, ownership),
+      undefined,
+      undefined,
+      undefined,
+      recipient,
+    );
+    expect(dispatched).toBe(1);
+    expect(deliveredCalls).toHaveLength(1);
+    expect(deliveredCalls[0]).toMatchObject({
+      text: 'run remote targeted command',
+      id: 'msg-target-node-1',
+      attachments: [attachment],
+      metadata: expect.objectContaining({
+        targetMachineNodeId: '1234567890',
+        askQuestionAutoNudge: true,
+      }),
+    });
+  });
+
+  it('refuses overflow without evicting existing entries when preserveExistingOnFull is true', () => {
+    const sessionName = 'deck_preserve_full_guard';
+    const store = getTransportQueueStore();
+    store.reset(sessionName, 'user_clear');
+    for (let i = 0; i < MAX_RESEND_ENTRIES; i++) {
+      const res = enqueueResend(sessionName, {
+        text: `existing-${i}`,
+        commandId: `exist-${i}`,
+        clientMessageId: `exist-${i}`,
+        queuedAt: Date.now(),
+      });
+      expect(res.accepted).toBe(true);
+    }
+    const overflow = preserveTransportRuntimeQueuesToResend(
+      sessionName,
+      runtimeSnapshot([], [{ clientMessageId: 'overflow-1', text: 'new msg' }]),
+      { includeActive: false, preserveExistingOnFull: true },
+    );
+    expect(overflow.rejectedCount).toBe(1);
+    expect(overflow.evictedCount).toBe(0);
+    expect(getResendEntries(sessionName).map((e) => e.clientMessageId)).toContain('exist-0');
+    expect(getResendEntries(sessionName).map((e) => e.clientMessageId)).not.toContain('overflow-1');
   });
 });

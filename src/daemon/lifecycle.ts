@@ -37,7 +37,7 @@ import { repoCache, RepoCache } from '../repo/cache.js';
 import { ServerLink, setServerLinkDisconnectSecurityHandler, setServerLinkReconnectResyncHandler } from './server-link.js';
 import { DaemonRemoteDesktop } from './remote-desktop-daemon.js';
 import { closeDaemonRemoteDesktop, refreshDaemonRemoteDesktop, setDaemonRemoteDesktop } from './remote-desktop-registry.js';
-import { handleWebCommand, handoffSessionConversation, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions } from './command-handler.js';
+import { handleWebCommand, handoffSessionConversation, getSessionHandoffStopGeneration, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions, type WatchdogHandoffOutcome } from './command-handler.js';
 import { getActiveServerLink } from './active-server-link.js';
 import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
 import {
@@ -2804,9 +2804,62 @@ interface AgyWatchdogGenerationState {
   lastAttemptAt: number;
   completed: boolean;
 }
-const agyAutoContinuedActivityGenerations = new Map<string, AgyWatchdogGenerationState>();
+interface AgyPendingRecoveryState {
+  mode: 'relaunch' | 'continuation';
+  sessionInstanceId?: string;
+  createdAt?: number;
+  stopGeneration: number;
+  attempts: number;
+  lastAttemptAt: number;
+  minutes: number;
+}
+let agyAutoContinuedByRuntime = new WeakMap<object, Map<string, AgyWatchdogGenerationState>>();
+const agyPendingPostTeardownRecoveries = new Map<string, AgyPendingRecoveryState>();
 const agyWatchdogHandoffTimestamps = new Map<string, number[]>();
 const agyWatchdogInFlight = new Set<string>();
+
+function getAgyRuntimeGenerationMap(runtime: object): Map<string, AgyWatchdogGenerationState> {
+  let map = agyAutoContinuedByRuntime.get(runtime);
+  if (!map) {
+    map = new Map<string, AgyWatchdogGenerationState>();
+    agyAutoContinuedByRuntime.set(runtime, map);
+  }
+  return map;
+}
+
+function recordAgyGenerationAttempt(runtime: object, generationKey: string, state: AgyWatchdogGenerationState): void {
+  const map = getAgyRuntimeGenerationMap(runtime);
+  map.set(generationKey, state);
+  while (map.size > 512) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function isAgySessionOwnerAndStopCurrent(
+  sessionName: string,
+  captured: {
+    hasRecord: boolean;
+    sessionInstanceId?: string;
+    createdAt?: number;
+    stopGeneration: number;
+  },
+): boolean {
+  if (getSessionHandoffStopGeneration(sessionName) !== captured.stopGeneration) {
+    return false;
+  }
+  if (captured.hasRecord) {
+    const live = getSession(sessionName);
+    if (!live || live.state === 'stopped') return false;
+    if (captured.sessionInstanceId) {
+      if (live.sessionInstanceId !== captured.sessionInstanceId) return false;
+    } else if (live.sessionInstanceId || live.createdAt !== captured.createdAt) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function pruneAgyHandoffTimestamps(sessionName: string, nowMs: number): number[] {
   const cutoff = nowMs - AGY_STALE_HANDOFF_WINDOW_MS;
@@ -2847,18 +2900,10 @@ function recordAgyWatchdogHandoffAttempt(sessionName: string, nowMs: number): vo
 
 /** Test helper: reset in-memory AGY watchdog generation and handoff rate-limit state. */
 export function resetAgyWatchdogStateForTests(): void {
-  agyAutoContinuedActivityGenerations.clear();
+  agyAutoContinuedByRuntime = new WeakMap<object, Map<string, AgyWatchdogGenerationState>>();
+  agyPendingPostTeardownRecoveries.clear();
   agyWatchdogHandoffTimestamps.clear();
   agyWatchdogInFlight.clear();
-}
-
-function recordAgyGenerationAttempt(generationKey: string, state: AgyWatchdogGenerationState): void {
-  agyAutoContinuedActivityGenerations.set(generationKey, state);
-  while (agyAutoContinuedActivityGenerations.size > 512) {
-    const oldest = agyAutoContinuedActivityGenerations.keys().next().value;
-    if (oldest === undefined) break;
-    agyAutoContinuedActivityGenerations.delete(oldest);
-  }
 }
 
 function getAgyStaleActiveTurnAutoContinueAfterMs(): number {
@@ -3382,6 +3427,116 @@ export async function recoverAgyStalledSession(
   if (!isAgyTransportSession(s)) return false;
   if (agyWatchdogInFlight.has(s.name)) return false;
   const runtime = getTransportRuntime(s.name);
+
+  // Resume any pending post-teardown relaunch or failed continuation before checking
+  // stale-active-turn thresholds (covers `!runtime` and idle post-handoff states).
+  const pendingRecovery = agyPendingPostTeardownRecoveries.get(s.name);
+  if (pendingRecovery) {
+    const liveRecord = getSession(s.name);
+    const pendingOwnerValid = Boolean(
+      liveRecord
+      && !isIncognitoSession(liveRecord)
+      && isAgySessionOwnerAndStopCurrent(s.name, {
+        hasRecord: true,
+        sessionInstanceId: pendingRecovery.sessionInstanceId,
+        createdAt: pendingRecovery.createdAt,
+        stopGeneration: pendingRecovery.stopGeneration,
+      }),
+    );
+    if (!pendingOwnerValid) {
+      agyPendingPostTeardownRecoveries.delete(s.name);
+      return false;
+    }
+    if (pendingRecovery.mode === 'continuation' && runtime) {
+      const diag = typeof runtime.getDiagnosticSnapshot === 'function'
+        ? runtime.getDiagnosticSnapshot(nowMs, { sampleBackgroundProgress: false })
+        : undefined;
+      if (runtime.sending || (runtime.pendingCount ?? 0) > 0 || (diag && isTransportDiagnosticActive(diag))) {
+        agyPendingPostTeardownRecoveries.delete(s.name);
+        return false;
+      }
+    }
+    if (pendingRecovery.attempts >= AGY_STALE_MAX_RETRY_ATTEMPTS) return false;
+    if (nowMs - pendingRecovery.lastAttemptAt < AGY_STALE_RETRY_COOLDOWN_MS) return false;
+
+    agyWatchdogInFlight.add(s.name);
+    try {
+      pendingRecovery.attempts += 1;
+      pendingRecovery.lastAttemptAt = nowMs;
+      if (pendingRecovery.mode === 'continuation' && runtime) {
+        const commandId = `auto-agy-handoff-continue-retry:${nowMs}:${pendingRecovery.attempts}`;
+        const continueText = 'Continue the interrupted work.';
+        timelineEmitter.emit(
+          s.name,
+          'user.message',
+          {
+            text: continueText,
+            clientMessageId: commandId,
+            allowDuplicate: true,
+            [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
+          },
+          { source: 'daemon', confidence: 'high', eventId: `transport-user:${commandId}` },
+        );
+        try {
+          const sendResult = runtime.send(continueText, commandId, undefined, undefined, {
+            queuePlacement: 'front',
+            timelineCommitted: true,
+            messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+          });
+          if (sendResult === 'sent' || sendResult === 'queued') {
+            agyPendingPostTeardownRecoveries.delete(s.name);
+            return true;
+          }
+          logger.warn({ sessionName: s.name, sendResult, attempts: pendingRecovery.attempts }, 'agy watchdog pending continuation retry rejected');
+          return false;
+        } catch (err) {
+          logger.warn({ err, sessionName: s.name, attempts: pendingRecovery.attempts }, 'agy watchdog pending continuation retry threw');
+          return false;
+        }
+      }
+
+      if (pendingRecovery.mode === 'relaunch' && liveRecord && !runtime) {
+        let retryOutcome: WatchdogHandoffOutcome | undefined;
+        try {
+          await handoffSessionConversation(
+            liveRecord,
+            (getActiveServerLink() as ServerLink | null) ?? undefined,
+            undefined,
+            {
+              forceAutoContinue: true,
+              preservePendingMessages: true,
+              cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
+              noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED,
+              noticeParams: { minutes: pendingRecovery.minutes },
+              noticeFallbackText: `⚠️ Antigravity watchdog stopped a stalled turn after ${pendingRecovery.minutes} minute(s) without output, handed off to a fresh conversation, and resumed automatically.`,
+              onOutcome: (outcome) => { retryOutcome = outcome; },
+            },
+          );
+        } catch (err) {
+          logger.warn({ err, sessionName: s.name, attempts: pendingRecovery.attempts }, 'agy watchdog post-teardown relaunch retry threw');
+          return false;
+        }
+        const resolved = retryOutcome ?? { status: 'completed' as const };
+        if (resolved.status === 'completed') {
+          agyPendingPostTeardownRecoveries.delete(s.name);
+          return true;
+        }
+        if (resolved.status === 'aborted') {
+          agyPendingPostTeardownRecoveries.delete(s.name);
+          return false;
+        }
+        if (resolved.status === 'continuation_failed') {
+          pendingRecovery.mode = 'continuation';
+        }
+        return false;
+      }
+      agyPendingPostTeardownRecoveries.delete(s.name);
+      return false;
+    } finally {
+      agyWatchdogInFlight.delete(s.name);
+    }
+  }
+
   if (!runtime) return false;
   if (runtime.hasPendingAskQuestion?.()) return false;
   const diagnostic = runtime.getDiagnosticSnapshot(nowMs, { sampleBackgroundProgress: true });
@@ -3431,7 +3586,8 @@ export async function recoverAgyStalledSession(
 
   const generationKey = normalizeActivityGeneration(diagnostic.activityGeneration)
     ?? `${s.name}:unknown:${diagnostic.pendingVersion}`;
-  const existingAttempt = agyAutoContinuedActivityGenerations.get(generationKey);
+  const runtimeAttempts = getAgyRuntimeGenerationMap(runtime);
+  const existingAttempt = runtimeAttempts.get(generationKey);
   if (existingAttempt) {
     if (existingAttempt.completed) return false;
     if (existingAttempt.attempts >= AGY_STALE_MAX_RETRY_ATTEMPTS) return false;
@@ -3445,11 +3601,18 @@ export async function recoverAgyStalledSession(
       lastAttemptAt: nowMs,
       completed: false,
     };
-    recordAgyGenerationAttempt(generationKey, attemptState);
+    recordAgyGenerationAttempt(runtime, generationKey, attemptState);
 
     const effectiveWaitMs = appendTimedOut && backgroundSilenceMs === null ? unackedAgeMs : effectiveSilenceMs;
     const minutes = Math.max(1, Math.round(effectiveWaitMs / 60_000));
     const sessionRecord = getSession(s.name);
+    const capturedOwner = {
+      hasRecord: Boolean(sessionRecord),
+      sessionInstanceId: sessionRecord?.sessionInstanceId,
+      createdAt: sessionRecord?.createdAt,
+      stopGeneration: getSessionHandoffStopGeneration(s.name),
+    };
+    const isOwnerAndStopCurrent = () => isAgySessionOwnerAndStopCurrent(s.name, capturedOwner);
     const handoffEligibility: { allowed: true } | { allowed: false; reason: 'window_limit' | 'cooldown' | 'incognito' | 'missing_session' } = !sessionRecord
       ? { allowed: false, reason: 'missing_session' }
       : isIncognitoSession(sessionRecord)
@@ -3474,6 +3637,7 @@ export async function recoverAgyStalledSession(
         },
         'agy watchdog handing off stalled active turn to a fresh session with forced auto-continuation',
       );
+      let handoffOutcome: WatchdogHandoffOutcome | undefined;
       try {
         await handoffSessionConversation(
           sessionRecord,
@@ -3486,23 +3650,80 @@ export async function recoverAgyStalledSession(
             noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED,
             noticeParams: { minutes },
             noticeFallbackText: `⚠️ Antigravity watchdog stopped a stalled turn after ${minutes} minute(s) without output, handed off to a fresh conversation, and resumed automatically.`,
+            onOutcome: (outcome) => { handoffOutcome = outcome; },
           },
         );
+      } catch (err) {
+        if (!isOwnerAndStopCurrent()) {
+          agyPendingPostTeardownRecoveries.delete(s.name);
+          return false;
+        }
+        const postErrRuntime = getTransportRuntime(s.name);
+        handoffOutcome = !postErrRuntime
+          ? { status: 'failed_post_teardown', error: err }
+          : { status: 'failed_pre_teardown', error: err };
+        logger.warn(
+          { err, sessionName: s.name, generationKey, attempt: attemptState.attempts, postErrHasRuntime: Boolean(postErrRuntime) },
+          'agy watchdog handoff threw; evaluating safe recovery/fallback',
+        );
+      }
+
+      if (!isOwnerAndStopCurrent()) {
+        agyPendingPostTeardownRecoveries.delete(s.name);
+        return false;
+      }
+      const resolvedOutcome = handoffOutcome ?? { status: 'completed' as const };
+      if (resolvedOutcome.status === 'completed') {
+        agyPendingPostTeardownRecoveries.delete(s.name);
         attemptState.completed = true;
         return true;
-      } catch (err) {
+      }
+      if (resolvedOutcome.status === 'aborted') {
+        agyPendingPostTeardownRecoveries.delete(s.name);
+        return false;
+      }
+      if (resolvedOutcome.status === 'failed_post_teardown') {
+        agyPendingPostTeardownRecoveries.set(s.name, {
+          mode: 'relaunch',
+          sessionInstanceId: capturedOwner.sessionInstanceId,
+          createdAt: capturedOwner.createdAt,
+          stopGeneration: capturedOwner.stopGeneration,
+          attempts: 1,
+          lastAttemptAt: nowMs,
+          minutes,
+        });
         logger.warn(
-          { err, sessionName: s.name, generationKey, attempt: attemptState.attempts },
-          'agy watchdog handoff failed; falling back to cancel + continue recovery',
+          { sessionName: s.name, generationKey, err: resolvedOutcome.error },
+          'agy watchdog handoff failed after teardown; scheduled controlled relaunch retry',
         );
+        return false;
+      }
+      if (resolvedOutcome.status === 'continuation_failed') {
+        agyPendingPostTeardownRecoveries.set(s.name, {
+          mode: 'continuation',
+          sessionInstanceId: capturedOwner.sessionInstanceId,
+          createdAt: capturedOwner.createdAt,
+          stopGeneration: capturedOwner.stopGeneration,
+          attempts: 1,
+          lastAttemptAt: nowMs,
+          minutes,
+        });
+        logger.warn(
+          { sessionName: s.name, generationKey, err: resolvedOutcome.error },
+          'agy watchdog handoff relaunched but continuation failed; scheduled continuation retry',
+        );
+        return false;
       }
     }
 
+    if (!isOwnerAndStopCurrent()) {
+      return false;
+    }
     const fallbackRuntime = getTransportRuntime(s.name);
-    if (!fallbackRuntime) {
+    if (!fallbackRuntime || fallbackRuntime !== runtime) {
       logger.warn(
         { sessionName: s.name, generationKey, attempt: attemptState.attempts },
-        'agy watchdog fallback runtime unavailable after handoff failure; keeping generation eligible for retry',
+        'agy watchdog fallback skipped because original runtime is no longer current',
       );
       return false;
     }
@@ -3559,10 +3780,12 @@ export async function recoverAgyStalledSession(
 
     try {
       const hasPreservedPending = replayedEntries.length > 0
-        || (fallbackRuntime !== runtime && (fallbackRuntime.pendingCount ?? 0) > 0)
         || (fallbackRuntime.pendingCount ?? 0) > 0;
       if (replayedEntries.length > 0 || (handoffEligibility.allowed && hasPreservedPending)) {
         await fallbackRuntime.cancel({ origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
+        if (!isOwnerAndStopCurrent() || getTransportRuntime(s.name) !== runtime) {
+          return false;
+        }
         attemptState.completed = true;
         return true;
       }
@@ -3570,6 +3793,9 @@ export async function recoverAgyStalledSession(
       const hadActiveDispatch = diagnostic.activeDispatchCount > 0 || diagnostic.sending;
       if (!hadActiveDispatch) {
         await fallbackRuntime.cancel({ origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
+        if (!isOwnerAndStopCurrent() || getTransportRuntime(s.name) !== runtime) {
+          return false;
+        }
       }
 
       const commandId = `auto-agy-stale-continue:${generationKey}`;
@@ -3598,6 +3824,9 @@ export async function recoverAgyStalledSession(
       }
       if (sendResult === 'queued' && hadActiveDispatch) {
         await fallbackRuntime.cancel({ origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
+        if (!isOwnerAndStopCurrent() || getTransportRuntime(s.name) !== runtime) {
+          return false;
+        }
       }
       attemptState.completed = true;
       return true;
