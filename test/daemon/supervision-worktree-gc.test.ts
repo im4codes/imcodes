@@ -2011,10 +2011,58 @@ describe('bounded supervision worktree GC', () => {
     resetTaskPairCommitCacheForTests();
     expect(await listTaskPairCommitsNotInAnyBranch(wtSameFile, base)).toEqual([cPairOnly]);
 
-    // 12. Hitting --max-count limit (even when latest commit matches) MUST fail safe and retain
+    // 12. Hitting --max-count limit when the matching commit is the LATEST commit on dev MUST fail safe and retain
+    const truncRoot = await makeRoot('supervision-tier3-trunc-');
+    const truncRepo = join(truncRoot, 'repo');
+    await mkdir(truncRepo, { recursive: true });
+    const tgit = (args: string[], cwd = truncRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    tgit(['init', '-q', '-b', 'dev']);
+    tgit(['config', 'user.email', 'gc@example.test']);
+    tgit(['config', 'user.name', 'GC Test']);
+    const truncFile = 'trunc.txt';
+    await writeFile(join(truncRepo, truncFile), Array.from({ length: 20 }, (_, i) => `row ${i}`).join('\n') + '\n');
+    tgit(['add', truncFile]);
+    tgit(['commit', '-q', '-m', 'trunc seed']);
+    const tBase = tgit(['rev-parse', 'HEAD']);
+
+    const wtTrunc = join(truncRoot, 'wtTrunc');
+    tgit(['worktree', 'add', '--detach', '-q', wtTrunc, tBase]);
+    await writeFile(
+      join(wtTrunc, truncFile),
+      Array.from({ length: 20 }, (_, i) => (i === 10 ? 'row 10 pair' : `row ${i}`)).join('\n') + '\n',
+    );
+    tgit(['add', truncFile], wtTrunc);
+    tgit(['commit', '-q', '-m', 'trunc target edit'], wtTrunc);
+    const tTarget = tgit(['rev-parse', 'HEAD'], wtTrunc);
+
+    // Put an older commit below the matching commit so `dev ^tBase` has 2 commits and the MATCH is #1 (latest).
+    await writeFile(
+      join(truncRepo, truncFile),
+      Array.from({ length: 20 }, (_, i) => (i === 8 ? 'row 8 shifted' : i === 9 ? 'row 9 shifted' : `row ${i}`)).join('\n') + '\n',
+    );
+    tgit(['add', truncFile]);
+    tgit(['commit', '-q', '-m', 'trunc older context shift']);
+    await writeFile(
+      join(truncRepo, truncFile),
+      Array.from({ length: 20 }, (_, i) => {
+        if (i === 8) return 'row 8 shifted';
+        if (i === 9) return 'row 9 shifted';
+        if (i === 10) return 'row 10 pair';
+        return `row ${i}`;
+      }).join('\n') + '\n',
+    );
+    tgit(['add', truncFile]);
+    tgit(['commit', '-q', '-m', 'trunc target edit']);
+    expect(tgit(['cherry', 'dev', tTarget])).toMatch(/^\+\s+/u);
+
+    setTier3BranchScanLimitsForTests(undefined);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtTrunc, tBase)).toEqual([]);
+
+    // With maxCommits: 1, git --max-count=1 returns the matching latest commit itself; only the truncation guard retains tTarget.
     setTier3BranchScanLimitsForTests({ maxCommits: 1 });
     resetTaskPairCommitCacheForTests();
-    expect(await listTaskPairCommitsNotInAnyBranch(wt1, base)).toEqual([c1]);
+    expect(await listTaskPairCommitsNotInAnyBranch(wtTrunc, tBase)).toEqual([tTarget]);
     setTier3BranchScanLimitsForTests(undefined);
 
     // 13. Branch ref moving mid-scan MUST NOT splice coverage from two different tips
@@ -2039,15 +2087,29 @@ describe('bounded supervision worktree GC', () => {
     );
     sgit(['add', spliceFile], wtSplice);
     sgit(['commit', '-q', '-m', 'splice part one'], wtSplice);
+    const sPart1 = sgit(['rev-parse', 'HEAD'], wtSplice);
     await writeFile(join(wtSplice, 'second.txt'), 'second part\n');
     sgit(['add', 'second.txt'], wtSplice);
     sgit(['commit', '-q', '-m', 'splice part two'], wtSplice);
     const sPart2 = sgit(['rev-parse', 'HEAD'], wtSplice);
 
-    // `feature` gets shifted-context part one; `dev` gets only part two (exact patch-id).
+    // `dev` gets ONLY part two (exact patch-id). Verify `devOldTip` alone covers only part two -> [sPart1].
+    sgit(['cherry-pick', sPart2], spliceRepo);
+    const devOldTip = sgit(['rev-parse', 'HEAD'], spliceRepo);
+    sgit(['checkout', '-q', '--detach', devOldTip], spliceRepo);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtSplice, sBase)).toEqual([sPart1]);
+
+    // `feature` gets the context shift in a SEPARATE commit, then the real shifted-context `splice part one` (no -x).
     sgit(['branch', 'feature', sBase]);
     const wtFeat = join(spliceRoot, 'wtFeat');
     sgit(['worktree', 'add', '-q', wtFeat, 'feature']);
+    await writeFile(
+      join(wtFeat, spliceFile),
+      Array.from({ length: 20 }, (_, i) => (i === 8 ? 'row 8 shifted' : i === 9 ? 'row 9 shifted' : `row ${i}`)).join('\n') + '\n',
+    );
+    sgit(['add', spliceFile], wtFeat);
+    sgit(['commit', '-q', '-m', 'feature context shift'], wtFeat);
     await writeFile(
       join(wtFeat, spliceFile),
       Array.from({ length: 20 }, (_, i) => {
@@ -2060,10 +2122,14 @@ describe('bounded supervision worktree GC', () => {
     sgit(['add', spliceFile], wtFeat);
     sgit(['commit', '-q', '-m', 'splice part one'], wtFeat);
     const featTip = sgit(['rev-parse', 'HEAD'], wtFeat);
-    // `dev` gets ONLY part two (exact patch-id), NOT part one. Detach HEAD so observer can move `refs/heads/dev`.
-    sgit(['cherry-pick', sPart2], spliceRepo);
-    const devOldTip = sgit(['rev-parse', 'HEAD'], spliceRepo);
-    sgit(['checkout', '-q', '--detach', devOldTip], spliceRepo);
+    expect(sgit(['cherry', 'feature', sPart1])).toMatch(/^\+\s+/u);
+
+    // Verify `featTip` alone covers only part one -> [sPart2].
+    sgit(['branch', '-D', 'dev'], spliceRepo);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtSplice, sBase)).toEqual([sPart2]);
+    // Restore `dev` at `devOldTip` so both `dev -> devOldTip` and `feature -> featTip` exist at snapshot time.
+    sgit(['branch', 'dev', devOldTip], spliceRepo);
 
     let movedDev = false;
     setTaskPairGitObserverForTests((ev) => {
@@ -2076,7 +2142,7 @@ describe('bounded supervision worktree GC', () => {
     const spliceRes = await listTaskPairCommitsNotInAnyBranch(wtSplice, sBase);
     setTaskPairGitObserverForTests(undefined);
     expect(movedDev).toBe(true);
-    expect(spliceRes).toHaveLength(1);
+    expect(spliceRes).toEqual([sPart1]);
 
     // 14. Zero non-ephemeral branches still filters evidence-only and preserves real unmerged work
     const noBranchRoot = await makeRoot('supervision-tier3-nobranch-');
@@ -2105,6 +2171,201 @@ describe('bounded supervision worktree GC', () => {
     const nbReal = ngit(['rev-parse', 'HEAD']);
     resetTaskPairCommitCacheForTests();
     expect(await listTaskPairCommitsNotInAnyBranch(nbRepo, nbBase)).toEqual([nbReal]);
+  });
+
+  it('verifies Tier-3 patch line positions, shifted offsets, duplicate-line ambiguity, and raw bytes', async () => {
+    const settingsLines = Array.from({ length: 30 }, (_, i) => {
+      if (i === 5 || i === 20) return 'enabled = false';
+      return `key_${i + 1} = value_${i + 1}`;
+    });
+    const pairSettings = [...settingsLines];
+    pairSettings[5] = 'enabled = true';
+
+    // 15. Same baseline, same edit bytes at DIFFERENT line positions MUST NOT match (and count stays 1)
+    const posRoot = await makeRoot('supervision-tier3-pos-');
+    const posRepo = join(posRoot, 'repo');
+    await mkdir(posRepo, { recursive: true });
+    const pgit = (args: string[], cwd = posRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    pgit(['init', '-q', '-b', 'dev']);
+    pgit(['config', 'user.email', 'gc@example.test']);
+    pgit(['config', 'user.name', 'GC Test']);
+    await writeFile(join(posRepo, 'settings.txt'), settingsLines.join('\n') + '\n');
+    pgit(['add', 'settings.txt']);
+    pgit(['commit', '-q', '-m', 'settings seed']);
+    const pBase = pgit(['rev-parse', 'HEAD']);
+
+    // Pair modifies line 6 (`index 5`); dev modifies line 21 (`index 20`). Same subject, same file, identical hunk body.
+    const wtPosPair = join(posRoot, 'wtPosPair');
+    pgit(['worktree', 'add', '--detach', '-q', wtPosPair, pBase]);
+    await writeFile(join(wtPosPair, 'settings.txt'), pairSettings.join('\n') + '\n');
+    pgit(['add', 'settings.txt'], wtPosPair);
+    pgit(['commit', '-q', '-m', 'Enable setting'], wtPosPair);
+    const cPosPair = pgit(['rev-parse', 'HEAD'], wtPosPair);
+
+    const devSettings = [...settingsLines];
+    devSettings[20] = 'enabled = true';
+    await writeFile(join(posRepo, 'settings.txt'), devSettings.join('\n') + '\n');
+    pgit(['add', 'settings.txt']);
+    pgit(['commit', '-q', '-m', 'Enable setting']);
+    expect(pgit(['cherry', 'dev', cPosPair])).toMatch(/^\+\s+/u);
+
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtPosPair, pBase)).toEqual([cPosPair]);
+    expect(await countTaskPairCommitsNotInAnyBranch(wtPosPair, pBase)).toBe(1);
+
+    // 16. Pure insertion at DIFFERENT line positions from same baseline MUST NOT match
+    const wtInsPair = join(posRoot, 'wtInsPair');
+    pgit(['worktree', 'add', '--detach', '-q', wtInsPair, pBase]);
+    const pairIns = [...settingsLines];
+    pairIns.splice(2, 0, 'flag = on');
+    await writeFile(join(wtInsPair, 'settings.txt'), pairIns.join('\n') + '\n');
+    pgit(['add', 'settings.txt'], wtInsPair);
+    pgit(['commit', '-q', '-m', 'Add flag'], wtInsPair);
+    const cInsPair = pgit(['rev-parse', 'HEAD'], wtInsPair);
+
+    const devIns = [...devSettings];
+    devIns.splice(12, 0, 'flag = on');
+    await writeFile(join(posRepo, 'settings.txt'), devIns.join('\n') + '\n');
+    pgit(['add', 'settings.txt']);
+    pgit(['commit', '-q', '-m', 'Add flag']);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtInsPair, pBase)).toEqual([cInsPair]);
+
+    // 17. Different parent with preceding insertions: SAME logical line (shifted 6 -> 9) matches; DIFFERENT line (6 -> 24) retains
+    const shiftRoot = await makeRoot('supervision-tier3-shift-');
+    const shiftRepo = join(shiftRoot, 'repo');
+    await mkdir(shiftRepo, { recursive: true });
+    const shgit = (args: string[], cwd = shiftRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    shgit(['init', '-q', '-b', 'dev']);
+    shgit(['config', 'user.email', 'gc@example.test']);
+    shgit(['config', 'user.name', 'GC Test']);
+    await writeFile(join(shiftRepo, 'settings.txt'), settingsLines.join('\n') + '\n');
+    shgit(['add', 'settings.txt']);
+    shgit(['commit', '-q', '-m', 'shift seed']);
+    const shBase = shgit(['rev-parse', 'HEAD']);
+
+    const wtShiftPair = join(shiftRoot, 'wtShiftPair');
+    shgit(['worktree', 'add', '--detach', '-q', wtShiftPair, shBase]);
+    await writeFile(join(wtShiftPair, 'settings.txt'), pairSettings.join('\n') + '\n');
+    shgit(['add', 'settings.txt'], wtShiftPair);
+    shgit(['commit', '-q', '-m', 'Enable setting'], wtShiftPair);
+    const cShiftPair = shgit(['rev-parse', 'HEAD'], wtShiftPair);
+
+    // Prepend 3 unrelated lines AND alter adjacent context on dev so line 6 moves to line 9,
+    // line 21 moves to line 24, and `git cherry` reports `+` (forcing Tier-3 verification).
+    const shiftedBase = ['header_a = 1', 'header_b = 2', 'header_c = 3', ...settingsLines];
+    shiftedBase[7] = 'key_5 = shifted_context_5';
+    await writeFile(join(shiftRepo, 'settings.txt'), shiftedBase.join('\n') + '\n');
+    shgit(['add', 'settings.txt']);
+    shgit(['commit', '-q', '-m', 'Add header lines and shift context']);
+
+    // First edit line 24 (wrong logical line!) -> MUST retain cShiftPair.
+    const shiftedWrong = [...shiftedBase];
+    shiftedWrong[23] = 'enabled = true';
+    await writeFile(join(shiftRepo, 'settings.txt'), shiftedWrong.join('\n') + '\n');
+    shgit(['add', 'settings.txt']);
+    shgit(['commit', '-q', '-m', 'Enable setting']);
+    expect(shgit(['cherry', 'dev', cShiftPair])).toMatch(/^\+\s+/u);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtShiftPair, shBase)).toEqual([cShiftPair]);
+
+    // Now edit line 9 (the TRUE shifted position of line 6!) on top of shiftedBase -> MUST match [].
+    shgit(['reset', '--hard', 'HEAD~1']);
+    const shiftedRight = [...shiftedBase];
+    shiftedRight[8] = 'enabled = true';
+    await writeFile(join(shiftRepo, 'settings.txt'), shiftedRight.join('\n') + '\n');
+    shgit(['add', 'settings.txt']);
+    shgit(['commit', '-q', '-m', 'Enable setting']);
+    expect(shgit(['cherry', 'dev', cShiftPair])).toMatch(/^\+\s+/u);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtShiftPair, shBase)).toEqual([]);
+
+    // 18. Ambiguous duplicate-line insertion between parents MUST fail safe and retain
+    const dupRoot = await makeRoot('supervision-tier3-dup-');
+    const dupRepo = join(dupRoot, 'repo');
+    await mkdir(dupRepo, { recursive: true });
+    const dgit = (args: string[], cwd = dupRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    dgit(['init', '-q', '-b', 'dev']);
+    dgit(['config', 'user.email', 'gc@example.test']);
+    dgit(['config', 'user.name', 'GC Test']);
+    const dupLines = ['enabled = false', 'enabled = false', 'tail = 1'];
+    await writeFile(join(dupRepo, 'dup.txt'), dupLines.join('\n') + '\n');
+    dgit(['add', 'dup.txt']);
+    dgit(['commit', '-q', '-m', 'dup seed']);
+    const dupBase = dgit(['rev-parse', 'HEAD']);
+
+    const wtDup = join(dupRoot, 'wtDup');
+    dgit(['worktree', 'add', '--detach', '-q', wtDup, dupBase]);
+    await writeFile(join(wtDup, 'dup.txt'), ['enabled = true', 'enabled = false', 'tail = 1'].join('\n') + '\n');
+    dgit(['add', 'dup.txt'], wtDup);
+    dgit(['commit', '-q', '-m', 'Enable first'], wtDup);
+    const cDup = dgit(['rev-parse', 'HEAD'], wtDup);
+
+    await writeFile(join(dupRepo, 'dup.txt'), ['enabled = false', 'enabled = false', 'enabled = false', 'tail = 1'].join('\n') + '\n');
+    dgit(['add', 'dup.txt']);
+    dgit(['commit', '-q', '-m', 'Add duplicate row']);
+    await writeFile(join(dupRepo, 'dup.txt'), ['enabled = true', 'enabled = false', 'enabled = false', 'tail = 1'].join('\n') + '\n');
+    dgit(['add', 'dup.txt']);
+    dgit(['commit', '-q', '-m', 'Enable first']);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtDup, dupBase)).toEqual([cDup]);
+
+    // 19. Raw bytes preserved in Tier-3: CRLF vs LF (with shifted context so git cherry reports +)
+    // and invalid UTF-8 byte differences MUST NOT match.
+    const byteRoot = await makeRoot('supervision-tier3-bytes-');
+    const byteRepo = join(byteRoot, 'repo');
+    await mkdir(byteRepo, { recursive: true });
+    const bgit = (args: string[], cwd = byteRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    bgit(['init', '-q', '-b', 'dev']);
+    bgit(['config', 'user.email', 'gc@example.test']);
+    bgit(['config', 'user.name', 'GC Test']);
+    bgit(['config', 'core.autocrlf', 'false']);
+    await writeFile(join(byteRepo, 'eol.txt'), Buffer.from('ctx1\nctx2\ntarget\nctx3\nctx4\n'));
+    await writeFile(join(byteRepo, 'raw.bin'), Buffer.from('prefix\nkeep\n'));
+    bgit(['add', 'eol.txt', 'raw.bin']);
+    bgit(['commit', '-q', '-m', 'byte seed']);
+    const byteBase = bgit(['rev-parse', 'HEAD']);
+
+    const wtEol = join(byteRoot, 'wtEol');
+    bgit(['worktree', 'add', '--detach', '-q', wtEol, byteBase]);
+    await writeFile(join(wtEol, 'eol.txt'), Buffer.from('ctx1\nctx2\ntarget_changed\nctx3\nctx4\n'));
+    bgit(['add', 'eol.txt'], wtEol);
+    bgit(['commit', '-q', '-m', 'Edit eol line'], wtEol);
+    const cEol = bgit(['rev-parse', 'HEAD'], wtEol);
+
+    // Shift context in a separate commit so `git cherry` reports `+` (forcing Tier-3 raw-byte comparison).
+    await writeFile(join(byteRepo, 'eol.txt'), Buffer.from('ctx1\nctx2_shifted\ntarget\nctx3\nctx4\n'));
+    bgit(['add', 'eol.txt']);
+    bgit(['commit', '-q', '-m', 'Shift eol context']);
+    await writeFile(join(byteRepo, 'eol.txt'), Buffer.from('ctx1\nctx2_shifted\ntarget_changed\r\nctx3\nctx4\n'));
+    bgit(['add', 'eol.txt']);
+    bgit(['commit', '-q', '-m', 'Edit eol line']);
+    expect(bgit(['cherry', 'dev', cEol])).toMatch(/^\+\s+/u);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtEol, byteBase)).toEqual([cEol]);
+
+    // Sanity check: exact LF bytes at the same shifted position DO match in Tier-3.
+    bgit(['reset', '--hard', 'HEAD~1']);
+    await writeFile(join(byteRepo, 'eol.txt'), Buffer.from('ctx1\nctx2_shifted\ntarget_changed\nctx3\nctx4\n'));
+    bgit(['add', 'eol.txt']);
+    bgit(['commit', '-q', '-m', 'Edit eol line']);
+    expect(bgit(['cherry', 'dev', cEol])).toMatch(/^\+\s+/u);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtEol, byteBase)).toEqual([]);
+
+    const wtRaw = join(byteRoot, 'wtRaw');
+    bgit(['worktree', 'add', '--detach', '-q', wtRaw, byteBase]);
+    await writeFile(join(wtRaw, 'raw.bin'), Buffer.concat([Buffer.from('prefix\n'), Buffer.from([0x80, 0x0a])]));
+    bgit(['add', 'raw.bin'], wtRaw);
+    bgit(['commit', '-q', '-m', 'Edit raw byte'], wtRaw);
+    const cRaw = bgit(['rev-parse', 'HEAD'], wtRaw);
+
+    await writeFile(join(byteRepo, 'raw.bin'), Buffer.concat([Buffer.from('prefix\n'), Buffer.from([0x81, 0x0a])]));
+    bgit(['add', 'raw.bin']);
+    bgit(['commit', '-q', '-m', 'Edit raw byte']);
+    expect(bgit(['cherry', 'dev', cRaw])).toMatch(/^\+\s+/u);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtRaw, byteBase)).toEqual([cRaw]);
   });
 
   it('uses 0ms retention for cancelled task pairs in resolveTaskPairWorktree', async () => {

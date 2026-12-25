@@ -959,70 +959,579 @@ async function readTier3CommitMetadata(
   }
 }
 
-function normalizeDiffForTier3(rawDiff: string): string {
-  const out: string[] = [];
-  let inFileHeader = false;
-  for (const line of rawDiff.split('\n')) {
-    const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
-    if (clean.startsWith('diff --git ')) {
-      inFileHeader = true;
-      out.push(clean);
-      continue;
-    }
-    if (clean.startsWith('@@ ')) {
-      inFileHeader = false;
-      continue;
-    }
-    if (inFileHeader && clean.startsWith('index ')) {
-      continue;
-    }
-    out.push(clean);
-  }
-  return out.join('\n').trimEnd();
+const DIFF_GIT_PREFIX = Buffer.from('diff --git ');
+const INDEX_PREFIX = Buffer.from('index ');
+const HUNK_PREFIX = Buffer.from('@@ ');
+const BINARY_PATCH_PREFIX = Buffer.from('GIT binary patch');
+const BINARY_DELTA_PREFIX = Buffer.from('delta ');
+const NO_NEWLINE_PREFIX = Buffer.from('\\ No newline at end of file');
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: |$)/u;
+const INDEX_HEADER_RE = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-7]+)?$/u;
+const ZERO_OID_RE = /^0+$/u;
+
+interface BufferLineSlice {
+  start: number;
+  end: number;
+  next: number;
 }
 
-async function readNormalizedCommitPatchSignature(
+interface ParsedTier3Hunk {
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  body: Buffer;
+}
+
+interface ParsedTier3FileDiff {
+  headerBytes: Buffer;
+  oldOid?: string;
+  newOid?: string;
+  isBinary: boolean;
+  isBinaryDelta: boolean;
+  binaryBodyBytes?: Buffer;
+  hunks: ParsedTier3Hunk[];
+}
+
+interface ParsedTier3CommitPatch {
+  files: ParsedTier3FileDiff[];
+}
+
+function splitBufferLines(buf: Buffer): BufferLineSlice[] {
+  const lines: BufferLineSlice[] = [];
+  let start = 0;
+  while (start < buf.length) {
+    const nl = buf.indexOf(0x0a, start);
+    if (nl < 0) {
+      lines.push({ start, end: buf.length, next: buf.length });
+      break;
+    }
+    lines.push({ start, end: nl, next: nl + 1 });
+    start = nl + 1;
+  }
+  return lines;
+}
+
+function hasPrefix(buf: Buffer, start: number, end: number, prefix: Buffer): boolean {
+  if (end - start < prefix.length) return false;
+  return buf.subarray(start, start + prefix.length).equals(prefix);
+}
+
+function parseHunkHeader(line: Buffer): { oldStart: number; oldCount: number; newStart: number; newCount: number } | undefined {
+  const text = line.toString('latin1');
+  const match = HUNK_HEADER_RE.exec(text);
+  if (!match) return undefined;
+  const oldStart = Number.parseInt(match[1]!, 10);
+  const oldCount = match[2] === undefined ? 1 : Number.parseInt(match[2], 10);
+  const newStart = Number.parseInt(match[3]!, 10);
+  const newCount = match[4] === undefined ? 1 : Number.parseInt(match[4], 10);
+  if (!Number.isSafeInteger(oldStart) || !Number.isSafeInteger(oldCount)
+    || !Number.isSafeInteger(newStart) || !Number.isSafeInteger(newCount)) {
+    return undefined;
+  }
+  return { oldStart, oldCount, newStart, newCount };
+}
+
+function parseTier3CommitPatch(rawDiff: Buffer): ParsedTier3CommitPatch | undefined {
+  if (rawDiff.length === 0) return undefined;
+  const lines = splitBufferLines(rawDiff);
+  const files: ParsedTier3FileDiff[] = [];
+
+  let current: {
+    headerSlices: Buffer[];
+    oldOid?: string;
+    newOid?: string;
+    isBinary: boolean;
+    isBinaryDelta: boolean;
+    binaryBodyStart?: number;
+    binaryBodyBytes?: Buffer;
+    hunks: ParsedTier3Hunk[];
+    inHeader: boolean;
+    inBinary: boolean;
+  } | undefined;
+
+  let activeHunk: {
+    oldStart: number;
+    oldCount: number;
+    newStart: number;
+    newCount: number;
+    oldRem: number;
+    newRem: number;
+    bodyStart: number;
+  } | undefined;
+
+  const finalizeFile = (endOffset: number) => {
+    if (!current) return;
+    if (current.inBinary && current.binaryBodyStart !== undefined) {
+      current.binaryBodyBytes = rawDiff.subarray(current.binaryBodyStart, endOffset);
+      current.inBinary = false;
+    }
+    files.push({
+      headerBytes: Buffer.concat(current.headerSlices),
+      oldOid: current.oldOid,
+      newOid: current.newOid,
+      isBinary: current.isBinary,
+      isBinaryDelta: current.isBinaryDelta,
+      binaryBodyBytes: current.binaryBodyBytes,
+      hunks: current.hunks,
+    });
+    current = undefined;
+  };
+
+  for (const { start, end, next } of lines) {
+    if (activeHunk) {
+      if (activeHunk.oldRem === 0 && activeHunk.newRem === 0) {
+        if (hasPrefix(rawDiff, start, end, NO_NEWLINE_PREFIX)) {
+          continue;
+        }
+        current!.hunks.push({
+          oldStart: activeHunk.oldStart,
+          oldCount: activeHunk.oldCount,
+          newStart: activeHunk.newStart,
+          newCount: activeHunk.newCount,
+          body: rawDiff.subarray(activeHunk.bodyStart, start),
+        });
+        activeHunk = undefined;
+      } else {
+        const tag = start < end ? rawDiff[start] : -1;
+        if (tag === 0x2d) activeHunk.oldRem -= 1;
+        else if (tag === 0x2b) activeHunk.newRem -= 1;
+        else if (tag === 0x20) {
+          activeHunk.oldRem -= 1;
+          activeHunk.newRem -= 1;
+        } else if (tag === 0x5c) {
+          // `\ No newline at end of file` does not consume hunk line counts.
+        } else {
+          return undefined;
+        }
+        if (activeHunk.oldRem < 0 || activeHunk.newRem < 0) return undefined;
+        continue;
+      }
+    }
+
+    if (current?.inBinary) {
+      if (hasPrefix(rawDiff, start, end, DIFF_GIT_PREFIX)) {
+        finalizeFile(start);
+      } else {
+        if (hasPrefix(rawDiff, start, end, BINARY_DELTA_PREFIX)) {
+          current.isBinaryDelta = true;
+        }
+        continue;
+      }
+    }
+
+    if (hasPrefix(rawDiff, start, end, DIFF_GIT_PREFIX)) {
+      finalizeFile(start);
+      current = {
+        headerSlices: [rawDiff.subarray(start, next)],
+        isBinary: false,
+        isBinaryDelta: false,
+        hunks: [],
+        inHeader: true,
+        inBinary: false,
+      };
+      continue;
+    }
+
+    if (!current) return undefined;
+
+    if (hasPrefix(rawDiff, start, end, BINARY_PATCH_PREFIX)) {
+      current.inHeader = false;
+      current.inBinary = true;
+      current.isBinary = true;
+      current.binaryBodyStart = start;
+      continue;
+    }
+
+    if (hasPrefix(rawDiff, start, end, HUNK_PREFIX)) {
+      const header = parseHunkHeader(rawDiff.subarray(start, end));
+      if (!header) return undefined;
+      current.inHeader = false;
+      activeHunk = {
+        ...header,
+        oldRem: header.oldCount,
+        newRem: header.newCount,
+        bodyStart: next,
+      };
+      continue;
+    }
+
+    if (current.inHeader) {
+      if (hasPrefix(rawDiff, start, end, INDEX_PREFIX)) {
+        const match = INDEX_HEADER_RE.exec(rawDiff.subarray(start, end).toString('latin1'));
+        if (match) {
+          current.oldOid = match[1]!.toLowerCase();
+          current.newOid = match[2]!.toLowerCase();
+          continue;
+        }
+      }
+      current.headerSlices.push(rawDiff.subarray(start, next));
+      continue;
+    }
+
+    return undefined;
+  }
+
+  if (activeHunk) {
+    if (activeHunk.oldRem !== 0 || activeHunk.newRem !== 0) return undefined;
+    current!.hunks.push({
+      oldStart: activeHunk.oldStart,
+      oldCount: activeHunk.oldCount,
+      newStart: activeHunk.newStart,
+      newCount: activeHunk.newCount,
+      body: rawDiff.subarray(activeHunk.bodyStart, rawDiff.length),
+    });
+  }
+  finalizeFile(rawDiff.length);
+  return files.length > 0 ? { files } : undefined;
+}
+
+function execGitBuffer(
+  repoPath: string,
+  args: readonly string[],
+  observeSubcommand: string,
+  observeArgs: readonly string[],
+): Promise<Buffer | undefined> {
+  const timeoutMs = tier3TimeoutMsForTests ?? TIER3_TIMEOUT_MS;
+  const maxBuffer = tier3MaxBufferBytesForTests ?? TIER3_MAX_BUFFER_BYTES;
+  return new Promise((resolvePromise) => {
+    const endObserve = observeGitStart(observeSubcommand, observeArgs);
+    const child = spawn('git', ['-C', repoPath, ...args], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let settled = false;
+    let totalBytes = 0;
+    const chunks: Buffer[] = [];
+    const finish = (result: Buffer | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      endObserve();
+      resolvePromise(result);
+    };
+    const killChild = () => {
+      try { if (!child.killed && child.exitCode === null) child.kill('SIGKILL'); } catch { /* ignore */ }
+    };
+    const timer = setTimeout(() => {
+      killChild();
+      finish(undefined);
+    }, timeoutMs);
+    timer.unref?.();
+    if (!child.stdout) {
+      killChild();
+      finish(undefined);
+      return;
+    }
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBuffer) {
+        killChild();
+        finish(undefined);
+        return;
+      }
+      chunks.push(buf);
+    });
+    child.on('error', () => { killChild(); finish(undefined); });
+    child.on('close', (code) => {
+      if (code !== 0) {
+        finish(undefined);
+        return;
+      }
+      finish(Buffer.concat(chunks));
+    });
+  });
+}
+
+async function readParsedTier3CommitPatch(
   repoPath: string,
   sha: string,
   cache?: TaskPairBranchPatchCacheImpl,
-): Promise<string | undefined> {
+): Promise<ParsedTier3CommitPatch | undefined> {
   const key = sha.toLowerCase();
-  if (cache?.tier3NormalizedPatchBySha.has(key)) {
-    return cache.tier3NormalizedPatchBySha.get(key);
+  if (cache?.tier3ParsedPatchBySha.has(key)) {
+    return cache.tier3ParsedPatchBySha.get(key);
   }
-  const timeoutMs = tier3TimeoutMsForTests ?? TIER3_TIMEOUT_MS;
-  const maxBuffer = tier3MaxBufferBytesForTests ?? TIER3_MAX_BUFFER_BYTES;
-  const endObserve = observeGitStart('diff-tree', ['--no-commit-id', '--root', '-p', '--unified=0', '--binary', '--no-renames']);
-  const run = (async (): Promise<string | undefined> => {
-    try {
-      const result = await execFileAsync(
-        'git',
-        [
-          '-c', 'core.quotePath=false',
-          'diff-tree',
-          '--no-commit-id',
-          '--root',
-          '-p',
-          '--no-renames',
-          '--no-ext-diff',
-          '--no-color',
-          '--binary',
-          '--unified=0',
-          sha,
-        ],
-        { cwd: repoPath, timeout: timeoutMs, maxBuffer, encoding: 'utf8' },
-      );
-      const normalized = normalizeDiffForTier3(result.stdout);
-      if (!normalized) return undefined;
-      return createHash('sha256').update(normalized).digest('hex');
-    } catch {
-      return undefined;
-    } finally {
-      endObserve();
-    }
+  const observeArgs = ['--no-commit-id', '--root', '-p', '--unified=0', '--binary', '--full-index', '--no-renames'];
+  const run = (async (): Promise<ParsedTier3CommitPatch | undefined> => {
+    const raw = await execGitBuffer(
+      repoPath,
+      [
+        '-c', 'core.quotePath=false',
+        'diff-tree',
+        '--no-commit-id',
+        '--root',
+        '-p',
+        '--no-renames',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-color',
+        '--binary',
+        '--full-index',
+        '--unified=0',
+        sha,
+      ],
+      'diff-tree',
+      observeArgs,
+    );
+    if (!raw) return undefined;
+    return parseTier3CommitPatch(raw);
   })();
-  if (cache) cache.tier3NormalizedPatchBySha.set(key, run);
+  if (cache) cache.tier3ParsedPatchBySha.set(key, run);
   return run;
+}
+
+async function readParentBlobDiffHunks(
+  repoPath: string,
+  pOldOid: string,
+  bOldOid: string,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<ParsedTier3Hunk[] | undefined> {
+  const key = `${pOldOid.toLowerCase()}\0${bOldOid.toLowerCase()}`;
+  if (cache?.tier3ParentDiffByOids.has(key)) {
+    return cache.tier3ParentDiffByOids.get(key);
+  }
+  const run = (async (): Promise<ParsedTier3Hunk[] | undefined> => {
+    const raw = await execGitBuffer(
+      repoPath,
+      [
+        '-c', 'core.quotePath=false',
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-color',
+        '--no-renames',
+        '--unified=0',
+        pOldOid,
+        bOldOid,
+      ],
+      'diff',
+      ['--unified=0', pOldOid, bOldOid],
+    );
+    if (!raw) return undefined;
+    const parsed = parseTier3CommitPatch(raw);
+    if (!parsed || parsed.files.length !== 1) return undefined;
+    const file = parsed.files[0]!;
+    if (file.isBinary || file.hunks.length === 0) return undefined;
+    return file.hunks;
+  })();
+  if (cache) cache.tier3ParentDiffByOids.set(key, run);
+  return run;
+}
+
+async function readBlobLinesRaw(
+  repoPath: string,
+  oid: string,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<Buffer[] | undefined> {
+  const key = oid.toLowerCase();
+  if (cache?.tier3BlobLinesByOid.has(key)) {
+    return cache.tier3BlobLinesByOid.get(key);
+  }
+  const run = (async (): Promise<Buffer[] | undefined> => {
+    const raw = await execGitBuffer(
+      repoPath,
+      ['cat-file', 'blob', oid],
+      'cat-file',
+      ['blob', oid],
+    );
+    if (!raw) return undefined;
+    return splitBufferLines(raw).map(({ start, next }) => raw.subarray(start, next));
+  })();
+  if (cache) cache.tier3BlobLinesByOid.set(key, run);
+  return run;
+}
+
+function extractAddedHunkLinesRaw(body: Buffer): Buffer[] | undefined {
+  const out: Buffer[] = [];
+  for (const { start, end, next } of splitBufferLines(body)) {
+    if (hasPrefix(body, start, end, NO_NEWLINE_PREFIX)) {
+      if (out.length === 0) return undefined;
+      const last = out[out.length - 1]!;
+      if (last.length > 0 && last[last.length - 1] === 0x0a) {
+        out[out.length - 1] = last.subarray(0, last.length - 1);
+      }
+      continue;
+    }
+    if (start < end && body[start] === 0x2b) {
+      out.push(body.subarray(start + 1, next));
+    }
+  }
+  return out;
+}
+
+function canPureDiffHunkSlideToAmbiguate(
+  hunk: ParsedTier3Hunk,
+  diffHunk: ParsedTier3Hunk,
+  pLines: readonly Buffer[],
+): boolean {
+  if (diffHunk.oldCount === 0 && diffHunk.newCount > 0) {
+    const insLines = extractAddedHunkLinesRaw(diffHunk.body);
+    if (!insLines || insLines.length !== diffHunk.newCount) return true;
+    const k = insLines.length;
+    let lo = diffHunk.oldStart;
+    let hi = diffHunk.oldStart;
+    const rotDown = [...insLines];
+    while (hi < pLines.length && pLines[hi]!.equals(rotDown[0]!)) {
+      rotDown.push(rotDown.shift()!);
+      hi += 1;
+    }
+    const rotUp = [...insLines];
+    while (lo > 0 && pLines[lo - 1]!.equals(rotUp[k - 1]!)) {
+      rotUp.unshift(rotUp.pop()!);
+      lo -= 1;
+    }
+    if (hunk.oldCount === 0) {
+      return !(hi < hunk.oldStart || lo > hunk.oldStart);
+    }
+    const s = hunk.oldStart;
+    const e = hunk.oldStart + hunk.oldCount - 1;
+    return !(hi < s || lo >= e);
+  }
+  if (diffHunk.newCount === 0 && diffHunk.oldCount > 0) {
+    const k = diffHunk.oldCount;
+    let lo = diffHunk.oldStart;
+    let hi = diffHunk.oldStart;
+    while (hi + k - 1 < pLines.length && pLines[hi - 1]!.equals(pLines[hi + k - 1]!)) {
+      hi += 1;
+    }
+    while (lo > 1 && pLines[lo - 2]!.equals(pLines[lo + k - 2]!)) {
+      lo -= 1;
+    }
+    if (hunk.oldCount === 0) {
+      return !(hi + k - 1 < hunk.oldStart || lo > hunk.oldStart + 1);
+    }
+    const s = hunk.oldStart;
+    const e = hunk.oldStart + hunk.oldCount - 1;
+    return !(hi + k - 1 < s || lo > e);
+  }
+  return false;
+}
+
+async function areTier3FileDiffsEquivalent(
+  repoPath: string,
+  pFile: ParsedTier3FileDiff,
+  bFile: ParsedTier3FileDiff,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<boolean> {
+  if (!pFile.headerBytes.equals(bFile.headerBytes)) return false;
+  if (pFile.isBinary !== bFile.isBinary) return false;
+  if (pFile.isBinary) {
+    if (!pFile.binaryBodyBytes || !bFile.binaryBodyBytes) return false;
+    if (!pFile.binaryBodyBytes.equals(bFile.binaryBodyBytes)) return false;
+    if (pFile.isBinaryDelta || bFile.isBinaryDelta) {
+      return pFile.oldOid !== undefined && pFile.oldOid === bFile.oldOid
+        && pFile.newOid !== undefined && pFile.newOid === bFile.newOid;
+    }
+    return true;
+  }
+  if (pFile.hunks.length !== bFile.hunks.length) return false;
+  for (let i = 0; i < pFile.hunks.length; i += 1) {
+    const ph = pFile.hunks[i]!;
+    const bh = bFile.hunks[i]!;
+    if (ph.oldCount !== bh.oldCount || ph.newCount !== bh.newCount) return false;
+    if (!ph.body.equals(bh.body)) return false;
+  }
+  if (pFile.hunks.length === 0) return true;
+
+  if (!pFile.oldOid || !bFile.oldOid) return false;
+  const pCreated = ZERO_OID_RE.test(pFile.oldOid);
+  const bCreated = ZERO_OID_RE.test(bFile.oldOid);
+  const pDeleted = pFile.newOid !== undefined && ZERO_OID_RE.test(pFile.newOid);
+  const bDeleted = bFile.newOid !== undefined && ZERO_OID_RE.test(bFile.newOid);
+  if (pCreated !== bCreated || pDeleted !== bDeleted) return false;
+
+  // Identical parent blob (or create/delete): exact coordinates must match without spawning git diff.
+  if (pCreated || pDeleted || pFile.oldOid === bFile.oldOid) {
+    for (let i = 0; i < pFile.hunks.length; i += 1) {
+      const ph = pFile.hunks[i]!;
+      const bh = bFile.hunks[i]!;
+      if (ph.oldStart !== bh.oldStart || ph.newStart !== bh.newStart) return false;
+    }
+    return true;
+  }
+
+  const parentHunks = await readParentBlobDiffHunks(repoPath, pFile.oldOid, bFile.oldOid, cache);
+  if (!parentHunks) return false;
+
+  const hasPureInsertOrDelete = parentHunks.some(
+    (d) => (d.oldCount === 0 && d.newCount > 0) || (d.newCount === 0 && d.oldCount > 0),
+  );
+  let pLines: Buffer[] | undefined;
+
+  for (let i = 0; i < pFile.hunks.length; i += 1) {
+    const ph = pFile.hunks[i]!;
+    const bh = bFile.hunks[i]!;
+    let delta = 0;
+    for (const d of parentHunks) {
+      if (ph.oldCount > 0) {
+        const rangeStart = ph.oldStart;
+        const rangeEnd = ph.oldStart + ph.oldCount - 1;
+        if (d.oldCount > 0) {
+          const dEnd = d.oldStart + d.oldCount - 1;
+          if (dEnd < rangeStart) {
+            delta += d.newCount - d.oldCount;
+          } else if (d.oldStart > rangeEnd) {
+            // strictly after
+          } else {
+            return false;
+          }
+        } else {
+          if (d.oldStart < rangeStart) {
+            delta += d.newCount;
+          } else if (d.oldStart >= rangeEnd) {
+            // strictly after
+          } else {
+            return false;
+          }
+        }
+      } else {
+        const pos = ph.oldStart;
+        if (d.oldCount > 0) {
+          const dEnd = d.oldStart + d.oldCount - 1;
+          if (dEnd < pos) {
+            delta += d.newCount - d.oldCount;
+          } else if (d.oldStart > pos + 1) {
+            // strictly after
+          } else {
+            return false;
+          }
+        } else {
+          if (d.oldStart < pos) {
+            delta += d.newCount;
+          } else if (d.oldStart === pos) {
+            return false;
+          }
+        }
+      }
+    }
+    if (ph.oldStart + delta !== bh.oldStart || ph.newStart + delta !== bh.newStart) {
+      return false;
+    }
+    if (hasPureInsertOrDelete) {
+      if (!pLines) {
+        pLines = await readBlobLinesRaw(repoPath, pFile.oldOid, cache);
+        if (!pLines) return false;
+      }
+      for (const d of parentHunks) {
+        if (canPureDiffHunkSlideToAmbiguate(ph, d, pLines)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+async function areTier3CommitPatchesEquivalent(
+  repoPath: string,
+  pairPatch: ParsedTier3CommitPatch,
+  branchPatch: ParsedTier3CommitPatch,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<boolean> {
+  if (pairPatch.files.length !== branchPatch.files.length) return false;
+  for (let i = 0; i < pairPatch.files.length; i += 1) {
+    if (!(await areTier3FileDiffsEquivalent(repoPath, pairPatch.files[i]!, branchPatch.files[i]!, cache))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 async function isCommitAncestorOfTip(
@@ -1275,13 +1784,15 @@ async function filterTier3IntegratedCommits(
     if (meta.subject.length > 0 && meta.files.length > 0) {
       const shas = branchIndex.subjectFilesKeyToShas.get(makeSubjectFilesKey(meta.subject, meta.files));
       if (shas && shas.length > 0) {
-        const pairPatchSig = await readNormalizedCommitPatchSignature(repoPath, hash, cache);
-        if (pairPatchSig !== undefined) {
-          for (const sha of shas) {
-            if (matchedBranchShas.has(sha)) continue;
-            const branchPatchSig = await readNormalizedCommitPatchSignature(repoPath, sha, cache);
-            if (branchPatchSig !== undefined && branchPatchSig === pairPatchSig) {
-              matchedBranchShas.add(sha);
+        const unverifiedShas = shas.filter((sha) => !matchedBranchShas.has(sha));
+        if (unverifiedShas.length > 0) {
+          const pairPatch = await readParsedTier3CommitPatch(repoPath, hash, cache);
+          if (pairPatch) {
+            for (const sha of unverifiedShas) {
+              const branchPatch = await readParsedTier3CommitPatch(repoPath, sha, cache);
+              if (branchPatch && await areTier3CommitPatchesEquivalent(repoPath, pairPatch, branchPatch, cache)) {
+                matchedBranchShas.add(sha);
+              }
             }
           }
         }
@@ -1345,7 +1856,9 @@ class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
   readonly patchIndexBuildTailByCommonDir = new Map<string, Promise<void>>();
   readonly tier3IndexByCommonDirTips = new Map<string, CommonDirTier3Index>();
   readonly tier3IndexBuildTailByCommonDirTips = new Map<string, Promise<void>>();
-  readonly tier3NormalizedPatchBySha = new Map<string, Promise<string | undefined>>();
+  readonly tier3ParsedPatchBySha = new Map<string, Promise<ParsedTier3CommitPatch | undefined>>();
+  readonly tier3ParentDiffByOids = new Map<string, Promise<ParsedTier3Hunk[] | undefined>>();
+  readonly tier3BlobLinesByOid = new Map<string, Promise<Buffer[] | undefined>>();
   readonly tier3AncestorByPair = new Map<string, Promise<boolean>>();
   readonly registeredWorktrees: Array<{ worktreePath: string; baseRevision: string }> = [];
 
