@@ -122,17 +122,18 @@ function getPanelScrollContainers(panel: HTMLElement): {
   };
 }
 
-function captureAnchorCard(scrollEl: HTMLElement): AnchorCardSnapshot | null {
+function captureAnchorCard(panel: HTMLElement, scrollEl: HTMLElement): AnchorCardSnapshot | null {
   const containerRect = scrollEl.getBoundingClientRect();
   if (containerRect.height <= 0) return null;
+  const rectToLayout = getDomRectToLayoutScale(panel, [scrollEl]);
   const cards = scrollEl.querySelectorAll('[data-deliverable-id]');
   for (const card of cards) {
     const id = card.getAttribute('data-deliverable-id');
     if (!id) continue;
     const rect = card.getBoundingClientRect();
     if (rect.height <= 0) continue;
-    if (rect.bottom > containerRect.top + 1) {
-      return { id, offsetFromTop: rect.top - containerRect.top };
+    if ((rect.bottom - containerRect.top) / rectToLayout > 1) {
+      return { id, offsetFromTop: (rect.top - containerRect.top) / rectToLayout };
     }
   }
   return null;
@@ -142,7 +143,7 @@ function captureScrollSnapshot(panel: HTMLElement, wasCompact: boolean): ScrollS
   const { listEl, scrollBodyEl } = getPanelScrollContainers(panel);
   const activeEl = wasCompact ? scrollBodyEl : listEl;
   const activeScrollTop = activeEl ? activeEl.scrollTop : 0;
-  const anchorCard = activeEl && activeScrollTop > 0 ? captureAnchorCard(activeEl) : null;
+  const anchorCard = activeEl && activeScrollTop > 0 ? captureAnchorCard(panel, activeEl) : null;
   return { activeScrollTop, wasCompact, anchorCard };
 }
 
@@ -170,8 +171,10 @@ function restoreScrollSnapshot(
       const containerRect = targetEl.getBoundingClientRect();
       const cardRect = card.getBoundingClientRect();
       if (containerRect.height > 0 && cardRect.height > 0) {
-        const delta = cardRect.top - containerRect.top - snapshot.anchorCard.offsetFromTop;
-        const targetTop = Math.round(targetEl.scrollTop + delta);
+        const rectToLayout = getDomRectToLayoutScale(panel, [targetEl]);
+        const currentOffsetLayout = (cardRect.top - containerRect.top) / rectToLayout;
+        const deltaLayout = currentOffsetLayout - snapshot.anchorCard.offsetFromTop;
+        const targetTop = Math.round(targetEl.scrollTop + deltaLayout);
         targetEl.scrollTop = Math.max(0, Math.min(maxScroll, targetTop));
         return;
       }

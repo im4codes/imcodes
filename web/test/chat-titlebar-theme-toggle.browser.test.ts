@@ -38,7 +38,7 @@ const TEST_HTML = `<!doctype html>
 </html>`;
 
 describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Chromium', () => {
-  it('keeps Aa, icon theme toggle, branch chip/icon, pins, usage, TTS, top actions, and collapsed task strip non-overlapping across 320px-1024px', { timeout: 120_000 }, async () => {
+  it('keeps Aa, icon theme toggle, branch chip/icon, pins, usage, TTS, top actions, and collapsed task strip non-overlapping across 320px-1024px', { timeout: 150_000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -841,8 +841,11 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
         }
       }
       // Bidirectional 640px breakpoint transition preserves search filter, focus, selection,
-      // and visible scroll item across desktop-portal <-> mobile-inline <-> compact scroll containers.
-      {
+      // and visible scroll item (in zoom-independent layout units) across desktop-portal <->
+      // mobile-inline <-> compact scroll containers at 100%, 120%, and 85% UI zoom.
+      for (const zoom of [1, 1.2, 0.85]) {
+        const label = `zoom-${Math.round(zoom * 100)}`;
+        const compactHeight = Math.floor(290 * zoom);
         const context = await browser.newContext({ viewport: { width: 720, height: 620 } });
         try {
           const page = await context.newPage();
@@ -858,6 +861,17 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             (window as any).__fixtureDeliverableItems = arg.items;
             (window as any).__fixtureDeliverableCount = arg.items.length;
             (window as any).__fixtureDeliverableTotalPages = 1;
+            const layout = document.getElementById('layout-root')!;
+            const z = arg.zoom;
+            if (Math.abs(z - 1) > 0.001) {
+              (document.documentElement.style as any).zoom = String(z);
+              document.documentElement.style.setProperty('--imcodes-ui-zoom', String(z));
+              const syncLayoutH = () => {
+                layout.style.height = `${window.innerHeight / z}px`;
+              };
+              syncLayoutH();
+              window.addEventListener('resize', syncLayoutH);
+            }
             (window as any).__mountTitlebarTest({
               mobile: false,
               branch: 'dev',
@@ -867,6 +881,7 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             storageKey: APP_THEME_STORAGE_KEY,
             theme: APP_THEME_MODE.DARK,
             items: sampleItems,
+            zoom,
           });
 
           await page.waitForSelector('[data-testid="deliverables-trigger"]', { timeout: 5_000 });
@@ -882,11 +897,11 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             input.focus();
             input.setSelectionRange(2, 5);
             const list = document.querySelector('[data-testid="deliverables-panel"] .deliverables-list') as HTMLElement;
-            list.scrollTop = 250;
+            list.scrollTop = 500;
           }, searchSel);
           await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
-          const readState = () => page.evaluate(() => {
+          const readState = (z: number) => page.evaluate((scale) => {
             const panel = document.querySelector('[data-testid="deliverables-panel"]') as HTMLElement | null;
             if (!panel) return null;
             const input = panel.querySelector('.deliverables-filters input[type="search"]') as HTMLInputElement;
@@ -895,11 +910,16 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             const compact = panel.classList.contains('is-compact');
             const activeScrollEl = compact ? scrollBody : list;
             const containerRect = activeScrollEl.getBoundingClientRect();
+            const ratio = activeScrollEl.offsetHeight > 0 && containerRect.height > 0
+              ? containerRect.height / activeScrollEl.offsetHeight
+              : scale;
             let topVisibleId: string | null = null;
+            let topVisibleOffsetLayout: number | null = null;
             for (const card of activeScrollEl.querySelectorAll('[data-deliverable-id]')) {
               const r = card.getBoundingClientRect();
-              if (r.height > 0 && r.bottom > containerRect.top + 1) {
+              if (r.height > 0 && (r.bottom - containerRect.top) / ratio > 1) {
                 topVisibleId = card.getAttribute('data-deliverable-id');
+                topVisibleOffsetLayout = (r.top - containerRect.top) / ratio;
                 break;
               }
             }
@@ -914,59 +934,64 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
               listScrollTop: list.scrollTop,
               bodyScrollTop: scrollBody.scrollTop,
               topVisibleId,
+              topVisibleOffsetLayout,
             };
-          });
+          }, z);
 
-          const before = await readState();
-          expect(before).not.toBeNull();
-          expect(before!.isDesktopPortal).toBe(true);
-          expect(before!.isCompact).toBe(false);
-          expect(before!.query).toBe('report');
-          expect(before!.searchFocused).toBe(true);
-          expect(before!.selectionStart).toBe(2);
-          expect(before!.selectionEnd).toBe(5);
-          expect(before!.listScrollTop).toBeGreaterThanOrEqual(200);
-          expect(before!.topVisibleId).not.toBeNull();
+          const before = await readState(zoom);
+          expect(before, `${label} before`).not.toBeNull();
+          expect(before!.isDesktopPortal, `${label} before portal`).toBe(true);
+          expect(before!.isCompact, `${label} before normal`).toBe(false);
+          expect(before!.query, `${label} before query`).toBe('report');
+          expect(before!.searchFocused, `${label} before focus`).toBe(true);
+          expect(before!.selectionStart, `${label} before selStart`).toBe(2);
+          expect(before!.selectionEnd, `${label} before selEnd`).toBe(5);
+          expect(before!.listScrollTop, `${label} before scroll`).toBeGreaterThanOrEqual(450);
+          expect(before!.topVisibleId, `${label} before anchor`).not.toBeNull();
+          expect(before!.topVisibleOffsetLayout, `${label} before offset`).not.toBeNull();
 
           // Desktop portal (720x620) -> mobile inline (620x620)
           await page.setViewportSize({ width: 620, height: 620 });
           await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-          const afterMobile = await readState();
-          expect(afterMobile).not.toBeNull();
-          expect(afterMobile!.isDesktopPortal).toBe(false);
-          expect(afterMobile!.position).toBe('absolute');
-          expect(afterMobile!.query).toBe('report');
-          expect(afterMobile!.searchFocused).toBe(true);
-          expect(afterMobile!.selectionStart).toBe(2);
-          expect(afterMobile!.selectionEnd).toBe(5);
-          expect(Math.abs(afterMobile!.listScrollTop - before!.listScrollTop)).toBeLessThanOrEqual(2);
-          expect(afterMobile!.topVisibleId).toBe(before!.topVisibleId);
+          const afterMobile = await readState(zoom);
+          expect(afterMobile, `${label} mobile`).not.toBeNull();
+          expect(afterMobile!.isDesktopPortal, `${label} mobile inline`).toBe(false);
+          expect(afterMobile!.position, `${label} mobile pos`).toBe('absolute');
+          expect(afterMobile!.query, `${label} mobile query`).toBe('report');
+          expect(afterMobile!.searchFocused, `${label} mobile focus`).toBe(true);
+          expect(afterMobile!.selectionStart, `${label} mobile selStart`).toBe(2);
+          expect(afterMobile!.selectionEnd, `${label} mobile selEnd`).toBe(5);
+          expect(afterMobile!.topVisibleId, `${label} mobile anchor`).toBe(before!.topVisibleId);
+          expect(Math.abs(afterMobile!.topVisibleOffsetLayout! - before!.topVisibleOffsetLayout!), `${label} mobile offset`).toBeLessThanOrEqual(2);
+          expect(Math.abs(afterMobile!.listScrollTop - before!.listScrollTop), `${label} mobile scrollTop`).toBeLessThanOrEqual(2);
 
-          // Mobile inline normal (620x620) -> mobile inline compact (620x300, scroll container swaps to .deliverables-scroll-body)
-          await page.setViewportSize({ width: 620, height: 300 });
+          // Mobile inline normal (620x620) -> mobile inline compact (620xcompactHeight, scroll container swaps to .deliverables-scroll-body)
+          await page.setViewportSize({ width: 620, height: compactHeight });
           await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-          const afterCompact = await readState();
-          expect(afterCompact).not.toBeNull();
-          expect(afterCompact!.isCompact).toBe(true);
-          expect(afterCompact!.query).toBe('report');
-          expect(afterCompact!.searchFocused).toBe(true);
-          expect(afterCompact!.bodyScrollTop).toBeGreaterThan(0);
-          expect(afterCompact!.topVisibleId).toBe(before!.topVisibleId);
+          const afterCompact = await readState(zoom);
+          expect(afterCompact, `${label} compact`).not.toBeNull();
+          expect(afterCompact!.isCompact, `${label} is compact`).toBe(true);
+          expect(afterCompact!.query, `${label} compact query`).toBe('report');
+          expect(afterCompact!.searchFocused, `${label} compact focus`).toBe(true);
+          expect(afterCompact!.bodyScrollTop, `${label} compact scroll`).toBeGreaterThan(0);
+          expect(afterCompact!.topVisibleId, `${label} compact anchor`).toBe(before!.topVisibleId);
+          expect(Math.abs(afterCompact!.topVisibleOffsetLayout! - before!.topVisibleOffsetLayout!), `${label} compact offset`).toBeLessThanOrEqual(2);
 
-          // Mobile compact (620x300) -> desktop portal normal (720x620)
+          // Mobile compact (620xcompactHeight) -> desktop portal normal (720x620)
           await page.setViewportSize({ width: 720, height: 620 });
           await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-          const afterDesktop = await readState();
-          expect(afterDesktop).not.toBeNull();
-          expect(afterDesktop!.isDesktopPortal).toBe(true);
-          expect(afterDesktop!.position).toBe('fixed');
-          expect(afterDesktop!.isCompact).toBe(false);
-          expect(afterDesktop!.query).toBe('report');
-          expect(afterDesktop!.searchFocused).toBe(true);
-          expect(afterDesktop!.selectionStart).toBe(2);
-          expect(afterDesktop!.selectionEnd).toBe(5);
-          expect(afterDesktop!.listScrollTop).toBeGreaterThan(0);
-          expect(afterDesktop!.topVisibleId).toBe(before!.topVisibleId);
+          const afterDesktop = await readState(zoom);
+          expect(afterDesktop, `${label} restored desktop`).not.toBeNull();
+          expect(afterDesktop!.isDesktopPortal, `${label} restored portal`).toBe(true);
+          expect(afterDesktop!.position, `${label} restored pos`).toBe('fixed');
+          expect(afterDesktop!.isCompact, `${label} restored normal`).toBe(false);
+          expect(afterDesktop!.query, `${label} restored query`).toBe('report');
+          expect(afterDesktop!.searchFocused, `${label} restored focus`).toBe(true);
+          expect(afterDesktop!.selectionStart, `${label} restored selStart`).toBe(2);
+          expect(afterDesktop!.selectionEnd, `${label} restored selEnd`).toBe(5);
+          expect(afterDesktop!.topVisibleId, `${label} restored anchor`).toBe(before!.topVisibleId);
+          expect(Math.abs(afterDesktop!.topVisibleOffsetLayout! - before!.topVisibleOffsetLayout!), `${label} restored offset`).toBeLessThanOrEqual(2);
+          expect(Math.abs(afterDesktop!.listScrollTop - before!.listScrollTop), `${label} restored scrollTop`).toBeLessThanOrEqual(2);
 
           // Closing via Escape cleanly removes panel
           await page.keyboard.press('Escape');
