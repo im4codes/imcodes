@@ -2507,4 +2507,125 @@ describe('machine-admission-cache', () => {
       vi.useRealTimers();
     }
   });
+
+  it('R4 P0-1: blocks POST and /list when real share expires during the final post-recheck DB epoch reads, with unexpired and permanent owner controls', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseTime = new Date('2026-12-25T13:00:00Z').getTime();
+      vi.setSystemTime(baseTime);
+
+      const runCase = async (opts: {
+        path: string;
+        body: Record<string, unknown>;
+        shareExpiresOffsetMs: number | null;
+        advanceOnThirdEpochReadMs: number;
+      }) => {
+        vi.setSystemTime(baseTime);
+        const state = createMockState();
+        seedBasicOwnerTopology(state);
+        if (opts.shareExpiresOffsetMs !== null) {
+          state.servers.get('tgt-1')!.user_id = 'actor-2';
+          state.shares.push({
+            id: 'sh-exp-final',
+            server_id: 'tgt-1',
+            target_user_id: 'owner-1',
+            target_kind: 'server',
+            target_ref: 'tgt-1',
+            role: 'participant',
+            exec_granted: true,
+            expires_at: String(baseTime + opts.shareExpiresOffsetMs),
+            revoked_at: null,
+            created_at: baseTime - 1_000,
+          });
+        }
+
+        let recordCalled = false;
+        let afterRecordEpochReads = 0;
+        const origQueryOne = state.db.queryOne.bind(state.db);
+        state.db.queryOne = async <T>(sql: string, params: unknown[] = []): Promise<T | null> => {
+          const lower = sql.replace(/\s+/g, ' ').trim().toLowerCase();
+          if (lower.includes('from machine_admission_epochs') && lower.includes('coalesce(sum(epoch), 0)')) {
+            if (recordCalled) {
+              afterRecordEpochReads += 1;
+              if (afterRecordEpochReads === 3 && opts.advanceOnThirdEpochReadMs > 0) {
+                vi.advanceTimersByTime(opts.advanceOnThirdEpochReadMs);
+              }
+            }
+            return { epoch: '1' } as T;
+          }
+          return origQueryOne<T>(sql, params);
+        };
+
+        const settled: string[] = [];
+        const dispatchCount = { n: 0 };
+        let recordedAccessSource: string | null = null;
+        const app = buildExecApp(state, {
+          record: async (_db, intent) => {
+            recordedAccessSource = intent.accessSource ?? null;
+            recordCalled = true;
+            invalidateMachineAdmissionCache(state.db, { serverId: 'tgt-1', reason: 'force_fallback' });
+            return { admissionEpoch: 1, authEpoch: 1 };
+          },
+          settle: async (_db, _cid, outcome) => { settled.push(outcome); },
+        }, dispatchCount);
+
+        const res = await app.request(opts.path, {
+          method: 'POST',
+          headers: daemonHeaders('src-1', 'tok-src-1'),
+          body: JSON.stringify(opts.body),
+        });
+        return { status: res.status, dispatch: dispatchCount.n, settled, recordedAccessSource, afterRecordEpochReads };
+      };
+
+      // 1) POST / share expiring at T+200, final epoch read advances clock by 201ms -> MUST block 403, 0 dispatch, not_dispatched!
+      const expiredPost = await runCase({
+        path: '/api/machine/exec?serverId=tgt-1',
+        body: { command: 'echo must-not-run' },
+        shareExpiresOffsetMs: 200,
+        advanceOnThirdEpochReadMs: 201,
+      });
+      expect(expiredPost.recordedAccessSource).toBe('share');
+      expect(expiredPost.afterRecordEpochReads).toBe(4);
+      expect(expiredPost.status).toBe(403);
+      expect(expiredPost.dispatch).toBe(0);
+      expect(expiredPost.settled).toEqual(['not_dispatched']);
+
+      // 2) Shared control route (/list) expiring during final epoch read -> MUST also block 403, 0 dispatch, not_dispatched!
+      const expiredList = await runCase({
+        path: '/api/machine/exec/list?serverId=tgt-1',
+        body: {},
+        shareExpiresOffsetMs: 200,
+        advanceOnThirdEpochReadMs: 201,
+      });
+      expect(expiredList.recordedAccessSource).toBe('share');
+      expect(expiredList.afterRecordEpochReads).toBe(4);
+      expect(expiredList.status).toBe(403);
+      expect(expiredList.dispatch).toBe(0);
+      expect(expiredList.settled).toEqual(['not_dispatched']);
+
+      // 3) Unexpired share control (clock advances only 100ms < 200ms) -> 200, dispatch 1!
+      const unexpiredShare = await runCase({
+        path: '/api/machine/exec?serverId=tgt-1',
+        body: { command: 'echo still-valid' },
+        shareExpiresOffsetMs: 200,
+        advanceOnThirdEpochReadMs: 100,
+      });
+      expect(unexpiredShare.status).toBe(200);
+      expect(unexpiredShare.dispatch).toBe(1);
+      expect(unexpiredShare.settled).toEqual(['completed']);
+
+      // 4) Permanent owner control delayed 5001ms inside final epoch read -> 200, dispatch 1!
+      const slowOwner = await runCase({
+        path: '/api/machine/exec?serverId=tgt-1',
+        body: { command: 'echo permanent-owner' },
+        shareExpiresOffsetMs: null,
+        advanceOnThirdEpochReadMs: 5_001,
+      });
+      expect(slowOwner.status).toBe(200);
+      expect(slowOwner.dispatch).toBe(1);
+      expect(slowOwner.settled).toEqual(['completed']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

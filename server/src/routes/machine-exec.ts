@@ -470,25 +470,6 @@ async function verifyAdmissionAfterIntent(
       return { ok: false, reason: recheckReason, error: recheck.reason };
     }
 
-    // Re-check ONLY real authorization expiry (shares/grants) and grant liveness using a FRESH clock.
-    // Never reject a permanent owner/group grant merely because the 5s cache TTL elapsed during a slow DB query.
-    const postRecheckNow = Date.now();
-    const recheckTargetExp = parseFiniteAccessExpiry(recheck.target.access_expires_at);
-    const recheckAuthExp = getAdmissionAuthExpiry(recheck);
-    const recheckTokenLive = !params.admissionInput.token || isTurnAuthorityGrantActive(params.admissionInput.token, postRecheckNow);
-    if (
-      !recheckTokenLive
-      || (recheckTargetExp !== undefined && recheckTargetExp <= postRecheckNow)
-      || (recheckAuthExp !== undefined && recheckAuthExp <= postRecheckNow)
-    ) {
-      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
-      if (!recheckTokenLive) {
-        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
-        return { ok: false, reason: 'scoped_auth', error: 'turn_authority_expired' };
-      }
-      return { ok: false, reason: 'target_forbidden', error: 'access_expired_during_recheck' };
-    }
-
     // Verify both local invalidation epochs AND authoritative DB epochs remained unchanged during the slow recheck
     // (catches concurrent cross-Pod revocations even when PG NOTIFY is dropped!).
     const [attemptAdmDbAfter, attemptAuthDbAfter] = await Promise.all([
@@ -509,9 +490,30 @@ async function verifyAdmissionAfterIntent(
         targetOwnerUserId: recheck.target.user_id,
         delegatedActorUserId: recheck.delegatedActorUserId,
       });
-    if (!changedDuringRecheck) {
-      return { ok: true };
+    if (changedDuringRecheck) {
+      continue;
     }
+
+    // Re-check ONLY real authorization expiry (shares/grants) and grant liveness AFTER the final await,
+    // immediately before `return { ok: true }` with ZERO async gap left.
+    // Never reject a permanent owner/group grant merely because the 5s cache TTL elapsed during a slow DB query.
+    const postRecheckNow = Date.now();
+    const recheckTargetExp = parseFiniteAccessExpiry(recheck.target.access_expires_at);
+    const recheckAuthExp = getAdmissionAuthExpiry(recheck);
+    const recheckTokenLive = !params.admissionInput.token || isTurnAuthorityGrantActive(params.admissionInput.token, postRecheckNow);
+    if (
+      !recheckTokenLive
+      || (recheckTargetExp !== undefined && recheckTargetExp <= postRecheckNow)
+      || (recheckAuthExp !== undefined && recheckAuthExp <= postRecheckNow)
+    ) {
+      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+      if (!recheckTokenLive) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+        return { ok: false, reason: 'scoped_auth', error: 'turn_authority_expired' };
+      }
+      return { ok: false, reason: 'target_forbidden', error: 'access_expired_during_recheck' };
+    }
+    return { ok: true };
   }
 
   await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
