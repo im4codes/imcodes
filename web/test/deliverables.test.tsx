@@ -484,7 +484,7 @@ describe('DeliverablesBar', () => {
     expect(view100.getByTestId('deliverables-count-sup').textContent).toBe('99+');
   });
 
-  it('clamps --deliverables-panel-max-h to the visible .chat-main and visualViewport bounds, and cleans up on close/unmount', () => {
+  it('clamps --deliverables-panel-max-h to the visible .chat-main and visualViewport bounds on mobile, and cleans up on close/unmount', () => {
     const props = baseProps();
     const wrapper = document.createElement('div');
     wrapper.className = 'chat-main';
@@ -492,10 +492,13 @@ describe('DeliverablesBar', () => {
 
     const origRect = Element.prototype.getBoundingClientRect;
     const origVV = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    const origInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
     const vvListeners = new Map<string, Set<EventListener>>();
     const mockVV = {
       height: 700,
+      width: 390,
       offsetTop: 0,
+      offsetLeft: 0,
       addEventListener: vi.fn((type: string, cb: EventListener) => {
         if (!vvListeners.has(type)) vvListeners.set(type, new Set());
         vvListeners.get(type)!.add(cb);
@@ -504,6 +507,7 @@ describe('DeliverablesBar', () => {
         vvListeners.get(type)?.delete(cb);
       }),
     };
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     Object.defineProperty(window, 'visualViewport', { configurable: true, value: mockVV });
 
     let containerBottom = 560;
@@ -520,6 +524,8 @@ describe('DeliverablesBar', () => {
     try {
       const view = render(h(DeliverablesBar, { ...props, expanded: true }), { container: wrapper });
       const panel = view.getByTestId('deliverables-panel') as HTMLElement;
+      expect(panel.classList.contains('is-desktop-portal')).toBe(false);
+      expect(panel.parentElement).not.toBe(document.body);
       // min(560, 700) - 147 - 8 = 405
       expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('405px');
 
@@ -560,6 +566,152 @@ describe('DeliverablesBar', () => {
       Element.prototype.getBoundingClientRect = origRect;
       if (origVV) Object.defineProperty(window, 'visualViewport', origVV);
       else delete (window as { visualViewport?: unknown }).visualViewport;
+      if (origInnerWidth) Object.defineProperty(window, 'innerWidth', origInnerWidth);
+      wrapper.remove();
+    }
+  });
+
+  it('portals wide full-height panel to document.body on desktop, handles zoom/interactions/resize/subcard isolation', () => {
+    const props = baseProps();
+    const wrapper = document.createElement('div');
+    wrapper.className = 'chat-main';
+    const titlebar = document.createElement('div');
+    titlebar.className = 'chat-titlebar';
+    wrapper.appendChild(titlebar);
+    document.body.appendChild(wrapper);
+
+    const origRect = Element.prototype.getBoundingClientRect;
+    const origVV = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    const origInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const origInnerHeight = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+    const mockVV = {
+      height: 800,
+      width: 1280,
+      offsetTop: 0,
+      offsetLeft: 0,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: mockVV });
+
+    let chatLeft = 240;
+    let chatRight = 1280;
+    let chatBottom = 720; // smaller than viewport to verify portal is NOT clamped to .chat-main bottom
+    let titlebarBottom = 40;
+    Element.prototype.getBoundingClientRect = function mockGetRect() {
+      if (this === wrapper) {
+        return { top: 0, left: chatLeft, right: chatRight, bottom: chatBottom, width: chatRight - chatLeft, height: chatBottom, x: chatLeft, y: 0, toJSON: () => {} } as DOMRect;
+      }
+      if (this === titlebar) {
+        return { top: 0, left: chatLeft, right: chatRight, bottom: titlebarBottom, width: chatRight - chatLeft, height: titlebarBottom, x: chatLeft, y: 0, toJSON: () => {} } as DOMRect;
+      }
+      if ((this as HTMLElement).classList?.contains('deliverables-panel')) {
+        return { top: titlebarBottom + 4, left: chatLeft + 8, right: chatRight - 8, bottom: 788, width: chatRight - chatLeft - 16, height: 788 - titlebarBottom - 4, x: chatLeft + 8, y: titlebarBottom + 4, toJSON: () => {} } as DOMRect;
+      }
+      return origRect.call(this);
+    };
+
+    try {
+      const view = render(h(DeliverablesBar, { ...props, expanded: true }), {
+        container: titlebar,
+        baseElement: document.body,
+      });
+      let panel = view.getByTestId('deliverables-panel') as HTMLElement;
+      expect(titlebar.querySelector('[data-testid="deliverables-panel"]')).toBeNull();
+      expect(panel.parentElement).toBe(document.body);
+      expect(panel.classList.contains('is-desktop-portal')).toBe(true);
+      expect(panel.style.top).toBe('44px');
+      expect(panel.style.left).toBe('248px');
+      expect(panel.style.right).toBe('auto');
+      // Capped at 720px on wide screens (available chat width is 1024px)
+      expect(panel.style.width).toBe('720px');
+      // 800 - 44 - 12 = 744px (reaches viewport bottom, NOT clamped to chatBottom=720)
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('744px');
+
+      // Narrower desktop chat pane (520px wide -> 504px available) fits inside pane without overflow
+      chatRight = 760;
+      fireEvent(window, new Event('resize'));
+      expect(panel.style.left).toBe('248px');
+      expect(panel.style.width).toBe('504px');
+      chatRight = 1280;
+
+      // 125% zoom (Chromium-scaled rects): converts visual px back to layout px
+      document.documentElement.style.setProperty('--imcodes-ui-zoom', '1.25');
+      window.dispatchEvent(new Event('imcodes:uiScaleChanged'));
+      // top: round(40/1.25 + 4) = 36, left: round(240/1.25 + 8) = 200, right: round(1280/1.25 - 8) = 1016, available = 816 -> capped at 720
+      // vvBottomLayout = 800 / 1.25 = 640, maxH = floor(640 - 36 - 12) = 592
+      expect(panel.style.top).toBe('36px');
+      expect(panel.style.left).toBe('200px');
+      expect(panel.style.width).toBe('720px');
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('592px');
+      document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+
+      // Click inside portaled panel keeps it open
+      fireEvent.click(panel.querySelector('.deliverables-panel-head')!);
+      expect(props.onExpandedChange).not.toHaveBeenCalled();
+
+      // Click on a detached node whose composedPath includes the portaled panel keeps it open
+      const detachedChild = document.createElement('button');
+      const pathClick = new MouseEvent('click', { bubbles: true });
+      Object.defineProperty(pathClick, 'composedPath', { value: () => [detachedChild, panel, document.body, document, window] });
+      document.dispatchEvent(pathClick);
+      expect(props.onExpandedChange).not.toHaveBeenCalled();
+
+      // Click outside both trigger and panel closes it
+      const outside = document.createElement('div');
+      document.body.appendChild(outside);
+      fireEvent.click(outside);
+      expect(props.onExpandedChange).toHaveBeenCalledWith(false);
+      outside.remove();
+
+      // Escape closes it
+      props.onExpandedChange.mockClear();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(props.onExpandedChange).toHaveBeenCalledWith(false);
+
+      // Resizing across 640px switches cleanly to mobile inline and clears portal inline styles
+      chatLeft = 0;
+      chatRight = 390;
+      mockVV.width = 390;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+      fireEvent(window, new Event('resize'));
+      panel = view.getByTestId('deliverables-panel') as HTMLElement;
+      expect(panel.classList.contains('is-desktop-portal')).toBe(false);
+      expect(panel.parentElement).not.toBe(document.body);
+      expect(panel.style.top).toBe('');
+      expect(panel.style.left).toBe('');
+      expect(panel.style.width).toBe('');
+
+      // Closing clears inline vars and unmounts cleanly
+      view.rerender(h(DeliverablesBar, { ...props, expanded: false }));
+      expect(view.queryByTestId('deliverables-panel')).toBeNull();
+      view.unmount();
+
+      // Inside .subcard-preview / .subsession-window stays inline even on 1280px desktop
+      chatLeft = 240;
+      chatRight = 1280;
+      mockVV.width = 1280;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+      for (const hostCls of ['subcard-preview', 'subsession-window']) {
+        const subHost = document.createElement('div');
+        subHost.className = hostCls;
+        document.body.appendChild(subHost);
+        const subView = render(h(DeliverablesBar, { ...props, expanded: true }), { container: subHost });
+        const subPanel = subView.getByTestId('deliverables-panel') as HTMLElement;
+        expect(subPanel.classList.contains('is-desktop-portal'), hostCls).toBe(false);
+        expect(subPanel.parentElement, hostCls).not.toBe(document.body);
+        subView.unmount();
+        subHost.remove();
+      }
+    } finally {
+      document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+      Element.prototype.getBoundingClientRect = origRect;
+      if (origVV) Object.defineProperty(window, 'visualViewport', origVV);
+      else delete (window as { visualViewport?: unknown }).visualViewport;
+      if (origInnerWidth) Object.defineProperty(window, 'innerWidth', origInnerWidth);
+      if (origInnerHeight) Object.defineProperty(window, 'innerHeight', origInnerHeight);
       wrapper.remove();
     }
   });

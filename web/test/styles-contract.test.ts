@@ -4577,7 +4577,7 @@ describe('styles.css regression contracts', () => {
     expect(body).toMatch(/z-index:\s*calc\(var\(--mobile-fullscreen-window-z\)\s*\+\s*10\)\s*!important/);
   });
 
-  it('anchors .deliverables-panel below .chat-titlebar on desktop and mobile instead of fixed top: 52px', () => {
+  it('anchors .deliverables-panel below .chat-titlebar and portals 720px-capped full-height panel on desktop', () => {
     const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 
@@ -4596,8 +4596,23 @@ describe('styles.css regression contracts', () => {
     expect(panelRule![1]).toMatch(/top\s*:\s*calc\(100%\s*\+\s*4px\)/);
     expect(panelRule![1]).toMatch(/left\s*:\s*8px/);
     expect(panelRule![1]).toMatch(/right\s*:\s*8px/);
-    expect(panelRule![1]).toMatch(/max-width\s*:\s*min\(560px,\s*calc\(100%\s*-\s*16px\)\)/);
+    expect(panelRule![1]).toMatch(/max-width\s*:\s*min\(720px,\s*calc\(100%\s*-\s*16px\)\)/);
+    expect(panelRule![1]).not.toMatch(/560px/);
     expect(panelRule![1]).toMatch(/--deliverables-panel-max-h/);
+
+    // Desktop portaled panel uses fixed positioning below titlebar with 720px cap and sits below modal/overlay layers
+    const portalRule = css.match(/\.deliverables-panel\.is-desktop-portal\s*\{([^}]*)\}/);
+    expect(portalRule).not.toBeNull();
+    expect(portalRule![1]).toMatch(/position\s*:\s*fixed/);
+    expect(portalRule![1]).toMatch(/right\s*:\s*auto/);
+    expect(portalRule![1]).toMatch(/max-width\s*:\s*720px/);
+    expect(portalRule![1]).toMatch(/box-sizing\s*:\s*border-box/);
+    const portalZ = Number(portalRule![1].match(/z-index\s*:\s*(\d+)/)?.[1]);
+    expect(portalZ).toBe(250);
+    expect(portalZ).toBeLessThan(300);
+    expect(portalZ).toBeLessThan(1000);
+    expect(portalZ).toBeLessThan(9999);
+    expect(css).toMatch(/\.deliverables-panel\.is-desktop-portal\s+\.deliverables-item-chip\s*\{[^}]*max-width:\s*320px/);
 
     const mobileBlocks = extractBalancedAtRuleBlocks(css, /@media\s*\(max-width:\s*640px\)/).join('\n');
     const mobilePanelRule = mobileBlocks.match(/\.deliverables-panel\s*\{([^}]*)\}/);

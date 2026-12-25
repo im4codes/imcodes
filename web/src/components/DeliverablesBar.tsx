@@ -1,3 +1,4 @@
+import { createPortal } from 'preact/compat';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
@@ -63,6 +64,19 @@ export interface DeliverablesBarProps {
 
 const PREVIEW_CHIP_LIMIT = 4;
 const DELIVERABLES_PANEL_COMPACT_MAX_H_PX = 280;
+const DESKTOP_PORTAL_MEDIA_QUERY = '(max-width: 640px)';
+const DESKTOP_PORTAL_SIDE_GUTTER_PX = 8;
+const DESKTOP_PORTAL_TOP_GAP_PX = 4;
+const DESKTOP_PORTAL_BOTTOM_GUTTER_PX = 12;
+const DESKTOP_PANEL_MAX_WIDTH_PX = 720;
+
+function readIsMobileViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function') {
+    return window.matchMedia(DESKTOP_PORTAL_MEDIA_QUERY).matches;
+  }
+  return window.innerWidth <= 640;
+}
 
 export function DeliverablesBar({
   expanded,
@@ -114,7 +128,49 @@ export function DeliverablesBar({
   const [focusedRecord, setFocusedRecord] = useState<DeliverableRecord | null>(null);
   const [focusLoading, setFocusLoading] = useState(false);
   const [focusNotFound, setFocusNotFound] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => readIsMobileViewport());
+  const [insideSubcardWindow, setInsideSubcardWindow] = useState<boolean>(false);
   const focusSeqRef = useRef(0);
+
+  useLayoutEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const syncViewport = () => {
+      const next = readIsMobileViewport();
+      setIsMobileViewport((prev) => (prev === next ? prev : next));
+    };
+    syncViewport();
+    const mql = typeof window.matchMedia === 'function'
+      ? window.matchMedia(DESKTOP_PORTAL_MEDIA_QUERY)
+      : null;
+    if (mql) {
+      if (typeof mql.addEventListener === 'function') mql.addEventListener('change', syncViewport);
+      else if (typeof mql.addListener === 'function') mql.addListener(syncViewport);
+    }
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener(UI_SCALE_EVENT, syncViewport);
+    return () => {
+      if (mql) {
+        if (typeof mql.removeEventListener === 'function') mql.removeEventListener('change', syncViewport);
+        else if (typeof mql.removeListener === 'function') mql.removeListener(syncViewport);
+      }
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener(UI_SCALE_EVENT, syncViewport);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const inside = Boolean(barRef.current?.closest('.subcard-preview, .subsession-window'));
+    setInsideSubcardWindow((prev) => (prev === inside ? prev : inside));
+  }, [expanded]);
+
+  const effectiveInsideSubcard = barRef.current
+    ? Boolean(barRef.current.closest('.subcard-preview, .subsession-window'))
+    : insideSubcardWindow;
+  const useDesktopPortal = expanded
+    && !isMobileViewport
+    && !effectiveInsideSubcard
+    && typeof document !== 'undefined'
+    && Boolean(document.body);
 
   useEffect(() => {
     setPageJumpInput(String(page));
@@ -143,7 +199,7 @@ export function DeliverablesBar({
       setFocusedRecord(null);
       setFocusLoading(false);
       setFocusNotFound(false);
-      const cardEl = barRef.current?.querySelector(`[data-deliverable-id="${focusDeliverableId}"]`);
+      const cardEl = panelRef.current?.querySelector(`[data-deliverable-id="${focusDeliverableId}"]`);
       if (cardEl && typeof (cardEl as HTMLElement).scrollIntoView === 'function') {
         (cardEl as HTMLElement).scrollIntoView({ block: 'nearest' });
       }
@@ -171,7 +227,21 @@ export function DeliverablesBar({
   useLayoutEffect(() => {
     if (!expanded) return undefined;
     const onClickOutside = (event: MouseEvent) => {
-      if (!barRef.current?.contains(event.target as Node)) onExpandedChange(false);
+      const target = event.target as Node | null;
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : null;
+      const inBar = Boolean(
+        barRef.current && (
+          (target && barRef.current.contains(target))
+          || (path && path.includes(barRef.current))
+        ),
+      );
+      const inPanel = Boolean(
+        panelRef.current && (
+          (target && panelRef.current.contains(target))
+          || (path && path.includes(panelRef.current))
+        ),
+      );
+      if (!inBar && !inPanel) onExpandedChange(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -192,21 +262,103 @@ export function DeliverablesBar({
     const panel = panelRef.current;
     if (!expanded || !panel) return undefined;
 
-    const container = barRef.current?.closest('.chat-main, .chat-view-wrap') as HTMLElement | null;
-    const updateMaxHeight = () => {
-      const containerRect = container?.getBoundingClientRect();
+    const chatPane = barRef.current?.closest('.chat-main, .chat-view-wrap') as HTMLElement | null;
+    const titlebar = barRef.current?.closest('.chat-titlebar') as HTMLElement | null;
+    const clearLayoutStyles = () => {
+      panel.style.removeProperty('top');
+      panel.style.removeProperty('left');
+      panel.style.removeProperty('right');
+      panel.style.removeProperty('width');
+      panel.style.removeProperty('--deliverables-panel-max-h');
+      panel.classList.remove('is-compact');
+    };
+
+    const updateLayout = () => {
+      const cssZoom = getActiveCssZoom(panel.ownerDocument);
+      const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+
+      if (useDesktopPortal) {
+        const chatPaneRect = chatPane?.getBoundingClientRect();
+        const titlebarRect = titlebar?.getBoundingClientRect();
+        const barRect = barRef.current?.getBoundingClientRect();
+        const hasChatRect = Boolean(
+          chatPaneRect && (chatPaneRect.width > 0 || chatPaneRect.height > 0 || chatPaneRect.bottom > 0),
+        );
+        const anchorRect = titlebarRect && (titlebarRect.height > 0 || titlebarRect.bottom > 0)
+          ? titlebarRect
+          : (barRect && (barRect.height > 0 || barRect.bottom > 0) ? barRect : null);
+        // Skip in jsdom or hidden layouts where DOM geometry is zero.
+        if (!hasChatRect && !anchorRect) {
+          clearLayoutStyles();
+          return;
+        }
+        const fallbackEls = [chatPane, titlebar].filter(Boolean) as HTMLElement[];
+        const rectToLayout = getDomRectToLayoutScale(panel, fallbackEls.length > 0 ? fallbackEls : undefined);
+        const viewportWidthVisual = vv
+          ? vv.offsetLeft + vv.width
+          : (typeof window !== 'undefined' ? window.innerWidth : 0);
+        const viewportHeightVisual = vv
+          ? vv.offsetTop + vv.height
+          : (typeof window !== 'undefined' ? window.innerHeight : 0);
+        const viewportWidthLayout = viewportWidthVisual / cssZoom;
+        const vvBottomLayout = viewportHeightVisual / cssZoom;
+
+        const panelTopLayout = anchorRect
+          ? Math.max(8, Math.round(anchorRect.bottom / rectToLayout + DESKTOP_PORTAL_TOP_GAP_PX))
+          : 8;
+        const maxRightLayout = Math.max(
+          DESKTOP_PORTAL_SIDE_GUTTER_PX,
+          Math.floor(viewportWidthLayout - DESKTOP_PORTAL_SIDE_GUTTER_PX),
+        );
+        const rawLeftLayout = chatPaneRect && chatPaneRect.width > 0
+          ? chatPaneRect.left / rectToLayout + DESKTOP_PORTAL_SIDE_GUTTER_PX
+          : DESKTOP_PORTAL_SIDE_GUTTER_PX;
+        const rawRightLayout = chatPaneRect && chatPaneRect.width > 0
+          ? chatPaneRect.right / rectToLayout - DESKTOP_PORTAL_SIDE_GUTTER_PX
+          : viewportWidthLayout - DESKTOP_PORTAL_SIDE_GUTTER_PX;
+        const panelLeftLayout = Math.max(
+          DESKTOP_PORTAL_SIDE_GUTTER_PX,
+          Math.min(maxRightLayout, Math.round(rawLeftLayout)),
+        );
+        const panelRightLayout = Math.max(
+          panelLeftLayout,
+          Math.min(maxRightLayout, Math.round(rawRightLayout)),
+        );
+        const maxViewportWidthLayout = Math.max(
+          0,
+          Math.floor(viewportWidthLayout - DESKTOP_PORTAL_SIDE_GUTTER_PX * 2),
+        );
+        const panelWidthLayout = Math.max(
+          0,
+          Math.min(DESKTOP_PANEL_MAX_WIDTH_PX, maxViewportWidthLayout, panelRightLayout - panelLeftLayout),
+        );
+
+        panel.style.top = `${panelTopLayout}px`;
+        panel.style.left = `${panelLeftLayout}px`;
+        panel.style.right = 'auto';
+        panel.style.width = `${panelWidthLayout}px`;
+
+        const rawAvailableLayout = Math.floor(vvBottomLayout - panelTopLayout - DESKTOP_PORTAL_BOTTOM_GUTTER_PX);
+        if (!Number.isFinite(rawAvailableLayout) || rawAvailableLayout <= 0) {
+          panel.style.removeProperty('--deliverables-panel-max-h');
+          panel.classList.remove('is-compact');
+          return;
+        }
+        panel.style.setProperty('--deliverables-panel-max-h', `${rawAvailableLayout}px`);
+        panel.classList.toggle('is-compact', rawAvailableLayout <= DELIVERABLES_PANEL_COMPACT_MAX_H_PX);
+        return;
+      }
+
+      const containerRect = chatPane?.getBoundingClientRect();
       const panelRect = panel.getBoundingClientRect();
       // Skip in jsdom or hidden layouts where DOM geometry is zero.
       if (!containerRect || (containerRect.height === 0 && containerRect.bottom === 0)) {
-        panel.style.removeProperty('--deliverables-panel-max-h');
-        panel.classList.remove('is-compact');
+        clearLayoutStyles();
         return;
       }
-      const cssZoom = getActiveCssZoom(panel.ownerDocument);
-      const rectToLayout = getDomRectToLayoutScale(panel, container ? [container] : undefined);
+      const rectToLayout = getDomRectToLayoutScale(panel, chatPane ? [chatPane] : undefined);
       const panelTopLayout = panelRect.top / rectToLayout;
       const containerBottomLayout = containerRect.bottom / rectToLayout;
-      const vv = typeof window !== 'undefined' ? window.visualViewport : null;
       const vvBottomVisual = vv
         ? vv.offsetTop + vv.height
         : (typeof window !== 'undefined' ? window.innerHeight : containerRect.bottom * (cssZoom / rectToLayout));
@@ -222,31 +374,48 @@ export function DeliverablesBar({
       panel.classList.toggle('is-compact', rawAvailableLayout <= DELIVERABLES_PANEL_COMPACT_MAX_H_PX);
     };
 
-    updateMaxHeight();
+    const onScroll = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target && panel.contains(target)) return;
+      updateLayout();
+    };
+
+    updateLayout();
     let ro: ResizeObserver | null = null;
-    if (container && typeof ResizeObserver === 'function') {
-      ro = new ResizeObserver(updateMaxHeight);
-      ro.observe(container);
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(updateLayout);
+      if (chatPane) ro.observe(chatPane);
+      if (useDesktopPortal) {
+        if (titlebar) ro.observe(titlebar);
+        if (typeof document !== 'undefined' && document.documentElement) {
+          ro.observe(document.documentElement);
+        }
+      }
     }
     const vv = typeof window !== 'undefined' ? window.visualViewport : null;
     if (typeof window !== 'undefined') {
-      window.addEventListener('resize', updateMaxHeight);
-      window.addEventListener(UI_SCALE_EVENT, updateMaxHeight);
+      window.addEventListener('resize', updateLayout);
+      window.addEventListener(UI_SCALE_EVENT, updateLayout);
+      if (useDesktopPortal) {
+        window.addEventListener('scroll', onScroll, { capture: true, passive: true });
+      }
     }
-    vv?.addEventListener('resize', updateMaxHeight);
-    vv?.addEventListener('scroll', updateMaxHeight);
+    vv?.addEventListener('resize', updateLayout);
+    vv?.addEventListener('scroll', updateLayout);
     return () => {
       ro?.disconnect();
       if (typeof window !== 'undefined') {
-        window.removeEventListener('resize', updateMaxHeight);
-        window.removeEventListener(UI_SCALE_EVENT, updateMaxHeight);
+        window.removeEventListener('resize', updateLayout);
+        window.removeEventListener(UI_SCALE_EVENT, updateLayout);
+        if (useDesktopPortal) {
+          window.removeEventListener('scroll', onScroll, true);
+        }
       }
-      vv?.removeEventListener('resize', updateMaxHeight);
-      vv?.removeEventListener('scroll', updateMaxHeight);
-      panel.style.removeProperty('--deliverables-panel-max-h');
-      panel.classList.remove('is-compact');
+      vv?.removeEventListener('resize', updateLayout);
+      vv?.removeEventListener('scroll', updateLayout);
+      clearLayoutStyles();
     };
-  }, [expanded]);
+  }, [expanded, useDesktopPortal]);
 
   useEffect(() => {
     if (!expanded || !focusDeliverableId) return undefined;
@@ -667,39 +836,16 @@ export function DeliverablesBar({
     );
   };
 
-  return (
-    <section
-      ref={barRef}
-      class={`deliverables-bar${expanded ? ' expanded' : ''}`}
+  const panelNode = expanded ? (
+    <div
+      ref={panelRef}
+      class={`deliverables-panel${useDesktopPortal ? ' is-desktop-portal' : ''}`}
+      data-testid="deliverables-panel"
+      role="dialog"
       aria-label={t('deliverables.title')}
+      onClick={(e) => e.stopPropagation()}
     >
-      <button
-        type="button"
-        class="deliverables-trigger"
-        data-testid="deliverables-trigger"
-        aria-expanded={expanded}
-        aria-label={t('deliverables.summary', { count: counts.total })}
-        title={t('deliverables.summary', { count: counts.total })}
-        onClick={() => onExpandedChange(!expanded)}
-      >
-        <span class="deliverables-trigger-icon" aria-hidden="true">📦</span>
-        {supText && (
-          <sup class="deliverables-count-sup" data-testid="deliverables-count-sup">
-            {supText}
-          </sup>
-        )}
-      </button>
-
-      {expanded && (
-        <div
-          ref={panelRef}
-          class="deliverables-panel"
-          data-testid="deliverables-panel"
-          role="dialog"
-          aria-label={t('deliverables.title')}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div class="deliverables-panel-head">
+      <div class="deliverables-panel-head">
             <strong>{t('deliverables.title')}</strong>
             <div class="deliverables-panel-head-actions">
               <button
@@ -858,9 +1004,34 @@ export function DeliverablesBar({
             <span class="deliverables-total-count">
               {t('deliverables.totalCount', { count: total })}
             </span>
-          </div>
-        </div>
-      )}
+      </div>
+    </div>
+  ) : null;
+
+  return (
+    <section
+      ref={barRef}
+      class={`deliverables-bar${expanded ? ' expanded' : ''}`}
+      aria-label={t('deliverables.title')}
+    >
+      <button
+        type="button"
+        class="deliverables-trigger"
+        data-testid="deliverables-trigger"
+        aria-expanded={expanded}
+        aria-label={t('deliverables.summary', { count: counts.total })}
+        title={t('deliverables.summary', { count: counts.total })}
+        onClick={() => onExpandedChange(!expanded)}
+      >
+        <span class="deliverables-trigger-icon" aria-hidden="true">📦</span>
+        {supText && (
+          <sup class="deliverables-count-sup" data-testid="deliverables-count-sup">
+            {supText}
+          </sup>
+        )}
+      </button>
+
+      {useDesktopPortal ? createPortal(panelNode, document.body) : panelNode}
     </section>
   );
 }

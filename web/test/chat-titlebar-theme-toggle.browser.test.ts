@@ -38,7 +38,7 @@ const TEST_HTML = `<!doctype html>
 </html>`;
 
 describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Chromium', () => {
-  it('keeps Aa, icon theme toggle, branch chip/icon, pins, usage, TTS, top actions, and collapsed task strip non-overlapping across 320px-1024px', { timeout: 60_000 }, async () => {
+  it('keeps Aa, icon theme toggle, branch chip/icon, pins, usage, TTS, top actions, and collapsed task strip non-overlapping across 320px-1024px', { timeout: 90_000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -511,6 +511,10 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
         theme: 'dark' | 'light';
         zoom?: number;
         keyboardHeightPx?: number;
+        sidebarWidthPx?: number;
+        bottomDockPx?: number;
+        itemCount?: number;
+        checkInteractions?: boolean;
       }> = [
         { label: 'iphone-dark-107', width: 390, height: 844, mobile: true, topChromePx: 107, theme: 'dark' },
         { label: 'iphone-light-107', width: 390, height: 844, mobile: true, topChromePx: 107, theme: 'light', keyboardHeightPx: 310 },
@@ -521,8 +525,47 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
         { label: 'split-680-dark', width: 680, height: 700, mobile: false, topChromePx: 0, theme: 'dark' },
         { label: 'split-680-dark-zoom125', width: 680, height: 700, mobile: false, topChromePx: 0, theme: 'dark', zoom: 1.25 },
         { label: 'split-720-light', width: 720, height: 700, mobile: false, topChromePx: 0, theme: 'light' },
-        { label: 'desktop-1280-dark', width: 1280, height: 800, mobile: false, topChromePx: 0, theme: 'dark' },
-        { label: 'desktop-1280-light', width: 1280, height: 800, mobile: false, topChromePx: 0, theme: 'light' },
+        {
+          label: 'desktop-1280-dark',
+          width: 1280,
+          height: 800,
+          mobile: false,
+          topChromePx: 0,
+          theme: 'dark',
+          sidebarWidthPx: 240,
+          bottomDockPx: 60,
+          checkInteractions: true,
+        },
+        {
+          label: 'desktop-1280-light-zoom120',
+          width: 1280,
+          height: 800,
+          mobile: false,
+          topChromePx: 0,
+          theme: 'light',
+          sidebarWidthPx: 240,
+          zoom: 1.2,
+        },
+        {
+          label: 'desktop-1440-dark-zoom085',
+          width: 1440,
+          height: 900,
+          mobile: false,
+          topChromePx: 0,
+          theme: 'dark',
+          sidebarWidthPx: 240,
+          zoom: 0.85,
+        },
+        {
+          label: 'desktop-1280-few-items',
+          width: 1280,
+          height: 800,
+          mobile: false,
+          topChromePx: 0,
+          theme: 'dark',
+          sidebarWidthPx: 240,
+          itemCount: 1,
+        },
       ];
 
       const nextBtnLabel = enLocale.deliverables.pageNext;
@@ -540,13 +583,14 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
           );
           await page.goto('https://imcodes.test/');
           await page.addScriptTag({ content: bundleCode });
+          const caseItems = tc.itemCount != null ? sampleItems.slice(0, tc.itemCount) : sampleItems;
           await page.evaluate((arg) => {
             localStorage.setItem(arg.storageKey, arg.theme);
             document.documentElement.dataset.theme = arg.theme;
             (window as any).__useRealDeliverablesI18n = true;
             (window as any).__fixtureDeliverableItems = arg.items;
-            (window as any).__fixtureDeliverableCount = 32;
-            (window as any).__fixtureDeliverableTotalPages = 2;
+            (window as any).__fixtureDeliverableCount = arg.totalCount;
+            (window as any).__fixtureDeliverableTotalPages = arg.totalPages;
 
             // Install controllable visualViewport wrapper so dynamic keyboard resize tests are deterministic.
             let vvHeight = window.innerHeight;
@@ -584,6 +628,22 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
               document.documentElement.style.setProperty('--imcodes-ui-zoom', String(zoom));
               layout.style.height = `${window.innerHeight / zoom}px`;
             }
+            if (arg.sidebarWidthPx > 0) {
+              const mountRoot = document.getElementById('mount-root')!;
+              layout.style.flexDirection = 'row';
+              const sidebar = document.createElement('aside');
+              sidebar.id = 'simulated-sidebar';
+              sidebar.style.cssText = `position:relative;z-index:20;flex:0 0 ${arg.sidebarWidthPx / zoom}px;width:${arg.sidebarWidthPx / zoom}px;background:#0f172a;`;
+              layout.insertBefore(sidebar, mountRoot);
+              mountRoot.style.minWidth = '0';
+            }
+            if (arg.bottomDockPx > 0) {
+              const mountRoot = document.getElementById('mount-root')!;
+              const dock = document.createElement('div');
+              dock.id = 'simulated-bottom-dock';
+              dock.style.cssText = `position:relative;z-index:15;flex:0 0 ${arg.bottomDockPx / zoom}px;height:${arg.bottomDockPx / zoom}px;background:#111827;`;
+              mountRoot.appendChild(dock);
+            }
             if (arg.topChromePx > 0) {
               const chrome = document.createElement('div');
               chrome.id = 'simulated-top-chrome';
@@ -597,18 +657,28 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
               branch: 'dev',
               events: [{ eventId: 'm1', type: 'assistant.text', ts: 1700000000000, payload: { text: 'hello' } }],
             });
+            if (arg.bottomDockPx > 0) {
+              const mountRoot = document.getElementById('mount-root')!;
+              const dock = document.getElementById('simulated-bottom-dock');
+              if (dock) mountRoot.appendChild(dock);
+            }
           }, {
             storageKey: APP_THEME_STORAGE_KEY,
             theme: tc.theme === 'light' ? APP_THEME_MODE.LIGHT : APP_THEME_MODE.DARK,
-            items: sampleItems,
+            items: caseItems,
+            totalCount: tc.itemCount != null ? tc.itemCount : 32,
+            totalPages: tc.itemCount != null ? 1 : 2,
             topChromePx: tc.topChromePx,
             zoom: tc.zoom,
+            sidebarWidthPx: tc.sidebarWidthPx ?? 0,
+            bottomDockPx: tc.bottomDockPx ?? 0,
           });
 
+          const expectedSup = tc.itemCount != null ? String(tc.itemCount) : '32';
           await page.waitForSelector('[data-testid="deliverables-trigger"]', { timeout: 5_000 });
           await page.waitForFunction(
-            () => document.querySelector('[data-testid="deliverables-count-sup"]')?.textContent === '32',
-            undefined,
+            (supText) => document.querySelector('[data-testid="deliverables-count-sup"]')?.textContent === supText,
+            expectedSup,
             { timeout: 5_000 },
           );
           await page.click('[data-testid="deliverables-trigger"]');
@@ -644,6 +714,9 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             };
             return {
               position: getComputedStyle(panel).position,
+              zIndex: getComputedStyle(panel).zIndex,
+              isDesktopPortal: panel.classList.contains('is-desktop-portal'),
+              parentTag: panel.parentElement?.tagName ?? null,
               isCompact: panel.classList.contains('is-compact'),
               titlebar: rectOf(titlebar),
               chatMain: rectOf(chatMain),
@@ -663,26 +736,56 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
           }, { nextLabel, closeLabel });
 
           const report = await measure(nextBtnLabel, closeBtnLabel);
-          expect(report.position, `${tc.label}: position`).toBe('absolute');
+          const zoom = tc.zoom ?? 1;
           expect(report.panel, tc.label).not.toBeNull();
           expect(report.titlebar, tc.label).not.toBeNull();
           expect(report.chatMain, tc.label).not.toBeNull();
           expect(report.pagination, tc.label).not.toBeNull();
           expect(report.nextBtn, `${tc.label}: nextBtn`).not.toBeNull();
-          expect(report.nextDisabled, `${tc.label}: nextBtn enabled`).toBe(false);
+          if (tc.itemCount == null) {
+            expect(report.nextDisabled, `${tc.label}: nextBtn enabled`).toBe(false);
+          }
 
           expect(report.panel!.top, `${tc.label}: top below titlebar`).toBeGreaterThanOrEqual(report.titlebar!.bottom - 0.5);
-          expect(report.panel!.left, `${tc.label}: left inside titlebar`).toBeGreaterThanOrEqual(report.titlebar!.left - 0.5);
-          expect(report.panel!.right, `${tc.label}: right inside titlebar`).toBeLessThanOrEqual(report.titlebar!.right + 0.5);
           expect(report.panel!.left, `${tc.label}: left inside viewport`).toBeGreaterThanOrEqual(0);
           expect(report.panel!.right, `${tc.label}: right inside viewport`).toBeLessThanOrEqual(tc.width + 0.5);
-          expect(report.panel!.bottom, `${tc.label}: bottom inside chatMain`).toBeLessThanOrEqual(report.chatMain!.bottom + 0.5);
           expect(report.pagination!.bottom, `${tc.label}: pagination inside panel`).toBeLessThanOrEqual(report.panel!.bottom + 0.5);
-          expect(report.pagination!.bottom, `${tc.label}: pagination inside chatMain`).toBeLessThanOrEqual(report.chatMain!.bottom + 0.5);
           expect(report.nextBtn!.bottom, `${tc.label}: nextBtn inside panel`).toBeLessThanOrEqual(report.panel!.bottom + 0.5);
-          if (!tc.mobile) {
-            expect(report.panel!.width, `${tc.label}: desktop max-width`).toBeLessThanOrEqual(560 * (tc.zoom ?? 1) + 0.5);
+
+          if (tc.mobile) {
+            expect(report.position, `${tc.label}: position`).toBe('absolute');
+            expect(report.isDesktopPortal, `${tc.label}: not desktop portal`).toBe(false);
+            expect(report.panel!.left, `${tc.label}: left inside titlebar`).toBeGreaterThanOrEqual(report.titlebar!.left - 0.5);
+            expect(report.panel!.right, `${tc.label}: right inside titlebar`).toBeLessThanOrEqual(report.titlebar!.right + 0.5);
+            expect(report.panel!.bottom, `${tc.label}: bottom inside chatMain`).toBeLessThanOrEqual(report.chatMain!.bottom + 0.5);
+            expect(report.pagination!.bottom, `${tc.label}: pagination inside chatMain`).toBeLessThanOrEqual(report.chatMain!.bottom + 0.5);
+          } else {
+            expect(report.position, `${tc.label}: desktop portal position`).toBe('fixed');
+            expect(report.isDesktopPortal, `${tc.label}: isDesktopPortal class`).toBe(true);
+            expect(report.parentTag, `${tc.label}: portaled to body`).toBe('BODY');
+            expect(Number(report.zIndex), `${tc.label}: zIndex below modals`).toBe(250);
+            expect(report.panel!.left, `${tc.label}: left inside chatMain (no sidebar clipping)`).toBeGreaterThanOrEqual(report.chatMain!.left - 0.5);
+            expect(report.panel!.right, `${tc.label}: right inside chatMain`).toBeLessThanOrEqual(report.chatMain!.right + 0.5);
+            const expectedMaxWidth = 720 * zoom;
+            const expectedWidth = Math.min(expectedMaxWidth, report.chatMain!.width - 16 * zoom);
+            expect(report.panel!.width, `${tc.label}: capped at 720px (layout)`).toBeLessThanOrEqual(expectedMaxWidth + 0.5);
+            expect(report.panel!.width, `${tc.label}: fills min(720, chatMain width)`).toBeGreaterThanOrEqual(expectedWidth - 2);
+            if (tc.width >= 1280) {
+              // Left-aligned near chatMain left gutter, never stretching across entire wide screen
+              expect(report.panel!.left, `${tc.label}: left-aligned to chatMain`).toBeLessThanOrEqual(report.chatMain!.left + 12 * zoom);
+            }
+            if ((tc.itemCount ?? 12) >= 12) {
+              expect(report.panel!.bottom, `${tc.label}: reaches viewport bottom`).toBeGreaterThanOrEqual(tc.height - 24 * zoom);
+              expect(report.panel!.bottom, `${tc.label}: leaves bottom gutter`).toBeLessThanOrEqual(tc.height - 4);
+              if ((tc.bottomDockPx ?? 0) > 0) {
+                expect(report.panel!.bottom, `${tc.label}: extends past chatMain bottom`).toBeGreaterThan(report.chatMain!.bottom + 10);
+              }
+            } else {
+              // Few items stay compact rather than stretching to an empty full-height box
+              expect(report.panel!.height, `${tc.label}: compact height for few items`).toBeLessThan(tc.height * 0.65);
+            }
           }
+
           if (report.sup && report.trigger) {
             expect(report.sup.left, `${tc.label}: sup left`).toBeGreaterThanOrEqual(report.trigger.left - 0.5);
             expect(report.sup.right, `${tc.label}: sup right`).toBeLessThanOrEqual(report.trigger.right + 0.5);
@@ -693,6 +796,23 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             nextBtn: true,
             topActionBtn: true,
           });
+
+          if (tc.checkInteractions) {
+            // Clicking inside portaled panel keeps it open
+            await page.click('[data-testid="deliverables-panel"] .deliverables-tabs button');
+            await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)));
+            expect(await page.locator('[data-testid="deliverables-panel"]').count(), `${tc.label}: stays open on inner click`).toBe(1);
+
+            // Pressing Escape closes the panel
+            await page.keyboard.press('Escape');
+            await page.waitForSelector('[data-testid="deliverables-panel"]', { state: 'detached', timeout: 5_000 });
+
+            // Reopen and click outside (simulated sidebar) closes it
+            await page.click('[data-testid="deliverables-trigger"]');
+            await page.waitForSelector('[data-testid="deliverables-panel"]', { timeout: 5_000 });
+            await page.click('#simulated-sidebar');
+            await page.waitForSelector('[data-testid="deliverables-panel"]', { state: 'detached', timeout: 5_000 });
+          }
 
           if (tc.keyboardHeightPx !== undefined) {
             await page.evaluate((kbH) => (window as any).__setMockVvHeight(kbH), tc.keyboardHeightPx);
