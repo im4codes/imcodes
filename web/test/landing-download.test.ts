@@ -86,8 +86,8 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
     // Windows is no longer experimental & retired OpenSpec Auto Deliver is not promoted (all 7 languages)
     expect(landingHtml).not.toMatch(/experimental|试验性|試驗性|实验性|實驗性|実験的|실험적|экспериментал/i);
     expect(landingHtml).not.toMatch(/openspec|auto[\s-]?deliver/i);
-    // Removed runtimes & retired slogan stay zero across all 7 languages
-    expect(landingHtml).not.toMatch(/openclaw|tmux|conpty|effortless|claude-code-cli-sdk/i);
+    // Removed runtimes, multiplexer/pseudo-terminal clauses & retired slogan stay zero across all 7 languages
+    expect(landingHtml).not.toMatch(/openclaw|tmux|conpty|effortless|claude-code-cli-sdk|multiplex|复用器|多工器|マルチプレクサ|멀티플렉서|мультиплексор|pseudo[- ]?terminal|伪终端|偽終端|疑似端末|가상\s*터미널|seudoterminal|псевдотерминал/i);
     // Pain 1 drops unfamiliar unread-badge / idle-flash jargon & Pain 5 centers phone-first computer-free control
     expect(landingHtml).not.toMatch(/未读红点|未讀紅點|unread badges|idle flash|未读角标|未讀角標|空闲闪烁|空閒閃爍|未読バッジ|アイドル点滅|미읽음 배지|읽지 않은 배지|유휴 깜빡임/i);
 

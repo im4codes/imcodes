@@ -337,7 +337,7 @@ while True:
 
 - macOS, Linux или Windows (без WSL: `irm https://im.codes/install.ps1 | iex`, запасной вариант `npm install -g imcodes`)
 - Node.js >= 22
-- **Прямое подключение по нативным протоколам SDK и ACP** к 18+ ИИ-движкам — работает из коробки без мультиплексоров.
+- **Прямое подключение по нативным протоколам SDK и ACP** к 18+ ИИ-движкам — работает из коробки.
 - Минимум один ИИ-агент: [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code или CodeBuddy
 
 ## О проекте

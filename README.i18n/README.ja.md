@@ -327,7 +327,7 @@ English、简体中文、繁體中文、Español、Русский、日本語、
 
 - macOS、Linux、または Windows（WSL 不要：`irm https://im.codes/install.ps1 | iex`、代替 `npm install -g imcodes`）
 - Node.js >= 22
-- **ネイティブ SDK / ACP プロトコル直結**で 18 以上の主要 AI エンジンをそのまま利用可能（端末マルチプレクサ設定不要）。
+- **ネイティブ SDK / ACP プロトコル直結**で 18 以上の主要 AI エンジンをそのまま利用可能。
 - 少なくとも 1 つの AI エージェント：[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、または CodeBuddy
 
 ## このプロジェクトについて

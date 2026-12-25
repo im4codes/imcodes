@@ -337,7 +337,7 @@ Cuando un equipo está apagado, bloqueado o necesita reinstalación desde BIOS, 
 
 - macOS, Linux o Windows (sin WSL: `irm https://im.codes/install.ps1 | iex`, alternativa `npm install -g imcodes`)
 - Node.js >= 22
-- **Conexión directa por protocolos nativos SDK y ACP** en 18+ motores de IA — listo para usar sin multiplexores de terminal.
+- **Conexión directa por protocolos nativos SDK y ACP** en 18+ motores de IA — listo para usar.
 - Al menos un agente de IA: [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code o CodeBuddy
 
 ## Acerca de

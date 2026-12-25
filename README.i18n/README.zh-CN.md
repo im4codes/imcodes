@@ -357,7 +357,7 @@ while True:
 
 - macOS、Linux 或 Windows（无需 WSL；执行 `irm https://im.codes/install.ps1 | iex`，备选 `npm install -g imcodes`）
 - Node.js >= 22
-- **原生 SDK 与 ACP 协议直连**，跨 18+ 主流 AI 引擎即开即用，无需额外终端环境。
+- **原生 SDK 与 ACP 协议直连**，跨 18+ 主流 AI 引擎即开即用。
 - 至少安装一个 AI Agent：[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code 或 CodeBuddy
 
 ## 关于

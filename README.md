@@ -354,7 +354,7 @@ Need bare-metal power control, BIOS access, or OS re-installation when software 
 
 - macOS, Linux, or Windows (no WSL required; run `irm https://im.codes/install.ps1 | iex`, fallback `npm install -g imcodes`)
 - Node.js >= 22
-- **Pure native SDK & ACP protocol connections** across 18+ mainstream AI engines — ready out of the box with no terminal multiplexer setup.
+- **Pure native SDK & ACP protocol connections** across 18+ mainstream AI engines — ready out of the box.
 - At least one AI agent: [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, or CodeBuddy
 
 ## About
