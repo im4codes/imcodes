@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono';
 import { randomBytes, createHash } from 'node:crypto';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
-import { resolveAuth, resolveAuthOutcomeFresh } from '../security/authorization.js';
+import { resolveAuthCached, resolveAuthOutcomeFresh } from '../security/authorization.js';
 import {
   createMachineExecAuditIntentWithEpoch,
   updateMachineExecAuditResult,
@@ -57,12 +57,15 @@ import {
 import { admitMachineActionFresh, isTurnAuthorityGrantActive } from '../share/shared-machine-authority.js';
 import {
   MachineAdmissionCacheOverloadedError,
+  MachineAdmissionCacheStaleError,
   MACHINE_ADMISSION_DB_GLOBAL_SCOPE,
   captureMachineAdmissionEpoch,
+  didMachineAdmissionEpochChangeSince,
   getAdmissionDbEpoch,
   getAdmissionExpiry,
   getAuthDbEpoch,
   getAuthEpochSnapshot,
+  hasMachineAdmissionInvalidationSince,
   invalidateMachineAdmissionCache,
   isAuthEpochSnapshotFresh,
   isMachineAdmissionSnapshotFresh,
@@ -363,7 +366,20 @@ async function verifyAdmissionAfterIntent(
     sourceServerId: params.sourceServerId,
     userId: params.userId,
   });
-  const targetFresh = isMachineAdmissionSnapshotFresh(c.env.DB, params.targetSnapshotBefore, epochIds);
+  // Verify target resolution against the CANONICAL `targetId` (not raw numeric `nodeId` reference)
+  // using invalidation history since `targetSnapshotBefore` was captured.
+  const targetFresh = !hasMachineAdmissionInvalidationSince(
+    c.env.DB,
+    params.targetSnapshotBefore.epoch,
+    params.targetSnapshotBefore.globalEpoch,
+    {
+      serverIds: [params.sourceServerId, params.targetId],
+      userIds: [params.userId],
+      serverIdsKnown: true,
+      userIdsKnown: true,
+      teamIdsKnown: true,
+    },
+  );
   const admissionFresh = isMachineAdmissionSnapshotFresh(c.env.DB, params.admissionSnapshotBefore, epochIds);
   const tokenLive = !params.admissionInput.token || isTurnAuthorityGrantActive(params.admissionInput.token, nowAfterIntent);
   // Missing metadata (e.g. from a test spy or bypassed helper) must NEVER take the fast path.
@@ -371,25 +387,19 @@ async function verifyAdmissionAfterIntent(
     && admissionExpiry > nowAfterIntent
     && (targetAccessExpiry === undefined || targetAccessExpiry > nowAfterIntent);
 
-  let dbEpochFresh = true;
-  if (params.intentAdmissionEpoch !== null && params.intentAdmissionEpoch !== undefined) {
-    if (
-      admissionDbEpoch === null
-      || admissionDbEpoch === undefined
-      || params.intentAdmissionEpoch > admissionDbEpoch
-    ) {
-      dbEpochFresh = false;
-    }
-  }
-  if (params.intentAuthEpoch !== null && params.intentAuthEpoch !== undefined) {
-    if (
-      params.authDbEpoch === null
-      || params.authDbEpoch === undefined
-      || params.intentAuthEpoch > params.authDbEpoch
-    ) {
-      dbEpochFresh = false;
-    }
-  }
+  const epochMismatch = (
+    cachedDbEpoch: number | null | undefined,
+    intentEpoch: number | null | undefined,
+  ): boolean => {
+    // Missing table / transient DB read error (`undefined`): never trust cached entry.
+    if (cachedDbEpoch === undefined) return true;
+    // Unit/mock DB without `machine_admission_epochs`: allow only when intent store also returns no epoch.
+    if (cachedDbEpoch === null) return intentEpoch !== null && intentEpoch !== undefined;
+    // Real DB epoch cached: intent MUST return a finite number <= cachedDbEpoch.
+    return intentEpoch === null || intentEpoch === undefined || intentEpoch > cachedDbEpoch;
+  };
+  const dbEpochFresh = !epochMismatch(admissionDbEpoch, params.intentAdmissionEpoch)
+    && !epochMismatch(params.authDbEpoch, params.intentAuthEpoch);
   if (!dbEpochFresh) {
     invalidateMachineAdmissionCache(c.env.DB, {
       serverIds: [params.sourceServerId, params.targetId],
@@ -445,15 +455,34 @@ async function verifyAdmissionAfterIntent(
       return { ok: false, reason: recheckReason, error: recheck.reason };
     }
 
-    // If another invalidation fired DURING this slow recheck, retry once (bounded).
-    const stillFresh = isMachineAdmissionSnapshotFresh(c.env.DB, attemptSnapshot, {
+    // Re-check expiry and grant liveness using a FRESH clock after the slow DB recheck completes.
+    const postRecheckNow = Date.now();
+    const recheckTargetExp = parseFiniteAccessExpiry(recheck.target.access_expires_at);
+    const recheckAdmissionExp = getAdmissionExpiry(recheck);
+    const recheckTokenLive = !params.admissionInput.token || isTurnAuthorityGrantActive(params.admissionInput.token, postRecheckNow);
+    if (
+      !recheckTokenLive
+      || (recheckTargetExp !== undefined && recheckTargetExp <= postRecheckNow)
+      || (recheckAdmissionExp !== undefined && recheckAdmissionExp <= postRecheckNow)
+    ) {
+      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+      if (!recheckTokenLive) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+        return { ok: false, reason: 'scoped_auth', error: 'turn_authority_expired' };
+      }
+      return { ok: false, reason: 'target_forbidden', error: 'access_expired_during_recheck' };
+    }
+
+    // Ignore `listenerSyncHealthy` here because this path bypassed ALL positive caches;
+    // only retry if an invalidation actually fired DURING this slow DB recheck.
+    const changedDuringRecheck = didMachineAdmissionEpochChangeSince(c.env.DB, attemptSnapshot, {
       sourceServerId: params.sourceServerId,
       targetServerId: params.targetId,
       userId: params.userId,
       targetOwnerUserId: recheck.target.user_id,
       delegatedActorUserId: recheck.delegatedActorUserId,
     });
-    if (stillFresh) {
+    if (!changedDuringRecheck) {
       return { ok: true };
     }
   }
@@ -475,11 +504,11 @@ export function createMachineExecRoutes(
   const routes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
   routes.post('/', async (c) => {
-    let auth: Awaited<ReturnType<typeof resolveAuth>>;
+    let auth: Awaited<ReturnType<typeof resolveAuthCached>>;
     try {
-      auth = await resolveAuth(c);
+      auth = await resolveAuthCached(c);
     } catch (err) {
-      if (err instanceof MachineAdmissionCacheOverloadedError) {
+      if (err instanceof MachineAdmissionCacheOverloadedError || err instanceof MachineAdmissionCacheStaleError) {
         return c.json(preDispatchEnvelope('target_unavailable'), 503);
       }
       throw err;
@@ -502,7 +531,7 @@ export function createMachineExecRoutes(
     try {
       targetId = await resolveMachineTargetServerId(c.env.DB, targetReference);
     } catch (err) {
-      if (err instanceof MachineAdmissionCacheOverloadedError) {
+      if (err instanceof MachineAdmissionCacheOverloadedError || err instanceof MachineAdmissionCacheStaleError) {
         return c.json(preDispatchEnvelope('target_unavailable'), 503);
       }
       throw err;
@@ -554,14 +583,19 @@ export function createMachineExecRoutes(
       sourceServerId,
       targetServerId: targetId,
       userId,
+      targetOwnerUserId: userId,
     });
     // Operating a device is not executing on it: the owner, or an explicit execute grant, on a turn the owner's own request started
     // (shared/machine-access-policy.ts). Refused attempts are audited and rate limited here, the same as allowed ones.
     let gate: Awaited<ReturnType<typeof gateMachineAction>>;
     try {
-      gate = await gateMachineAction(c.env.DB, { ...admissionInput, payload: { commandSha256, commandLength: commandLengthBytes } });
+      gate = await gateMachineAction(c.env.DB, {
+        ...admissionInput,
+        payload: { commandSha256, commandLength: commandLengthBytes },
+        useAdmissionCache: true,
+      });
     } catch (err) {
-      if (err instanceof MachineAdmissionCacheOverloadedError) {
+      if (err instanceof MachineAdmissionCacheOverloadedError || err instanceof MachineAdmissionCacheStaleError) {
         return c.json(preDispatchEnvelope('target_unavailable'), 503);
       }
       throw err;
@@ -578,7 +612,6 @@ export function createMachineExecRoutes(
       sourceServerId,
       targetServerId: targetId,
       userId,
-      targetOwnerUserId: operational.target.user_id,
       delegatedActorUserId: operational.delegatedActorUserId,
     });
     const authScopeKeys = [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${sourceServerId}`];
@@ -740,11 +773,11 @@ export function createMachineExecRoutes(
     | { ok: true; targetId: string }
     | { ok: false; response: Response }
   > {
-    let auth: Awaited<ReturnType<typeof resolveAuth>>;
+    let auth: Awaited<ReturnType<typeof resolveAuthCached>>;
     try {
-      auth = await resolveAuth(c);
+      auth = await resolveAuthCached(c);
     } catch (err) {
-      if (err instanceof MachineAdmissionCacheOverloadedError) {
+      if (err instanceof MachineAdmissionCacheOverloadedError || err instanceof MachineAdmissionCacheStaleError) {
         return { ok: false, response: c.json({ ok: false, reason: 'target_unavailable', error: 'busy' }, 503) };
       }
       throw err;
@@ -770,7 +803,7 @@ export function createMachineExecRoutes(
     try {
       targetId = await resolveMachineTargetServerId(c.env.DB, targetReference);
     } catch (err) {
-      if (err instanceof MachineAdmissionCacheOverloadedError) {
+      if (err instanceof MachineAdmissionCacheOverloadedError || err instanceof MachineAdmissionCacheStaleError) {
         return { ok: false, response: c.json({ ok: false, reason: 'target_unavailable', error: 'busy' }, 503) };
       }
       throw err;
@@ -798,15 +831,17 @@ export function createMachineExecRoutes(
       sourceServerId,
       targetServerId: targetId,
       userId,
+      targetOwnerUserId: userId,
     });
     let gate: Awaited<ReturnType<typeof gateMachineAction>>;
     try {
       gate = await gateMachineAction(c.env.DB, {
         ...admissionInput,
         payload: { commandSha256, commandLength: commandLengthBytes },
+        useAdmissionCache: true,
       });
     } catch (err) {
-      if (err instanceof MachineAdmissionCacheOverloadedError) {
+      if (err instanceof MachineAdmissionCacheOverloadedError || err instanceof MachineAdmissionCacheStaleError) {
         return { ok: false, response: c.json({ ok: false, reason: 'target_unavailable', error: 'busy' }, 503) };
       }
       throw err;
@@ -823,7 +858,6 @@ export function createMachineExecRoutes(
       sourceServerId,
       targetServerId: targetId,
       userId,
-      targetOwnerUserId: operational.target.user_id,
       delegatedActorUserId: operational.delegatedActorUserId,
     });
     const authScopeKeys = [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${sourceServerId}`];

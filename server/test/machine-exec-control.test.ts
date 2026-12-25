@@ -176,7 +176,7 @@ describe('machine exec list & stop routes + WsBridge round-trip', () => {
     }
 
     // Viewer / exec-disabled denied via MACHINE_ACTION.EXEC
-    const admitSpy = vi.spyOn(sharedMachineAuthority, 'admitMachineAction');
+    const admitSpy = vi.spyOn(sharedMachineAuthority, 'admitMachineActionCached');
     admitSpy.mockResolvedValue({
       ok: false,
       action: MACHINE_ACTION.EXEC,
@@ -249,7 +249,7 @@ describe('machine exec list & stop routes + WsBridge round-trip', () => {
         exec_granted: true,
       } as never,
     };
-    vi.spyOn(sharedMachineAuthority, 'admitMachineAction').mockResolvedValue(mockAllow);
+    vi.spyOn(sharedMachineAuthority, 'admitMachineActionCached').mockResolvedValue(mockAllow);
     vi.spyOn(sharedMachineAuthority, 'admitMachineActionFresh').mockResolvedValue(mockAllow);
 
     const app = buildTestControlApp(db, intentStore);

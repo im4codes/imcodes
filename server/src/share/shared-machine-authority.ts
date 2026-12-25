@@ -1045,11 +1045,24 @@ export async function admitMachineActionFresh(
   return admitMachineActionInternal(db, input, true);
 }
 
-export async function admitMachineAction(
+/**
+ * Positive-cache-enabled admission lookup.
+ * ONLY for callers that verify the returned DB epoch against an authoritative barrier
+ * (such as `machine-exec.ts` inside `machine_exec_audit` `INSERT ... RETURNING`).
+ */
+export async function admitMachineActionCached(
   db: Database,
   input: MachineActionAdmissionInput,
 ): Promise<MachineActionAdmission> {
   return admitMachineActionInternal(db, input, false);
+}
+
+/** Default authoritative (cache-bypassing) admission lookup for callers without an intent epoch barrier. */
+export async function admitMachineAction(
+  db: Database,
+  input: MachineActionAdmissionInput,
+): Promise<MachineActionAdmission> {
+  return admitMachineActionInternal(db, input, true);
 }
 
 async function admitMachineActionInternal(
@@ -1155,8 +1168,10 @@ async function admitMachineActionInternal(
       };
     };
 
+    // ALWAYS fetch fresh CLI control policy when building a cold admission entry so a stale
+    // cached CLI policy can NEVER be re-stamped with a newer `admissionDbEpoch`.
     const cliPolicy = input.authenticatedSourceServerId
-      ? await (bypassCache ? resolveHostCliControlPolicyFresh : resolveHostCliControlPolicy)(db, {
+      ? await resolveHostCliControlPolicyFresh(db, {
           sourceServerId: input.authenticatedSourceServerId,
           sourceOwnerUserId: operational.userId,
           authorityKind: operational.authorityKind,
@@ -1322,6 +1337,16 @@ async function admitMachineActionInternal(
   if (result.ok) {
     const out = coalesced ? clonePositiveAdmission(result) : result;
     const expiry = lookup.cacheExpiresAt ?? (hit || coalesced ? undefined : computedExpiresAt);
+    const checkNow = Math.max(input.now, Date.now());
+    const targetExp = parseFiniteExpiryMs(out.target.access_expires_at);
+    if ((expiry !== undefined && expiry <= checkNow) || (targetExp !== undefined && targetExp <= checkNow)) {
+      return {
+        ok: false,
+        reason: MACHINE_DENIAL_REASON.NO_ACCESS,
+        accessSource: out.target.access_source,
+        ...(out.delegatedActorUserId ? { delegatedActorUserId: out.delegatedActorUserId } : {}),
+      };
+    }
     if (expiry !== undefined) recordAdmissionExpiry(out, expiry);
     recordAdmissionDbEpoch(out, lookup.dbEpoch);
     return out;

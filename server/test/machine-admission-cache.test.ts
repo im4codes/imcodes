@@ -17,7 +17,7 @@ import { machinesRoutes } from '../src/routes/machines.js';
 import { serverRoutes } from '../src/routes/server.js';
 import { teamRoutes } from '../src/routes/team.js';
 import { sessionMgmtRoutes } from '../src/routes/session-mgmt.js';
-import { resolveAuthOutcomeFresh, resolveAuth } from '../src/security/authorization.js';
+import { resolveAuthOutcomeFresh, resolveAuth, resolveAuthCached } from '../src/security/authorization.js';
 import { resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
 import { signJwt } from '../src/security/crypto.js';
 import * as auditModule from '../src/security/audit.js';
@@ -27,6 +27,7 @@ import {
   MACHINE_ACTION_ADMISSION_CACHE_TTL_MS,
   MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL,
   MachineAdmissionCacheOverloadedError,
+  MachineAdmissionCacheStaleError,
   TARGET_RESOLUTION_CACHE_TTL_MS,
   captureMachineAdmissionEpoch,
   clearMachineAdmissionCacheForTests,
@@ -37,6 +38,8 @@ import {
   invalidateMachineAdmissionCacheAndNotify,
   isMachineAdmissionCacheSyncHealthy,
   isMachineAdmissionSnapshotFresh,
+  readDbAdmissionEpoch,
+  setMachineAdmissionCacheListenerHealth,
   setMachineAdmissionCacheNotifier,
   setSubCacheMaxInFlightForTests,
   withSubCacheLookup,
@@ -45,9 +48,10 @@ import * as sharedMachineAuthority from '../src/share/shared-machine-authority.j
 import { updateProjectName } from '../src/db/queries.js';
 import { setControlledNodeHost } from '../src/services/controlled-node-host-link.js';
 import { resolveMachineTargetServerId } from '../src/share/machine-access.js';
-import { resolveHostCliControlPolicy } from '../src/share/host-cli-control.js';
+import { resolveHostCliControlPolicy, resolveHostCliControlPolicyCached } from '../src/share/host-cli-control.js';
 import {
   admitMachineAction,
+  admitMachineActionCached,
   issueOwnerMachineAuthorityForSession,
   issueSharedMachineAuthorityForSession,
   revokeAllTurnAuthorityGrantsForServer,
@@ -313,22 +317,20 @@ function createMockState(): MockState {
       }];
     }
 
-    // resolveHostCliControlledMachineOperatorAccess
-    if (lower.includes('from servers s') && lower.includes('access_source') && lower.includes('where s.id = $1')) {
-      const targetId = String(params[0]);
+    // resolveHostCliControlledMachineOperatorAccess (matches actual machine-access.ts:698-706 params:
+    // $1 = ownerUserId, $2 = targetServerId, $3 = NODE_ROLE.CONTROLLED, $4 = authorizedTeamIds)
+    if (lower.includes('from servers s') && lower.includes('access_source') && lower.includes('where s.id = $2')) {
+      const ownerUserId = String(params[0]);
+      const targetId = String(params[1]);
       const srv = state.servers.get(targetId);
       if (!srv || srv.node_role !== NODE_ROLE.CONTROLLED || srv.revoked_at != null) return [];
       const owner = state.users.get(srv.user_id);
       if (owner?.status !== USER_STATUS.ACTIVE) return [];
       const serverTeamIds = state.machineGroups.filter((g) => g.server_id === srv.id).map((g) => g.team_id);
-      const isTeamMode = lower.includes('any($3::text[])') || lower.includes('any($4::text[])');
-      const allowedOwnerId = lower.includes('s.user_id = $3') ? String(params[2]) : null;
-      const teamIdsParam = lower.includes('any($3::text[])')
-        ? (params[2] as string[])
-        : lower.includes('any($4::text[])')
-          ? (params[3] as string[])
-          : [];
-      const matchesOwner = allowedOwnerId !== null && srv.user_id === allowedOwnerId;
+      const isTeamMode = lower.includes('any($4::text[])');
+      const allowsOwner = lower.includes('s.user_id = $1');
+      const teamIdsParam = isTeamMode ? ((params[3] as string[]) ?? []) : [];
+      const matchesOwner = allowsOwner && srv.user_id === ownerUserId;
       const matchesTeam = isTeamMode && serverTeamIds.some((tid) => teamIdsParam.includes(tid));
       if (!matchesOwner && !matchesTeam) return [];
       return [{
@@ -899,18 +901,18 @@ describe('machine-admission-cache', () => {
     // Path 3: cli-control policy invalidation
     state.servers.get('src-1')!.cli_control_enabled = true;
     state.servers.get('src-1')!.cli_control_team_ids = ['team-a'];
-    const p1 = await resolveHostCliControlPolicy(state.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'absent' });
+    const p1 = await resolveHostCliControlPolicyCached(state.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'absent' });
     expect(p1).toMatchObject({ enabled: true, authorizedTeamIds: ['team-a'] });
     state.servers.get('src-1')!.cli_control_enabled = false;
     await invalidateMachineAdmissionCacheAndNotify(state.db, { serverId: 'src-1', userId: 'owner-1', reason: 'cli_control' });
-    const p2 = await resolveHostCliControlPolicy(state.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'absent' });
+    const p2 = await resolveHostCliControlPolicyCached(state.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'absent' });
     expect(p2).toEqual({ enabled: false });
 
     // Path 4: machine_groups invalidation via applyMachineGroupInvalidation
     state.servers.get('src-1')!.cli_control_enabled = true;
     state.servers.get('src-1')!.cli_control_team_ids = null;
     state.machineGroups.push({ server_id: 'tgt-1', team_id: 'team-a' });
-    const actorAdm1 = await admitMachineAction(state.db, {
+    const actorAdm1 = await admitMachineActionCached(state.db, {
       token: undefined,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -922,7 +924,7 @@ describe('machine-admission-cache', () => {
     expect(actorAdm1.ok).toBe(true);
     state.machineGroups = [];
     await applyMachineGroupInvalidation(state.db, { serverId: 'tgt-1', teamId: 'team-a' });
-    const actorAdm2 = await admitMachineAction(state.db, {
+    const actorAdm2 = await admitMachineActionCached(state.db, {
       token: undefined,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -944,11 +946,11 @@ describe('machine-admission-cache', () => {
       cli_control_enabled: true,
       cli_control_team_ids: null,
     });
-    const soloBefore = await resolveHostCliControlPolicy(state.db, { sourceServerId: 'src-solo', sourceOwnerUserId: 'solo-1', authorityKind: 'absent' });
+    const soloBefore = await resolveHostCliControlPolicyCached(state.db, { sourceServerId: 'src-solo', sourceOwnerUserId: 'solo-1', authorityKind: 'absent' });
     expect(soloBefore).toMatchObject({ enabled: true, mode: 'own_solo', authorizedTeamIds: [] });
     state.teamMembers.push({ team_id: 'team-a', user_id: 'solo-1', role: 'member' });
     await invalidateMachineAdmissionCacheAndNotify(state.db, { teamId: 'team-a', reason: 'team_member_joined' });
-    const soloAfter = await resolveHostCliControlPolicy(state.db, { sourceServerId: 'src-solo', sourceOwnerUserId: 'solo-1', authorityKind: 'absent' });
+    const soloAfter = await resolveHostCliControlPolicyCached(state.db, { sourceServerId: 'src-solo', sourceOwnerUserId: 'solo-1', authorityKind: 'absent' });
     expect(soloAfter).toMatchObject({ enabled: true, mode: 'teams', authorizedTeamIds: ['team-a'] });
 
     // Path 6: share revoked
@@ -965,7 +967,7 @@ describe('machine-admission-cache', () => {
       expires_at: null,
       revoked_at: null,
     });
-    const shAdm1 = await admitMachineAction(state.db, {
+    const shAdm1 = await admitMachineActionCached(state.db, {
       token: undefined,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -977,7 +979,7 @@ describe('machine-admission-cache', () => {
     expect(shAdm1.ok).toBe(true);
     state.shares[0]!.revoked_at = Date.now();
     await invalidateMachineAdmissionCacheAndNotify(state.db, { serverId: 'tgt-1', userId: 'actor-2', reason: 'share' });
-    const shAdm2 = await admitMachineAction(state.db, {
+    const shAdm2 = await admitMachineActionCached(state.db, {
       token: undefined,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -994,7 +996,7 @@ describe('machine-admission-cache', () => {
     state.shares[0]!.target_user_id = 'actor-2';
     state.privateBlocks.add('src-1\0owner-1');
     // Unblocked before toggling:
-    const priv1 = await admitMachineAction(state.db, {
+    const priv1 = await admitMachineActionCached(state.db, {
       token: undefined,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -1048,7 +1050,7 @@ describe('machine-admission-cache', () => {
       revoked_at: null,
     });
 
-    const a1 = await admitMachineAction(state.db, {
+    const a1 = await admitMachineActionCached(state.db, {
       token: undefined,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -1061,7 +1063,7 @@ describe('machine-admission-cache', () => {
 
     // Advance 201ms (well below 5s TTL): MUST miss cache and deny because share expired!
     vi.setSystemTime(baseNow + 201);
-    const a2 = await admitMachineAction(state.db, {
+    const a2 = await admitMachineActionCached(state.db, {
       token: undefined,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -1111,7 +1113,7 @@ describe('machine-admission-cache', () => {
     });
     expect(partToken).toBeTruthy();
 
-    const p1 = await admitMachineAction(state.db, {
+    const p1 = await admitMachineActionCached(state.db, {
       token: partToken!,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -1123,7 +1125,7 @@ describe('machine-admission-cache', () => {
     expect(p1.ok).toBe(true);
 
     vi.setSystemTime(baseNow + 351);
-    const p2 = await admitMachineAction(state.db, {
+    const p2 = await admitMachineActionCached(state.db, {
       token: partToken!,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -1435,11 +1437,11 @@ describe('machine-admission-cache', () => {
 
     // Plugin ref change invalidates hostCliPolicy hit cleanly
     stateA.servers.get('src-1')!.cli_control_enabled = true;
-    const pol1 = await resolveHostCliControlPolicy(stateA.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'absent' });
+    const pol1 = await resolveHostCliControlPolicyCached(stateA.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'absent' });
     expect(pol1.enabled).toBe(true);
     __setLoadedEnterpriseServerPluginForTests({} as never);
     stateA.queryLog.length = 0;
-    const pol2 = await resolveHostCliControlPolicy(stateA.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'absent' });
+    const pol2 = await resolveHostCliControlPolicyCached(stateA.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'absent' });
     expect(pol2.enabled).toBe(true);
     expect(stateA.queryLog.length).toBeGreaterThan(0);
 
@@ -1561,7 +1563,7 @@ describe('machine-admission-cache', () => {
     // Missing admission metadata (spy bypassing helper) forces authoritative fresh recheck.
     state.servers.get('src-1')!.token_hash = sha256('tok-src-1');
     invalidateMachineAdmissionCache(state.db, { serverId: 'src-1', userId: 'owner-1', reason: 'token_rotated' });
-    const spy = vi.spyOn(sharedMachineAuthority, 'admitMachineAction').mockResolvedValueOnce({
+    const spy = vi.spyOn(sharedMachineAuthority, 'admitMachineActionCached').mockResolvedValueOnce({
       ok: true,
       target: {
         id: 'tgt-1',
@@ -1719,7 +1721,7 @@ describe('machine-admission-cache', () => {
     const ownerJwt = signJwt({ sub: 'owner-1', role: 'member', iat: Math.floor(Date.now() / 1000) }, JWT_KEY);
 
     // Warm CLI control cache
-    expect((await resolveHostCliControlPolicy(state.db, {
+    expect((await resolveHostCliControlPolicyCached(state.db, {
       sourceServerId: 'src-1',
       sourceOwnerUserId: 'owner-1',
       authorityKind: 'absent',
@@ -1734,7 +1736,7 @@ describe('machine-admission-cache', () => {
     await auditStarted;
 
     // Even BEFORE logAudit resolves, cache is ALREADY invalidated and reads disabled!
-    expect(await resolveHostCliControlPolicy(state.db, {
+    expect(await resolveHostCliControlPolicyCached(state.db, {
       sourceServerId: 'src-1',
       sourceOwnerUserId: 'owner-1',
       authorityKind: 'absent',
@@ -1757,7 +1759,7 @@ describe('machine-admission-cache', () => {
     });
 
     // 1) POST /api/team invalidates own_solo -> teams immediately
-    expect(await resolveHostCliControlPolicy(state.db, {
+    expect(await resolveHostCliControlPolicyCached(state.db, {
       sourceServerId: 'src-solo',
       sourceOwnerUserId: 'solo-1',
       authorityKind: 'absent',
@@ -1798,7 +1800,7 @@ describe('machine-admission-cache', () => {
       body: JSON.stringify({ name: 'First Team' }),
     });
     expect(createTeamRes.status).toBe(201);
-    const afterTeamCreate = await resolveHostCliControlPolicy(state.db, {
+    const afterTeamCreate = await resolveHostCliControlPolicyCached(state.db, {
       sourceServerId: 'src-solo',
       sourceOwnerUserId: 'solo-1',
       authorityKind: 'absent',
@@ -1848,7 +1850,7 @@ describe('machine-admission-cache', () => {
       now: Date.now(),
     });
     expect(projToken).toBeTruthy();
-    expect((await admitMachineAction(state.db, {
+    expect((await admitMachineActionCached(state.db, {
       token: projToken!,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -1858,7 +1860,7 @@ describe('machine-admission-cache', () => {
       now: Date.now(),
     })).ok).toBe(true);
     await updateProjectName(state.db, 'src-1', 'deck_main_brain', 'proj-new');
-    expect((await admitMachineAction(state.db, {
+    expect((await admitMachineActionCached(state.db, {
       token: projToken!,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -1929,7 +1931,7 @@ describe('machine-admission-cache', () => {
       };
     });
 
-    const leaderPromise = admitMachineAction(state.db, {
+    const leaderPromise = admitMachineActionCached(state.db, {
       token: undefined,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -1941,7 +1943,7 @@ describe('machine-admission-cache', () => {
     await paused;
 
     // Follower #1 joins BEFORE expiry -> succeeds AND retains getAdmissionExpiry metadata!
-    const followerValidPromise = admitMachineAction(state.db, {
+    const followerValidPromise = admitMachineActionCached(state.db, {
       token: undefined,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -1951,7 +1953,7 @@ describe('machine-admission-cache', () => {
       now: baseNow + 50,
     });
     // Follower #2 joins AFTER expiry -> MUST NOT reuse leader's allowed result!
-    const followerExpiredPromise = admitMachineAction(state.db, {
+    const followerExpiredPromise = admitMachineActionCached(state.db, {
       token: undefined,
       signingKey: JWT_KEY,
       authenticatedSourceServerId: 'src-1',
@@ -2014,5 +2016,300 @@ describe('machine-admission-cache', () => {
     expect((await p3).result).toBe('val-k3');
     expect(getMachineAdmissionCacheStats(db).targetResolution.overloaded).toBe(1);
     expect(getMachineAdmissionCacheStats(db).targetResolution.inFlight).toBe(0);
+  });
+
+  it('R2 P0-1: cold admission never re-stamps stale CLI policy, and barrier-less default helpers bypass positive cache', async () => {
+    const state = createMockState();
+    seedBasicOwnerTopology(state);
+    state.users.set('other-owner', { id: 'other-owner', username: 'other', display_name: 'Other', status: USER_STATUS.ACTIVE, is_admin: false, sessions_valid_after: 0 });
+    state.servers.get('src-1')!.cli_control_enabled = true;
+    state.servers.get('src-1')!.cli_control_team_ids = ['team-a'];
+    state.servers.get('tgt-1')!.user_id = 'other-owner';
+    state.machineGroups.push({ server_id: 'tgt-1', team_id: 'team-a' });
+    // Shared source host: once CLI control is disabled, absent-header owner requests MUST be refused (403).
+    state.shares.push({
+      id: 'sh-src-1',
+      server_id: 'src-1',
+      target_user_id: 'other-owner',
+      target_kind: 'server',
+      target_ref: 'src-1',
+      role: 'viewer',
+      exec_granted: false,
+      expires_at: null,
+      revoked_at: null,
+      created_at: Date.now(),
+    });
+
+    const epochs = new Map<string, number>([['__global__', 0]]);
+    const origQueryOne = state.db.queryOne.bind(state.db);
+    state.db.queryOne = async <T>(sql: string, params: unknown[] = []): Promise<T | null> => {
+      const lower = sql.replace(/\s+/g, ' ').trim().toLowerCase();
+      if (lower.includes('from machine_admission_epochs') && lower.includes('coalesce(sum(epoch), 0)')) {
+        const keys = [...new Set((params[0] as string[]) ?? ['__global__'])];
+        return { epoch: String(keys.reduce((acc, k) => acc + (epochs.get(k) ?? 0), 0)) } as T;
+      }
+      return origQueryOne<T>(sql, params);
+    };
+
+    // Warm ONLY hostCliPolicy cache (admission & daemonAuth are still cold).
+    expect((await resolveHostCliControlPolicyCached(state.db, {
+      sourceServerId: 'src-1',
+      sourceOwnerUserId: 'owner-1',
+      authorityKind: 'absent',
+    })).enabled).toBe(true);
+    expect(getMachineAdmissionCacheStats(state.db).hostCliPolicy.size).toBe(1);
+
+    // Disable CLI in DB and bump DB epochs WITHOUT delivering local NOTIFY.
+    state.servers.get('src-1')!.cli_control_enabled = false;
+    epochs.set('server:src-1', 1);
+    epochs.set('user:owner-1', 1);
+
+    // Cold POST /api/machine/exec MUST fetch fresh CLI inside loadAdmission and refuse 403!
+    const dispatchCount = { n: 0 };
+    const app = buildExecApp(state, {
+      record: async (_db, intent) => {
+        const admKeys = [...new Set(intent.admissionScopeKeys ?? ['__global__'])];
+        const authKeys = [...new Set(intent.authScopeKeys ?? ['__global__'])];
+        return {
+          admissionEpoch: admKeys.reduce((acc, k) => acc + (epochs.get(k) ?? 0), 0),
+          authEpoch: authKeys.reduce((acc, k) => acc + (epochs.get(k) ?? 0), 0),
+        };
+      },
+      settle: async () => {},
+    }, dispatchCount);
+    const res = await app.request('/api/machine/exec?serverId=tgt-1', {
+      method: 'POST',
+      headers: daemonHeaders('src-1', 'tok-src-1'),
+      body: JSON.stringify({ command: 'echo stale-cli' }),
+    });
+    expect(res.status).toBe(403);
+    expect(dispatchCount.n).toBe(0);
+
+    // Default barrier-less helpers bypass positive caches completely.
+    clearMachineAdmissionCacheForTests(state.db);
+    state.servers.get('tgt-1')!.user_id = 'owner-1';
+    state.servers.get('src-1')!.cli_control_enabled = true;
+    await resolveHostCliControlPolicy(state.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'absent' });
+    await admitMachineAction(state.db, {
+      signingKey: JWT_KEY,
+      authenticatedSourceServerId: 'src-1',
+      sourceOwnerUserId: 'owner-1',
+      targetServerId: 'tgt-1',
+      action: MACHINE_ACTION.EXEC,
+      now: Date.now(),
+    });
+    const stats = getMachineAdmissionCacheStats(state.db);
+    expect(stats.hostCliPolicy.size).toBe(0);
+    expect(stats.admission.size).toBe(0);
+
+    // Default resolveAuth also bypasses cross-request daemonAuth cache; resolveAuthCached populates it.
+    const checkApp = new Hono<{ Bindings: Env }>();
+    checkApp.get('/default', async (c) => { await resolveAuth(c); return c.text('ok'); });
+    checkApp.get('/cached', async (c) => { await resolveAuthCached(c); return c.text('ok'); });
+    const env = { DB: state.db, JWT_SIGNING_KEY: JWT_KEY } as unknown as Env;
+    await checkApp.request('/default', { headers: daemonHeaders('src-1', 'tok-src-1') }, env);
+    expect(getMachineAdmissionCacheStats(state.db).daemonAuth.size).toBe(0);
+    await checkApp.request('/cached', { headers: daemonHeaders('src-1', 'tok-src-1') }, env);
+    expect(getMachineAdmissionCacheStats(state.db).daemonAuth.size).toBe(1);
+  });
+
+  it('R2 P0-2: 42P01 is never sticky and missing intent epoch forces authoritative fallback', async () => {
+    const state = createMockState();
+    seedBasicOwnerTopology(state);
+    let tableExists = false;
+    const origQueryOne = state.db.queryOne.bind(state.db);
+    state.db.queryOne = async <T>(sql: string, params: unknown[] = []): Promise<T | null> => {
+      if (sql.toLowerCase().includes('from machine_admission_epochs')) {
+        if (!tableExists) {
+          const err = new Error('relation "machine_admission_epochs" does not exist') as Error & { code?: string };
+          err.code = '42P01';
+          throw err;
+        }
+        return { epoch: '7' } as T;
+      }
+      return origQueryOne<T>(sql, params);
+    };
+    expect(await readDbAdmissionEpoch(state.db, ['__global__'])).toBeUndefined();
+    tableExists = true;
+    // Self-heals immediately once table exists!
+    expect(await readDbAdmissionEpoch(state.db, ['__global__'])).toBe(7);
+
+    // If intent returns null while cached dbEpoch is a number (e.g. partial failure), fallback MUST block revoked node!
+    const dispatchCount = { n: 0 };
+    const settled: string[] = [];
+    const app = buildExecApp(state, {
+      record: async () => {
+        state.servers.get('tgt-1')!.exec_enabled = false;
+        return { admissionEpoch: null, authEpoch: null };
+      },
+      settle: async (_db, _cid, outcome) => { settled.push(outcome); },
+    }, dispatchCount);
+    const res = await app.request('/api/machine/exec?serverId=tgt-1', {
+      method: 'POST',
+      headers: daemonHeaders('src-1', 'tok-src-1'),
+      body: JSON.stringify({ command: 'echo null-intent' }),
+    });
+    expect(res.status).toBe(403);
+    expect(settled).toEqual(['not_dispatched']);
+    expect(dispatchCount.n).toBe(0);
+  });
+
+  it('R2 P0-4: throws MachineAdmissionCacheStaleError on retry exhaustion and blocks slow recheck crossing share expiry', async () => {
+    const db = {} as Database;
+    let loadCalls = 0;
+    await expect(withSubCacheLookup<string>(
+      db,
+      'targetResolution',
+      'churn-key',
+      1_000,
+      { serverIds: ['s1'], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: true },
+      async () => {
+        loadCalls += 1;
+        // Every load is invalidated mid-flight -> retries exhaust -> MUST throw, NEVER return stale 'ok'!
+        invalidateMachineAdmissionCache(db, { serverId: 's1', reason: 'churn' });
+        return `stale-${loadCalls}`;
+      },
+      {
+        toCache: (v) => ({ value: v, expiresAt: 10_000, tags: { serverIds: ['s1'], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: true } }),
+        fromCache: (v) => v,
+      },
+    )).rejects.toBeInstanceOf(MachineAdmissionCacheStaleError);
+    expect(loadCalls).toBe(3);
+
+    // Slow fallback recheck crossing access_expires_at MUST settle not_dispatched and return 403!
+    const state = createMockState();
+    seedBasicOwnerTopology(state);
+    const exp = Date.now() + 80;
+    const origFresh = sharedMachineAuthority.admitMachineActionFresh;
+    vi.spyOn(sharedMachineAuthority, 'admitMachineActionFresh').mockImplementationOnce(async (d, input) => {
+      const allowed = await origFresh(d, input);
+      if (allowed.ok) {
+        allowed.target.access_expires_at = exp;
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      return allowed;
+    });
+    const settled: string[] = [];
+    const dispatchCount = { n: 0 };
+    const app = buildExecApp(state, {
+      record: async () => {
+        invalidateMachineAdmissionCache(state.db, { serverId: 'tgt-1', reason: 'force_recheck' });
+      },
+      settle: async (_db, _cid, outcome) => { settled.push(outcome); },
+    }, dispatchCount);
+    const res = await app.request('/api/machine/exec?serverId=tgt-1', {
+      method: 'POST',
+      headers: daemonHeaders('src-1', 'tok-src-1'),
+      body: JSON.stringify({ command: 'echo expired-during-recheck' }),
+    });
+    expect(res.status).toBe(403);
+    expect(settled).toEqual(['not_dispatched']);
+    expect(dispatchCount.n).toBe(0);
+  });
+
+  it('R2 P0-5: invalidating a paused in-flight loader does NOT free its activeInFlight slot early', async () => {
+    const db = {} as Database;
+    setSubCacheMaxInFlightForTests(db, 'targetResolution', 1);
+    let releaseA!: () => void;
+    let callsA = 0;
+    const started: string[] = [];
+
+    const pA = withSubCacheLookup<string>(
+      db,
+      'targetResolution',
+      'key-a',
+      1_000,
+      { serverIds: ['srv-a'], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: true },
+      () => {
+        callsA += 1;
+        if (callsA > 1) return Promise.resolve('val-a');
+        return new Promise<string>((resolve) => {
+          started.push('key-a');
+          releaseA = () => resolve('val-a');
+        });
+      },
+      {
+        toCache: (v) => ({ value: v, expiresAt: 10_000, tags: { serverIds: ['srv-a'], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: true } }),
+        fromCache: (v) => v,
+      },
+    );
+
+    // Invalidate key-a while its loader is still paused -> removes from coalescing Map, NOT from activeInFlightCount!
+    invalidateMachineAdmissionCache(db, { serverId: 'srv-a', reason: 'mid_flight_revoke' });
+    expect(getMachineAdmissionCacheStats(db).targetResolution.inFlight).toBe(1);
+
+    // Starting key-b MUST still throw MachineAdmissionCacheOverloadedError while key-a is still running!
+    await expect(withSubCacheLookup<string>(
+      db,
+      'targetResolution',
+      'key-b',
+      1_000,
+      { serverIds: ['srv-b'], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: true },
+      async () => { started.push('key-b'); return 'val-b'; },
+      {
+        toCache: (v) => ({ value: v, expiresAt: 10_000, tags: { serverIds: ['srv-b'], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: true } }),
+        fromCache: (v) => v,
+      },
+    )).rejects.toBeInstanceOf(MachineAdmissionCacheOverloadedError);
+    expect(started).toEqual(['key-a']);
+
+    // Release key-a -> retry runs cleanly (not invalidated a 2nd time), resolves, and frees activeInFlight slot!
+    releaseA();
+    expect((await pA).result).toBe('val-a');
+    expect(getMachineAdmissionCacheStats(db).targetResolution.inFlight).toBe(0);
+
+    const pB = await withSubCacheLookup<string>(
+      db,
+      'targetResolution',
+      'key-b',
+      1_000,
+      { serverIds: ['srv-b'], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: true },
+      async () => { started.push('key-b'); return 'val-b'; },
+      {
+        toCache: (v) => ({ value: v, expiresAt: 10_000, tags: { serverIds: ['srv-b'], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: true } }),
+        fromCache: (v) => v,
+      },
+    );
+    expect(pB.result).toBe('val-b');
+  });
+
+  it('R2 P0-6: allows valid DB-verified requests and still blocks revocations while LISTEN is disconnected, then resumes caching on reconnect', async () => {
+    const state = createMockState();
+    seedBasicOwnerTopology(state);
+    const dispatchCount = { n: 0 };
+    const app = buildExecApp(state, { record: async () => {}, settle: async () => {} }, dispatchCount);
+
+    // Simulate disconnected LISTEN listener.
+    setMachineAdmissionCacheListenerHealth(state.db, { required: true, healthy: false });
+
+    // Valid request MUST succeed via authoritative DB check without writing to positive cache!
+    const okRes = await app.request('/api/machine/exec?serverId=tgt-1', {
+      method: 'POST',
+      headers: daemonHeaders('src-1', 'tok-src-1'),
+      body: JSON.stringify({ command: 'echo ok-while-degraded' }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(getMachineAdmissionCacheStats(state.db).admission.size).toBe(0);
+    expect(getMachineAdmissionCacheStats(state.db).daemonAuth.size).toBe(0);
+
+    // Revocation MUST block immediately while disconnected.
+    state.servers.get('tgt-1')!.exec_enabled = false;
+    const deniedRes = await app.request('/api/machine/exec?serverId=tgt-1', {
+      method: 'POST',
+      headers: daemonHeaders('src-1', 'tok-src-1'),
+      body: JSON.stringify({ command: 'echo denied-while-degraded' }),
+    });
+    expect(deniedRes.status).toBe(403);
+
+    // Reconnect & re-enable -> caching resumes cleanly.
+    state.servers.get('tgt-1')!.exec_enabled = true;
+    setMachineAdmissionCacheListenerHealth(state.db, { required: true, healthy: true });
+    expect((await app.request('/api/machine/exec?serverId=tgt-1', {
+      method: 'POST',
+      headers: daemonHeaders('src-1', 'tok-src-1'),
+      body: JSON.stringify({ command: 'echo rewarm' }),
+    })).status).toBe(200);
+    expect(getMachineAdmissionCacheStats(state.db).admission.size).toBe(1);
+    expect(getMachineAdmissionCacheStats(state.db).daemonAuth.size).toBe(1);
   });
 });

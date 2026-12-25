@@ -257,6 +257,20 @@ export async function resolveHostCliControlPolicy(
     now?: number;
   },
 ): Promise<HostCliControlPolicy> {
+  // Default authoritative (cache-bypassing) so callers without an intent DB epoch barrier
+  // never observe stale CLI policies across pods.
+  return resolveHostCliControlPolicyInternal(db, input, true);
+}
+
+export async function resolveHostCliControlPolicyCached(
+  db: Database,
+  input: {
+    sourceServerId?: string | null;
+    sourceOwnerUserId?: string | null;
+    authorityKind?: 'absent' | 'owner' | 'participant' | 'invalid';
+    now?: number;
+  },
+): Promise<HostCliControlPolicy> {
   return resolveHostCliControlPolicyInternal(db, input, false);
 }
 

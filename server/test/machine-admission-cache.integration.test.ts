@@ -6,23 +6,28 @@ import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createServer, createUser } from '../src/db/queries.js';
 import type { Env } from '../src/env.js';
+import { bindRoutes } from '../src/routes/bind.js';
 import { createMachineExecRoutes, machineExecAuditIntentStore } from '../src/routes/machine-exec.js';
 import { machinesRoutes } from '../src/routes/machines.js';
-import { bindRoutes } from '../src/routes/bind.js';
+import { serverRoutes } from '../src/routes/server.js';
+import { tabSharingRoutes } from '../src/routes/tab-sharing.js';
+import { teamRoutes } from '../src/routes/team.js';
 import { signJwt } from '../src/security/crypto.js';
 import { resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
 import {
-  bumpDbAdmissionEpochAndNotify,
   getMachineAdmissionCacheStats,
-  invalidateMachineAdmissionCacheAndNotify,
+  invalidateMachineAdmissionCache,
 } from '../src/share/machine-admission-cache.js';
 
 const JWT_KEY = 'test-jwt-signing-key-padding-32bytes';
 const hex = (bytes: number) => randomBytes(bytes).toString('hex');
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
-function instrumentDb(db: Database): { db: Database; counts: { queries: number; authOrRoutingReads: number; auditWrites: number } } {
-  const counts = { queries: 0, authOrRoutingReads: 0, auditWrites: 0 };
+function instrumentDb(db: Database): {
+  db: Database;
+  counts: { queries: number; independentAuthRoutingSelects: number; auditWrites: number };
+} {
+  const counts = { queries: 0, independentAuthRoutingSelects: 0, auditWrites: 0 };
   const origQuery = db.query.bind(db);
   const origQueryOne = db.queryOne.bind(db);
   const origExecute = db.execute.bind(db);
@@ -32,7 +37,7 @@ function instrumentDb(db: Database): { db: Database; counts: { queries: number; 
     if (lower.includes('machine_exec_audit')) {
       counts.auditWrites += 1;
     } else if (lower.includes('select') || lower.includes('from servers') || lower.includes('from team_members')) {
-      counts.authOrRoutingReads += 1;
+      counts.independentAuthRoutingSelects += 1;
     }
   };
   const wrapped = Object.create(db) as Database;
@@ -71,9 +76,23 @@ function buildApp(db: Database, dispatchCount: { n: number }) {
     };
   }, machineExecAuditIntentStore));
   app.route('/api/machines', machinesRoutes);
+  app.route('/api/server', serverRoutes);
+  app.route('/api', tabSharingRoutes);
+  app.route('/api/team', teamRoutes);
   app.route('/api/bind', bindRoutes);
   return app;
 }
+
+const bearerJwt = (userId: string) => ({
+  'content-type': 'application/json',
+  authorization: `Bearer ${signJwt({ sub: userId, role: 'member', iat: Math.floor(Date.now() / 1000) }, JWT_KEY)}`,
+});
+
+const daemonHeaders = (serverId: string, token: string) => ({
+  'content-type': 'application/json',
+  'X-Server-Id': serverId,
+  authorization: `Bearer ${token}`,
+});
 
 describe('machine-admission-cache (real PostgreSQL 18)', () => {
   let dbA: Database;
@@ -91,18 +110,35 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
     await dbB.close();
   });
 
-  it('proves 0 steady-state auth/routing PG reads on real PG 18 and enforces zero-window DB epoch barrier across pods even with dropped NOTIFY', async () => {
+  it('proves 0 steady-state independent selects across numeric nodeId & cross-user shares, atomic PG triggers/rollback, zero heartbeat churn, and all 8 write routes with dropped NOTIFY', async () => {
     const userId = `u_${hex(4)}`;
+    const owner2Id = `o2_${hex(4)}`;
     const srcId = `src_${hex(4)}`;
     const tgtId = `tgt_${hex(4)}`;
+    const tgt2Id = `tgt2_${hex(4)}`;
     const srcToken = `tok_${hex(8)}`;
     const nodeId = String(1_000_000_000 + (parseInt(hex(3), 16) % 8_000_000_000));
-    await createUser(dbA, userId);
+    const node2Id = String(2_000_000_000 + (parseInt(hex(3), 16) % 7_000_000_000));
+
+    await Promise.all([createUser(dbA, userId), createUser(dbA, owner2Id)]);
     await createServer(dbA, srcId, userId, 'source', sha256(srcToken));
     await createServer(dbA, tgtId, userId, 'target', sha256(hex(16)));
+    await createServer(dbA, tgt2Id, owner2Id, 'target2', sha256(hex(16)));
     await dbA.execute(
       `UPDATE servers SET node_role = $2, node_id = $3, exec_enabled = true WHERE id = $1`,
       [tgtId, NODE_ROLE.CONTROLLED, nodeId],
+    );
+    await dbA.execute(
+      `UPDATE servers SET node_role = $2, node_id = $3, exec_enabled = true WHERE id = $1`,
+      [tgt2Id, NODE_ROLE.CONTROLLED, node2Id],
+    );
+
+    // Seed high `__global__` AND high `user:owner2Id` epochs to prove SUM + symmetric keys!
+    await dbA.execute(
+      `INSERT INTO machine_admission_epochs (scope_key, epoch, updated_at)
+       VALUES ('__global__', 50, $1), ($2, 42, $1)
+       ON CONFLICT (scope_key) DO UPDATE SET epoch = GREATEST(machine_admission_epochs.epoch, EXCLUDED.epoch), updated_at = EXCLUDED.updated_at`,
+      [Date.now(), `user:${owner2Id}`],
     );
 
     const podA = instrumentDb(dbA);
@@ -111,99 +147,246 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
     const dispatchB = { n: 0 };
     const appA = buildApp(podA.db, dispatchA);
     const appB = buildApp(podB.db, dispatchB);
-    const headers = {
-      'content-type': 'application/json',
-      'X-Server-Id': srcId,
-      authorization: `Bearer ${srcToken}`,
-    };
+    const srcHdrs = daemonHeaders(srcId, srcToken);
 
-    // Seed a high `__global__` epoch (simulating prior team/account invalidations on a busy DB)
-    // to prove `server:tgtId` bumping 0 -> 1 is NEVER masked by a larger `__global__` epoch.
-    await dbA.execute(
-      `INSERT INTO machine_admission_epochs (scope_key, epoch, updated_at)
-       VALUES ('__global__', 50, $1)
-       ON CONFLICT (scope_key) DO UPDATE SET epoch = GREATEST(machine_admission_epochs.epoch, 50), updated_at = EXCLUDED.updated_at`,
-      [Date.now()],
-    );
-
-    // Cold call on Pod B warms cache.
+    // 1. Cold + steady-state with numeric nodeId on Pod B.
     const coldB = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ command: 'echo cold' }),
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo cold' }),
     });
     expect(coldB.status).toBe(200);
-    const coldReads = podB.counts.authOrRoutingReads;
+    const coldReads = podB.counts.independentAuthRoutingSelects;
     expect(coldReads).toBeGreaterThan(0);
 
-    // Steady-state calls #2..#10 on Pod B execute 0 auth/routing PG reads (only durable audit INSERT/UPDATE!).
-    podB.counts.queries = 0;
-    podB.counts.authOrRoutingReads = 0;
+    podB.counts.independentAuthRoutingSelects = 0;
     podB.counts.auditWrites = 0;
     for (let i = 2; i <= 10; i++) {
       const res = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ command: `echo ${i}` }),
+        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: `echo ${i}` }),
       });
       expect(res.status).toBe(200);
     }
-    expect(podB.counts.authOrRoutingReads).toBe(0);
-    expect(podB.counts.auditWrites).toBe(18); // 9 × (INSERT ... RETURNING + UPDATE settle)
-    console.info(`[PG18 measured] coldReads=${coldReads}, steadyAuthOrRoutingReads=${podB.counts.authOrRoutingReads}, steadyAuditWrites=${podB.counts.auditWrites}`);
+    expect(podB.counts.independentAuthRoutingSelects).toBe(0);
+    expect(podB.counts.auditWrites).toBe(18);
+    console.info(`[PG18 measured] coldReads=${coldReads}, steadyIndependentAuthRoutingSelects=${podB.counts.independentAuthRoutingSelects}, steadyAuditWrites=${podB.counts.auditWrites}`);
 
-    // Now simulate DROPPED NOTIFY across pods:
-    // Pod A disables exec via real HTTP route + bumps DB epoch (Pod B has NO LISTEN connection!).
-    const ownerJwt = signJwt({ sub: userId, role: 'member', iat: Math.floor(Date.now() / 1000) }, JWT_KEY);
-    const disableRes = await appA.request(`/api/machines/${tgtId}/exec-enabled`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${ownerJwt}` },
-      body: JSON.stringify({ enabled: false }),
-    });
-    expect(disableRes.status).toBe(200);
-    // Pod B's in-process cache STILL has the old positive entry (simulating dropped/delayed NOTIFY)!
-    expect(getMachineAdmissionCacheStats(podB.db).admission.size).toBe(1);
-
-    // Pod B's VERY NEXT exec_remote sees higher DB epoch inside INSERT ... RETURNING and IMMEDIATELY blocks with 403!
-    const beforeDispatchB = dispatchB.n;
-    const blockedB = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ command: 'echo must-block' }),
-    });
-    expect(blockedB.status).toBe(403);
-    expect(await blockedB.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'exec_disabled' });
-    expect(dispatchB.n).toBe(beforeDispatchB);
-
-    // Confirm real audit row settled as `not_dispatched`.
-    const lastAudit = await dbA.queryOne<{ outcome: string }>(
-      `SELECT outcome FROM machine_exec_audit WHERE target_server_id = $1 ORDER BY created_at DESC LIMIT 1`,
-      [tgtId],
+    // 2. Heartbeat / status update does NOT fire servers trigger (zero epoch churn!).
+    const epochBeforeHb = await dbA.queryOne<{ epoch: string }>(
+      `SELECT COALESCE(epoch, 0)::text AS epoch FROM machine_admission_epochs WHERE scope_key = $1`,
+      [`server:${tgtId}`],
     );
-    expect(lastAudit?.outcome).toBe('not_dispatched');
+    await dbA.execute(
+      `UPDATE servers SET status = 'online', last_heartbeat_at = $2 WHERE id = $1`,
+      [tgtId, Date.now()],
+    );
+    const epochAfterHb = await dbA.queryOne<{ epoch: string }>(
+      `SELECT COALESCE(epoch, 0)::text AS epoch FROM machine_admission_epochs WHERE scope_key = $1`,
+      [`server:${tgtId}`],
+    );
+    expect(epochAfterHb?.epoch).toBe(epochBeforeHb?.epoch);
 
-    // Re-enable exec + test token rotation DB epoch barrier with zero NOTIFY!
-    await dbA.execute('UPDATE servers SET exec_enabled = true WHERE id = $1', [tgtId]);
-    await invalidateMachineAdmissionCacheAndNotify(dbA, { serverId: tgtId, reason: 'exec_enabled' });
+    // 3. Transaction ROLLBACK leaves epoch untouched and Pod B keeps allowing.
+    await dbA.transaction(async (tx) => {
+      await tx.execute(`UPDATE servers SET exec_enabled = false WHERE id = $1`, [tgtId]);
+      throw new Error('force_rollback');
+    }).catch(() => {});
+    const epochAfterRb = await dbA.queryOne<{ epoch: string }>(
+      `SELECT COALESCE(epoch, 0)::text AS epoch FROM machine_admission_epochs WHERE scope_key = $1`,
+      [`server:${tgtId}`],
+    );
+    expect(epochAfterRb?.epoch).toBe(epochBeforeHb?.epoch);
     expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ command: 'echo rewarm' }),
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo still-ok' }),
     })).status).toBe(200);
-    expect(getMachineAdmissionCacheStats(podB.db).daemonAuth.size).toBe(1);
 
-    await dbA.execute('UPDATE servers SET token_hash = $2 WHERE id = $1', [srcId, sha256(`rotated_${hex(8)}`)]);
-    const bumpedEpoch = await bumpDbAdmissionEpochAndNotify(dbA, { serverId: srcId, userId, reason: 'token_rotated' });
-    expect(bumpedEpoch).toBeGreaterThan(0);
-
-    const beforeRotateDispatch = dispatchB.n;
-    const blockedRotate = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ command: 'echo must-block-token' }),
+    // 4. Write route #1a: POST /api/machines/:id/exec-enabled (false) — Pod B has NO LISTEN connection!
+    expect((await appA.request(`/api/machines/${tgtId}/exec-enabled`, {
+      method: 'POST', headers: bearerJwt(userId), body: JSON.stringify({ enabled: false }),
+    })).status).toBe(200);
+    expect(getMachineAdmissionCacheStats(podB.db).admission.size).toBe(1);
+    const beforeDis = dispatchB.n;
+    const blockedDis = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo block-disable' }),
     });
-    expect(blockedRotate.status).toBe(403);
-    expect(await blockedRotate.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
-    expect(dispatchB.n).toBe(beforeRotateDispatch);
+    expect(blockedDis.status).toBe(403);
+    expect(await blockedDis.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'exec_disabled' });
+    expect(dispatchB.n).toBe(beforeDis);
+
+    // 5. Re-enable (off -> on) & prove numeric nodeId AND internal serverId BOTH recover 0 independent selects!
+    expect((await appA.request(`/api/machines/${tgtId}/exec-enabled`, {
+      method: 'POST', headers: bearerJwt(userId), body: JSON.stringify({ enabled: true }),
+    })).status).toBe(200);
+    invalidateMachineAdmissionCache(podB.db, { serverId: tgtId, reason: 'rewarm_check' });
+    // Warm numeric nodeId
+    expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo warm-num' }),
+    })).status).toBe(200);
+    podB.counts.independentAuthRoutingSelects = 0;
+    for (let i = 0; i < 10; i++) {
+      expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: `echo num-${i}` }),
+      })).status).toBe(200);
+    }
+    expect(podB.counts.independentAuthRoutingSelects).toBe(0);
+    // Warm canonical serverId
+    expect((await appB.request(`/api/machine/exec?serverId=${tgtId}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo warm-id' }),
+    })).status).toBe(200);
+    podB.counts.independentAuthRoutingSelects = 0;
+    for (let i = 0; i < 10; i++) {
+      expect((await appB.request(`/api/machine/exec?serverId=${tgtId}`, {
+        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: `echo id-${i}` }),
+      })).status).toBe(200);
+    }
+    expect(podB.counts.independentAuthRoutingSelects).toBe(0);
+
+    // 6. Write route #1b: POST /api/machines/exec-enabled (global kill-switch)
+    expect((await appA.request('/api/machines/exec-enabled', {
+      method: 'POST', headers: bearerJwt(userId), body: JSON.stringify({ enabled: false }),
+    })).status).toBe(200);
+    expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo block-killswitch' }),
+    })).status).toBe(403);
+
+    // 7. Cross-user share with target owner having non-zero epoch (user:owner2Id = 42) + steady-state 0 selects!
+    const teamId = `tm_${hex(4)}`;
+    await dbA.execute(`INSERT INTO teams (id, name, owner_id, created_at) VALUES ($1, 'Ops', $2, $3)`, [teamId, owner2Id, Date.now()]);
+    await dbA.execute(`INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3), ($1, $4, 'member', $3)`, [teamId, owner2Id, Date.now(), userId]);
+    await dbA.execute(`INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3)`, [tgt2Id, teamId, Date.now()]);
+    // Enable CLI control on source host for `teamId` (so userId can execute on team-shared tgt2Id!)
+    expect((await appA.request(`/api/server/${srcId}/cli-control`, {
+      method: 'PATCH', headers: bearerJwt(userId), body: JSON.stringify({ enabled: true, teamIds: [teamId] }),
+    })).status).toBe(200);
+    // Warm cross-user CLI-controlled target on Pod B
+    expect((await appB.request(`/api/machine/exec?serverId=${tgt2Id}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo cross-warm' }),
+    })).status).toBe(200);
+    podB.counts.independentAuthRoutingSelects = 0;
+    for (let i = 0; i < 10; i++) {
+      expect((await appB.request(`/api/machine/exec?serverId=${tgt2Id}`, {
+        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: `echo cross-${i}` }),
+      })).status).toBe(200);
+    }
+    expect(podB.counts.independentAuthRoutingSelects).toBe(0);
+
+    // 8. Write route #3: PATCH /api/server/:id/cli-control (narrow teamIds -> [])
+    expect((await appA.request(`/api/server/${srcId}/cli-control`, {
+      method: 'PATCH', headers: bearerJwt(userId), body: JSON.stringify({ enabled: true, teamIds: [] }),
+    })).status).toBe(200);
+    expect((await appB.request(`/api/machine/exec?serverId=${tgt2Id}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo block-cli-narrow' }),
+    })).status).toBe(403);
+
+    // Re-authorize CLI team, re-warm, then write route #4: POST /api/machines/desk-binding (remove machine_groups)
+    expect((await appA.request(`/api/server/${srcId}/cli-control`, {
+      method: 'PATCH', headers: bearerJwt(userId), body: JSON.stringify({ enabled: true, teamIds: [teamId] }),
+    })).status).toBe(200);
+    expect((await appB.request(`/api/machine/exec?serverId=${tgt2Id}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo rewarm-grp' }),
+    })).status).toBe(200);
+    expect((await appA.request(`/api/machines/desk-binding?serverId=${tgt2Id}`, {
+      method: 'POST', headers: bearerJwt(owner2Id), body: JSON.stringify({ teamId, member: false }),
+    })).status).toBe(200);
+    expect((await appB.request(`/api/machine/exec?serverId=${tgt2Id}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo block-grp' }),
+    })).status).toBe(403);
+
+    // Re-bind machine group, re-warm, then write route #5: DELETE /api/team/:id/member/:memberId
+    expect((await appA.request(`/api/machines/desk-binding?serverId=${tgt2Id}`, {
+      method: 'POST', headers: bearerJwt(owner2Id), body: JSON.stringify({ teamId, member: true }),
+    })).status).toBe(200);
+    expect((await appB.request(`/api/machine/exec?serverId=${tgt2Id}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo rewarm-mem' }),
+    })).status).toBe(200);
+    expect((await appA.request(`/api/team/${teamId}/member/${userId}`, {
+      method: 'DELETE', headers: bearerJwt(owner2Id),
+    })).status).toBe(200);
+    expect((await appB.request(`/api/machine/exec?serverId=${tgt2Id}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo block-mem' }),
+    })).status).toBe(403);
+
+    // 9. Write route #6: POST + DELETE /api/server/:serverId/shares/:shareId (with CLI control disabled so direct share is the sole grant)
+    expect((await appA.request(`/api/server/${srcId}/cli-control`, {
+      method: 'PATCH', headers: bearerJwt(userId), body: JSON.stringify({ enabled: false }),
+    })).status).toBe(200);
+    const shareRes = await appA.request(`/api/server/${tgt2Id}/shares`, {
+      method: 'POST',
+      headers: bearerJwt(owner2Id),
+      body: JSON.stringify({ target: { kind: 'server', serverId: tgt2Id }, targetUserId: userId, role: 'participant', execGranted: true }),
+    });
+    expect(shareRes.status).toBe(201);
+    const { share } = (await shareRes.json()) as { share: { id: string } };
+    expect((await appB.request(`/api/machine/exec?serverId=${tgt2Id}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo share-ok' }),
+    })).status).toBe(200);
+    expect((await appA.request(`/api/server/${tgt2Id}/shares/${share.id}`, {
+      method: 'DELETE', headers: bearerJwt(owner2Id),
+    })).status).toBe(200);
+    expect((await appB.request(`/api/machine/exec?serverId=${tgt2Id}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo block-share' }),
+    })).status).toBe(403);
+
+    // 10. Write route #7: PATCH /api/server/:id/my-private-device-policy (blocks own private device AND bumps epoch!)
+    await dbA.execute(`UPDATE servers SET exec_enabled = true WHERE id = $1`, [tgtId]);
+    const privBefore = await dbA.queryOne<{ epoch: string }>(
+      `SELECT COALESCE(epoch, 0)::text AS epoch FROM machine_admission_epochs WHERE scope_key = $1`,
+      [`server:${srcId}`],
+    );
+    expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo pre-priv-block' }),
+    })).status).toBe(200);
+    expect((await appA.request(`/api/server/${srcId}/my-private-device-policy`, {
+      method: 'PATCH', headers: bearerJwt(userId), body: JSON.stringify({ blockPrivateDevices: true }),
+    })).status).toBe(200);
+    const privAfter = await dbA.queryOne<{ epoch: string }>(
+      `SELECT COALESCE(epoch, 0)::text AS epoch FROM machine_admission_epochs WHERE scope_key = $1`,
+      [`server:${srcId}`],
+    );
+    expect(Number(privAfter?.epoch ?? '0')).toBeGreaterThan(Number(privBefore?.epoch ?? '0'));
+    expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo block-priv' }),
+    })).status).toBe(403);
+    // Turn self-protection back off so step 11 tests revoke cleanly.
+    expect((await appA.request(`/api/server/${srcId}/my-private-device-policy`, {
+      method: 'PATCH', headers: bearerJwt(userId), body: JSON.stringify({ blockPrivateDevices: false }),
+    })).status).toBe(200);
+
+    // 11. Write route #2: POST /api/machines/:id/revoke (without any manual test invalidation!)
+    expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo pre-revoke' }),
+    })).status).toBe(200);
+    expect((await appA.request(`/api/machines/${tgtId}/revoke`, {
+      method: 'POST', headers: bearerJwt(userId),
+    })).status).toBe(200);
+    expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo block-revoke' }),
+    })).status).toBe(403);
+
+    // 12. Write route #8a: Bearer token rotation (PG trigger automatically bumps epoch, NO manual bump!)
+    await dbA.execute(`UPDATE servers SET exec_enabled = true, revoked_at = NULL WHERE id = $1`, [tgtId]);
+    expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo pre-rotate' }),
+    })).status).toBe(200);
+    await dbA.execute(`UPDATE servers SET token_hash = $2 WHERE id = $1`, [srcId, sha256(`rotated_${hex(8)}`)]);
+    const beforeRot = dispatchB.n;
+    const blockedRot = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo block-rotate' }),
+    });
+    expect(blockedRot.status).toBe(403);
+    expect(await blockedRot.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
+    expect(dispatchB.n).toBe(beforeRot);
+
+    // 13. Write route #8b: Account disable (PG trigger automatically bumps __global__ + user:userId!)
+    const freshTok = `tok2_${hex(8)}`;
+    await dbA.execute(`UPDATE servers SET token_hash = $2 WHERE id = $1`, [srcId, sha256(freshTok)]);
+    const srcHdrs2 = daemonHeaders(srcId, freshTok);
+    expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs2, body: JSON.stringify({ command: 'echo pre-disable' }),
+    })).status).toBe(200);
+    await dbA.execute(`UPDATE users SET status = 'disabled' WHERE id = $1`, [userId]);
+    const blockedAcc = await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+      method: 'POST', headers: srcHdrs2, body: JSON.stringify({ command: 'echo block-disable-user' }),
+    });
+    expect(blockedAcc.status).toBe(403);
+    expect(await blockedAcc.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
   });
 });

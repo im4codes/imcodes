@@ -45,6 +45,17 @@ export class MachineAdmissionCacheOverloadedError extends Error {
   }
 }
 
+export class MachineAdmissionCacheStaleError extends Error {
+  readonly code = 'machine_admission_cache_stale' as const;
+  readonly cacheName: MachineAdmissionSubCacheName;
+
+  constructor(cacheName: MachineAdmissionSubCacheName) {
+    super(`machine admission cache lookup repeatedly invalidated (${cacheName})`);
+    this.name = 'MachineAdmissionCacheStaleError';
+    this.cacheName = cacheName;
+  }
+}
+
 export interface MachineAdmissionCacheScope {
   serverId?: string;
   serverIds?: readonly string[];
@@ -164,6 +175,8 @@ interface InFlightEntry<T, R> {
 class BoundedTtlLru<T> {
   private readonly entries = new Map<string, CacheEntry<T>>();
   readonly inFlight = new Map<string, InFlightEntry<T, unknown>>();
+  /** Tracks ALL running loaders, including invalidated ones removed from `inFlight` (never released early!). */
+  activeInFlightCount = 0;
   maxInFlight: number;
   hits = 0;
   misses = 0;
@@ -181,7 +194,7 @@ class BoundedTtlLru<T> {
   }
 
   get inFlightSize(): number {
-    return this.inFlight.size;
+    return this.activeInFlightCount;
   }
 
   get(key: string, now: number): CacheEntry<T> | undefined {
@@ -270,7 +283,6 @@ interface MachineAdmissionCacheState {
   invalidations: number;
   listenerSyncRequired: boolean;
   listenerSyncHealthy: boolean;
-  dbEpochTableAbsent: boolean;
   serverEpochs: Map<string, number>;
   userEpochs: Map<string, number>;
   invalidationHistory: InvalidationHistoryEntry[];
@@ -288,7 +300,6 @@ function createState(): MachineAdmissionCacheState {
     invalidations: 0,
     listenerSyncRequired: false,
     listenerSyncHealthy: true,
-    dbEpochTableAbsent: false,
     serverEpochs: new Map(),
     userEpochs: new Map(),
     invalidationHistory: [],
@@ -474,6 +485,39 @@ export function captureMachineAdmissionEpoch(
   };
 }
 
+/**
+ * Check whether any local invalidation epoch matching `ids` changed since `snapshot`,
+ * IGNORING `listenerSyncHealthy`. Used strictly by authoritative cache-bypassing fallback paths
+ * so a LISTEN outage disables positive caching without falsely blocking valid DB-verified requests.
+ */
+export function didMachineAdmissionEpochChangeSince(
+  db: Database | null | undefined,
+  snapshot: MachineAdmissionEpochSnapshot | null | undefined,
+  ids: {
+    sourceServerId: string;
+    targetServerId: string;
+    userId: string;
+    targetOwnerUserId?: string;
+    delegatedActorUserId?: string;
+  },
+): boolean {
+  const state = getExistingState(db);
+  if (!state || !snapshot) return true;
+  if (ids.delegatedActorUserId) {
+    return state.epoch !== snapshot.epoch;
+  }
+  if (state.globalEpoch !== snapshot.globalEpoch) return true;
+  if ((state.serverEpochs.get(ids.sourceServerId) ?? 0) !== snapshot.sourceEpoch) return true;
+  if ((state.serverEpochs.get(ids.targetServerId) ?? 0) !== snapshot.targetEpoch) return true;
+  if ((state.userEpochs.get(ids.userId) ?? 0) !== snapshot.userEpoch) return true;
+  if (ids.targetOwnerUserId) {
+    if ((state.userEpochs.get(ids.targetOwnerUserId) ?? 0) !== snapshot.targetOwnerEpoch) return true;
+  } else if (state.epoch !== snapshot.epoch && snapshot.targetOwnerEpoch === 0) {
+    return true;
+  }
+  return false;
+}
+
 export function isMachineAdmissionSnapshotFresh(
   db: Database | null | undefined,
   snapshot: MachineAdmissionEpochSnapshot | null | undefined,
@@ -488,21 +532,19 @@ export function isMachineAdmissionSnapshotFresh(
   const state = getExistingState(db);
   if (!state || !snapshot) return false;
   if (!isCacheSyncHealthy(state)) return false;
-  if (ids.delegatedActorUserId) {
-    // Delegated participant turns stay maximally conservative: any invalidation forces a DB recheck.
-    return state.epoch === snapshot.epoch;
-  }
-  if (state.globalEpoch !== snapshot.globalEpoch) return false;
-  if ((state.serverEpochs.get(ids.sourceServerId) ?? 0) !== snapshot.sourceEpoch) return false;
-  if ((state.serverEpochs.get(ids.targetServerId) ?? 0) !== snapshot.targetEpoch) return false;
-  if ((state.userEpochs.get(ids.userId) ?? 0) !== snapshot.userEpoch) return false;
-  if (ids.targetOwnerUserId) {
-    if ((state.userEpochs.get(ids.targetOwnerUserId) ?? 0) !== snapshot.targetOwnerEpoch) return false;
-  } else if (state.epoch !== snapshot.epoch && snapshot.targetOwnerEpoch === 0) {
-    // Unknown target owner cannot safely skip target-owner invalidation checks.
-    return false;
-  }
-  return true;
+  return !didMachineAdmissionEpochChangeSince(db, snapshot, ids);
+}
+
+/** Check whether any invalidation matching `tags` occurred since `(startEpoch, startGlobalEpoch)`. */
+export function hasMachineAdmissionInvalidationSince(
+  db: Database | null | undefined,
+  startEpoch: number,
+  startGlobalEpoch: number,
+  tags: CacheTags,
+): boolean {
+  const state = getExistingState(db);
+  if (!state) return false;
+  return hasInvalidationMatchingTags(state, startEpoch, startGlobalEpoch, tags);
 }
 
 export function isAuthEpochSnapshotFresh(
@@ -580,8 +622,6 @@ export async function readDbAdmissionEpoch(
   scopeKeys: readonly string[],
 ): Promise<number | null | undefined> {
   if (!db || typeof (db as { queryOne?: unknown }).queryOne !== 'function') return null;
-  const state = getState(db);
-  if (state?.dbEpochTableAbsent) return null;
   try {
     const row = await db.queryOne<{ epoch?: number | string | null }>(
       `SELECT COALESCE(SUM(epoch), 0)::bigint AS epoch
@@ -593,8 +633,9 @@ export async function readDbAdmissionEpoch(
     return parseEpochValue(row.epoch);
   } catch (err) {
     if (isMissingEpochTableError(err)) {
-      if (state) state.dbEpochTableAbsent = true;
-      return null;
+      // Never stickily remember table absence: self-heal once migration completes and refuse to trust positive cache meanwhile.
+      logger.warn({ scopeKeys }, 'machine_admission_epochs table missing; bypassing positive cache until migrated');
+      return undefined;
     }
     logger.warn({ err, scopeKeys }, 'Failed to read machine admission DB epoch; bypassing positive cache');
     return undefined;
@@ -629,17 +670,15 @@ export async function bumpDbAdmissionEpochAndNotify(
   options?: { originPodId?: string },
 ): Promise<number | null> {
   if (!dbOrTx || typeof dbOrTx.queryOne !== 'function') return null;
-  const state = getExistingState(dbOrTx as Database);
-  if (state?.dbEpochTableAbsent) return null;
   const normalized = normalizeScope(scope);
-  const scopeKeys = scopeKeysForInvalidation(scope);
+  const scopeKeys = [...new Set(scopeKeysForInvalidation(scope))].sort();
   const payload = buildNotifyPayload(
     normalized.all ? { all: true, ...(scope.reason ? { reason: scope.reason } : {}) } : scope,
     options?.originPodId ?? getPodIdentity(),
   );
   // If payload fell back to `{ all: true }`, also ensure `__global__` is bumped.
   if (payload.includes('"all":true') && !scopeKeys.includes(MACHINE_ADMISSION_DB_GLOBAL_SCOPE)) {
-    scopeKeys.push(MACHINE_ADMISSION_DB_GLOBAL_SCOPE);
+    scopeKeys.unshift(MACHINE_ADMISSION_DB_GLOBAL_SCOPE);
   }
   try {
     const row = await dbOrTx.queryOne<{ max_epoch?: number | string | null }>(
@@ -657,9 +696,7 @@ export async function bumpDbAdmissionEpochAndNotify(
     );
     return row ? parseEpochValue(row.max_epoch) : null;
   } catch (err) {
-    if (isMissingEpochTableError(err)) {
-      if (state) state.dbEpochTableAbsent = true;
-    } else {
+    if (!isMissingEpochTableError(err)) {
       logger.warn({ err, scopeKeys, reason: scope.reason }, 'Failed to bump machine admission DB epoch and emit pg_notify');
     }
     return null;
@@ -750,22 +787,19 @@ export async function withSubCacheLookup<T, R = T>(
       }
       // Invalidated or expired before this follower received it — retry fresh (bounded).
       if (attempt < MAX_STALE_LOOKUP_RETRIES) continue;
-      return {
-        result: shared.cacheable ? options.fromCache(shared.cacheable.value) : shared.result,
-        hit: false,
-        coalesced: true,
-        ...(shared.cacheable ? { cacheExpiresAt: shared.cacheable.expiresAt } : {}),
-        dbEpoch: shared.dbEpoch,
-      };
+      throw new MachineAdmissionCacheStaleError(cacheName);
     }
 
-    // Enforce bounded unique in-flight keys BEFORE starting a new loader.
-    if (cache.inFlight.size >= cache.maxInFlight) {
+    // Enforce bounded active in-flight unique loaders BEFORE starting a new loader.
+    // Invalidating an in-flight entry removes it from `inFlight` (preventing coalescing)
+    // WITHOUT decrementing `activeInFlightCount` until its loader actually settles in `finally`.
+    if (cache.activeInFlightCount >= cache.maxInFlight) {
       cache.overloaded += 1;
       throw new MachineAdmissionCacheOverloadedError(cacheName);
     }
 
     cache.misses += 1;
+    cache.activeInFlightCount += 1;
     const startEpoch = state.epoch;
     const startGlobalEpoch = state.globalEpoch;
     const entry: InFlightEntry<T, R> = {
@@ -807,6 +841,7 @@ export async function withSubCacheLookup<T, R = T>(
         }
         return { result, cacheable, dbEpoch };
       } finally {
+        cache.activeInFlightCount = Math.max(0, cache.activeInFlightCount - 1);
         if (cache.inFlight.get(key) === (entry as unknown as InFlightEntry<T, unknown>)) {
           cache.inFlight.delete(key);
         }
@@ -819,8 +854,9 @@ export async function withSubCacheLookup<T, R = T>(
     const finalTags = resolved.cacheable?.tags ?? tags;
     const invalidatedAfter = entry.invalidated
       || hasInvalidationMatchingTags(state, startEpoch, startGlobalEpoch, finalTags);
-    if (invalidatedAfter && attempt < MAX_STALE_LOOKUP_RETRIES) {
-      continue;
+    if (invalidatedAfter) {
+      if (attempt < MAX_STALE_LOOKUP_RETRIES) continue;
+      throw new MachineAdmissionCacheStaleError(cacheName);
     }
     return {
       result: resolved.result,
@@ -831,8 +867,7 @@ export async function withSubCacheLookup<T, R = T>(
     };
   }
 
-  // Unreachable; keeps TS happy.
-  return { result: await loader(), hit: false, coalesced: false, dbEpoch: null };
+  throw new MachineAdmissionCacheStaleError(cacheName);
 }
 
 /** Synchronously invalidate local cache entries, record history, and bump epochs for `db`. */
@@ -1014,7 +1049,6 @@ export function clearMachineAdmissionCacheForTests(db: Database | null | undefin
   if (!state) return;
   state.epoch += 1;
   state.globalEpoch = state.epoch;
-  state.dbEpochTableAbsent = false;
   state.listenerSyncRequired = false;
   state.listenerSyncHealthy = true;
   state.serverEpochs.clear();

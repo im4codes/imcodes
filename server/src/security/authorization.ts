@@ -164,6 +164,7 @@ interface MemoizedAuthEntry {
   path: string;
   db: Database;
   signingKey: string;
+  usedDaemonCache: boolean;
   promise: Promise<AuthResolution>;
 }
 
@@ -224,9 +225,10 @@ function applyResolutionOptions(
   return afterIdentity;
 }
 
-export async function resolveAuthOutcome(
+async function resolveAuthOutcomeInternal(
   c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
-  options?: ResolveAuthOptions,
+  options: ResolveAuthOptions | undefined,
+  allowDaemonCache: boolean,
 ): Promise<AuthResolution> {
   const rawReq = (c.req as { raw?: unknown }).raw;
   const cacheKey: object = rawReq && typeof rawReq === 'object' ? rawReq : (c as object);
@@ -248,13 +250,14 @@ export async function resolveAuthOutcome(
     && cached.path === path
     && cached.db === db
     && cached.signingKey === signingKey
+    && (allowDaemonCache || !cached.usedDaemonCache)
   ) {
     return applyResolutionOptions(c, await cached.promise, options);
   }
 
   // Cache only credential resolution, never the identity-mismatch / bind-only checks, so an
   // opt-out or permissive pre-middleware never poisons or masks downstream enforcement.
-  const promise = computeAuthOutcome(c);
+  const promise = computeAuthOutcome(c, { bypassDaemonCache: !allowDaemonCache });
   authOutcomeRequestCache.set(cacheKey, {
     cookieHeader,
     authHeader,
@@ -263,9 +266,32 @@ export async function resolveAuthOutcome(
     path,
     db,
     signingKey,
+    usedDaemonCache: allowDaemonCache,
     promise,
   });
   return applyResolutionOptions(c, await promise, options);
+}
+
+/**
+ * Default authoritative auth resolver (request-scoped memoization only; never reuses
+ * cross-request daemon auth cache for callers without an intent DB epoch barrier).
+ */
+export async function resolveAuthOutcome(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
+): Promise<AuthResolution> {
+  return resolveAuthOutcomeInternal(c, options, false);
+}
+
+/**
+ * Daemon-auth-cache-enabled resolver strictly for barrier-protected callers
+ * (such as `machine-exec.ts` which verifies `authEpoch` and `authDbEpoch` against `intentStore.record`).
+ */
+export async function resolveAuthOutcomeCached(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
+): Promise<AuthResolution> {
+  return resolveAuthOutcomeInternal(c, options, true);
 }
 
 export async function resolveAuthOutcomeFresh(
@@ -280,6 +306,13 @@ export async function resolveAuth(
   options?: ResolveAuthOptions,
 ): Promise<AuthContext | null> {
   return (await resolveAuthOutcome(c, options)).auth;
+}
+
+export async function resolveAuthCached(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
+): Promise<AuthContext | null> {
+  return (await resolveAuthOutcomeCached(c, options)).auth;
 }
 
 async function resolveLoginTokenUser(

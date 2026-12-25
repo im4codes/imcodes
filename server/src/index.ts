@@ -218,6 +218,7 @@ import { evaluateUserAccess, loadUserAccess, nextSessionValidAfter } from './sec
 import {
   requireAuth,
   resolveAuth,
+  resolveAuthCached,
   resolveServerWebSocketAccess,
   isAllowedDocCollaboratorRoute,
   DOC_COLLABORATOR_SCOPE_REFUSAL,
@@ -920,7 +921,13 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   // Verify explicit daemon credentials even on public/account-only or unknown
   // routes, before CORS can short-circuit OPTIONS. resolveAuth keeps the established cookie-first user-login flow.
   app.use('/api/*', async (c, next) => {
-    if (c.req.header(SERVER_ID_HEADER)) await resolveAuth(c);
+    if (c.req.header(SERVER_ID_HEADER)) {
+      if (c.req.path === '/api/machine/exec' || c.req.path.startsWith('/api/machine/exec/')) {
+        await resolveAuthCached(c);
+      } else {
+        await resolveAuth(c);
+      }
+    }
     await next();
   });
 
