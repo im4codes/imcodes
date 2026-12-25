@@ -306,3 +306,53 @@ CREATE TRIGGER trg_mae_sessions_upd
     OR OLD.server_id IS DISTINCT FROM NEW.server_id
   )
   EXECUTE FUNCTION trg_machine_admission_sessions();
+
+-- 8. VOLATILE post-INSERT epoch reader:
+-- Under READ COMMITTED, `INSERT ... RETURNING (SELECT ...)` uses the snapshot taken when INSERT *started*,
+-- missing revocations committed while INSERT waited on a lock/trigger.
+-- In a VOLATILE PL/pgSQL function, separate SELECT statements executed *after* INSERT finishes each acquire
+-- a fresh READ COMMITTED snapshot reflecting every commit completed before INSERT returned — in ONE round trip.
+CREATE OR REPLACE FUNCTION record_machine_exec_intent_with_epochs(
+  p_correlation_id TEXT,
+  p_user_id TEXT,
+  p_source_server_id TEXT,
+  p_target_server_id TEXT,
+  p_command_sha256 TEXT,
+  p_command_length INTEGER,
+  p_shell TEXT,
+  p_now BIGINT,
+  p_action TEXT,
+  p_delegated_actor_user_id TEXT,
+  p_access_source TEXT,
+  p_admission_scope_keys TEXT[],
+  p_auth_scope_keys TEXT[]
+) RETURNS TABLE(admission_epoch BIGINT, auth_epoch BIGINT)
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+  v_admission_epoch BIGINT;
+  v_auth_epoch BIGINT;
+BEGIN
+  INSERT INTO machine_exec_audit
+    (correlation_id, user_id, source_server_id, target_server_id,
+     command_sha256, command_length, shell, outcome, created_at, updated_at,
+     action, decision, delegated_actor_user_id, access_source)
+  VALUES
+    (p_correlation_id, p_user_id, p_source_server_id, p_target_server_id,
+     p_command_sha256, p_command_length, p_shell, 'pending', p_now, p_now,
+     p_action, 'allowed', p_delegated_actor_user_id, p_access_source);
+
+  SELECT COALESCE(SUM(epoch), 0)::bigint
+    INTO v_admission_epoch
+    FROM machine_admission_epochs
+   WHERE scope_key = ANY(p_admission_scope_keys);
+
+  SELECT COALESCE(SUM(epoch), 0)::bigint
+    INTO v_auth_epoch
+    FROM machine_admission_epochs
+   WHERE scope_key = ANY(p_auth_scope_keys);
+
+  RETURN QUERY SELECT v_admission_epoch, v_auth_epoch;
+END;
+$$;

@@ -54,17 +54,22 @@ export async function createMachineExecAuditIntent(
   if (result.changes !== 1) throw new Error('machine_exec_audit_intent_not_persisted');
 }
 
-function isMissingAdmissionEpochTableError(err: unknown): boolean {
+function isMissingAdmissionEpochObjectError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code = (err as { code?: unknown }).code;
-  if (code === '42P01') return true;
+  if (code === '42P01' || code === '42883') return true;
   const msg = (err as { message?: unknown }).message;
-  return typeof msg === 'string' && /relation ["']?machine_admission_epochs["']? does not exist/i.test(msg);
+  return typeof msg === 'string' && (
+    /relation ["']?machine_admission_epochs["']? does not exist/i.test(msg)
+    || /function record_machine_exec_intent_with_epochs\(/i.test(msg)
+  );
 }
 
 /**
- * Persist dispatch intent AND read the current monotonic `machine_admission_epochs` sum
- * for the given scope keys in a single round trip (zero extra auth/routing DB reads).
+ * Persist dispatch intent AND read the post-INSERT monotonic `machine_admission_epochs` sums
+ * in a single PostgreSQL round trip via the `VOLATILE` function `record_machine_exec_intent_with_epochs`.
+ * Because the SELECT statements execute AFTER the INSERT completes (under READ COMMITTED), they
+ * observe every revocation committed while INSERT waited on locks or triggers.
  */
 export async function createMachineExecAuditIntentWithEpoch(
   db: Database,
@@ -79,20 +84,10 @@ export async function createMachineExecAuditIntentWithEpoch(
   const effectiveAuthScopeKeys = authScopeKeys && authScopeKeys.length > 0 ? authScopeKeys : admissionScopeKeys;
   try {
     const row = await db.queryOne<{ admission_epoch?: number | string | null; auth_epoch?: number | string | null }>(
-      `INSERT INTO machine_exec_audit
-         (correlation_id, user_id, source_server_id, target_server_id,
-          command_sha256, command_length, shell, outcome, created_at, updated_at,
-          action, decision, delegated_actor_user_id, access_source)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $8, $9, 'allowed', $10, $11)
-       RETURNING (
-         SELECT COALESCE(SUM(epoch), 0)::bigint
-           FROM machine_admission_epochs
-          WHERE scope_key = ANY($12::text[])
-       ) AS admission_epoch, (
-         SELECT COALESCE(SUM(epoch), 0)::bigint
-           FROM machine_admission_epochs
-          WHERE scope_key = ANY($13::text[])
-       ) AS auth_epoch`,
+      `SELECT admission_epoch, auth_epoch
+         FROM record_machine_exec_intent_with_epochs(
+           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text[], $13::text[]
+         )`,
       [
         intent.correlationId,
         intent.userId,
@@ -120,7 +115,7 @@ export async function createMachineExecAuditIntentWithEpoch(
       authEpoch: row.auth_epoch === undefined ? null : parse(row.auth_epoch),
     };
   } catch (err) {
-    if (isMissingAdmissionEpochTableError(err)) {
+    if (isMissingAdmissionEpochObjectError(err)) {
       await createMachineExecAuditIntent(db, intent);
       return { admissionEpoch: null, authEpoch: null };
     }

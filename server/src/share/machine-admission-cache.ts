@@ -264,12 +264,14 @@ export interface CachedDaemonAuth {
 export interface CachedHostCliPolicy {
   policy: Extract<HostCliControlPolicy, { enabled: true }>;
   pluginRef: unknown;
+  dbEpoch?: number | null;
 }
 
 export interface CachedMachineActionAdmission {
   admission: Extract<MachineActionAdmission, { ok: true }>;
   pluginRef: unknown;
   expiresAt: number;
+  authExpiresAt?: number;
 }
 
 interface InvalidationHistoryEntry {
@@ -313,6 +315,7 @@ function createState(): MachineAdmissionCacheState {
 
 const cacheByDb = new WeakMap<object, MachineAdmissionCacheState>();
 const admissionExpiryByObject = new WeakMap<object, number>();
+const admissionAuthExpiryByObject = new WeakMap<object, number>();
 const admissionDbEpochByObject = new WeakMap<object, number | null>();
 const authEpochByObject = new WeakMap<object, MachineAdmissionEpochSnapshot>();
 const authDbEpochByObject = new WeakMap<object, number | null>();
@@ -397,7 +400,7 @@ function hasInvalidationMatchingTags(
   return false;
 }
 
-/** Record the upper-bound expiry timestamp (ms) of an allowed admission object without modifying its wire shape. */
+/** Record the cache-freshness upper-bound timestamp (ms) of an allowed admission object. */
 export function recordAdmissionExpiry(admission: object, expiresAt: number): void {
   if (!admission || typeof admission !== 'object' || !Number.isFinite(expiresAt)) return;
   admissionExpiryByObject.set(admission, expiresAt);
@@ -406,6 +409,21 @@ export function recordAdmissionExpiry(admission: object, expiresAt: number): voi
 export function getAdmissionExpiry(admission: object | null | undefined): number | undefined {
   if (!admission || typeof admission !== 'object') return undefined;
   return admissionExpiryByObject.get(admission);
+}
+
+/**
+ * Record the real authorization expiry timestamp (ms) from source/target shares or participant grant.
+ * Absent (`undefined`) for permanent owner/group authority so a slow DB call past the 5s cache TTL
+ * NEVER falsely denies a permanent authorization.
+ */
+export function recordAdmissionAuthExpiry(admission: object, authExpiresAt: number): void {
+  if (!admission || typeof admission !== 'object' || !Number.isFinite(authExpiresAt)) return;
+  admissionAuthExpiryByObject.set(admission, authExpiresAt);
+}
+
+export function getAdmissionAuthExpiry(admission: object | null | undefined): number | undefined {
+  if (!admission || typeof admission !== 'object') return undefined;
+  return admissionAuthExpiryByObject.get(admission);
 }
 
 export function recordAdmissionDbEpoch(admission: object, dbEpoch: number | null): void {
@@ -727,7 +745,8 @@ export async function withSubCacheLookup<T, R = T>(
   loader: () => Promise<R>,
   options: {
     dbEpochScopeKeys?: readonly string[];
-    isValidHit?: (value: T) => boolean;
+    knownDbEpoch?: number | null;
+    isValidHit?: (value: T, dbEpoch: number | null) => boolean;
     toCache?: (result: R) => { value: T; expiresAt: number; tags?: CacheTags } | null;
     fromCache: (value: T) => R;
     bypass?: boolean;
@@ -739,24 +758,22 @@ export async function withSubCacheLookup<T, R = T>(
   }
   const cache = getSubCache<T>(state, cacheName);
 
-  // Fail closed when bypassed OR when listener sync is degraded/disconnected: never read or write positive cache.
+  // Fail closed when bypassed OR when listener sync is degraded/disconnected:
+  // never read/write positive cache and skip wasted epoch reads.
   if (options.bypass || !isCacheSyncHealthy(state)) {
     cache.misses += 1;
-    const dbEpochRaw = options.dbEpochScopeKeys
-      ? await readDbAdmissionEpoch(db, options.dbEpochScopeKeys)
-      : null;
     const result = await loader();
     return {
       result,
       hit: false,
       coalesced: false,
-      dbEpoch: dbEpochRaw === undefined ? null : dbEpochRaw,
+      dbEpoch: options.knownDbEpoch ?? null,
     };
   }
 
   for (let attempt = 0; attempt <= MAX_STALE_LOOKUP_RETRIES; attempt += 1) {
     const cached = cache.get(key, now);
-    if (cached !== undefined && (!options.isValidHit || options.isValidHit(cached.value))) {
+    if (cached !== undefined && (!options.isValidHit || options.isValidHit(cached.value, cached.dbEpoch))) {
       cache.hits += 1;
       return {
         result: options.fromCache(cached.value),
@@ -775,7 +792,7 @@ export async function withSubCacheLookup<T, R = T>(
       const staleByEpoch = existing.invalidated
         || hasInvalidationMatchingTags(state, existing.startEpoch, existing.startGlobalEpoch, finalTags);
       const staleByExpiry = shared.cacheable !== null && shared.cacheable.expiresAt <= now;
-      const invalidByHitCheck = shared.cacheable !== null && options.isValidHit && !options.isValidHit(shared.cacheable.value);
+      const invalidByHitCheck = shared.cacheable !== null && options.isValidHit && !options.isValidHit(shared.cacheable.value, shared.dbEpoch);
       if (!staleByEpoch && !staleByExpiry && !invalidByHitCheck) {
         return {
           result: shared.cacheable ? options.fromCache(shared.cacheable.value) : shared.result,
@@ -812,9 +829,11 @@ export async function withSubCacheLookup<T, R = T>(
     const promise = (async (): Promise<InFlightResult<T, R>> => {
       try {
         // Read DB epoch BEFORE reading permission rows so any concurrent commit produces DB epoch > cachedDbEpoch.
-        const dbEpochBefore = options.dbEpochScopeKeys
-          ? await readDbAdmissionEpoch(db, options.dbEpochScopeKeys)
-          : null;
+        const dbEpochBefore = options.knownDbEpoch !== undefined
+          ? options.knownDbEpoch
+          : (options.dbEpochScopeKeys
+              ? await readDbAdmissionEpoch(db, options.dbEpochScopeKeys)
+              : null);
         const result = await loader();
         const rawCacheable = options.toCache ? options.toCache(result) : null;
         const cacheable: CacheablePayload<T> | null = rawCacheable

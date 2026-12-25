@@ -28,10 +28,17 @@ import {
   resolveHostCliControlledMachineOperatorAccess,
   type ControlledMachineOperatorAccessRow,
 } from './machine-access.js';
-import { resolveHostCliControlPolicy, resolveHostCliControlPolicyFresh } from './host-cli-control.js';
+import {
+  resolveHostCliControlPolicy,
+  resolveHostCliControlPolicyForAdmission,
+  resolveHostCliControlPolicyFresh,
+} from './host-cli-control.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import {
   MACHINE_ACTION_ADMISSION_CACHE_TTL_MS,
+  getAdmissionAuthExpiry,
+  readDbAdmissionEpoch,
+  recordAdmissionAuthExpiry,
   recordAdmissionDbEpoch,
   recordAdmissionExpiry,
   scopeKeysForAdmissionCheck,
@@ -1107,7 +1114,8 @@ async function admitMachineActionInternal(
   }
 
   const pluginRef = getLoadedEnterpriseServerPlugin() ?? null;
-  let computedExpiresAt: number | undefined;
+  let computedCacheExpiresAt: number | undefined;
+  let computedAuthExpiresAt: number | undefined;
   let computedTags: {
     serverIds: string[];
     userIds: string[];
@@ -1140,14 +1148,19 @@ async function admitMachineActionInternal(
       target: ControlledMachineOperatorAccessRow,
       opts?: { cliAuthorizedTeamIds?: readonly string[]; flushOnTeamChange?: boolean },
     ) => {
-      const expiryCandidates = [input.now + MACHINE_ACTION_ADMISSION_CACHE_TTL_MS];
-      if (sourceShareExpiresAt !== undefined) expiryCandidates.push(sourceShareExpiresAt);
+      // Real authorization expiry (NEVER includes cache TTL — absent for permanent owner/group authority).
+      const realExpiryCandidates: number[] = [];
+      if (sourceShareExpiresAt !== undefined) realExpiryCandidates.push(sourceShareExpiresAt);
       const targetExpiresAt = parseFiniteExpiryMs(target.access_expires_at);
-      if (targetExpiresAt !== undefined) expiryCandidates.push(targetExpiresAt);
+      if (targetExpiresAt !== undefined) realExpiryCandidates.push(targetExpiresAt);
       if (activeGrant && activeGrant.kind === 'participant' && activeGrant.expiresAt !== null) {
-        expiryCandidates.push(activeGrant.expiresAt);
+        realExpiryCandidates.push(activeGrant.expiresAt);
       }
-      computedExpiresAt = Math.min(...expiryCandidates);
+      computedAuthExpiresAt = realExpiryCandidates.length > 0 ? Math.min(...realExpiryCandidates) : undefined;
+      // Cache freshness upper bound (caps positive cache entry lifetime at TTL and real expiry).
+      computedCacheExpiresAt = computedAuthExpiresAt !== undefined
+        ? Math.min(input.now + MACHINE_ACTION_ADMISSION_CACHE_TTL_MS, computedAuthExpiresAt)
+        : input.now + MACHINE_ACTION_ADMISSION_CACHE_TTL_MS;
 
       const serverIds = new Set<string>([input.targetServerId, target.id]);
       if (input.authenticatedSourceServerId) serverIds.add(input.authenticatedSourceServerId);
@@ -1168,16 +1181,32 @@ async function admitMachineActionInternal(
       };
     };
 
-    // ALWAYS fetch fresh CLI control policy when building a cold admission entry so a stale
-    // cached CLI policy can NEVER be re-stamped with a newer `admissionDbEpoch`.
-    const cliPolicy = input.authenticatedSourceServerId
-      ? await resolveHostCliControlPolicyFresh(db, {
-          sourceServerId: input.authenticatedSourceServerId,
-          sourceOwnerUserId: operational.userId,
-          authorityKind: operational.authorityKind,
-          now: input.now,
-        })
-      : { enabled: false as const };
+    // Inside a barrier-protected admission cold load (`!bypassCache`), reuse the source-scoped
+    // `hostCliPolicy` cache ONLY when its recorded DB epoch matches the freshly read CLI scope epoch.
+    // Bypass / authoritative-recheck / participant / invalid calls stay strictly fresh with zero wasted epoch reads.
+    let cliPolicy: Awaited<ReturnType<typeof resolveHostCliControlPolicyFresh>>;
+    if (!input.authenticatedSourceServerId) {
+      cliPolicy = { enabled: false as const };
+    } else if (!bypassCache && (operational.authorityKind === 'absent' || operational.authorityKind === 'owner')) {
+      const cliScopeKeys = scopeKeysForAdmissionCheck({
+        sourceServerId: input.authenticatedSourceServerId,
+        userId: operational.userId,
+      });
+      const cliDbEpoch = await readDbAdmissionEpoch(db, cliScopeKeys);
+      cliPolicy = await resolveHostCliControlPolicyForAdmission(db, {
+        sourceServerId: input.authenticatedSourceServerId,
+        sourceOwnerUserId: operational.userId,
+        authorityKind: operational.authorityKind,
+        now: input.now,
+      }, cliDbEpoch);
+    } else {
+      cliPolicy = await resolveHostCliControlPolicyFresh(db, {
+        sourceServerId: input.authenticatedSourceServerId,
+        sourceOwnerUserId: operational.userId,
+        authorityKind: operational.authorityKind,
+        now: input.now,
+      });
+    }
     if (cliPolicy.enabled) {
       const target = await resolveHostCliControlledMachineOperatorAccess(
         db,
@@ -1211,7 +1240,8 @@ async function admitMachineActionInternal(
         target,
         cliControlBypassRateLimit: true,
       };
-      if (computedExpiresAt !== undefined) recordAdmissionExpiry(result, computedExpiresAt);
+      if (computedCacheExpiresAt !== undefined) recordAdmissionExpiry(result, computedCacheExpiresAt);
+      if (computedAuthExpiresAt !== undefined) recordAdmissionAuthExpiry(result, computedAuthExpiresAt);
       return result;
     }
     // A shared or group-contributed source host must never use absent-header owner credentials
@@ -1265,7 +1295,8 @@ async function admitMachineActionInternal(
       target,
       ...(delegatedActorUserId ? { delegatedActorUserId } : {}),
     };
-    if (computedExpiresAt !== undefined) recordAdmissionExpiry(result, computedExpiresAt);
+    if (computedCacheExpiresAt !== undefined) recordAdmissionExpiry(result, computedCacheExpiresAt);
+    if (computedAuthExpiresAt !== undefined) recordAdmissionAuthExpiry(result, computedAuthExpiresAt);
     return result;
   };
 
@@ -1290,22 +1321,24 @@ async function admitMachineActionInternal(
       dbEpochScopeKeys,
       isValidHit: (cached) => cached.pluginRef === pluginRef && cached.expiresAt > input.now,
       toCache: (res) => {
-        if (!res.ok || computedExpiresAt === undefined || !computedTags || computedExpiresAt <= input.now) {
+        if (!res.ok || computedCacheExpiresAt === undefined || !computedTags || computedCacheExpiresAt <= input.now) {
           return null;
         }
         return {
           value: {
             admission: clonePositiveAdmission(res),
             pluginRef,
-            expiresAt: computedExpiresAt,
+            expiresAt: computedCacheExpiresAt,
+            ...(computedAuthExpiresAt !== undefined ? { authExpiresAt: computedAuthExpiresAt } : {}),
           },
-          expiresAt: computedExpiresAt,
+          expiresAt: computedCacheExpiresAt,
           tags: computedTags,
         };
       },
       fromCache: (cached) => {
         const cloned = clonePositiveAdmission(cached.admission);
         recordAdmissionExpiry(cloned, cached.expiresAt);
+        if (cached.authExpiresAt !== undefined) recordAdmissionAuthExpiry(cloned, cached.authExpiresAt);
         return cloned;
       },
     },
@@ -1336,10 +1369,13 @@ async function admitMachineActionInternal(
 
   if (result.ok) {
     const out = coalesced ? clonePositiveAdmission(result) : result;
-    const expiry = lookup.cacheExpiresAt ?? (hit || coalesced ? undefined : computedExpiresAt);
+    const cacheExpiry = lookup.cacheExpiresAt ?? (hit || coalesced ? undefined : computedCacheExpiresAt);
+    const authExpiry = hit || coalesced ? getAdmissionAuthExpiry(out) : computedAuthExpiresAt;
     const checkNow = Math.max(input.now, Date.now());
     const targetExp = parseFiniteExpiryMs(out.target.access_expires_at);
-    if ((expiry !== undefined && expiry <= checkNow) || (targetExp !== undefined && targetExp <= checkNow)) {
+    // Only reject on REAL authorization expiry (`authExpiry` / `target.access_expires_at`),
+    // NEVER on the 5s cache TTL (`cacheExpiry`) — a slow valid DB query must remain allowed!
+    if ((authExpiry !== undefined && authExpiry <= checkNow) || (targetExp !== undefined && targetExp <= checkNow)) {
       return {
         ok: false,
         reason: MACHINE_DENIAL_REASON.NO_ACCESS,
@@ -1347,7 +1383,8 @@ async function admitMachineActionInternal(
         ...(out.delegatedActorUserId ? { delegatedActorUserId: out.delegatedActorUserId } : {}),
       };
     }
-    if (expiry !== undefined) recordAdmissionExpiry(out, expiry);
+    if (cacheExpiry !== undefined) recordAdmissionExpiry(out, cacheExpiry);
+    if (authExpiry !== undefined) recordAdmissionAuthExpiry(out, authExpiry);
     recordAdmissionDbEpoch(out, lookup.dbEpoch);
     return out;
   }

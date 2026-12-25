@@ -34,7 +34,7 @@ function instrumentDb(db: Database): {
   const classify = (sql: string) => {
     counts.queries += 1;
     const lower = sql.toLowerCase();
-    if (lower.includes('machine_exec_audit')) {
+    if (lower.includes('machine_exec_audit') || lower.includes('record_machine_exec_intent_with_epochs')) {
       counts.auditWrites += 1;
     } else if (lower.includes('select') || lower.includes('from servers') || lower.includes('from team_members')) {
       counts.independentAuthRoutingSelects += 1;
@@ -388,5 +388,119 @@ describe('machine-admission-cache (real PostgreSQL 18)', () => {
     });
     expect(blockedAcc.status).toBe(403);
     expect(await blockedAcc.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
+  });
+
+  it('R3 P0-1: observes revocation committed while intent INSERT is blocked on a BEFORE INSERT trigger/lock (with allowed control)', async () => {
+    const userId = `ulock_${hex(4)}`;
+    const srcId = `slock_${hex(4)}`;
+    const tgtId = `tlock_${hex(4)}`;
+    const srcToken = `tkl_${hex(8)}`;
+    const nodeId = String(3_000_000_000 + (parseInt(hex(3), 16) % 5_000_000_000));
+    const lockKey = 987654321;
+
+    await createUser(dbA, userId);
+    await createServer(dbA, srcId, userId, 'source', sha256(srcToken));
+    await createServer(dbA, tgtId, userId, 'target', sha256(hex(16)));
+    await dbA.execute(
+      `UPDATE servers SET node_role = $2, node_id = $3, exec_enabled = true WHERE id = $1`,
+      [tgtId, NODE_ROLE.CONTROLLED, nodeId],
+    );
+
+    // Install test-only BEFORE INSERT trigger that waits on a transaction advisory lock ONLY for `tgtId`.
+    await dbA.execute(`
+      CREATE OR REPLACE FUNCTION test_block_intent_insert() RETURNS TRIGGER AS $$
+      BEGIN
+        IF NEW.target_server_id = '${tgtId}' THEN
+          PERFORM pg_advisory_xact_lock(${lockKey});
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+    `);
+    await dbA.execute(`DROP TRIGGER IF EXISTS trg_test_block_intent_insert ON machine_exec_audit`);
+    await dbA.execute(`
+      CREATE TRIGGER trg_test_block_intent_insert
+        BEFORE INSERT ON machine_exec_audit
+        FOR EACH ROW EXECUTE FUNCTION test_block_intent_insert();
+    `);
+
+    const podB = instrumentDb(dbB);
+    const dispatchB = { n: 0 };
+    const appB = buildApp(podB.db, dispatchB);
+    const srcHdrs = daemonHeaders(srcId, srcToken);
+
+    try {
+      // Warm Pod B cache.
+      expect((await appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo warm-lock' }),
+      })).status).toBe(200);
+      expect(getMachineAdmissionCacheStats(podB.db).admission.size).toBe(1);
+
+      const waitForBlocked = async () => {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const row = await dbA.queryOne<{ waiting: boolean }>(
+            `SELECT EXISTS (
+               SELECT 1 FROM pg_locks
+                WHERE locktype = 'advisory' AND objid = $1 AND NOT granted
+             ) AS waiting`,
+            [lockKey],
+          );
+          if (row?.waiting) return;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        throw new Error('timed_out_waiting_for_advisory_lock_waiter');
+      };
+
+      // 1) Control case: A holds lock without revoking, commits -> B succeeds (200), dispatch delta = 1.
+      const beforeCtrl = dispatchB.n;
+      let releaseCtrl!: () => void;
+      let ctrlLockAcquired!: () => void;
+      const ctrlAcquired = new Promise<void>((resolve) => { ctrlLockAcquired = resolve; });
+      const ctrlHeld = new Promise<void>((resolve) => { releaseCtrl = resolve; });
+      const txCtrl = dbA.transaction(async (tx) => {
+        await tx.execute(`SELECT pg_advisory_xact_lock($1)`, [lockKey]);
+        ctrlLockAcquired();
+        await ctrlHeld;
+      });
+      await ctrlAcquired;
+      const reqCtrl = appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo ctrl-allow' }),
+      });
+      await waitForBlocked();
+      releaseCtrl();
+      await txCtrl;
+      expect((await reqCtrl).status).toBe(200);
+      expect(dispatchB.n).toBe(beforeCtrl + 1);
+
+      // 2) Revoke-while-blocked case: A holds lock, Pod B blocks inside BEFORE INSERT trigger (confirmed via pg_locks),
+      //    A disables exec_enabled and commits (releasing lock) -> Pod B's post-INSERT SELECT inside VOLATILE function
+      //    MUST observe the new epoch and reject 403 `not_dispatched` with dispatch delta = 0!
+      const beforeRev = dispatchB.n;
+      let releaseRev!: () => void;
+      let lockAcquired!: () => void;
+      const revAcquired = new Promise<void>((resolve) => { lockAcquired = resolve; });
+      const revProceed = new Promise<void>((resolve) => { releaseRev = resolve; });
+      const txRev = dbA.transaction(async (tx) => {
+        await tx.execute(`SELECT pg_advisory_xact_lock($1)`, [lockKey]);
+        lockAcquired();
+        await revProceed;
+        await tx.execute(`UPDATE servers SET exec_enabled = false WHERE id = $1`, [tgtId]);
+      });
+      await revAcquired;
+      const reqRev = appB.request(`/api/machine/exec?serverId=${nodeId}`, {
+        method: 'POST', headers: srcHdrs, body: JSON.stringify({ command: 'echo must-block-delayed' }),
+      });
+      await waitForBlocked();
+      releaseRev();
+      await txRev;
+      const resRev = await reqRev;
+      expect(resRev.status).toBe(403);
+      expect(await resRev.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'exec_disabled' });
+      expect(dispatchB.n).toBe(beforeRev);
+    } finally {
+      await dbA.execute(`DROP TRIGGER IF EXISTS trg_test_block_intent_insert ON machine_exec_audit`);
+      await dbA.execute(`DROP FUNCTION IF EXISTS test_block_intent_insert()`);
+    }
   });
 });

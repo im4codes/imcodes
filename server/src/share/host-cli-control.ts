@@ -274,6 +274,28 @@ export async function resolveHostCliControlPolicyCached(
   return resolveHostCliControlPolicyInternal(db, input, false);
 }
 
+/**
+ * Version-verified Host CLI policy lookup strictly for barrier-protected admission cold loads.
+ * Reuses a cached policy for `(sourceServerId, sourceOwnerUserId)` ONLY when its recorded
+ * `dbEpoch` matches the caller's freshly read `expectedDbEpoch` (and never for `participant`/`invalid`).
+ * Singleflight keys include `expectedDbEpoch` so concurrent loads across different epochs never coalesce.
+ */
+export async function resolveHostCliControlPolicyForAdmission(
+  db: Database,
+  input: {
+    sourceServerId?: string | null;
+    sourceOwnerUserId?: string | null;
+    authorityKind?: 'absent' | 'owner' | 'participant' | 'invalid';
+    now?: number;
+  },
+  expectedDbEpoch: number | null | undefined,
+): Promise<HostCliControlPolicy> {
+  if (typeof expectedDbEpoch !== 'number' || !Number.isFinite(expectedDbEpoch)) {
+    return resolveHostCliControlPolicyInternal(db, input, true);
+  }
+  return resolveHostCliControlPolicyInternal(db, input, false, expectedDbEpoch);
+}
+
 async function resolveHostCliControlPolicyInternal(
   db: Database,
   input: {
@@ -283,6 +305,7 @@ async function resolveHostCliControlPolicyInternal(
     now?: number;
   },
   bypassCache: boolean,
+  expectedDbEpoch?: number | null,
 ): Promise<HostCliControlPolicy> {
   const sourceServerId = input.sourceServerId?.trim();
   const sourceOwnerUserId = input.sourceOwnerUserId?.trim();
@@ -405,20 +428,30 @@ async function resolveHostCliControlPolicyInternal(
     };
   };
 
+  const cacheKey = expectedDbEpoch !== undefined
+    ? `${sourceServerId}\u0000${sourceOwnerUserId}\u0000${expectedDbEpoch ?? 'none'}`
+    : `${sourceServerId}\u0000${sourceOwnerUserId}`;
   const { result, coalesced } = await withSubCacheLookup<CachedHostCliPolicy, HostCliControlPolicy>(
     db,
     'hostCliPolicy',
-    `${sourceServerId}\u0000${sourceOwnerUserId}`,
+    cacheKey,
     now,
     { serverIds: [sourceServerId], userIds: [sourceOwnerUserId], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: false },
     loadPolicy,
     {
       bypass: bypassCache,
-      dbEpochScopeKeys: scopeKeysForAdmissionCheck({ sourceServerId, userId: sourceOwnerUserId }),
-      isValidHit: (cached) => cached.pluginRef === pluginRef,
+      ...(expectedDbEpoch !== undefined
+        ? { knownDbEpoch: expectedDbEpoch }
+        : { dbEpochScopeKeys: scopeKeysForAdmissionCheck({ sourceServerId, userId: sourceOwnerUserId }) }),
+      isValidHit: (cached, cachedDbEpoch) => cached.pluginRef === pluginRef
+        && (expectedDbEpoch === undefined || (cachedDbEpoch !== null && cachedDbEpoch === expectedDbEpoch)),
       toCache: (policy) => (policy.enabled
         ? {
-            value: { policy: cloneEnabledHostCliControlPolicy(policy), pluginRef },
+            value: {
+              policy: cloneEnabledHostCliControlPolicy(policy),
+              pluginRef,
+              ...(expectedDbEpoch !== undefined ? { dbEpoch: expectedDbEpoch } : {}),
+            },
             expiresAt: now + HOST_CLI_POLICY_CACHE_TTL_MS,
             tags: {
               serverIds: [sourceServerId],

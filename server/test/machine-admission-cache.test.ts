@@ -2312,4 +2312,199 @@ describe('machine-admission-cache', () => {
     expect(getMachineAdmissionCacheStats(state.db).admission.size).toBe(1);
     expect(getMachineAdmissionCacheStats(state.db).daemonAuth.size).toBe(1);
   });
+
+  it('R3 P0-1: slow fallback recheck detects DB epoch bump committed mid-recheck even with dropped NOTIFY', async () => {
+    const state = createMockState();
+    seedBasicOwnerTopology(state);
+    const epochs = new Map<string, number>([['__global__', 0]]);
+    const origQueryOne = state.db.queryOne.bind(state.db);
+    state.db.queryOne = async <T>(sql: string, params: unknown[] = []): Promise<T | null> => {
+      const lower = sql.replace(/\s+/g, ' ').trim().toLowerCase();
+      if (lower.includes('from machine_admission_epochs') && lower.includes('coalesce(sum(epoch), 0)')) {
+        const keys = [...new Set((params[0] as string[]) ?? ['__global__'])];
+        return { epoch: String(keys.reduce((acc, k) => acc + (epochs.get(k) ?? 0), 0)) } as T;
+      }
+      return origQueryOne<T>(sql, params);
+    };
+
+    const origFresh = sharedMachineAuthority.admitMachineActionFresh;
+    let firstAttempt = true;
+    vi.spyOn(sharedMachineAuthority, 'admitMachineActionFresh').mockImplementation(async (d, input) => {
+      const res = await origFresh(d, input);
+      if (firstAttempt) {
+        firstAttempt = false;
+        // Remote pod revokes exec and bumps DB epoch WITHOUT delivering local NOTIFY during the slow recheck!
+        state.servers.get('tgt-1')!.exec_enabled = false;
+        epochs.set('server:tgt-1', 1);
+      }
+      return res;
+    });
+
+    const settled: string[] = [];
+    const dispatchCount = { n: 0 };
+    const app = buildExecApp(state, {
+      record: async () => {
+        // Trigger fallback (stale epoch).
+        return { admissionEpoch: 99, authEpoch: 0 };
+      },
+      settle: async (_db, _cid, outcome) => { settled.push(outcome); },
+    }, dispatchCount);
+
+    const res = await app.request('/api/machine/exec?serverId=tgt-1', {
+      method: 'POST',
+      headers: daemonHeaders('src-1', 'tok-src-1'),
+      body: JSON.stringify({ command: 'echo revoke-mid-recheck' }),
+    });
+    expect(res.status).toBe(403);
+    expect(settled).toEqual(['not_dispatched']);
+    expect(dispatchCount.n).toBe(0);
+  });
+
+  it('R3 P0-2: production exec cold loads reuse versioned hostCliPolicy across two targets, reject stale on dropped NOTIFY, and skip epoch reads on bypass', async () => {
+    const state = createMockState();
+    seedBasicOwnerTopology(state);
+    state.users.set('other-owner', { id: 'other-owner', username: 'other', display_name: 'Other', status: USER_STATUS.ACTIVE, is_admin: false, sessions_valid_after: 0 });
+    state.servers.get('src-1')!.cli_control_enabled = true;
+    state.servers.get('src-1')!.cli_control_team_ids = ['team-a'];
+    state.servers.get('tgt-1')!.user_id = 'other-owner';
+    state.servers.set('tgt-2', {
+      ...state.servers.get('tgt-1')!,
+      id: 'tgt-2',
+      user_id: 'other-owner',
+      node_id: '9988776644',
+      display_name: 'Target 2',
+    });
+    state.machineGroups.push({ server_id: 'tgt-1', team_id: 'team-a' });
+    state.machineGroups.push({ server_id: 'tgt-2', team_id: 'team-a' });
+    state.shares.push({
+      id: 'sh-src-1',
+      server_id: 'src-1',
+      target_user_id: 'other-owner',
+      target_kind: 'server',
+      target_ref: 'src-1',
+      role: 'viewer',
+      exec_granted: false,
+      expires_at: null,
+      revoked_at: null,
+      created_at: Date.now(),
+    });
+
+    const epochs = new Map<string, number>([['__global__', 0]]);
+    let epochReads = 0;
+    const origQueryOne = state.db.queryOne.bind(state.db);
+    state.db.queryOne = async <T>(sql: string, params: unknown[] = []): Promise<T | null> => {
+      const lower = sql.replace(/\s+/g, ' ').trim().toLowerCase();
+      if (lower.includes('from machine_admission_epochs') && lower.includes('coalesce(sum(epoch), 0)')) {
+        epochReads += 1;
+        const keys = [...new Set((params[0] as string[]) ?? ['__global__'])];
+        return { epoch: String(keys.reduce((acc, k) => acc + (epochs.get(k) ?? 0), 0)) } as T;
+      }
+      return origQueryOne<T>(sql, params);
+    };
+
+    const dispatchCount = { n: 0 };
+    const app = buildExecApp(state, {
+      record: async (_db, intent) => {
+        const admKeys = [...new Set(intent.admissionScopeKeys ?? ['__global__'])];
+        const authKeys = [...new Set(intent.authScopeKeys ?? ['__global__'])];
+        return {
+          admissionEpoch: admKeys.reduce((acc, k) => acc + (epochs.get(k) ?? 0), 0),
+          authEpoch: authKeys.reduce((acc, k) => acc + (epochs.get(k) ?? 0), 0),
+        };
+      },
+      settle: async () => {},
+    }, dispatchCount);
+
+    // Target 1 warms daemonAuth + hostCliPolicy (version 0) + admission(tgt-1).
+    expect((await app.request('/api/machine/exec?serverId=tgt-1', {
+      method: 'POST', headers: daemonHeaders('src-1', 'tok-src-1'), body: JSON.stringify({ command: 'echo t1' }),
+    })).status).toBe(200);
+    expect(getMachineAdmissionCacheStats(state.db).hostCliPolicy.size).toBe(1);
+    expect(getMachineAdmissionCacheStats(state.db).hostCliPolicy.hits).toBe(0);
+
+    // Target 2 cold admission MUST reuse the versioned hostCliPolicy cache!
+    expect((await app.request('/api/machine/exec?serverId=tgt-2', {
+      method: 'POST', headers: daemonHeaders('src-1', 'tok-src-1'), body: JSON.stringify({ command: 'echo t2' }),
+    })).status).toBe(200);
+    expect(getMachineAdmissionCacheStats(state.db).hostCliPolicy.hits).toBe(1);
+
+    // Disable CLI and bump DB epoch WITHOUT local NOTIFY -> Target 3 cold admission sees new epoch, misses, denies 403!
+    state.servers.set('tgt-3', { ...state.servers.get('tgt-1')!, id: 'tgt-3', node_id: '9988776633' });
+    state.machineGroups.push({ server_id: 'tgt-3', team_id: 'team-a' });
+    state.servers.get('src-1')!.cli_control_enabled = false;
+    epochs.set('server:src-1', 1);
+    const blocked = await app.request('/api/machine/exec?serverId=tgt-3', {
+      method: 'POST', headers: daemonHeaders('src-1', 'tok-src-1'), body: JSON.stringify({ command: 'echo t3' }),
+    });
+    expect(blocked.status).toBe(403);
+
+    // Bypass path performs 0 wasted epoch reads, and participant/invalid never hit cache.
+    epochReads = 0;
+    await resolveHostCliControlPolicy(state.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'absent' });
+    await resolveHostCliControlPolicy(state.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'participant' });
+    await resolveHostCliControlPolicy(state.db, { sourceServerId: 'src-1', sourceOwnerUserId: 'owner-1', authorityKind: 'invalid' });
+    expect(epochReads).toBe(0);
+  });
+
+  it('R3 P0-3: never denies permanent owner authorization when slow DB query exceeds 5s cache TTL, while still denying real share expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      const state = createMockState();
+      seedBasicOwnerTopology(state);
+      const origFresh = sharedMachineAuthority.admitMachineActionFresh;
+      const origDefault = sharedMachineAuthority.admitMachineAction;
+
+      // 1) Permanent owner delayed 5001ms inside admitMachineAction (default fresh) -> MUST STILL ALLOW!
+      vi.spyOn(sharedMachineAuthority, 'admitMachineActionFresh').mockImplementationOnce(async (d, input) => {
+        const res = await origFresh(d, input);
+        vi.advanceTimersByTime(5_001);
+        return res;
+      });
+      const settled: string[] = [];
+      const dispatchCount = { n: 0 };
+      const app = buildExecApp(state, {
+        record: async () => {
+          invalidateMachineAdmissionCache(state.db, { serverId: 'tgt-1', reason: 'force_recheck' });
+        },
+        settle: async (_db, _cid, outcome) => { settled.push(outcome); },
+      }, dispatchCount);
+      const ownerRes = await app.request('/api/machine/exec?serverId=tgt-1', {
+        method: 'POST', headers: daemonHeaders('src-1', 'tok-src-1'), body: JSON.stringify({ command: 'echo slow-owner' }),
+      });
+      expect(ownerRes.status).toBe(200);
+      expect(dispatchCount.n).toBe(1);
+      expect(settled).toEqual(['completed']);
+
+      // Also verify default fresh `admitMachineAction` delayed 5001ms allows permanent owner!
+      vi.setSystemTime(Date.now());
+      const startNow = Date.now();
+      const slowPermPromise = origDefault(state.db, {
+        signingKey: JWT_KEY,
+        authenticatedSourceServerId: 'src-1',
+        sourceOwnerUserId: 'owner-1',
+        targetServerId: 'tgt-1',
+        action: MACHINE_ACTION.EXEC,
+        now: startNow,
+      });
+      vi.advanceTimersByTime(5_001);
+      expect((await slowPermPromise).ok).toBe(true);
+
+      // 2) Real share expiring at T+1000ms delayed 5001ms -> MUST DENY 403 & settle not_dispatched!
+      const realShareExp = Date.now() + 1_000;
+      vi.spyOn(sharedMachineAuthority, 'admitMachineActionFresh').mockImplementationOnce(async (d, input) => {
+        const res = await origFresh(d, input);
+        if (res.ok) res.target.access_expires_at = realShareExp;
+        vi.advanceTimersByTime(5_001);
+        return res;
+      });
+      const shareRes = await app.request('/api/machine/exec?serverId=tgt-1', {
+        method: 'POST', headers: daemonHeaders('src-1', 'tok-src-1'), body: JSON.stringify({ command: 'echo slow-expired-share' }),
+      });
+      expect(shareRes.status).toBe(403);
+      expect(dispatchCount.n).toBe(1);
+      expect(settled).toEqual(['completed', 'not_dispatched']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -61,6 +61,7 @@ import {
   MACHINE_ADMISSION_DB_GLOBAL_SCOPE,
   captureMachineAdmissionEpoch,
   didMachineAdmissionEpochChangeSince,
+  getAdmissionAuthExpiry,
   getAdmissionDbEpoch,
   getAdmissionExpiry,
   getAuthDbEpoch,
@@ -69,6 +70,7 @@ import {
   invalidateMachineAdmissionCache,
   isAuthEpochSnapshotFresh,
   isMachineAdmissionSnapshotFresh,
+  readDbAdmissionEpoch,
   scopeKeysForAdmissionCheck,
   type MachineAdmissionEpochSnapshot,
 } from '../share/machine-admission-cache.js';
@@ -352,6 +354,7 @@ async function verifyAdmissionAfterIntent(
   const nowAfterIntent = Date.now();
   const targetAccessExpiry = parseFiniteAccessExpiry(params.operational.target.access_expires_at);
   const admissionExpiry = getAdmissionExpiry(params.operational);
+  const admissionAuthExpiry = getAdmissionAuthExpiry(params.operational);
   const admissionDbEpoch = getAdmissionDbEpoch(params.operational);
   const targetOwnerUserId = params.operational.target.user_id === params.userId ? params.userId : undefined;
   const epochIds = {
@@ -382,9 +385,10 @@ async function verifyAdmissionAfterIntent(
   );
   const admissionFresh = isMachineAdmissionSnapshotFresh(c.env.DB, params.admissionSnapshotBefore, epochIds);
   const tokenLive = !params.admissionInput.token || isTurnAuthorityGrantActive(params.admissionInput.token, nowAfterIntent);
-  // Missing metadata (e.g. from a test spy or bypassed helper) must NEVER take the fast path.
+  // Missing cache metadata (e.g. from a test spy or bypassed helper) must NEVER take the fast path.
   const expiryValid = admissionExpiry !== undefined
     && admissionExpiry > nowAfterIntent
+    && (admissionAuthExpiry === undefined || admissionAuthExpiry > nowAfterIntent)
     && (targetAccessExpiry === undefined || targetAccessExpiry > nowAfterIntent);
 
   const epochMismatch = (
@@ -414,6 +418,13 @@ async function verifyAdmissionAfterIntent(
   }
 
   // Authoritative fallback: re-verify source daemon Bearer, target resolution, and admission/CLI policy bypassing ALL caches.
+  const fallbackAdmKeys = scopeKeysForAdmissionCheck({
+    sourceServerId: params.sourceServerId,
+    targetServerId: params.targetId,
+    userId: params.userId,
+    delegatedActorUserId: params.operational.delegatedActorUserId,
+  });
+  const fallbackAuthKeys = [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${params.sourceServerId}`];
   for (let attempt = 0; attempt < MAX_AUTHORITATIVE_RECHECK_ATTEMPTS; attempt += 1) {
     const attemptNow = Date.now();
     const attemptSnapshot = captureMachineAdmissionEpoch(c.env.DB, {
@@ -422,6 +433,10 @@ async function verifyAdmissionAfterIntent(
       userId: params.userId,
       targetOwnerUserId: params.operational.target.user_id,
     });
+    const [attemptAdmDbBefore, attemptAuthDbBefore] = await Promise.all([
+      readDbAdmissionEpoch(c.env.DB, fallbackAdmKeys),
+      readDbAdmissionEpoch(c.env.DB, fallbackAuthKeys),
+    ]);
 
     const freshAuth = await resolveAuthOutcomeFresh(c);
     if (
@@ -455,15 +470,16 @@ async function verifyAdmissionAfterIntent(
       return { ok: false, reason: recheckReason, error: recheck.reason };
     }
 
-    // Re-check expiry and grant liveness using a FRESH clock after the slow DB recheck completes.
+    // Re-check ONLY real authorization expiry (shares/grants) and grant liveness using a FRESH clock.
+    // Never reject a permanent owner/group grant merely because the 5s cache TTL elapsed during a slow DB query.
     const postRecheckNow = Date.now();
     const recheckTargetExp = parseFiniteAccessExpiry(recheck.target.access_expires_at);
-    const recheckAdmissionExp = getAdmissionExpiry(recheck);
+    const recheckAuthExp = getAdmissionAuthExpiry(recheck);
     const recheckTokenLive = !params.admissionInput.token || isTurnAuthorityGrantActive(params.admissionInput.token, postRecheckNow);
     if (
       !recheckTokenLive
       || (recheckTargetExp !== undefined && recheckTargetExp <= postRecheckNow)
-      || (recheckAdmissionExp !== undefined && recheckAdmissionExp <= postRecheckNow)
+      || (recheckAuthExp !== undefined && recheckAuthExp <= postRecheckNow)
     ) {
       await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
       if (!recheckTokenLive) {
@@ -473,15 +489,26 @@ async function verifyAdmissionAfterIntent(
       return { ok: false, reason: 'target_forbidden', error: 'access_expired_during_recheck' };
     }
 
-    // Ignore `listenerSyncHealthy` here because this path bypassed ALL positive caches;
-    // only retry if an invalidation actually fired DURING this slow DB recheck.
-    const changedDuringRecheck = didMachineAdmissionEpochChangeSince(c.env.DB, attemptSnapshot, {
-      sourceServerId: params.sourceServerId,
-      targetServerId: params.targetId,
-      userId: params.userId,
-      targetOwnerUserId: recheck.target.user_id,
-      delegatedActorUserId: recheck.delegatedActorUserId,
-    });
+    // Verify both local invalidation epochs AND authoritative DB epochs remained unchanged during the slow recheck
+    // (catches concurrent cross-Pod revocations even when PG NOTIFY is dropped!).
+    const [attemptAdmDbAfter, attemptAuthDbAfter] = await Promise.all([
+      readDbAdmissionEpoch(c.env.DB, fallbackAdmKeys),
+      readDbAdmissionEpoch(c.env.DB, fallbackAuthKeys),
+    ]);
+    const dbEpochChangedDuringRecheck = attemptAdmDbBefore === undefined
+      || attemptAdmDbAfter === undefined
+      || attemptAuthDbBefore === undefined
+      || attemptAuthDbAfter === undefined
+      || attemptAdmDbBefore !== attemptAdmDbAfter
+      || attemptAuthDbBefore !== attemptAuthDbAfter;
+    const changedDuringRecheck = dbEpochChangedDuringRecheck
+      || didMachineAdmissionEpochChangeSince(c.env.DB, attemptSnapshot, {
+        sourceServerId: params.sourceServerId,
+        targetServerId: params.targetId,
+        userId: params.userId,
+        targetOwnerUserId: recheck.target.user_id,
+        delegatedActorUserId: recheck.delegatedActorUserId,
+      });
     if (!changedDuringRecheck) {
       return { ok: true };
     }
