@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import { access } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import readline from 'node:readline';
@@ -211,7 +212,7 @@ export class ClaudeCodeCliSdkProvider implements TransportProvider {
     // receive explicitly scoped Claude variables, safe runtime variables, and
     // the verified auth UDS projection from buildClaudeAgentEnv.
     const childEnv = buildClaudeAgentEnv({ ...(this.config?.env as Record<string, string> | undefined), ...(s.env ?? {}) });
-    const child = spawn(resolved.executable, [...resolved.prependArgs, ...args], { cwd: s.cwd, detached: process.platform !== 'win32', env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
+    const child = spawnWithLinuxOomProtection(resolved.executable, [...resolved.prependArgs, ...args], { cwd: s.cwd, detached: process.platform !== 'win32', env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
     s.child = child; s.agentResource = bindAgentProcessResource(s.resourceOwner ?? null, child);
     const turnMessageId = s.messageId;
     const isCurrentTurn = () => s.messageId === turnMessageId && s.child === child;

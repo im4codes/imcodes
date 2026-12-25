@@ -1,4 +1,5 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -1147,7 +1148,7 @@ async function spawnV2ServeProcess(options: {
     '--port',
     String(options.port),
   ]);
-  const child = spawn(
+  const child = spawnWithLinuxOomProtection(
     cmd.executable,
     cmd.args,
     {

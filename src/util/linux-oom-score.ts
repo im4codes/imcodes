@@ -1,5 +1,22 @@
-import { readFileSync, writeFileSync } from 'node:fs';
-import type { ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  spawn,
+  type ChildProcess,
+  type ChildProcessWithoutNullStreams,
+  type SpawnOptions,
+  type SpawnOptionsWithoutStdio,
+} from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { imcodesStateDir } from './imcodes-state-dir.js';
 
 /**
  * Canonical Linux OOM priority hierarchy (higher = killed first under global_oom):
@@ -31,7 +48,27 @@ export interface LinuxOomScoreDeps {
   writeFileSync?: (path: string, data: string, encoding: 'utf8') => void;
 }
 
+export interface LinuxOomWrapOptions {
+  platform?: NodeJS.Platform;
+  targetScore?: number;
+  procPath?: string;
+}
+
+export interface LinuxOomWrapperExecutableOptions extends LinuxOomWrapOptions {
+  wrapperDir?: string;
+  nodeExecPath?: string;
+}
+
 const PROC_OOM_SCORE_RE = /^-?\d+$/u;
+const DEFAULT_PROC_OOM_PATH = '/proc/self/oom_score_adj';
+
+function isValidTargetScore(targetScore: number): boolean {
+  return typeof targetScore === 'number' && Number.isInteger(targetScore) && targetScore >= 0 && targetScore <= 1000;
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/gu, "'\\''")}'`;
+}
 
 function childHasExited(child: Pick<ChildProcess, 'exitCode' | 'signalCode'>): boolean {
   return (child.exitCode !== null && child.exitCode !== undefined)
@@ -39,10 +76,142 @@ function childHasExited(child: Pick<ChildProcess, 'exitCode' | 'signalCode'>): b
 }
 
 /**
+ * Pure POSIX `sh` snippet (no external `cat` fork needed) that monotonically raises
+ * `procPath` to at least `targetScore` before `exec`, strictly fail-open.
+ */
+function buildLinuxOomAdjustBody(targetExpr: string, procPath: string = DEFAULT_PROC_OOM_PATH): string {
+  const quotedPath = shellSingleQuote(procPath);
+  return `p=${quotedPath}; `
+    + 'if [ -r "$p" ] && [ -w "$p" ]; then '
+    + 'IFS= read -r cur < "$p" 2>/dev/null || true; '
+    + 'case "$cur" in ""|*[!0-9-]*) ;; -|?*-*) ;; '
+    + `*) if [ "$cur" -ge -1000 ] && [ "$cur" -le 1000 ] && [ "$cur" -lt ${targetExpr} ] 2>/dev/null; then `
+    + `printf '%s\\n' ${targetExpr} > "$p" 2>/dev/null || true; fi ;; `
+    + 'esac; fi';
+}
+
+export function buildLinuxOomWrapperScript(procPath: string = DEFAULT_PROC_OOM_PATH): string {
+  return `${buildLinuxOomAdjustBody('"$1"', procPath)}; shift; exec "$@"`;
+}
+
+/**
+ * Wrap an Agent command on Linux so the child raises its own `/proc/self/oom_score_adj`
+ * BEFORE calling `exec "$@"`, guaranteeing that even the very first tool grandchild forked
+ * by the Agent inherits the raised OOM score.
+ *
+ * On non-Linux platforms (or when an explicit path containing `/` does not exist, so
+ * Node still emits a native `ENOENT`), returns the original command and args unchanged.
+ */
+export function wrapLinuxAgentCommand(
+  command: string,
+  args: readonly string[],
+  options?: LinuxOomWrapOptions,
+): { command: string; args: string[]; wrapped: boolean } {
+  const platform = options?.platform ?? process.platform;
+  const targetScore = options?.targetScore ?? LINUX_AGENT_CHILD_OOM_SCORE_ADJ;
+  if (platform !== 'linux' || !isValidTargetScore(targetScore)) {
+    return { command, args: [...args], wrapped: false };
+  }
+  if (command.includes('/') && !existsSync(command)) {
+    return { command, args: [...args], wrapped: false };
+  }
+  return {
+    command: '/bin/sh',
+    args: [
+      '-c',
+      buildLinuxOomWrapperScript(options?.procPath),
+      'imcodes-oom-wrap',
+      String(targetScore),
+      command,
+      ...args,
+    ],
+    wrapped: true,
+  };
+}
+
+/**
+ * Spawn an Agent child with Linux pre-exec OOM score raising (no-op off Linux).
+ * Preserves argv, cwd, env, stdio, detached process group, and signal handling because
+ * `/bin/sh` replaces itself via `exec "$@"`.
+ */
+export function spawnWithLinuxOomProtection(
+  command: string,
+  args: readonly string[],
+  options: SpawnOptionsWithoutStdio,
+  spawnFn?: typeof spawn,
+  oomOptions?: LinuxOomWrapOptions,
+): ChildProcessWithoutNullStreams;
+export function spawnWithLinuxOomProtection(
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+  spawnFn?: typeof spawn,
+  oomOptions?: LinuxOomWrapOptions,
+): ChildProcess;
+export function spawnWithLinuxOomProtection(
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+  spawnFn: typeof spawn = spawn,
+  oomOptions?: LinuxOomWrapOptions,
+): ChildProcess {
+  const wrapped = wrapLinuxAgentCommand(command, args, oomOptions);
+  return spawnFn(wrapped.command, wrapped.args, options);
+}
+
+/**
+ * For SDKs that accept only a CLI executable path (not a custom `spawnFn`, e.g. Copilot),
+ * materialize and reuse a content-addressed POSIX `/bin/sh` wrapper on Linux that raises
+ * `/proc/self/oom_score_adj` before `exec`ing the target executable (or `node <target>.js`).
+ * Fail-open: returns `targetPath` unchanged off Linux, when missing, or on fs errors.
+ */
+export function ensureLinuxOomWrapperExecutable(
+  targetPath: string,
+  options?: LinuxOomWrapperExecutableOptions,
+): string {
+  const platform = options?.platform ?? process.platform;
+  const targetScore = options?.targetScore ?? LINUX_AGENT_CHILD_OOM_SCORE_ADJ;
+  if (platform !== 'linux' || !isValidTargetScore(targetScore) || !targetPath.trim()) {
+    return targetPath;
+  }
+  if (targetPath.includes('/') && !existsSync(targetPath)) {
+    return targetPath;
+  }
+  const nodeExecPath = options?.nodeExecPath ?? process.execPath;
+  const execLine = targetPath.endsWith('.js')
+    ? `exec ${shellSingleQuote(nodeExecPath)} ${shellSingleQuote(targetPath)} "$@"`
+    : `exec ${shellSingleQuote(targetPath)} "$@"`;
+  const script = `#!/bin/sh\n${buildLinuxOomAdjustBody(String(targetScore), options?.procPath)}\n${execLine}\n`;
+  const digest = createHash('sha256').update(script).digest('hex').slice(0, 16);
+  const wrapperDir = options?.wrapperDir ?? join(imcodesStateDir(), 'oom-wrappers');
+  const wrapperPath = join(wrapperDir, `oom-${targetScore}-${digest}.sh`);
+
+  try {
+    if (existsSync(wrapperPath)) {
+      const existing = readFileSync(wrapperPath, 'utf8');
+      if (existing === script) return wrapperPath;
+    }
+    mkdirSync(wrapperDir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${wrapperPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      writeFileSync(tmpPath, script, { encoding: 'utf8', mode: 0o700 });
+      chmodSync(tmpPath, 0o700);
+      renameSync(tmpPath, wrapperPath);
+    } catch (error) {
+      try { unlinkSync(tmpPath); } catch { /* ignore cleanup failure */ }
+      throw error;
+    }
+    return wrapperPath;
+  } catch {
+    return targetPath;
+  }
+}
+
+/**
  * Monotonically raise `/proc/<pid>/oom_score_adj` on Linux to at least `targetScore`.
- * Runs synchronously right after `spawn()` so grandchildren forked by the agent child
- * inherit the raised score immediately. Strictly fail-open: never throws on procfs
- * errors, unparseable content, permission limits, or exited PIDs.
+ * Retained as a fail-open fallback for lifecycle binders and non-wrapped test doubles;
+ * real Linux launches must prefer `spawnWithLinuxOomProtection` /
+ * `ensureLinuxOomWrapperExecutable` so the adjustment takes effect before `exec`.
  */
 export function raiseLinuxChildOomScoreAdj(
   pid: number | undefined | null,
@@ -56,7 +225,7 @@ export function raiseLinuxChildOomScoreAdj(
   if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) {
     return { ok: false, reason: 'invalid_pid' };
   }
-  if (typeof targetScore !== 'number' || !Number.isInteger(targetScore) || targetScore < 0 || targetScore > 1000) {
+  if (!isValidTargetScore(targetScore)) {
     return { ok: false, reason: 'invalid_score' };
   }
 

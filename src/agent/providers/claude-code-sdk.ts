@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { backpressureYield } from '../../util/event-loop-backpressure.js';
 import { access } from 'node:fs/promises';
 import { constants as fsConstants, statSync } from 'node:fs';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import {
   agentResourceOwner,
   bindAgentProcessResource,
@@ -1216,7 +1217,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       } : {}),
     };
     options.spawnClaudeCodeProcess = (req: { command: string; args: string[]; cwd?: string; env?: Record<string, string>; signal?: AbortSignal }) => {
-      const child = spawn(req.command, req.args, {
+      const child = spawnWithLinuxOomProtection(req.command, req.args, {
         // Own process group and session on POSIX. A reparented descendant keeps
         // its PGID but loses its PPID, so after the agent parent dies this is the
         // only ownership token teardown still has. Without it the eight vitest

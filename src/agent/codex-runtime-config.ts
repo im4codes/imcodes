@@ -1,11 +1,10 @@
-import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CODEX_MODEL_IDS, selectLatestCodexSolModel } from '../shared/models/options.js';
 import { getCodexHome } from '../util/codex-rollout-path.js';
 import { killProcessTree } from '../util/kill-process-tree.js';
-import { raiseLinuxChildOomScoreAdjForChild } from '../util/linux-oom-score.js';
+import { spawnWithLinuxOomProtection } from '../util/linux-oom-score.js';
 import type { ProviderQuotaMeta } from '../../shared/provider-quota.js';
 import { formatProviderQuotaLabel } from '../../shared/provider-quota.js';
 import { isMeaningfulCodexCreditsPayload } from '../../shared/codex-credit-history.js';
@@ -188,11 +187,10 @@ export async function callCodexAppServerMethod<T>(
   pickResult: (msg: Record<string, any>) => T | undefined,
 ): Promise<T | undefined> {
   return await new Promise<T | undefined>((resolve) => {
-    const child = spawn('codex', ['app-server'], {
+    const child = spawnWithLinuxOomProtection('codex', ['app-server'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: process.env,
     });
-    raiseLinuxChildOomScoreAdjForChild(child);
 
     let settled = false;
     let stdoutBuffer = '';
@@ -280,11 +278,10 @@ async function readCodexRateLimitsViaAppServer(): Promise<RateLimitSnapshot | un
 
 async function readCodexModelsViaAppServer(): Promise<CodexModelInfo[] | undefined> {
   return await new Promise<CodexModelInfo[] | undefined>((resolve) => {
-    const child = spawn('codex', ['app-server'], {
+    const child = spawnWithLinuxOomProtection('codex', ['app-server'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: process.env,
     });
-    raiseLinuxChildOomScoreAdjForChild(child);
 
     let settled = false;
     let stdoutBuffer = '';

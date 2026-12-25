@@ -80,8 +80,8 @@ const AGY_EMITTED_TEXT_STEP_LIMIT = 512;
  */
 
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
-import { raiseLinuxChildOomScoreAdjForChild } from '../../util/linux-oom-score.js';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
+import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs, { realpathSync, statSync } from 'node:fs';
 import { once } from 'node:events';
 import { homedir } from 'node:os';
@@ -3633,7 +3633,7 @@ export class KimiSdkProvider implements TransportProvider {
       applyHeadlessLinuxAgyAuthEnv(env);
     }
     const prepared = prepareSpawnCommand(resolved, acpArgs, env);
-    const child = spawn(prepared.command, prepared.args, {
+    const child = spawnWithLinuxOomProtection(prepared.command, prepared.args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
       // only ownership token teardown still has. Without it the eight vitest
@@ -3646,7 +3646,6 @@ export class KimiSdkProvider implements TransportProvider {
       ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       windowsHide: true,
     });
-    raiseLinuxChildOomScoreAdjForChild(child);
     transport.child = child;
     const childMetaWrite = isolatedFor?.incognitoEnv && typeof child.pid === 'number' && child.pid > 0
       ? isolatedFor.incognitoEnv.registerChildProcess(child.pid, process.platform !== 'win32')

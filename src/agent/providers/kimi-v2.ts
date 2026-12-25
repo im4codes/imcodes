@@ -6,8 +6,8 @@
  * Intentionally standalone from `kimi-sdk.ts` so sibling subclasses
  * (`agy-acp`, `grok-sdk`, `codebuddy`, `hermes-acp`) remain 100% untouched.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
-import { raiseLinuxChildOomScoreAdjForChild } from '../../util/linux-oom-score.js';
+import { type ChildProcess } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -1270,7 +1270,7 @@ export class KimiV2Provider implements TransportProvider {
         entry.caps = defaultConnectionCapabilities();
 
         const prepared = prepareSpawnCommand(bin, ['acp'], spawnEnv);
-        const child = spawn(prepared.command, prepared.args, {
+        const child = spawnWithLinuxOomProtection(prepared.command, prepared.args, {
           cwd,
           env: spawnEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -1279,7 +1279,6 @@ export class KimiV2Provider implements TransportProvider {
           ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
           windowsHide: true,
         });
-        raiseLinuxChildOomScoreAdjForChild(child);
         spawnedChild = child;
         entry.child = child;
 

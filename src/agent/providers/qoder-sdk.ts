@@ -1,4 +1,5 @@
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import { randomUUID } from 'node:crypto';
 
 import type {
@@ -1159,6 +1160,18 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
         ...(state.config.pathToQoderWorkerRuntime ? { pathToQoderWorkerRuntime: state.config.pathToQoderWorkerRuntime } : {}),
         closeGraceMs: state.config.closeGraceMs,
       });
+    } else {
+      options.spawnQoderCLIProcess = (spawnOpts) => spawnWithLinuxOomProtection(
+        spawnOpts.command,
+        spawnOpts.args,
+        {
+          cwd: spawnOpts.cwd,
+          env: spawnOpts.env,
+          signal: spawnOpts.signal,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        },
+      );
     }
     const qoderEnv = this.buildQoderProcessEnv(state);
     if (Object.keys(qoderEnv).length > 0) options.env = qoderEnv;

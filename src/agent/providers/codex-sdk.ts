@@ -29,10 +29,10 @@ import { extname, join, resolve, sep } from 'node:path';
 import { getCodexHome, recentCodexSessionDirs, findCodexRolloutPathByUuid } from '../../util/codex-rollout-path.js';
 import { codexRolloutIndex } from '../../util/codex-rollout-index.js';
 import { TextDecoder } from 'node:util';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import readline, { type Interface as ReadlineInterface } from 'node:readline';
 import { killProcessTree } from '../../util/kill-process-tree.js';
-import { raiseLinuxChildOomScoreAdjForChild } from '../../util/linux-oom-score.js';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import type {
   TransportProvider,
   ProviderCapabilities,
@@ -4265,7 +4265,7 @@ export class CodexSdkProvider implements TransportProvider {
     const args = [...resolved.prependArgs, ...channelArgs];
     const authFingerprint = await readCodexAuthFingerprint(spawnEnv);
     this.assertStartNotDisconnected(opGen);
-    const child = spawn(resolved.executable, args, {
+    const child = spawnWithLinuxOomProtection(resolved.executable, args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
       // only ownership token teardown still has. Without it the eight vitest
@@ -4275,7 +4275,6 @@ export class CodexSdkProvider implements TransportProvider {
       env: spawnEnv,
       windowsHide: true,
     });
-    raiseLinuxChildOomScoreAdjForChild(child);
     channel.generation += 1;
     channel.child = child;
     channel.rl = readline.createInterface({ input: gateChildStream(child.stdout) });

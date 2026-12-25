@@ -36,7 +36,15 @@ function fakeChild(pid = 12345, exitCode: number | null = null): ChildProcess {
   }) as unknown as ChildProcess;
 }
 
-describe('agent-process-resource OOM isolation & provider spawn coverage', () => {
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//gu, '')
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('//'))
+    .join('\n');
+}
+
+describe('agent-process-resource OOM isolation & per-site provider spawn coverage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -82,7 +90,7 @@ describe('agent-process-resource OOM isolation & provider spawn coverage', () =>
     expect(releaseMock).toHaveBeenCalled();
   });
 
-  it('ensures every provider spawn() site and codex-runtime-config probe raises Linux OOM score', () => {
+  it('forbids any bare spawn() call site and verifies every SDK-launched provider uses pre-exec OOM protection', () => {
     const repoRoot = join(import.meta.dirname, '../../..');
     const providersDir = join(repoRoot, 'src/agent/providers');
     const providerFiles = readdirSync(providersDir)
@@ -90,26 +98,28 @@ describe('agent-process-resource OOM isolation & provider spawn coverage', () =>
       .map((name) => join(providersDir, name));
     const filesToCheck = [...providerFiles, join(repoRoot, 'src/agent/codex-runtime-config.ts')];
 
-    let spawnFiles = 0;
+    let totalProtectedSpawns = 0;
     for (const filePath of filesToCheck) {
-      const content = readFileSync(filePath, 'utf8');
-      // Strip single-line comments so comment mentions like `spawn('codebuddy')` are not miscounted.
-      const codeOnly = content
-        .split('\n')
-        .filter((line) => !line.trimStart().startsWith('//'))
-        .join('\n');
-      const spawnCalls = codeOnly.match(/\bspawn\s*\(/gu)?.length ?? 0;
-      if (spawnCalls === 0) continue;
-      spawnFiles += 1;
-
-      const directRaises = codeOnly.match(/\braiseLinuxChildOomScoreAdjForChild\s*\(/gu)?.length ?? 0;
-      const resourceBinds = codeOnly.match(/\bbind(?:Agent|SharedProvider)ProcessResource\s*\(/gu)?.length ?? 0;
+      const codeOnly = stripComments(readFileSync(filePath, 'utf8'));
+      const bareSpawnMatches = codeOnly.match(/\bspawn\s*\(/gu) ?? [];
       expect(
-        directRaises + resourceBinds,
-        `Missing OOM score adjustment in ${filePath} (spawnCalls=${spawnCalls})`,
-      ).toBeGreaterThanOrEqual(spawnCalls);
+        bareSpawnMatches,
+        `Found unwrapped bare spawn() call(s) in ${filePath}: use spawnWithLinuxOomProtection()`,
+      ).toEqual([]);
+      totalProtectedSpawns += codeOnly.match(/\bspawnWithLinuxOomProtection\s*\(/gu)?.length ?? 0;
     }
-    expect(spawnFiles).toBeGreaterThanOrEqual(14);
+    // 13 direct provider spawn sites + muse-code-sdk spawnFn + qoder-sdk spawnQoderCLIProcess + 2 codex-runtime-config probes.
+    expect(totalProtectedSpawns).toBeGreaterThanOrEqual(17);
+
+    // Explicitly verify SDK-launched local Agent providers hook into pre-exec OOM protection.
+    const museCode = stripComments(readFileSync(join(providersDir, 'muse-code-sdk.ts'), 'utf8'));
+    expect(museCode).toMatch(/spawnMspConnection\s*\([\s\S]*?spawnFn\s*:[\s\S]*?spawnWithLinuxOomProtection\s*\(/u);
+
+    const qoderCode = stripComments(readFileSync(join(providersDir, 'qoder-sdk.ts'), 'utf8'));
+    expect(qoderCode).toMatch(/options\.spawnQoderCLIProcess\s*=\s*\([\s\S]*?spawnWithLinuxOomProtection\s*\(/u);
+
+    const copilotConfig = stripComments(readFileSync(join(repoRoot, 'src/agent/copilot-runtime-config.ts'), 'utf8'));
+    expect(copilotConfig).toMatch(/function buildCopilotClientOptions[\s\S]*?ensureLinuxOomWrapperExecutable\s*\(/u);
   });
 
   it('keeps Rust edge PTY shell (400) strictly below agent workloads (700) and exec_remote (800)', () => {

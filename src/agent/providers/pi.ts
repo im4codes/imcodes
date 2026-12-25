@@ -9,7 +9,8 @@ import { ProviderStopConfirmation, preserveProviderStopProof } from '../provider
  * conversation state all remain warm across turns.
  */
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
+import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import {
   agentResourceOwner,
   bindAgentProcessResource,
@@ -948,7 +949,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
       }),
       childEnv,
     );
-    const child = withSessionPrivacy(privacyKey, isPrivate, () => spawn(
+    const child = withSessionPrivacy(privacyKey, isPrivate, () => spawnWithLinuxOomProtection(
       prepared.command,
       prepared.args,
       {
