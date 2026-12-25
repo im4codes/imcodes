@@ -1083,6 +1083,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       createAuditor: objectSchema({ providerFamily: stringSchema('Provider family (default Brain).'), model: stringSchema('Model (default family secondary).') }),
       executionPool: { type: 'string', enum: ['primary', 'economy'], description: 'Executor pool: "economy" for bounded low-risk tasks; default "primary".' },
       workspace: { type: 'string', enum: [...TASK_PAIR_WORKSPACE_REQUESTS], description: TASK_PAIR_WORKSPACE_PARAMETER_DESCRIPTION },
+      baseCommit: stringSchema('Optional local commit SHA (7-40 hex) to base a new stacked git worktree on; must exist in the project repository.'),
       executionPoolHandled: booleanSchema('Pool check ran.'),
       idempotencyKey: stringSchema(IDEMPOTENCY_KEY_DESC),
     }, ['title', 'brief']),

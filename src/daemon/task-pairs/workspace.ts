@@ -54,24 +54,13 @@ import {
   type TaskPairBranchPatchCache,
 } from '../supervision-worktree-gc.js';
 import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
-
-const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+import { isGitWorkTreeAt as isGitWorkTree, resolveGitCommit as resolveCommit } from './dependency-base.js';
 
 export function gitBranch(repoPath: string): Promise<string | undefined> {
   return new Promise((resolve) => execFile('git', ['-C', repoPath, 'symbolic-ref', '--short', '-q', 'HEAD'], { timeout: GIT_PROBE_TIMEOUT_MS }, (error, stdout) => {
     const value = String(stdout ?? '').trim();
     resolve(!error && value ? value : undefined);
   }));
-}
-
-/** Resolve `ref` to a full commit sha inside `repoRoot`, or undefined if it does not exist. */
-function resolveCommit(repoRoot: string, ref: string): Promise<string | undefined> {
-  return new Promise((resolvePromise) => {
-    execFile('git', ['-C', repoRoot, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], { timeout: GIT_PROBE_TIMEOUT_MS }, (error, stdout) => {
-      const value = String(stdout ?? '').trim().toLowerCase();
-      resolvePromise(!error && COMMIT_SHA_RE.test(value) ? value : undefined);
-    });
-  });
 }
 
 /** Best-effort: attach a freshly-created detached worktree to an existing local branch. */
@@ -97,7 +86,7 @@ function pruneStaleWorktreeRegistration(projectRoot: string, worktreePath: strin
   });
 }
 
-export type TaskPairWorkspaceRevisionSource = 'branch' | 'lastHead' | 'materialHead' | 'base' | 'default' | 'directory' | 'clone';
+export type TaskPairWorkspaceRevisionSource = 'branch' | 'lastHead' | 'materialHead' | 'base' | 'requestedBase' | 'dependencyBase' | 'default' | 'directory' | 'clone';
 
 interface ResolvedWorkspaceRevision {
   revision: string;
@@ -110,9 +99,10 @@ interface ResolvedWorkspaceRevision {
  * first that resolves: the pair's own existing branch (re-attached, not
  * detached, so further commits continue its history), then the most
  * recently observed head, then the material relay's head, then the
- * recorded/dispatched base, then the project's default branch (its own
- * current HEAD). A fresh pair has no `workspace` yet, so branch/lastHead are
- * simply skipped -- the same order still applies.
+ * recorded/dispatched base, then an explicit `pair_create.baseCommit`, then
+ * an auto-resolved linear unintegrated dependency base, then the project's
+ * default branch (its own current HEAD). A fresh pair has no `workspace` yet,
+ * so branch/lastHead are simply skipped -- the same order still applies.
  */
 async function resolveWorkspaceRebuildRevision(
   projectRoot: string,
@@ -137,6 +127,15 @@ async function resolveWorkspaceRebuildRevision(
   if (base) {
     const revision = await resolveCommit(projectRoot, base);
     if (revision) return { revision, source: 'base' };
+  }
+  if (pair.requestedBaseCommit) {
+    const revision = await resolveCommit(projectRoot, pair.requestedBaseCommit);
+    if (revision) return { revision, source: 'requestedBase' };
+  }
+  const depBase = pair.scheduling?.resolvedDependencyBase;
+  if (depBase) {
+    const revision = await resolveCommit(projectRoot, depBase);
+    if (revision) return { revision, source: 'dependencyBase' };
   }
   const revision = await resolveCommit(projectRoot, 'HEAD');
   return revision ? { revision, source: 'default' } : undefined;
@@ -244,14 +243,6 @@ function defaultProjectRoot(pair: TaskPairState): string | undefined {
 /** The project directory of a pair: where kept deliverables go. */
 export function taskPairProjectRoot(pair: TaskPairState, deps: TaskPairWorkspaceDeps = testDeps ?? {}): string | undefined {
   return (deps.projectRootOf ?? defaultProjectRoot)(pair);
-}
-
-function isGitWorkTree(root: string): Promise<boolean> {
-  return new Promise((resolvePromise) => {
-    execFile('git', ['-C', root, 'rev-parse', '--is-inside-work-tree'], { timeout: GIT_PROBE_TIMEOUT_MS, windowsHide: true }, (error, stdout) => {
-      resolvePromise(!error && String(stdout ?? '').trim() === 'true');
-    });
-  });
 }
 
 async function provisionTaskDir(project: string, pair: TaskPairState, env?: NodeJS.ProcessEnv): Promise<TaskPairWorkspaceProvision> {

@@ -1,4 +1,10 @@
-import { isTaskPairSuspended, taskPairHoldsExecutionSlot, TASK_PAIR_DEPENDENCY_FAILURE_REASON, TASK_PAIR_RESUME_REASON } from '../../../shared/task-pair-suspension.js';
+import {
+  isTaskPairSuspended,
+  taskPairHoldsExecutionSlot,
+  TASK_PAIR_DEPENDENCY_BLOCKED_REASON,
+  TASK_PAIR_DEPENDENCY_FAILURE_REASON,
+  TASK_PAIR_RESUME_REASON,
+} from '../../../shared/task-pair-suspension.js';
 /**
  * Daemon-owned automation for task pairs: the pair heartbeat (D6), automatic
  * auditor replacement (D6.5), executor escalation (D6.5a), and the
@@ -52,6 +58,8 @@ import {
 } from '../../../shared/task-pair.js';
 import { TaskPairWriteConflictError, getTaskPairStore, type StoredTaskPair, type TaskPairLiveness } from './store.js';
 import { emitSchedulingTimelineEvent } from './suspension.js';
+import { resolveDependencyBase } from './dependency-base.js';
+import { taskPairProjectRoot } from './workspace.js';
 import { taskPairDecisionRevision, isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency } from './engine.js';
 import { getCachedNonDeveloperMode } from '../supervisor-defaults-cache.js';
@@ -370,7 +378,40 @@ export class TaskPairAutomation implements TaskPairScheduler {
         }
         // PASS is not completion: only the Brain's accepted DONE unlocks work.
         if (deps.every((dep) => dep?.state.status === 'done')) {
-          const next = { ...s, dependsOn: [], resumePending: !s.manual, admitted: false, ...(!s.manual ? { note: undefined } : {}) };
+          const presentDeps = deps.filter((dep): dep is StoredTaskPair => Boolean(dep));
+          const requireSingleBase = stored.state.workspaceKind !== 'dir'
+            && stored.state.workspaceKind !== TASK_PAIR_WORKSPACE_NONE
+            && !stored.state.requestedBaseCommit;
+          const resolution = await resolveDependencyBase({
+            projectRoot: taskPairProjectRoot(stored.state),
+            deps: presentDeps,
+            requireSingleBase,
+          });
+          if (!resolution.ok) {
+            if (!s.baseConflictNotified) {
+              const saved = store.patchScheduling(stored.project, stored.state.taskId, s, { ...s, baseConflictNotified: true }, this.#now());
+              if (saved) {
+                await sendTaskPairMessage(
+                  saved.state.brain,
+                  saved.state.taskId,
+                  TASK_PAIR_DEPENDENCY_BLOCKED_REASON,
+                  `Cannot auto-stack worktree for ${saved.state.taskId}: ${resolution.detail}. ${saved.state.taskId} remains waiting instead of branching from an older HEAD. Integrate or pass an explicit baseCommit to proceed.`,
+                  `epoch-${s.epoch}-base-conflict`,
+                );
+              }
+            }
+            continue;
+          }
+          const next = {
+            ...s,
+            dependsOn: [],
+            resumePending: !s.manual,
+            admitted: false,
+            baseConflictNotified: undefined,
+            ...(resolution.base ? { resolvedDependencyBase: resolution.base } : { resolvedDependencyBase: undefined }),
+            ...(resolution.sources.length > 0 ? { resolvedDependencySources: resolution.sources } : { resolvedDependencySources: undefined }),
+            ...(!s.manual ? { note: undefined } : {}),
+          };
           const saved = store.patchScheduling(stored.project, stored.state.taskId, s, next, this.#now());
           if (!saved) continue;
           stored = saved; s = next;

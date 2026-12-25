@@ -28,6 +28,7 @@ import {
 import { readSessionTextMessages, readSessionSummaries, readSessionToolEvents, resolveHistorySession, canReadSessionHistory } from './session-history.js';
 import { SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_LIMIT, SESSION_HISTORY_KINDS } from '../../shared/session-history.js';
 import { pausePair, resumePair, initialPairWait, validatePairDependencies } from './task-pairs/suspension.js';
+import { validateExplicitBaseCommit } from './task-pairs/dependency-base.js';
 import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES, taskPairHoldsExecutionSlot } from '../../shared/task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS, type TaskPairTitleTurn } from '../../shared/task-pair-title-access.js';
 import {
@@ -85,7 +86,7 @@ import { runExclusive } from '../util/keyed-mutex.js';
 import logger from '../util/logger.js';
 import { randomUUID } from 'node:crypto';
 import { hasAuditedPairChecklistItem, parseTaskPairChecklist, taskPairChecklistCounts, updateTaskPairChecklist } from '../../shared/task-pair-checklist.js';
-import { isTerminalTaskPairStatus, projectTaskPairLastVerdict, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_RESOURCE_CLAIM_ACTIONS, TASK_PAIR_RESOURCE_DEFAULT_TTL_MS, TASK_PAIR_RESOURCE_MAX_TTL_MS, TASK_PAIR_RESOURCE_MIN_TTL_MS, TASK_PAIR_RESOURCE_MODES, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairDeliveryRound, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
+import { isTerminalTaskPairStatus, projectTaskPairLastVerdict, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_RESOURCE_CLAIM_ACTIONS, TASK_PAIR_RESOURCE_DEFAULT_TTL_MS, TASK_PAIR_RESOURCE_MAX_TTL_MS, TASK_PAIR_RESOURCE_MIN_TTL_MS, TASK_PAIR_RESOURCE_MODES, TASK_PAIR_WORKSPACE_NONE, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairDeliveryRound, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
 import { TASK_PAIR_WORKSPACE_PICK_GUIDANCE, taskPairWorkspaceCreateNote } from '../../shared/task-pair-workspace.js';
 import { Cron } from 'croner';
 import { z } from 'zod';
@@ -2923,7 +2924,7 @@ function createPairSupportHelpers(
       return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `project '${context.project}' has no Brain session, so pair_create cannot start a pair here`);
     }
     const brainName = caller.sessionName;
-    const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'pairIdentity', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'executionPoolHandled', 'idempotencyKey', 'dependsOn']);
+    const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'pairIdentity', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'baseCommit', 'executionPoolHandled', 'idempotencyKey', 'dependsOn']);
     const executorArg = stringArg(args, 'executor');
     const workspaceArg = stringArg(args, 'workspace');
     // An unknown value is refused before anything is created or persisted.
@@ -2931,6 +2932,20 @@ function createPairSupportHelpers(
       return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `workspace must be one of ${TASK_PAIR_WORKSPACE_REQUESTS.join(', ')} (got "${workspaceArg}"). ${TASK_PAIR_WORKSPACE_PICK_GUIDANCE}`);
     }
     const workspaceRequest: TaskPairWorkspaceRequest = workspaceArg ?? 'auto';
+    const rawBaseCommit = stringArg(args, 'baseCommit');
+    let requestedBaseCommit: string | undefined;
+    if (rawBaseCommit !== undefined) {
+      if (workspaceRequest === 'dir' || workspaceRequest === TASK_PAIR_WORKSPACE_NONE) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `baseCommit is only supported for git worktree tasks (got workspace="${workspaceRequest}")`);
+      }
+      const baseProjectRoot = (executorArg ? getSession(executorArg)?.projectDir : undefined)
+        || getSession(brainName)?.projectDir;
+      const checkedBase = await validateExplicitBaseCommit(baseProjectRoot, rawBaseCommit);
+      if (!checkedBase.ok) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, checkedBase.detail);
+      }
+      requestedBaseCommit = checkedBase.commit;
+    }
     const brief = stringArg(args, 'brief');
     if (!brief) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'brief is required');
     const rawPairIdentity = args.pairIdentity;
@@ -3108,6 +3123,7 @@ function createPairSupportHelpers(
             project: context.project,
             writer: brainName,
             ...(dependencies.length ? { initialScheduling: initialPairWait(brainName, dependencies) } : {}),
+            ...(requestedBaseCommit ? { requestedBaseCommit } : {}),
             marker: {
               verb: 'QUEUE', knownVerb: 'QUEUE', taskId,
               attrs: {
@@ -3136,6 +3152,7 @@ function createPairSupportHelpers(
             auditorModel,
             executionPool,
             workspace: workspaceRequest,
+            ...(requestedBaseCommit ? { requestedBaseCommit } : {}),
             brief,
             hasObjective: true,
             structuredPairCreate: true,
@@ -8631,6 +8648,7 @@ const schemas = {
     createAuditor: z.object({ providerFamily: z.string().trim().min(1).optional(), model: z.string().trim().min(1).optional() }).strict().optional(),
     executionPool: z.enum(['primary', 'economy']).describe('"economy" or "primary".').optional(),
     workspace: z.enum(TASK_PAIR_WORKSPACE_REQUESTS).optional(),
+    baseCommit: z.string().trim().min(1).optional(),
     executionPoolHandled: z.boolean().describe('Pool check ran.').optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   }).strict(),

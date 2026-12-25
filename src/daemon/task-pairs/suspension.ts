@@ -63,7 +63,18 @@ export function pausePair(project: string, taskId: string, writer: string, mode:
   const manual = mode === 'manual' || prev?.manual === true;
   if (prev && prev.manual === manual && JSON.stringify(prev.dependsOn) === JSON.stringify(deps) && prev.note === note && !prev.resumePending) return pair;
   const now = Date.now();
-  const next: TaskPairScheduling = { epoch: (prev?.epoch ?? 0) + 1, manual, dependsOn: deps, resumePending: !manual && deps.length === 0, since: now, writer, ...(note ? { note } : {}) };
+  const next: TaskPairScheduling = {
+    epoch: (prev?.epoch ?? 0) + 1,
+    manual,
+    dependsOn: deps,
+    resumePending: !manual && deps.length === 0,
+    since: now,
+    writer,
+    ...(note ? { note } : {}),
+    ...(mode === 'manual' && prev?.resolvedDependencyBase ? { resolvedDependencyBase: prev.resolvedDependencyBase } : {}),
+    ...(mode === 'manual' && prev?.resolvedDependencySources?.length ? { resolvedDependencySources: prev.resolvedDependencySources } : {}),
+    ...(mode === 'manual' && prev?.baseConflictNotified ? { baseConflictNotified: prev.baseConflictNotified } : {}),
+  };
   const saved = store.patchScheduling(project, taskId, prev, next, now, { releaseResourceClaimsAt: now });
   if (!saved) throw new Error('pair changed; retry pause');
   emitSchedulingTimelineEvent(saved, {

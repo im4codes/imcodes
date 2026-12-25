@@ -30,6 +30,7 @@ import {
   TASK_PAIR_WORKSPACE_NONE,
   TASK_PAIR_WORKSPACE_RULES,
   formatTaskPairSeverityCounts,
+  sameTaskPairCommit,
   taskPairDeliveryRound,
   type TaskPairFlag,
   type TaskPairSeverityCounts,
@@ -869,9 +870,37 @@ function afterPassLine(pair: TaskPairState): string {
  * Where the executor works: the workspace the daemon created for the pair (a
  * worktree or a task directory), or, if none could be created, its own.
  */
+function upstreamDependencyNote(pair: TaskPairState): string {
+  const sources = pair.scheduling?.resolvedDependencySources ?? [];
+  const depBase = pair.scheduling?.resolvedDependencyBase;
+  const workspace = pair.workspace;
+  if (workspace?.kind === 'worktree' && workspace.base && depBase && sameTaskPairCommit(workspace.base, depBase)) {
+    const matching = sources.find((src) => src.head && sameTaskPairCommit(src.head, depBase));
+    const label = matching ? `${matching.taskId}` : 'dependency';
+    return ` Workspace stacked on upstream ${label} (${depBase.slice(0, 12)}); base=${workspace.base}.`;
+  }
+  if (pair.workspaceKind === TASK_PAIR_WORKSPACE_NONE || pair.workspaceKind === 'dir' || workspace?.kind === 'dir') {
+    const useful = sources.filter((src) => !src.dismissed && (src.head || src.worktree));
+    if (useful.length === 0) return '';
+    const unintegrated = useful.filter((src) => src.integrated === false);
+    const chosen = unintegrated.length > 0 ? unintegrated : useful;
+    const summary = chosen.map((src) => {
+      const parts = [
+        src.head ? `head=${src.head}` : undefined,
+        src.worktree ? `worktree=${src.worktree}` : undefined,
+        src.integrated === false ? 'unintegrated' : src.integrated === true ? 'integrated' : undefined,
+      ].filter(Boolean).join(', ');
+      return `${src.taskId} (${parts})`;
+    }).join('; ');
+    return ` Upstream references: ${summary}.`;
+  }
+  return '';
+}
+
 function workplaceLine(pair: TaskPairState): string {
+  const upstreamNote = upstreamDependencyNote(pair);
   if (pair.workspaceKind === TASK_PAIR_WORKSPACE_NONE) {
-    return `This pair has NO workspace (Brain chose workspace=none): the daemon created no worktree and no directory. Work wherever the brief says (a remote machine, a service, a read-only inspection of the project); do not create a worktree, and keep scratch files in a temp directory outside the project main checkout. Send your validation report and evidence to the auditor with the IM.codes imcodes-memory MCP send_im_message (or send_message) tool and write ${marker('READY_FOR_AUDIT', pair.taskId)} with no worktree, path or head: your report is the audit material.`;
+    return `This pair has NO workspace (Brain chose workspace=none): the daemon created no worktree and no directory. Work wherever the brief says (a remote machine, a service, a read-only inspection of the project); do not create a worktree, and keep scratch files in a temp directory outside the project main checkout. Send your validation report and evidence to the auditor with the IM.codes imcodes-memory MCP send_im_message (or send_message) tool and write ${marker('READY_FOR_AUDIT', pair.taskId)} with no worktree, path or head: your report is the audit material.${upstreamNote}`;
   }
   const workspace = pair.workspace;
   const nonGit = workspace?.status === 'active' ? workspace.nonGit : undefined;
@@ -889,8 +918,8 @@ function workplaceLine(pair: TaskPairState): string {
       : `base ${workspace.base ?? pair.material?.base ?? 'unknown'}; latest head ${latestHead ?? 'unknown'}`;
     const runtimeGuidance = ` On runtimes whose shell resets to the main checkout on each call, prefix every shell command with cd "${workspace.path}" && ... (or use git -C "${workspace.path}"), and file tools must use absolute paths under ${workspace.path}.`;
     const line = workspace.kind === 'dir'
-      ? `Work in the task directory the daemon created for this pair: ${workspace.path} (${revision}). This absolute path is authoritative; never use cwd or the project main checkout. Write your results there.${runtimeGuidance}`
-      : `Work in the worktree the daemon created for this pair: ${workspace.path} (${revision}; ${workspace.branch ? 'keep committing on that branch' : 'make a local branch there if useful'}, commit locally, never push any branch, report the worktree path plus HEAD, and let Brain merge into dev and push dev). This absolute path is authoritative; never use cwd or the project main checkout.${runtimeGuidance}`;
+      ? `Work in the task directory the daemon created for this pair: ${workspace.path} (${revision}). This absolute path is authoritative; never use cwd or the project main checkout. Write your results there.${runtimeGuidance}${upstreamNote}`
+      : `Work in the worktree the daemon created for this pair: ${workspace.path} (${revision}; ${workspace.branch ? 'keep committing on that branch' : 'make a local branch there if useful'}, commit locally, never push any branch, report the worktree path plus HEAD, and let Brain merge into dev and push dev). This absolute path is authoritative; never use cwd or the project main checkout.${runtimeGuidance}${upstreamNote}`;
     const moved = workspace.previousPaths?.length
       ? ` The previous executor's worktree was moved here from ${workspace.previousPaths[workspace.previousPaths.length - 1]}; that old path no longer exists, and any material naming it now resolves to this path.`
       : '';

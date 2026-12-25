@@ -203,6 +203,8 @@ export interface TaskPairScheduler {
 export interface ApplyMarkerInput {
   /** Internal create-only scheduling, persisted before any dispatch intent. */
   initialScheduling?: TaskPairScheduling;
+  /** Optional validated commit SHA requested on `pair_create.baseCommit`. */
+  requestedBaseCommit?: string;
   project: string;
   writer: string;
   marker: Pick<TaskPairMarker, 'verb' | 'knownVerb' | 'taskId' | 'attrs' | 'brief' | 'briefMissing'>;
@@ -358,6 +360,8 @@ const WORKSPACE_REVISION_SOURCE_LABEL: Record<TaskPairWorkspaceRevisionSource, s
   lastHead: 'the last observed head',
   materialHead: "the material relay's head",
   base: 'the recorded base',
+  requestedBase: 'the requested baseCommit',
+  dependencyBase: 'the unintegrated upstream dependency head',
   default: "the project's default branch",
   directory: 'a fresh task directory',
   clone: 'a copy-on-write clone of the project',
@@ -1147,6 +1151,7 @@ export class TaskPairService {
     let releasedOnCommit: TaskPairResourceClaim[] = [];
     if (transition.pair) {
       if (!existing && input.initialScheduling) transition.pair.scheduling = input.initialScheduling;
+      if (!existing && input.requestedBaseCommit) transition.pair.requestedBaseCommit = input.requestedBaseCommit;
       if (transition.verdict && transition.pair.lastVerdict) {
         const fullNoticeText = input.turnText ? stripTaskPairMarkersForDisplay(input.turnText).trim() : '';
         const noticeText = fullNoticeText.slice(0, 4000);
@@ -1698,6 +1703,8 @@ export class TaskPairService {
     executionPool?: 'primary' | 'economy';
     /** The workspace Brain asked for on pair_create (auto = the daemon's default rule, not stored). */
     workspace?: TaskPairWorkspaceRequest;
+    /** Optional validated commit SHA requested on `pair_create.baseCommit`. */
+    requestedBaseCommit?: string;
     suppressAutomaticBrief?: boolean;
     /** True only for the structured pair_create MCP operation. */
     structuredPairCreate?: true;
@@ -1849,6 +1856,7 @@ export class TaskPairService {
       source: input.structuredPairCreate ? 'mcp' : 'implicit_dispatch',
       eventId: input.eventId,
       suppressAutomaticBrief: input.suppressAutomaticBrief,
+      ...(input.requestedBaseCommit ? { requestedBaseCommit: input.requestedBaseCommit } : {}),
       ...(input.trustedEventAttrs ? { trustedEventAttrs: input.trustedEventAttrs } : {}),
       // Only when named the auditor is applied immediately as before; a bare
       // dispatch with none holds the auto-pick for the grace window unless

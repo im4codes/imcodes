@@ -8,7 +8,19 @@ export const TASK_PAIR_MAX_DEPENDENCIES = 32;
 export const TASK_PAIR_DEPENDENCY_GRAPH_LIMIT = 4096;
 export const TASK_PAIR_RESUME_REASON = 'suspension-resume' as const;
 export const TASK_PAIR_DEPENDENCY_FAILURE_REASON = 'dependency-failed' as const;
+export const TASK_PAIR_DEPENDENCY_BLOCKED_REASON = 'dependency-base-conflict' as const;
+export const TASK_PAIR_BASE_COMMIT_RE = /^[0-9a-f]{7,40}$/i;
 export { TASK_PAIR_WAKE_BINDING_TAG };
+
+export interface TaskPairDependencySource {
+  taskId: string;
+  title?: string;
+  head?: string;
+  worktree?: string;
+  integrated?: boolean;
+  dismissed?: boolean;
+}
+
 export interface TaskPairScheduling {
   epoch: number;
   manual: boolean;
@@ -21,11 +33,24 @@ export interface TaskPairScheduling {
   resumedAt?: number;
   resumeRetryAt?: number;
   failureNotified?: boolean;
+  baseConflictNotified?: boolean;
+  /** Resolved full commit SHA of a single linear unintegrated upstream tip. */
+  resolvedDependencyBase?: string;
+  /** Upstream source references captured when dependencies cleared. */
+  resolvedDependencySources?: TaskPairDependencySource[];
   dependencyTitles?: Record<string, string>;
   completedDepIds?: string[];
   /** Wire-only count remains safe when an older server removes private details. */
   dependencyCount?: number;
-  details?: { brief: { dependsOn: string[]; note?: string; dependencyTitles?: Record<string, string>; completedDepIds?: string[] } };
+  details?: {
+    brief: {
+      dependsOn: string[];
+      note?: string;
+      dependencyTitles?: Record<string, string>;
+      completedDepIds?: string[];
+      resolvedDependencySources?: TaskPairDependencySource[];
+    };
+  };
 }
 export function isTaskPairSuspended(pair: { scheduling?: TaskPairScheduling; status?: TaskPairStatus }): boolean {
   if (pair.status && TASK_PAIR_TERMINAL_STATUSES.includes(pair.status)) return false;
@@ -81,6 +106,7 @@ export function projectPairScheduling(
     note: undefined,
     dependencyTitles: undefined,
     completedDepIds: undefined,
+    resolvedDependencySources: undefined,
     dependencyCount: s.dependsOn.length,
     details: {
       brief: {
@@ -88,6 +114,7 @@ export function projectPairScheduling(
         ...(s.note ? { note: s.note } : {}),
         ...(titles ? { dependencyTitles: titles } : {}),
         ...(completed ? { completedDepIds: completed } : {}),
+        ...(s.resolvedDependencySources?.length ? { resolvedDependencySources: s.resolvedDependencySources } : {}),
       },
     },
   };
