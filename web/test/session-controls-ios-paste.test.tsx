@@ -477,7 +477,41 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     expect(btnA.getAttribute('data-native-paste-overlay')).toBeNull();
     expect((btnA.querySelector('svg') as SVGElement).style.opacity).toBe('');
     expect((btnB.querySelector('svg') as SVGElement).style.opacity).toBe('0');
-    expect(inputB2).toBeTruthy();
+
+    // Counterexample: while A is mounted in native and B's explicit focusin claim is still pending,
+    // occluding A + resize MUST still dispatch hideOverlay({ ownerId: A }) without cancelling B's claim!
+    dualAOccluded = false;
+    dualBOccluded = false;
+    await act(async () => {
+      inputA.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    await waitFor(() => expect(btnA.getAttribute('data-native-paste-overlay')).toBe('active'));
+    const ownerAId = String(pluginMocks.syncOverlay.mock.calls.at(-1)?.[0]?.ownerId);
+    let resolvePendingBClaim!: (res: { ok: boolean; visible: boolean }) => void;
+    const syncsBeforePendingB = pluginMocks.syncOverlay.mock.calls.length;
+    pluginMocks.syncOverlay.mockImplementationOnce(() => new Promise((r) => {
+      resolvePendingBClaim = r;
+    }));
+    await act(async () => {
+      inputB2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(pluginMocks.syncOverlay.mock.calls.length).toBe(syncsBeforePendingB + 1));
+    pluginMocks.hideOverlay.mockClear();
+    dualAOccluded = true;
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    await waitFor(() => expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: ownerAId }));
+    // Resolving B's claim still succeeds cleanly
+    await act(async () => {
+      resolvePendingBClaim({ ok: true, visible: true });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(btnB.getAttribute('data-native-paste-overlay')).toBe('active'));
+    expect(btnA.getAttribute('data-native-paste-overlay')).toBeNull();
     dual.unmount();
 
     // Sync failure / visible:false keeps HTML icon visible; subsequent retry recovers

@@ -736,6 +736,10 @@ export function registerIosPasteConsumer(
   };
 }
 
+export function isIosPasteLifecycleSuspended(): boolean {
+  return nativeLifecycleSuspended;
+}
+
 export function canSyncIosPasteOverlay(ownerId: string, intent: NativePasteSyncIntent = 'claim'): boolean {
   const trimmed = ownerId.trim();
   if (!trimmed) return false;

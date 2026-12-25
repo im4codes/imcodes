@@ -4,6 +4,7 @@ import {
   canSyncIosPasteOverlay,
   hideIosPasteOverlay,
   isElementTopmostForPasteOverlay,
+  isIosPasteLifecycleSuspended,
   registerIosPasteConsumer,
   resolveOpaqueButtonColors,
   syncIosPasteOverlay,
@@ -244,12 +245,15 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
         hideForDocumentHidden();
         return;
       }
-      if (!canSyncIosPasteOverlay(ownerId, intent)) {
+      if (isIosPasteLifecycleSuspended()) {
         return;
       }
       const check = isElementTopmostForPasteOverlay(btn);
       if (!check.visible || !check.rect) {
         hideNow();
+        return;
+      }
+      if (!canSyncIosPasteOverlay(ownerId, intent)) {
         return;
       }
       const colors = resolveOpaqueButtonColors(btn);
