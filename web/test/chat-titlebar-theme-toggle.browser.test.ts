@@ -51,6 +51,15 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
 
     const stylesCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
     const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+    const enLocale = JSON.parse(readFileSync(resolve(webRoot, 'src/i18n/locales/en.json'), 'utf8')) as {
+      deliverables: Record<string, string>;
+      common: Record<string, string>;
+    };
+    const realEnStrings = {
+      ...Object.fromEntries(Object.entries(enLocale.deliverables).map(([k, v]) => [`deliverables.${k}`, v])),
+      'common.close': enLocale.common.close,
+      'common.refresh': enLocale.common.refresh,
+    };
 
     const compiled = await build({
       stdin: {
@@ -94,12 +103,13 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             if (s.includes('/api/deliverables')) {
               const items = Array.isArray(window.__fixtureDeliverableItems) ? window.__fixtureDeliverableItems : [];
               const total = Number(window.__fixtureDeliverableCount ?? items.length);
+              const totalPages = Math.max(1, Number(window.__fixtureDeliverableTotalPages ?? Math.ceil(total / 20)));
               return new Response(JSON.stringify({
                 items,
                 total,
                 page: 1,
                 pageSize: 20,
-                totalPages: Math.max(1, Math.ceil(total / 20)),
+                totalPages,
                 counts: { total, pinned: 0, currentSession: total },
               }), { status: 200, headers: { 'Content-Type': 'application/json' } });
             }
@@ -169,10 +179,20 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             b.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'react-i18next', namespace: 'mock-i18n' }));
             b.onLoad({ filter: /.*/, namespace: 'mock-i18n' }, () => ({
               contents: `
+                const realMap = ${JSON.stringify(realEnStrings)};
                 export const initReactI18next = { type: '3rdParty', init: () => {} };
                 export function useTranslation() {
                   return {
-                    t: (k, o) => typeof o === 'string' ? o : (o?.defaultValue ?? k),
+                    t: (k, o) => {
+                      if (window.__useRealDeliverablesI18n && k in realMap) {
+                        let str = realMap[k];
+                        if (o && typeof o === 'object') {
+                          for (const [pk, pv] of Object.entries(o)) str = str.replaceAll('{{' + pk + '}}', String(pv));
+                        }
+                        return str;
+                      }
+                      return typeof o === 'string' ? o : (o?.defaultValue ?? k);
+                    },
                     i18n: { language: 'en', resolvedLanguage: 'en', changeLanguage: async () => {} },
                   };
                 }
@@ -489,16 +509,24 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
         mobile: boolean;
         topChromePx: number;
         theme: 'dark' | 'light';
+        zoom?: number;
+        keyboardHeightPx?: number;
       }> = [
         { label: 'iphone-dark-107', width: 390, height: 844, mobile: true, topChromePx: 107, theme: 'dark' },
-        { label: 'iphone-light-107', width: 390, height: 844, mobile: true, topChromePx: 107, theme: 'light' },
-        { label: 'short-mobile-dark', width: 360, height: 557, mobile: true, topChromePx: 107, theme: 'dark' },
+        { label: 'iphone-light-107', width: 390, height: 844, mobile: true, topChromePx: 107, theme: 'light', keyboardHeightPx: 310 },
+        { label: 'iphone-light-107-zoom125', width: 390, height: 844, mobile: true, topChromePx: 107, theme: 'light', zoom: 1.25 },
+        { label: 'iphone-dark-107-zoom95-kb', width: 390, height: 844, mobile: true, topChromePx: 107, theme: 'dark', zoom: 0.95, keyboardHeightPx: 310 },
+        { label: 'short-mobile-dark-kb', width: 360, height: 557, mobile: true, topChromePx: 107, theme: 'dark', keyboardHeightPx: 310 },
         { label: 'subsession-offset-light', width: 390, height: 700, mobile: true, topChromePx: 160, theme: 'light' },
         { label: 'split-680-dark', width: 680, height: 700, mobile: false, topChromePx: 0, theme: 'dark' },
+        { label: 'split-680-dark-zoom125', width: 680, height: 700, mobile: false, topChromePx: 0, theme: 'dark', zoom: 1.25 },
         { label: 'split-720-light', width: 720, height: 700, mobile: false, topChromePx: 0, theme: 'light' },
         { label: 'desktop-1280-dark', width: 1280, height: 800, mobile: false, topChromePx: 0, theme: 'dark' },
         { label: 'desktop-1280-light', width: 1280, height: 800, mobile: false, topChromePx: 0, theme: 'light' },
       ];
+
+      const nextBtnLabel = enLocale.deliverables.pageNext;
+      const closeBtnLabel = enLocale.common.close;
 
       for (const tc of panelCases) {
         const context = await browser.newContext({
@@ -515,15 +543,53 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
           await page.evaluate((arg) => {
             localStorage.setItem(arg.storageKey, arg.theme);
             document.documentElement.dataset.theme = arg.theme;
+            (window as any).__useRealDeliverablesI18n = true;
             (window as any).__fixtureDeliverableItems = arg.items;
-            (window as any).__fixtureDeliverableCount = arg.items.length;
+            (window as any).__fixtureDeliverableCount = 32;
+            (window as any).__fixtureDeliverableTotalPages = 2;
+
+            // Install controllable visualViewport wrapper so dynamic keyboard resize tests are deterministic.
+            let vvHeight = window.innerHeight;
+            const vvListeners = new Map<string, Set<EventListener>>();
+            const mockVv = {
+              get height() { return vvHeight; },
+              get width() { return window.innerWidth; },
+              offsetTop: 0,
+              offsetLeft: 0,
+              pageTop: 0,
+              pageLeft: 0,
+              scale: 1,
+              addEventListener(type: string, cb: EventListener) {
+                if (!vvListeners.has(type)) vvListeners.set(type, new Set());
+                vvListeners.get(type)!.add(cb);
+              },
+              removeEventListener(type: string, cb: EventListener) {
+                vvListeners.get(type)?.delete(cb);
+              },
+              dispatchEvent(ev: Event) {
+                for (const cb of vvListeners.get(ev.type) ?? []) cb(ev);
+                return true;
+              },
+            };
+            Object.defineProperty(window, 'visualViewport', { configurable: true, value: mockVv });
+            (window as any).__setMockVvHeight = (nextH: number) => {
+              vvHeight = nextH;
+              mockVv.dispatchEvent(new Event('resize'));
+            };
+
+            const layout = document.getElementById('layout-root')!;
+            const zoom = arg.zoom ?? 1;
+            if (Math.abs(zoom - 1) > 0.001) {
+              (document.documentElement.style as any).zoom = String(zoom);
+              document.documentElement.style.setProperty('--imcodes-ui-zoom', String(zoom));
+              layout.style.height = `${window.innerHeight / zoom}px`;
+            }
             if (arg.topChromePx > 0) {
               const chrome = document.createElement('div');
               chrome.id = 'simulated-top-chrome';
-              chrome.style.cssText = `position:fixed;top:0;left:0;right:0;height:${arg.topChromePx}px;z-index:100;background:rgba(15,23,42,0.95);`;
+              chrome.style.cssText = `position:fixed;top:0;left:0;right:0;height:${arg.topChromePx / zoom}px;z-index:100;background:rgba(15,23,42,0.95);`;
               document.body.appendChild(chrome);
-              const layout = document.getElementById('layout-root')!;
-              layout.style.paddingTop = `${arg.topChromePx}px`;
+              layout.style.paddingTop = `${arg.topChromePx / zoom}px`;
               layout.style.boxSizing = 'border-box';
             }
             (window as any).__mountTitlebarTest({
@@ -536,11 +602,12 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             theme: tc.theme === 'light' ? APP_THEME_MODE.LIGHT : APP_THEME_MODE.DARK,
             items: sampleItems,
             topChromePx: tc.topChromePx,
+            zoom: tc.zoom,
           });
 
           await page.waitForSelector('[data-testid="deliverables-trigger"]', { timeout: 5_000 });
           await page.waitForFunction(
-            () => document.querySelector('[data-testid="deliverables-count-sup"]')?.textContent === '12',
+            () => document.querySelector('[data-testid="deliverables-count-sup"]')?.textContent === '32',
             undefined,
             { timeout: 5_000 },
           );
@@ -549,15 +616,18 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
           await page.waitForSelector('[data-testid="deliverables-card"]', { timeout: 5_000 });
           await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
-          const report = await page.evaluate(() => {
+          const measure = (nextLabel: string, closeLabel: string) => page.evaluate(({ nextLabel: nl, closeLabel: cl }) => {
             const titlebar = document.querySelector('.chat-titlebar')!;
             const chatMain = document.querySelector('.chat-main')!;
             const panel = document.querySelector('[data-testid="deliverables-panel"]') as HTMLElement;
             const trigger = document.querySelector('[data-testid="deliverables-trigger"]')!;
             const sup = document.querySelector('[data-testid="deliverables-count-sup"]');
-            const closeBtn = panel.querySelector('.deliverables-panel-head button[aria-label="common.close"]') as HTMLElement | null;
+            const closeBtn = panel.querySelector(`.deliverables-panel-head button[aria-label="${cl}"]`) as HTMLElement | null;
             const tabBtn = panel.querySelector('.deliverables-tabs button') as HTMLElement | null;
             const pagination = panel.querySelector('[data-testid="deliverables-pagination"]') as HTMLElement | null;
+            const nextBtn = pagination
+              ? [...pagination.querySelectorAll('button')].find((b) => b.textContent?.trim() === nl) ?? null
+              : null;
             const topActionBtn = document.querySelector('.chat-top-actions button') as HTMLElement | null;
 
             const hitInside = (el: Element | null) => {
@@ -574,26 +644,32 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
             };
             return {
               position: getComputedStyle(panel).position,
+              isCompact: panel.classList.contains('is-compact'),
               titlebar: rectOf(titlebar),
               chatMain: rectOf(chatMain),
               panel: rectOf(panel),
               trigger: rectOf(trigger),
               sup: rectOf(sup),
               pagination: rectOf(pagination),
+              nextBtn: rectOf(nextBtn),
+              nextDisabled: nextBtn ? (nextBtn as HTMLButtonElement).disabled : true,
               hits: {
                 closeBtn: hitInside(closeBtn),
                 tabBtn: hitInside(tabBtn),
-                pagination: hitInside(pagination),
+                nextBtn: hitInside(nextBtn),
                 topActionBtn: hitInside(topActionBtn),
               },
             };
-          });
+          }, { nextLabel, closeLabel });
 
+          const report = await measure(nextBtnLabel, closeBtnLabel);
           expect(report.position, `${tc.label}: position`).toBe('absolute');
           expect(report.panel, tc.label).not.toBeNull();
           expect(report.titlebar, tc.label).not.toBeNull();
           expect(report.chatMain, tc.label).not.toBeNull();
           expect(report.pagination, tc.label).not.toBeNull();
+          expect(report.nextBtn, `${tc.label}: nextBtn`).not.toBeNull();
+          expect(report.nextDisabled, `${tc.label}: nextBtn enabled`).toBe(false);
 
           expect(report.panel!.top, `${tc.label}: top below titlebar`).toBeGreaterThanOrEqual(report.titlebar!.bottom - 0.5);
           expect(report.panel!.left, `${tc.label}: left inside titlebar`).toBeGreaterThanOrEqual(report.titlebar!.left - 0.5);
@@ -601,9 +677,11 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
           expect(report.panel!.left, `${tc.label}: left inside viewport`).toBeGreaterThanOrEqual(0);
           expect(report.panel!.right, `${tc.label}: right inside viewport`).toBeLessThanOrEqual(tc.width + 0.5);
           expect(report.panel!.bottom, `${tc.label}: bottom inside chatMain`).toBeLessThanOrEqual(report.chatMain!.bottom + 0.5);
+          expect(report.pagination!.bottom, `${tc.label}: pagination inside panel`).toBeLessThanOrEqual(report.panel!.bottom + 0.5);
           expect(report.pagination!.bottom, `${tc.label}: pagination inside chatMain`).toBeLessThanOrEqual(report.chatMain!.bottom + 0.5);
+          expect(report.nextBtn!.bottom, `${tc.label}: nextBtn inside panel`).toBeLessThanOrEqual(report.panel!.bottom + 0.5);
           if (!tc.mobile) {
-            expect(report.panel!.width, `${tc.label}: desktop max-width 560`).toBeLessThanOrEqual(560.5);
+            expect(report.panel!.width, `${tc.label}: desktop max-width`).toBeLessThanOrEqual(560 * (tc.zoom ?? 1) + 0.5);
           }
           if (report.sup && report.trigger) {
             expect(report.sup.left, `${tc.label}: sup left`).toBeGreaterThanOrEqual(report.trigger.left - 0.5);
@@ -612,9 +690,32 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
           expect(report.hits, `${tc.label}: hit tests`).toEqual({
             closeBtn: true,
             tabBtn: true,
-            pagination: true,
+            nextBtn: true,
             topActionBtn: true,
           });
+
+          if (tc.keyboardHeightPx !== undefined) {
+            await page.evaluate((kbH) => (window as any).__setMockVvHeight(kbH), tc.keyboardHeightPx);
+            await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+            const kbReport = await measure(nextBtnLabel, closeBtnLabel);
+            expect(kbReport.isCompact, `${tc.label} kb: compact mode enabled`).toBe(true);
+            expect(kbReport.panel!.bottom, `${tc.label} kb: panel bottom <= vv`).toBeLessThanOrEqual(tc.keyboardHeightPx + 0.5);
+            expect(kbReport.pagination!.bottom, `${tc.label} kb: pagination inside panel`).toBeLessThanOrEqual(kbReport.panel!.bottom + 0.5);
+            expect(kbReport.nextBtn!.bottom, `${tc.label} kb: nextBtn inside panel`).toBeLessThanOrEqual(kbReport.panel!.bottom + 0.5);
+            expect(kbReport.hits, `${tc.label} kb: hit tests`).toEqual({
+              closeBtn: true,
+              tabBtn: true,
+              nextBtn: true,
+              topActionBtn: true,
+            });
+
+            // Closing keyboard restores normal (non-compact) mode cleanly
+            await page.evaluate(() => (window as any).__setMockVvHeight(window.innerHeight));
+            await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+            const restoredReport = await measure(nextBtnLabel, closeBtnLabel);
+            expect(restoredReport.isCompact, `${tc.label} kb restore: exits compact mode`).toBe(false);
+            expect(restoredReport.pagination!.bottom, `${tc.label} kb restore: pagination inside panel`).toBeLessThanOrEqual(restoredReport.panel!.bottom + 0.5);
+          }
         } finally {
           await context.close();
         }

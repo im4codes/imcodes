@@ -15,6 +15,7 @@ import { formatDeliverableCountSup, subscribeDeliverablesChanged } from '../deli
 import { getDeliverable } from '../api/deliverables.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { copyToClipboard } from '../util/clipboard.js';
+import { getActiveCssZoom, getDomRectToLayoutScale, UI_SCALE_EVENT } from '../ui-scale.js';
 import { DeliverableItemGlyph } from './DeliverableInlineCapsules.js';
 
 export interface DeliverableServerInfo {
@@ -61,6 +62,7 @@ export interface DeliverablesBarProps {
 }
 
 const PREVIEW_CHIP_LIMIT = 4;
+const DELIVERABLES_PANEL_COMPACT_MAX_H_PX = 280;
 
 export function DeliverablesBar({
   expanded,
@@ -197,19 +199,27 @@ export function DeliverablesBar({
       // Skip in jsdom or hidden layouts where DOM geometry is zero.
       if (!containerRect || (containerRect.height === 0 && containerRect.bottom === 0)) {
         panel.style.removeProperty('--deliverables-panel-max-h');
+        panel.classList.remove('is-compact');
         return;
       }
+      const cssZoom = getActiveCssZoom(panel.ownerDocument);
+      const rectToLayout = getDomRectToLayoutScale(panel, container ? [container] : undefined);
+      const panelTopLayout = panelRect.top / rectToLayout;
+      const containerBottomLayout = containerRect.bottom / rectToLayout;
       const vv = typeof window !== 'undefined' ? window.visualViewport : null;
-      const vvBottom = vv
+      const vvBottomVisual = vv
         ? vv.offsetTop + vv.height
-        : (typeof window !== 'undefined' ? window.innerHeight : containerRect.bottom);
-      const availableBottom = Math.min(containerRect.bottom, vvBottom);
-      const rawAvailable = Math.floor(availableBottom - panelRect.top - 8);
-      if (rawAvailable <= 0) {
+        : (typeof window !== 'undefined' ? window.innerHeight : containerRect.bottom * (cssZoom / rectToLayout));
+      const vvBottomLayout = vvBottomVisual / cssZoom;
+      const availableBottomLayout = Math.min(containerBottomLayout, vvBottomLayout);
+      const rawAvailableLayout = Math.floor(availableBottomLayout - panelTopLayout - 8);
+      if (rawAvailableLayout <= 0) {
         panel.style.removeProperty('--deliverables-panel-max-h');
+        panel.classList.remove('is-compact');
         return;
       }
-      panel.style.setProperty('--deliverables-panel-max-h', `${rawAvailable}px`);
+      panel.style.setProperty('--deliverables-panel-max-h', `${rawAvailableLayout}px`);
+      panel.classList.toggle('is-compact', rawAvailableLayout <= DELIVERABLES_PANEL_COMPACT_MAX_H_PX);
     };
 
     updateMaxHeight();
@@ -219,15 +229,22 @@ export function DeliverablesBar({
       ro.observe(container);
     }
     const vv = typeof window !== 'undefined' ? window.visualViewport : null;
-    if (typeof window !== 'undefined') window.addEventListener('resize', updateMaxHeight);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', updateMaxHeight);
+      window.addEventListener(UI_SCALE_EVENT, updateMaxHeight);
+    }
     vv?.addEventListener('resize', updateMaxHeight);
     vv?.addEventListener('scroll', updateMaxHeight);
     return () => {
       ro?.disconnect();
-      if (typeof window !== 'undefined') window.removeEventListener('resize', updateMaxHeight);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', updateMaxHeight);
+        window.removeEventListener(UI_SCALE_EVENT, updateMaxHeight);
+      }
       vv?.removeEventListener('resize', updateMaxHeight);
       vv?.removeEventListener('scroll', updateMaxHeight);
       panel.style.removeProperty('--deliverables-panel-max-h');
+      panel.classList.remove('is-compact');
     };
   }, [expanded]);
 
@@ -729,74 +746,76 @@ export function DeliverablesBar({
             </button>
           </div>
 
-          <div class="deliverables-filters">
-            <input
-              type="search"
-              value={query}
-              onInput={(e) => onQueryChange((e.currentTarget as HTMLInputElement).value)}
-              placeholder={t('deliverables.searchPlaceholder')}
-              aria-label={t('deliverables.searchLabel')}
-            />
-            <select
-              value={category}
-              onInput={(e) => onCategoryChange((e.currentTarget as HTMLSelectElement).value as DeliverableFilterCategory)}
-              aria-label={t('deliverables.categoryLabel')}
-            >
-              {DELIVERABLE_FILTER_CATEGORY_LIST.map((cat) => (
-                <option key={cat} value={cat}>
-                  {t(`deliverables.cat_${cat}`)}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {error && (
-            <button type="button" class="deliverables-error" onClick={onDismissError}>
-              {t('deliverables.requestFailed')}
-            </button>
-          )}
-          {actionNotice && (
-            <button type="button" class="deliverables-notice" onClick={onDismissNotice}>
-              {actionNotice}
-            </button>
-          )}
-
-          {focusDeliverableId && !focusedInCurrentPage && (
-            <div class="deliverables-focused-section" data-testid="deliverables-focused-section">
-              <div class="deliverables-focused-head">
-                <span>{t('deliverables.focusCardTitle')}</span>
-                <button
-                  type="button"
-                  class="deliverable-action-btn"
-                  onClick={() => {
-                    setFocusedRecord(null);
-                    setFocusNotFound(false);
-                    onClearFocus?.();
-                  }}
-                >
-                  {t('deliverables.backToList')}
-                </button>
-              </div>
-              {focusLoading && (
-                <div class="deliverables-empty">{t('common.loading')}</div>
-              )}
-              {!focusLoading && focusNotFound && (
-                <div class="deliverables-empty">{t('deliverables.focusNotFound')}</div>
-              )}
-              {!focusLoading && focusedRecord && renderCard(focusedRecord, true)}
+          <div class="deliverables-scroll-body">
+            <div class="deliverables-filters">
+              <input
+                type="search"
+                value={query}
+                onInput={(e) => onQueryChange((e.currentTarget as HTMLInputElement).value)}
+                placeholder={t('deliverables.searchPlaceholder')}
+                aria-label={t('deliverables.searchLabel')}
+              />
+              <select
+                value={category}
+                onInput={(e) => onCategoryChange((e.currentTarget as HTMLSelectElement).value as DeliverableFilterCategory)}
+                aria-label={t('deliverables.categoryLabel')}
+              >
+                {DELIVERABLE_FILTER_CATEGORY_LIST.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {t(`deliverables.cat_${cat}`)}
+                  </option>
+                ))}
+              </select>
             </div>
-          )}
 
-          <div class="deliverables-list">
-            {loading && items.length === 0 ? (
-              <div class="deliverables-empty">{t('common.loading')}</div>
-            ) : items.length === 0 ? (
-              <div class="deliverables-empty">
-                {t(filtersActive ? 'deliverables.noMatches' : 'deliverables.empty')}
-              </div>
-            ) : (
-              items.map((rec) => renderCard(rec))
+            {error && (
+              <button type="button" class="deliverables-error" onClick={onDismissError}>
+                {t('deliverables.requestFailed')}
+              </button>
             )}
+            {actionNotice && (
+              <button type="button" class="deliverables-notice" onClick={onDismissNotice}>
+                {actionNotice}
+              </button>
+            )}
+
+            {focusDeliverableId && !focusedInCurrentPage && (
+              <div class="deliverables-focused-section" data-testid="deliverables-focused-section">
+                <div class="deliverables-focused-head">
+                  <span>{t('deliverables.focusCardTitle')}</span>
+                  <button
+                    type="button"
+                    class="deliverable-action-btn"
+                    onClick={() => {
+                      setFocusedRecord(null);
+                      setFocusNotFound(false);
+                      onClearFocus?.();
+                    }}
+                  >
+                    {t('deliverables.backToList')}
+                  </button>
+                </div>
+                {focusLoading && (
+                  <div class="deliverables-empty">{t('common.loading')}</div>
+                )}
+                {!focusLoading && focusNotFound && (
+                  <div class="deliverables-empty">{t('deliverables.focusNotFound')}</div>
+                )}
+                {!focusLoading && focusedRecord && renderCard(focusedRecord, true)}
+              </div>
+            )}
+
+            <div class="deliverables-list">
+              {loading && items.length === 0 ? (
+                <div class="deliverables-empty">{t('common.loading')}</div>
+              ) : items.length === 0 ? (
+                <div class="deliverables-empty">
+                  {t(filtersActive ? 'deliverables.noMatches' : 'deliverables.empty')}
+                </div>
+              ) : (
+                items.map((rec) => renderCard(rec))
+              )}
+            </div>
           </div>
 
           <div class="deliverables-pagination" data-testid="deliverables-pagination">

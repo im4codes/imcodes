@@ -523,19 +523,40 @@ describe('DeliverablesBar', () => {
       // min(560, 700) - 147 - 8 = 405
       expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('405px');
 
-      // Keyboard opens -> visualViewport shrinks to 360px -> clamps below 180px if needed so pagination never clips
+      // Keyboard opens -> visualViewport shrinks to 310px -> clamps tightly and enters compact mode
       mockVV.height = 310;
       for (const cb of vvListeners.get('resize') ?? []) cb(new Event('resize'));
       // min(560, 310) - 147 - 8 = 155
       expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('155px');
+      expect(panel.classList.contains('is-compact')).toBe(true);
 
-      // Closing clears the inline CSS variable and removes visualViewport listeners
+      // 125% UI zoom (Chromium-scaled visual DOMRects): convert visual px back to layout px (no double-scaling)
+      document.documentElement.style.setProperty('--imcodes-ui-zoom', '1.25');
+      mockVV.height = 700;
+      containerBottom = 700;
+      window.dispatchEvent(new Event('imcodes:uiScaleChanged'));
+      // (700 / 1.25) - (147 / 1.25) - 8 = 560 - 117.6 - 8 = 434.4 -> floor 434px
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('434px');
+      expect(panel.classList.contains('is-compact')).toBe(false);
+
+      // WebKit-style unzoomed DOMRects (offsetHeight matches rect.height while zoom === 1.25)
+      Object.defineProperty(panel, 'offsetHeight', { configurable: true, value: 400 });
+      mockVV.height = 310;
+      for (const cb of vvListeners.get('resize') ?? []) cb(new Event('resize'));
+      // min(700, 310 / 1.25=248) - 147 - 8 = 93px
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('93px');
+      expect(panel.classList.contains('is-compact')).toBe(true);
+      document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+
+      // Closing clears the inline CSS variable, compact flag, and removes visualViewport listeners
       view.rerender(h(DeliverablesBar, { ...props, expanded: false }));
       expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('');
+      expect(panel.classList.contains('is-compact')).toBe(false);
       expect(mockVV.removeEventListener).toHaveBeenCalled();
 
       view.unmount();
     } finally {
+      document.documentElement.style.removeProperty('--imcodes-ui-zoom');
       Element.prototype.getBoundingClientRect = origRect;
       if (origVV) Object.defineProperty(window, 'visualViewport', origVV);
       else delete (window as { visualViewport?: unknown }).visualViewport;

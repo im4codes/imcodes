@@ -4621,9 +4621,15 @@ describe('styles.css regression contracts', () => {
       '\\.deliverables-filters',
       '\\.deliverables-pagination',
     ]) {
-      const m = css.match(new RegExp(`${cls}\\s*\\{([^}]*)\\}`));
+      const m = css.match(new RegExp(`(?:^|\\n)${cls}\\s*\\{([^}]*)\\}`));
       expect(m, cls).not.toBeNull();
       expect(m![1], cls).toMatch(/flex-shrink\s*:\s*0/);
     }
+
+    // Compact mode (keyboard / short viewports) keeps single-row tabs & pagination and scrolls middle body
+    expect(css).toMatch(/\.deliverables-scroll-body\s*\{[^}]*flex:\s*1\s+1\s+auto;[^}]*min-height:\s*0;/);
+    expect(css).toMatch(/\.deliverables-panel\.is-compact\s+\.deliverables-scroll-body\s*\{[^}]*overflow-y:\s*auto;/);
+    expect(css).toMatch(/\.deliverables-panel\.is-compact\s+\.deliverables-tabs-row\s*\{[^}]*flex-wrap:\s*nowrap;/);
+    expect(css).toMatch(/\.deliverables-panel\.is-compact\s+\.deliverables-pagination\s*\{[^}]*flex-wrap:\s*nowrap;/);
   });
 });
