@@ -1,11 +1,11 @@
 /**
  * Async external webhook callback watcher & HTTP POST dispatcher for `imcodes send --callback`.
  *
- * Registration is 100% synchronous and non-blocking so `/send-callback` and `session.send`
- * acks never wait on turn completion or webhook HTTP delivery. Watchers observe the
- * session timeline, capture the final assistant reply (handling both immediate and queued
- * turns), POST `SendCallbackPayload` once, retry transient failures, and clean up timers
- * and listeners on settle or daemon teardown.
+ * Capacity is reserved synchronously before async dispatch (`reserveSendCallbackSlots`),
+ * watchers subscribe before each target dispatches (`reservation.prepare(...)`), and unused
+ * slots are released in `finally` if dispatch fails or skips a target. Webhook sends use
+ * `deliveryMode: 'queue'` so replies are attributed strictly to their own turn rather than
+ * merged into an unrelated active turn via `append`.
  */
 import {
   SEND_CALLBACK_ERRORS,
@@ -45,21 +45,82 @@ export interface RegisterSendCallbackInput {
   startTs?: number;
 }
 
-interface ActiveWatcher {
+export interface PrepareSendCallbackInput {
+  callback: SendCallbackConfig;
+  dispatchId: string;
+  messageId: string;
+  session: string;
+  label?: string;
+  startTs?: number;
+}
+
+export interface ActiveWatcher {
   cancel(): void;
 }
 
+export interface PreparedWatcher extends ActiveWatcher {
+  confirm(initialStatus: 'delivered' | 'queued'): void;
+}
+
+export interface SendCallbackReservation {
+  prepare(input: PrepareSendCallbackInput, deps?: SendCallbackDeps): PreparedWatcher;
+  release(): void;
+}
+
+interface ReservationState {
+  remaining: number;
+}
+
+const MAX_PREPARING_BUFFER = 512;
+
 const activeWatchers = new Set<ActiveWatcher>();
+const activeReservations = new Set<ReservationState>();
+
+function getReservedSlotCount(): number {
+  let total = 0;
+  for (const r of activeReservations) total += r.remaining;
+  return total;
+}
 
 export function getActiveSendCallbackWatcherCount(): number {
   return activeWatchers.size;
 }
 
 export function canRegisterSendCallbackWatchers(count: number): boolean {
-  return activeWatchers.size + Math.max(0, count) <= SEND_CALLBACK_LIMITS.MAX_ACTIVE_WATCHERS;
+  return activeWatchers.size + getReservedSlotCount() + Math.max(0, count) <= SEND_CALLBACK_LIMITS.MAX_ACTIVE_WATCHERS;
+}
+
+/**
+ * Atomically reserve `count` watcher slots before any `await` in dispatch.
+ * Returns `null` if capacity would be exceeded.
+ */
+export function reserveSendCallbackSlots(count: number): SendCallbackReservation | null {
+  const needed = Math.max(0, count);
+  if (!canRegisterSendCallbackWatchers(needed)) return null;
+  const state: ReservationState = { remaining: needed };
+  if (needed > 0) activeReservations.add(state);
+
+  return {
+    prepare(input: PrepareSendCallbackInput, deps: SendCallbackDeps = {}): PreparedWatcher {
+      if (state.remaining <= 0) {
+        throw new Error(SEND_CALLBACK_ERRORS.CAPACITY_EXCEEDED);
+      }
+      state.remaining -= 1;
+      if (state.remaining === 0) activeReservations.delete(state);
+      return createWatcher(input, 'preparing', deps);
+    },
+    release(): void {
+      state.remaining = 0;
+      activeReservations.delete(state);
+    },
+  };
 }
 
 export function clearSendCallbackWatchers(): void {
+  for (const r of Array.from(activeReservations)) {
+    r.remaining = 0;
+  }
+  activeReservations.clear();
   for (const watcher of Array.from(activeWatchers)) {
     watcher.cancel();
   }
@@ -77,6 +138,16 @@ function buildRequestHeaders(custom?: Record<string, string>): Record<string, st
   }
   out['Content-Type'] = 'application/json';
   out['User-Agent'] = SEND_CALLBACK_USER_AGENT;
+  return out;
+}
+
+function sanitizeCallbackError(errMsg: string, url: string): string {
+  let out = errMsg;
+  if (url && out.includes(url)) {
+    out = out.split(url).join('[redacted-url]');
+  }
+  // Strip any other embedded query string or URL credentials defensively.
+  out = out.replace(/https?:\/\/[^\s"'<>]+/gi, '[redacted-url]');
   return out;
 }
 
@@ -98,9 +169,8 @@ async function deliverCallbackPayload(
   const httpTimeoutMs = deps.httpTimeoutMs ?? SEND_CALLBACK_LIMITS.HTTP_TIMEOUT_MS;
   const body = JSON.stringify(payload);
   const headers = buildRequestHeaders(callback.headers);
-  // Never log header values (Authorization, X-Api-Key, etc.) — log key names only.
+  // Never log webhook URL (may contain credentials in path/query) or header values.
   const logMeta = {
-    url,
     dispatchId: payload.dispatchId,
     messageId: payload.messageId,
     session: payload.session,
@@ -133,7 +203,7 @@ async function deliverCallbackPayload(
       logger.warn({ ...logMeta, attempt: attempt + 1, httpStatus: res.status }, 'Send callback failed after retries (5xx)');
       return;
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const errMsg = sanitizeCallbackError(err instanceof Error ? err.message : String(err), url);
       if (attempt < retryDelays.length) {
         logger.warn({ ...logMeta, attempt: attempt + 1, err: errMsg }, 'Send callback transport error; retrying');
         await sleep(retryDelays[attempt]);
@@ -145,50 +215,45 @@ async function deliverCallbackPayload(
   }
 }
 
-/**
- * Synchronously register one non-blocking callback watcher for a dispatched send.
- * Returns a handle that cancels the timer and unsubscribes the timeline listener.
- */
-export function registerSendCallbackWatcher(
-  input: RegisterSendCallbackInput,
+type WatcherPhase = 'preparing' | 'waiting_queue' | 'active';
+
+function createWatcher(
+  input: PrepareSendCallbackInput,
+  initialPhase: WatcherPhase,
   deps: SendCallbackDeps = {},
-): ActiveWatcher {
+): PreparedWatcher {
   const url = input.callback.url;
   if (!url) throw new Error(SEND_CALLBACK_ERRORS.INVALID_URL);
   const timeline = deps.timeline ?? timelineEmitter;
   const nowFn = deps.now ?? Date.now;
   const timeoutSec = input.callback.timeoutSec ?? SEND_CALLBACK_LIMITS.DEFAULT_TIMEOUT_SEC;
 
-  let active = input.initialStatus === 'delivered';
+  let phase: WatcherPhase = initialPhase;
   let attemptStartTs = input.startTs ?? nowFn();
   let turnActivityObserved = false;
   let latestAssistantText = '';
   let terminalAssistantText = '';
   let providerErrorObserved = false;
+  let otherMessageOwnsTurn = false;
   let settled = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let unsub: () => void = () => {};
+  const bufferedEvents: TimelineEvent[] = [];
 
-  const watcher: ActiveWatcher = {
-    cancel() {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      timer = null;
-      unsub();
-      activeWatchers.delete(watcher);
-    },
-  };
-
-  const settle = (status: SendCallbackStatus, error?: string) => {
-    if (settled) return;
+  const cleanup = () => {
     settled = true;
     if (timer) clearTimeout(timer);
     timer = null;
     unsub();
+    bufferedEvents.length = 0;
     activeWatchers.delete(watcher);
+  };
 
+  const settle = (status: SendCallbackStatus, error?: string) => {
+    if (settled) return;
     const rawReply = terminalAssistantText.trim() || latestAssistantText.trim();
+    cleanup();
+
     const payload: SendCallbackPayload = {
       event: SEND_CALLBACK_EVENT,
       dispatchId: input.dispatchId,
@@ -204,23 +269,29 @@ export function registerSendCallbackWatcher(
     // Fire-and-forget; never throw unhandled rejection.
     void deliverCallbackPayload(url, input.callback, payload, deps).catch((err) => {
       logger.warn(
-        { dispatchId: input.dispatchId, messageId: input.messageId, session: input.session, err: err instanceof Error ? err.message : String(err) },
+        {
+          dispatchId: input.dispatchId,
+          messageId: input.messageId,
+          session: input.session,
+          err: sanitizeCallbackError(err instanceof Error ? err.message : String(err), url),
+        },
         'Unexpected send callback delivery error',
       );
     });
   };
 
-  const handler = (e: TimelineEvent) => {
+  const processEvent = (e: TimelineEvent) => {
     if (settled || e.sessionId !== input.session) return;
 
-    if (!active) {
+    if (phase === 'waiting_queue') {
       if (e.type === 'transport.queue.delivery' && e.payload.clientMessageId === input.messageId) {
-        active = true;
+        phase = 'active';
         attemptStartTs = typeof e.ts === 'number' ? e.ts : nowFn();
         turnActivityObserved = false;
         latestAssistantText = '';
         terminalAssistantText = '';
         providerErrorObserved = false;
+        otherMessageOwnsTurn = false;
         return;
       }
       if (e.type === 'transport.queue.failure' && e.payload.clientMessageId === input.messageId) {
@@ -248,6 +319,38 @@ export function registerSendCallbackWatcher(
     // Active turn tracking — ignore stale events before this turn began.
     if (typeof e.ts === 'number' && e.ts < attemptStartTs) return;
 
+    if (e.type === 'transport.queue.delivery' && typeof e.payload.clientMessageId === 'string') {
+      if (e.payload.clientMessageId === input.messageId) {
+        attemptStartTs = typeof e.ts === 'number' ? e.ts : nowFn();
+        turnActivityObserved = false;
+        latestAssistantText = '';
+        terminalAssistantText = '';
+        providerErrorObserved = false;
+        otherMessageOwnsTurn = false;
+        return;
+      }
+      // Another message took over the session: settle if our turn already emitted output,
+      // otherwise ignore the other turn's events to prevent cross-message bleed.
+      if (turnActivityObserved || latestAssistantText.trim().length > 0 || providerErrorObserved) {
+        settle(providerErrorObserved ? SEND_CALLBACK_STATUSES.ERROR : SEND_CALLBACK_STATUSES.COMPLETED);
+        return;
+      }
+      otherMessageOwnsTurn = true;
+      return;
+    }
+
+    if (e.type === 'session.state' && e.payload.state === 'stopped') {
+      settle(SEND_CALLBACK_STATUSES.ERROR, 'target session stopped before replying');
+      return;
+    }
+
+    if (otherMessageOwnsTurn) {
+      if (e.type === 'session.state' && e.payload.state === 'idle') {
+        otherMessageOwnsTurn = false;
+      }
+      return;
+    }
+
     if (e.type === 'session.state' && e.payload.state === 'running') {
       turnActivityObserved = true;
       return;
@@ -263,10 +366,6 @@ export function registerSendCallbackWatcher(
       if (typeof e.payload.providerErrorCode === 'string') providerErrorObserved = true;
       return;
     }
-    if (e.type === 'session.state' && e.payload.state === 'stopped') {
-      settle(SEND_CALLBACK_STATUSES.ERROR, 'target session stopped before replying');
-      return;
-    }
     if (
       e.type === 'session.state'
       && e.payload.state === 'idle'
@@ -276,6 +375,34 @@ export function registerSendCallbackWatcher(
     }
   };
 
+  const handler = (e: TimelineEvent) => {
+    if (settled || e.sessionId !== input.session) return;
+    if (phase === 'preparing') {
+      if (bufferedEvents.length < MAX_PREPARING_BUFFER) bufferedEvents.push(e);
+      return;
+    }
+    processEvent(e);
+  };
+
+  const watcher: PreparedWatcher = {
+    cancel() {
+      if (settled) return;
+      cleanup();
+    },
+    confirm(initialStatus: 'delivered' | 'queued') {
+      if (settled || phase !== 'preparing') return;
+      const buffered = bufferedEvents.splice(0, bufferedEvents.length);
+      const sawOwnDelivery = buffered.some(
+        (e) => e.type === 'transport.queue.delivery' && e.payload.clientMessageId === input.messageId,
+      );
+      phase = initialStatus === 'queued' || sawOwnDelivery ? 'waiting_queue' : 'active';
+      for (const e of buffered) {
+        if (settled) break;
+        processEvent(e);
+      }
+    },
+  };
+
   unsub = timeline.on(handler);
   timer = setTimeout(() => {
     settle(SEND_CALLBACK_STATUSES.TIMEOUT, 'timed out waiting for session reply');
@@ -283,4 +410,19 @@ export function registerSendCallbackWatcher(
   timer.unref?.();
   activeWatchers.add(watcher);
   return watcher;
+}
+
+/**
+ * Synchronously register one non-blocking callback watcher for an already-dispatched send.
+ * Returns a handle that cancels the timer and unsubscribes the timeline listener.
+ */
+export function registerSendCallbackWatcher(
+  input: RegisterSendCallbackInput,
+  deps: SendCallbackDeps = {},
+): ActiveWatcher {
+  return createWatcher(
+    input,
+    input.initialStatus === 'queued' ? 'waiting_queue' : 'active',
+    deps,
+  );
 }

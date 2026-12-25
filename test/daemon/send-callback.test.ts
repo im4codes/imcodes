@@ -40,6 +40,7 @@ const stopSessionNowMock = vi.hoisted(() => vi.fn(() => true));
 const getTransportRuntimeMock = vi.hoisted(() => vi.fn());
 const readSenderParticipantTurnMock = vi.hoisted(() => vi.fn(() => null as null | { actorUserId: string; authority: string | null; hasHumanParticipant?: boolean }));
 const loggerWarnMock = vi.hoisted(() => vi.fn());
+const loggerDebugMock = vi.hoisted(() => vi.fn());
 const timelineHandlers = vi.hoisted(() => new Set<(e: TimelineEvent) => void>());
 
 vi.mock('../../src/store/session-store.js', () => ({
@@ -76,7 +77,7 @@ vi.mock('../../src/daemon/sender-participant-turn.js', () => ({
   readSenderOwnerMachineAuthority: vi.fn(() => null),
 }));
 vi.mock('../../src/util/logger.js', () => ({
-  default: { debug: vi.fn(), warn: loggerWarnMock, info: vi.fn(), error: vi.fn() },
+  default: { debug: loggerDebugMock, warn: loggerWarnMock, info: vi.fn(), error: vi.fn() },
 }));
 
 import {
@@ -410,18 +411,19 @@ describe('daemon send-callback watcher', () => {
     expect(getActiveSendCallbackWatcherCount()).toBe(0);
   });
 
-  it('retries on 5xx and network errors, does NOT retry 4xx, and never logs header values', async () => {
+  it('retries on 5xx and network errors, does NOT retry 4xx, and never logs webhook URL or header values', async () => {
     const tl = makeTimeline();
     const secretVal = 'Bearer TOP-SECRET-TOKEN-XYZ';
+    const secretUrl = 'https://example.com/hook/URL-PATH-SECRET-111?token=QUERY-SECRET-222';
 
-    // 500 -> network error -> 200
+    // 500 -> network error (embedding URL) -> 200
     const retryFetch = vi.fn()
       .mockResolvedValueOnce({ ok: false, status: 503 })
-      .mockRejectedValueOnce(new Error('ECONNRESET'))
+      .mockRejectedValueOnce(new Error(`ECONNRESET ${secretUrl}`))
       .mockResolvedValueOnce({ ok: true, status: 200 });
 
     registerSendCallbackWatcher({
-      callback: { url: 'https://example.com/retry', headers: { Authorization: secretVal } },
+      callback: { url: secretUrl, headers: { Authorization: secretVal } },
       dispatchId: 'd-r', messageId: 'm-r', session: 'sr', initialStatus: 'delivered', startTs: 1,
     }, { timeline: tl, fetchImpl: retryFetch as unknown as typeof fetch, retryDelaysMs: [1, 1] });
     tl.emit({ sessionId: 'sr', type: 'assistant.text', ts: 2, payload: { text: 'ok' } });
@@ -432,7 +434,7 @@ describe('daemon send-callback watcher', () => {
     // 400 -> must NOT retry
     const noRetryFetch = vi.fn().mockResolvedValue({ ok: false, status: 400 });
     registerSendCallbackWatcher({
-      callback: { url: 'https://example.com/4xx', headers: { Authorization: secretVal } },
+      callback: { url: secretUrl, headers: { Authorization: secretVal } },
       dispatchId: 'd-4', messageId: 'm-4', session: 's4', initialStatus: 'delivered', startTs: 1,
     }, { timeline: tl, fetchImpl: noRetryFetch as unknown as typeof fetch, retryDelaysMs: [1, 1] });
     tl.emit({ sessionId: 's4', type: 'assistant.text', ts: 2, payload: { text: 'ok' } });
@@ -442,9 +444,12 @@ describe('daemon send-callback watcher', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(noRetryFetch).toHaveBeenCalledTimes(1);
 
-    // Ensure no log call leaked the secret token value
-    const allLogs = JSON.stringify(loggerWarnMock.mock.calls);
+    // Ensure neither debug (success) nor warn (retry/failure) leaked header or URL secrets
+    const allLogs = JSON.stringify([...loggerWarnMock.mock.calls, ...loggerDebugMock.mock.calls]);
     expect(allLogs).not.toContain('TOP-SECRET-TOKEN-XYZ');
+    expect(allLogs).not.toContain('URL-PATH-SECRET-111');
+    expect(allLogs).not.toContain('QUERY-SECRET-222');
+    expect(allLogs).not.toContain(secretUrl);
   });
 
   it('enforces MAX_ACTIVE_WATCHERS capacity guard and cleans up on clearSendCallbackWatchers', () => {
@@ -655,6 +660,166 @@ describe('hook-server /send-callback end-to-end', () => {
     });
     expect(res.status).toBe(429);
     expect(res.body.error).toBe(SEND_CALLBACK_ERRORS.CAPACITY_EXCEEDED);
+  });
+
+  it('captures broadcast target 1 completion even when it finishes before target 2 finishes dispatching', async () => {
+    let releaseTarget2!: () => void;
+    const target2Gate = new Promise<void>((resolve) => { releaseTarget2 = resolve; });
+    const sendMock = vi.fn(async (_msg: string, _msgId: string) => {
+      // On the 1st target (w1), emit its entire reply & idle BEFORE `send` even resolves
+      // (while target 1's watcher is still in `preparing` phase), and stall target 2.
+      if (sendMock.mock.calls.length === 1) {
+        const nowTs = Date.now() + 10;
+        for (const h of Array.from(timelineHandlers)) {
+          h({ seq: 1, ts: nowTs, source: 'daemon', confidence: 'high', sessionId: 'deck_sub_cbw1', type: 'assistant.text', payload: { text: 'W1 fast reply', streaming: false } });
+          h({ seq: 2, ts: nowTs + 1, source: 'daemon', confidence: 'high', sessionId: 'deck_sub_cbw1', type: 'session.state', payload: { state: 'idle' } });
+        }
+        return 'sent';
+      }
+      await target2Gate;
+      return 'sent';
+    });
+    const appendMock = vi.fn();
+    getTransportRuntimeMock.mockReturnValue({
+      providerSessionId: 'p1',
+      send: sendMock,
+      appendExternalMessageToActiveTurn: appendMock,
+      getStatus: vi.fn().mockReturnValue('idle'),
+    });
+
+    const reqPromise = postJson(port, SEND_CALLBACK_HOOK_PATH, {
+      from: 'deck_cb_brain',
+      to: '*',
+      message: 'fast broadcast',
+      callback: { url: receiver.url },
+    }, { [HOOK_SESSION_CREDENTIAL_HEADER]: 'cb-hook-cred' });
+
+    // Target 1 finishes BEFORE the HTTP /send-callback response even returns!
+    await vi.waitFor(() => expect(receiver.received).toHaveLength(1));
+    expect(receiver.received[0].body.session).toBe('deck_sub_cbw1');
+    expect(receiver.received[0].body.reply).toBe('W1 fast reply');
+    expect(appendMock).not.toHaveBeenCalled();
+
+    releaseTarget2();
+    const res = await reqPromise;
+    expect(res.status).toBe(200);
+    expect(res.body.callbackRegistered).toBe(true);
+  });
+
+  it('uses QUEUE delivery so two interleaved webhook messages on one target stay isolated', async () => {
+    const sentIds: string[] = [];
+    const appendMock = vi.fn();
+    const sendMock = vi.fn((_msg: string, msgId: string) => {
+      sentIds.push(msgId);
+      return sentIds.length === 1 ? 'sent' : 'queued';
+    });
+    getTransportRuntimeMock.mockReturnValue({
+      providerSessionId: 'p1',
+      send: sendMock,
+      appendExternalMessageToActiveTurn: appendMock,
+      getStatus: vi.fn().mockReturnValue('idle'),
+    });
+
+    const r1 = await postJson(port, SEND_CALLBACK_HOOK_PATH, {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_sub_cbw1',
+      message: 'first',
+      callback: { url: receiver.url, meta: { seq: 1 } },
+    });
+    const r2 = await postJson(port, SEND_CALLBACK_HOOK_PATH, {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_sub_cbw1',
+      message: 'second',
+      callback: { url: receiver.url, meta: { seq: 2 } },
+    });
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(appendMock).not.toHaveBeenCalled();
+
+    const base = Date.now() + 10;
+    for (const h of Array.from(timelineHandlers)) {
+      h({ seq: 1, ts: base, source: 'daemon', confidence: 'high', sessionId: 'deck_sub_cbw1', type: 'assistant.text', payload: { text: 'reply-1', streaming: false } });
+      // Transition directly into M2 delivery WITHOUT idle — M1 must still settle with reply-1 and NOT bleed reply-2!
+      h({ seq: 2, ts: base + 1, source: 'daemon', confidence: 'high', sessionId: 'deck_sub_cbw1', type: 'transport.queue.delivery', payload: { clientMessageId: r2.body.messageId } });
+      h({ seq: 3, ts: base + 2, source: 'daemon', confidence: 'high', sessionId: 'deck_sub_cbw1', type: 'assistant.text', payload: { text: 'reply-2', streaming: false } });
+      h({ seq: 4, ts: base + 3, source: 'daemon', confidence: 'high', sessionId: 'deck_sub_cbw1', type: 'session.state', payload: { state: 'idle' } });
+    }
+
+    await vi.waitFor(() => expect(receiver.received).toHaveLength(2));
+    const p1 = receiver.received.find((r) => r.body.messageId === r1.body.messageId);
+    const p2 = receiver.received.find((r) => r.body.messageId === r2.body.messageId);
+    expect(p1?.body.reply).toBe('reply-1');
+    expect(p1?.body.meta).toEqual({ seq: 1 });
+    expect(p2?.body.reply).toBe('reply-2');
+    expect(p2?.body.meta).toEqual({ seq: 2 });
+  });
+
+  it('atomically reserves watcher slots so concurrent requests with 1 slot left admit only one and release on failure', async () => {
+    const tl = makeTimeline();
+    for (let i = 0; i < SEND_CALLBACK_LIMITS.MAX_ACTIVE_WATCHERS - 1; i++) {
+      registerSendCallbackWatcher({
+        callback: { url: receiver.url }, dispatchId: `cap-${i}`, messageId: `mc-${i}`, session: `sc-${i}`, initialStatus: 'delivered',
+      }, { timeline: tl, fetchImpl: vi.fn() as unknown as typeof fetch });
+    }
+
+    let releaseDispatch!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseDispatch = resolve; });
+    const sendMock = vi.fn(async () => {
+      await gate;
+      return 'sent';
+    });
+    getTransportRuntimeMock.mockReturnValue({
+      providerSessionId: 'p1',
+      send: sendMock,
+      appendExternalMessageToActiveTurn: vi.fn(),
+      getStatus: vi.fn().mockReturnValue('idle'),
+    });
+
+    const pA = postJson(port, SEND_CALLBACK_HOOK_PATH, {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_sub_cbw1',
+      message: 'race-a',
+      callback: { url: receiver.url },
+    });
+    const pB = postJson(port, SEND_CALLBACK_HOOK_PATH, {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_sub_cbw2',
+      message: 'race-b',
+      callback: { url: receiver.url },
+    });
+
+    // Give both HTTP requests a moment to hit handleSend before releasing the barrier.
+    await new Promise((r) => setTimeout(r, 30));
+    releaseDispatch();
+
+    const [resA, resB] = await Promise.all([pA, pB]);
+    const statuses = [resA.status, resB.status].sort();
+    expect(statuses).toEqual([200, 429]);
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(getActiveSendCallbackWatcherCount()).toBe(SEND_CALLBACK_LIMITS.MAX_ACTIVE_WATCHERS);
+
+    // Also verify a failed dispatch releases its reserved slot back to capacity.
+    clearSendCallbackWatchers();
+    for (let i = 0; i < SEND_CALLBACK_LIMITS.MAX_ACTIVE_WATCHERS - 1; i++) {
+      registerSendCallbackWatcher({
+        callback: { url: receiver.url }, dispatchId: `rel-${i}`, messageId: `mr-${i}`, session: `sr-${i}`, initialStatus: 'delivered',
+      }, { timeline: tl, fetchImpl: vi.fn() as unknown as typeof fetch });
+    }
+    getTransportRuntimeMock.mockReturnValue({
+      providerSessionId: 'p1',
+      send: vi.fn(() => { throw new Error('boom'); }),
+      appendExternalMessageToActiveTurn: vi.fn(),
+      getStatus: vi.fn().mockReturnValue('idle'),
+    });
+    const failedRes = await postJson(port, SEND_CALLBACK_HOOK_PATH, {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_sub_cbw1',
+      message: 'fails',
+      callback: { url: receiver.url },
+    });
+    expect(failedRes.status).toBe(500);
+    expect(failedRes.body.callbackRegistered).toBeUndefined();
+    expect(getActiveSendCallbackWatcherCount()).toBe(SEND_CALLBACK_LIMITS.MAX_ACTIVE_WATCHERS - 1);
   });
 });
 

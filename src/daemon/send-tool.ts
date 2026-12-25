@@ -558,6 +558,20 @@ export interface HookSendDispatchInput {
   callbackMeta?: Record<string, unknown>;
   /** True when a deterministic webhook POST is also configured. */
   hasCallbackWebhook?: boolean;
+  /** Synchronous pre-dispatch hook so webhook watchers subscribe before target dispatch begins. */
+  onBeforeTargetDispatch?: (info: {
+    target: SessionRecord;
+    dispatchId: SendDispatchId;
+    messageId: SendMessageId;
+    now: number;
+  }) => void;
+  /** Synchronous post-dispatch admission outcome hook for each target. */
+  onTargetDispatchResult?: (info: {
+    target: SessionRecord;
+    dispatchId: SendDispatchId;
+    messageId: SendMessageId;
+    status: 'delivered' | 'queued' | 'failed';
+  }) => void;
   /** Internal MCP path only: prefer native append, retain FIFO fallback. */
   deliveryMode?: MemoryMcpSendDeliveryMode;
   /** Emergency steering: auto-stop busy targets that cannot append. */
@@ -6182,6 +6196,7 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
             now,
           )
         : buildExternalCliSharedActorOption(input.from, target, messageId, now);
+      input.onBeforeTargetDispatch?.({ target, dispatchId, messageId, now });
       const result = await d.dispatchMessage(target, message, {
         dispatchId,
         messageId,
@@ -6193,15 +6208,19 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
         ...(deps?.cancelSession ? { cancelSession: deps.cancelSession } : {}),
         ...actorOption,
       });
-      if (result === 'queued') queued.push(target.name);
+      const finalStatus = result === 'queued' ? 'queued' : 'delivered';
+      const callbackStatus = result === 'aborted' || result === 'capacity_exhausted' ? 'failed' : finalStatus;
+      input.onTargetDispatchResult?.({ target, dispatchId, messageId, status: callbackStatus });
+      if (finalStatus === 'queued') queued.push(target.name);
       else delivered.push(target.name);
       messages.push({
         target: target.name,
         messageId,
         ...(replyAuthority ? { delegationId: replyAuthority.record.delegationId } : {}),
-        status: result === 'queued' ? 'queued' : 'delivered',
+        status: finalStatus,
       });
     } catch (err) {
+      input.onTargetDispatchResult?.({ target, dispatchId, messageId, status: 'failed' });
       if (replyAuthority) expireDelegationReplyAuthority(replyAuthority.record.delegationId);
       errors.push(`${target.name}: ${(err as Error).message}`);
     }

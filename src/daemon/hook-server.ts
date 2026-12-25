@@ -143,9 +143,9 @@ import {
   type SendCallbackConfig,
 } from '../../shared/send-callback.js';
 import {
-  canRegisterSendCallbackWatchers,
   clearSendCallbackWatchers,
-  registerSendCallbackWatcher,
+  reserveSendCallbackSlots,
+  type PreparedWatcher,
 } from './send-callback.js';
 import {
   SESSION_IDENTITY_HOOK_TOKEN_HEADER,
@@ -1022,15 +1022,17 @@ async function handleSend(
     };
   }
 
-  // Enforce callback watcher capacity BEFORE dispatch so callers get a clean 429
-  // without sending an untracked message. Doc-only sends consume zero watcher slots.
-  if (hasCallbackWebhook && !canRegisterSendCallbackWatchers(result.targets.length)) {
+  // Atomically reserve watcher slots BEFORE rate-limit/dispatch awaits so concurrent
+  // webhook requests cannot race past MAX_ACTIVE_WATCHERS. Doc-only sends consume zero slots.
+  const callbackReservation = hasCallbackWebhook ? reserveSendCallbackSlots(result.targets.length) : null;
+  if (hasCallbackWebhook && !callbackReservation) {
     return { status: 429, body: { ok: false, error: SEND_CALLBACK_ERRORS.CAPACITY_EXCEEDED } };
   }
 
   // Ordinary messages retain abuse protection. Urgent /stop was handled above
   // on the priority path and must never consume or wait on this bucket.
   if (!checkRateLimit(canonicalFrom)) {
+    callbackReservation?.release();
     return { status: 429, body: { ok: false, error: 'rate limit exceeded', retryAfterMs: ordinaryRateLimitRetryAfterMs(canonicalFrom) } };
   }
   // Record only after exact target validation; failed requests do not pollute
@@ -1038,7 +1040,8 @@ async function handleSend(
   recordSend(canonicalFrom);
 
   const projectRoot = senderRecord ? senderRecord.projectDir : null;
-  const callbackStartTs = hasCallbackWebhook ? Date.now() : 0;
+  const preparedWatchers = new Map<string, PreparedWatcher>();
+  const confirmedTargets = new Set<string>();
   let dispatch;
   try {
     dispatch = await dispatchHookSend({
@@ -1054,32 +1057,53 @@ async function handleSend(
       ...(hasCallbackDoc && body.callback?.doc ? { callbackDoc: body.callback.doc } : {}),
       ...(hasCallbackDoc && body.callback?.meta !== undefined ? { callbackMeta: body.callback.meta } : {}),
       ...(hasCallbackDoc && hasCallbackWebhook ? { hasCallbackWebhook: true } : {}),
-      ...(body.deliveryMode ? { deliveryMode: body.deliveryMode } : {}),
+      // Force deterministic serial queue delivery for webhook callbacks so turns are never
+      // merged via APPEND into an unrelated active turn.
+      ...(hasCallbackWebhook
+        ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE }
+        : body.deliveryMode
+          ? { deliveryMode: body.deliveryMode }
+          : {}),
       ...(body.supervision ? { supervision: body.supervision } : {}),
       ...(body.messageId ? { messageId: body.messageId } : {}),
+      ...(callbackReservation && body.callback
+        ? {
+            onBeforeTargetDispatch: ({ target, dispatchId, messageId, now }) => {
+              const handle = callbackReservation.prepare({
+                callback: body.callback!,
+                dispatchId,
+                messageId,
+                session: target.name,
+                ...(target.label ? { label: target.label } : {}),
+                startTs: now,
+              });
+              preparedWatchers.set(messageId, handle);
+            },
+            onTargetDispatchResult: ({ messageId, status }) => {
+              const handle = preparedWatchers.get(messageId);
+              if (!handle) return;
+              preparedWatchers.delete(messageId);
+              if (status === 'failed') {
+                handle.cancel();
+                return;
+              }
+              handle.confirm(status);
+              confirmedTargets.add(messageId);
+            },
+          }
+        : {}),
     });
   } catch (err) {
     return { status: 400, body: { ok: false, error: (err as Error).message } };
+  } finally {
+    for (const handle of preparedWatchers.values()) {
+      handle.cancel();
+    }
+    preparedWatchers.clear();
+    callbackReservation?.release();
   }
 
-  // Synchronously register one non-blocking callback watcher per accepted target (webhook mode only).
-  let callbackRegistered = false;
-  if (hasCallbackWebhook && body.callback && dispatch.messages.length > 0) {
-    const labelByTarget = new Map(result.targets.map((t) => [t.name, t.label]));
-    for (const item of dispatch.messages) {
-      if (!item.messageId) continue;
-      registerSendCallbackWatcher({
-        callback: body.callback,
-        dispatchId: dispatch.dispatchId,
-        messageId: item.messageId,
-        session: item.target,
-        ...(labelByTarget.get(item.target) ? { label: labelByTarget.get(item.target) } : {}),
-        initialStatus: item.status === 'queued' ? 'queued' : 'delivered',
-        startTs: callbackStartTs,
-      });
-      callbackRegistered = true;
-    }
-  }
+  const callbackRegistered = confirmedTargets.size > 0;
   const callbackFlags = {
     ...(callbackRegistered ? { callbackRegistered: true } : {}),
     ...(hasCallbackDoc ? { callbackDocAttached: true } : {}),
