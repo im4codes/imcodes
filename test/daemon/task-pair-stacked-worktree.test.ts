@@ -930,7 +930,7 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
     expect(mid.workspace?.pendingDispatchReverify).toBe(true);
     expect(mid.workspace?.base).toBe(headA);
 
-    // Finish C, then reconcileSuspensions -> unlocks B with C and replaces the clean pending A worktree with C!
+    // Finish C, then interrupt the A -> C replacement with a SECOND manual pause!
     const upCStored = store.getPair(TEST_PROJECT, 'tsk_intr_c')!;
     const upC = upCStored.state;
     store.savePair(TEST_PROJECT, {
@@ -939,6 +939,30 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
       material: { head: headC, base: headA, at: 4 },
       workspace: { ...upC.workspace!, status: 'ended', lastHead: headC },
     }, { expectedRevision: upCStored.revision });
+
+    let secondPaused = false;
+    setTaskPairWorkspaceDepsForTests({
+      env,
+      projectRootOf: () => repo,
+      probeGitWorkTree: async () => {
+        if (!secondPaused) {
+          secondPaused = true;
+          pausePair(TEST_PROJECT, 'tsk_intr_dep', TEST_BRAIN, 'manual', undefined, 'second hold');
+        }
+        return 'git';
+      },
+    });
+    await automation.reconcileSuspensions();
+
+    const afterSecondPause = store.getPair(TEST_PROJECT, 'tsk_intr_dep')!.state;
+    expect(afterSecondPause.status).toBe('queued');
+    expect(afterSecondPause.scheduling?.manual).toBe(true);
+    expect(afterSecondPause.workspace?.pendingDispatchReverify).toBe(true);
+    expect(afterSecondPause.workspace?.base).toBe(headC);
+    expect(git(afterSecondPause.workspace!.path, 'rev-parse', 'HEAD')).toBe(headC);
+    expect(sent.filter((m) => m.target === TEST_EXEC && m.messageId.includes(':dispatch:'))).toHaveLength(0);
+
+    resumePair(TEST_PROJECT, 'tsk_intr_dep', TEST_BRAIN);
     await automation.reconcileSuspensions();
 
     const after = store.getPair(TEST_PROJECT, 'tsk_intr_dep')!.state;
@@ -953,8 +977,56 @@ describe('task-pairs stacked worktree dependency base resolution', () => {
     expect(after.scheduling?.resolvedDependencySources).toEqual([
       expect.objectContaining({ taskId: 'tsk_intr_c', head: headC, integrated: false }),
     ]);
-    const execMsg = sent.find((m) => m.target === TEST_EXEC && m.messageId.includes(':dispatch:'));
-    expect(execMsg?.text).toContain(`Workspace stacked on upstream tsk_intr_c (${headC.slice(0, 12)}); base=${headC}.`);
+    const dispatchMsgs = sent.filter((m) => m.target === TEST_EXEC && m.messageId.includes(':dispatch:'));
+    expect(dispatchMsgs).toHaveLength(1);
+    expect(dispatchMsgs[0]?.text).toContain(`Workspace stacked on upstream tsk_intr_c (${headC.slice(0, 12)}); base=${headC}.`);
+
+    // Restart/SQLite-lag safety: disk HEAD & ownership-matched metadata.baseRevision are C while SQLite still says A -> reuses C cleanly.
+    const lagProv = await provisionTaskPairWorkspace(TEST_PROJECT, {
+      ...after,
+      status: 'queued',
+      workspace: { ...after.workspace!, base: headA, pendingDispatchReverify: true },
+    }, { env, projectRootOf: () => repo });
+    expect(lagProv.ok).toBe(true);
+    if (lagProv.ok) {
+      expect(lagProv.base).toBe(headC);
+      expect(git(lagProv.path, 'rev-parse', 'HEAD')).toBe(headC);
+    }
+
+    // Extra local commit safety: pending worktree with a real local commit beyond both workspace.base and metadata.baseRevision fails closed!
+    const extraPair = makePair({
+      taskId: 'tsk_extra_commit',
+      status: 'queued',
+      executor: 'deck_e2e_stack_w9',
+      auditor: 'deck_e2e_stack_w10',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: [],
+        since: 6,
+        writer: 'daemon',
+        resolvedDependencyBase: headA,
+        resolvedDependencySources: [{ taskId: 'tsk_intr_a', head: headA, integrated: false }],
+      },
+    });
+    const extraProv = await provisionTaskPairWorkspace(TEST_PROJECT, extraPair, { env, projectRootOf: () => repo });
+    expect(extraProv.ok).toBe(true);
+    if (!extraProv.ok) return;
+    writeFileSync(join(extraProv.path, 'local-commit.txt'), 'keep commit\n');
+    git(extraProv.path, 'add', 'local-commit.txt');
+    git(extraProv.path, 'commit', '-m', 'local work');
+    const extraHead = git(extraProv.path, 'rev-parse', 'HEAD');
+    const extraBlocked = await provisionTaskPairWorkspace(TEST_PROJECT, {
+      ...extraPair,
+      workspace: { kind: 'worktree', path: extraProv.path, base: headA, createdAt: 6, status: 'active', pendingDispatchReverify: true },
+      scheduling: {
+        ...extraPair.scheduling!,
+        resolvedDependencyBase: headC,
+        resolvedDependencySources: [{ taskId: 'tsk_intr_c', head: headC, integrated: false }],
+      },
+    }, { env, projectRootOf: () => repo });
+    expect(extraBlocked).toMatchObject({ ok: false, dependencyBlocked: true });
+    expect(git(extraProv.path, 'rev-parse', 'HEAD')).toBe(extraHead);
 
     // Safety check: dirty pending worktree MUST NOT be replaced or wiped.
     const dirtyPair = makePair({

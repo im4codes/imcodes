@@ -565,7 +565,33 @@ export async function provisionTaskPairWorkspace(
       }
       const existingHead = await resolveCommit(existingWt, 'HEAD');
       const existingBase = pair.workspace.base ? await resolveCommit(projectRoot, pair.workspace.base) : undefined;
-      if (existingWt === repoPath && existingHead === resolved.revision && existingBase === resolved.revision) {
+      // If the daemon crashed or SQLite lagged behind a completed replacement on
+      // disk, trust an ownership-matched metadata.baseRevision written by the
+      // daemon itself without weakening protection against real local commits.
+      let metadataBase: string | undefined;
+      if (existingHead && (!existingBase || existingHead !== existingBase)) {
+        const rawMeta = await readFile(join(dirname(existingWt), 'metadata.json'), 'utf8').catch(() => undefined);
+        if (rawMeta) {
+          try {
+            const parsed = JSON.parse(rawMeta) as Partial<SupervisionWorktreeMetadata>;
+            if (
+              parsed.taskId === pair.taskId
+              && parsed.assignmentId === assignmentId
+              && parsed.repoPath === existingWt
+              && typeof parsed.baseRevision === 'string'
+              && parsed.baseRevision.trim()
+            ) {
+              metadataBase = await resolveCommit(projectRoot, parsed.baseRevision);
+            }
+          } catch {
+            metadataBase = undefined;
+          }
+        }
+      }
+      const matchesRecordedBase = Boolean(
+        existingHead && ((existingBase && existingHead === existingBase) || (metadataBase && existingHead === metadataBase)),
+      );
+      if (existingWt === repoPath && existingHead === resolved.revision && matchesRecordedBase) {
         const branch = await gitBranch(existingWt);
         return {
           ok: true,
@@ -579,7 +605,7 @@ export async function provisionTaskPairWorkspace(
           ...(resolved.dependencyUpdate ? { dependencyUpdate: resolved.dependencyUpdate } : {}),
         };
       }
-      if (!existingHead || !existingBase || existingHead !== existingBase) {
+      if (!matchesRecordedBase) {
         return {
           ok: false,
           detail: `pending worktree ${existingWt} has commits beyond its original base; refusing to replace it for updated base ${resolved.revision}`,

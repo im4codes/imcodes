@@ -2591,19 +2591,14 @@ export class TaskPairService {
           );
           return;
         }
-        if (existing.pendingDispatchReverify && isTerminalTaskPairStatus(fresh.state.status)) {
-          try {
-            store.savePair(
-              project,
-              { ...fresh.state, workspace: { ...existing, status: 'ended', endedAt: now, pendingDispatchReverify: undefined } },
-              { expectedRevision: fresh.revision },
-            );
-            return;
-          } catch {
-            continue;
-          }
+        // Only update a same-path record when it is still an uncommitted /
+        // pending-reverify workspace for this pair so an interrupted replacement
+        // (e.g. A -> C followed by a second pause/cancel) persists the actual
+        // prepared base instead of leaving stale A in SQLite. Never overwrite an
+        // already-dispatched working workspace.
+        if (!existing.pendingDispatchReverify && !queuedWorktreeNeedsBaseReverify(fresh.state)) {
+          return;
         }
-        return;
       }
       const needsReverify = prepared.workspace.kind === 'worktree' && Boolean(
         prepared.dependencyUpdate
