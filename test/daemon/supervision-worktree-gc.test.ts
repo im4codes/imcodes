@@ -10,6 +10,7 @@ import {
   SUPERVISION_WORKTREE_GC_REASONS,
   countTaskPairCommitsNotInAnyBranch,
   createTaskPairBranchPatchCache,
+  getTier3RawCacheStatsForTests,
   inspectSupervisionGitWorktree,
   listTaskPairCommitsNotInAnyBranch,
   resetTaskPairCommitCacheForTests,
@@ -2366,6 +2367,118 @@ describe('bounded supervision worktree GC', () => {
     expect(bgit(['cherry', 'dev', cRaw])).toMatch(/^\+\s+/u);
     resetTaskPairCommitCacheForTests();
     expect(await listTaskPairCommitsNotInAnyBranch(wtRaw, byteBase)).toEqual([cRaw]);
+  });
+
+  it('bounds Tier-3 raw patch cache bytes with LRU eviction, reuses hits, and fails safe when budget is exceeded', async () => {
+    const root = await makeRoot('supervision-tier3-budget-');
+    const repo = join(root, 'repo');
+    await mkdir(repo, { recursive: true });
+    const git = (args: string[], cwd = repo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+
+    const makePayload = (tag: string, targetLine = 'target = base') => {
+      const lines = Array.from({ length: 600 }, (_, i) => {
+        if (i === 300) return targetLine;
+        return `${tag}_row_${String(i).padStart(4, '0')}_${'x'.repeat(56)}`;
+      });
+      return lines.join('\n') + '\n';
+    };
+
+    await writeFile(join(repo, 'big.txt'), makePayload('seed'));
+    git(['add', 'big.txt']);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    // Build 8 same-subject candidates on dev (~40 KiB diff each -> >320 KiB total if unbounded).
+    for (let i = 0; i < 8; i += 1) {
+      await writeFile(join(repo, 'big.txt'), makePayload(`dev_${i}`, `target = dev_${i}`));
+      git(['add', 'big.txt']);
+      git(['commit', '-q', '-m', 'Update big file']);
+    }
+
+    // Unmerged pair commit with same subject/file but distinct content.
+    const wtMiss = join(root, 'wtMiss');
+    git(['worktree', 'add', '--detach', '-q', wtMiss, base]);
+    await writeFile(join(wtMiss, 'big.txt'), makePayload('pair_only', 'target = pair_only'));
+    git(['add', 'big.txt'], wtMiss);
+    git(['commit', '-q', '-m', 'Update big file'], wtMiss);
+    const cMiss = git(['rev-parse', 'HEAD'], wtMiss);
+    expect(git(['cherry', 'dev', cMiss])).toMatch(/^\+\s+/u);
+
+    // 1. Small byte budget caps peak & retained bytes and evicts old candidates while preserving retention.
+    const budgetBytes = 200 * 1024;
+    setTier3BranchScanLimitsForTests({ maxRawCacheBytes: budgetBytes });
+    const cache = createTaskPairBranchPatchCache();
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtMiss, base, { cache })).toEqual([cMiss]);
+    const stats1 = getTier3RawCacheStatsForTests(cache);
+    expect(stats1.maxBytes).toBe(budgetBytes);
+    expect(stats1.peakBytes).toBeLessThanOrEqual(budgetBytes);
+    expect(stats1.cachedBytes).toBeLessThanOrEqual(budgetBytes);
+    expect(stats1.inFlightBytes).toBe(0);
+    expect(stats1.evictions).toBeGreaterThan(0);
+
+    // 2. Repeated scan of the same pair commit with a larger budget reuses cached entries (`hits > 0`).
+    setTier3BranchScanLimitsForTests({ maxRawCacheBytes: 4 * 1024 * 1024 });
+    const hitCache = createTaskPairBranchPatchCache();
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtMiss, base, { cache: hitCache })).toEqual([cMiss]);
+    const wtMiss2 = join(root, 'wtMiss2');
+    git(['worktree', 'add', '--detach', '-q', wtMiss2, base]);
+    await writeFile(join(wtMiss2, 'big.txt'), makePayload('pair_only', 'target = pair_only'));
+    git(['add', 'big.txt'], wtMiss2);
+    git(['commit', '-q', '-m', 'Update big file'], wtMiss2);
+    const cMiss2 = git(['rev-parse', 'HEAD'], wtMiss2);
+    expect(await listTaskPairCommitsNotInAnyBranch(wtMiss2, base, { cache: hitCache })).toEqual([cMiss2]);
+    const hitStats = getTier3RawCacheStatsForTests(hitCache);
+    expect(hitStats.hits).toBeGreaterThan(0);
+    expect(hitStats.peakBytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+    expect(hitStats.inFlightBytes).toBe(0);
+
+    // 3. Budget too small for pair + candidate fails safe and retains even a REAL shifted-context cherry-pick.
+    const smallFile = 'shifted.txt';
+    await writeFile(join(repo, smallFile), Array.from({ length: 400 }, (_, i) => `s_${String(i).padStart(3, '0')}_${'y'.repeat(40)}`).join('\n') + '\n');
+    git(['add', smallFile]);
+    git(['commit', '-q', '-m', 'small seed']);
+    const sBase = git(['rev-parse', 'HEAD']);
+    const wtMatch = join(root, 'wtMatch');
+    git(['worktree', 'add', '--detach', '-q', wtMatch, sBase]);
+    const sPairLines = Array.from({ length: 400 }, (_, i) => (i === 200 ? 'line 200 updated' : `s_${String(i).padStart(3, '0')}_${'y'.repeat(40)}`));
+    await writeFile(join(wtMatch, smallFile), sPairLines.join('\n') + '\n');
+    git(['add', smallFile], wtMatch);
+    git(['commit', '-q', '-m', 'Update shifted line'], wtMatch);
+    const cMatch = git(['rev-parse', 'HEAD'], wtMatch);
+
+    const sDevShift = Array.from({ length: 400 }, (_, i) => (i === 198 || i === 199 ? `ctx_shifted_${i}` : `s_${String(i).padStart(3, '0')}_${'y'.repeat(40)}`));
+    await writeFile(join(repo, smallFile), sDevShift.join('\n') + '\n');
+    git(['add', smallFile]);
+    git(['commit', '-q', '-m', 'Shift context']);
+    const sDevMatch = [...sDevShift];
+    sDevMatch[200] = 'line 200 updated';
+    await writeFile(join(repo, smallFile), sDevMatch.join('\n') + '\n');
+    git(['add', smallFile]);
+    git(['commit', '-q', '-m', 'Update shifted line']);
+    expect(git(['cherry', 'dev', cMatch])).toMatch(/^\+\s+/u);
+
+    // Fits normally -> [].
+    setTier3BranchScanLimitsForTests({ maxRawCacheBytes: 256 * 1024 });
+    const okCache = createTaskPairBranchPatchCache();
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtMatch, sBase, { cache: okCache })).toEqual([]);
+    expect(getTier3RawCacheStatsForTests(okCache).inFlightBytes).toBe(0);
+
+    // Tiny budget (200 bytes) rejects raw patch buffering -> safely retains [cMatch] without exceeding budget.
+    setTier3BranchScanLimitsForTests({ maxRawCacheBytes: 200 });
+    const tinyCache = createTaskPairBranchPatchCache();
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtMatch, sBase, { cache: tinyCache })).toEqual([cMatch]);
+    const tinyStats = getTier3RawCacheStatsForTests(tinyCache);
+    expect(tinyStats.peakBytes).toBeLessThanOrEqual(200);
+    expect(tinyStats.inFlightBytes).toBe(0);
+    expect(tinyStats.budgetRejections).toBeGreaterThan(0);
+    setTier3BranchScanLimitsForTests(undefined);
   });
 
   it('uses 0ms retention for cancelled task pairs in resolveTaskPairWorktree', async () => {

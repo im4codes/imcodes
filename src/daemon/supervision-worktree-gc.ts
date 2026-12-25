@@ -874,21 +874,216 @@ interface CommonDirTier3Index {
 
 const TIER3_MAX_RANGE_COMMITS = 3_000;
 const TIER3_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+const TIER3_MAX_RAW_CACHE_BYTES = 8 * 1024 * 1024;
+const TIER3_MAX_RAW_CACHE_ENTRIES = 1_024;
 const TIER3_TIMEOUT_MS = 10_000;
 
 let tier3MaxCommitsForTests: number | undefined;
 let tier3MaxBufferBytesForTests: number | undefined;
+let tier3MaxRawCacheBytesForTests: number | undefined;
+let tier3MaxRawCacheEntriesForTests: number | undefined;
 let tier3TimeoutMsForTests: number | undefined;
 
 /** Override Tier-3 cherry-pick scan bounds in unit tests; pass undefined to restore defaults. */
 export function setTier3BranchScanLimitsForTests(limits?: {
   maxCommits?: number;
   maxBufferBytes?: number;
+  maxRawCacheBytes?: number;
+  maxRawCacheEntries?: number;
   timeoutMs?: number;
 }): void {
   tier3MaxCommitsForTests = limits?.maxCommits;
   tier3MaxBufferBytesForTests = limits?.maxBufferBytes;
+  tier3MaxRawCacheBytesForTests = limits?.maxRawCacheBytes;
+  tier3MaxRawCacheEntriesForTests = limits?.maxRawCacheEntries;
   tier3TimeoutMsForTests = limits?.timeoutMs;
+}
+
+export interface Tier3RawCacheStats {
+  cachedBytes: number;
+  inFlightBytes: number;
+  peakBytes: number;
+  maxBytes: number;
+  entries: number;
+  evictions: number;
+  budgetRejections: number;
+  hits: number;
+}
+
+/** Read Tier-3 raw-evidence cache accounting stats in unit tests. */
+export function getTier3RawCacheStatsForTests(cache: TaskPairBranchPatchCache): Tier3RawCacheStats {
+  const impl = cache as TaskPairBranchPatchCacheImpl;
+  return impl.tier3RawCache.stats();
+}
+
+interface Tier3RawLease<T> {
+  value: T;
+  release(): void;
+}
+
+interface Tier3RawCacheEntry {
+  value: unknown;
+  bytes: number;
+  refs: number;
+}
+
+interface Tier3RawInFlight {
+  promise: Promise<Tier3RawCacheEntry | undefined>;
+  waiters: number;
+}
+
+class Tier3RawByteCache {
+  private readonly maxBytes: number;
+  private readonly maxEntries: number;
+  private readonly lru = new Map<string, Tier3RawCacheEntry>();
+  private readonly inFlight = new Map<string, Tier3RawInFlight>();
+  private cachedBytes = 0;
+  private inFlightBytes = 0;
+  private peakBytes = 0;
+  private evictions = 0;
+  private budgetRejections = 0;
+  private hits = 0;
+
+  constructor(
+    maxBytes = tier3MaxRawCacheBytesForTests ?? TIER3_MAX_RAW_CACHE_BYTES,
+    maxEntries = tier3MaxRawCacheEntriesForTests ?? TIER3_MAX_RAW_CACHE_ENTRIES,
+  ) {
+    this.maxBytes = Math.max(0, maxBytes);
+    this.maxEntries = Math.max(1, maxEntries);
+  }
+
+  get limitBytes(): number {
+    return this.maxBytes;
+  }
+
+  stats(): Tier3RawCacheStats {
+    return {
+      cachedBytes: this.cachedBytes,
+      inFlightBytes: this.inFlightBytes,
+      peakBytes: this.peakBytes,
+      maxBytes: this.maxBytes,
+      entries: this.lru.size,
+      evictions: this.evictions,
+      budgetRejections: this.budgetRejections,
+      hits: this.hits,
+    };
+  }
+
+  private recordPeak(): void {
+    const total = this.cachedBytes + this.inFlightBytes;
+    if (total > this.peakBytes) this.peakBytes = total;
+  }
+
+  private evictForBytes(needed: number): boolean {
+    if (needed < 0) return false;
+    if (this.cachedBytes + this.inFlightBytes + needed <= this.maxBytes) return true;
+    for (const [key, entry] of this.lru) {
+      if (entry.refs > 0) continue;
+      this.lru.delete(key);
+      this.cachedBytes -= entry.bytes;
+      this.evictions += 1;
+      if (this.cachedBytes + this.inFlightBytes + needed <= this.maxBytes) return true;
+    }
+    return false;
+  }
+
+  private evictForNewSlot(): boolean {
+    if (this.lru.size + this.inFlight.size < this.maxEntries) return true;
+    for (const [key, entry] of this.lru) {
+      if (entry.refs > 0) continue;
+      this.lru.delete(key);
+      this.cachedBytes -= entry.bytes;
+      this.evictions += 1;
+      if (this.lru.size + this.inFlight.size < this.maxEntries) return true;
+    }
+    return false;
+  }
+
+  reserveInFlight(bytes: number): boolean {
+    if (bytes <= 0) return true;
+    if (!this.evictForBytes(bytes)) {
+      this.budgetRejections += 1;
+      return false;
+    }
+    this.inFlightBytes += bytes;
+    this.recordPeak();
+    return true;
+  }
+
+  releaseInFlight(bytes: number): void {
+    if (bytes <= 0) return;
+    this.inFlightBytes = Math.max(0, this.inFlightBytes - bytes);
+  }
+
+  recordBudgetRejection(): void {
+    this.budgetRejections += 1;
+  }
+
+  private makeLease<T>(entry: Tier3RawCacheEntry): Tier3RawLease<T> {
+    let released = false;
+    return {
+      value: entry.value as T,
+      release: () => {
+        if (released) return;
+        released = true;
+        entry.refs = Math.max(0, entry.refs - 1);
+      },
+    };
+  }
+
+  async getOrLoad<T>(
+    key: string,
+    loader: () => Promise<{ value: T; bytes: number } | undefined>,
+  ): Promise<Tier3RawLease<T> | undefined> {
+    const cached = this.lru.get(key);
+    if (cached) {
+      // Promote to MRU.
+      this.lru.delete(key);
+      this.lru.set(key, cached);
+      cached.refs += 1;
+      this.hits += 1;
+      return this.makeLease<T>(cached);
+    }
+
+    const active = this.inFlight.get(key);
+    if (active) {
+      active.waiters += 1;
+      const entry = await active.promise;
+      return entry ? this.makeLease<T>(entry) : undefined;
+    }
+
+    if (!this.evictForNewSlot()) {
+      this.budgetRejections += 1;
+      return undefined;
+    }
+
+    const state: Tier3RawInFlight = { promise: Promise.resolve(undefined), waiters: 1 };
+    this.inFlight.set(key, state);
+    state.promise = (async (): Promise<Tier3RawCacheEntry | undefined> => {
+      try {
+        const loaded = await loader();
+        if (!loaded) return undefined;
+        const entry: Tier3RawCacheEntry = {
+          value: loaded.value,
+          bytes: loaded.bytes,
+          refs: state.waiters,
+        };
+        // Reservation was already counted inside `inFlightBytes`; transfer directly to `cachedBytes`.
+        this.releaseInFlight(loaded.bytes);
+        this.lru.set(key, entry);
+        this.cachedBytes += loaded.bytes;
+        this.recordPeak();
+        return entry;
+      } catch {
+        return undefined;
+      } finally {
+        this.inFlight.delete(key);
+      }
+    })();
+
+    const entry = await state.promise;
+    return entry ? this.makeLease<T>(entry) : undefined;
+  }
 }
 
 interface Tier3CommitMeta {
@@ -1186,25 +1381,46 @@ function parseTier3CommitPatch(rawDiff: Buffer): ParsedTier3CommitPatch | undefi
   return files.length > 0 ? { files } : undefined;
 }
 
+function normalizeRawBuffer(chunks: Buffer[], totalBytes: number): Buffer {
+  if (totalBytes <= 0 || chunks.length === 0) return Buffer.alloc(0);
+  if (chunks.length === 1) {
+    const only = chunks[0]!;
+    // Trim oversized stream slab allocations so retained slices match accounted byteLength.
+    return only.byteLength >= 4096 && only.buffer.byteLength > only.byteLength
+      ? Buffer.from(only)
+      : only;
+  }
+  const merged = Buffer.concat(chunks, totalBytes);
+  chunks.length = 0;
+  return merged;
+}
+
 function execGitBuffer(
   repoPath: string,
   args: readonly string[],
   observeSubcommand: string,
   observeArgs: readonly string[],
-): Promise<Buffer | undefined> {
+  rawCache: Tier3RawByteCache,
+): Promise<{ raw: Buffer; reservedBytes: number } | undefined> {
   const timeoutMs = tier3TimeoutMsForTests ?? TIER3_TIMEOUT_MS;
-  const maxBuffer = tier3MaxBufferBytesForTests ?? TIER3_MAX_BUFFER_BYTES;
+  const maxBuffer = Math.min(tier3MaxBufferBytesForTests ?? TIER3_MAX_BUFFER_BYTES, rawCache.limitBytes);
   return new Promise((resolvePromise) => {
     const endObserve = observeGitStart(observeSubcommand, observeArgs);
     const child = spawn('git', ['-C', repoPath, ...args], { stdio: ['ignore', 'pipe', 'ignore'] });
     let settled = false;
     let totalBytes = 0;
+    let reservedBytes = 0;
     const chunks: Buffer[] = [];
-    const finish = (result: Buffer | undefined) => {
+    const finish = (result: { raw: Buffer; reservedBytes: number } | undefined) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       endObserve();
+      if (!result && reservedBytes > 0) {
+        rawCache.releaseInFlight(reservedBytes);
+        reservedBytes = 0;
+      }
+      chunks.length = 0;
       resolvePromise(result);
     };
     const killChild = () => {
@@ -1224,10 +1440,17 @@ function execGitBuffer(
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
       totalBytes += buf.byteLength;
       if (totalBytes > maxBuffer) {
+        if (totalBytes > rawCache.limitBytes) rawCache.recordBudgetRejection();
         killChild();
         finish(undefined);
         return;
       }
+      if (!rawCache.reserveInFlight(buf.byteLength)) {
+        killChild();
+        finish(undefined);
+        return;
+      }
+      reservedBytes += buf.byteLength;
       chunks.push(buf);
     });
     child.on('error', () => { killChild(); finish(undefined); });
@@ -1236,7 +1459,8 @@ function execGitBuffer(
         finish(undefined);
         return;
       }
-      finish(Buffer.concat(chunks));
+      const raw = normalizeRawBuffer(chunks, totalBytes);
+      finish({ raw, reservedBytes });
     });
   });
 }
@@ -1244,15 +1468,12 @@ function execGitBuffer(
 async function readParsedTier3CommitPatch(
   repoPath: string,
   sha: string,
-  cache?: TaskPairBranchPatchCacheImpl,
-): Promise<ParsedTier3CommitPatch | undefined> {
-  const key = sha.toLowerCase();
-  if (cache?.tier3ParsedPatchBySha.has(key)) {
-    return cache.tier3ParsedPatchBySha.get(key);
-  }
+  rawCache: Tier3RawByteCache,
+): Promise<Tier3RawLease<ParsedTier3CommitPatch> | undefined> {
+  const key = `p:${sha.toLowerCase()}`;
   const observeArgs = ['--no-commit-id', '--root', '-p', '--unified=0', '--binary', '--full-index', '--no-renames'];
-  const run = (async (): Promise<ParsedTier3CommitPatch | undefined> => {
-    const raw = await execGitBuffer(
+  return rawCache.getOrLoad(key, async () => {
+    const res = await execGitBuffer(
       repoPath,
       [
         '-c', 'core.quotePath=false',
@@ -1271,26 +1492,27 @@ async function readParsedTier3CommitPatch(
       ],
       'diff-tree',
       observeArgs,
+      rawCache,
     );
-    if (!raw) return undefined;
-    return parseTier3CommitPatch(raw);
-  })();
-  if (cache) cache.tier3ParsedPatchBySha.set(key, run);
-  return run;
+    if (!res) return undefined;
+    const parsed = parseTier3CommitPatch(res.raw);
+    if (!parsed) {
+      rawCache.releaseInFlight(res.reservedBytes);
+      return undefined;
+    }
+    return { value: parsed, bytes: res.reservedBytes };
+  });
 }
 
 async function readParentBlobDiffHunks(
   repoPath: string,
   pOldOid: string,
   bOldOid: string,
-  cache?: TaskPairBranchPatchCacheImpl,
-): Promise<ParsedTier3Hunk[] | undefined> {
-  const key = `${pOldOid.toLowerCase()}\0${bOldOid.toLowerCase()}`;
-  if (cache?.tier3ParentDiffByOids.has(key)) {
-    return cache.tier3ParentDiffByOids.get(key);
-  }
-  const run = (async (): Promise<ParsedTier3Hunk[] | undefined> => {
-    const raw = await execGitBuffer(
+  rawCache: Tier3RawByteCache,
+): Promise<Tier3RawLease<ParsedTier3Hunk[]> | undefined> {
+  const key = `d:${pOldOid.toLowerCase()}\0${bOldOid.toLowerCase()}`;
+  return rawCache.getOrLoad(key, async () => {
+    const res = await execGitBuffer(
       repoPath,
       [
         '-c', 'core.quotePath=false',
@@ -1305,39 +1527,41 @@ async function readParentBlobDiffHunks(
       ],
       'diff',
       ['--unified=0', pOldOid, bOldOid],
+      rawCache,
     );
-    if (!raw) return undefined;
-    const parsed = parseTier3CommitPatch(raw);
-    if (!parsed || parsed.files.length !== 1) return undefined;
+    if (!res) return undefined;
+    const parsed = parseTier3CommitPatch(res.raw);
+    if (!parsed || parsed.files.length !== 1) {
+      rawCache.releaseInFlight(res.reservedBytes);
+      return undefined;
+    }
     const file = parsed.files[0]!;
-    if (file.isBinary || file.hunks.length === 0) return undefined;
-    return file.hunks;
-  })();
-  if (cache) cache.tier3ParentDiffByOids.set(key, run);
-  return run;
+    if (file.isBinary || file.hunks.length === 0) {
+      rawCache.releaseInFlight(res.reservedBytes);
+      return undefined;
+    }
+    return { value: file.hunks, bytes: res.reservedBytes };
+  });
 }
 
 async function readBlobLinesRaw(
   repoPath: string,
   oid: string,
-  cache?: TaskPairBranchPatchCacheImpl,
-): Promise<Buffer[] | undefined> {
-  const key = oid.toLowerCase();
-  if (cache?.tier3BlobLinesByOid.has(key)) {
-    return cache.tier3BlobLinesByOid.get(key);
-  }
-  const run = (async (): Promise<Buffer[] | undefined> => {
-    const raw = await execGitBuffer(
+  rawCache: Tier3RawByteCache,
+): Promise<Tier3RawLease<Buffer[]> | undefined> {
+  const key = `b:${oid.toLowerCase()}`;
+  return rawCache.getOrLoad(key, async () => {
+    const res = await execGitBuffer(
       repoPath,
       ['cat-file', 'blob', oid],
       'cat-file',
       ['blob', oid],
+      rawCache,
     );
-    if (!raw) return undefined;
-    return splitBufferLines(raw).map(({ start, next }) => raw.subarray(start, next));
-  })();
-  if (cache) cache.tier3BlobLinesByOid.set(key, run);
-  return run;
+    if (!res) return undefined;
+    const lines = splitBufferLines(res.raw).map(({ start, next }) => res.raw.subarray(start, next));
+    return { value: lines, bytes: res.reservedBytes };
+  });
 }
 
 function extractAddedHunkLinesRaw(body: Buffer): Buffer[] | undefined {
@@ -1410,7 +1634,7 @@ async function areTier3FileDiffsEquivalent(
   repoPath: string,
   pFile: ParsedTier3FileDiff,
   bFile: ParsedTier3FileDiff,
-  cache?: TaskPairBranchPatchCacheImpl,
+  rawCache: Tier3RawByteCache,
 ): Promise<boolean> {
   if (!pFile.headerBytes.equals(bFile.headerBytes)) return false;
   if (pFile.isBinary !== bFile.isBinary) return false;
@@ -1449,85 +1673,91 @@ async function areTier3FileDiffsEquivalent(
     return true;
   }
 
-  const parentHunks = await readParentBlobDiffHunks(repoPath, pFile.oldOid, bFile.oldOid, cache);
-  if (!parentHunks) return false;
+  const parentLease = await readParentBlobDiffHunks(repoPath, pFile.oldOid, bFile.oldOid, rawCache);
+  if (!parentLease) return false;
+  const parentHunks = parentLease.value;
 
   const hasPureInsertOrDelete = parentHunks.some(
     (d) => (d.oldCount === 0 && d.newCount > 0) || (d.newCount === 0 && d.oldCount > 0),
   );
-  let pLines: Buffer[] | undefined;
+  let pLinesLease: Tier3RawLease<Buffer[]> | undefined;
 
-  for (let i = 0; i < pFile.hunks.length; i += 1) {
-    const ph = pFile.hunks[i]!;
-    const bh = bFile.hunks[i]!;
-    let delta = 0;
-    for (const d of parentHunks) {
-      if (ph.oldCount > 0) {
-        const rangeStart = ph.oldStart;
-        const rangeEnd = ph.oldStart + ph.oldCount - 1;
-        if (d.oldCount > 0) {
-          const dEnd = d.oldStart + d.oldCount - 1;
-          if (dEnd < rangeStart) {
-            delta += d.newCount - d.oldCount;
-          } else if (d.oldStart > rangeEnd) {
-            // strictly after
-          } else {
-            return false;
-          }
-        } else {
-          if (d.oldStart < rangeStart) {
-            delta += d.newCount;
-          } else if (d.oldStart >= rangeEnd) {
-            // strictly after
-          } else {
-            return false;
-          }
-        }
-      } else {
-        const pos = ph.oldStart;
-        if (d.oldCount > 0) {
-          const dEnd = d.oldStart + d.oldCount - 1;
-          if (dEnd < pos) {
-            delta += d.newCount - d.oldCount;
-          } else if (d.oldStart > pos + 1) {
-            // strictly after
-          } else {
-            return false;
-          }
-        } else {
-          if (d.oldStart < pos) {
-            delta += d.newCount;
-          } else if (d.oldStart === pos) {
-            return false;
-          }
-        }
-      }
-    }
-    if (ph.oldStart + delta !== bh.oldStart || ph.newStart + delta !== bh.newStart) {
-      return false;
-    }
-    if (hasPureInsertOrDelete) {
-      if (!pLines) {
-        pLines = await readBlobLinesRaw(repoPath, pFile.oldOid, cache);
-        if (!pLines) return false;
-      }
+  try {
+    for (let i = 0; i < pFile.hunks.length; i += 1) {
+      const ph = pFile.hunks[i]!;
+      const bh = bFile.hunks[i]!;
+      let delta = 0;
       for (const d of parentHunks) {
-        if (canPureDiffHunkSlideToAmbiguate(ph, d, pLines)) return false;
+        if (ph.oldCount > 0) {
+          const rangeStart = ph.oldStart;
+          const rangeEnd = ph.oldStart + ph.oldCount - 1;
+          if (d.oldCount > 0) {
+            const dEnd = d.oldStart + d.oldCount - 1;
+            if (dEnd < rangeStart) {
+              delta += d.newCount - d.oldCount;
+            } else if (d.oldStart > rangeEnd) {
+              // strictly after
+            } else {
+              return false;
+            }
+          } else {
+            if (d.oldStart < rangeStart) {
+              delta += d.newCount;
+            } else if (d.oldStart >= rangeEnd) {
+              // strictly after
+            } else {
+              return false;
+            }
+          }
+        } else {
+          const pos = ph.oldStart;
+          if (d.oldCount > 0) {
+            const dEnd = d.oldStart + d.oldCount - 1;
+            if (dEnd < pos) {
+              delta += d.newCount - d.oldCount;
+            } else if (d.oldStart > pos + 1) {
+              // strictly after
+            } else {
+              return false;
+            }
+          } else {
+            if (d.oldStart < pos) {
+              delta += d.newCount;
+            } else if (d.oldStart === pos) {
+              return false;
+            }
+          }
+        }
+      }
+      if (ph.oldStart + delta !== bh.oldStart || ph.newStart + delta !== bh.newStart) {
+        return false;
+      }
+      if (hasPureInsertOrDelete) {
+        if (!pLinesLease) {
+          pLinesLease = await readBlobLinesRaw(repoPath, pFile.oldOid, rawCache);
+          if (!pLinesLease) return false;
+        }
+        for (const d of parentHunks) {
+          if (canPureDiffHunkSlideToAmbiguate(ph, d, pLinesLease.value)) return false;
+        }
       }
     }
+    return true;
+  } finally {
+    pLinesLease?.release();
+    parentLease.release();
   }
-  return true;
 }
 
 async function areTier3CommitPatchesEquivalent(
   repoPath: string,
   pairPatch: ParsedTier3CommitPatch,
   branchPatch: ParsedTier3CommitPatch,
-  cache?: TaskPairBranchPatchCacheImpl,
+  rawCache: Tier3RawByteCache,
 ): Promise<boolean> {
   if (pairPatch.files.length !== branchPatch.files.length) return false;
   for (let i = 0; i < pairPatch.files.length; i += 1) {
-    if (!(await areTier3FileDiffsEquivalent(repoPath, pairPatch.files[i]!, branchPatch.files[i]!, cache))) {
+    if (!(await areTier3FileDiffsEquivalent(repoPath, pairPatch.files[i]!, branchPatch.files[i]!, rawCache))) {
       return false;
     }
   }
@@ -1761,6 +1991,7 @@ async function filterTier3IntegratedCommits(
   if (!branchIndex) return best;
 
   const commonDir = await resolveGitCommonDir(repoPath, cache);
+  const rawCache = cache?.tier3RawCache ?? new Tier3RawByteCache();
   const integrationRefSet = new Set(integrationRefs.map((entry) => entry.ref));
   const coveredRefsByCommit = new Map<string, Set<string>>();
   const candidateRefNames = new Set<string>();
@@ -1786,13 +2017,22 @@ async function filterTier3IntegratedCommits(
       if (shas && shas.length > 0) {
         const unverifiedShas = shas.filter((sha) => !matchedBranchShas.has(sha));
         if (unverifiedShas.length > 0) {
-          const pairPatch = await readParsedTier3CommitPatch(repoPath, hash, cache);
-          if (pairPatch) {
-            for (const sha of unverifiedShas) {
-              const branchPatch = await readParsedTier3CommitPatch(repoPath, sha, cache);
-              if (branchPatch && await areTier3CommitPatchesEquivalent(repoPath, pairPatch, branchPatch, cache)) {
-                matchedBranchShas.add(sha);
+          const pairLease = await readParsedTier3CommitPatch(repoPath, hash, rawCache);
+          if (pairLease) {
+            try {
+              for (const sha of unverifiedShas) {
+                const branchLease = await readParsedTier3CommitPatch(repoPath, sha, rawCache);
+                if (!branchLease) continue;
+                try {
+                  if (await areTier3CommitPatchesEquivalent(repoPath, pairLease.value, branchLease.value, rawCache)) {
+                    matchedBranchShas.add(sha);
+                  }
+                } finally {
+                  branchLease.release();
+                }
               }
+            } finally {
+              pairLease.release();
             }
           }
         }
@@ -1856,9 +2096,7 @@ class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
   readonly patchIndexBuildTailByCommonDir = new Map<string, Promise<void>>();
   readonly tier3IndexByCommonDirTips = new Map<string, CommonDirTier3Index>();
   readonly tier3IndexBuildTailByCommonDirTips = new Map<string, Promise<void>>();
-  readonly tier3ParsedPatchBySha = new Map<string, Promise<ParsedTier3CommitPatch | undefined>>();
-  readonly tier3ParentDiffByOids = new Map<string, Promise<ParsedTier3Hunk[] | undefined>>();
-  readonly tier3BlobLinesByOid = new Map<string, Promise<Buffer[] | undefined>>();
+  readonly tier3RawCache = new Tier3RawByteCache();
   readonly tier3AncestorByPair = new Map<string, Promise<boolean>>();
   readonly registeredWorktrees: Array<{ worktreePath: string; baseRevision: string }> = [];
 
