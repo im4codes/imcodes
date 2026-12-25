@@ -1742,4 +1742,240 @@ describe('AG captured native foreground ownership', () => {
       expect((await owner.output(1))?.content, nonEnvelope).toBe('Continued cleanly');
     }
   });
+
+  it('binds ask_question GENERIC(DONE) answer after intervening USER_EXPLICIT notification and handles multi-step + own background task completion', async () => {
+    const convId = 'conv-ask-race-1';
+    const owner = new AgyForegroundOwnership(50);
+    const askAnswerText = 'Answer to your earlier question(s):\nChoose rollout mode?\n\nOption A - gradual';
+    const genericEnvelope = (body: string) =>
+      `Created At: 2026-12-25T20:51:45+08:00\nCompleted At: 2026-12-25T20:53:09+08:00\nDuration: 1m24s\n${body}`;
+    const memoryWrappedA1 = [
+      'A1: # Recent project memory (reference only)',
+      '<recent-project-memory advisory="true">',
+      '- [recent] (proj:demo) Synthetic context note.',
+      '</recent-project-memory>',
+      '',
+      askAnswerText,
+    ].join('\n');
+
+    // Step 7870 opens ask_question; step 7872 intervening notification wipes interactiveAnchor.
+    owner.observe({
+      ...row(7870, 'PLANNER_RESPONSE', 'Please pick'),
+      tool_calls: [{ name: 'ask_question', args: { questions: [{ question: 'Choose rollout mode?' }] } }],
+    }, { incarnation: '1:1:0', byteOffset: 100 }, convId);
+    owner.observe(
+      row(7872, 'USER_INPUT', '<USER_REQUEST>\n[daemon notification] unrelated update\n</USER_REQUEST>', 'USER_EXPLICIT'),
+      { incarnation: '1:1:0', byteOffset: 250 },
+      convId,
+    );
+    expect(owner.hasInteractiveContinuation()).toBe(false);
+
+    // User clicks ask_question answer after step 7872 was read.
+    owner.beginTurn();
+    owner.register(2, askAnswerText, false, { incarnation: '1:1:0', byteOffset: 250 });
+
+    // Stale <= 7872 PLANNER_RESPONSE before 7871 completes must be rejected.
+    expect(owner.observe(row(7872, 'PLANNER_RESPONSE', 'STALE'), { incarnation: '1:1:0', byteOffset: 300 }, convId)).toBe(false);
+
+    // Step 7871 (GENERIC DONE, step_index < 7872) appended past watermark binds with inputStep = max(7871, 7872) = 7872.
+    expect(owner.observe(row(7871, 'GENERIC', genericEnvelope(memoryWrappedA1)), { incarnation: '1:1:0', byteOffset: 400 }, convId)).toBe(false);
+    expect(owner.hasBoundInput(2)).toBe(true);
+    expect(owner.hasActiveLane()).toBe(true);
+
+    // Stale <= 7872 PLANNER_RESPONSE after bind must still be rejected.
+    expect(owner.observe(row(7872, 'PLANNER_RESPONSE', 'STALE AFTER BIND'), { incarnation: '1:1:0', byteOffset: 410 }, convId)).toBe(false);
+
+    // Multi-step tool calls (7873..7895), own background task wakeup (7896), and final reply (7899).
+    expect(owner.observe({
+      ...row(7873, 'PLANNER_RESPONSE', ''),
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo ok' } }],
+    }, { incarnation: '1:1:0', byteOffset: 500 }, convId)).toBe(false);
+    expect(owner.observe(
+      row(7874, 'GENERIC', 'Created At: 2026-12-25T20:53:53+08:00\nCompleted At: 2026-12-25T20:53:57+08:00\nDuration: 4s\nCommand exited with code 0'),
+      { incarnation: '1:1:0', byteOffset: 600 },
+      convId,
+    )).toBe(false);
+    const bgWakeup = row(7896, 'SYSTEM_MESSAGE', `[Message] timestamp=2026-12-25T12:55:54Z sender=${convId}/task-7873 content=done`, 'SYSTEM');
+    expect(owner.isNativeMessageWakeup(bgWakeup, convId)).toBe(false);
+    expect(owner.observe(bgWakeup, { incarnation: '1:1:0', byteOffset: 700 }, convId)).toBe(false);
+    expect(owner.observe(row(7899, 'PLANNER_RESPONSE', 'FINAL REPLY OK'), { incarnation: '1:1:0', byteOffset: 800 }, convId)).toBe(true);
+    expect((await owner.output(2))?.content).toBe('FINAL REPLY OK');
+  });
+
+  it('handles notification arriving after register, rejects pre-7871 reply, and supports multi-question/alias/truncated GENERIC answers', async () => {
+    const convId = 'conv-ask-race-2';
+    const genericEnvelope = (body: string) =>
+      `Created At: 2026-12-25T20:51:45+08:00\nCompleted At: 2026-12-25T20:53:09+08:00\nDuration: 30s\n${body}`;
+
+    // Case A: notification (7872) + its own reply (7873) arrive after register(2), before 7871 completes.
+    // bindStep = max(7871, 7873) = 7873 rejects 7873 and accepts 7874.
+    const answerA = 'Answer to your earlier question(s):\nConfirm?\n\nYes';
+    const ownerA = new AgyForegroundOwnership(50);
+    ownerA.observe({
+      ...row(7870, 'PLANNER_RESPONSE', 'Ask'),
+      tool_calls: [{ name: 'ask_question' }],
+    }, { incarnation: '1:1:0', byteOffset: 100 }, convId);
+    ownerA.beginTurn();
+    ownerA.register(2, `System header\n\n${answerA}`, false, { incarnation: '1:1:0', byteOffset: 100 }, [answerA]);
+    ownerA.observe(row(7872, 'USER_INPUT', '<USER_REQUEST>\nnotification\n</USER_REQUEST>', 'USER_EXPLICIT'), { incarnation: '1:1:0', byteOffset: 200 }, convId);
+    expect(ownerA.observe(row(7873, 'PLANNER_RESPONSE', 'REPLY TO NOTIFICATION'), { incarnation: '1:1:0', byteOffset: 300 }, convId)).toBe(false);
+    expect(ownerA.hasBoundInput(2)).toBe(false);
+    ownerA.observe(row(7871, 'GENERIC', genericEnvelope(`A1: # Memory\n\n${answerA}`)), { incarnation: '1:1:0', byteOffset: 400 }, convId);
+    expect(ownerA.hasBoundInput(2)).toBe(true);
+    expect(ownerA.observe(row(7873, 'PLANNER_RESPONSE', 'STALE 7873'), { incarnation: '1:1:0', byteOffset: 410 }, convId)).toBe(false);
+    expect(ownerA.observe(row(7874, 'PLANNER_RESPONSE', 'REPLY TO ANSWER'), { incarnation: '1:1:0', byteOffset: 500 }, convId)).toBe(true);
+    expect((await ownerA.output(2))?.content).toBe('REPLY TO ANSWER');
+
+    // Case B: multi-question A1/A2/A3 repeating the same answer payload.
+    const ownerB = new AgyForegroundOwnership(50);
+    ownerB.beginTurn();
+    ownerB.register(1, answerA, false, { incarnation: '1:1:0', byteOffset: 100 });
+    ownerB.observe(row(50, 'GENERIC', genericEnvelope(`A1: ${answerA}\nA2: ${answerA}\nA3: ${answerA}`)), { incarnation: '1:1:0', byteOffset: 200 }, convId);
+    expect(ownerB.hasBoundInput(1)).toBe(true);
+    expect(ownerB.observe(row(51, 'PLANNER_RESPONSE', 'MULTI OK'), { incarnation: '1:1:0', byteOffset: 300 }, convId)).toBe(true);
+    expect((await ownerB.output(1))?.content).toBe('MULTI OK');
+
+    // Case C: explicit truncation marker on a long ask_question answer row.
+    const longAnswer = `Answer to your earlier question(s):\n${'Detail '.repeat(30)}question?\n\nProceed with plan A`;
+    const truncated = `${longAnswer.slice(0, 120)}...`;
+    const ownerC = new AgyForegroundOwnership(50);
+    ownerC.beginTurn();
+    ownerC.register(1, longAnswer, false, { incarnation: '1:1:0', byteOffset: 100 });
+    ownerC.observe(row(60, 'GENERIC', genericEnvelope(`A1: ${truncated}`)), { incarnation: '1:1:0', byteOffset: 200 }, convId);
+    expect(ownerC.hasBoundInput(1)).toBe(true);
+  });
+
+  it('rejects ordinary tool outputs, foreign/spoofed ask_question answers, non-DONE statuses, pre-watermark replays, missing cursors, and ambiguous prompts', async () => {
+    const convId = 'conv-ask-neg';
+    const answer = 'Answer to your earlier question(s):\nPick target?\n\nStaging';
+    const env = (body: string) =>
+      `Created At: 2026-12-25T20:51:45+08:00\nCompleted At: 2026-12-25T20:53:09+08:00\nDuration: 10s\n${body}`;
+
+    const negatives: Array<{ name: string; r: AgyTranscriptRow; cursor?: { incarnation: string; byteOffset: number } }> = [
+      { name: 'run_command echoing answer text', r: row(20, 'GENERIC', `Created At: t1\nCompleted At: t2\nDuration: 1s\nCommand exited with code 0\n${answer}`) },
+      { name: 'read_file echoing answer text', r: row(21, 'GENERIC', answer) },
+      { name: 'foreign ask_question answer', r: row(22, 'GENERIC', env('A1: Answer to your earlier question(s):\nOther?\n\nProd')) },
+      { name: 'spoofed quote inside foreign ask_question answer', r: row(23, 'GENERIC', env(`A1: Answer to your earlier question(s):\nForeign question?\n\n${answer}`)) },
+      { name: 'RUNNING status', r: { ...row(24, 'GENERIC', env(`A1: ${answer}`)), status: 'RUNNING' } },
+      { name: 'ERROR status', r: { ...row(25, 'GENERIC', env(`A1: ${answer}`)), status: 'ERROR' } },
+      { name: 'CANCELLED status', r: { ...row(26, 'GENERIC', env(`A1: ${answer}`)), status: 'CANCELLED' } },
+      { name: 'stale pre-watermark cursor', r: row(27, 'GENERIC', env(`A1: ${answer}`)), cursor: { incarnation: '1:1:0', byteOffset: 100 } },
+    ];
+
+    for (const tc of negatives) {
+      const owner = new AgyForegroundOwnership(20);
+      owner.beginTurn();
+      owner.register(1, answer, false, { incarnation: '1:1:0', byteOffset: 150 });
+      owner.observe(tc.r, tc.cursor ?? { incarnation: '1:1:0', byteOffset: 200 }, convId);
+      expect(owner.hasBoundInput(1), tc.name).toBe(false);
+      expect(owner.observe(row(30, 'PLANNER_RESPONSE', 'SHOULD NOT BIND'), { incarnation: '1:1:0', byteOffset: 250 }, convId), tc.name).toBe(false);
+      expect(await owner.output(1), tc.name).toBeUndefined();
+    }
+
+    // Missing cursor when continuationWatermark is set must fail closed.
+    const noCursorOwner = new AgyForegroundOwnership(20);
+    noCursorOwner.beginTurn();
+    noCursorOwner.register(1, answer, false, { incarnation: '1:1:0', byteOffset: 150 });
+    noCursorOwner.observe(row(28, 'GENERIC', env(`A1: ${answer}`)), undefined, convId);
+    expect(noCursorOwner.hasBoundInput(1)).toBe(false);
+
+    // Ambiguous match across two distinct unbound prompts sharing the same alias fails closed.
+    const ambigOwner = new AgyForegroundOwnership(20);
+    ambigOwner.beginTurn();
+    ambigOwner.register(1, 'Prompt one', false, { incarnation: '1:1:0', byteOffset: 150 }, [answer]);
+    ambigOwner.register(2, 'Prompt two', true, { incarnation: '1:1:0', byteOffset: 160 }, [answer]);
+    ambigOwner.observe(row(29, 'GENERIC', env(`A1: ${answer}`)), { incarnation: '1:1:0', byteOffset: 200 }, convId);
+    expect(ambigOwner.hasBoundInput(1)).toBe(false);
+    expect(ambigOwner.hasBoundInput(2)).toBe(false);
+  });
+
+  it('Incident #1: binds middle-truncated GENERIC A1 only when BOTH prefix and suffix match', async () => {
+    const convId = 'conv-inc-1';
+    const sharedCloudPrefix = [
+      '# Cloud skill documents (read on demand)',
+      '<cloud-skill-docs advisory="true">',
+      '- [CloudDoc: Alpha Runbook.md | id=cdoc_alpha123] Reference instructions for alpha workflow operations.',
+      '</cloud-skill-docs>',
+    ].join('\n');
+    const middleTruncHeader = [
+      'Created At: 2026-12-20T19:39:54+08:00',
+      'Completed At: 2026-12-20T20:03:10+08:00',
+      "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/transcript_out.txt",
+      '',
+      'Here is a preview with the middle of the output truncated:',
+      'Duration: 23m16s',
+    ].join('\n');
+    const middleBlock = '\n<truncated 1800 of 2400 bytes from the middle of the output>\n';
+    const fullPrompt = `${sharedCloudPrefix}\n\n${'Background detail. '.repeat(40)}\n\nPlease ship option B to staging`;
+    const otherTailPrompt = `${sharedCloudPrefix}\n\n${'Background detail. '.repeat(40)}\n\nPlease rollback option A now`;
+    const truncatedRowContent = `${middleTruncHeader}\nA1: ${sharedCloudPrefix}${middleBlock}Please ship option B to staging`;
+
+    // Positive: matching BOTH prefix and suffix binds cleanly and captures multi-step + own bg task.
+    const owner = new AgyForegroundOwnership(50);
+    owner.beginTurn();
+    owner.register(1, fullPrompt, false, { incarnation: '1:1:0', byteOffset: 100 });
+    owner.observe(row(1194, 'GENERIC', truncatedRowContent), { incarnation: '1:1:0', byteOffset: 200 }, convId);
+    expect(owner.hasBoundInput(1)).toBe(true);
+    owner.observe({ ...row(1195, 'PLANNER_RESPONSE', ''), tool_calls: [{ name: 'run_command' }] }, { incarnation: '1:1:0', byteOffset: 250 }, convId);
+    owner.observe(row(1200, 'SYSTEM_MESSAGE', `[Message] timestamp=2026-12-20T12:04:00Z sender=${convId}/task-1195 content=ok`, 'SYSTEM'), { incarnation: '1:1:0', byteOffset: 300 }, convId);
+    expect(owner.observe(row(1244, 'PLANNER_RESPONSE', 'INCIDENT 1 FIXED'), { incarnation: '1:1:0', byteOffset: 400 }, convId)).toBe(true);
+    expect((await owner.output(1))?.content).toBe('INCIDENT 1 FIXED');
+
+    // Negative: different prompt sharing the exact same <cloud-skill-docs> prefix MUST NOT bind.
+    const wrongOwner = new AgyForegroundOwnership(20);
+    wrongOwner.beginTurn();
+    wrongOwner.register(1, otherTailPrompt, false, { incarnation: '1:1:0', byteOffset: 100 });
+    wrongOwner.observe(row(1194, 'GENERIC', truncatedRowContent), { incarnation: '1:1:0', byteOffset: 200 }, convId);
+    expect(wrongOwner.hasBoundInput(1)).toBe(false);
+    expect(wrongOwner.observe(row(1195, 'PLANNER_RESPONSE', 'WRONG BIND'), { incarnation: '1:1:0', byteOffset: 250 }, convId)).toBe(false);
+    expect(await wrongOwner.output(1)).toBeUndefined();
+
+    // Negative: same suffix with mismatched prefix MUST NOT bind.
+    const wrongPrefixOwner = new AgyForegroundOwnership(20);
+    wrongPrefixOwner.beginTurn();
+    wrongPrefixOwner.register(1, `# Different preamble ${'x'.repeat(120)}\n\nPlease ship option B to staging`, false, { incarnation: '1:1:0', byteOffset: 100 });
+    wrongPrefixOwner.observe(row(1194, 'GENERIC', truncatedRowContent), { incarnation: '1:1:0', byteOffset: 200 }, convId);
+    expect(wrongPrefixOwner.hasBoundInput(1)).toBe(false);
+  });
+
+  it('Incident #2: binds plain-text chat message absorbed into ask_question GENERIC A1 without Answer marker', async () => {
+    const convId = 'conv-inc-2';
+    const plainMsg = 'Add a max withdrawable amount field next to the payout input';
+    const a1WithMemory = [
+      'A1: # Recent project memory (reference only)',
+      '<recent-project-memory advisory="true">',
+      '- [recent] (proj:demo) Previous payout UI note.',
+      '</recent-project-memory>',
+      '',
+      '[Related past work]',
+      '<related-past-work advisory="true">',
+      '- [demo/repo] (proj:prev) Earlier payout dialog tweak.',
+      '</related-past-work>',
+      '',
+      plainMsg,
+    ].join('\n');
+    const genericDone = `Created At: 2026-12-22T10:00:00+08:00\nCompleted At: 2026-12-22T10:01:12+08:00\nDuration: 1m12s\n${a1WithMemory}`;
+
+    const owner = new AgyForegroundOwnership(50);
+    owner.observe({
+      ...row(2614, 'PLANNER_RESPONSE', 'Confirm layout?'),
+      tool_calls: [{ name: 'ask_question' }],
+    }, { incarnation: '1:1:0', byteOffset: 100 }, convId);
+    // Simulate interactiveAnchor absent/invalidated before user types a plain message.
+    owner.clearInteractiveAnchor();
+    owner.beginTurn();
+    owner.register(1, plainMsg, false, { incarnation: '1:1:0', byteOffset: 100 });
+    owner.observe(row(2615, 'GENERIC', genericDone), { incarnation: '1:1:0', byteOffset: 200 }, convId);
+    expect(owner.hasBoundInput(1)).toBe(true);
+    owner.observe({ ...row(2616, 'PLANNER_RESPONSE', ''), tool_calls: [{ name: 'edit_file' }] }, { incarnation: '1:1:0', byteOffset: 250 }, convId);
+    expect(owner.observe(row(2628, 'PLANNER_RESPONSE', 'INCIDENT 2 FIXED'), { incarnation: '1:1:0', byteOffset: 300 }, convId)).toBe(true);
+    expect((await owner.output(1))?.content).toBe('INCIDENT 2 FIXED');
+
+    // Negative: plain-text message in A1 with different content MUST NOT bind.
+    const foreignOwner = new AgyForegroundOwnership(20);
+    foreignOwner.beginTurn();
+    foreignOwner.register(1, 'Unrelated message', false, { incarnation: '1:1:0', byteOffset: 100 });
+    foreignOwner.observe(row(2615, 'GENERIC', genericDone), { incarnation: '1:1:0', byteOffset: 200 }, convId);
+    expect(foreignOwner.hasBoundInput(1)).toBe(false);
+  });
 });

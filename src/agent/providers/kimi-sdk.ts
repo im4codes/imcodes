@@ -2533,7 +2533,10 @@ export class KimiSdkProvider implements TransportProvider {
       // Emit and finalize completed non-subagent PLANNER_RESPONSE text steps immediately
       // while promptInFlight stays open across long tool loops, schedule timers, or steering.
       if ((state.promptInFlight || row.tool_calls?.length) && !hasSubagentToolCall
-        && !(state.promptInFlight && state.agyForeground?.suppressUnownedContinuationRow(row))) {
+        && !(state.promptInFlight && (
+          state.agyForeground?.suppressUnownedContinuationRow(row)
+          || (!claimedByForeground && !state.agyReactive && state.agyForeground?.authoritative && state.agyForeground.hasUnboundForegroundPrompt())
+        ))) {
         const preserveForegroundBuffer = Boolean(!claimedByForeground && state.agyReactive && state.promptInFlight);
         this.emitAgyTranscriptStepText(sessionId, state, row, preserveForegroundBuffer);
       }

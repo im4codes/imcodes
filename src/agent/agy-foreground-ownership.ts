@@ -1,6 +1,8 @@
 import { withTimeoutOutcome } from '../util/timeout-outcome.js';
 import {
+  extractAgyInteractiveAnswerPayload,
   isAgyTranscriptFailureStatus,
+  type AgyInteractiveAnswerPayload,
   type AgyTranscriptCursor,
   type AgyTranscriptRow,
 } from './agy-transcript-bridge.js';
@@ -33,6 +35,53 @@ const MESSAGE_HEADER_CONTENT_RE = /(?:^|\s)content=/;
 const COMMAND_OUTPUT_LINE_RE = /^Command output:\s*$/;
 const SYSTEM_MESSAGE_CLOSE_RE = /^<\/SYSTEM_MESSAGE>\s*$/;
 const SAFE_DECIMAL_STEP_RE = /^\d+$/;
+const ASK_QUESTION_ANSWER_TAIL_RE = /(?:^|\n)(Answer to your earlier question\(s\):\r?\n[\s\S]*)$/;
+const AGY_ADVISORY_PREAMBLE_BLOCK_RE =
+  /^(?:(?:# Recent project memory[^\r\n]*\r?\n)?<recent-project-memory\b[^>]*>[\s\S]*?<\/recent-project-memory>|(?:\[Related past work\]\r?\n)?<related-past-work\b[^>]*>[\s\S]*?<\/related-past-work>|(?:# Cloud skill documents[^\r\n]*\r?\n)?<cloud-skill-docs\b[^>]*>[\s\S]*?<\/cloud-skill-docs>)\s*/i;
+
+function stripLeadingAdvisoryPreamble(text: string): string | undefined {
+  let rest = text.trimStart();
+  let stripped = false;
+  while (true) {
+    const match = AGY_ADVISORY_PREAMBLE_BLOCK_RE.exec(rest);
+    if (!match) break;
+    stripped = true;
+    rest = rest.slice(match[0].length);
+  }
+  const trimmed = rest.trim();
+  return stripped && trimmed.length > 0 ? trimmed : undefined;
+}
+
+function matchesMiddleTruncatedTarget(
+  targetText: string,
+  targetNorm: string,
+  normPrefix: string,
+  normSuffix: string,
+  allowedSlashTokens: Set<string>,
+): boolean {
+  const matchesPair = (candidateNorm: string): boolean => {
+    if (candidateNorm.length <= normPrefix.length) return false;
+    if (!candidateNorm.startsWith(normPrefix)) return false;
+    if (candidateNorm.endsWith(normSuffix)) return true;
+    for (const peeled of stripAllowedTrailingSlashEchoVariants(normSuffix, allowedSlashTokens)) {
+      const peeledNorm = collapseWhitespace(peeled);
+      if (peeledNorm && candidateNorm.endsWith(peeledNorm)) return true;
+    }
+    return false;
+  };
+  if (matchesPair(targetNorm)) return true;
+  const normalized = normalizeNewlines(targetText);
+  const ctxPrefix = `${CONTEXT_INSTRUCTIONS_PREFIX}\n`;
+  if (normalized.startsWith(ctxPrefix)) {
+    let sep = normalized.indexOf('\n\n');
+    while (sep >= 0) {
+      const tailNorm = collapseWhitespace(normalized.slice(sep + 2));
+      if (tailNorm && matchesPair(tailNorm)) return true;
+      sep = normalized.indexOf('\n\n', sep + 2);
+    }
+  }
+  return false;
+}
 
 function extractEnvelopeHeaderFields(line: string): string {
   const rest = line.slice('[Message]'.length);
@@ -557,6 +606,14 @@ export class AgyForegroundOwnership {
     return this.prompts.get(generation)?.inputStep !== undefined;
   }
 
+  /** True when the current foreground turn has an unbound prompt and no active bound lane. */
+  hasUnboundForegroundPrompt(): boolean {
+    if (this.turnStartGeneration === undefined || this.activeLanePrompt()) return false;
+    return [...this.prompts.values()].some(
+      p => p.generation >= this.turnStartGeneration! && p.inputStep === undefined && !p.output && !p.timedOut,
+    );
+  }
+
   private currentTurnBoundLeader(): { generation: number; bindSeq: number } | undefined {
     if (!this.latestBound) return undefined;
     if (this.turnStartGeneration !== undefined && this.latestBound.generation < this.turnStartGeneration) {
@@ -711,6 +768,105 @@ export class AgyForegroundOwnership {
     );
     const winner = selectUnambiguousPrefixMatch(prefixMatches);
     return winner ? [{ prompt: winner, boundBody: content }] : [];
+  }
+
+  private matchAskQuestionAnswerCandidate(
+    candidate: string,
+    unbound: Prompt[],
+  ): { prompt: Prompt; boundBody: string } | undefined {
+    const trimmed = candidate.trim();
+    if (!trimmed) return undefined;
+    const norm = collapseWhitespace(candidate);
+    if (!norm) return undefined;
+
+    const exact = selectUnambiguousPrefixMatch(unbound.filter(p =>
+      promptMatchTargets(p).some(t => candidate === t.text || trimmed === t.text.trim()),
+    ));
+    if (exact) return { prompt: exact, boundBody: candidate };
+
+    const normFull = selectUnambiguousPrefixMatch(unbound.filter(p =>
+      promptMatchTargets(p).some(t => t.normText.length > 0 && norm === t.normText),
+    ));
+    if (normFull) return { prompt: normFull, boundBody: candidate };
+
+    const companion = selectUnambiguousPrefixMatch(unbound.filter(p =>
+      promptMatchTargets(p).some(t => hasContextCompanionRelation(t.text, candidate)),
+    ));
+    if (companion) return { prompt: companion, boundBody: candidate };
+
+    const slashEchoMatches = unbound.filter(p =>
+      matchesTargetOrCompanionWithSlashEcho(candidate, norm, promptMatchTargets(p), promptAllowedSlashTokens(p)),
+    );
+    const slashEchoWinner = selectUnambiguousPrefixMatch(slashEchoMatches);
+    if (slashEchoWinner) return { prompt: slashEchoWinner, boundBody: candidate };
+
+    if (!TRUNCATION_SUFFIX_RE.test(trimmed)) return undefined;
+    const strippedRow = collapseWhitespace(trimmed.replace(TRUNCATION_SUFFIX_RE, ''));
+    if (!strippedRow) return undefined;
+    const prefixMatches = unbound.filter(p =>
+      promptMatchTargets(p).some(t =>
+        matchesTruncatedEnvelopePrefix(strippedRow, t.normText)
+        || (t.tagCount === 0 && matchesTruncatedPlainPrefix(strippedRow, t.normText)),
+      ),
+    );
+    const winner = selectUnambiguousPrefixMatch(prefixMatches);
+    return winner ? { prompt: winner, boundBody: candidate } : undefined;
+  }
+
+  private matchMiddleTruncatedAskAnswer(
+    prefix: string,
+    suffix: string,
+    unbound: Prompt[],
+  ): Array<{ prompt: Prompt; boundBody: string }> {
+    const normPrefix = collapseWhitespace(prefix);
+    const normSuffix = collapseWhitespace(suffix);
+    if (normPrefix.length < PREFIX_MIN_LENGTH || normSuffix.length === 0) return [];
+    const matches = unbound.filter(p => {
+      const allowedSlashTokens = promptAllowedSlashTokens(p);
+      return promptMatchTargets(p).some(t =>
+        matchesMiddleTruncatedTarget(t.text, t.normText, normPrefix, normSuffix, allowedSlashTokens),
+      );
+    });
+    const winner = selectUnambiguousPrefixMatch(matches);
+    return winner ? [{ prompt: winner, boundBody: `${prefix}\n...\n${suffix}` }] : [];
+  }
+
+  private matchAskQuestionAnswerPayload(
+    payload: AgyInteractiveAnswerPayload,
+    unbound: Prompt[],
+  ): Array<{ prompt: Prompt; boundBody: string }> {
+    if (unbound.length === 0) return [];
+    if (payload.middleTruncated) {
+      return payload.prefix && payload.suffix
+        ? this.matchMiddleTruncatedAskAnswer(payload.prefix, payload.suffix, unbound)
+        : [];
+    }
+    const seen = new Set<string>();
+    const remaining = new Set(unbound);
+    const matched: Array<{ prompt: Prompt; boundBody: string }> = [];
+    for (const section of payload.sections) {
+      if (seen.has(section)) continue;
+      seen.add(section);
+      const candidates = [...remaining];
+      if (candidates.length === 0) break;
+      let hit = this.matchAskQuestionAnswerCandidate(section, candidates);
+      if (!hit) {
+        const tailMatch = ASK_QUESTION_ANSWER_TAIL_RE.exec(section);
+        if (tailMatch?.[1]) {
+          hit = this.matchAskQuestionAnswerCandidate(tailMatch[1], candidates);
+        }
+      }
+      if (!hit) {
+        const stripped = stripLeadingAdvisoryPreamble(section);
+        if (stripped) {
+          hit = this.matchAskQuestionAnswerCandidate(stripped, candidates);
+        }
+      }
+      if (!hit) continue;
+      remaining.delete(hit.prompt);
+      matched.push(hit);
+    }
+    return matched;
   }
 
   private boundCompanionCandidates(): Prompt[] {
@@ -924,6 +1080,25 @@ export class AgyForegroundOwnership {
     const watermark = this.continuationWatermark;
     const explicitInput = row.type === 'USER_INPUT' && row.source === 'USER_EXPLICIT';
     const peerWakeup = this.isNativeMessageWakeup(row, conversationId);
+    const askAnswerPayload = extractAgyInteractiveAnswerPayload(row);
+    // An ask_question GENERIC(DONE) answer row can be allocated with an earlier
+    // step_index than an intervening notification and written later at a newer
+    // byteOffset. Validate it against continuationWatermark before any
+    // step_index gate so Incident #1/#2/#3 bind reliably.
+    if (askAnswerPayload) {
+      if (watermark && !cursor) return false;
+      if (this.isBehindContinuationWatermark(cursor)) return false;
+      const unbound = [...this.prompts.values()].filter(p => p.inputStep === undefined && p.text);
+      const matched = this.matchAskQuestionAnswerPayload(askAnswerPayload, unbound);
+      if (matched.length > 0) {
+        const bindStep = Math.max(row.step_index, previousObservedStep);
+        for (const entry of matched) {
+          this.bindMatchedPrompt(entry.prompt, bindStep, entry.boundBody);
+        }
+        this.notifyStateChange();
+      }
+      return false;
+    }
     if (resume && row.step_index <= resume.afterStep) return false;
     if (resume && cursor && watermark && cursor.incarnation === watermark.incarnation && cursor.byteOffset <= watermark.byteOffset) {
       // A previously unseen input/peer boundary may have been appended between

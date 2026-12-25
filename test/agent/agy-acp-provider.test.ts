@@ -526,6 +526,217 @@ describe('AG native ACP', () => {
     expect(deltas.mock.calls.some(([,d])=>d.delta==='FOREIGN OUTPUT')).toBe(false);
     expect(provider.getSessionDiagnostics(id)?.promptInFlight).toBe(false);
   });
+  it.each(['append','atomic-rename'] as const)('recovers ask_question reply after intervening USER_EXPLICIT notification via GENERIC(DONE) (%s)', async (mode) => {
+    const { provider, root } = await setup('native-child-no-owned-output');
+    const id = await route(provider), done = vi.fn(), errors = vi.fn();
+    provider.onComplete(done);
+    provider.onError(errors);
+    const { AgyForegroundOwnership } = await import('../../src/agent/agy-foreground-ownership.js');
+    const { rename } = await import('node:fs/promises');
+    const state = (provider as any).sessions.get(id);
+    state.agyForeground = new AgyForegroundOwnership(1500);
+
+    await provider.send(id, 'open-question');
+    await vi.waitFor(() => expect(state.agyForeground?.authoritative).toBe(true), { timeout: 5000 });
+    await (provider as any).promptTerminals.get(state);
+    const native = state.acpSessionId;
+    const file = path.join(root, '.gemini/antigravity-cli/brain', native, '.system_generated/logs/transcript_full.jsonl');
+
+    const askStep = JSON.stringify({
+      step_index: 7870,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      source: 'MODEL',
+      content: 'Pick an option',
+      tool_calls: [{ name: 'ask_question', args: { questions: [{ question: 'Choose?' }] } }],
+    }) + '\n';
+    await appendFile(file, askStep);
+    await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    expect(state.agyForeground.hasInteractiveContinuation()).toBe(true);
+
+    // Intervening daemon notification arrives before the user answers ask_question.
+    const notifStep = JSON.stringify({
+      step_index: 7872,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      source: 'USER_EXPLICIT',
+      content: '<USER_REQUEST>\n[daemon notification] unrelated update\n</USER_REQUEST>',
+    }) + '\n';
+    await appendFile(file, notifStep);
+    await vi.waitFor(() => expect(state.agyForeground.hasInteractiveContinuation()).toBe(false), { timeout: 5000 });
+
+    const answerText = 'Answer to your earlier question(s):\nChoose?\n\nOption A';
+    await provider.send(id, answerText);
+    await vi.waitFor(() => expect(state.agyForeground.hasBoundInput(state.turnGeneration)).toBe(false), { timeout: 5000 });
+    await (provider as any).promptTerminals.get(state);
+
+    const genericAnswer = JSON.stringify({
+      step_index: 7871,
+      type: 'GENERIC',
+      status: 'DONE',
+      source: 'MODEL',
+      content: `Created At: 2026-12-25T20:51:45+08:00\nCompleted At: 2026-12-25T20:53:09+08:00\nDuration: 1m24s\nA1: # Recent project memory (reference only)\n\n${answerText}`,
+    }) + '\n';
+    const toolStep = JSON.stringify({
+      step_index: 7873,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      source: 'MODEL',
+      content: '',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo hi' } }],
+    }) + '\n';
+    const toolDone = JSON.stringify({
+      step_index: 7874,
+      type: 'GENERIC',
+      status: 'DONE',
+      source: 'MODEL',
+      content: 'Created At: 2026-12-25T20:53:10+08:00\nCompleted At: 2026-12-25T20:53:11+08:00\nDuration: 1s\nCommand exited with code 0',
+    }) + '\n';
+    const finalReply = JSON.stringify({
+      step_index: 7875,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      source: 'MODEL',
+      content: 'ANSWER REPLIED OK',
+    }) + '\n';
+
+    if (mode === 'append') {
+      await appendFile(file, genericAnswer + toolStep + toolDone + finalReply);
+    } else {
+      const tmp = `${file}.tmp`;
+      const { readFile: rf, writeFile: wf } = await import('node:fs/promises');
+      const prev = await rf(file, 'utf8');
+      await wf(tmp, prev.replace(notifStep, genericAnswer + notifStep) + toolStep + toolDone + finalReply);
+      await rename(tmp, file);
+    }
+
+    await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    expect(done.mock.calls[1][1].content).toBe('ANSWER REPLIED OK');
+    expect(errors).not.toHaveBeenCalled();
+    expect(provider.getSessionDiagnostics(id)?.promptInFlight).toBe(false);
+  });
+  it('still rejects foreign GENERIC ask_question answer after intervening USER_EXPLICIT notification', async () => {
+    const { provider, root } = await setup('native-child-no-owned-output');
+    const id = await route(provider), done = vi.fn(), errors = vi.fn(), deltas = vi.fn();
+    provider.onComplete(done);
+    provider.onError(errors);
+    provider.onDelta(deltas);
+    const { AgyForegroundOwnership } = await import('../../src/agent/agy-foreground-ownership.js');
+    const state = (provider as any).sessions.get(id);
+    state.agyForeground = new AgyForegroundOwnership(200);
+
+    await provider.send(id, 'open-question');
+    await vi.waitFor(() => expect(state.agyForeground?.authoritative).toBe(true), { timeout: 5000 });
+    await (provider as any).promptTerminals.get(state);
+    const native = state.acpSessionId;
+    const file = path.join(root, '.gemini/antigravity-cli/brain', native, '.system_generated/logs/transcript_full.jsonl');
+
+    await appendFile(file,
+      JSON.stringify({
+        step_index: 7870,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        source: 'MODEL',
+        content: 'Pick an option',
+        tool_calls: [{ name: 'ask_question', args: { questions: [{ question: 'Choose?' }] } }],
+      }) + '\n');
+    await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1), { timeout: 5000 });
+
+    await appendFile(file,
+      JSON.stringify({
+        step_index: 7872,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        source: 'USER_EXPLICIT',
+        content: '<USER_REQUEST>\n[daemon notification]\n</USER_REQUEST>',
+      }) + '\n');
+    await vi.waitFor(() => expect(state.agyForeground.hasInteractiveContinuation()).toBe(false), { timeout: 5000 });
+
+    await provider.send(id, 'Answer to your earlier question(s):\nChoose?\n\nOption A');
+    await (provider as any).promptTerminals.get(state);
+
+    await appendFile(file,
+      JSON.stringify({
+        step_index: 7871,
+        type: 'GENERIC',
+        status: 'DONE',
+        source: 'MODEL',
+        content: 'Created At: 2026-12-25T20:51:45+08:00\nCompleted At: 2026-12-25T20:53:09+08:00\nDuration: 1m24s\nA1: Answer to your earlier question(s):\nDifferent?\n\nOption B',
+      }) + '\n' +
+      JSON.stringify({
+        step_index: 7873,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        source: 'MODEL',
+        content: 'FOREIGN OUTPUT',
+      }) + '\n');
+
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    expect(errors.mock.calls[0][1].message).toContain('could not be attributed');
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(deltas.mock.calls.some(([, d]) => d.delta === 'FOREIGN OUTPUT')).toBe(false);
+    expect(provider.getSessionDiagnostics(id)?.promptInFlight).toBe(false);
+  });
+  it.each(['middle-truncated','plain-text'] as const)('recovers ask_question reply via GENERIC(DONE) end-to-end (%s)', async (kind) => {
+    const { provider, root } = await setup('native-child-no-owned-output');
+    const id = await route(provider), done = vi.fn(), errors = vi.fn();
+    provider.onComplete(done);
+    provider.onError(errors);
+    const { AgyForegroundOwnership } = await import('../../src/agent/agy-foreground-ownership.js');
+    const state = (provider as any).sessions.get(id);
+    state.agyForeground = new AgyForegroundOwnership(1500);
+
+    await provider.send(id, 'open-question');
+    await vi.waitFor(() => expect(state.agyForeground?.authoritative).toBe(true), { timeout: 5000 });
+    await (provider as any).promptTerminals.get(state);
+    const native = state.acpSessionId;
+    const file = path.join(root, '.gemini/antigravity-cli/brain', native, '.system_generated/logs/transcript_full.jsonl');
+
+    await appendFile(file,
+      JSON.stringify({
+        step_index: 1193,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        source: 'MODEL',
+        content: 'Confirm next step?',
+        tool_calls: [{ name: 'ask_question', args: { questions: [{ question: 'Proceed?' }] } }],
+      }) + '\n');
+    await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    // Clear anchor to ensure attribution relies strictly on GENERIC(DONE) positive proof.
+    state.agyForeground.clearInteractiveAnchor();
+
+    const cloudPrefix = '# Cloud skill documents (read on demand)\n<cloud-skill-docs advisory="true">\n- [CloudDoc: Alpha Runbook.md | id=cdoc_alpha123] Reference guidance for alpha ops.\n</cloud-skill-docs>';
+    const sentPrompt = kind === 'middle-truncated'
+      ? `${cloudPrefix}\n\n${'Background detail. '.repeat(20)}\n\nPlease ship option B`
+      : 'Add a max withdrawable amount field next to the payout input';
+    await provider.send(id, sentPrompt);
+    await (provider as any).promptTerminals.get(state);
+
+    const genericContent = kind === 'middle-truncated'
+      ? `Created At: 2026-12-20T19:39:54+08:00\nCompleted At: 2026-12-20T20:03:10+08:00\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/out.txt\n\nHere is a preview with the middle of the output truncated:\nDuration: 23m16s\nA1: ${cloudPrefix}\n<truncated 1200 of 1600 bytes from the middle of the output>\nPlease ship option B`
+      : `Created At: 2026-12-22T10:00:00+08:00\nCompleted At: 2026-12-22T10:01:12+08:00\nDuration: 1m12s\nA1: # Recent project memory (reference only)\n<recent-project-memory advisory="true">\n- [recent] (proj:demo) Payout UI note.\n</recent-project-memory>\n\n${sentPrompt}`;
+
+    await appendFile(file,
+      JSON.stringify({
+        step_index: 1194,
+        type: 'GENERIC',
+        status: 'DONE',
+        source: 'MODEL',
+        content: genericContent,
+      }) + '\n' +
+      JSON.stringify({
+        step_index: 1195,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        source: 'MODEL',
+        content: `RECOVERED ${kind}`,
+      }) + '\n');
+
+    await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    expect(done.mock.calls[1][1].content).toBe(`RECOVERED ${kind}`);
+    expect(errors).not.toHaveBeenCalled();
+    expect(provider.getSessionDiagnostics(id)?.promptInFlight).toBe(false);
+  });
   it('does not time out on a final ask_question tool response with empty content',async()=>{
     const {provider,root}=await setup('native-child-no-owned-output');const id=await route(provider),done=vi.fn(),errors=vi.fn();provider.onComplete(done);provider.onError(errors);
     await provider.send(id,'launch');

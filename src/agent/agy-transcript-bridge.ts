@@ -19,8 +19,89 @@ export interface AgyTranscriptCursor {
   byteOffset: number;
 }
 const BACKGROUND_TASK_RUNNING_RE = /Tool is running as a background task with task id:/i;
+const AGY_ASK_QUESTION_GENERIC_HEADER_RE =
+  /^Created At: [^\r\n]+\r?\nCompleted At: [^\r\n]+\r?\n(?:The tool's output was truncated due to being too long\.[^\r\n]*\r?\n\r?\nHere is a preview with the middle of the output truncated:\r?\n)?Duration: [^\r\n]+\r?\n(?=A1: )/;
+const AGY_ASK_QUESTION_ANSWER_BLOCK_RE = /^A([1-9]\d*): /;
+const AGY_ASK_QUESTION_MIDDLE_TRUNC_RE =
+  /\r?\n<truncated \d+(?: of \d+)? bytes from the middle of the output>\r?\n/;
+const AGY_NON_INTERACTIVE_PREFIX_RE = /^Command exited with code\b/i;
 const isFiniteNonNegative = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+export interface AgyInteractiveAnswerPayload {
+  body: string;
+  sections: string[];
+  middleTruncated: boolean;
+  prefix?: string;
+  suffix?: string;
+}
+
+/**
+ * Parse AG native `ask_question` GENERIC completion rows strictly.
+ * Requires the exact `Created At:` / `Completed At:` timing header, optionally
+ * followed by AG's middle-truncation notice, then `Duration:` and sequential
+ * `A1: `, `A2: `, ... blocks so ordinary tool outputs never match.
+ */
+export function extractAgyInteractiveAnswerPayload(
+  row: AgyTranscriptRow,
+): AgyInteractiveAnswerPayload | undefined {
+  if (row.type !== 'GENERIC') return undefined;
+  if (row.source !== 'MODEL') return undefined;
+  const normalizedStatus = typeof row.status === 'string' ? row.status.trim().toUpperCase() : '';
+  if (normalizedStatus && normalizedStatus !== 'DONE') return undefined;
+  const content = row.content;
+  if (typeof content !== 'string') return undefined;
+
+  const headerMatch = AGY_ASK_QUESTION_GENERIC_HEADER_RE.exec(content);
+  if (!headerMatch) return undefined;
+  const afterHeader = content.slice(headerMatch[0].length);
+  const bodyWithoutPrefix = afterHeader.slice('A1: '.length);
+  if (AGY_NON_INTERACTIVE_PREFIX_RE.test(bodyWithoutPrefix.trimStart())) return undefined;
+
+  const truncMatch = AGY_ASK_QUESTION_MIDDLE_TRUNC_RE.exec(bodyWithoutPrefix);
+  if (truncMatch) {
+    const prefix = bodyWithoutPrefix.slice(0, truncMatch.index).trimEnd();
+    const suffix = bodyWithoutPrefix.slice(truncMatch.index + truncMatch[0].length).trimStart();
+    if (!prefix || !suffix) return undefined;
+    return {
+      body: bodyWithoutPrefix.trim(),
+      sections: [bodyWithoutPrefix.trim()],
+      middleTruncated: true,
+      prefix,
+      suffix,
+    };
+  }
+
+  const lines = afterHeader.split(/\r?\n/);
+  const sections: string[] = [];
+  let expectedIndex = 1;
+  let currentLines: string[] | undefined;
+  for (const line of lines) {
+    const blockMatch = AGY_ASK_QUESTION_ANSWER_BLOCK_RE.exec(line);
+    if (blockMatch && Number(blockMatch[1]) === expectedIndex) {
+      if (currentLines) sections.push(currentLines.join('\n').trim());
+      currentLines = [line.slice(blockMatch[0].length)];
+      expectedIndex += 1;
+      continue;
+    }
+    if (!currentLines) return undefined;
+    currentLines.push(line);
+  }
+  if (currentLines) sections.push(currentLines.join('\n').trim());
+  const nonEmpty = sections.filter(section => section.length > 0);
+  if (nonEmpty.length === 0) return undefined;
+  return {
+    body: nonEmpty[0],
+    sections: nonEmpty,
+    middleTruncated: false,
+  };
+}
+
+export function isAgyAskQuestionGenericAnswerRow(row: AgyTranscriptRow): boolean {
+  const normalizedStatus = typeof row.status === 'string' ? row.status.trim().toUpperCase() : '';
+  if (normalizedStatus !== 'DONE') return false;
+  return extractAgyInteractiveAnswerPayload(row) !== undefined;
+}
 
 export function isAgyTranscriptCancelStatus(rowStatus?: string): boolean {
   const normalized = typeof rowStatus === 'string' ? rowStatus.trim().toUpperCase() : '';
@@ -66,6 +147,7 @@ export class AgyTranscriptBridge {
   private partial = '';
   private decoder = new StringDecoder('utf8');
   private lastStep = -1;
+  private deliveredAskAnswerGenericSteps = new Set<number>();
   private latestUsage?: AgyStepUsage;
   private watched?: { dir: string; ino: number; dev: number };
   private fileWatched?: { ino: number; dev: number };
@@ -317,8 +399,16 @@ export class AgyTranscriptBridge {
           this.parsedBytes = rowByteEnd;
           let row: AgyTranscriptRow;
           try { row = JSON.parse(line) as AgyTranscriptRow; } catch { continue; }
-          if (!Number.isSafeInteger(row.step_index) || row.step_index <= this.lastStep) continue;
+          if (!Number.isSafeInteger(row.step_index)) continue;
           const normalizedStatus = typeof row.status === 'string' ? row.status.trim().toUpperCase() : '';
+          const isAskAnswerGenericDone = row.type === 'GENERIC'
+            && normalizedStatus === 'DONE'
+            && isAgyAskQuestionGenericAnswerRow(row);
+          if (row.step_index <= this.lastStep) {
+            if (!isAskAnswerGenericDone || this.deliveredAskAnswerGenericSteps.has(row.step_index)) {
+              continue;
+            }
+          }
           const allowTerminalErrorOrCancel = (
             row.type === 'SYSTEM_ERROR'
             || row.type === 'GENERIC'
@@ -327,7 +417,8 @@ export class AgyTranscriptBridge {
             && normalizedStatus === 'RUNNING'
             && BACKGROUND_TASK_RUNNING_RE.test(row.content ?? '');
           if (normalizedStatus !== 'DONE' && !allowRunningBackgroundTask && !allowTerminalErrorOrCancel) continue;
-          this.lastStep = row.step_index;
+          if (isAskAnswerGenericDone) this.deliveredAskAnswerGenericSteps.add(row.step_index);
+          this.lastStep = Math.max(this.lastStep, row.step_index);
           if (isAgyCompactionTranscriptRow(row)) {
             this.latestUsage = undefined;
           } else if (

@@ -63,7 +63,7 @@ vi.mock('node:fs',async original=>{
     },
   };
 });
-import {AgyTranscriptBridge,agyTranscriptFile} from '../../src/agent/agy-transcript-bridge.js';
+import {AgyTranscriptBridge,agyTranscriptFile,extractAgyInteractiveAnswerPayload,isAgyAskQuestionGenericAnswerRow} from '../../src/agent/agy-transcript-bridge.js';
 const roots:string[]=[],bridges:AgyTranscriptBridge[]=[];
 afterEach(async()=>{watchGate.dropDirectoryEvents=false;watchGate.dropFileEvents=false;streamGate.pauseNext=false;streamGate.entered=false;streamGate.release?.();streamGate.release=undefined;for(const b of bridges.splice(0))b.close();for(const p of roots.splice(0))await rm(p,{recursive:true,force:true});});
 const row=(step_index:number,content='reply',status='DONE')=>JSON.stringify({step_index,type:'PLANNER_RESPONSE',status,content})+'\n';
@@ -348,6 +348,79 @@ describe('AG native transcript event bridge',()=>{
    watchGate.lastFileWatchCb!('rename',path.basename(file));
    expect(watchGate.fileWatcherCloses-baseFileCloses).toBe(3);
    expect(watchGate.fileWatchCount-baseFileWatches).toBe(3);
+ });
+
+ it('delivers newly completed out-of-order ask_question GENERIC(DONE) rows exactly once across appends and rotations while keeping other out-of-order rows dropped',async()=>{
+   const home=await mkdtemp(path.join(tmpdir(),'imcodes-ag-ask-ooo-'));roots.push(home);
+   const file=agyTranscriptFile(home,'ask-out-of-order')!;await mkdir(path.dirname(file),{recursive:true});
+   const askGeneric=(step_index:number,body:string,status='DONE')=>JSON.stringify({
+     step_index,
+     type:'GENERIC',
+     source:'MODEL',
+     status,
+     content:`Created At: 2026-12-25T20:51:45+08:00\nCompleted At: 2026-12-25T20:53:09+08:00\nDuration: 1m24s\n${body}`,
+   })+'\n';
+   const historicalAsk=askGeneric(100,'A1: Answer to your earlier question(s):\nOld?\n\nYes');
+   await writeFile(file,historicalAsk+row(7870,'Ask?'));
+
+   const cb=vi.fn(),b=new AgyTranscriptBridge(file,cb);bridges.push(b);
+   await b.start(false);
+   expect(cb).not.toHaveBeenCalled();
+
+   // Intervening USER_INPUT advances lastStep to 7872.
+   await appendFile(file,JSON.stringify({step_index:7872,type:'USER_INPUT',source:'USER_EXPLICIT',status:'DONE',content:'<USER_REQUEST>\nnotification\n</USER_REQUEST>'})+'\n');
+   await b.flush();
+   expect(cb.mock.calls.map(([r])=>r.step_index)).toEqual([7872]);
+
+   // Stale out-of-order non-ask rows and non-DONE ask rows must remain dropped.
+   await appendFile(file,[
+     row(7869,'stale planner'),
+     JSON.stringify({step_index:7871,type:'GENERIC',source:'MODEL',status:'RUNNING',content:'Created At: 2026-12-25T20:51:45+08:00\nCompleted At: 2026-12-25T20:53:09+08:00\nDuration: 1m24s\nA1: pending'}),
+     JSON.stringify({step_index:7871,type:'GENERIC',source:'MODEL',status:'DONE',content:'Command exited with code 0\nA1: fake'}),
+     askGeneric(7871,'A1: Answer to your earlier question(s):\nChoose?\n\nOption A','ERROR'),
+   ].join('\n')+'\n');
+   await b.flush();
+   expect(cb.mock.calls.map(([r])=>r.step_index)).toEqual([7872]);
+
+   // Newly completed ask_question GENERIC(DONE) with step_index < lastStep (7871 < 7872)
+   // MUST be delivered once with its live byteOffset without regressing lastStep.
+   const liveAsk=askGeneric(7871,'A1: Answer to your earlier question(s):\nChoose?\n\nOption A');
+   await appendFile(file,liveAsk);
+   await b.flush();
+   expect(cb).toHaveBeenCalledTimes(2);
+   expect(cb.mock.calls[1][0]).toMatchObject({step_index:7871,type:'GENERIC',status:'DONE'});
+   expect(cb.mock.calls[1][1].byteOffset).toBeGreaterThan(cb.mock.calls[0][1].byteOffset);
+
+   // Duplicate liveAsk and historicalAsk on atomic rotation must NOT replay.
+   await appendFile(file,liveAsk);
+   await b.flush();
+   expect(cb).toHaveBeenCalledTimes(2);
+
+   await rename(file,file+'.old');
+   await writeFile(file,historicalAsk+row(7870,'Ask?')+liveAsk+JSON.stringify({step_index:7872,type:'USER_INPUT',source:'USER_EXPLICIT',status:'DONE',content:'<USER_REQUEST>\nnotification\n</USER_REQUEST>'})+'\n'+row(7873,'final'));
+   await b.flush();
+   expect(cb.mock.calls.map(([r])=>r.step_index)).toEqual([7872,7871,7873]);
+
+   // Also verify atomic rename delivering a brand-new out-of-order 7874 before higher 7875.
+   await appendFile(file,row(7875,'higher'));
+   await b.flush();
+   const newAsk=askGeneric(7874,'A1: Answer to your earlier question(s):\nSecond?\n\nOption B');
+   await rename(file,file+'.old2');
+   await writeFile(file,historicalAsk+row(7870,'Ask?')+liveAsk+newAsk+row(7875,'higher'));
+   await b.flush();
+   expect(cb.mock.calls.map(([r])=>r.step_index)).toEqual([7872,7871,7873,7875,7874]);
+
+   // Direct parser contract checks (including Incident #1 middle-truncated & non-MODEL rejection).
+   expect(extractAgyInteractiveAnswerPayload({step_index:1,type:'GENERIC',source:'MODEL',status:'DONE',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: first\nline 2\nA2: second'})?.sections).toEqual(['first\nline 2','second']);
+   expect(extractAgyInteractiveAnswerPayload({step_index:1,type:'GENERIC',source:'MODEL',status:'DONE',content:"Created At: t1\nCompleted At: t2\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/out.txt\n\nHere is a preview with the middle of the output truncated:\nDuration: 23m16s\nA1: head content\n<truncated 1200 of 1800 bytes from the middle of the output>\ntail answer"})).toMatchObject({
+     middleTruncated:true,
+     prefix:'head content',
+     suffix:'tail answer',
+   });
+   expect(extractAgyInteractiveAnswerPayload({step_index:1,type:'GENERIC',source:'MODEL',status:'DONE',content:'Command exited with code 0\nA1: spoof'})).toBeUndefined();
+   expect(extractAgyInteractiveAnswerPayload({step_index:1,type:'GENERIC',source:'SYSTEM',status:'DONE',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: ok'})).toBeUndefined();
+   expect(isAgyAskQuestionGenericAnswerRow({step_index:1,type:'GENERIC',source:'MODEL',status:'DONE',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: ok'})).toBe(true);
+   expect(isAgyAskQuestionGenericAnswerRow({step_index:1,type:'GENERIC',source:'MODEL',status:'ERROR',content:'Created At: t1\nCompleted At: t2\nDuration: 3s\nA1: ok'})).toBe(false);
  });
 
 });
