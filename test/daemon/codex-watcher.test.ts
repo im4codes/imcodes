@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { mkdtemp, writeFile, mkdir, rm } from 'fs/promises';
+import { mkdtemp, writeFile, mkdir, rm, stat, utimes } from 'fs/promises';
 import { readFileSync } from 'fs';
 
 // ── Mock timelineEmitter ──────────────────────────────────────────────────────
@@ -530,21 +530,23 @@ describe('startWatching — file-based integration', () => {
     await startWatchingSpecificFile('session-int', file1);
 
     // Ensure file2 has a strictly newer mtime (CI filesystems may have low mtime resolution)
-    await new Promise((r) => setTimeout(r, 100));
+    const file1Stat = await stat(file1);
+    const nextMtime = file1Stat.mtimeMs / 1000 + 2;
 
     await writeFile(file2, [
       sessionMetaLine(join(tmpDir, 'proj-a')),
       userMessageLine('followed after rollover'),
     ].join('\n') + '\n');
+    await utimes(file2, nextMtime, nextMtime);
 
     // fs.watch notification can be slow on CI — use a generous timeout
     await waitUntil(() =>
       vi.mocked(timelineEmitter.emit).mock.calls.some(
         (call) => call[0] === 'session-int' && call[1] === 'user.message' && (call[2] as any).text === 'followed after rollover',
       ),
-      8000,
+      15_000,
     );
-  }, 10000);
+  }, 25_000);
 });
 
 // ── parseLine — function_call / function_call_output (Codex tool calls) ────────

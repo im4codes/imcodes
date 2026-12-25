@@ -2432,7 +2432,8 @@ describe('bounded supervision worktree GC', () => {
     // Distinct payload ensures a distinct commit SHA even within the same second so it enters Tier-3 (not worktreeResultCache).
     await writeFile(join(wtMiss2, 'big.txt'), makePayload('pair_only_2', 'target = pair_only_2'));
     git(['add', 'big.txt'], wtMiss2);
-    git(['commit', '-q', '-m', 'Update big file'], wtMiss2);
+    const distinctAuthorDate = new Date((Number(git(['show', '-s', '--format=%at', cMiss])) + 60) * 1000).toISOString();
+    git(['commit', '-q', '--date', distinctAuthorDate, '-m', 'Update big file'], wtMiss2);
     const cMiss2 = git(['rev-parse', 'HEAD'], wtMiss2);
     expect(cMiss2).not.toBe(cMiss);
     expect(await listTaskPairCommitsNotInAnyBranch(wtMiss2, base, { cache: hitCache })).toEqual([cMiss2]);

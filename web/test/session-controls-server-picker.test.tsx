@@ -53,7 +53,7 @@ vi.mock('../src/api/agent-skills.js', () => ({
   listAgentSkills: vi.fn(async () => []),
 }));
 
-import { SessionControls } from '../src/components/SessionControls.js';
+import { SessionControls, readComposerElementText } from '../src/components/SessionControls.js';
 
 const quickData: UseQuickDataResult = {
   data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
@@ -178,7 +178,7 @@ describe('SessionControls inline : / ： server picker', () => {
     await waitFor(() => {
       expect(container.querySelector('.controls-server-picker')).toBeNull();
     });
-    expect(input.textContent).toBe('::(srv-k1)-(k1-srv) ');
+    expect(readComposerElementText(input)).toBe('::(srv-k1)-(k1-srv) ');
     expect(onSend).not.toHaveBeenCalled();
 
     // Open again, Escape closes picker without clearing input
@@ -201,7 +201,7 @@ describe('SessionControls inline : / ： server picker', () => {
     await waitFor(() => {
       expect(container.querySelector('.controls-server-picker')).toBeNull();
     });
-    expect(input.textContent).toBe('hello ::(srv-gz)-(gz-36) ');
+    expect(readComposerElementText(input)).toBe('hello ::(srv-gz)-(gz-36) ');
   });
 
   it('replaces mid-sentence :query without deleting trailing text', async () => {
@@ -216,8 +216,8 @@ describe('SessionControls inline : / ： server picker', () => {
     await waitFor(() => {
       expect(container.querySelector('.controls-server-picker')).toBeNull();
     });
-    expect(input.textContent).toContain('帮我去 ::(srv-mini)-(mini)');
-    expect(input.textContent).toContain('检查一下');
+    expect(readComposerElementText(input)).toContain('帮我去 ::(srv-mini)-(mini)');
+    expect(readComposerElementText(input)).toContain('检查一下');
   });
 
   it('does not falsely trigger on prose colons, times, URLs, double colons, existing markers, paste, or IME composition', async () => {
@@ -302,7 +302,7 @@ describe('SessionControls inline : / ： server picker', () => {
     await waitFor(() => {
       expect(container.querySelector('.at-picker')).toBeNull();
     });
-    expect(input.textContent).toBe('::(srv-mini)-(mini) ');
+    expect(readComposerElementText(input)).toBe('::(srv-mini)-(mini) ');
   });
 
   it('closes an open server picker on manual paste fallback (execCommand=false, no input event) so subsequent Enter sends normally', async () => {

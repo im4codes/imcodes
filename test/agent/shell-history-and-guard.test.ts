@@ -764,12 +764,12 @@ describe('shell history isolation & prompt-injection guard', () => {
     expect(loginOut).toContain('FLAGS=yes:yes:yes:yes');
   });
 
-  it('real interactive fish with shared config.fish keeps sh1/sh2/shared isolated and cleans only target session file', () => {
+  function setupRealFishFixture(suffix: string) {
     const fishCheck = spawnSync('which', ['fish'], { encoding: 'utf8' });
-    if (fishCheck.status !== 0 || !fishCheck.stdout.trim()) return;
+    if (fishCheck.status !== 0 || !fishCheck.stdout.trim()) return null;
     const fishBin = fishCheck.stdout.trim();
 
-    const fakeHome = join(stateDir, 'fish-home');
+    const fakeHome = join(stateDir, `fish-home-${suffix}`);
     const fakeCfg = join(fakeHome, '.config', 'fish');
     const fakeSharedData = join(fakeHome, '.local', 'share', 'fish');
     const fakeUserXdgData = join(fakeHome, 'custom-xdg-data');
@@ -788,30 +788,6 @@ describe('shell history isolation & prompt-injection guard', () => {
       'set -gx FISH_CFG_MARKER yes\nset -gx fish_history fish\n',
       'utf8',
     );
-
-    const driver = new ShellDriver();
-    const s1 = 'deck_sub_fish_real1';
-    const s2 = 'deck-sub-fish-real2';
-    const sUnset = 'deck_sub_fish_unset';
-    const cmd1 = driver.buildLaunchCommand(s1, { shellBin: fishBin });
-    const cmd2 = driver.buildLaunchCommand(s2, { shellBin: fishBin });
-    const cmdUnset = driver.buildLaunchCommand(sUnset, { shellBin: fishBin });
-
-    vi.stubEnv('XDG_DATA_HOME', fakeUserXdgData);
-    const env1 = shellHistoryEnv(s1, 'shell', fishBin);
-    const env2 = shellHistoryEnv(s2, 'shell', fishBin);
-    const origXdg = process.env.XDG_DATA_HOME;
-    delete process.env.XDG_DATA_HOME;
-    let envUnset: Record<string, string>;
-    try {
-      envUnset = shellHistoryEnv(sUnset, 'shell', fishBin);
-    } finally {
-      if (origXdg !== undefined) process.env.XDG_DATA_HOME = origXdg;
-    }
-
-    const hist1 = resolveFishHistoryFilePath(s1)!;
-    const hist2 = resolveFishHistoryFilePath(s2)!;
-    const histUnset = resolveFishHistoryFilePath(sUnset)!;
 
     const runInteractiveFish = (launchCmd: string, extraEnv: Record<string, string>, commands: string[]) =>
       runInteractivePtyShell({
@@ -832,6 +808,26 @@ describe('shell history isolation & prompt-injection guard', () => {
     const childReadCmd =
       'python3 -c "import os; print(\'SET=\' + str(\'XDG_DATA_HOME\' in os.environ) + \':\' + open(os.path.join(os.environ.get(\'XDG_DATA_HOME\', os.path.expanduser(\'~/.local/share\')), \'myapp\', \'token.txt\')).read())"';
 
+    return { fishBin, fakeSharedData, fakeUserXdgData, sharedFishHist, runInteractiveFish, childReadCmd };
+  }
+
+  it('real interactive fish with shared config.fish keeps sh1/sh2/shared isolated and cleans only target session file', () => {
+    const fixture = setupRealFishFixture('xdg');
+    if (!fixture) return;
+    const { fishBin, fakeUserXdgData, sharedFishHist, runInteractiveFish, childReadCmd } = fixture;
+
+    const driver = new ShellDriver();
+    const s1 = 'deck_sub_fish_real1';
+    const s2 = 'deck-sub-fish-real2';
+    const cmd1 = driver.buildLaunchCommand(s1, { shellBin: fishBin });
+    const cmd2 = driver.buildLaunchCommand(s2, { shellBin: fishBin });
+
+    vi.stubEnv('XDG_DATA_HOME', fakeUserXdgData);
+    const env1 = shellHistoryEnv(s1, 'shell', fishBin);
+    const env2 = shellHistoryEnv(s2, 'shell', fishBin);
+    const hist1 = resolveFishHistoryFilePath(s1)!;
+    const hist2 = resolveFishHistoryFilePath(s2)!;
+
     const out1 = runInteractiveFish(cmd1, env1, [
       'echo CFG=$FISH_CFG_MARKER HIST=$fish_history',
       childReadCmd,
@@ -839,13 +835,9 @@ describe('shell history isolation & prompt-injection guard', () => {
     ]);
     const out2 = runInteractiveFish(cmd2, env2, ['history', 'echo ONLY_IN_FISH_2']);
     const out1Restart = runInteractiveFish(cmd1, env1, ['history']);
-    const outUnset1 = runInteractiveFish(cmdUnset, envUnset, [childReadCmd, 'echo ONLY_IN_FISH_UNSET']);
-    const outUnsetRestart = runInteractiveFish(cmdUnset, envUnset, ['history']);
 
     expect(out1).toContain(`CFG=yes HIST=${resolveFishHistoryName(s1)}`);
     expect(out1).toContain('SET=True:ORIG_XDG_READ_OK');
-    expect(outUnset1).toContain('SET=False:DEFAULT_LOCAL_READ_OK');
-    expect(outUnsetRestart).toContain('ONLY_IN_FISH_UNSET');
     expect(out2).not.toContain('SHARED_FISH_UNTOUCHED');
     expect(out2).not.toContain('ONLY_IN_FISH_1');
     expect(out1Restart).toContain('ONLY_IN_FISH_1');
@@ -853,18 +845,45 @@ describe('shell history isolation & prompt-injection guard', () => {
     expect(out1Restart).not.toContain('ONLY_IN_FISH_2');
     expect(readFileSync(sharedFishHist, 'utf8')).toBe('- cmd: echo SHARED_FISH_UNTOUCHED\n  when: 1700000000\n');
     expect(existsSync(join(fakeUserXdgData, 'fish', `${resolveFishHistoryName(s1)}_history`))).toBe(false);
-    expect(existsSync(join(fakeSharedData, `${resolveFishHistoryName(sUnset)}_history`))).toBe(false);
     expect(readFileSync(hist1, 'utf8')).toContain('ONLY_IN_FISH_1');
     expect(readFileSync(hist1, 'utf8')).not.toContain('ONLY_IN_FISH_2');
     expect(readFileSync(hist2, 'utf8')).toContain('ONLY_IN_FISH_2');
     expect(readFileSync(hist2, 'utf8')).not.toContain('ONLY_IN_FISH_1');
-    expect(readFileSync(histUnset, 'utf8')).toContain('ONLY_IN_FISH_UNSET');
 
     // Closing s1 deletes only s1's Fish history file, preserving s2's file.
     cleanupShellHistoryFile(s1);
     expect(existsSync(hist1)).toBe(false);
     expect(existsSync(hist2)).toBe(true);
-  });
+  }, 45_000);
+
+  it('real interactive fish with XDG_DATA_HOME unset keeps session history isolated and persists across restart', () => {
+    const fixture = setupRealFishFixture('unset');
+    if (!fixture) return;
+    const { fishBin, fakeSharedData, sharedFishHist, runInteractiveFish, childReadCmd } = fixture;
+
+    const driver = new ShellDriver();
+    const sUnset = 'deck_sub_fish_unset';
+    const cmdUnset = driver.buildLaunchCommand(sUnset, { shellBin: fishBin });
+
+    const origXdg = process.env.XDG_DATA_HOME;
+    delete process.env.XDG_DATA_HOME;
+    let envUnset: Record<string, string>;
+    try {
+      envUnset = shellHistoryEnv(sUnset, 'shell', fishBin);
+    } finally {
+      if (origXdg !== undefined) process.env.XDG_DATA_HOME = origXdg;
+    }
+
+    const histUnset = resolveFishHistoryFilePath(sUnset)!;
+    const outUnset1 = runInteractiveFish(cmdUnset, envUnset, [childReadCmd, 'echo ONLY_IN_FISH_UNSET']);
+    const outUnsetRestart = runInteractiveFish(cmdUnset, envUnset, ['history']);
+
+    expect(outUnset1).toContain('SET=False:DEFAULT_LOCAL_READ_OK');
+    expect(outUnsetRestart).toContain('ONLY_IN_FISH_UNSET');
+    expect(readFileSync(sharedFishHist, 'utf8')).toBe('- cmd: echo SHARED_FISH_UNTOUCHED\n  when: 1700000000\n');
+    expect(existsSync(join(fakeSharedData, `${resolveFishHistoryName(sUnset)}_history`))).toBe(false);
+    expect(readFileSync(histUnset, 'utf8')).toContain('ONLY_IN_FISH_UNSET');
+  }, 45_000);
 
   it.each([
     { label: 'bash', useCtty: false, rawInput: 'exit\n' },

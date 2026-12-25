@@ -62,7 +62,7 @@ vi.mock('../src/hooks/useMachines.js', async (importOriginal) => {
   };
 });
 
-import { SessionControls, computeTargetMachineDropdownStyle } from '../src/components/SessionControls.js';
+import { SessionControls, computeTargetMachineDropdownStyle, readComposerElementText } from '../src/components/SessionControls.js';
 import { loadMachineGroup, saveMachineGroup } from '../src/machine-grouping.js';
 
 const quickData: UseQuickDataResult = {
@@ -188,7 +188,7 @@ describe('SessionControls — inline ^ machine group tabs, arrow switching & mem
     await waitFor(() => expect(picker.textContent).toContain('Ops Alpha'));
     fireEvent.keyDown(editor, { key: 'ArrowDown' });
     fireEvent.keyDown(editor, { key: 'Enter' });
-    expect(editor.textContent).toContain('^^(1000000003)-(Ops Beta)');
+    expect(readComposerElementText(editor)).toContain('^^(1000000003)-(Ops Beta)');
   });
 
   it('prevents blur on chip mousedown, filters within chosen group, and ignores Tab/Enter when empty', async () => {
@@ -233,7 +233,7 @@ describe('SessionControls — inline ^ machine group tabs, arrow switching & mem
     expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-lab"]')).toBeNull();
     expect(refetchMachinesSpy).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(editor, { key: 'Tab' });
-    expect(editor.textContent).toContain('^^(1000000004)-(Lab Box)');
+    expect(readComposerElementText(editor)).toContain('^^(1000000004)-(Lab Box)');
   });
 
   it('reuses remembered group on reopen and falls back to direct without overwriting missing stored group', async () => {
@@ -1478,7 +1478,7 @@ describe('Target Machine button & pinned entries', () => {
 
     fireEvent.keyDown(editor, { key: 'Enter' });
     await waitFor(() => {
-      expect(editor.textContent).toContain('^^(1000000101)-(Build Alpha)');
+      expect(readComposerElementText(editor)).toContain('^^(1000000101)-(Build Alpha)');
     });
   });
 

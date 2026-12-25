@@ -67,7 +67,7 @@ vi.mock('../src/api/agent-skills.js', () => ({
   listAgentSkills: (...args: unknown[]) => listAgentSkillsMock(...args),
 }));
 
-import { SessionControls, matchInlineAliasTrigger, matchInlineSkillTrigger } from '../src/components/SessionControls.js';
+import { SessionControls, matchInlineAliasTrigger, matchInlineSkillTrigger, readComposerElementText } from '../src/components/SessionControls.js';
 
 const quickData: UseQuickDataResult = {
   data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
@@ -177,7 +177,7 @@ describe('inline skill trigger', () => {
     typeInto(editor, '$w');
     await waitFor(() => expect(container.querySelector('[data-skill-name="writer"]')).toBeTruthy());
     fireEvent.click(container.querySelector('[data-skill-name="writer"]')!);
-    expect(editor.textContent).toContain('$$(writer@team/skills)');
+    expect(readComposerElementText(editor)).toContain('$$(writer@team/skills)');
   });
 });
 
@@ -333,7 +333,7 @@ describe('SessionControls — inline ; autocomplete', () => {
 
       fireEvent.keyDown(editor, { key: 'Enter' });
       expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
-      expect(editor.textContent).toBe('run ;;(deploy)');
+      expect(readComposerElementText(editor)).toBe('run ;;(deploy)');
       await waitFor(() => expect(container.querySelector('.controls-alias-picker')).toBeNull());
     } finally {
       (document as { execCommand?: unknown }).execCommand = origExecCommand;
