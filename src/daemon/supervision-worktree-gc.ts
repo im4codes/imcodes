@@ -959,6 +959,101 @@ async function readTier3CommitMetadata(
   }
 }
 
+function normalizeDiffForTier3(rawDiff: string): string {
+  const out: string[] = [];
+  let inFileHeader = false;
+  for (const line of rawDiff.split('\n')) {
+    const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (clean.startsWith('diff --git ')) {
+      inFileHeader = true;
+      out.push(clean);
+      continue;
+    }
+    if (clean.startsWith('@@ ')) {
+      inFileHeader = false;
+      continue;
+    }
+    if (inFileHeader && clean.startsWith('index ')) {
+      continue;
+    }
+    out.push(clean);
+  }
+  return out.join('\n').trimEnd();
+}
+
+async function readNormalizedCommitPatchSignature(
+  repoPath: string,
+  sha: string,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<string | undefined> {
+  const key = sha.toLowerCase();
+  if (cache?.tier3NormalizedPatchBySha.has(key)) {
+    return cache.tier3NormalizedPatchBySha.get(key);
+  }
+  const timeoutMs = tier3TimeoutMsForTests ?? TIER3_TIMEOUT_MS;
+  const maxBuffer = tier3MaxBufferBytesForTests ?? TIER3_MAX_BUFFER_BYTES;
+  const endObserve = observeGitStart('diff-tree', ['--no-commit-id', '--root', '-p', '--unified=0', '--binary', '--no-renames']);
+  const run = (async (): Promise<string | undefined> => {
+    try {
+      const result = await execFileAsync(
+        'git',
+        [
+          '-c', 'core.quotePath=false',
+          'diff-tree',
+          '--no-commit-id',
+          '--root',
+          '-p',
+          '--no-renames',
+          '--no-ext-diff',
+          '--no-color',
+          '--binary',
+          '--unified=0',
+          sha,
+        ],
+        { cwd: repoPath, timeout: timeoutMs, maxBuffer, encoding: 'utf8' },
+      );
+      const normalized = normalizeDiffForTier3(result.stdout);
+      if (!normalized) return undefined;
+      return createHash('sha256').update(normalized).digest('hex');
+    } catch {
+      return undefined;
+    } finally {
+      endObserve();
+    }
+  })();
+  if (cache) cache.tier3NormalizedPatchBySha.set(key, run);
+  return run;
+}
+
+async function isCommitAncestorOfTip(
+  repoPath: string,
+  sha: string,
+  tip: string,
+  commonDir: string,
+  cache?: TaskPairBranchPatchCacheImpl,
+): Promise<boolean> {
+  const lowerSha = sha.toLowerCase();
+  const lowerTip = tip.toLowerCase();
+  if (lowerSha === lowerTip) return true;
+  const key = `${commonDir}\0${lowerSha}\0${lowerTip}`;
+  if (cache?.tier3AncestorByPair.has(key)) {
+    return (await cache.tier3AncestorByPair.get(key)) === true;
+  }
+  const promise = runGit(repoPath, ['merge-base', '--is-ancestor', lowerSha, lowerTip]).then((res) => res.ok);
+  if (cache) cache.tier3AncestorByPair.set(key, promise);
+  return promise;
+}
+
+async function filterEvidenceOnlyCommits(
+  repoPath: string,
+  remaining: string[],
+): Promise<string[]> {
+  if (remaining.length === 0) return [];
+  const commitMeta = await readTier3CommitMetadata(repoPath, remaining);
+  if (!commitMeta) return remaining;
+  return remaining.filter((hash) => commitMeta.get(hash.toLowerCase())?.isEvidence !== true);
+}
+
 function streamTier3BranchIndex(
   repoPath: string,
   snapshotTips: readonly string[],
@@ -977,7 +1072,8 @@ function streamTier3BranchIndex(
       '--stdin',
       '--no-merges',
       '--no-renames',
-      `--max-count=${maxCommits}`,
+      // Request one extra record so hitting the limit is detected deterministically and fails safe.
+      `--max-count=${maxCommits + 1}`,
       '--format=%x1e%H%x1f%s%x1f%b%x1d',
       '--name-only',
     ];
@@ -1028,8 +1124,15 @@ function streamTier3BranchIndex(
       const stdout = Buffer.concat(chunks).toString('utf8');
       const subjectFilesKeyToShas = new Map<string, string[]>();
       const pickedFromEntries: Array<{ src: string; sha: string }> = [];
+      let recordCount = 0;
       for (const record of stdout.split('\x1e')) {
         if (!record) continue;
+        recordCount += 1;
+        if (recordCount > maxCommits) {
+          // Branch history exceeded `--max-count`: treat index as truncated and fail safe.
+          finish(undefined);
+          return;
+        }
         const filesSep = record.lastIndexOf('\x1d');
         if (filesSep < 0) {
           finish(undefined);
@@ -1148,9 +1251,16 @@ async function filterTier3IntegratedCommits(
   const branchIndex = await getTier3BranchIndex(repoPath, integrationRefs, anchor, cache);
   if (!branchIndex) return best;
 
+  const commonDir = await resolveGitCommonDir(repoPath, cache);
   const integrationRefSet = new Set(integrationRefs.map((entry) => entry.ref));
   const coveredRefsByCommit = new Map<string, Set<string>>();
   const candidateRefNames = new Set<string>();
+  const refsByName = new Map<string, TaskPairBranchRef[]>();
+  for (const entry of integrationRefs) {
+    const list = refsByName.get(entry.ref);
+    if (list) list.push(entry);
+    else refsByName.set(entry.ref, [entry]);
+  }
 
   for (const hash of nonEvidenceAll) {
     const lowerHash = hash.toLowerCase();
@@ -1164,8 +1274,17 @@ async function filterTier3IntegratedCommits(
     }
     if (meta.subject.length > 0 && meta.files.length > 0) {
       const shas = branchIndex.subjectFilesKeyToShas.get(makeSubjectFilesKey(meta.subject, meta.files));
-      if (shas) {
-        for (const sha of shas) matchedBranchShas.add(sha);
+      if (shas && shas.length > 0) {
+        const pairPatchSig = await readNormalizedCommitPatchSignature(repoPath, hash, cache);
+        if (pairPatchSig !== undefined) {
+          for (const sha of shas) {
+            if (matchedBranchShas.has(sha)) continue;
+            const branchPatchSig = await readNormalizedCommitPatchSignature(repoPath, sha, cache);
+            if (branchPatchSig !== undefined && branchPatchSig === pairPatchSig) {
+              matchedBranchShas.add(sha);
+            }
+          }
+        }
       }
     }
     if (matchedBranchShas.size === 0) continue;
@@ -1173,7 +1292,21 @@ async function filterTier3IntegratedCommits(
     if (!containing) return best;
     const validRefs = new Set<string>();
     for (const ref of containing) {
-      if (integrationRefSet.has(ref)) {
+      if (!integrationRefSet.has(ref)) continue;
+      // Verify against the immutable snapshot tip SHA captured in `integrationRefs` (not live ref state)
+      // so a branch moving mid-scan can never splice Tier-2 and Tier-3 coverage from two different tips.
+      const snapshotEntries = refsByName.get(ref) ?? [];
+      let containedInSnapshot = false;
+      for (const snap of snapshotEntries) {
+        for (const matchedSha of matchedBranchShas) {
+          if (await isCommitAncestorOfTip(repoPath, matchedSha, snap.tip, commonDir, cache)) {
+            containedInSnapshot = true;
+            break;
+          }
+        }
+        if (containedInSnapshot) break;
+      }
+      if (containedInSnapshot) {
         validRefs.add(ref);
         candidateRefNames.add(ref);
       }
@@ -1212,6 +1345,8 @@ class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
   readonly patchIndexBuildTailByCommonDir = new Map<string, Promise<void>>();
   readonly tier3IndexByCommonDirTips = new Map<string, CommonDirTier3Index>();
   readonly tier3IndexBuildTailByCommonDirTips = new Map<string, Promise<void>>();
+  readonly tier3NormalizedPatchBySha = new Map<string, Promise<string | undefined>>();
+  readonly tier3AncestorByPair = new Map<string, Promise<boolean>>();
   readonly registeredWorktrees: Array<{ worktreePath: string; baseRevision: string }> = [];
 
   registerWorktreeBase(worktreePath: string, baseRevision: string): void {
@@ -1797,7 +1932,7 @@ export async function listTaskPairCommitsNotInAnyBranch(
     // Exclude ephemeral pair-private branches (`refs/heads/pair/*`) from cherry-pick integration targets
     // so sibling active/unmerged pair branches neither count as integrated nor cause O(W * B) cherry scans.
     const integrationRefs = activeListing.refs.filter((entry) => !isEphemeralPairBranchRef(entry.ref));
-    if (integrationRefs.length === 0) return hashes;
+    if (integrationRefs.length === 0) return filterEvidenceOnlyCommits(repoPath, hashes);
 
     const { primaryRefs, remainingRefs } = dedupeBranchRefsByTip(integrationRefs);
     const allDedupedRefs = [...primaryRefs, ...remainingRefs];

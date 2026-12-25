@@ -1920,7 +1920,10 @@ describe('bounded supervision worktree GC', () => {
     git(['branch', 'pair/sibling', base]);
     const wtEph = join(root, 'wtEph');
     git(['worktree', 'add', '-q', wtEph, 'pair/sibling']);
-    await writeFile(join(wtEph, 'eph.txt'), 'pair only variant\n');
+    await writeFile(join(wtEph, 'eph-shift.txt'), 'distinct parent\n');
+    git(['add', 'eph-shift.txt'], wtEph);
+    git(['commit', '-q', '-m', 'ephemeral shift'], wtEph);
+    await writeFile(join(wtEph, 'eph.txt'), 'pair only\n');
     git(['add', '-A'], wtEph);
     git(['commit', '-q', '-m', 'ephemeral only edit'], wtEph);
     resetTaskPairCommitCacheForTests();
@@ -1957,7 +1960,7 @@ describe('bounded supervision worktree GC', () => {
     git(['commit', '-q', '-m', 'split feat one'], wtSplit);
     const cSplit1 = git(['rev-parse', 'HEAD'], wtSplit);
     git(['cherry-pick', cSplit1]);
-    await writeFile(join(wtSplit, 'split-two.txt'), 'two variant\n');
+    await writeFile(join(wtSplit, 'split-two.txt'), 'two\n');
     git(['add', '-A'], wtSplit);
     git(['commit', '-q', '-m', 'split feat two'], wtSplit);
     const cSplit2 = git(['rev-parse', 'HEAD'], wtSplit);
@@ -1993,6 +1996,115 @@ describe('bounded supervision worktree GC', () => {
     expect(r1).toEqual([]);
     expect(r4).toEqual([c4]);
     expect(branchScanCalls).toHaveLength(1);
+
+    // 11. Same subject + same file set with DIFFERENT content MUST NOT match (retained!)
+    const wtSameFile = join(root, 'wtSameFile');
+    git(['worktree', 'add', '--detach', '-q', wtSameFile, base]);
+    await writeFile(join(wtSameFile, 'shared.txt'), 'pair only\n');
+    git(['add', 'shared.txt'], wtSameFile);
+    git(['commit', '-q', '-m', 'same subject same file'], wtSameFile);
+    const cPairOnly = git(['rev-parse', 'HEAD'], wtSameFile);
+    await writeFile(join(repo, 'shared.txt'), 'dev only\n');
+    git(['add', 'shared.txt']);
+    git(['commit', '-q', '-m', 'same subject same file']);
+    setTaskPairGitObserverForTests(undefined);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wtSameFile, base)).toEqual([cPairOnly]);
+
+    // 12. Hitting --max-count limit (even when latest commit matches) MUST fail safe and retain
+    setTier3BranchScanLimitsForTests({ maxCommits: 1 });
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt1, base)).toEqual([c1]);
+    setTier3BranchScanLimitsForTests(undefined);
+
+    // 13. Branch ref moving mid-scan MUST NOT splice coverage from two different tips
+    const spliceRoot = await makeRoot('supervision-tier3-splice-');
+    const spliceRepo = join(spliceRoot, 'repo');
+    await mkdir(spliceRepo, { recursive: true });
+    const sgit = (args: string[], cwd = spliceRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    sgit(['init', '-q', '-b', 'dev']);
+    sgit(['config', 'user.email', 'gc@example.test']);
+    sgit(['config', 'user.name', 'GC Test']);
+    const spliceFile = 'splice.txt';
+    await writeFile(join(spliceRepo, spliceFile), Array.from({ length: 20 }, (_, i) => `row ${i}`).join('\n') + '\n');
+    sgit(['add', spliceFile]);
+    sgit(['commit', '-q', '-m', 'splice seed']);
+    const sBase = sgit(['rev-parse', 'HEAD']);
+
+    const wtSplice = join(spliceRoot, 'wtSplice');
+    sgit(['worktree', 'add', '--detach', '-q', wtSplice, sBase]);
+    await writeFile(
+      join(wtSplice, spliceFile),
+      Array.from({ length: 20 }, (_, i) => (i === 10 ? 'row 10 splice' : `row ${i}`)).join('\n') + '\n',
+    );
+    sgit(['add', spliceFile], wtSplice);
+    sgit(['commit', '-q', '-m', 'splice part one'], wtSplice);
+    await writeFile(join(wtSplice, 'second.txt'), 'second part\n');
+    sgit(['add', 'second.txt'], wtSplice);
+    sgit(['commit', '-q', '-m', 'splice part two'], wtSplice);
+    const sPart2 = sgit(['rev-parse', 'HEAD'], wtSplice);
+
+    // `feature` gets shifted-context part one; `dev` gets only part two (exact patch-id).
+    sgit(['branch', 'feature', sBase]);
+    const wtFeat = join(spliceRoot, 'wtFeat');
+    sgit(['worktree', 'add', '-q', wtFeat, 'feature']);
+    await writeFile(
+      join(wtFeat, spliceFile),
+      Array.from({ length: 20 }, (_, i) => {
+        if (i === 8) return 'row 8 shifted';
+        if (i === 9) return 'row 9 shifted';
+        if (i === 10) return 'row 10 splice';
+        return `row ${i}`;
+      }).join('\n') + '\n',
+    );
+    sgit(['add', spliceFile], wtFeat);
+    sgit(['commit', '-q', '-m', 'splice part one'], wtFeat);
+    const featTip = sgit(['rev-parse', 'HEAD'], wtFeat);
+    // `dev` gets ONLY part two (exact patch-id), NOT part one. Detach HEAD so observer can move `refs/heads/dev`.
+    sgit(['cherry-pick', sPart2], spliceRepo);
+    const devOldTip = sgit(['rev-parse', 'HEAD'], spliceRepo);
+    sgit(['checkout', '-q', '--detach', devOldTip], spliceRepo);
+
+    let movedDev = false;
+    setTaskPairGitObserverForTests((ev) => {
+      if (!movedDev && ev.phase === 'start' && ev.subcommand === 'log' && ev.args.includes('--stdin')) {
+        movedDev = true;
+        sgit(['branch', '-f', 'dev', featTip]);
+      }
+    });
+    resetTaskPairCommitCacheForTests();
+    const spliceRes = await listTaskPairCommitsNotInAnyBranch(wtSplice, sBase);
+    setTaskPairGitObserverForTests(undefined);
+    expect(movedDev).toBe(true);
+    expect(spliceRes).toHaveLength(1);
+
+    // 14. Zero non-ephemeral branches still filters evidence-only and preserves real unmerged work
+    const noBranchRoot = await makeRoot('supervision-tier3-nobranch-');
+    const nbRepo = join(noBranchRoot, 'repo');
+    await mkdir(nbRepo, { recursive: true });
+    const ngit = (args: string[], cwd = nbRepo) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    ngit(['init', '-q', '-b', 'dev']);
+    ngit(['config', 'user.email', 'gc@example.test']);
+    ngit(['config', 'user.name', 'GC Test']);
+    await writeFile(join(nbRepo, 'init.txt'), 'init\n');
+    ngit(['add', 'init.txt']);
+    ngit(['commit', '-q', '-m', 'init']);
+    const nbBase = ngit(['rev-parse', 'HEAD']);
+    ngit(['checkout', '-q', '--detach', nbBase]);
+    ngit(['branch', '-D', 'dev']);
+    ngit(['branch', 'pair/only-ephemeral', nbBase]);
+    await writeFile(join(nbRepo, 'ev.log'), 'scratch\n');
+    ngit(['add', 'ev.log']);
+    ngit(['commit', '-q', '-m', 'evidence: scratch report']);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(nbRepo, nbBase)).toEqual([]);
+
+    await writeFile(join(nbRepo, 'real.txt'), 'real work\n');
+    ngit(['add', 'real.txt']);
+    ngit(['commit', '-q', '-m', 'real unmerged work']);
+    const nbReal = ngit(['rev-parse', 'HEAD']);
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(nbRepo, nbBase)).toEqual([nbReal]);
   });
 
   it('uses 0ms retention for cancelled task pairs in resolveTaskPairWorktree', async () => {
