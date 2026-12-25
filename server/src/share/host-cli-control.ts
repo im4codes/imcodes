@@ -11,6 +11,7 @@ import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
 import {
   HOST_CLI_POLICY_CACHE_TTL_MS,
+  scopeKeysForAdmissionCheck,
   withSubCacheLookup,
   type CachedHostCliPolicy,
 } from './machine-admission-cache.js';
@@ -235,6 +236,18 @@ function cloneEnabledHostCliControlPolicy(
  * Shared human participant turns (`authorityKind === 'participant'`) and invalid
  * turn authorities NEVER inherit host CLI control.
  */
+export async function resolveHostCliControlPolicyFresh(
+  db: Database,
+  input: {
+    sourceServerId?: string | null;
+    sourceOwnerUserId?: string | null;
+    authorityKind?: 'absent' | 'owner' | 'participant' | 'invalid';
+    now?: number;
+  },
+): Promise<HostCliControlPolicy> {
+  return resolveHostCliControlPolicyInternal(db, input, true);
+}
+
 export async function resolveHostCliControlPolicy(
   db: Database,
   input: {
@@ -243,6 +256,19 @@ export async function resolveHostCliControlPolicy(
     authorityKind?: 'absent' | 'owner' | 'participant' | 'invalid';
     now?: number;
   },
+): Promise<HostCliControlPolicy> {
+  return resolveHostCliControlPolicyInternal(db, input, false);
+}
+
+async function resolveHostCliControlPolicyInternal(
+  db: Database,
+  input: {
+    sourceServerId?: string | null;
+    sourceOwnerUserId?: string | null;
+    authorityKind?: 'absent' | 'owner' | 'participant' | 'invalid';
+    now?: number;
+  },
+  bypassCache: boolean,
 ): Promise<HostCliControlPolicy> {
   const sourceServerId = input.sourceServerId?.trim();
   const sourceOwnerUserId = input.sourceOwnerUserId?.trim();
@@ -370,9 +396,11 @@ export async function resolveHostCliControlPolicy(
     'hostCliPolicy',
     `${sourceServerId}\u0000${sourceOwnerUserId}`,
     now,
-    { serverIds: [sourceServerId], userIds: [sourceOwnerUserId], userIdsKnown: true, teamIdsKnown: false },
+    { serverIds: [sourceServerId], userIds: [sourceOwnerUserId], serverIdsKnown: true, userIdsKnown: true, teamIdsKnown: false },
     loadPolicy,
     {
+      bypass: bypassCache,
+      dbEpochScopeKeys: scopeKeysForAdmissionCheck({ sourceServerId, userId: sourceOwnerUserId }),
       isValidHit: (cached) => cached.pluginRef === pluginRef,
       toCache: (policy) => (policy.enabled
         ? {

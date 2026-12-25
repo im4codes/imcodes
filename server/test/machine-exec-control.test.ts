@@ -227,12 +227,12 @@ describe('machine exec list & stop routes + WsBridge round-trip', () => {
         settled.push({ correlationId, outcome });
       },
     };
-    vi.spyOn(sharedMachineAuthority, 'admitMachineAction').mockResolvedValue({
-      ok: true,
+    const mockAllow = {
+      ok: true as const,
       action: MACHINE_ACTION.EXEC,
       subject: {
-        accessRole: 'owner',
-        accessSource: 'owner',
+        accessRole: 'owner' as const,
+        accessSource: 'owner' as const,
         execGranted: true,
         execEnabled: true,
         participantTurn: false,
@@ -248,7 +248,9 @@ describe('machine exec list & stop routes + WsBridge round-trip', () => {
         access_source: 'owner',
         exec_granted: true,
       } as never,
-    });
+    };
+    vi.spyOn(sharedMachineAuthority, 'admitMachineAction').mockResolvedValue(mockAllow);
+    vi.spyOn(sharedMachineAuthority, 'admitMachineActionFresh').mockResolvedValue(mockAllow);
 
     const app = buildTestControlApp(db, intentStore);
 

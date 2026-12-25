@@ -35,6 +35,10 @@ import { API_KEY_SCOPE_BIND_ONLY, normalizeApiKeyScope, type ApiKeyScope } from 
 import { enforceDaemonTokenRoute } from './daemon-token-policy.js';
 import {
   DAEMON_AUTH_CACHE_TTL_MS,
+  MACHINE_ADMISSION_DB_GLOBAL_SCOPE,
+  captureMachineAdmissionEpoch,
+  recordAuthDbEpoch,
+  recordAuthEpochSnapshot,
   withSubCacheLookup,
   type CachedDaemonAuth,
 } from '../share/machine-admission-cache.js';
@@ -440,9 +444,9 @@ async function computeBearerOutcome(
       return { outcome: 'valid', auth: { userId: server.user_id, nodeRole } };
     };
     const now = Date.now();
-    const lookup = bypassDaemonCache
-      ? await loadDaemonCredential()
-      : (await withSubCacheLookup<CachedDaemonAuth, DaemonLookupResult>(
+    const lookupRes = bypassDaemonCache
+      ? { result: await loadDaemonCredential(), hit: false, coalesced: false, dbEpoch: null as number | null }
+      : await withSubCacheLookup<CachedDaemonAuth, DaemonLookupResult>(
           c.env.DB,
           'daemonAuth',
           `${daemonServerId}\u0000${tokenHash}`,
@@ -450,6 +454,7 @@ async function computeBearerOutcome(
           { serverIds: [daemonServerId], userIdsKnown: false, teamIdsKnown: true },
           loadDaemonCredential,
           {
+            dbEpochScopeKeys: [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${daemonServerId}`],
             toCache: (res) => (res.outcome === 'valid'
               ? {
                   value: { userId: res.auth.userId, nodeRole: res.auth.nodeRole },
@@ -459,20 +464,26 @@ async function computeBearerOutcome(
               : null),
             fromCache: (cached) => ({ outcome: 'valid', auth: cached }),
           },
-        )).result;
+        );
+    const lookup = lookupRes.result;
     if (lookup.outcome === 'revoked') return { auth: null };
     if (lookup.outcome === 'owner_disabled') return { auth: null, denied: lookup.denied };
     if (lookup.outcome === 'valid') {
       enforceDaemonTokenRoute(c.req, daemonServerId, lookup.auth.nodeRole);
-      return {
-        auth: {
-          userId: lookup.auth.userId,
-          role: 'owner' as Role,
-          credentialKind: 'daemon',
-          nodeRole: lookup.auth.nodeRole,
-          serverId: daemonServerId,
-        },
+      const auth: AuthContext = {
+        userId: lookup.auth.userId,
+        role: 'owner' as Role,
+        credentialKind: 'daemon',
+        nodeRole: lookup.auth.nodeRole,
+        serverId: daemonServerId,
       };
+      recordAuthEpochSnapshot(auth, captureMachineAdmissionEpoch(c.env.DB, {
+        sourceServerId: daemonServerId,
+        targetServerId: '',
+        userId: lookup.auth.userId,
+      }));
+      recordAuthDbEpoch(auth, lookupRes.dbEpoch);
+      return { auth };
     }
   }
 

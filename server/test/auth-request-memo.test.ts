@@ -109,8 +109,12 @@ describe('request-scoped resolveAuthOutcome memoization', () => {
       },
     });
     expect(res.status).toBe(200);
-    // Daemon preflight (index.ts) + route requireAuth() share the single DB query for this request
-    expect(queryOne).toHaveBeenCalledTimes(1);
+    // Daemon preflight (index.ts) + route requireAuth() share the single server-auth DB query for this request.
+    // On cold daemon auth, the only extra queryOne call is the monotonic machine_admission_epochs read.
+    const serverLookups = queryOne.mock.calls.filter(([sql]) => String(sql).toLowerCase().includes('from servers where id'));
+    const otherLookups = queryOne.mock.calls.filter(([sql]) => !String(sql).toLowerCase().includes('from servers where id'));
+    expect(serverLookups).toHaveLength(1);
+    expect(otherLookups.every(([sql]) => String(sql).toLowerCase().includes('from machine_admission_epochs'))).toBe(true);
   });
 
   it('never caches auth state across separate HTTP requests so user disable takes immediate effect', async () => {

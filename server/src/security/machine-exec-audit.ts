@@ -54,6 +54,80 @@ export async function createMachineExecAuditIntent(
   if (result.changes !== 1) throw new Error('machine_exec_audit_intent_not_persisted');
 }
 
+function isMissingAdmissionEpochTableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === '42P01') return true;
+  const msg = (err as { message?: unknown }).message;
+  return typeof msg === 'string' && /relation ["']?machine_admission_epochs["']? does not exist/i.test(msg);
+}
+
+/**
+ * Persist dispatch intent AND read the current monotonic `machine_admission_epochs` sum
+ * for the given scope keys in a single round trip (zero extra auth/routing DB reads).
+ */
+export async function createMachineExecAuditIntentWithEpoch(
+  db: Database,
+  intent: MachineExecAuditIntent,
+  admissionScopeKeys: readonly string[],
+  authScopeKeys?: readonly string[],
+): Promise<{ admissionEpoch: number | null; authEpoch: number | null }> {
+  if (admissionScopeKeys.length === 0 || typeof (db as { queryOne?: unknown }).queryOne !== 'function') {
+    await createMachineExecAuditIntent(db, intent);
+    return { admissionEpoch: null, authEpoch: null };
+  }
+  const effectiveAuthScopeKeys = authScopeKeys && authScopeKeys.length > 0 ? authScopeKeys : admissionScopeKeys;
+  try {
+    const row = await db.queryOne<{ admission_epoch?: number | string | null; auth_epoch?: number | string | null }>(
+      `INSERT INTO machine_exec_audit
+         (correlation_id, user_id, source_server_id, target_server_id,
+          command_sha256, command_length, shell, outcome, created_at, updated_at,
+          action, decision, delegated_actor_user_id, access_source)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $8, $9, 'allowed', $10, $11)
+       RETURNING (
+         SELECT COALESCE(SUM(epoch), 0)::bigint
+           FROM machine_admission_epochs
+          WHERE scope_key = ANY($12::text[])
+       ) AS admission_epoch, (
+         SELECT COALESCE(SUM(epoch), 0)::bigint
+           FROM machine_admission_epochs
+          WHERE scope_key = ANY($13::text[])
+       ) AS auth_epoch`,
+      [
+        intent.correlationId,
+        intent.userId,
+        intent.sourceServerId,
+        intent.targetServerId,
+        intent.commandSha256,
+        intent.commandLength,
+        intent.shell,
+        intent.now,
+        intent.action ?? MACHINE_ACTION.EXEC,
+        intent.delegatedActorUserId ?? null,
+        intent.accessSource ?? null,
+        [...admissionScopeKeys],
+        [...effectiveAuthScopeKeys],
+      ],
+    );
+    if (!row) throw new Error('machine_exec_audit_intent_not_persisted');
+    const parse = (raw: unknown): number | null => (
+      typeof raw === 'number'
+        ? (Number.isFinite(raw) ? raw : null)
+        : (typeof raw === 'string' && raw.trim().length > 0 && Number.isFinite(Number(raw)) ? Number(raw) : null)
+    );
+    return {
+      admissionEpoch: parse(row.admission_epoch),
+      authEpoch: row.auth_epoch === undefined ? null : parse(row.auth_epoch),
+    };
+  } catch (err) {
+    if (isMissingAdmissionEpochTableError(err)) {
+      await createMachineExecAuditIntent(db, intent);
+      return { admissionEpoch: null, authEpoch: null };
+    }
+    throw err;
+  }
+}
+
 /**
  * Update the same semantic row after dispatch. Callers must log update failures,
  * but MUST NOT turn an already-dispatched command into a retry-safe HTTP error.

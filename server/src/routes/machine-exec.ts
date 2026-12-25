@@ -2,8 +2,11 @@ import { Hono, type Context } from 'hono';
 import { randomBytes, createHash } from 'node:crypto';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
-import { resolveAuth } from '../security/authorization.js';
-import { createMachineExecAuditIntent, updateMachineExecAuditResult } from '../security/machine-exec-audit.js';
+import { resolveAuth, resolveAuthOutcomeFresh } from '../security/authorization.js';
+import {
+  createMachineExecAuditIntentWithEpoch,
+  updateMachineExecAuditResult,
+} from '../security/machine-exec-audit.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
@@ -51,16 +54,24 @@ import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../../shared/shared-machine-authority.js';
-import { admitMachineAction, isTurnAuthorityGrantActive } from '../share/shared-machine-authority.js';
+import { admitMachineActionFresh, isTurnAuthorityGrantActive } from '../share/shared-machine-authority.js';
 import {
+  MachineAdmissionCacheOverloadedError,
+  MACHINE_ADMISSION_DB_GLOBAL_SCOPE,
   captureMachineAdmissionEpoch,
+  getAdmissionDbEpoch,
   getAdmissionExpiry,
+  getAuthDbEpoch,
+  getAuthEpochSnapshot,
+  invalidateMachineAdmissionCache,
+  isAuthEpochSnapshotFresh,
   isMachineAdmissionSnapshotFresh,
+  scopeKeysForAdmissionCheck,
   type MachineAdmissionEpochSnapshot,
 } from '../share/machine-admission-cache.js';
 import { gateMachineAction } from '../security/machine-action-gate.js';
 import { MACHINE_ACTION, MACHINE_ACTION_RATE_LIMIT, MACHINE_DENIAL_REASON } from '../../../shared/machine-access-policy.js';
-import { resolveMachineTargetServerId } from '../share/machine-access.js';
+import { resolveMachineTargetServerId, resolveMachineTargetServerIdFresh } from '../share/machine-access.js';
 
 /** Extra time the relay waits beyond the node's own timeout before giving up (F: deadline ≥ node timeout). */
 const DEFAULT_RELAY_DEADLINE_BUFFER_MS = 30_000;
@@ -137,7 +148,11 @@ export interface ExecIntentStore {
     /** The share participant whose turn this was, and where the actor's access came from (owner / share / group). */
     delegatedActorUserId?: string;
     accessSource?: string | null;
-  }): Promise<void>;
+    /** Scope keys checked atomically in the same INSERT ... RETURNING when supported by the DB. */
+    admissionScopeKeys?: readonly string[];
+    /** Source-auth scope keys checked atomically in the same INSERT ... RETURNING when supported by the DB. */
+    authScopeKeys?: readonly string[];
+  }): Promise<void | { admissionEpoch?: number | null; authEpoch?: number | null }>;
   /** Update the SAME `correlationId` record with the truthful terminal outcome after dispatch. */
   settle(db: Database, correlationId: string, outcome: RemoteExecOutcome, result: {
     exitCode: number | null;
@@ -283,9 +298,33 @@ function parseFiniteAccessExpiry(raw: unknown): number | undefined {
   return undefined;
 }
 
+const MAX_AUTHORITATIVE_RECHECK_ATTEMPTS = 2;
+
+async function settleRefusedIntent(
+  db: Database,
+  intentStore: ExecIntentStore | undefined,
+  correlationId: string,
+  targetId: string,
+  logLabel: string,
+): Promise<void> {
+  if (!intentStore) return;
+  await intentStore.settle(db, correlationId, 'not_dispatched', {
+    exitCode: null,
+    timedOut: false,
+    durationMs: 0,
+  }).catch((err) => logger.error({ serverId: targetId, correlationId, err }, logLabel));
+}
+
 async function verifyAdmissionAfterIntent(
-  c: Pick<Context<{ Bindings: Env }>, 'env' | 'header'>,
+  c: Pick<Context<{ Bindings: Env }>, 'env' | 'req' | 'header'>,
   params: {
+    sourceServerId: string;
+    userId: string;
+    targetReference: string;
+    authEpoch: MachineAdmissionEpochSnapshot | undefined;
+    authDbEpoch: number | null | undefined;
+    targetSnapshotBefore: MachineAdmissionEpochSnapshot;
+    admissionSnapshotBefore: MachineAdmissionEpochSnapshot;
     admissionInput: {
       token: string | undefined;
       signingKey: string;
@@ -299,7 +338,8 @@ async function verifyAdmissionAfterIntent(
       target: { user_id: string; access_expires_at: number | null };
       delegatedActorUserId?: string;
     };
-    snapshotBefore: MachineAdmissionEpochSnapshot;
+    intentAdmissionEpoch: number | null | undefined;
+    intentAuthEpoch: number | null | undefined;
     intentStore?: ExecIntentStore;
     correlationId: string;
     targetId: string;
@@ -309,44 +349,117 @@ async function verifyAdmissionAfterIntent(
   const nowAfterIntent = Date.now();
   const targetAccessExpiry = parseFiniteAccessExpiry(params.operational.target.access_expires_at);
   const admissionExpiry = getAdmissionExpiry(params.operational);
-  const tokenLive = !params.admissionInput.token || isTurnAuthorityGrantActive(params.admissionInput.token, nowAfterIntent);
-  const expiryValid = (targetAccessExpiry === undefined || targetAccessExpiry > nowAfterIntent)
-    && (admissionExpiry === undefined || admissionExpiry > nowAfterIntent);
-  const snapshotFresh = isMachineAdmissionSnapshotFresh(c.env.DB, params.snapshotBefore, {
-    sourceServerId: params.admissionInput.authenticatedSourceServerId,
+  const admissionDbEpoch = getAdmissionDbEpoch(params.operational);
+  const targetOwnerUserId = params.operational.target.user_id === params.userId ? params.userId : undefined;
+  const epochIds = {
+    sourceServerId: params.sourceServerId,
     targetServerId: params.targetId,
-    userId: params.admissionInput.sourceOwnerUserId,
-    targetOwnerUserId: params.operational.target.user_id === params.admissionInput.sourceOwnerUserId
-      ? params.admissionInput.sourceOwnerUserId
-      : undefined,
+    userId: params.userId,
+    targetOwnerUserId,
     delegatedActorUserId: params.operational.delegatedActorUserId,
-  });
+  };
 
-  if (tokenLive && expiryValid && snapshotFresh) {
+  const authFresh = isAuthEpochSnapshotFresh(c.env.DB, params.authEpoch, {
+    sourceServerId: params.sourceServerId,
+    userId: params.userId,
+  });
+  const targetFresh = isMachineAdmissionSnapshotFresh(c.env.DB, params.targetSnapshotBefore, epochIds);
+  const admissionFresh = isMachineAdmissionSnapshotFresh(c.env.DB, params.admissionSnapshotBefore, epochIds);
+  const tokenLive = !params.admissionInput.token || isTurnAuthorityGrantActive(params.admissionInput.token, nowAfterIntent);
+  // Missing metadata (e.g. from a test spy or bypassed helper) must NEVER take the fast path.
+  const expiryValid = admissionExpiry !== undefined
+    && admissionExpiry > nowAfterIntent
+    && (targetAccessExpiry === undefined || targetAccessExpiry > nowAfterIntent);
+
+  let dbEpochFresh = true;
+  if (params.intentAdmissionEpoch !== null && params.intentAdmissionEpoch !== undefined) {
+    if (
+      admissionDbEpoch === null
+      || admissionDbEpoch === undefined
+      || params.intentAdmissionEpoch > admissionDbEpoch
+    ) {
+      dbEpochFresh = false;
+    }
+  }
+  if (params.intentAuthEpoch !== null && params.intentAuthEpoch !== undefined) {
+    if (
+      params.authDbEpoch === null
+      || params.authDbEpoch === undefined
+      || params.intentAuthEpoch > params.authDbEpoch
+    ) {
+      dbEpochFresh = false;
+    }
+  }
+  if (!dbEpochFresh) {
+    invalidateMachineAdmissionCache(c.env.DB, {
+      serverIds: [params.sourceServerId, params.targetId],
+      userIds: [params.userId, params.operational.target.user_id],
+      ...(params.operational.delegatedActorUserId ? { all: true } : {}),
+      reason: 'db_epoch_mismatch',
+    });
+  }
+
+  if (authFresh && targetFresh && admissionFresh && tokenLive && expiryValid && dbEpochFresh) {
     return { ok: true };
   }
 
-  // Fallback kill-switch recheck: something invalidated, expired, or changed while intent was being persisted.
-  const recheck = await admitMachineAction(c.env.DB, { ...params.admissionInput, now: nowAfterIntent });
-  if (!recheck.ok) {
-    if (params.intentStore) {
-      await params.intentStore.settle(c.env.DB, params.correlationId, 'not_dispatched', {
-        exitCode: null,
-        timedOut: false,
-        durationMs: 0,
-      }).catch((err) => logger.error({ serverId: params.targetId, correlationId: params.correlationId, err }, params.logLabel));
+  // Authoritative fallback: re-verify source daemon Bearer, target resolution, and admission/CLI policy bypassing ALL caches.
+  for (let attempt = 0; attempt < MAX_AUTHORITATIVE_RECHECK_ATTEMPTS; attempt += 1) {
+    const attemptNow = Date.now();
+    const attemptSnapshot = captureMachineAdmissionEpoch(c.env.DB, {
+      sourceServerId: params.sourceServerId,
+      targetServerId: params.targetId,
+      userId: params.userId,
+      targetOwnerUserId: params.operational.target.user_id,
+    });
+
+    const freshAuth = await resolveAuthOutcomeFresh(c);
+    if (
+      !freshAuth.auth
+      || freshAuth.auth.credentialKind !== 'daemon'
+      || freshAuth.auth.nodeRole !== NODE_ROLE.FULL
+      || freshAuth.auth.serverId !== params.sourceServerId
+      || freshAuth.auth.userId !== params.userId
+    ) {
+      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+      return { ok: false, reason: 'scoped_auth', error: 'source_auth_invalidated' };
     }
-    if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
-      c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+
+    const freshTargetId = await resolveMachineTargetServerIdFresh(c.env.DB, params.targetReference);
+    if (!freshTargetId || freshTargetId !== params.targetId || freshTargetId === params.sourceServerId) {
+      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+      return { ok: false, reason: 'target_forbidden', error: 'target_changed_or_revoked' };
     }
-    const recheckReason: MachineExecHttpReason = recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
-      ? 'exec_disabled'
-      : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
-        ? 'scoped_auth'
-        : 'target_forbidden';
-    return { ok: false, reason: recheckReason, error: recheck.reason };
+
+    const recheck = await admitMachineActionFresh(c.env.DB, { ...params.admissionInput, now: attemptNow });
+    if (!recheck.ok) {
+      await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+      if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      }
+      const recheckReason: MachineExecHttpReason = recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
+        ? 'exec_disabled'
+        : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+          ? 'scoped_auth'
+          : 'target_forbidden';
+      return { ok: false, reason: recheckReason, error: recheck.reason };
+    }
+
+    // If another invalidation fired DURING this slow recheck, retry once (bounded).
+    const stillFresh = isMachineAdmissionSnapshotFresh(c.env.DB, attemptSnapshot, {
+      sourceServerId: params.sourceServerId,
+      targetServerId: params.targetId,
+      userId: params.userId,
+      targetOwnerUserId: recheck.target.user_id,
+      delegatedActorUserId: recheck.delegatedActorUserId,
+    });
+    if (stillFresh) {
+      return { ok: true };
+    }
   }
-  return { ok: true };
+
+  await settleRefusedIntent(c.env.DB, params.intentStore, params.correlationId, params.targetId, params.logLabel);
+  return { ok: false, reason: 'target_forbidden', error: 'admission_changed_during_recheck' };
 }
 
 /**
@@ -362,15 +475,38 @@ export function createMachineExecRoutes(
   const routes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
   routes.post('/', async (c) => {
-    const auth = await resolveAuth(c);
+    let auth: Awaited<ReturnType<typeof resolveAuth>>;
+    try {
+      auth = await resolveAuth(c);
+    } catch (err) {
+      if (err instanceof MachineAdmissionCacheOverloadedError) {
+        return c.json(preDispatchEnvelope('target_unavailable'), 503);
+      }
+      throw err;
+    }
     if (!auth) return c.json(preDispatchEnvelope('scoped_auth'), 401);
     const userId = auth.userId;
     const sourceServerId = auth.serverId;
     if (auth.nodeRole !== NODE_ROLE.FULL || !sourceServerId) return c.json(preDispatchEnvelope('scoped_auth'), 403);
+    const authEpoch = getAuthEpochSnapshot(auth);
+    const authDbEpoch = getAuthDbEpoch(auth);
 
     const targetReference = c.req.query('serverId');
     if (!targetReference) return c.json(preDispatchEnvelope('invalid_request'), 400);
-    const targetId = await resolveMachineTargetServerId(c.env.DB, targetReference);
+    const targetSnapshotBefore = captureMachineAdmissionEpoch(c.env.DB, {
+      sourceServerId,
+      targetServerId: targetReference,
+      userId,
+    });
+    let targetId: string | null;
+    try {
+      targetId = await resolveMachineTargetServerId(c.env.DB, targetReference);
+    } catch (err) {
+      if (err instanceof MachineAdmissionCacheOverloadedError) {
+        return c.json(preDispatchEnvelope('target_unavailable'), 503);
+      }
+      throw err;
+    }
     if (!targetId) return c.json(preDispatchEnvelope('target_forbidden'), 403);
     if (targetId === sourceServerId) return c.json(preDispatchEnvelope('scoped_auth'), 403);
 
@@ -414,14 +550,22 @@ export function createMachineExecRoutes(
       action: MACHINE_ACTION.EXEC,
       now,
     };
-    const snapshotBefore = captureMachineAdmissionEpoch(c.env.DB, {
+    const admissionSnapshotBefore = captureMachineAdmissionEpoch(c.env.DB, {
       sourceServerId,
       targetServerId: targetId,
       userId,
     });
     // Operating a device is not executing on it: the owner, or an explicit execute grant, on a turn the owner's own request started
     // (shared/machine-access-policy.ts). Refused attempts are audited and rate limited here, the same as allowed ones.
-    const gate = await gateMachineAction(c.env.DB, { ...admissionInput, payload: { commandSha256, commandLength: commandLengthBytes } });
+    let gate: Awaited<ReturnType<typeof gateMachineAction>>;
+    try {
+      gate = await gateMachineAction(c.env.DB, { ...admissionInput, payload: { commandSha256, commandLength: commandLengthBytes } });
+    } catch (err) {
+      if (err instanceof MachineAdmissionCacheOverloadedError) {
+        return c.json(preDispatchEnvelope('target_unavailable'), 503);
+      }
+      throw err;
+    }
     if (!gate.ok) {
       if (gate.status === 429) c.header('Retry-After', String(Math.ceil(MACHINE_ACTION_RATE_LIMIT_WINDOW_SECONDS)));
       if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
@@ -430,35 +574,66 @@ export function createMachineExecRoutes(
       return c.json(preDispatchEnvelope(gate.wireReason), gate.status);
     }
     const operational = gate.admission;
+    const admissionScopeKeys = scopeKeysForAdmissionCheck({
+      sourceServerId,
+      targetServerId: targetId,
+      userId,
+      targetOwnerUserId: operational.target.user_id,
+      delegatedActorUserId: operational.delegatedActorUserId,
+    });
+    const authScopeKeys = [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${sourceServerId}`];
 
     // Audit-checklist invariant: persist the dispatch intent BEFORE the send. This
     // is fail-closed — if the durable record cannot be written we refuse to run a
     // SYSTEM/root command at all (a crash after this leaves a `pending` row that is
     // itself truthful evidence of an indeterminate exec).
+    let intentAdmissionEpoch: number | null | undefined;
+    let intentAuthEpoch: number | null | undefined;
     if (intentStore) {
       try {
-        await intentStore.record(c.env.DB, {
+        const recorded = await intentStore.record(c.env.DB, {
           correlationId, userId, sourceServerId, targetServerId: targetId,
           shell: v.value.shell ?? 'default', commandSha256, commandLengthBytes,
           ...(operational.delegatedActorUserId ? { delegatedActorUserId: operational.delegatedActorUserId } : {}),
           accessSource: operational.target.access_source,
+          admissionScopeKeys,
+          authScopeKeys,
         });
+        intentAdmissionEpoch = recorded?.admissionEpoch;
+        intentAuthEpoch = recorded?.authEpoch;
       } catch (err) {
         logger.error({ serverId: targetId, err }, 'Refusing exec — durable intent could not be persisted');
         return c.json(preDispatchEnvelope('intent_unavailable'), 503);
       }
     }
 
-    // Kill switch: skip the duplicate DB recheck on steady-state unchanged epochs; fall back to DB immediately on any invalidation or expiry.
-    const recheckOutcome = await verifyAdmissionAfterIntent(c, {
-      admissionInput,
-      operational,
-      snapshotBefore,
-      intentStore,
-      correlationId,
-      targetId,
-      logLabel: 'Failed to settle a refused exec intent',
-    });
+    // Kill switch: skip duplicate DB recheck only when auth, target, admission epochs, DB epoch, expiry, and turn grant all remain valid.
+    let recheckOutcome: Awaited<ReturnType<typeof verifyAdmissionAfterIntent>>;
+    try {
+      recheckOutcome = await verifyAdmissionAfterIntent(c, {
+        sourceServerId,
+        userId,
+        targetReference,
+        authEpoch,
+        authDbEpoch,
+        targetSnapshotBefore,
+        admissionSnapshotBefore,
+        admissionInput,
+        operational,
+        intentAdmissionEpoch,
+        intentAuthEpoch,
+        intentStore,
+        correlationId,
+        targetId,
+        logLabel: 'Failed to settle a refused exec intent',
+      });
+    } catch (err) {
+      await settleRefusedIntent(c.env.DB, intentStore, correlationId, targetId, 'Failed to settle an errored exec intent');
+      if (err instanceof MachineAdmissionCacheOverloadedError) {
+        return c.json(preDispatchEnvelope('target_unavailable'), 503);
+      }
+      throw err;
+    }
     if (!recheckOutcome.ok) {
       return c.json(preDispatchEnvelope(recheckOutcome.reason), 403);
     }
@@ -565,18 +740,41 @@ export function createMachineExecRoutes(
     | { ok: true; targetId: string }
     | { ok: false; response: Response }
   > {
-    const auth = await resolveAuth(c);
+    let auth: Awaited<ReturnType<typeof resolveAuth>>;
+    try {
+      auth = await resolveAuth(c);
+    } catch (err) {
+      if (err instanceof MachineAdmissionCacheOverloadedError) {
+        return { ok: false, response: c.json({ ok: false, reason: 'target_unavailable', error: 'busy' }, 503) };
+      }
+      throw err;
+    }
     if (!auth) return { ok: false, response: c.json({ ok: false, reason: 'scoped_auth', error: 'unauthorized' }, 401) };
     const userId = auth.userId;
     const sourceServerId = auth.serverId;
     if (auth.nodeRole !== NODE_ROLE.FULL || !sourceServerId) {
       return { ok: false, response: c.json({ ok: false, reason: 'scoped_auth', error: 'forbidden' }, 403) };
     }
+    const authEpoch = getAuthEpochSnapshot(auth);
+    const authDbEpoch = getAuthDbEpoch(auth);
     const targetReference = c.req.query('serverId');
     if (!targetReference) {
       return { ok: false, response: c.json({ ok: false, reason: 'invalid_request', error: 'missing serverId' }, 400) };
     }
-    const targetId = await resolveMachineTargetServerId(c.env.DB, targetReference);
+    const targetSnapshotBefore = captureMachineAdmissionEpoch(c.env.DB, {
+      sourceServerId,
+      targetServerId: targetReference,
+      userId,
+    });
+    let targetId: string | null;
+    try {
+      targetId = await resolveMachineTargetServerId(c.env.DB, targetReference);
+    } catch (err) {
+      if (err instanceof MachineAdmissionCacheOverloadedError) {
+        return { ok: false, response: c.json({ ok: false, reason: 'target_unavailable', error: 'busy' }, 503) };
+      }
+      throw err;
+    }
     if (!targetId) {
       return { ok: false, response: c.json({ ok: false, reason: 'target_forbidden', error: 'target forbidden' }, 403) };
     }
@@ -596,15 +794,23 @@ export function createMachineExecRoutes(
       action: MACHINE_ACTION.EXEC,
       now,
     };
-    const snapshotBefore = captureMachineAdmissionEpoch(c.env.DB, {
+    const admissionSnapshotBefore = captureMachineAdmissionEpoch(c.env.DB, {
       sourceServerId,
       targetServerId: targetId,
       userId,
     });
-    const gate = await gateMachineAction(c.env.DB, {
-      ...admissionInput,
-      payload: { commandSha256, commandLength: commandLengthBytes },
-    });
+    let gate: Awaited<ReturnType<typeof gateMachineAction>>;
+    try {
+      gate = await gateMachineAction(c.env.DB, {
+        ...admissionInput,
+        payload: { commandSha256, commandLength: commandLengthBytes },
+      });
+    } catch (err) {
+      if (err instanceof MachineAdmissionCacheOverloadedError) {
+        return { ok: false, response: c.json({ ok: false, reason: 'target_unavailable', error: 'busy' }, 503) };
+      }
+      throw err;
+    }
     if (!gate.ok) {
       if (gate.status === 429) c.header('Retry-After', String(Math.ceil(MACHINE_ACTION_RATE_LIMIT_WINDOW_SECONDS)));
       if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
@@ -613,10 +819,20 @@ export function createMachineExecRoutes(
       return { ok: false, response: c.json({ ok: false, reason: gate.wireReason, error: gate.reason }, gate.status) };
     }
     const operational = gate.admission;
+    const admissionScopeKeys = scopeKeysForAdmissionCheck({
+      sourceServerId,
+      targetServerId: targetId,
+      userId,
+      targetOwnerUserId: operational.target.user_id,
+      delegatedActorUserId: operational.delegatedActorUserId,
+    });
+    const authScopeKeys = [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${sourceServerId}`];
 
+    let intentAdmissionEpoch: number | null | undefined;
+    let intentAuthEpoch: number | null | undefined;
     if (intentStore) {
       try {
-        await intentStore.record(c.env.DB, {
+        const recorded = await intentStore.record(c.env.DB, {
           correlationId,
           userId,
           sourceServerId,
@@ -626,22 +842,43 @@ export function createMachineExecRoutes(
           commandLengthBytes,
           ...(operational.delegatedActorUserId ? { delegatedActorUserId: operational.delegatedActorUserId } : {}),
           accessSource: operational.target.access_source,
+          admissionScopeKeys,
+          authScopeKeys,
         });
+        intentAdmissionEpoch = recorded?.admissionEpoch;
+        intentAuthEpoch = recorded?.authEpoch;
       } catch (err) {
         logger.error({ serverId: targetId, err }, 'Refusing exec control — durable intent could not be persisted');
         return { ok: false, response: c.json({ ok: false, reason: 'intent_unavailable', error: 'intent_unavailable' }, 503) };
       }
     }
 
-    const recheckOutcome = await verifyAdmissionAfterIntent(c, {
-      admissionInput,
-      operational,
-      snapshotBefore,
-      intentStore,
-      correlationId,
-      targetId,
-      logLabel: 'Failed to settle refused exec control intent',
-    });
+    let recheckOutcome: Awaited<ReturnType<typeof verifyAdmissionAfterIntent>>;
+    try {
+      recheckOutcome = await verifyAdmissionAfterIntent(c, {
+        sourceServerId,
+        userId,
+        targetReference,
+        authEpoch,
+        authDbEpoch,
+        targetSnapshotBefore,
+        admissionSnapshotBefore,
+        admissionInput,
+        operational,
+        intentAdmissionEpoch,
+        intentAuthEpoch,
+        intentStore,
+        correlationId,
+        targetId,
+        logLabel: 'Failed to settle refused exec control intent',
+      });
+    } catch (err) {
+      await settleRefusedIntent(c.env.DB, intentStore, correlationId, targetId, 'Failed to settle errored exec control intent');
+      if (err instanceof MachineAdmissionCacheOverloadedError) {
+        return { ok: false, response: c.json({ ok: false, reason: 'target_unavailable', error: 'busy' }, 503) };
+      }
+      throw err;
+    }
     if (!recheckOutcome.ok) {
       return { ok: false, response: c.json({ ok: false, reason: recheckOutcome.reason, error: recheckOutcome.error }, 403) };
     }
@@ -808,19 +1045,29 @@ export function createMachineExecRoutes(
  * turns an already-dispatched command into a retry-safe 5xx).
  */
 export const machineExecAuditIntentStore: ExecIntentStore = {
-  record: (db, intent) => createMachineExecAuditIntent(db, {
-    correlationId: intent.correlationId,
-    userId: intent.userId,
-    sourceServerId: intent.sourceServerId,
-    targetServerId: intent.targetServerId,
-    commandSha256: intent.commandSha256,
-    commandLength: intent.commandLengthBytes,
-    shell: intent.shell,
-    now: Date.now(),
-    action: MACHINE_ACTION.EXEC,
-    ...(intent.delegatedActorUserId ? { delegatedActorUserId: intent.delegatedActorUserId } : {}),
-    accessSource: intent.accessSource ?? null,
-  }),
+  record: (db, intent) => createMachineExecAuditIntentWithEpoch(
+    db,
+    {
+      correlationId: intent.correlationId,
+      userId: intent.userId,
+      sourceServerId: intent.sourceServerId,
+      targetServerId: intent.targetServerId,
+      commandSha256: intent.commandSha256,
+      commandLength: intent.commandLengthBytes,
+      shell: intent.shell,
+      now: Date.now(),
+      action: MACHINE_ACTION.EXEC,
+      ...(intent.delegatedActorUserId ? { delegatedActorUserId: intent.delegatedActorUserId } : {}),
+      accessSource: intent.accessSource ?? null,
+    },
+    intent.admissionScopeKeys ?? scopeKeysForAdmissionCheck({
+      sourceServerId: intent.sourceServerId,
+      targetServerId: intent.targetServerId,
+      userId: intent.userId,
+      delegatedActorUserId: intent.delegatedActorUserId,
+    }),
+    intent.authScopeKeys ?? [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${intent.sourceServerId}`],
+  ),
   settle: async (db, correlationId, outcome, result) => {
     const updated = await updateMachineExecAuditResult(db, correlationId, {
       outcome,

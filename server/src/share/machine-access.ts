@@ -18,6 +18,7 @@ import type { ControlledNodeCapability } from '../../../shared/controlled-node-c
 import type { MachineAccessSource } from '../../../shared/machine-access-policy.js';
 import type { HostCliControlPolicy } from './host-cli-control.js';
 import {
+  MACHINE_ADMISSION_DB_GLOBAL_SCOPE,
   TARGET_RESOLUTION_CACHE_TTL_MS,
   withSubCacheLookup,
 } from './machine-admission-cache.js';
@@ -83,6 +84,46 @@ export type ControlledMachineOperatorAccessRow = ControlledMachineAccessRow & {
  * absent and produces the misleading `target_forbidden`. Only controlled-node
  * node ids are aliases; full-daemon ids retain their existing semantics.
  */
+async function loadMachineTargetServerId(
+  db: Database,
+  value: string,
+): Promise<string | null> {
+  const rows = await db.query<{
+    id: string;
+    node_id: string | null;
+    node_role: string | null;
+    revoked_at: number | null;
+  }>(
+    `SELECT id, node_id, node_role, revoked_at
+       FROM servers
+      WHERE id = $1 OR (node_role = 'controlled' AND node_id = $1)
+      ORDER BY CASE WHEN id = $1 THEN 0 ELSE 1 END, id`,
+    [value],
+  );
+  const exact = rows.find((row) => row.id === value);
+  // A revoked exact id is never allowed to fall through to a different row
+  // that happens to reuse the same value as a canonical node id.
+  if (exact?.revoked_at != null) return null;
+  const canonical = rows.filter((row) => row.node_role === NODE_ROLE.CONTROLLED
+    && row.node_id === value && row.revoked_at == null);
+  if (exact) {
+    // An active exact id and a distinct canonical alias are ambiguous. Never
+    // let a stale/colliding identity select the wrong daemon or controlled node.
+    if (canonical.some((row) => row.id !== exact.id)) return null;
+    return exact.id;
+  }
+  return canonical.length === 1 ? canonical[0]!.id : null;
+}
+
+export async function resolveMachineTargetServerIdFresh(
+  db: Database,
+  reference: string,
+): Promise<string | null> {
+  const value = reference.trim();
+  if (!value) return null;
+  return loadMachineTargetServerId(db, value);
+}
+
 export async function resolveMachineTargetServerId(
   db: Database,
   reference: string,
@@ -95,41 +136,19 @@ export async function resolveMachineTargetServerId(
     'targetResolution',
     value,
     now,
-    { serverIds: [value], userIdsKnown: true, teamIdsKnown: true },
-    async () => {
-      const rows = await db.query<{
-        id: string;
-        node_id: string | null;
-        node_role: string | null;
-        revoked_at: number | null;
-      }>(
-        `SELECT id, node_id, node_role, revoked_at
-           FROM servers
-          WHERE id = $1 OR (node_role = 'controlled' AND node_id = $1)
-          ORDER BY CASE WHEN id = $1 THEN 0 ELSE 1 END, id`,
-        [value],
-      );
-      const exact = rows.find((row) => row.id === value);
-      // A revoked exact id is never allowed to fall through to a different row
-      // that happens to reuse the same value as a canonical node id.
-      if (exact?.revoked_at != null) return null;
-      const canonical = rows.filter((row) => row.node_role === NODE_ROLE.CONTROLLED
-        && row.node_id === value && row.revoked_at == null);
-      if (exact) {
-        // An active exact id and a distinct canonical alias are ambiguous. Never
-        // let a stale/colliding identity select the wrong daemon or controlled node.
-        if (canonical.some((row) => row.id !== exact.id)) return null;
-        return exact.id;
-      }
-      return canonical.length === 1 ? canonical[0]!.id : null;
-    },
+    // Unknown alias resolution may map numeric nodeId -> canonical serverId; mark serverIdsKnown: false
+    // so revoking the internal serverId while this lookup is in flight invalidates and discards it.
+    { serverIds: [value], serverIdsKnown: false, userIdsKnown: true, teamIdsKnown: true },
+    () => loadMachineTargetServerId(db, value),
     {
+      dbEpochScopeKeys: [MACHINE_ADMISSION_DB_GLOBAL_SCOPE, `server:${value}`],
       toCache: (resolved) => (resolved
         ? {
             value: resolved,
             expiresAt: now + TARGET_RESOLUTION_CACHE_TTL_MS,
             tags: {
               serverIds: resolved !== value ? [resolved, value] : [resolved],
+              serverIdsKnown: true,
               userIdsKnown: true,
               teamIdsKnown: true,
             },

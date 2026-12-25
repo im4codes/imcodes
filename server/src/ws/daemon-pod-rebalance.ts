@@ -16,6 +16,7 @@ import {
   MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL,
   handleMachineAdmissionCacheNotifyPayload,
   invalidateMachineAdmissionCache,
+  setMachineAdmissionCacheListenerHealth,
   setMachineAdmissionCacheNotifier,
   type MachineAdmissionCacheScope,
 } from '../share/machine-admission-cache.js';
@@ -574,9 +575,11 @@ export class DaemonPodRebalancer {
       this.wakeSharedContextAclRecovery();
     }
     if (clusterBus) {
+      if (db) setMachineAdmissionCacheListenerHealth(db, { required: true, healthy: false });
       await this.connectClusterBus(gen, clusterBus);
       return;
     }
+    if (db) setMachineAdmissionCacheListenerHealth(db, { required: true, healthy: false });
     await this.connectPgListener(gen);
   }
 
@@ -596,6 +599,9 @@ export class DaemonPodRebalancer {
     const client = this.listenerClient;
     this.listenerClient = null;
     await this.retireClient(client);
+    if (stoppedDb) {
+      setMachineAdmissionCacheListenerHealth(stoppedDb, { required: false, healthy: true });
+    }
     await this.aclPollInFlight?.catch(() => {});
     if (stoppedDb && typeof stoppedDb.execute === 'function') {
       this.unregisterLocalReceiver(stoppedDb);
@@ -1069,12 +1075,17 @@ export class DaemonPodRebalancer {
     );
   }
 
-  /** Publish a compact cross-pod cache invalidation hint on `imcodes_machine_admission_cache`. */
+  /** Publish a compact cross-pod cache invalidation hint on `imcodes_machine_admission_cache`.
+   *  When `clusterBusOnly` is true, skips redundant `pg_notify` because `bumpDbAdmissionEpochAndNotify`
+   *  already emitted it atomically inside PostgreSQL. */
   async publishMachineAdmissionCacheInvalidation(
     db: QueryableDb | null | undefined,
     scope: MachineAdmissionCacheScope,
+    options?: { clusterBusOnly?: boolean },
   ): Promise<boolean> {
-    if (!this.isPgListening()) return false;
+    const bus = this.resolveClusterBus();
+    if (options?.clusterBusOnly && !bus) return false;
+    if (!bus && (!db || typeof db.query !== 'function')) return false;
     let envelope: Record<string, unknown> = {
       originPodId: this.getPodId(),
       ts: this.getNow(),
@@ -1821,7 +1832,9 @@ export class DaemonPodRebalancer {
       this.clusterBusListening = true;
       this.reconnectAttempts = 0;
       invalidateMachineAdmissionCache(this.fullDb, { all: true, reason: 'reconnect' });
+      setMachineAdmissionCacheListenerHealth(this.fullDb, { required: true, healthy: true });
     } catch (err) {
+      if (this.fullDb) setMachineAdmissionCacheListenerHealth(this.fullDb, { required: true, healthy: false });
       await cleanup();
       if (!this.running || gen !== this.startGeneration) {
         return;
@@ -1933,7 +1946,7 @@ export class DaemonPodRebalancer {
         const wasCurrent = this.isActiveClient(gen, client);
         void this.retireClient(client);
         if (wasCurrent) {
-          invalidateMachineAdmissionCache(this.fullDb, { all: true, reason: 'reconnect' });
+          setMachineAdmissionCacheListenerHealth(this.fullDb, { required: true, healthy: false });
           this.schedulePgReconnect(gen);
         }
       };
@@ -2079,8 +2092,10 @@ export class DaemonPodRebalancer {
       this.pgListening = true;
       this.reconnectAttempts = 0;
       invalidateMachineAdmissionCache(this.fullDb, { all: true, reason: 'reconnect' });
+      setMachineAdmissionCacheListenerHealth(this.fullDb, { required: true, healthy: true });
       void this.wakeSharedContextAclRecovery();
     } catch (err) {
+      if (this.fullDb) setMachineAdmissionCacheListenerHealth(this.fullDb, { required: true, healthy: false });
       await this.retireClient(client);
       if (!this.running || gen !== this.startGeneration) {
         return;
@@ -2122,4 +2137,4 @@ export class DaemonPodRebalancer {
 }
 
 export const daemonPodRebalancer = new DaemonPodRebalancer();
-setMachineAdmissionCacheNotifier((db, scope) => daemonPodRebalancer.publishMachineAdmissionCacheInvalidation(db, scope));
+setMachineAdmissionCacheNotifier((db, scope) => daemonPodRebalancer.publishMachineAdmissionCacheInvalidation(db, scope, { clusterBusOnly: true }));

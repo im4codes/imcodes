@@ -358,7 +358,7 @@ export async function revokeAccountEverywhere(
     await invalidateMachineAdmissionCacheAndNotify(db, {
       userId,
       reason: options.kind === 'delete' ? 'account_deleted' : 'account_disabled',
-    });
+    }, { skipDbEpochBump: options.notifyPg === false });
     if (
       typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function'
       && hasOnlineFullDaemonForUser(userId)

@@ -616,6 +616,12 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
     return c.json({ error: 'invalid_body', reason: 'share-target-unavailable' }, 400);
   }
   const share = txResult.share;
+  // Invalidate synchronously FIRST before awaiting audit or WS revalidation.
+  const shareInvalidation = invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId,
+    userId: share.targetUserId,
+    reason: 'share',
+  });
   const wantsExecGrant = share.execGranted;
   await auditShareLifecycle(c, {
     actionType: share.createdAt === now ? 'share.create' : 'share.update',
@@ -629,7 +635,7 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
   });
   void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
   await Promise.all([
-    invalidateMachineAdmissionCacheAndNotify(c.env.DB, { serverId, userId: share.targetUserId, reason: 'share' }),
+    shareInvalidation,
     import('./server.js').then(({ syncServerCliControlPolicyLive }) => syncServerCliControlPolicyLive(c.env.DB, serverId)).catch(() => {}),
     import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {}),
   ]);
@@ -665,6 +671,12 @@ tabSharingRoutes.patch('/server/:serverId/shares/:shareId', requireAuth(), async
     throw error;
   }
   if (!share) return c.json({ error: 'not_found' }, 404);
+  // Invalidate synchronously FIRST before awaiting audit or WS revalidation.
+  const shareInvalidation = invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId,
+    userId: share.targetUserId,
+    reason: 'share',
+  });
   const execGranted = share.execGranted;
   await auditShareLifecycle(c, {
     actionType: 'share.update',
@@ -678,7 +690,7 @@ tabSharingRoutes.patch('/server/:serverId/shares/:shareId', requireAuth(), async
   });
   void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
   await Promise.all([
-    invalidateMachineAdmissionCacheAndNotify(c.env.DB, { serverId, userId: share.targetUserId, reason: 'share' }),
+    shareInvalidation,
     import('./server.js').then(({ syncServerCliControlPolicyLive }) => syncServerCliControlPolicyLive(c.env.DB, serverId)).catch(() => {}),
     import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {}),
   ]);
@@ -692,6 +704,12 @@ tabSharingRoutes.delete('/server/:serverId/shares/:shareId', requireAuth(), asyn
   const now = Date.now();
   const share = await revokeShare(c.env.DB, { shareId: c.req.param('shareId') ?? '', serverId, now });
   if (!share) return c.json({ error: 'not_found' }, 404);
+  // Invalidate synchronously FIRST before awaiting audit or WS revalidation.
+  const shareInvalidation = invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverId,
+    userId: share.targetUserId,
+    reason: 'share',
+  });
   await auditShareLifecycle(c, {
     actionType: 'share.revoke',
     decision: 'updated',
@@ -704,7 +722,7 @@ tabSharingRoutes.delete('/server/:serverId/shares/:shareId', requireAuth(), asyn
   });
   void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
   await Promise.all([
-    invalidateMachineAdmissionCacheAndNotify(c.env.DB, { serverId, userId: share.targetUserId, reason: 'share' }),
+    shareInvalidation,
     import('./server.js').then(({ syncServerCliControlPolicyLive }) => syncServerCliControlPolicyLive(c.env.DB, serverId)).catch(() => {}),
     import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {}),
   ]);

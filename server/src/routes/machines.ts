@@ -830,8 +830,21 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
     ip,
     details: { serverId, teamId },
   }, c.env.DB).catch(() => {});
-  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+  const linkedRow = await c.env.DB.queryOne<{ host_server_id: string | null }>(
+    'SELECT host_server_id FROM servers WHERE id = $1',
+    [serverId],
+  ).catch(() => null);
+  const linkedChildren = await c.env.DB.query<{ id: string }>(
+    'SELECT id FROM servers WHERE host_server_id = $1',
+    [serverId],
+  ).catch(() => []);
+  const affectedServerIds = [
     serverId,
+    ...(linkedRow?.host_server_id ? [linkedRow.host_server_id] : []),
+    ...linkedChildren.map((r) => r.id),
+  ];
+  await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
+    serverIds: affectedServerIds,
     teamId,
     reason: 'machine_group',
   });
@@ -901,15 +914,15 @@ machinesRoutes.post('/:serverId/revoke', requireAuth(), async (c) => {
   const now = Date.now();
   const access = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, now);
   if (!access) return c.json({ error: 'not_found' }, 404);
-  const row = await c.env.DB.queryOne<{ id: string }>(
+  const row = await c.env.DB.queryOne<{ id: string; host_server_id?: string | null }>(
     `UPDATE servers SET revoked_at = $2
       WHERE id = $1 AND node_role = $3 AND revoked_at IS NULL
-      RETURNING id`,
+      RETURNING id, host_server_id`,
     [serverId, now, NODE_ROLE.CONTROLLED],
   );
   if (!row) return c.json({ error: 'not_found' }, 404);
   await invalidateMachineAdmissionCacheAndNotify(c.env.DB, {
-    serverId: row.id,
+    serverIds: [row.id, ...(row.host_server_id ? [row.host_server_id] : [])],
     reason: 'machine_revoked',
   });
   await daemonPodRebalancer.stopMachineExecution(c.env.DB, [row.id], true);

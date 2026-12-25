@@ -11,7 +11,7 @@ import {
   isEffectiveTeamMembershipPluginActive,
 } from '../security/effective-team-membership.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
-import { invalidateMachineAdmissionCache } from '../share/machine-admission-cache.js';
+import { invalidateMachineAdmissionCache, invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
 
 let podMachineGroupInvalidationEpoch = 0;
 
@@ -35,6 +35,27 @@ export async function applyMachineGroupInvalidation(db: Database, scope: Machine
   let targets: string[] = [];
   if (scope.serverId) {
     targets = [scope.serverId];
+    if (typeof db.queryOne === 'function') {
+      const hostRow = await db.queryOne<{ host_server_id: string | null }>(
+        'SELECT host_server_id FROM servers WHERE id = $1',
+        [scope.serverId],
+      ).catch(() => null);
+      const childRows = typeof db.query === 'function'
+        ? await db.query<{ id: string }>('SELECT id FROM servers WHERE host_server_id = $1', [scope.serverId]).catch(() => [])
+        : [];
+      const extraServerIds = [
+        ...(hostRow?.host_server_id ? [hostRow.host_server_id] : []),
+        ...childRows.map((r) => r.id),
+      ];
+      if (extraServerIds.length > 0) {
+        await invalidateMachineAdmissionCacheAndNotify(db, {
+          serverIds: [scope.serverId, ...extraServerIds],
+          ...(scope.actorId ? { userId: scope.actorId } : {}),
+          ...(localTeamIds.length > 0 ? { teamIds: localTeamIds } : {}),
+          reason: 'machine_group',
+        });
+      }
+    }
   } else if (local.length > 0) {
     const scopeTeamIds = collectMachineGroupScopeTeamIds(scope);
     const expandedTeamIds = await expandTeamWithAncestors(db, scopeTeamIds);

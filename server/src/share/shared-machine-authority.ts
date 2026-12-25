@@ -28,11 +28,13 @@ import {
   resolveHostCliControlledMachineOperatorAccess,
   type ControlledMachineOperatorAccessRow,
 } from './machine-access.js';
-import { resolveHostCliControlPolicy } from './host-cli-control.js';
+import { resolveHostCliControlPolicy, resolveHostCliControlPolicyFresh } from './host-cli-control.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import {
   MACHINE_ACTION_ADMISSION_CACHE_TTL_MS,
+  recordAdmissionDbEpoch,
   recordAdmissionExpiry,
+  scopeKeysForAdmissionCheck,
   withSubCacheLookup,
   type CachedMachineActionAdmission,
 } from './machine-admission-cache.js';
@@ -1036,9 +1038,24 @@ export type MachineActionAdmission =
       delegatedActorUserId?: string;
     };
 
+export async function admitMachineActionFresh(
+  db: Database,
+  input: MachineActionAdmissionInput,
+): Promise<MachineActionAdmission> {
+  return admitMachineActionInternal(db, input, true);
+}
+
 export async function admitMachineAction(
   db: Database,
   input: MachineActionAdmissionInput,
+): Promise<MachineActionAdmission> {
+  return admitMachineActionInternal(db, input, false);
+}
+
+async function admitMachineActionInternal(
+  db: Database,
+  input: MachineActionAdmissionInput,
+  bypassCache: boolean,
 ): Promise<MachineActionAdmission> {
   let activeGrant: TurnAuthorityGrantRecord | undefined;
   let cacheKey: string;
@@ -1139,7 +1156,7 @@ export async function admitMachineAction(
     };
 
     const cliPolicy = input.authenticatedSourceServerId
-      ? await resolveHostCliControlPolicy(db, {
+      ? await (bypassCache ? resolveHostCliControlPolicyFresh : resolveHostCliControlPolicy)(db, {
           sourceServerId: input.authenticatedSourceServerId,
           sourceOwnerUserId: operational.userId,
           authorityKind: operational.authorityKind,
@@ -1240,14 +1257,22 @@ export async function admitMachineAction(
   const initialServerIds = input.authenticatedSourceServerId
     ? [input.authenticatedSourceServerId, input.targetServerId]
     : [input.targetServerId];
-  const { result, hit, coalesced } = await withSubCacheLookup<CachedMachineActionAdmission, MachineActionAdmission>(
+  const dbEpochScopeKeys = scopeKeysForAdmissionCheck({
+    sourceServerId: input.authenticatedSourceServerId,
+    targetServerId: input.targetServerId,
+    userId: input.sourceOwnerUserId,
+    ...(activeGrant?.kind === 'participant' ? { delegatedActorUserId: activeGrant.actorUserId } : {}),
+  });
+  const lookup = await withSubCacheLookup<CachedMachineActionAdmission, MachineActionAdmission>(
     db,
     'admission',
     cacheKey,
     input.now,
-    { serverIds: initialServerIds, userIds: initialUserIds, userIdsKnown: false, teamIdsKnown: false },
+    { serverIds: initialServerIds, userIds: initialUserIds, serverIdsKnown: false, userIdsKnown: false, teamIdsKnown: false },
     loadAdmission,
     {
+      bypass: bypassCache,
+      dbEpochScopeKeys,
       isValidHit: (cached) => cached.pluginRef === pluginRef && cached.expiresAt > input.now,
       toCache: (res) => {
         if (!res.ok || computedExpiresAt === undefined || !computedTags || computedExpiresAt <= input.now) {
@@ -1270,8 +1295,9 @@ export async function admitMachineAction(
       },
     },
   );
+  const { result, hit, coalesced } = lookup;
 
-  if (hit && activeGrant) {
+  if ((hit || coalesced) && activeGrant) {
     if (!confirmAndSlideLocalGrantRecord(activeGrant.tokenHash, activeGrant, input.now)) {
       return {
         ok: false,
@@ -1293,10 +1319,12 @@ export async function admitMachineAction(
     }
   }
 
-  if (coalesced && result.ok) {
-    const cloned = clonePositiveAdmission(result);
-    if (computedExpiresAt !== undefined) recordAdmissionExpiry(cloned, computedExpiresAt);
-    return cloned;
+  if (result.ok) {
+    const out = coalesced ? clonePositiveAdmission(result) : result;
+    const expiry = lookup.cacheExpiresAt ?? (hit || coalesced ? undefined : computedExpiresAt);
+    if (expiry !== undefined) recordAdmissionExpiry(out, expiry);
+    recordAdmissionDbEpoch(out, lookup.dbEpoch);
+    return out;
   }
   return result;
 }
