@@ -95,6 +95,20 @@ function createEmptyPanelState(gen: number, loading = false): WindowPanelState {
   };
 }
 
+function isEmptyIdlePanelState(prev: WindowPanelState, gen: number): boolean {
+  return (
+    prev.gen === gen
+    && prev.items.length === 0
+    && prev.total === 0
+    && prev.totalPages === 1
+    && prev.counts.total === 0
+    && prev.counts.pinned === 0
+    && prev.counts.currentSession === 0
+    && prev.loading === false
+    && prev.error === null
+  );
+}
+
 function sortPinnedFirst(list: DeliverableRecord[]): DeliverableRecord[] {
   return [...list].sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -340,7 +354,11 @@ export function useDeliverables({
     const capturedGen = windowGenRef.current;
     if (!enabled || !serverId || !sessionName) {
       sessionSeqRef.current += 1;
-      setSessionState({ gen: capturedGen, items: EMPTY_DELIVERABLES });
+      setSessionState((prev) => (
+        prev.gen === capturedGen && prev.items.length === 0
+          ? prev
+          : { gen: capturedGen, items: EMPTY_DELIVERABLES }
+      ));
       return;
     }
     const capturedIdentity = identityRef.current;
@@ -424,8 +442,12 @@ export function useDeliverables({
         searchTimerRef.current = null;
       }
       const gen = windowGenRef.current;
-      setPanelState(createEmptyPanelState(gen, false));
-      setSessionState({ gen, items: EMPTY_DELIVERABLES });
+      setPanelState((prev) => (isEmptyIdlePanelState(prev, gen) ? prev : createEmptyPanelState(gen, false)));
+      setSessionState((prev) => (
+        prev.gen === gen && prev.items.length === 0
+          ? prev
+          : { gen, items: EMPTY_DELIVERABLES }
+      ));
       return;
     }
     void fetchPanelList();

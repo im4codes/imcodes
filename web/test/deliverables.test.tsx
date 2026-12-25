@@ -2178,4 +2178,50 @@ describe('ChatView deliverable entry-point integration', () => {
     expect(peekPendingDeliverableSourceJump()?.eventId).toBe('evt_shared_remote_1');
     expect(view.container.textContent).not.toContain('deliverables.serverOffline');
   });
+
+  it('skips redundant rerenders on initial disabled mount while still clearing loaded state when toggled off', async () => {
+    const rec = makeDeliverable({
+      id: 'del_toggle_off',
+      serverId: 'srv_1',
+      sessionName: 'deck_demo_brain',
+    });
+    apiMocks.listDeliverables.mockResolvedValue({
+      items: [rec],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, currentSession: 1 },
+    });
+
+    let renders = 0;
+    let latest: ReturnType<typeof useDeliverables> | null = null;
+    function Harness({ enabled }: { enabled: boolean }) {
+      renders += 1;
+      latest = useDeliverables({ serverId: 'srv_1', sessionName: 'deck_demo_brain', enabled });
+      return h('div', { 'data-testid': 'count' }, String(latest.items.length));
+    }
+
+    const view = render(h(Harness, { enabled: false }));
+    await waitFor(() => expect(apiMocks.listDeliverables).not.toHaveBeenCalled());
+    // Initial mount with enabled=false must NOT trigger a second empty-state reset render.
+    expect(renders).toBe(1);
+    expect(latest!.items).toHaveLength(0);
+    expect(latest!.sessionDeliverables).toHaveLength(0);
+    expect(latest!.counts).toEqual({ total: 0, pinned: 0, currentSession: 0 });
+
+    // Enabling loads real items and counts.
+    view.rerender(h(Harness, { enabled: true }));
+    await waitFor(() => expect(latest!.items).toHaveLength(1));
+    expect(latest!.sessionDeliverables).toHaveLength(1);
+    expect(latest!.counts).toEqual({ total: 1, pinned: 0, currentSession: 1 });
+
+    // Disabling afterwards must still clear items, sessionDeliverables, and counts immediately.
+    view.rerender(h(Harness, { enabled: false }));
+    await waitFor(() => expect(latest!.items).toHaveLength(0));
+    expect(latest!.sessionDeliverables).toHaveLength(0);
+    expect(latest!.counts).toEqual({ total: 0, pinned: 0, currentSession: 0 });
+    expect(latest!.loading).toBe(false);
+    expect(latest!.error).toBeNull();
+  });
 });
