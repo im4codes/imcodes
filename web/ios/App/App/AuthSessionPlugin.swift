@@ -954,16 +954,23 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.hideOverlayOnMain(ownerId: nil)
+            self?.hideOverlayOnMain(ownerId: nil, preserveInFlight: true, emitReason: "willResignActive")
         }
         let bgToken = center.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.hideOverlayOnMain(ownerId: nil)
+            self?.hideOverlayOnMain(ownerId: nil, preserveInFlight: false, emitReason: "didEnterBackground")
         }
-        lifecycleTokens = [resignToken, bgToken]
+        let activeToken = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleDidBecomeActiveOnMain()
+        }
+        lifecycleTokens = [resignToken, bgToken, activeToken]
     }
 
     deinit {
@@ -1041,6 +1048,10 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             self.currentOwnerId = ownerId
+            if overlay.ownerId != ownerId || overlay.scopeEpoch != scopeEpoch || overlay.pasteSeq != pasteSeq {
+                overlay.invalidatePendingTaps()
+            }
+            overlay.clearResignPreservation()
             overlay.ownerId = ownerId
             overlay.scopeEpoch = scopeEpoch
             overlay.pasteSeq = pasteSeq
@@ -1077,9 +1088,10 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func hideOverlay(_ call: CAPPluginCall) {
         let ownerId = call.getString("ownerId")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let scopedOwner = (ownerId?.isEmpty == false) ? ownerId : nil
+        let preserveInFlight = call.getBool("preserveInFlight") ?? false
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.hideOverlayOnMain(ownerId: scopedOwner)
+            self.hideOverlayOnMain(ownerId: scopedOwner, preserveInFlight: preserveInFlight, emitReason: nil)
             self.resolveOverlayState(call, extra: ["ok": true])
         }
     }
@@ -1092,15 +1104,46 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve(payload)
     }
 
-    private func hideOverlayOnMain(ownerId: String?) {
-        if let ownerId, let currentOwnerId, currentOwnerId != ownerId {
-            return
+    private func emitOverlayStateChanged(reason: String) {
+        guard bridge != nil else { return }
+        notifyListeners("overlayStateChanged", data: [
+            "currentOwnerId": currentOwnerId ?? NSNull(),
+            "stateVersion": stateVersion,
+            "reason": reason,
+        ])
+    }
+
+    private func handleDidBecomeActiveOnMain() {
+        emitOverlayStateChanged(reason: "didBecomeActive")
+    }
+
+    private func hideOverlayOnMain(ownerId: String?, preserveInFlight: Bool = false, emitReason: String? = nil) {
+        if let ownerId {
+            if let currentOwnerId, currentOwnerId != ownerId {
+                return
+            }
+            if #available(iOS 16.0, *),
+               currentOwnerId == nil,
+               let existingOverlay = overlayView as? NativePasteOverlayView,
+               !existingOverlay.ownerId.isEmpty,
+               existingOverlay.ownerId != ownerId {
+                return
+            }
         }
         stateVersion += 1
         currentOwnerId = nil
         overlayView?.isHidden = true
         if #available(iOS 16.0, *) {
-            (overlayView as? NativePasteOverlayView)?.invalidatePendingTaps()
+            if let overlay = overlayView as? NativePasteOverlayView {
+                if preserveInFlight && overlay.hasInFlightTap {
+                    overlay.markHiddenForResignActive()
+                } else {
+                    overlay.invalidatePendingTaps()
+                }
+            }
+        }
+        if let emitReason {
+            emitOverlayStateChanged(reason: emitReason)
         }
     }
 
@@ -1194,9 +1237,25 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
     private var desiredUseCapsule: Bool = true
     private var emptyTapRecognizer: UITapGestureRecognizer?
     private var latestTapGeneration: Int = 0
+    private var inFlightTapGeneration: Int?
+    private var hiddenForResignActive: Bool = false
+
+    var hasInFlightTap: Bool {
+        inFlightTapGeneration != nil
+    }
+
+    func markHiddenForResignActive() {
+        hiddenForResignActive = true
+    }
+
+    func clearResignPreservation() {
+        hiddenForResignActive = false
+    }
 
     func invalidatePendingTaps() {
         latestTapGeneration &+= 1
+        inFlightTapGeneration = nil
+        hiddenForResignActive = false
         ownerId = ""
         scopeEpoch = 0
         pasteSeq = 0
@@ -1337,11 +1396,15 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
         guard !capturedOwnerId.isEmpty, !jsDisabled, !isHidden else { return }
         latestTapGeneration &+= 1
         let capturedTapGen = latestTapGeneration
+        inFlightTapGeneration = capturedTapGen
+        hiddenForResignActive = false
 
         let isTapValidOnMain: () -> Bool = { [weak self] in
             guard let self else { return false }
+            let visibleOrPreserved = !self.isHidden
+                || (self.hiddenForResignActive && self.inFlightTapGeneration == capturedTapGen)
             return !self.jsDisabled
-                && !self.isHidden
+                && visibleOrPreserved
                 && self.latestTapGeneration == capturedTapGen
                 && self.ownerId == capturedOwnerId
                 && self.scopeEpoch == capturedScopeEpoch
@@ -1351,6 +1414,10 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
         let emitIfValid: ([String: Any]) -> Void = { [weak self] payload in
             DispatchQueue.main.async {
                 guard let self, isTapValidOnMain() else { return }
+                if self.inFlightTapGeneration == capturedTapGen {
+                    self.inFlightTapGeneration = nil
+                    self.hiddenForResignActive = false
+                }
                 var enriched = payload
                 enriched["ownerId"] = capturedOwnerId
                 enriched["scopeEpoch"] = capturedScopeEpoch
@@ -1464,6 +1531,9 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
         }
         if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             return UTType.plainText.identifier
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.text.identifier) {
+            return UTType.text.identifier
         }
         return nil
     }

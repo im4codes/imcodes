@@ -104,7 +104,7 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
   const [overlayActive, setOverlayActive] = useState(false);
   const overlayActiveRef = useRef(false);
   const lastClaimedOwnerKeyRef = useRef<string | null>(null);
-  const scheduleSyncRef = useRef<(() => void) | null>(null);
+  const scheduleSyncRef = useRef<((opts?: { force?: boolean }) => void) | null>(null);
 
   const setOverlayActiveSafe = useCallback((active: boolean) => {
     if (overlayActiveRef.current === active) return;
@@ -153,9 +153,16 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
       onPaste: (event) => handleNativePasteEventRef.current(event),
       onOwnerChange: (confirmedOwnerId, meta) => {
         setOverlayActiveSafe(confirmedOwnerId === ownerId);
+        if (confirmedOwnerId === null && meta?.reason === 'didEnterBackground') {
+          nativePasteSeqRef.current += 1;
+          syncedSnapshotRef.current = null;
+        }
         if (confirmedOwnerId === null && meta?.releasedOwnerId && meta.releasedOwnerId !== ownerId) {
           scheduleSyncRef.current?.();
         }
+      },
+      onResyncRequested: () => {
+        scheduleSyncRef.current?.({ force: true });
       },
     });
     let cancelled = false;
@@ -185,22 +192,37 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
 
     let rafId: number | null = null;
     let pendingIntent: NativePasteSyncIntent | null = null;
+    let pendingForce = false;
     const hideNow = () => {
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
       }
       pendingIntent = null;
+      pendingForce = false;
       nativePasteSeqRef.current += 1;
       syncedSnapshotRef.current = null;
       setOverlayActiveSafe(false);
       void hideIosPasteOverlay(ownerId);
     };
 
+    const onWindowBlur = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      pendingIntent = null;
+      pendingForce = false;
+      setOverlayActiveSafe(false);
+      void hideIosPasteOverlay(ownerId, { preserveInFlight: true });
+    };
+
     const runSync = () => {
       const intent: NativePasteSyncIntent = pendingIntent ?? 'refresh';
+      const force = pendingForce;
       rafId = null;
       pendingIntent = null;
+      pendingForce = false;
       const btn = buttonRef.current;
       if (!btn || !mountedRef.current || disabledRef.current) {
         hideNow();
@@ -236,23 +258,28 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
         foregroundColor: colors.foregroundColor,
         disabled: disabledRef.current,
         intent,
+        force,
       });
     };
 
-    const scheduleSync = (intent: NativePasteSyncIntent = 'refresh') => {
+    const scheduleSync = (intent: NativePasteSyncIntent = 'refresh', force = false) => {
       if (intent === 'claim' || pendingIntent === null) {
         pendingIntent = intent;
+      }
+      if (force) {
+        pendingForce = true;
       }
       if (rafId !== null) return;
       rafId = requestAnimationFrame(runSync);
     };
     const scheduleRefreshSync = () => scheduleSync('refresh');
+    const scheduleForceRefreshSync = () => scheduleSync('refresh', true);
     const scheduleClaimSync = () => scheduleSync('claim');
-    scheduleSyncRef.current = scheduleRefreshSync;
+    scheduleSyncRef.current = (opts) => scheduleSync('refresh', opts?.force === true);
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') hideNow();
-      else scheduleRefreshSync();
+      else scheduleForceRefreshSync();
     };
 
     if (lastClaimedOwnerKeyRef.current !== ownerKey) {
@@ -294,8 +321,9 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
     focusEl?.addEventListener('focusin', scheduleClaimSync);
     window.addEventListener('resize', scheduleRefreshSync);
     window.addEventListener('scroll', scheduleRefreshSync, true);
-    window.addEventListener('focus', scheduleRefreshSync);
-    window.addEventListener('blur', hideNow);
+    window.addEventListener('focus', scheduleForceRefreshSync);
+    window.addEventListener('pageshow', scheduleForceRefreshSync);
+    window.addEventListener('blur', onWindowBlur);
     window.addEventListener('imcodes:mac-bottom-inset', scheduleRefreshSync);
     window.addEventListener('imcodes:native-host', scheduleRefreshSync);
     window.addEventListener(UI_SCALE_EVENT, scheduleRefreshSync);
@@ -311,14 +339,16 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
         rafId = null;
       }
       pendingIntent = null;
+      pendingForce = false;
       scheduleSyncRef.current = null;
       resizeObs?.disconnect();
       mutationObs?.disconnect();
       focusEl?.removeEventListener('focusin', scheduleClaimSync);
       window.removeEventListener('resize', scheduleRefreshSync);
       window.removeEventListener('scroll', scheduleRefreshSync, true);
-      window.removeEventListener('focus', scheduleRefreshSync);
-      window.removeEventListener('blur', hideNow);
+      window.removeEventListener('focus', scheduleForceRefreshSync);
+      window.removeEventListener('pageshow', scheduleForceRefreshSync);
+      window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('imcodes:mac-bottom-inset', scheduleRefreshSync);
       window.removeEventListener('imcodes:native-host', scheduleRefreshSync);
       window.removeEventListener(UI_SCALE_EVENT, scheduleRefreshSync);

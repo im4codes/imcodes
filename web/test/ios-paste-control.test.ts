@@ -18,6 +18,7 @@ const pluginMocks = vi.hoisted(() => ({
   }>>(),
   addListener: vi.fn(),
   listener: null as ((payload: unknown) => void) | null,
+  listeners: new Map<string, (payload: unknown) => void>(),
   removeListener: vi.fn<() => Promise<void>>(),
 }));
 
@@ -25,10 +26,13 @@ vi.mock('@capacitor/core', () => ({
   registerPlugin: () => ({
     isSupported: () => pluginMocks.isSupported(),
     syncOverlay: (opts: Record<string, unknown>) => pluginMocks.syncOverlay(opts),
-    hideOverlay: (opts?: { ownerId?: string }) => pluginMocks.hideOverlay(opts),
-    addListener: async (_event: string, fn: (payload: unknown) => void) => {
-      await pluginMocks.addListener(_event, fn);
-      pluginMocks.listener = fn;
+    hideOverlay: (opts?: { ownerId?: string; preserveInFlight?: boolean }) => pluginMocks.hideOverlay(opts),
+    addListener: async (event: string, fn: (payload: unknown) => void) => {
+      await pluginMocks.addListener(event, fn);
+      pluginMocks.listeners.set(event, fn);
+      if (event === 'nativePaste') {
+        pluginMocks.listener = fn;
+      }
       return { remove: pluginMocks.removeListener };
     },
   }),
@@ -83,6 +87,7 @@ describe('ios-paste-control utility', () => {
     pluginMocks.removeListener.mockReset().mockResolvedValue(undefined);
     resetIosPasteControlStateForTests();
     pluginMocks.listener = null;
+    pluginMocks.listeners.clear();
     document.body.innerHTML = '';
     delete document.documentElement.dataset.theme;
   });
@@ -206,7 +211,9 @@ describe('ios-paste-control utility', () => {
     setCapacitorEnv({ native: true, platform: 'ios' });
 
     // Listener failure blocks activation, and subsequent retry recovers
-    pluginMocks.addListener.mockRejectedValueOnce(new Error('listener_failed'));
+    pluginMocks.addListener.mockImplementation(async (event: string) => {
+      if (event === 'nativePaste') throw new Error('listener_failed');
+    });
     const failedReg = registerIosPasteConsumer('composer-fail', {
       onPaste: () => {},
       onOwnerChange: () => {},
@@ -215,6 +222,7 @@ describe('ios-paste-control utility', () => {
     expect(await syncIosPasteOverlay({ ownerId: 'composer-fail', ...BASE_SYNC })).toBe(false);
     expect(pluginMocks.syncOverlay).not.toHaveBeenCalled();
     failedReg.unregister();
+    pluginMocks.addListener.mockReset().mockResolvedValue(undefined);
 
     const ownerEvents: Array<string | null> = [];
     const okReg = registerIosPasteConsumer('composer-ok', {
@@ -564,7 +572,8 @@ describe('ios-paste-control utility', () => {
     setCapacitorEnv({ native: true, platform: 'ios' });
     const received: unknown[] = [];
     const unsubscribe = subscribeIosNativePaste((ev) => received.push(ev), 'composer-1');
-    await vi.waitFor(() => expect(pluginMocks.addListener).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(pluginMocks.listeners.has('nativePaste')).toBe(true));
+    expect(pluginMocks.listeners.has('overlayStateChanged')).toBe(true);
 
     pluginMocks.listener?.({ ownerId: 'composer-1', scopeEpoch: 1, pasteSeq: 1, kind: 'text', text: 'pasted!' });
     expect(received).toEqual([{ ownerId: 'composer-1', scopeEpoch: 1, pasteSeq: 1, kind: 'text', text: 'pasted!' }]);
@@ -572,7 +581,110 @@ describe('ios-paste-control utility', () => {
     unsubscribe();
     pluginMocks.listener?.({ ownerId: 'composer-1', scopeEpoch: 1, pasteSeq: 2, kind: 'text', text: 'ignored-after-unsub' });
     expect(received).toHaveLength(1);
-    expect(pluginMocks.removeListener).toHaveBeenCalledTimes(1);
+    expect(pluginMocks.removeListener).toHaveBeenCalledTimes(2);
+  });
+
+  it('reconciles native overlayStateChanged lifecycle hides with stateVersion fencing, supports didBecomeActive resync, force bypass, preserveInFlight, and older native binaries', async () => {
+    setCapacitorEnv({ native: true, platform: 'ios' });
+
+    const ownerChanges: Array<{ owner: string | null; reason?: string; released?: string }> = [];
+    const resyncs: Array<string | undefined> = [];
+    const reg = registerIosPasteConsumer('composer-lc', {
+      onPaste: () => {},
+      onOwnerChange: (owner, meta) => ownerChanges.push({ owner, reason: meta?.reason, released: meta?.releasedOwnerId }),
+      onResyncRequested: (reason) => resyncs.push(reason),
+    });
+    expect(await reg.readyPromise).toBe(true);
+
+    // Confirm owner at stateVersion=5
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true, currentOwnerId: 'composer-lc', stateVersion: 5 });
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'claim' })).toBe(true);
+    expect(ownerChanges.at(-1)?.owner).toBe('composer-lc');
+    // Identical geometry short-circuits without force
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh' })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1);
+
+    // Stale lifecycle hide with stateVersion < 5 MUST be ignored
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: 4,
+      reason: 'willResignActive',
+    });
+    expect(ownerChanges.at(-1)?.owner).toBe('composer-lc');
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh' })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1);
+
+    // Fresh willResignActive (stateVersion=6) clears confirmedOwnerId + dedupe cache without releasedOwnerId
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: 6,
+      reason: 'willResignActive',
+    });
+    expect(ownerChanges.at(-1)).toEqual({ owner: null, reason: 'willResignActive', released: undefined });
+
+    // Next sync with identical geometry DOES call plugin.syncOverlay (no stale cache short-circuit!)
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true, currentOwnerId: 'composer-lc', stateVersion: 7 });
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh' })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2);
+    expect(ownerChanges.at(-1)?.owner).toBe('composer-lc');
+
+    // Stale didBecomeActive (stateVersion < 7) is ignored and triggers NO resync
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: 6,
+      reason: 'didBecomeActive',
+    });
+    expect(resyncs).toHaveLength(0);
+    expect(ownerChanges.at(-1)?.owner).toBe('composer-lc');
+
+    // Current didBecomeActive with currentOwnerId=null clears stale state and requests resync
+    pluginMocks.listeners.get('overlayStateChanged')?.({
+      currentOwnerId: null,
+      stateVersion: 7,
+      reason: 'didBecomeActive',
+    });
+    expect(resyncs).toEqual(['didBecomeActive']);
+    expect(ownerChanges.at(-1)?.owner).toBeNull();
+
+    // force: true bypasses dedupe cache even while confirmed, and strips force/intent from bridge payload
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true, currentOwnerId: 'composer-lc', stateVersion: 8 });
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh', force: true })).toBe(true);
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true, currentOwnerId: 'composer-lc', stateVersion: 9 });
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-lc', ...BASE_SYNC, intent: 'refresh', force: true })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(4);
+    const lastBridgeArg = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] ?? {};
+    expect('force' in lastBridgeArg).toBe(false);
+    expect('intent' in lastBridgeArg).toBe(false);
+
+    // preserveInFlight forwards option and does NOT emit releasedOwnerId
+    pluginMocks.hideOverlay.mockResolvedValueOnce({ ok: true, currentOwnerId: null, stateVersion: 10 });
+    await hideIosPasteOverlay('composer-lc', { preserveInFlight: true });
+    expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'composer-lc', preserveInFlight: true });
+    expect(ownerChanges.at(-1)).toEqual({ owner: null, reason: undefined, released: undefined });
+
+    reg.unregister();
+
+    // Backwards compatibility: if overlayStateChanged listener throws/unsupported, nativePaste still works
+    resetIosPasteControlStateForTests();
+    pluginMocks.listeners.clear();
+    pluginMocks.addListener.mockImplementation(async (event: string) => {
+      if (event === 'overlayStateChanged') throw new Error('event_not_supported');
+    });
+    const receivedCompat: unknown[] = [];
+    const compatReg = registerIosPasteConsumer('composer-old', {
+      onPaste: (ev) => receivedCompat.push(ev),
+      onOwnerChange: () => {},
+    });
+    expect(await compatReg.readyPromise).toBe(true);
+    pluginMocks.listeners.get('nativePaste')?.({
+      ownerId: 'composer-old',
+      scopeEpoch: 1,
+      pasteSeq: 1,
+      kind: 'text',
+      text: 'legacy-ok',
+    });
+    expect(receivedCompat).toHaveLength(1);
+    compatReg.unregister();
   });
 
   it('resolves translucent CSS button colors into opaque RGB values over theme ancestor', () => {
