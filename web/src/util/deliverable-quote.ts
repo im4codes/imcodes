@@ -53,7 +53,11 @@ function formatLocalPathTarget(value: string | null | undefined): string {
 
 function cleanSafeUrlTarget(value: string | null | undefined): string {
   if (typeof value !== 'string') return '';
-  return value.trim();
+  const trimmed = value.trim();
+  // WHATWG URL parsing ignores embedded ASCII tabs/CR/LF; reject control characters so
+  // multiline payloads like "https://ok\njavascript:alert(1)" can never enter quotes.
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return '';
+  return isSafeDeliverableUrl(trimmed) ? trimmed : '';
 }
 
 function formatCrossServerPrefix(
@@ -73,7 +77,7 @@ function formatCrossServerPrefix(
 
 export function isDeliverableItemQuotable(item: DeliverableItem): boolean {
   if (item.kind === DELIVERABLE_ITEM_KINDS.URL) {
-    return Boolean(item.targetUrl && isSafeDeliverableUrl(item.targetUrl));
+    return Boolean(cleanSafeUrlTarget(item.targetUrl));
   }
   if (item.kind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC) {
     return Boolean(item.cloudDocId?.trim() || cleanInlineText(item.name, 255));
@@ -115,9 +119,7 @@ export function formatDeliverableItemQuote(
   }
 
   if (item.kind === DELIVERABLE_ITEM_KINDS.URL) {
-    const safeUrl = item.targetUrl && isSafeDeliverableUrl(item.targetUrl)
-      ? cleanSafeUrlTarget(item.targetUrl)
-      : '';
+    const safeUrl = cleanSafeUrlTarget(item.targetUrl);
     const safeName = cleanSafeDisplayText(item.name, 255);
     if (!safeUrl) {
       return safeName ? `${safeName}${noteSuffix}` : '';
@@ -157,9 +159,7 @@ export function formatDeliverableQuote(
     const itemLine = formatDeliverableItemQuote(item, deliverable, ctx);
     const cleanName = cleanSafeDisplayText(item.name, 255);
     const rawPath = formatLocalPathTarget(item.targetPath);
-    const safeUrl = item.targetUrl && isSafeDeliverableUrl(item.targetUrl)
-      ? cleanSafeUrlTarget(item.targetUrl)
-      : '';
+    const safeUrl = cleanSafeUrlTarget(item.targetUrl);
     const titleMatchesItem = Boolean(
       title && (title === cleanName || title === rawPath || (safeUrl && title === safeUrl)),
     );

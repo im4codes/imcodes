@@ -1258,6 +1258,48 @@ describe('deliverable-quote helpers', () => {
 
     // Empty-items deliverable with only unsafe title/summary is not quotable
     expect(isDeliverableQuotable(makeDeliverable({ id: 'del_empty_bad', title: 'Preview (javascript:example)', summary: '', items: [] }))).toBe(false);
+
+    // URL targets with embedded LF, CR, or TAB (ignored by WHATWG URL parser) are rejected everywhere
+    const controlCharUrls = [
+      'https://example.test/ok\njavascript:alert(1)',
+      'https://example.test/ok\r\njavascript:alert(1)',
+      'https://example.test/ok\tjavascript:alert(1)',
+      'https://example.test/ok\rpath',
+    ];
+    for (const badTarget of controlCharUrls) {
+      const badControlUrlItem = makeItem({
+        id: 'u_ctrl',
+        kind: DELIVERABLE_ITEM_KINDS.URL,
+        name: 'Safe Label',
+        targetPath: null,
+        targetUrl: badTarget,
+      });
+      expect(isDeliverableItemQuotable(badControlUrlItem)).toBe(false);
+      expect(isDeliverableQuotable(makeDeliverable({ id: 'del_u_ctrl', items: [badControlUrlItem] }))).toBe(false);
+      const singleOut = formatDeliverableItemQuote(badControlUrlItem, rec);
+      expect(singleOut).toBe('Safe Label');
+      expect(singleOut).not.toMatch(/[\r\n\t]|javascript:/i);
+      const bundleOut = formatDeliverableQuote(makeDeliverable({
+        id: 'del_u_ctrl_b',
+        title: 'Mixed',
+        summary: '',
+        items: [makeItem({ id: 'ok_f', name: 'a.txt', targetPath: '/work/a.txt', serverId: 'srv_1' }), badControlUrlItem],
+      }));
+      expect(bundleOut).toBe('Mixed\n- /work/a.txt\n- Safe Label');
+      expect(bundleOut).not.toContain('https://example.test/ok');
+      expect(bundleOut).not.toMatch(/javascript:/i);
+    }
+
+    // Normal HTTPS URL remains intact and quotable
+    const validHttpsItem = makeItem({
+      id: 'u_valid',
+      kind: DELIVERABLE_ITEM_KINDS.URL,
+      name: 'Release Notes',
+      targetPath: null,
+      targetUrl: 'https://example.test/releases?v=1#top',
+    });
+    expect(isDeliverableItemQuotable(validHttpsItem)).toBe(true);
+    expect(formatDeliverableItemQuote(validHttpsItem, rec)).toBe('Release Notes: https://example.test/releases?v=1#top');
   });
 });
 
