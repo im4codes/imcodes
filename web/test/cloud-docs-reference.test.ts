@@ -487,5 +487,54 @@ describe('cloud-docs-reference helpers', () => {
       docId: 'cdoc_long1',
       name: longName,
     });
+
+    // Valid filenames literally containing `[CloudDoc:` (middle or start) round-trip intact
+    const embeddedPrefixCases = [
+      { rawName: 'ref [CloudDoc: inner.md', docId: 'cdoc_outer1' },
+      { rawName: '[CloudDoc: leading.md', docId: 'cdoc_lead1' },
+    ];
+    for (const tc of embeddedPrefixCases) {
+      const citation = formatCloudDocCitation(tc.rawName, tc.docId);
+      expect(parseCloudDocQuoteTag(citation)).toEqual({
+        docId: tc.docId,
+        name: tc.rawName,
+      });
+      expect(splitTextByCloudDocQuoteTags(`看 ${citation} 结束`)).toEqual([
+        { type: 'text', value: '看 ', start: 0, end: 2 },
+        {
+          type: 'cloud_doc',
+          value: citation,
+          start: 2,
+          end: 2 + citation.length,
+          docId: tc.docId,
+          label: tc.rawName,
+          kind: 'quote',
+        },
+        { type: 'text', value: ' 结束', start: 2 + citation.length, end: 2 + citation.length + 3 },
+      ]);
+    }
+
+    // Overlong unclosed outer `[CloudDoc:` still falls back to a valid nested `[CloudDoc:]`
+    const overlongOuter = `[CloudDoc: ${'a'.repeat(305)} ${trailing}`;
+    expect(splitTextByCloudDocQuoteTags(overlongOuter)).toEqual([
+      { type: 'text', value: `[CloudDoc: ${'a'.repeat(305)} `, start: 0, end: overlongOuter.length - trailing.length },
+      {
+        type: 'cloud_doc',
+        value: trailing,
+        start: overlongOuter.length - trailing.length,
+        end: overlongOuter.length,
+        docId: 'cdoc_ok1',
+        label: 'ok.md',
+        kind: 'quote',
+      },
+    ]);
+
+    // Repeated unclosed prefixes + huge whitespace run stays linear and still finds trailing valid tag
+    const repeatedUnclosed = `${'[CloudDoc: '.repeat(100)}${' '.repeat(4000)}${trailing}`;
+    const repStart = performance.now();
+    const repSegs = splitTextByCloudDocQuoteTags(repeatedUnclosed);
+    expect(performance.now() - repStart).toBeLessThan(200);
+    expect(repSegs).toHaveLength(2);
+    expect(repSegs[1]).toMatchObject({ type: 'cloud_doc', docId: 'cdoc_ok1', label: 'ok.md', value: trailing });
   });
 });

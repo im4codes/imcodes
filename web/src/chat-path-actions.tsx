@@ -946,6 +946,80 @@ export function renderAliasRefAction(options: ChatAliasRefActionOptions): h.JSX.
  * with `cdoc_...`, delegating only remaining non-URL text chunks to
  * `renderPlainText` for local path detection.
  */
+type UrlOrAliasSegment =
+  | { type: 'text'; value: string; start: number; end: number }
+  | { type: 'url'; value: string; href: string; start: number; end: number }
+  | { type: 'alias'; value: string; name: string; start: number; end: number };
+
+/**
+ * Resolve overlaps between detected URLs/bare domains and `;;(alias)` markers
+ * by leftmost start: an outer URL containing `;;(foo)` wins over the alias,
+ * while an alias containing a bare domain like `;;(example.com)` wins over
+ * the inner domain match.
+ */
+function splitTextByUrlsAndAliasReferences(text: string): UrlOrAliasSegment[] {
+  const aliasChunks = splitTextByAliasReferences(text);
+  const aliases = aliasChunks
+    .filter((seg): seg is typeof seg & { name: string } => seg.type === 'alias' && Boolean(seg.name))
+    .map((seg) => ({
+      type: 'alias' as const,
+      value: seg.value,
+      name: seg.name,
+      start: seg.start,
+      end: seg.end,
+    }));
+  const urlChunks = splitTextByHttpUrls(text);
+  if (aliases.length === 0) {
+    return urlChunks.map((chunk) => (
+      chunk.type === 'url'
+        ? { type: 'url' as const, value: chunk.value, href: chunk.href ?? chunk.value, start: chunk.start, end: chunk.start + chunk.value.length }
+        : { type: 'text' as const, value: chunk.value, start: chunk.start, end: chunk.start + chunk.value.length }
+    ));
+  }
+  const urls = urlChunks
+    .filter((chunk) => chunk.type === 'url')
+    .map((chunk) => ({
+      type: 'url' as const,
+      value: chunk.value,
+      href: chunk.href ?? chunk.value,
+      start: chunk.start,
+      end: chunk.start + chunk.value.length,
+    }));
+  if (urls.length === 0) {
+    return aliasChunks.map((seg) => (
+      seg.type === 'alias' && seg.name
+        ? { type: 'alias' as const, value: seg.value, name: seg.name, start: seg.start, end: seg.end }
+        : { type: 'text' as const, value: seg.value, start: seg.start, end: seg.end }
+    ));
+  }
+
+  const out: UrlOrAliasSegment[] = [];
+  let cursor = 0;
+  let u = 0;
+  let a = 0;
+  while (u < urls.length || a < aliases.length) {
+    while (u < urls.length && urls[u]!.start < cursor) u += 1;
+    while (a < aliases.length && aliases[a]!.start < cursor) a += 1;
+    const nextUrl = u < urls.length ? urls[u]! : null;
+    const nextAlias = a < aliases.length ? aliases[a]! : null;
+    if (!nextUrl && !nextAlias) break;
+
+    const pickUrl = nextUrl !== null && (nextAlias === null || nextUrl.start < nextAlias.start);
+    const chosen = pickUrl ? nextUrl : nextAlias!;
+    if (chosen.start > cursor) {
+      out.push({ type: 'text', value: text.slice(cursor, chosen.start), start: cursor, end: chosen.start });
+    }
+    out.push(chosen);
+    cursor = chosen.end;
+    if (pickUrl) u += 1;
+    else a += 1;
+  }
+  if (cursor < text.length) {
+    out.push({ type: 'text', value: text.slice(cursor), start: cursor, end: text.length });
+  }
+  return out;
+}
+
 export function splitTextWithCloudDocsAndUrls(
   text: string,
   options: {
@@ -1023,48 +1097,44 @@ export function splitTextWithCloudDocsAndUrls(
             continue;
           }
 
-          for (const urlChunk of splitTextByHttpUrls(serverSeg.value)) {
-            const urlBase = serverBase + urlChunk.start;
-            if (urlChunk.type === 'url') {
+          for (const seg of splitTextByUrlsAndAliasReferences(serverSeg.value)) {
+            const segBaseOffset = serverBase + seg.start;
+            if (seg.type === 'url') {
               parts.push(
                 <ChatLoopbackLink
-                  key={`u${urlBase}`}
-                  href={urlChunk.href ?? urlChunk.value}
+                  key={`u${segBaseOffset}`}
+                  href={seg.href}
                   onOpenLocalWebPreview={options.onOpenLocalWebPreview}
                   onUrlClick={options.onUrlClick}
                 >
-                  {urlChunk.value}
+                  {seg.value}
                 </ChatLoopbackLink>,
               );
               continue;
             }
+            if (seg.type === 'alias') {
+              parts.push(renderAliasRefAction({
+                key: `al${segBaseOffset}`,
+                name: seg.name,
+                raw: seg.value,
+                onQuote: options.onRemoteDesktopQuote,
+                labels: actionLabels,
+              }));
+              continue;
+            }
 
-            for (const aliasSeg of splitTextByAliasReferences(urlChunk.value)) {
-              const aliasBase = urlBase + aliasSeg.start;
-              if (aliasSeg.type === 'alias' && aliasSeg.name) {
-                parts.push(renderAliasRefAction({
-                  key: `al${aliasBase}`,
-                  name: aliasSeg.name,
-                  raw: aliasSeg.value,
-                  onQuote: options.onRemoteDesktopQuote,
-                  labels: actionLabels,
+            for (const idSeg of splitPlainTextByCloudDocIds(seg.value)) {
+              const segBase = segBaseOffset + idSeg.start;
+              if (idSeg.type === 'cloud_doc' && idSeg.docId) {
+                parts.push(renderCloudDocAction({
+                  key: `cd${segBase}`,
+                  docId: idSeg.docId,
+                  content: idSeg.label ?? idSeg.value,
+                  kind: idSeg.kind ?? 'id',
+                  onCloudDocClick: options.onCloudDocClick,
                 }));
-                continue;
-              }
-
-              for (const idSeg of splitPlainTextByCloudDocIds(aliasSeg.value)) {
-                const segBase = aliasBase + idSeg.start;
-                if (idSeg.type === 'cloud_doc' && idSeg.docId) {
-                  parts.push(renderCloudDocAction({
-                    key: `cd${segBase}`,
-                    docId: idSeg.docId,
-                    content: idSeg.label ?? idSeg.value,
-                    kind: idSeg.kind ?? 'id',
-                    onCloudDocClick: options.onCloudDocClick,
-                  }));
-                } else {
-                  parts.push(...options.renderPlainText(idSeg.value, segBase));
-                }
+              } else {
+                parts.push(...options.renderPlainText(idSeg.value, segBase));
               }
             }
           }

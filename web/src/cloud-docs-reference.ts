@@ -318,15 +318,28 @@ export function scanCloudDocQuoteTagAt(text: string, start: number): CloudDocQuo
     return { matched: false, nextScanFrom: Math.min(text.length, start + 1) };
   }
   const bodyStart = start + CLOUD_DOC_CITATION_PREFIX.length;
+  let firstNestedCandidate = -1;
+  const recordNested = (pos: number): void => {
+    if (
+      firstNestedCandidate === -1
+      && pos > start
+      && text[pos] === '['
+      && text.startsWith(CLOUD_DOC_CITATION_PREFIX, pos)
+    ) {
+      firstNestedCandidate = pos;
+    }
+  };
+  const fail = (fallback: number): CloudDocQuoteScanResult => ({
+    matched: false,
+    nextScanFrom: firstNestedCandidate !== -1 ? firstNestedCandidate : fallback,
+  });
+
   let p = bodyStart;
   while (p < text.length && isCloudDocWhitespace(text[p]!)) {
     p += 1;
   }
   if (p >= text.length) {
     return { matched: false, nextScanFrom: text.length };
-  }
-  if (text[p] === '[' && text.startsWith(CLOUD_DOC_CITATION_PREFIX, p)) {
-    return { matched: false, nextScanFrom: p };
   }
   if (text[p] === ']' || text[p] === '|') {
     return { matched: false, nextScanFrom: p + 1 };
@@ -342,33 +355,40 @@ export function scanCloudDocQuoteTagAt(text: string, start: number): CloudDocQuo
       pipeIdx = i;
       break;
     }
-    if (ch === '[' && text.startsWith(CLOUD_DOC_CITATION_PREFIX, i)) {
-      return { matched: false, nextScanFrom: i };
-    }
     if (ch === ']' || ch === '\n') {
       return { matched: false, nextScanFrom: i + 1 };
     }
+    recordNested(i);
     i += 1;
   }
   if (pipeIdx === -1) {
     // Allow trailing whitespace past the 300-char non-whitespace name cap before `|`.
+    const trailingWsStart = i;
     while (i < text.length && isCloudDocWhitespace(text[i]!)) {
       i += 1;
     }
+    const skippedTrailingWs = i > trailingWsStart;
     if (i < text.length && text[i] === '|') {
       pipeIdx = i;
-    } else if (i < text.length && text[i] === '[' && text.startsWith(CLOUD_DOC_CITATION_PREFIX, i)) {
-      return { matched: false, nextScanFrom: i };
     } else if (i < text.length && (text[i] === ']' || text[i] === '\n')) {
       return { matched: false, nextScanFrom: i + 1 };
+    } else if (i >= text.length) {
+      return { matched: false, nextScanFrom: text.length };
     } else {
-      return { matched: false, nextScanFrom: Math.max(bodyStart, i) };
+      recordNested(i);
+      // If an unbounded whitespace run past nameScanLimit ended without `|`,
+      // no nested candidate more than CLOUD_DOC_NAME_MAX_CHARS before `i` can
+      // reach past `i` either.
+      if (skippedTrailingWs && (firstNestedCandidate === -1 || i - firstNestedCandidate > CLOUD_DOC_NAME_MAX_CHARS)) {
+        return { matched: false, nextScanFrom: Math.max(bodyStart, i) };
+      }
+      return fail(Math.max(bodyStart, i));
     }
   }
 
   const name = text.slice(nameStart, pipeIdx).trim();
   if (!name || name.length > CLOUD_DOC_NAME_MAX_CHARS) {
-    return { matched: false, nextScanFrom: pipeIdx + 1 };
+    return fail(pipeIdx + 1);
   }
 
   let q = pipeIdx + 1;
@@ -376,10 +396,8 @@ export function scanCloudDocQuoteTagAt(text: string, start: number): CloudDocQuo
     q += 1;
   }
   if (!text.startsWith('id=', q)) {
-    if (q < text.length && text[q] === '[' && text.startsWith(CLOUD_DOC_CITATION_PREFIX, q)) {
-      return { matched: false, nextScanFrom: q };
-    }
-    return { matched: false, nextScanFrom: Math.max(pipeIdx + 1, q) };
+    recordNested(q);
+    return fail(Math.max(pipeIdx + 1, q));
   }
 
   const idStart = q + 3;
@@ -393,20 +411,18 @@ export function scanCloudDocQuoteTagAt(text: string, start: number): CloudDocQuo
       break;
     }
     if (isCloudDocWhitespace(ch)) {
-      return { matched: false, nextScanFrom: j + 1 };
+      return fail(j + 1);
     }
-    if (ch === '[' && text.startsWith(CLOUD_DOC_CITATION_PREFIX, j)) {
-      return { matched: false, nextScanFrom: j };
-    }
+    recordNested(j);
     j += 1;
   }
   if (closeIdx === -1) {
-    return { matched: false, nextScanFrom: Math.max(idStart, j) };
+    return fail(Math.max(idStart, j));
   }
 
   const docId = text.slice(idStart, closeIdx);
   if (!docId || docId.length > CLOUD_DOC_ID_MAX_CHARS) {
-    return { matched: false, nextScanFrom: closeIdx + 1 };
+    return fail(closeIdx + 1);
   }
 
   return {

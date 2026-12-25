@@ -1261,6 +1261,50 @@ function matchMathInline(src: string): { raw: string; expr: string; displayMode:
   return null;
 }
 
+function normalizeMarkdownLinkRefKey(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * Check whether `src` begins with a complete Markdown inline or reference link
+ * so bracketed citation extensions (`[CloudDoc: ...]`, `[RemoteDesktop: ...]`)
+ * let Marked's built-in link rule claim explicit links like `[CloudDoc: a | id=1](url)`.
+ */
+function isMarkdownLinkAtStart(lexer: unknown, src: string): boolean {
+  const ctx = lexer as {
+    state?: { inLink?: boolean };
+    tokenizer?: {
+      rules?: {
+        inline?: {
+          link?: RegExp;
+          reflink?: RegExp;
+          nolink?: RegExp;
+        };
+      };
+    };
+    tokens?: {
+      links?: Record<string, unknown>;
+    };
+  };
+  if (ctx.state?.inLink) return false;
+  const rules = ctx.tokenizer?.rules?.inline;
+  if (!rules) return false;
+  if (rules.link?.exec(src)) return true;
+  const links = ctx.tokens?.links;
+  if (!links) return false;
+  const refCap = rules.reflink?.exec(src);
+  if (refCap) {
+    const refKey = normalizeMarkdownLinkRefKey(refCap[2] || refCap[1] || '');
+    if (refKey && Object.prototype.hasOwnProperty.call(links, refKey)) return true;
+  }
+  const noLinkCap = rules.nolink?.exec(src);
+  if (noLinkCap) {
+    const refKey = normalizeMarkdownLinkRefKey(noLinkCap[2] || noLinkCap[1] || '');
+    if (refKey && Object.prototype.hasOwnProperty.call(links, refKey)) return true;
+  }
+  return false;
+}
+
 const chatMarkdownLexer = new Marked({
   breaks: true,
   gfm: true,
@@ -1388,6 +1432,7 @@ const chatMarkdownLexer = new Marked({
         if (!activeRemoteDesktopScanFlags.cloudDocQuoteRef || !src.startsWith(CLOUD_DOC_CITATION_PREFIX)) {
           return undefined;
         }
+        if (isMarkdownLinkAtStart(this.lexer, src)) return undefined;
         const match = scanCloudDocQuoteTagAt(src, 0);
         if (!match.matched) return undefined;
         return {
@@ -1499,6 +1544,7 @@ const chatMarkdownLexer = new Marked({
       },
       tokenizer(src) {
         if (activeRemoteDesktopScanFlags.rdCitation && src.startsWith(REMOTE_DESKTOP_CITATION_PREFIX)) {
+          if (isMarkdownLinkAtStart(this.lexer, src)) return undefined;
           const match = matchRemoteDesktopCitationAt(src, 0, MACHINE_MARKER_PREFIX);
           if (!match.matched) return undefined;
           return {

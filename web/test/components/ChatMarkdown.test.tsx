@@ -2351,5 +2351,98 @@ describe('inline emStrong/del scan budget', () => {
     expect(tableResult.container.querySelectorAll('tbody tr')).toHaveLength(1);
     expect(tableResult.container.querySelector('[data-testid="chat-cloud-doc-link"]')?.getAttribute('data-copy-text')).toBe(docCitation);
     expect(tableResult.container.querySelectorAll('.chat-alias-ref-chip')).toHaveLength(1);
+
+    // 4. Reverse overlap: alias containing bare domain `;;(example.com)` wins over bare domain match
+    const domainAliasNodes = splitTextWithCloudDocsAndUrls(`visit ;;(example.com) and ${url} plus ;;(bar)`, {
+      onUrlClick: () => {},
+      onRemoteDesktopQuote,
+      renderPlainText: (chunk, offset) => [<span key={`t${offset}`}>{chunk}</span>],
+    });
+    const domainAliasPlain = render(<div>{domainAliasNodes}</div>);
+    expect(Array.from(domainAliasPlain.container.querySelectorAll('a.chat-external-link')).map((el) => el.getAttribute('href'))).toEqual([url]);
+    expect(Array.from(domainAliasPlain.container.querySelectorAll('.chat-alias-ref-chip')).map((el) => el.getAttribute('data-copy-text'))).toEqual([
+      ';;(example.com)',
+      ';;(bar)',
+    ]);
+
+    const domainAliasMd = render(
+      <ChatMarkdown
+        text={`visit ;;(example.com) and ${url} plus ;;(bar)`}
+        onUrlClick={() => {}}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+    expect(Array.from(domainAliasMd.container.querySelectorAll('a')).map((el) => el.getAttribute('href'))).toEqual([url]);
+    expect(Array.from(domainAliasMd.container.querySelectorAll('.chat-alias-ref-chip')).map((el) => el.getAttribute('data-copy-text'))).toEqual([
+      ';;(example.com)',
+      ';;(bar)',
+    ]);
+
+    // 5. Explicit Markdown links using bracketed citation text as label stay links (not chips)
+    const explicitCloudLink = render(
+      <ChatMarkdown
+        text="[CloudDoc: plan.md | id=cdoc_1](https://example.com)"
+        onCloudDocClick={() => {}}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+    const explicitAnchor = explicitCloudLink.container.querySelector('a');
+    expect(explicitAnchor?.getAttribute('href')).toBe('https://example.com');
+    expect(explicitAnchor?.textContent).toBe('CloudDoc: plan.md | id=cdoc_1');
+    expect(explicitCloudLink.container.querySelectorAll('[data-testid="chat-cloud-doc-link"]')).toHaveLength(0);
+
+    const refCloudLink = render(
+      <ChatMarkdown
+        text={'[CloudDoc: plan.md | id=cdoc_1][r]\n\n[r]: https://example.com'}
+        onCloudDocClick={() => {}}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+    expect(refCloudLink.container.querySelector('a')?.getAttribute('href')).toBe('https://example.com');
+    expect(refCloudLink.container.querySelectorAll('[data-testid="chat-cloud-doc-link"]')).toHaveLength(0);
+
+    const spacedCloudNotLink = render(
+      <ChatMarkdown
+        text="[CloudDoc: plan.md | id=cdoc_1] (https://example.com)"
+        onCloudDocClick={() => {}}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+    expect(spacedCloudNotLink.container.querySelectorAll('[data-testid="chat-cloud-doc-link"]')).toHaveLength(1);
+    expect(spacedCloudNotLink.container.querySelector('a')?.getAttribute('href')).toBe('https://example.com');
+
+    const outerLinkWrappingCloud = render(
+      <ChatMarkdown
+        text="[[CloudDoc: plan.md | id=cdoc_1]](https://example.com)"
+        onCloudDocClick={() => {}}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+    expect(outerLinkWrappingCloud.container.querySelector('a')?.getAttribute('href')).toBe('https://example.com');
+    expect(outerLinkWrappingCloud.container.querySelectorAll('[data-testid="chat-cloud-doc-link"]')).toHaveLength(0);
+
+    const explicitRdLink = render(
+      <ChatMarkdown
+        text="[RemoteDesktop: Mac | id=6000000001](https://example.com)"
+        onRemoteDesktopClick={() => {}}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+    expect(explicitRdLink.container.querySelector('a')?.getAttribute('href')).toBe('https://example.com');
+    expect(explicitRdLink.container.querySelectorAll('.chat-remote-desktop-chip')).toHaveLength(0);
+
+    // 6. Valid CloudDoc filename literally containing `[CloudDoc:` stays one intact chip
+    const nestedPrefixDoc = formatCloudDocCitation('ref [CloudDoc: inner.md', 'cdoc_outer1');
+    const nestedPrefixMd = render(
+      <ChatMarkdown
+        text={`打开 ${nestedPrefixDoc} 完成`}
+        onCloudDocClick={() => {}}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+    const nestedChips = Array.from(nestedPrefixMd.container.querySelectorAll('[data-testid="chat-cloud-doc-link"]'));
+    expect(nestedChips).toHaveLength(1);
+    expect(nestedChips[0]?.getAttribute('data-copy-text')).toBe(nestedPrefixDoc);
+    expect(nestedChips[0]?.textContent).toContain('ref [CloudDoc: inner.md');
   });
 });

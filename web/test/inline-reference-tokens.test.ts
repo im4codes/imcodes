@@ -115,8 +115,15 @@ describe('inline-reference-tokens unified scanner', () => {
   });
 
   it('handles unclosed [CloudDoc: with 4000 spaces in linear time and preserves trailing valid tokens', () => {
+    const unclosedOnly = `[CloudDoc:${' '.repeat(4000)} tail`;
+    const t0 = performance.now();
+    expect(splitInlineReferenceTokens(unclosedOnly)).toEqual([
+      { type: 'text', raw: unclosedOnly, start: 0, end: unclosedOnly.length },
+    ]);
+    expect(performance.now() - t0).toBeLessThan(200);
+
     const valid = '[CloudDoc: ok.md | id=cdoc_ok1]';
-    const prefix = `[CloudDoc:${' '.repeat(4000)} `;
+    const prefix = `[CloudDoc: x${' '.repeat(4000)} `;
     const text = `${prefix}${valid}`;
 
     const startedAt = performance.now();
