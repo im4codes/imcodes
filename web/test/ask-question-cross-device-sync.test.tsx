@@ -25,8 +25,10 @@ import {
   getPendingQuestionEventHashKey,
   getPendingQuestionKey,
   hashAskQuestionEventIdSync,
+  isPendingQuestionInSet,
   loadPersistedAskDismissals,
 } from '../src/ask-question-dismiss.js';
+import { AskAnswerTracker } from '../src/ask-answer-tracker.js';
 import {
   findPendingAsyncQuestions,
   findTrailingAskQuestionWithBoundary,
@@ -126,8 +128,10 @@ const {
     current: null as {
       closedQuestions: ReadonlyMap<string, string> | undefined;
       submittedAnswers?: ReadonlyMap<string, string>;
+      authoritativeQuestions?: ReadonlySet<string>;
       dismiss?: (sessionName: string, toolUseId: string, eventId: string) => void;
       dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
+      reconcile?: (sessionName: string, snapshot: unknown) => void;
     } | null,
   },
 }));
@@ -442,14 +446,16 @@ vi.mock('../src/components/Sidebar.js', () => ({
 vi.mock('../src/components/SessionTree.js', () => ({ SessionTree: () => null }));
 vi.mock('../src/components/SessionTabs.js', () => ({ SessionTabs: () => null }));
 vi.mock('../src/components/SessionPane.js', () => ({
-  SessionPane: () => {
+  SessionPane: (props: { onReconcilePendingQuestions?: (sessionName: string, snapshot: unknown) => void }) => {
     const ctx = useContext(AskQuestionDismissContext);
     dismissCtxRef.current = ctx
       ? {
           closedQuestions: ctx.closedQuestions,
           submittedAnswers: ctx.submittedAnswers,
+          authoritativeQuestions: ctx.authoritativeQuestions,
           dismiss: ctx.dismiss,
           dismissInline: ctx.dismissInline,
+          reconcile: props.onReconcilePendingQuestions,
         }
       : null;
     return <div data-testid="session-pane" />;
@@ -1505,9 +1511,71 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
       // Replaying target 5KB question from history stays closed; sibling 5KB question stays answerable.
       expect(getPendingQuestionClosureDisposition(dismissCtxRef.current?.closedQuestions, 'deck_b_brain', '', answered5kEventId)).toBe('answered');
       expect(getPendingQuestionClosureDisposition(dismissCtxRef.current?.closedQuestions, 'deck_b_brain', '', sibling5kEventId)).toBeUndefined();
+      // Authoritative state is also recorded via eventHash:<digest> so late local failures cannot roll it back.
+      expect(isPendingQuestionInSet(dismissCtxRef.current?.authoritativeQuestions, 'deck_b_brain', '', answered5kEventId)).toBe(true);
+      expect(isPendingQuestionInSet(dismissCtxRef.current?.authoritativeQuestions, 'deck_b_brain', '', sibling5kEventId)).toBe(false);
       // Sibling question card remains visible/open in UI; answered card is gone.
       await waitFor(() => expect(screen.queryByTestId(`ask-card-${answered5kEventId}`)).toBeNull());
       expect(screen.queryByTestId(`ask-card-${sibling5kEventId}`)).not.toBeNull();
+
+      // Actually trigger history rebuild for deck_b_brain containing BOTH oversized eventId-only questions:
+      // answered5kEventId MUST NOT be re-added, while sibling5kEventId remains open and answerable.
+      act(() => {
+        dismissCtxRef.current?.reconcile?.('deck_b_brain', {
+          trailing: null,
+          asyncQuestions: [
+            {
+              toolUseId: '',
+              eventId: answered5kEventId,
+              nonBlocking: true,
+              questions: [{ question: 'Answered 5KB?', options: [{ label: 'Yes' }] }],
+            },
+            {
+              toolUseId: '',
+              eventId: sibling5kEventId,
+              nonBlocking: true,
+              questions: [{ question: 'Sibling 5KB?', options: [{ label: 'No' }] }],
+            },
+          ],
+          seenIdentities: new Set<string>([`event:${answered5kEventId}`, `event:${sibling5kEventId}`]),
+        });
+      });
+      await waitFor(() => expect(screen.queryByTestId(`ask-card-${sibling5kEventId}`)).not.toBeNull());
+      expect(screen.queryByTestId(`ask-card-${answered5kEventId}`)).toBeNull();
+
+      // Hash-only resolution cancels pending local ACK timeout for the matching 5KB question
+      // while leaving a sibling 5KB question's pending ACK tracked.
+      const tracker = new AskAnswerTracker(60_000, () => {});
+      try {
+        tracker.track({
+          commandId: 'cmd-5k-answered',
+          serverId: 'srv-a',
+          sessionName: 'deck_b_brain',
+          toolUseId: '',
+          eventId: answered5kEventId,
+          answer: 'Yes',
+        });
+        tracker.track({
+          commandId: 'cmd-5k-sibling',
+          serverId: 'srv-a',
+          sessionName: 'deck_b_brain',
+          toolUseId: '',
+          eventId: sibling5kEventId,
+          answer: 'No',
+        });
+        expect(tracker.cancelMatchingQuestion({
+          serverId: 'srv-a',
+          sessionName: 'deck_b_brain',
+          questionEventIdHash: expectedHash,
+        })).toBe(1);
+        expect(tracker.cancelMatchingQuestion({
+          serverId: 'srv-a',
+          sessionName: 'deck_b_brain',
+          questionEventIdHash: hashAskQuestionEventIdSync(sibling5kEventId),
+        })).toBe(1);
+      } finally {
+        tracker.dispose();
+      }
     } finally {
       (globalThis as Record<string, unknown>).Capacitor = prevCapacitor;
     }

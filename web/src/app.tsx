@@ -360,6 +360,7 @@ import {
   hasPendingQuestionIdentity,
   hashAskQuestionEventIdSync,
   isOversizedAskQuestionEventId,
+  isPendingQuestionInSet,
   loadPersistedAskDismissals,
   loadPersistedBlockingAskSuppressions,
   persistAskQuestionDismissal,
@@ -7984,7 +7985,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ): boolean => {
     const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
     if (!scope || !hasPendingQuestionIdentity(toolUseId, eventId)) return false;
-    return Boolean(authoritativeQuestionsRef.current.get(scope)?.has(getPendingQuestionKey(sessionName, toolUseId, eventId)));
+    return isPendingQuestionInSet(authoritativeQuestionsRef.current.get(scope), sessionName, toolUseId, eventId);
   }, []);
   const markAuthoritativeQuestion = useCallback((
     serverId: string | null | undefined,
@@ -7993,13 +7994,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     eventId: string | undefined,
     deferRevUpdate = false,
     accountUserIdOverride?: string | null,
+    cardKeyOverride?: string,
   ): void => {
     const resolvedAccountUserId = accountUserIdOverride !== undefined
       ? accountUserIdOverride
       : activeAskAccountUserIdRef.current;
     const scope = buildAskQuestionDismissScope(resolvedAccountUserId, serverId);
-    if (!scope || !hasPendingQuestionIdentity(toolUseId, eventId)) return;
-    const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
+    if (!scope || (!cardKeyOverride && !hasPendingQuestionIdentity(toolUseId, eventId))) return;
+    const cardKey = cardKeyOverride ?? getPendingQuestionKey(sessionName, toolUseId, eventId);
     const existing = authoritativeQuestionsRef.current.get(scope);
     if (existing?.has(cardKey)) return;
     const next = new Set(existing);
@@ -11979,7 +11981,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
     if (!scope || !hasPendingQuestionIdentity(toolUseId, eventId)) return;
     const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
-    if (authoritativeQuestionsRef.current.get(scope)?.has(cardKey)) return;
+    if (isPendingQuestionInSet(authoritativeQuestionsRef.current.get(scope), sessionName, toolUseId, eventId)) return;
     let changed = false;
     const dismissedMap = getDismissedQuestionsForServer(serverId);
     if (dismissedMap?.get(cardKey) === 'answered') {
@@ -12194,6 +12196,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // only matching oversized eventId-only open cards without writing a `no-id` cardKey.
     if (!hasInlineIdentity) {
       const hashCardKey = getPendingQuestionEventHashKey(resolvedSessionName, resolvedQuestionEventIdHash);
+      markAuthoritativeQuestion(
+        resolvedServerId,
+        resolvedSessionName,
+        '',
+        undefined,
+        true,
+        effectiveAccountUserId,
+        hashCardKey,
+      );
       recordQuestionClosures(
         resolvedSessionName,
         [hashCardKey],
@@ -12203,6 +12214,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         effectiveAccountUserId,
       );
       if (isCurrentTarget) {
+        askAnswerTrackerRef.current?.cancelMatchingQuestion({
+          serverId: resolvedServerId,
+          sessionName: resolvedSessionName,
+          questionEventIdHash: resolvedQuestionEventIdHash,
+        });
+        setAskAnswerFailure((prev) => {
+          if (!prev || prev.sessionName !== resolvedSessionName) return prev;
+          if (prev.serverId && prev.serverId !== resolvedServerId) return prev;
+          const prevEventId = prev.eventId?.trim() ?? '';
+          const prevHash = !prev.toolUseId.trim() && isOversizedAskQuestionEventId(prevEventId)
+            ? hashAskQuestionEventIdSync(prevEventId)
+            : undefined;
+          return matchesAskQuestionIdentity(
+            { toolUseId: prev.toolUseId, eventId: prevEventId, questionEventIdHash: prevHash },
+            { questionEventIdHash: resolvedQuestionEventIdHash },
+          ) ? null : prev;
+        });
         setPendingQuestions((prev) => {
           let changed = false;
           const next: PendingQuestion[] = [];
@@ -12590,8 +12618,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       if (!sessionVisible) {
         for (const [cardKey, q] of desiredByKey) {
-          if (dismissedMap?.has(cardKey) || (!q.nonBlocking && blockingSuppressedSet?.has(cardKey))) continue;
           const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
+          if (getPendingQuestionClosureDisposition(dismissedMap, sessionName, q.toolUseId, eventId) || (!q.nonBlocking && blockingSuppressedSet?.has(cardKey))) continue;
           if (isLiveSuppressedAskKey(activeServerId, sessionName, q.toolUseId, eventId)) continue;
           if (keptKeys.has(cardKey)) continue;
           if (!q.nonBlocking && keptBlockingForSession) continue;

@@ -128,6 +128,23 @@ export function getPendingQuestionClosureDisposition(
   return undefined;
 }
 
+/** True when `set` contains the question's direct cardKey or its oversized eventId-only `eventHash:` key. */
+export function isPendingQuestionInSet(
+  set: ReadonlySet<string> | undefined,
+  sessionName: string,
+  toolUseId: string,
+  eventId?: string,
+): boolean {
+  if (!set || set.size === 0) return false;
+  if (set.has(getPendingQuestionKey(sessionName, toolUseId, eventId))) return true;
+  const trimmedToolId = toolUseId.trim();
+  const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  if (!trimmedToolId && trimmedEventId && isOversizedAskQuestionEventId(trimmedEventId)) {
+    return set.has(getPendingQuestionEventHashKey(sessionName, hashAskQuestionEventIdSync(trimmedEventId)));
+  }
+  return false;
+}
+
 /** True when a pending question carries a specific toolUseId or eventId suitable for dismiss tracking. */
 export function hasPendingQuestionIdentity(toolUseId: string, eventId?: string): boolean {
   return toolUseId.trim().length > 0 || (typeof eventId === 'string' && eventId.trim().length > 0);
