@@ -7929,6 +7929,7 @@ export class CodexSdkProvider implements TransportProvider {
           ...(m.supportedEffortLevels?.length ? { supportedEffortLevels: m.supportedEffortLevels } : {}),
         })),
         ...(cfg.defaultModel ? { defaultModel: cfg.defaultModel } : {}),
+        ...(cfg.modelCatalogSource ? { modelCatalogSource: cfg.modelCatalogSource } : {}),
         ...(typeof cfg.isAuthenticated === 'boolean' ? { isAuthenticated: cfg.isAuthenticated } : {}),
         ...(cfg.probeError ? { error: cfg.probeError } : {}),
       };

@@ -119,10 +119,40 @@ describe('classifyCompressionError — model-unavailable CONFIG_ERROR is permane
     expect(classifyCompressionError(new Error('CONFIG_ERROR — binary not found'))).toEqual({ retryable: false, code: 'agent_missing' });
     expect(classifyCompressionError(new Error('CONFIG_ERROR — quota exceeded'))).toEqual({ retryable: false, code: 'quota' });
 
-    // Must NOT misclassify auth method CONFIG_ERROR as model error.
+    // Must NOT misclassify auth/non-model CONFIG_ERROR shapes as model errors.
     const authMethodErr = new Error('CONFIG_ERROR — unsupported authentication method');
-    expect(classifyCompressionError(authMethodErr).code).not.toBe('model');
+    expect(classifyCompressionError(authMethodErr)).toEqual({ retryable: false, code: 'auth' });
     expect(isModelUnavailableForFallback(authMethodErr)).toBe(false);
+
+    const authMethodNotSupported = new Error('Provider error: CONFIG_ERROR — Authentication method not supported');
+    expect(classifyCompressionError(authMethodNotSupported)).toEqual({ retryable: false, code: 'auth' });
+    expect(isModelUnavailableForFallback(authMethodNotSupported)).toBe(false);
+
+    const agyAuthRequired = new Error('Provider error: AUTH_FAILED — Antigravity authentication is required. Complete the official CLI login and retry.');
+    expect(classifyCompressionError(agyAuthRequired)).toEqual({ retryable: false, code: 'auth' });
+    expect(isModelUnavailableForFallback(agyAuthRequired)).toBe(false);
+
+    const agyCliMissing = new Error('The Antigravity CLI (`agy`) was not found. Install it, or set AGY_CLI_PATH.');
+    expect(classifyCompressionError(agyCliMissing)).toEqual({ retryable: false, code: 'agent_missing' });
+    expect(isModelUnavailableForFallback(agyCliMissing)).toBe(false);
+
+    const serviceUnavailable = new Error('CONFIG_ERROR — Service temporarily unavailable');
+    expect(classifyCompressionError(serviceUnavailable)).toEqual({ retryable: true, code: 'transient' });
+    expect(isModelUnavailableForFallback(serviceUnavailable)).toBe(false);
+
+    const toolParamUnsupported = new Error('CONFIG_ERROR — tool parameter not supported');
+    expect(classifyCompressionError(toolParamUnsupported)).toEqual({ retryable: true, code: 'transient' });
+    expect(isModelUnavailableForFallback(toolParamUnsupported)).toBe(false);
+
+    // Structured ProviderError objects (without Error wrapper) must classify accurately.
+    expect(classifyCompressionError({ code: 'AUTH_FAILED', message: 'Antigravity authentication is required.' }))
+      .toEqual({ retryable: false, code: 'auth' });
+    expect(classifyCompressionError({ code: 'RATE_LIMITED', message: 'too many requests' }))
+      .toEqual({ retryable: false, code: 'quota' });
+    expect(classifyCompressionError({ code: 'CONFIG_ERROR', message: 'Selected Antigravity model is unavailable' }))
+      .toEqual({ retryable: false, code: 'model' });
+    expect(isModelUnavailableForFallback({ code: 'CONFIG_ERROR', message: 'Selected Antigravity model is unavailable' }))
+      .toBe(true);
 
     // Server proxy unavailable is permanent model error but must NOT trigger catalog fallback.
     const proxyErr = new Error('compression_proxy_unavailable (503)');

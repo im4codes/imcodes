@@ -495,9 +495,11 @@ import { CONTEXT_STORE_RPC_ERROR } from '../../shared/context-store-rpc.js';
 import { serializeContextNamespace } from '../context/context-keys.js';
 import {
   isKnownTestProjectName,
+  isKnownTestSessionLike,
   isKnownTestSessionName,
 } from '../../shared/test-session-guard.js';
 import {
+  buildAutoFallbackCompressionTiers,
   normalizeSharedContextRuntimeConfig,
   normalizeSharedContextRuntimeBackend,
   SHARED_CONTEXT_RUNTIME_CONFIG_MSG,
@@ -626,7 +628,7 @@ import {
   MCP_FEATURE_FLAGS_BY_NAME,
   isMcpFeatureEnabled,
 } from '../../shared/memory-mcp-feature-flags.js';
-import { ensureProviderConnected, getProvider } from '../agent/provider-registry.js';
+import { ensureProviderConnected, getProvider, listConnectedProviderIds } from '../agent/provider-registry.js';
 import { handleRepoCommand } from './repo-handler.js';
 import {
   handleFileUpload,
@@ -19321,12 +19323,27 @@ async function runCloudDocSummaryJob(job: CloudDocSummaryJob): Promise<boolean> 
   if (!creds?.workerUrl || !creds?.token) return false;
   const baseUrl = creds.workerUrl.replace(/\/+$/, '');
   const summarizeFn = job.deps?.summarize ?? summarizeTextWithCompressionModel;
+  const usesRealCompressor = summarizeFn === summarizeTextWithCompressionModel;
+  const autoFallbackTiers = usesRealCompressor
+    ? buildAutoFallbackCompressionTiers({
+        activeSessionAgentTypes: listSessions()
+          .filter((record) => (
+            record.state !== 'stopped'
+            && !isKnownTestSessionLike(record)
+            && !record.executionCloneMetadata
+          ))
+          .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
+          .map((record) => record.agentType),
+        availableBackends: listConnectedProviderIds(),
+      })
+    : [];
 
   // Explicit legacy v1 compatibility branch (baseline pods without /start, /heartbeat, /fail, or v2 protocol marker).
   if (!job.isV2Protocol) {
     const summaryRes = await summarizeFn({
       title: job.name,
       content: job.excerpt,
+      ...(autoFallbackTiers.length > 0 ? { autoFallbackTiers } : {}),
     }).catch(() => null);
     const boundedSummary = sanitizeCloudDocAutoAiSummary(
       summaryRes?.summary,
@@ -19405,7 +19422,6 @@ async function runCloudDocSummaryJob(job: CloudDocSummaryJob): Promise<boolean> 
     return false;
   };
 
-  const usesRealCompressor = summarizeFn === summarizeTextWithCompressionModel;
   if (!usesRealCompressor) {
     const permitted = await acquireV2ExecutionPermit();
     if (!permitted) return false;
@@ -19418,6 +19434,7 @@ async function runCloudDocSummaryJob(job: CloudDocSummaryJob): Promise<boolean> 
           title: job.name,
           content: job.excerpt,
           beforeExecute: acquireV2ExecutionPermit,
+          ...(autoFallbackTiers.length > 0 ? { autoFallbackTiers } : {}),
         }
       : {
           title: job.name,

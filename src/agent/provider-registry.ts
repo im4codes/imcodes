@@ -71,6 +71,12 @@ export function getAllProviders(): TransportProvider[] {
   return [...providers.values()];
 }
 
+export function listConnectedProviderIds(): string[] {
+  return [...providers.values()]
+    .filter((provider) => isCurrentProvider(provider.id, provider))
+    .map((provider) => provider.id);
+}
+
 export async function ensureProviderConnected(
   id: string,
   config: ProviderConfig = {},

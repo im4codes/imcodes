@@ -4,7 +4,11 @@ import { DEFAULT_AGY_CONTEXT_MODEL } from '../../shared/shared-context-runtime-c
 import type { AgentMessage } from '../../shared/agent-message.js';
 import type { ProviderError, ProviderModelList, TransportProvider } from '../../src/agent/transport-provider.js';
 
+const queryMock = vi.hoisted(() => vi.fn());
 const ensureProviderConnectedMock = vi.hoisted(() => vi.fn());
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  query: (...args: unknown[]) => queryMock(...args),
+}));
 vi.mock('../../src/agent/provider-registry.js', () => ({
   ensureProviderConnected: (...args: unknown[]) => ensureProviderConnectedMock(...args),
 }));
@@ -565,5 +569,229 @@ describe('summary-compressor — agy-sdk model-unavailable bounded fallback', ()
     expect(result.usedBackup).toBe(true);
     expect(agyBackup.listModels).toHaveBeenCalledTimes(1);
     expect(agyBackup.disconnect).not.toHaveBeenCalled();
+  });
+
+  it('auditor: proactive substitute failing with timeout or empty response fails immediately without retrying retired model', async () => {
+    for (const errMessage of ['temporary network timeout', 'Provider returned empty response']) {
+      const fake = createFakeProvider({
+        cachedCatalog: {
+          models: [{ id: DEFAULT_AGY_CONTEXT_MODEL }],
+          defaultModel: DEFAULT_AGY_CONTEXT_MODEL,
+          isAuthenticated: true,
+          modelCatalogSource: 'live',
+        },
+      });
+      fake.send.mockImplementation(async (sid: string) => {
+        queueMicrotask(() => {
+          fake.emitError(sid, { code: 'TRANSIENT', message: errMessage } as ProviderError);
+        });
+      });
+      ensureProviderConnectedMock.mockResolvedValue(fake.provider);
+
+      const { compressWithSdk, resetFailureTracking, shutdownCompressionProvider } = await import('../../src/context/summary-compressor.js');
+      resetFailureTracking();
+      await shutdownCompressionProvider();
+
+      const startedAt = Date.now();
+      const result = await compressWithSdk({
+        events: makeEvents(`proactive-transient-${errMessage}`),
+        modelConfig: {
+          primaryContextBackend: 'agy-sdk',
+          primaryContextModel: 'gemini-3.8-flash-low',
+        } as ContextModelConfig,
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(result.fromSdk).toBe(false);
+      expect(fake.createSession).toHaveBeenCalledTimes(1);
+      expect(fake.createSession.mock.calls.map((c) => c[0]?.agentId)).toEqual([DEFAULT_AGY_CONTEXT_MODEL]);
+      expect(fake.listModels).not.toHaveBeenCalled();
+      expect(elapsedMs).toBeLessThan(800);
+    }
+  });
+
+  it('auditor: reactive substitute failing with timeout or empty response fails immediately without 3x retries', async () => {
+    for (const errMessage of ['temporary network timeout', 'Provider returned empty response']) {
+      const fake = createFakeProvider({
+        cachedCatalog: null,
+        liveCatalog: {
+          models: [{ id: DEFAULT_AGY_CONTEXT_MODEL }],
+          defaultModel: DEFAULT_AGY_CONTEXT_MODEL,
+          isAuthenticated: true,
+          modelCatalogSource: 'live',
+        },
+      });
+      fake.send.mockImplementation(async (sid: string) => {
+        const model = fake.sessionModels.get(sid);
+        queueMicrotask(() => {
+          if (model === 'gemini-3.8-flash-low') {
+            fake.emitError(sid, {
+              code: 'CONFIG_ERROR',
+              message: 'Selected Antigravity model is unavailable; choose a supported model and retry.',
+            } as ProviderError);
+            return;
+          }
+          fake.emitError(sid, { code: 'TRANSIENT', message: errMessage } as ProviderError);
+        });
+      });
+      ensureProviderConnectedMock.mockResolvedValue(fake.provider);
+
+      const { compressWithSdk, resetFailureTracking, shutdownCompressionProvider } = await import('../../src/context/summary-compressor.js');
+      resetFailureTracking();
+      await shutdownCompressionProvider();
+
+      const startedAt = Date.now();
+      const result = await compressWithSdk({
+        events: makeEvents(`reactive-transient-${errMessage}`),
+        modelConfig: {
+          primaryContextBackend: 'agy-sdk',
+          primaryContextModel: 'gemini-3.8-flash-low',
+        } as ContextModelConfig,
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(result.fromSdk).toBe(false);
+      expect(fake.createSession.mock.calls.map((c) => c[0]?.agentId)).toEqual([
+        'gemini-3.8-flash-low',
+        DEFAULT_AGY_CONTEXT_MODEL,
+      ]);
+      expect(fake.listModels).toHaveBeenCalledTimes(1);
+      expect(elapsedMs).toBeLessThan(800);
+    }
+  });
+
+  it('auditor: does not swap models for Authentication method not supported, AGY auth required, or AGY CLI missing; accepts structured errors', async () => {
+    const nonModelCases: Array<{ err: unknown; expectedCode: string }> = [
+      { err: new Error('Provider error: CONFIG_ERROR — Authentication method not supported'), expectedCode: 'auth' },
+      { err: { code: 'AUTH_FAILED', message: 'Antigravity authentication is required. Complete the official CLI login and retry.' }, expectedCode: 'auth' },
+      { err: new Error('The Antigravity CLI (`agy`) was not found. Install it, or set AGY_CLI_PATH.'), expectedCode: 'agent_missing' },
+    ];
+    const { compressWithSdk, resetFailureTracking, shutdownCompressionProvider } = await import('../../src/context/summary-compressor.js');
+
+    for (const tc of nonModelCases) {
+      resetFailureTracking();
+      await shutdownCompressionProvider();
+      const fake = createFakeProvider({
+        cachedCatalog: null,
+        liveCatalog: {
+          models: [{ id: DEFAULT_AGY_CONTEXT_MODEL }],
+          defaultModel: DEFAULT_AGY_CONTEXT_MODEL,
+          isAuthenticated: true,
+          modelCatalogSource: 'live',
+        },
+      });
+      fake.send.mockRejectedValueOnce(tc.err);
+      ensureProviderConnectedMock.mockResolvedValue(fake.provider);
+
+      const res = await compressWithSdk({
+        events: makeEvents(`non-model-${tc.expectedCode}`),
+        modelConfig: {
+          primaryContextBackend: 'agy-sdk',
+          primaryContextModel: 'gemini-3.8-flash-low',
+        } as ContextModelConfig,
+      });
+
+      expect(res.fromSdk).toBe(false);
+      expect(res.errorCode).toBe(tc.expectedCode);
+      expect(fake.createSession).toHaveBeenCalledTimes(1);
+      expect(fake.listModels).not.toHaveBeenCalled();
+    }
+
+    // Structured model-unavailable error object MUST still trigger single live fallback.
+    resetFailureTracking();
+    await shutdownCompressionProvider();
+    const fakeModel = createFakeProvider({
+      cachedCatalog: null,
+      liveCatalog: {
+        models: [{ id: DEFAULT_AGY_CONTEXT_MODEL }],
+        defaultModel: DEFAULT_AGY_CONTEXT_MODEL,
+        isAuthenticated: true,
+        modelCatalogSource: 'live',
+      },
+    });
+    fakeModel.send.mockImplementation(async (sid: string) => {
+      if (fakeModel.sessionModels.get(sid) === 'gemini-3.8-flash-low') {
+        throw { code: 'CONFIG_ERROR', message: 'Selected Antigravity model is unavailable' };
+      }
+      queueMicrotask(() => fakeModel.emitComplete(sid, '## Problem\nStructured fallback OK.'));
+    });
+    ensureProviderConnectedMock.mockResolvedValue(fakeModel.provider);
+
+    const recovered = await compressWithSdk({
+      events: makeEvents('structured-model-err'),
+      modelConfig: {
+        primaryContextBackend: 'agy-sdk',
+        primaryContextModel: 'gemini-3.8-flash-low',
+      } as ContextModelConfig,
+    });
+    expect(recovered.fromSdk).toBe(true);
+    expect(recovered.model).toBe(DEFAULT_AGY_CONTEXT_MODEL);
+    expect(fakeModel.listModels).toHaveBeenCalledTimes(1);
+  });
+
+  it('auditor: non-preset claude-code-sdk self-heals once from stream.supportedModels() and fails fast without live catalog', async () => {
+    const { compressWithSdk, resetFailureTracking } = await import('../../src/context/summary-compressor.js');
+
+    // Case 1: stream.supportedModels() returns live catalog -> swaps once to claude-haiku-4-5 and succeeds.
+    resetFailureTracking();
+    queryMock.mockReset();
+    let callIdx = 0;
+    queryMock.mockImplementation((arg: { options?: { model?: string } }) => {
+      callIdx += 1;
+      const isFirst = callIdx === 1;
+      expect(arg.options?.model).toBe(isFirst ? 'claude-retired-1' : 'claude-haiku-4-5');
+      const gen = (async function* () {
+        if (isFirst) {
+          throw new Error("model not found: 'claude-retired-1'");
+        }
+        yield {
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: '## Problem\nClaude self-healed.' }] },
+        };
+      })() as AsyncGenerator<unknown> & { close: () => void; supportedModels: () => Promise<Array<{ value: string }>> };
+      gen.close = vi.fn();
+      gen.supportedModels = vi.fn().mockResolvedValue([
+        { value: 'claude-opus-4-7' },
+        { value: 'claude-haiku-4-5' },
+      ]);
+      return gen;
+    });
+
+    const healed = await compressWithSdk({
+      events: makeEvents('claude-self-heal'),
+      modelConfig: {
+        modelSelectionMode: 'manual',
+        primaryContextBackend: 'claude-code-sdk',
+        primaryContextModel: 'claude-retired-1',
+      } as ContextModelConfig,
+    });
+    expect(healed.fromSdk).toBe(true);
+    expect(healed.backend).toBe('claude-code-sdk');
+    expect(healed.model).toBe('claude-haiku-4-5');
+    expect(queryMock).toHaveBeenCalledTimes(2);
+    expect(ensureProviderConnectedMock).not.toHaveBeenCalled();
+
+    // Case 2: no supportedModels() -> fails fast with 1 attempt, never consults static provider listModels().
+    resetFailureTracking();
+    queryMock.mockReset();
+    queryMock.mockImplementation(() => {
+      const gen = (async function* () {
+        throw new Error("model not found: 'claude-retired-1'");
+      })() as AsyncGenerator<unknown> & { close: () => void };
+      gen.close = vi.fn();
+      return gen;
+    });
+    const failed = await compressWithSdk({
+      events: makeEvents('claude-no-live'),
+      modelConfig: {
+        modelSelectionMode: 'manual',
+        primaryContextBackend: 'claude-code-sdk',
+        primaryContextModel: 'claude-retired-1',
+      } as ContextModelConfig,
+    });
+    expect(failed.fromSdk).toBe(false);
+    expect(failed.errorCode).toBe('model');
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    expect(ensureProviderConnectedMock).not.toHaveBeenCalled();
   });
 });

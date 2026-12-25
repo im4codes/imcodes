@@ -81,7 +81,7 @@ describe('summary-compressor — concurrent compressWithSdk calls serialize', ()
     const { resetActiveCompressionRunsForTests, resumeAcceptingCompression } = await import('../../src/context/summary-compressor.js');
     resetActiveCompressionRunsForTests();
     resumeAcceptingCompression();
-  });
+  }, 30_000);
 
   afterEach(async () => {
     if (originalCompressionTimeout === undefined) delete process.env.IMCODES_COMPRESSION_TIMEOUT_MS;

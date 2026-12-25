@@ -35,6 +35,7 @@ export interface CodexRuntimeConfig {
   availableModels?: string[];
   models?: CodexModelInfo[];
   defaultModel?: string;
+  modelCatalogSource?: 'live' | 'static-fallback';
   isAuthenticated?: boolean;
   probeError?: string;
 }
@@ -607,8 +608,9 @@ export async function getCodexRuntimeConfig(options: CodexRuntimeConfigOptions =
         .then((data) => data.models)
         .catch(() => [] as CodexModelInfo[])
       : [];
-    const models = cachedFileCatalog.length > 0 ? cachedFileCatalog : fallbackCodexModels();
-    const defaultModel = cachedFileCatalog.length > 0
+    const hasFileCatalog = cachedFileCatalog.length > 0;
+    const models = hasFileCatalog ? cachedFileCatalog : fallbackCodexModels();
+    const defaultModel = hasFileCatalog
       ? selectLatestCodexSolModel(models)
       : (models.find((model) => model.isDefault)?.id ?? models[0]?.id);
     return {
@@ -616,6 +618,7 @@ export async function getCodexRuntimeConfig(options: CodexRuntimeConfigOptions =
       availableModels: models.map((model) => model.id),
       models,
       ...(defaultModel ? { defaultModel } : {}),
+      modelCatalogSource: hasFileCatalog ? 'live' : 'static-fallback',
     };
   }
 
@@ -659,6 +662,7 @@ export async function getCodexRuntimeConfig(options: CodexRuntimeConfigOptions =
     availableModels: models.map((model) => model.id),
     models,
     ...(defaultModel ? { defaultModel } : {}),
+    modelCatalogSource: hasLiveCatalog ? 'live' : 'static-fallback',
     ...(hasLiveCatalog ? { isAuthenticated: true } : {}),
     ...(modelProbeError ? { probeError: modelProbeError } : {}),
   };

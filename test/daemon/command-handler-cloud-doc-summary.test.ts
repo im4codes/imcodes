@@ -5,9 +5,13 @@ import {
 } from '../../shared/cloud-docs.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import {
+  __testing__ as compressorTesting,
+  resetFailureTracking,
   resumeAcceptingCompression,
   summarizeTextWithCompressionModel,
 } from '../../src/context/summary-compressor.js';
+import { ensureProviderConnected } from '../../src/agent/provider-registry.js';
+import { listSessions } from '../../src/store/session-store.js';
 import { setContextModelRuntimeConfig } from '../../src/context/context-model-config.js';
 
 vi.mock('../../src/store/session-store.js', () => ({
@@ -24,6 +28,8 @@ vi.mock('../../src/agent/session-manager.js', () => ({
   getTransportRuntime: vi.fn(() => undefined),
   launchTransportSession: vi.fn(),
   isProviderSessionBound: vi.fn(() => false),
+  markEphemeralProviderSid: vi.fn(),
+  unmarkEphemeralProviderSid: vi.fn(),
   persistSessionRecord: vi.fn(),
   relaunchSessionWithSettings: vi.fn(),
   stopTransportRuntimeSession: vi.fn(),
@@ -49,6 +55,13 @@ vi.mock('../../src/daemon/provider-sessions.js', () => ({ listProviderSessions: 
 vi.mock('../../src/util/logger.js', () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 vi.mock('../../src/util/imc-dir.js', () => ({ ensureImcDir: vi.fn().mockResolvedValue('/tmp/imc'), imcSubDir: vi.fn((dir: string, sub: string) => `${dir}/.imc/${sub}`) }));
 vi.mock('../../src/daemon/supervision-broker.js', () => ({ supervisionBroker: { decide: vi.fn() } }));
+vi.mock('../../src/agent/provider-registry.js', async () => {
+  const actual = await vi.importActual<typeof import('../../src/agent/provider-registry.js')>('../../src/agent/provider-registry.js');
+  return {
+    ...actual,
+    ensureProviderConnected: vi.fn(),
+  };
+});
 vi.mock('../../src/daemon/supervision-automation.js', () => ({ supervisionAutomation: { init: vi.fn(), setServerLink: vi.fn(), cancelSession: vi.fn(), queueTaskIntent: vi.fn(), updateQueuedTaskIntent: vi.fn(), removeQueuedTaskIntent: vi.fn(), registerTaskIntent: vi.fn(), applySnapshotUpdate: vi.fn() } }));
 
 import { handleCloudDocSummaryRequest, handleWebCommand } from '../../src/daemon/command-handler.js';
@@ -674,5 +687,106 @@ describe('command-handler cloud_doc.summary_request', () => {
     expect(v2NewOk).toBe(true);
     expect(newPodRow.ai_summary).toBe('Compat summary');
     expect(newPodRow.ai_summary_content_sha256).toBe('sha_ncb');
+  });
+
+  it('auditor: v1 and v2 cloud doc summary fall through to active codex-sdk luna when manual primary and backup breakers are open', async () => {
+    const completeListeners = new Set<(sid: string, msg: { content: string }) => void>();
+    const errorListeners = new Set<(sid: string, err: unknown) => void>();
+    const codexProvider = {
+      id: 'codex-sdk',
+      capabilities: { sessionSystemPrompt: true },
+      createSession: vi.fn(async () => 'doc-codex-sid'),
+      send: vi.fn(async (sid: string) => {
+        queueMicrotask(() => {
+          for (const cb of completeListeners) {
+            cb(sid, { content: 'Luna cloud doc summary.' });
+          }
+        });
+      }),
+      endSession: vi.fn(async () => {}),
+      onComplete(cb: (sid: string, msg: { content: string }) => void) {
+        completeListeners.add(cb);
+        return () => { completeListeners.delete(cb); };
+      },
+      onError(cb: (sid: string, err: unknown) => void) {
+        errorListeners.add(cb);
+        return () => { errorListeners.delete(cb); };
+      },
+    };
+    vi.mocked(ensureProviderConnected).mockResolvedValue(codexProvider as never);
+    vi.mocked(listSessions).mockReturnValue([
+      { name: 'deck_app_brain', agentType: 'codex-sdk', state: 'idle', updatedAt: Date.now() },
+    ] as never);
+
+    setContextModelRuntimeConfig({
+      modelSelectionMode: 'manual',
+      primaryContextBackend: 'agy-sdk',
+      primaryContextModel: 'gemini-3.8-flash-low',
+      backupContextBackend: 'claude-code-sdk',
+      backupContextModel: 'haiku',
+    });
+    resetFailureTracking();
+    resumeAcceptingCompression();
+    const now = Date.now();
+    for (let i = 0; i < 3; i += 1) {
+      compressorTesting.recordFailure('agy-sdk', now);
+      compressorTesting.recordFailure('claude-code-sdk', now);
+    }
+
+    const loadCreds = vi.fn().mockResolvedValue({
+      workerUrl: 'https://cloud.example.invalid',
+      serverId: 'srv-1',
+      token: 'daemon-tok',
+    });
+
+    try {
+      // v1 path
+      const v1Posted: Array<Record<string, unknown>> = [];
+      const v1Fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+        v1Posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      });
+      const v1Ok = await handleCloudDocSummaryRequest(
+        {
+          docId: 'cdoc_v1_luna',
+          name: 'v1.md',
+          contentSha256: 'sha_v1_luna',
+          excerpt: 'Content for v1 summary',
+        },
+        { loadCreds, fetchImpl: v1Fetch as unknown as typeof fetch },
+      );
+      expect(v1Ok).toBe(true);
+      expect(v1Posted[0]?.aiSummary).toBe('Luna cloud doc summary.');
+
+      // v2 path
+      const v2Bodies: Array<Record<string, unknown>> = [];
+      const v2Fetch = vi.fn(async (url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        v2Bodies.push(body);
+        if (url.endsWith('/auto-summary/start') && typeof body.aiSummary !== 'string') {
+          return new Response(JSON.stringify({ ok: true, proceed: true, summaryToken: 'exec-v2-luna' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, updated: true, protocolVersion: CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL }), { status: 200 });
+      });
+      const v2Ok = await handleCloudDocSummaryRequest(
+        {
+          protocolVersion: CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL,
+          claimGeneration: 'v2:luna:0',
+          docId: 'cdoc_v2_luna',
+          name: 'v2.md',
+          contentSha256: 'sha_v2_luna',
+          excerpt: 'Content for v2 summary',
+          summaryToken: 'disp-v2-luna',
+        },
+        { loadCreds, fetchImpl: v2Fetch as unknown as typeof fetch },
+      );
+      expect(v2Ok).toBe(true);
+      expect(v2Bodies.some((b) => b.aiSummary === 'Luna cloud doc summary.')).toBe(true);
+      expect(codexProvider.createSession).toHaveBeenCalledTimes(2);
+      expect(codexProvider.endSession).toHaveBeenCalledTimes(2);
+    } finally {
+      setContextModelRuntimeConfig(null);
+      resetFailureTracking();
+    }
   });
 });

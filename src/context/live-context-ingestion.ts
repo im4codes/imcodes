@@ -18,7 +18,7 @@ import { isSessionModelSwitchCommandText } from '../../shared/session-control-co
 import { isKnownTestSessionLike } from '../../shared/test-session-guard.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import { flushPendingMemoryShortRefsIfEnabled } from './memory-short-ref.js';
-import { getAllProviders, isCurrentProvider } from '../agent/provider-registry.js';
+import { listConnectedProviderIds } from '../agent/provider-registry.js';
 
 const BOOTSTRAP_CACHE_MS = 30_000;
 const INGEST_RETRY_BUFFER_MAX_EVENTS = 256;
@@ -180,9 +180,7 @@ export class LiveContextIngestion {
             if (aSameProject !== bSameProject) return bSameProject - aSameProject;
             return (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
           });
-        const availableBackends = getAllProviders()
-          .filter((provider) => isCurrentProvider(provider.id, provider))
-          .map((provider) => provider.id);
+        const availableBackends = listConnectedProviderIds();
         return {
           sessionAgentType: sessionRecord?.agentType,
           activeSessionAgentTypes: activeSessions.map((record) => record.agentType),

@@ -381,6 +381,7 @@ describe('getCodexRuntimeConfig', () => {
     // Ordinary passive callers keep their existing static fallback semantics on cold start.
     const ordinaryPassive = await fresh.getCodexRuntimeConfig({ probe: false });
     expect(ordinaryPassive.availableModels).toEqual([...CODEX_MODEL_IDS]);
+    expect(ordinaryPassive.modelCatalogSource).toBe('static-fallback');
     expect(childProcessMock.spawn).not.toHaveBeenCalled();
 
     // Passive list_models path reads visible cached models (ignoring supported_in_api for OAuth).
@@ -388,6 +389,7 @@ describe('getCodexRuntimeConfig', () => {
     expect(childProcessMock.spawn).not.toHaveBeenCalled();
     expect(passiveCatalog.availableModels).toEqual(['gpt-6-sol', 'gpt-6.3-sol']);
     expect(passiveCatalog.defaultModel).toBe('gpt-6.3-sol');
+    expect(passiveCatalog.modelCatalogSource).toBe('live');
     expect(passiveCatalog.models?.[1]).toMatchObject({
       id: 'gpt-6.3-sol',
       name: 'GPT-6.3-Sol',
@@ -398,6 +400,7 @@ describe('getCodexRuntimeConfig', () => {
     // Live non-forced read still hits app-server instead of being satisfied by cold file snapshot.
     const live = await fresh.getCodexRuntimeConfig(false);
     expect(live.availableModels).toEqual(['gpt-5.5', 'gpt-5.4-mini']);
+    expect(live.modelCatalogSource).toBe('live');
     expect(childProcessMock.spawn).toHaveBeenCalled();
   });
 
@@ -435,7 +438,8 @@ describe('getCodexRuntimeConfig', () => {
       childProcessMock.spawn.mockImplementationOnce(() => {
         throw new Error('codex binary missing');
       });
-      await fresh.getCodexRuntimeConfig(true);
+      const failedProbe = await fresh.getCodexRuntimeConfig(true);
+      expect(failedProbe.modelCatalogSource).toBe('static-fallback');
       childProcessMock.spawn.mockClear();
 
       const passiveFromCustomHome = await fresh.getCodexRuntimeConfig({ probe: false, useFileCatalogOnCold: true });

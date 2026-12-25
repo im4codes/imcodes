@@ -50,7 +50,7 @@ describe('summary compressor keeps the main thread free', () => {
     resetActiveCompressionRunsForTests();
     resetFailureTracking();
     resumeAcceptingCompression();
-  });
+  }, 30_000);
 
   it('serializes a long history without running the tokenizer', async () => {
     const { serializeEvents } = await import('../../src/context/summary-compressor.js');

@@ -199,33 +199,77 @@ interface CompressionErrorClassification {
   code: 'auth' | 'model' | 'session' | 'quota' | 'timeout' | 'empty_response' | 'agent_missing' | 'transient';
 }
 
+const PROVIDER_ERROR_PREFIX_RE = /^provider error:\s*([a-z0-9_]+)\s*[—–-]\s*(.*)$/is;
+
+function extractCompressionErrorParts(err: unknown): { code: string; message: string; combined: string } {
+  let code = '';
+  let message = '';
+  if (err instanceof Error) {
+    const errCode = (err as { code?: unknown }).code;
+    if (typeof errCode === 'string') code = errCode.trim();
+    message = err.message ?? '';
+  } else if (err && typeof err === 'object') {
+    const obj = err as { code?: unknown; message?: unknown };
+    if (typeof obj.code === 'string') code = obj.code.trim();
+    if (typeof obj.message === 'string') message = obj.message;
+  } else {
+    message = String(err ?? '');
+  }
+
+  const wrapped = PROVIDER_ERROR_PREFIX_RE.exec(message.trim());
+  if (wrapped) {
+    if (!code && wrapped[1]) code = wrapped[1].trim();
+    message = (wrapped[2] ?? '').trim();
+  }
+
+  const lowerCode = code.toLowerCase();
+  const lowerMessage = message.toLowerCase();
+  const combined = `${lowerCode} ${lowerMessage}`.trim();
+  return { code: lowerCode, message: lowerMessage, combined };
+}
+
 function classifyCompressionError(err: unknown): CompressionErrorClassification {
-  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  const { code: errCode, message: msg, combined } = extractCompressionErrorParts(err);
   // Permanent errors — don't retry. Retrying these used to hold the global
   // compression lane for minutes and made daemon upgrades look stuck.
   if (
-    msg.includes('invalid api key')
+    errCode === 'auth_failed'
+    || errCode === 'auth_error'
+    || errCode === 'unauthorized'
+    || errCode === 'forbidden'
+    || msg.includes('invalid api key')
     || msg.includes('invalid apikey')
     || msg.includes('api key is required')
     || msg.includes('apikey is required')
     || msg.includes('not authenticated')
     || msg.includes('authentication required')
-    || msg.includes('401')
-    || msg.includes('403')
-    || msg.includes('unauthorized')
-    || msg.includes('forbidden')
+    || msg.includes('authentication is required')
+    || msg.includes('login required')
+    || msg.includes('login is required')
+    || msg.includes('authentication method not supported')
+    || msg.includes('auth method not supported')
+    || msg.includes('unsupported auth')
+    || msg.includes('unsupported authentication')
+    || /\b(?:auth(?:entication)?|login|credentials?)\b.{0,24}\b(?:required|invalid|missing|expired|failed|not supported|unsupported)\b/.test(msg)
+    || combined.includes('401')
+    || combined.includes('403')
+    || combined.includes('unauthorized')
+    || combined.includes('forbidden')
   ) {
     return { retryable: false, code: 'auth' };
   }
   if (
-    msg.includes('quota')
-    || msg.includes('rate limit')
-    || msg.includes('ratelimit')
-    || msg.includes('429')
-    || msg.includes('usage limit')
-    || msg.includes('insufficient_quota')
-    || msg.includes('billing')
-    || msg.includes('credit')
+    errCode === 'rate_limited'
+    || errCode === 'quota_exceeded'
+    || errCode === 'quota_error'
+    || combined.includes('quota')
+    || combined.includes('rate limit')
+    || combined.includes('ratelimit')
+    || combined.includes('429')
+    || combined.includes('usage limit')
+    || combined.includes('insufficient_quota')
+    || combined.includes('billing')
+    || combined.includes('credit')
   ) {
     return { retryable: false, code: 'quota' };
   }
@@ -248,6 +292,7 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
   //   - `Claude Code native binary not found at claude` (Anthropic SDK raw)
   //   - `Codex binary not found` / `Cursor binary not found` (imcodes provider
   //     wrappers — `src/agent/providers/{codex-sdk,cursor-headless}.ts`)
+  //   - `The Antigravity CLI (\`agy\`) was not found.` (AGY provider wrapper)
   //   - `spawn <cmd> ENOENT` (Node.js child_process default)
   //   - `command not found` (shell-level)
   //   - PROVIDER_NOT_FOUND error code (imcodes shared error taxonomy)
@@ -255,48 +300,51 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
   // backup backend → local fallback. Compression lane releases in <50 ms instead
   // of holding for tens of seconds.
   if (
-    msg.includes('native binary not found')
-    || msg.includes('binary not found at')
-    || /\bbinary not found\b/.test(msg)
-    || /\bspawn\s+\S+\s+enoent\b/.test(msg)
-    || msg.includes('command not found')
-    || msg.includes('provider_not_found')
+    errCode === 'provider_not_found'
+    || combined.includes('native binary not found')
+    || combined.includes('binary not found at')
+    || /\bbinary not found\b/.test(combined)
+    || /\bcli\b[^.\n]{0,30}\b(?:was\s+)?not found\b/.test(msg)
+    || /\bspawn\s+\S+\s+enoent\b/.test(combined)
+    || combined.includes('command not found')
+    || combined.includes('provider_not_found')
   ) {
     return { retryable: false, code: 'agent_missing' };
   }
   if (
-    msg.includes('model not found')
-    || msg.includes('not supported')
-    || msg.includes('compression_proxy_unavailable')
+    combined.includes('compression_proxy_unavailable')
+    || msg.includes('model not found')
+    || msg.includes('model is not found')
     || msg.includes('model is unavailable')
+    || msg.includes('model unavailable')
+    || msg.includes('model not supported')
+    || msg.includes('model is not supported')
+    || msg.includes('model unsupported')
+    || msg.includes('unsupported model')
     || msg.includes('invalid model')
     || msg.includes('unknown model')
-    || msg.includes('unsupported model')
-    || /selected\s+.+\s+model\s+is\s+unavailable/.test(msg)
-    || (
-      msg.includes('config_error')
-      && /\b(model|unsupported|unavailable)\b/.test(msg)
-      && !/\b(key|apikey|api_key|auth|authentication|token|credential|binary|quota|rate)\b/.test(msg)
-    )
+    || msg.includes('no such model')
+    || (msg.includes('does not exist') && /\bmodel\b/.test(msg))
+    || /\bselected\s+.+\s+model\s+(?:is\s+)?(?:unavailable|not supported|unsupported|invalid|not found)\b/.test(msg)
+    || /\bmodel\b[^.\n]{0,32}\b(?:unavailable|not available|not supported|unsupported|invalid|unknown|not found|retired|deprecated)\b/.test(msg)
   ) {
     return { retryable: false, code: 'model' };
   }
-  if (msg.includes('invalid session')) return { retryable: false, code: 'session' };
-  if (msg.includes('timed out') || msg.includes('timeout')) return { retryable: true, code: 'timeout' };
-  if (msg.includes('empty response')) return { retryable: true, code: 'empty_response' };
+  if (combined.includes('invalid session')) return { retryable: false, code: 'session' };
+  if (combined.includes('timed out') || combined.includes('timeout')) return { retryable: true, code: 'timeout' };
+  if (combined.includes('empty response')) return { retryable: true, code: 'empty_response' };
   // Everything else (network, 5xx, transient provider failure) is retryable.
   return { retryable: true, code: 'transient' };
 }
 
 function isModelUnavailableForFallback(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-  if (msg.includes('compression_proxy_unavailable')) return false;
+  const { combined } = extractCompressionErrorParts(err);
+  if (combined.includes('compression_proxy_unavailable')) return false;
   return classifyCompressionError(err).code === 'model';
 }
 
 function canAttemptDynamicModelFallback(selection: CompressionBackendSelection): boolean {
   return selection.backend !== 'server-proxy'
-    && selection.backend !== 'claude-code-sdk'
     && !selection.preset?.trim();
 }
 
@@ -365,6 +413,8 @@ function buildCompressionExecutionTiers(
 
 interface CompressionModelFallbackState {
   attempted: boolean;
+  activeModel?: string;
+  capturedCatalog?: ProviderModelList | null;
   failedModels: Set<string>;
 }
 
@@ -480,6 +530,20 @@ async function sendViaServerProxy(
  * on non-preset transport backends perform at most one immediate fallback from
  * the provider's live model catalog before failing over.
  */
+function reportAgentMissingIfNeeded(
+  classification: CompressionErrorClassification,
+  backend: string,
+  err: unknown,
+): void {
+  if (classification.code !== 'agent_missing') return;
+  warnOncePerHour('mem.compression.agent_missing', {
+    backend,
+    error: err instanceof Error ? err.message : String(err),
+    hint: agentInstallHint(backend),
+  });
+  incrementCounter('mem.compression.agent_missing', { backend });
+}
+
 async function sendWithRetry(
   prompt: string,
   selection: CompressionBackendSelection,
@@ -489,6 +553,8 @@ async function sendWithRetry(
   let currentSelection = selection;
   const fallbackState: CompressionModelFallbackState = {
     attempted: false,
+    activeModel: selection.model?.trim() || undefined,
+    capturedCatalog: null,
     failedModels: new Set<string>(),
   };
   let attempt = 0;
@@ -497,23 +563,33 @@ async function sendWithRetry(
       return await sendToProvider(currentSelection, prompt, callOptions, fallbackState);
     } catch (err) {
       lastErr = err;
-      const failedModel = currentSelection.model?.trim();
+      const failedModel = (fallbackState.activeModel ?? currentSelection.model)?.trim();
       if (failedModel) {
         fallbackState.failedModels.add(failedModel);
       }
+      const classification = classifyCompressionError(err);
+      // A substitute model is strictly the final attempt for this tier:
+      // never retry it with backoff and never fall back to the retired model.
+      if (fallbackState.attempted) {
+        reportAgentMissingIfNeeded(classification, currentSelection.backend, err);
+        throw err;
+      }
       if (
-        !fallbackState.attempted
-        && canAttemptDynamicModelFallback(currentSelection)
+        canAttemptDynamicModelFallback(currentSelection)
         && isModelUnavailableForFallback(err)
       ) {
         fallbackState.attempted = true;
-        if (callOptions?.purpose !== 'cloud_doc_summary') {
+        if (currentSelection.backend !== 'claude-code-sdk' && callOptions?.purpose !== 'cloud_doc_summary') {
           await shutdownCompressionProvider();
         }
         try {
-          const { ensureProviderConnected } = await import('../agent/provider-registry.js');
-          const provider = await ensureProviderConnected(currentSelection.backend, {});
-          const catalog = await provider.listModels?.(true).catch(() => null);
+          const catalog = currentSelection.backend === 'claude-code-sdk'
+            ? (fallbackState.capturedCatalog ?? null)
+            : await (async () => {
+                const { ensureProviderConnected } = await import('../agent/provider-registry.js');
+                const provider = await ensureProviderConnected(currentSelection.backend, {});
+                return provider.listModels?.(true).catch(() => null);
+              })();
           const fallbackModel = selectFallbackCompressionModel(
             currentSelection.backend,
             catalog,
@@ -521,6 +597,7 @@ async function sendWithRetry(
           );
           if (fallbackModel) {
             fallbackState.failedModels.add(fallbackModel);
+            fallbackState.activeModel = fallbackModel;
             logger.warn(
               { err, backend: currentSelection.backend, failedModel, fallbackModel },
               'Compression model unavailable; retrying once with fallback model from live catalog',
@@ -532,24 +609,16 @@ async function sendWithRetry(
           // Best-effort catalog probe; fall through to normal permanent failure.
         }
       }
-      const classification = classifyCompressionError(err);
       if (!classification.retryable || attempt === MAX_RETRIES_PER_BACKEND) {
-        // Surface "agent CLI missing" loudly + actionably the FIRST time it
-        // happens — operators usually don't notice the per-call warn until
-        // hours later when something else (daemon-upgrade stall, drained
-        // memory recall) makes the missing CLI a visible problem.
-        if (classification.code === 'agent_missing') {
-          warnOncePerHour('mem.compression.agent_missing', {
-            backend: currentSelection.backend,
-            error: err instanceof Error ? err.message : String(err),
-            hint: agentInstallHint(currentSelection.backend),
-          });
-          incrementCounter('mem.compression.agent_missing', { backend: currentSelection.backend });
-        }
+        reportAgentMissingIfNeeded(classification, currentSelection.backend, err);
         throw err;
       }
       // Tear down and retry with fresh provider
-      if (currentSelection.backend !== 'server-proxy' && callOptions?.purpose !== 'cloud_doc_summary') {
+      if (
+        currentSelection.backend !== 'server-proxy'
+        && currentSelection.backend !== 'claude-code-sdk'
+        && callOptions?.purpose !== 'cloud_doc_summary'
+      ) {
         await shutdownCompressionProvider();
       }
       const delay = Math.min(RETRY_BASE_DELAY_MS * Math.pow(2, attempt), RETRY_MAX_DELAY_MS)
@@ -1179,10 +1248,12 @@ async function sendToProvider(
       const resolvedModel = presetEnv['ANTHROPIC_MODEL']?.trim() || selectedModel;
       return {
         text: await sendViaSdkQuery(prompt, presetEnv, resolvedModel, callOptions?.systemPrompt),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
       };
     }
     return {
-      text: await sendViaSdkQuery(prompt, undefined, selectedModel, callOptions?.systemPrompt),
+      text: await sendViaSdkQuery(prompt, undefined, selectedModel, callOptions?.systemPrompt, fallbackState),
+      ...(selectedModel ? { model: selectedModel } : {}),
     };
   }
 
@@ -1221,6 +1292,7 @@ async function sendToProvider(
     if (!fallbackModel) return;
 
     fallbackState.attempted = true;
+    fallbackState.activeModel = fallbackModel;
     fallbackState.failedModels.add(fallbackModel);
     logger.warn(
       { backend: resolvedSelection.backend, configuredModel: configuredId, fallbackModel },
@@ -1320,16 +1392,55 @@ async function sendToProvider(
  * Strips CLAUDECODE env to avoid nested-session detection.
  * SDK manages subprocess lifecycle and subscription auth.
  */
+const CLAUDE_SUPPORTED_MODELS_TIMEOUT_MS = 5_000;
+
+interface ClaudeSdkQueryStream extends AsyncIterable<unknown> {
+  close?: () => void;
+  supportedModels?: () => Promise<Array<{ value?: unknown }>>;
+}
+
+async function readClaudeSupportedModels(
+  stream: ClaudeSdkQueryStream | undefined,
+): Promise<ProviderModelList | null> {
+  if (!stream || typeof stream.supportedModels !== 'function') return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const models = await Promise.race([
+      stream.supportedModels(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Claude supportedModels timed out')), CLAUDE_SUPPORTED_MODELS_TIMEOUT_MS);
+      }),
+    ]);
+    if (!Array.isArray(models) || models.length === 0) return null;
+    const entries: Array<{ id: string }> = [];
+    for (const row of models) {
+      const id = typeof row?.value === 'string' ? row.value.trim() : '';
+      if (id) entries.push({ id });
+    }
+    if (entries.length === 0) return null;
+    return {
+      models: entries,
+      isAuthenticated: true,
+      modelCatalogSource: 'live',
+    };
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function sendViaSdkQuery(
   prompt: string,
   presetEnv?: Record<string, string>,
   model?: string,
   systemPrompt = COMPRESSOR_SYSTEM_PROMPT,
+  fallbackState?: CompressionModelFallbackState,
 ): Promise<string> {
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   const abortController = new AbortController();
   let timedOut = false;
-  let stream: (AsyncIterable<unknown> & { close?: () => void }) | undefined;
+  let stream: ClaudeSdkQueryStream | undefined;
   const compressionTimeoutMs = getCompressionTimeoutMs();
   const timer = setTimeout(() => {
     timedOut = true;
@@ -1352,7 +1463,7 @@ async function sendViaSdkQuery(
         ...(presetEnv && Object.keys(presetEnv).length > 0 ? { env: { ...process.env, ...presetEnv } } : {}),
         ...(model ? { model } : {}),
       },
-    }) as AsyncIterable<unknown> & { close?: () => void };
+    }) as ClaudeSdkQueryStream;
     for await (const msg of stream) {
       if (typeof msg === 'object' && msg && 'type' in msg && msg.type === 'assistant') {
         const content = (msg as { message?: { content?: unknown } }).message?.content;
@@ -1373,6 +1484,14 @@ async function sendViaSdkQuery(
   } catch (err) {
     if (timedOut || abortController.signal.aborted) {
       throw new Error(`Compression timed out after ${compressionTimeoutMs}ms`);
+    }
+    if (
+      !presetEnv
+      && fallbackState
+      && !fallbackState.attempted
+      && isModelUnavailableForFallback(err)
+    ) {
+      fallbackState.capturedCatalog = await readClaudeSupportedModels(stream);
     }
     throw err;
   } finally {

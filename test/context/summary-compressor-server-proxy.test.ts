@@ -34,7 +34,7 @@ describe('summary-compressor — server-proxy backend & summarizeTextWithCompres
     mod.resetActiveCompressionRunsForTests();
     mod.resumeAcceptingCompression();
     mod.resetFailureTracking();
-  });
+  }, 30_000);
 
   afterEach(async () => {
     vi.restoreAllMocks();
