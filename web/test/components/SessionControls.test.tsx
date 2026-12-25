@@ -2339,7 +2339,8 @@ afterEach(() => {
       false,
       '^^(office-pc)-(Office PC)',
     );
-    expect(input.textContent).toBe('^^(office-pc)-(Office PC)');
+    expect(readComposerElementText(input)).toBe('^^(office-pc)-(Office PC)');
+    expect(input.querySelector('.composer-token-chip.chat-remote-desktop-chip')).toBeTruthy();
   });
 
   it('keeps the p2p button in solo mode after triggering a combo from the dropdown', async () => {
@@ -10375,7 +10376,8 @@ afterEach(() => {
       false,
       'Check ^^(9535523706)-(211) and ^^(5338050480)-(Host (win))',
     );
-    expect(input.textContent).toBe('Check ^^(9535523706)-(211) and ^^(5338050480)-(Host (win))');
+    expect(readComposerElementText(input)).toBe('Check ^^(9535523706)-(211) and ^^(5338050480)-(Host (win))');
+    expect(input.querySelectorAll('.composer-token-chip.chat-remote-desktop-chip')).toHaveLength(2);
     expect(uploadFileMock).not.toHaveBeenCalled();
   });
 
@@ -10406,7 +10408,8 @@ afterEach(() => {
       false,
       'Run on ^^(9535523706)-(Host \uFF08west *prod*) and ^^(legacy-alias)',
     );
-    expect(input.textContent).toBe('Run on ^^(9535523706)-(Host \uFF08west *prod*) and ^^(legacy-alias)');
+    expect(readComposerElementText(input)).toBe('Run on ^^(9535523706)-(Host \uFF08west *prod*) and ^^(legacy-alias)');
+    expect(input.querySelectorAll('.composer-token-chip.chat-remote-desktop-chip')).toHaveLength(2);
   });
 
   it('uploads dropped files through the same composer attachment path as paste', async () => {

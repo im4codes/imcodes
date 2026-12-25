@@ -12812,6 +12812,24 @@ html[data-theme="light"] .chat-alias-ref-chip-label {
   color: inherit;
 }
 
+html[data-theme="light"] .controls-input .composer-token-chip.chat-cloud-doc-chip {
+  background-color: #f0f9ff;
+  background-image: linear-gradient(170deg, rgba(255, 255, 255, 0.92), rgba(224, 242, 254, 0.86));
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #075985;
+}
+
+html[data-theme="light"] .controls-input .composer-token-chip.chat-cloud-doc-chip .chat-cloud-doc-icon {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .controls-input .composer-token-chip.chat-remote-desktop-chip,
+html[data-theme="light"] .controls-input .composer-token-chip.chat-server-ref-chip,
+html[data-theme="light"] .controls-input .composer-token-chip.chat-skill-chip,
+html[data-theme="light"] .controls-input .composer-token-chip.chat-alias-ref-chip {
+  cursor: default;
+}
+
 /* ── 24. Light Mode Tab Capsules, Badges, Unified Card Corners, Bottom Dock Separation & Resize Handles ── */
 
 /* Tab capsules & badges: crisp inner placement, symmetric 4-corner rounding, and Pro/Android/iOS parity */
