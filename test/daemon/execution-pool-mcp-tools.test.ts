@@ -605,7 +605,17 @@ describe('execution pool MCP tools', () => {
       const beforeMixedRequests = fetchDefaults.mock.calls.length;
       await expect(read()).resolves.toMatchObject(forbidden);
       await expect(setCap()).resolves.toMatchObject(forbidden);
-      expect(fetchDefaults).toHaveBeenCalledTimes(beforeMixedRequests);
+      if (path === 'daemon RPC') {
+        expect(fetchDefaults).toHaveBeenCalledTimes(beforeMixedRequests);
+      } else {
+        // Legacy stdio fallback drops the authority header (zero token leakage) and lets the server reject both calls.
+        const mixedCalls = fetchDefaults.mock.calls.slice(beforeMixedRequests);
+        expect(mixedCalls).toHaveLength(2);
+        for (const [, init] of mixedCalls) {
+          const headers = new Headers(init?.headers);
+          expect(headers.get('x-imcodes-shared-machine-authority')).toBeNull();
+        }
+      }
     } finally {
       await client.close();
       await new Promise<void>((resolveClose) => started.server.close(() => resolveClose()));
