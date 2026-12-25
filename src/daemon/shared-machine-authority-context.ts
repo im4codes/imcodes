@@ -15,7 +15,7 @@ import { getActiveServerLink } from './active-server-link.js';
 import {
   hasActiveSharedParticipantTurnInSessions,
   verifyCliControlExternalTurnBypassable,
-  verifyDaemonAbsentOwnerOfflineFallbackAllowed,
+  verifyDaemonCliControlEnabledForExternalTurn,
   type CliControlVerifyResult,
   type TurnParticipantSummary,
 } from './cli-control-state.js';
@@ -86,7 +86,6 @@ export interface TreeAuthorityState {
   pendingRevokeHashes: Map<string, number | undefined>;
   ownerRefreshState?: 'pending' | 'denied';
   ownerRefreshReason?: string | null;
-  ownerRefreshStaleHash?: string | null;
   ownerRefreshSessionName?: string | null;
   ownerRefreshIdentity?: RuntimeIdentity | null;
   updatedAt: number;
@@ -789,7 +788,6 @@ export function bindTreeTurnAuthority(
         existing.linkGeneration = currentLinkGeneration;
         delete existing.ownerRefreshState;
         delete existing.ownerRefreshReason;
-        delete existing.ownerRefreshStaleHash;
         delete existing.ownerRefreshSessionName;
         delete existing.ownerRefreshIdentity;
         if (existing.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
@@ -802,7 +800,6 @@ export function bindTreeTurnAuthority(
         existing.linkGeneration = currentLinkGeneration;
         delete existing.ownerRefreshState;
         delete existing.ownerRefreshReason;
-        delete existing.ownerRefreshStaleHash;
         delete existing.ownerRefreshSessionName;
         delete existing.ownerRefreshIdentity;
         if (existing.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
@@ -2011,7 +2008,6 @@ function beginOwnerAuthorityRefreshIfMatches(
       entry.tokenHash = null;
       entry.ownerRefreshState = 'pending';
       entry.ownerRefreshReason = null;
-      entry.ownerRefreshStaleHash = usedHash;
       entry.ownerRefreshSessionName = originSessionName;
       entry.ownerRefreshIdentity = originIdentity;
       entry.generation = ++globalTreeGeneration;
@@ -2023,7 +2019,6 @@ function beginOwnerAuthorityRefreshIfMatches(
     ) {
       entry.ownerRefreshState = 'pending';
       entry.ownerRefreshReason = null;
-      entry.ownerRefreshStaleHash = usedHash;
       entry.ownerRefreshSessionName = originSessionName;
       entry.ownerRefreshIdentity = originIdentity;
       entry.generation = ++globalTreeGeneration;
@@ -2060,7 +2055,6 @@ function finalizeOwnerAuthorityRefreshIfMatches(
     if (outcomeState === 'confirmed_absent') {
       delete entry.ownerRefreshState;
       delete entry.ownerRefreshReason;
-      delete entry.ownerRefreshStaleHash;
       delete entry.ownerRefreshSessionName;
       delete entry.ownerRefreshIdentity;
       entry.generation = ++globalTreeGeneration;
@@ -2079,21 +2073,6 @@ function finalizeOwnerAuthorityRefreshIfMatches(
       }
     }
   }
-}
-
-function isOwnedPendingOrDeniedResolution(
-  rootSessionName: string,
-  resolved: ReturnType<typeof resolveSessionEffectiveSharedMachineAuthority>,
-): boolean {
-  if (resolved.isParticipantScoped || resolved.actorKind !== SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER) {
-    return false;
-  }
-  const entry = treeAuthorities.get(rootSessionName);
-  return Boolean(
-    entry
-    && entry.kind === 'owner'
-    && (entry.ownerRefreshState === 'pending' || entry.ownerRefreshState === 'denied'),
-  );
 }
 
 function readParticipantTurnSummaryForSession(
@@ -2134,18 +2113,12 @@ function isNonHumanBypassCandidate(resolved: ReturnType<typeof resolveSessionEff
   );
 }
 
-const TRANSIENT_OWNER_REFRESH_DENIAL_REASONS = new Set([
-  'ws_unavailable',
-  'ws_timeout',
-  'ws_disconnected',
-  'unavailable',
-]);
-
 /**
  * Invalidate a server-rejected stale owner `trg_` token and recover owner access over the
- * authenticated daemon WS (`absent_owner` / `trg_`, coalesced across concurrent callers),
- * or Option 1 PG-confirmed offline fallback when WS is unavailable/timed out.
- * Human participant turns, mixed human/participant trees, and unverified/stale origins ALWAYS fail closed.
+ * authenticated daemon WS (`absent_owner` / `trg_`, coalesced across concurrent callers).
+ * When WS is unavailable or times out, returns `absent_fallback` (`authority: null`) so
+ * the server decides authoritatively. Human participant turns and mixed human/participant
+ * trees stay scoped and never trigger owner refresh.
  */
 export async function refreshOwnerTurnAuthorityForSession(
   input: RefreshOwnerTurnAuthorityInput,
@@ -2156,42 +2129,7 @@ export async function refreshOwnerTurnAuthorityForSession(
   if (!normalizedUsed) {
     return { retry: false, reason: 'no_stale_authority' };
   }
-  return runOwnerTurnAuthorityRefresh(input, sha256Hex(normalizedUsed), normalizedUsed);
-}
-
-/**
- * Bounded Option 1 revalidation entry point for subsequent normal calls on a same-owner tree whose
- * prior refresh settled to a transient denial (`ws_unavailable` / `ws_timeout` / `ws_disconnected` / `unavailable`).
- * Explicit refusal states (`shared_tree_turn_unverified`, `participant_turn_forbidden`, `permission_denied`,
- * `session_not_found`) and unknown/pending states NEVER unblock or auto-retry here.
- */
-export async function revalidateDeniedOwnerTurnAuthorityForSession(
-  input: Omit<RefreshOwnerTurnAuthorityInput, 'usedAuthority'>,
-): Promise<RefreshOwnerTurnAuthorityResult> {
-  const rootSessionName = resolveDaemonRootSessionName(input.sessionName);
-  const entry = treeAuthorities.get(rootSessionName);
-  if (!entry || entry.kind !== 'owner') {
-    return { retry: false, reason: 'no_stale_authority' };
-  }
-  if (entry.ownerRefreshState !== 'denied') {
-    return { retry: false, reason: entry.ownerRefreshReason ?? 'refresh_pending' };
-  }
-  const denialReason = entry.ownerRefreshReason ?? 'unknown';
-  if (!TRANSIENT_OWNER_REFRESH_DENIAL_REASONS.has(denialReason)) {
-    return { retry: false, reason: denialReason };
-  }
-  const staleHash = entry.ownerRefreshStaleHash?.trim() || null;
-  if (!staleHash) {
-    return { retry: false, reason: 'unverified_owner_origin' };
-  }
-  return runOwnerTurnAuthorityRefresh(input, staleHash, null);
-}
-
-async function runOwnerTurnAuthorityRefresh(
-  input: Omit<RefreshOwnerTurnAuthorityInput, 'usedAuthority'>,
-  usedHash: string,
-  normalizedUsed: string | null,
-): Promise<RefreshOwnerTurnAuthorityResult> {
+  const usedHash = sha256Hex(normalizedUsed);
 
   const preRuntime = input.verifyRuntimeIdentity
     ? input.verifyRuntimeIdentity()
@@ -2217,7 +2155,7 @@ async function runOwnerTurnAuthorityRefresh(
   });
   if (initial.required || initial.isParticipantScoped) {
     if (
-      (!isOwnedPendingOrDeniedResolution(rootSessionName, initial) && !isNonHumanBypassCandidate(initial))
+      !isNonHumanBypassCandidate(initial)
       || hasActiveSharedParticipantTurnInSessions(listSessions(), readTurnForSummary)
     ) {
       return { retry: false, reason: 'participant_turn_forbidden' };
@@ -2426,7 +2364,7 @@ async function runOwnerTurnAuthorityRefresh(
   const { wsResult } = outcome;
   if (postCheck.required || postCheck.isParticipantScoped) {
     if (
-      (!isOwnedPendingOrDeniedResolution(rootSessionName, postCheck) && !isNonHumanBypassCandidate(postCheck))
+      !isNonHumanBypassCandidate(postCheck)
       || hasActiveSharedParticipantTurnInSessions(listSessions(), firstLive.readSummary)
     ) {
       finalizeOwnerAuthorityRefreshIfMatches(
@@ -2462,10 +2400,7 @@ async function runOwnerTurnAuthorityRefresh(
   }
 
   if (wsResult.ok && wsResult.mode === 'absent_owner') {
-    if (
-      (postCheck.required || postCheck.isParticipantScoped)
-      && !isOwnedPendingOrDeniedResolution(rootSessionName, postCheck)
-    ) {
+    if (postCheck.required || postCheck.isParticipantScoped) {
       const cliVerified = await verifyCliControlExternalTurnBypassable(
         () => firstLive.readSummary(input.sessionName),
         listSessions,
@@ -2531,27 +2466,12 @@ async function runOwnerTurnAuthorityRefresh(
     return { retry: false, reason };
   }
 
-  // WS is unavailable or timed out while fence remained intact: NEVER bypass Option 1 PG provenance.
-  // Require live PG verification confirming either an unshared host (sharedHost === false) or
-  // host CLI control enabled with zero active personal shares (personalSharesPresent === false),
-  // plus zero active human participant turns and unchanged live runtime identity & owner lineage.
-  const offlinePgConfirmed = await verifyDaemonAbsentOwnerOfflineFallbackAllowed(
-    input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
-  );
-  if (!offlinePgConfirmed) {
-    finalizeOwnerAuthorityRefreshIfMatches(
-      rootSessionName,
-      outcome.evictedGeneration,
-      normalizedUsed,
-      'denied',
-      reason,
-    );
-    return { retry: false, reason };
+  // WS is unavailable or timed out while fence remained intact: best-effort UI policy sync only.
+  // Daemon never blocks absent-owner fallback locally; server PostgreSQL enforces access.
+  if (input.verifyCliControl) {
+    await verifyDaemonCliControlEnabledForExternalTurn({ verifyCliControl: input.verifyCliControl });
   }
-  if (
-    (postCheck.required || postCheck.isParticipantScoped)
-    && !isOwnedPendingOrDeniedResolution(rootSessionName, postCheck)
-  ) {
+  if (postCheck.required || postCheck.isParticipantScoped) {
     const extVerified = await verifyCliControlExternalTurnBypassable(
       () => {
         const cur = readLive();
@@ -2588,7 +2508,6 @@ async function runOwnerTurnAuthorityRefresh(
   if (
     hasActiveSharedParticipantTurnInSessions(listSessions(), afterFallback.readSummary)
     || ((afterFallback.postCheck.required || afterFallback.postCheck.isParticipantScoped)
-      && !isOwnedPendingOrDeniedResolution(rootSessionName, afterFallback.postCheck)
       && !isNonHumanBypassCandidate(afterFallback.postCheck))
   ) {
     finalizeOwnerAuthorityRefreshIfMatches(

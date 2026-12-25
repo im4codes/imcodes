@@ -392,17 +392,6 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
   return true;
 }
 
-/**
- * Daemon no longer blocks absent-owner fallback locally; server PostgreSQL
- * enforces `cli_control_enabled`, `cli_control_team_ids`, and shared-host access.
- */
-export async function verifyDaemonAbsentOwnerOfflineFallbackAllowed(
-  options?: CliControlVerifyOptions,
-): Promise<boolean> {
-  await verifyDaemonCliControlEnabledForExternalTurn(options);
-  return true;
-}
-
 export type TurnParticipantSummary = {
   actorUserId?: string | null;
   authority?: string | null;

@@ -15,7 +15,6 @@ import {
   refreshOwnerTurnAuthorityForSession,
   releaseProcessSharedMachineAuthority,
   resolveSessionEffectiveSharedMachineAuthority,
-  revalidateDeniedOwnerTurnAuthorityForSession,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND, type SharedMachineActivity } from '../../shared/shared-machine-authority.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
