@@ -63,7 +63,14 @@ import {
   FileBrowser,
   type FileBrowserPreviewRequest,
   type FileBrowserPreviewUpdate,
+  type FileBrowserRevealRequest,
 } from './components/file-browser-lazy.js';
+import { DeliverableFileBrowserWindow } from './components/DeliverableFileBrowserWindow.js';
+import {
+  resolveDeliverableFileBrowserZIndex,
+  resolveDeliverableRevealPaths,
+  resolveFilePreviewOverRevealZIndex,
+} from './util/deliverable-file-reveal.js';
 import {
   DAEMON_LIVENESS_MSG,
   DAEMON_STATS_MSG,
@@ -2786,6 +2793,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [showDesktopFileBrowser, setShowDesktopFileBrowser] = useState(false);
   const [desktopFileBrowserInitialPath, setDesktopFileBrowserInitialPath] = useState<string | null>(null);
   const [desktopFileBrowserMaximized, setDesktopFileBrowserMaximized] = useState(false);
+  const [deliverableFileRevealRequest, setDeliverableFileRevealRequest] = useState<(FileBrowserRevealRequest & { nonce: number }) | null>(null);
+  const deliverableFileRevealNonceRef = useRef(0);
+  const [deliverableFileBrowserMaximized, setDeliverableFileBrowserMaximized] = useState(false);
+  // Tracks which reveal window nonce + preview entry key opened a reveal-elevated file preview so
+  // ordinary previews, minimized dock entries, or newer reveals are never trapped beneath a stale elevation.
+  const [previewFromReveal, setPreviewFromReveal] = useState<{ key: string; nonce: number } | null>(null);
+  // Binds an in-flight cross-server deliverable open request to its dispatched navigation
+  // so newer local reveals, newer remote reveals, and manual server switches cancel stale
+  // requests (and their bound shared-open / pendingNav) cleanly.
+  const dispatchedDeliverableOpenRemoteRef = useRef<{
+    requestId: string;
+    serverId: string;
+    sharedOpenGeneration: number | null;
+    pendingNavSeq: number | null;
+    workspaceOpenReqSeq: number | null;
+  } | null>(null);
   const [maximizedSubIds, setMaximizedSubIds] = useState<Set<string>>(() => (
     loadPersistedMaximizedSubSessionIds(selectedServerId, initialHashStateRef.current.sessionName)
   ));
@@ -8833,6 +8856,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [showDesktopFileBrowser, selectedServerId, ensureDesktopWindow, removeDesktopWindow]);
 
   useEffect(() => {
+    if (!isMobileRef.current && deliverableFileRevealRequest) {
+      ensureDesktopWindow(DESKTOP_WINDOW_IDS.deliverableFileBrowser, {
+        kind: DESKTOP_WINDOW_KINDS.deliverableFileBrowser,
+        serverId: deliverableFileRevealRequest.serverId ?? selectedServerId ?? undefined,
+      }, { bringToFront: true });
+    } else {
+      setDeliverableFileBrowserMaximized(false);
+      removeDesktopWindow(DESKTOP_WINDOW_IDS.deliverableFileBrowser);
+    }
+  }, [deliverableFileRevealRequest, selectedServerId, ensureDesktopWindow, removeDesktopWindow]);
+
+  useEffect(() => {
     if (!selectedServerId) return;
     const id = DESKTOP_WINDOW_IDS.localWebPreview(selectedServerId);
     if (showDesktopLocalWebPreview) {
@@ -9128,6 +9163,66 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   cancelPendingNativeProNavRef.current = () => {
     updatePendingNav((prev) => (prev?.nativeProOrigin ? null : prev));
   };
+  const cancelDeliverableOpenRemoteIntent = useCallback((requestId?: string) => {
+    const binding = dispatchedDeliverableOpenRemoteRef.current;
+    if (requestId && binding && binding.requestId !== requestId) {
+      clearPendingDeliverableOpenRemote(requestId);
+      return;
+    }
+    const targetRequestId = requestId ?? binding?.requestId ?? peekPendingDeliverableOpenRemote()?.requestId;
+    clearPendingDeliverableOpenRemote(targetRequestId);
+    if (!binding) return;
+    if (targetRequestId && binding.requestId !== targetRequestId) return;
+    dispatchedDeliverableOpenRemoteRef.current = null;
+    if (
+      binding.sharedOpenGeneration !== null
+      && sharedOpenIntentRef.current?.generation === binding.sharedOpenGeneration
+    ) {
+      sharedOpenAbortRef.current?.abort();
+      sharedOpenAbortRef.current = null;
+      sharedOpenGenerationRef.current += 1;
+      sharedOpenIntentRef.current = null;
+      setOpeningSharedEntryId(null);
+    }
+    if (
+      binding.workspaceOpenReqSeq !== null
+      && workspaceOpenInFlightRef.current?.reqSeq === binding.workspaceOpenReqSeq
+    ) {
+      workspaceOpenSeqRef.current += 1;
+      workspaceOpenInFlightRef.current = null;
+      if (pendingAggregateTargetRef.current?.serverId === binding.serverId) {
+        pendingAggregateTargetRef.current = null;
+      }
+    }
+    if (
+      binding.pendingNavSeq !== null
+      && pendingNavRef.current?.navSeq === binding.pendingNavSeq
+    ) {
+      if (pendingNavRef.current.awaitingSharedMainProbeSeq !== undefined) {
+        sharedSubProbeSeqRef.current += 1;
+      }
+      updatePendingNav((prev) => (prev?.navSeq === binding.pendingNavSeq ? null : prev));
+    }
+  }, [updatePendingNav]);
+  // Keeps the active deliverable reveal intent bound to the latest generation/seq
+  // allocated when a queued or probed reveal navigation continues asynchronously.
+  const syncBoundDeliverableRevealNav = useCallback((
+    navSeq: number | undefined,
+    prevSharedGen: number,
+    prevWorkspaceOpenSeq: number,
+  ) => {
+    const binding = dispatchedDeliverableOpenRemoteRef.current;
+    if (!binding || navSeq === undefined || binding.pendingNavSeq !== navSeq) return;
+    dispatchedDeliverableOpenRemoteRef.current = {
+      ...binding,
+      sharedOpenGeneration: sharedOpenGenerationRef.current !== prevSharedGen
+        ? sharedOpenGenerationRef.current
+        : binding.sharedOpenGeneration,
+      workspaceOpenReqSeq: workspaceOpenSeqRef.current !== prevWorkspaceOpenSeq
+        ? workspaceOpenSeqRef.current
+        : binding.workspaceOpenReqSeq,
+    };
+  }, []);
 
   const clearFailedPendingSharedNav = useCallback((
     failedEntryId: string | undefined,
@@ -9435,6 +9530,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               : prev
           ));
           if (isPinnedParent && matchedParent) {
+            if (navSeq !== undefined && pendingNavRef.current?.navSeq !== navSeq) {
+              return 'superseded';
+            }
+            const prevSharedGen = sharedOpenGenerationRef.current;
+            const prevWorkspaceOpenSeq = workspaceOpenSeqRef.current;
             enterWorkspaceAggregateState({
               serverId,
               mainSessionName: matchedParent,
@@ -9444,9 +9544,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               ...(navSeq !== undefined ? { pendingNavSeq: navSeq } : {}),
               ...(scrollToBottom !== undefined ? { scrollToBottom } : {}),
             });
+            syncBoundDeliverableRevealNav(navSeq, prevSharedGen, prevWorkspaceOpenSeq);
             return 'superseded';
           }
-          const openStatus = await handleOpenSharedEntryLatestRef.current?.(targetEntry, {
+          if (navSeq !== undefined && pendingNavRef.current?.navSeq !== navSeq) {
+            return 'superseded';
+          }
+          const prevSharedGen = sharedOpenGenerationRef.current;
+          const prevWorkspaceOpenSeq = workspaceOpenSeqRef.current;
+          const openPromise = handleOpenSharedEntryLatestRef.current?.(targetEntry, {
             ...(matchedParent ? { preferredSessionName: matchedParent } : {}),
             openSubSessionId: subId,
             preserveAggregateView: false,
@@ -9454,6 +9560,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             ...(navSeq !== undefined ? { pendingNavSeq: navSeq } : {}),
             ...(scrollToBottom !== undefined ? { scrollToBottom } : {}),
           });
+          syncBoundDeliverableRevealNav(navSeq, prevSharedGen, prevWorkspaceOpenSeq);
+          const openStatus = await openPromise;
           if (openStatus === 'denied' && navSeq !== undefined && pendingNavRef.current?.navSeq === navSeq) {
             clearFailedPendingSharedNav(targetEntry.id, serverId, navSeq);
             showErrorToast(trans('workspace.session_missing'));
@@ -9478,7 +9586,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       showErrorToast(trans('workspace.session_missing'));
     }
     return 'denied';
-  }, [clearFailedPendingSharedNav, enterWorkspaceAggregateState, isNativeProOriginActive, showErrorToast, trans, updatePendingNav]);
+  }, [clearFailedPendingSharedNav, enterWorkspaceAggregateState, isNativeProOriginActive, showErrorToast, syncBoundDeliverableRevealNav, trans, updatePendingNav]);
 
   const recordExplicitMainSessionChoice = useCallback((serverId: string | null | undefined, name: string) => {
     rememberIntentRef.current = name;
@@ -10367,6 +10475,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowDesktopFileBrowser(false);
     setShowMobileFileBrowser(false);
     setDesktopFileBrowserMaximized(false);
+    setDeliverableFileRevealRequest(null);
+    setDeliverableFileBrowserMaximized(false);
+    setPreviewFromRevealNonce(null);
+    const activeOpenOnReset = peekPendingDeliverableOpenRemote() ?? dispatchedDeliverableOpenRemoteRef.current;
+    if (activeOpenOnReset && (!preservePendingNavForServerId || activeOpenOnReset.serverId !== preservePendingNavForServerId)) {
+      cancelDeliverableOpenRemoteIntent(activeOpenOnReset.requestId);
+    }
     setShowDesktopLocalWebPreview(false);
     setLocalWebPreviewPort('');
     setLocalWebPreviewPath('/');
@@ -10391,7 +10506,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setPendingTaskPanelCollapse(null);
     }
     setPendingPrefills({});
-  }, [updatePendingNav]);
+  }, [cancelDeliverableOpenRemoteIntent, updatePendingNav]);
 
   const exitRevokedSharedServer = useCallback(() => {
     const returnTarget = sharedReturnServer && ownedServerIdsRef.current.has(sharedReturnServer.id)
@@ -10661,6 +10776,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           sharedOpenGen: openGeneration,
           workspaceOpenSeq: options.workspaceReqSeq,
           note: `workspaceSeq_mismatch_current_${workspaceOpenSeqRef.current}`,
+          stack: navStartStack,
+        });
+        return 'superseded';
+      }
+      if (options?.pendingNavSeq !== undefined && pendingNavRef.current?.navSeq !== options.pendingNavSeq) {
+        recordNavDebug({
+          event: 'handleOpenSharedEntry:superseded',
+          source,
+          fromServerId: selectedServerIdRef.current,
+          toServerId: entry.serverId,
+          sharedEntryId: entry.id,
+          sharedOpenGen: openGeneration,
+          workspaceOpenSeq: options?.workspaceReqSeq,
+          note: `pendingNavSeq_mismatch_current_${pendingNavRef.current?.navSeq ?? 'none'}`,
           stack: navStartStack,
         });
         return 'superseded';
@@ -12852,7 +12981,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }, { bringToFront: true });
   }, [ensureDesktopWindow, minimizeActiveRemoteSurfacesForCloudDocs, selectedServerId]);
 
-  const handlePreviewFileRequest = useCallback((request: FileBrowserPreviewRequest) => {
+  const commitRevealDirectory = useCallback((request: FileBrowserRevealRequest) => {
+    deliverableFileRevealNonceRef.current += 1;
+    const nonce = deliverableFileRevealNonceRef.current;
+    const targetServerId = request.serverId ?? selectedServerIdRef.current ?? undefined;
+    // A new reveal window always supersedes any preview elevation owned by a previous reveal.
+    setPreviewFromReveal(null);
+    setDeliverableFileRevealRequest({
+      ...request,
+      serverId: targetServerId,
+      nonce,
+    });
+    if (!isMobileRef.current) {
+      ensureDesktopWindow(DESKTOP_WINDOW_IDS.deliverableFileBrowser, {
+        kind: DESKTOP_WINDOW_KINDS.deliverableFileBrowser,
+        serverId: targetServerId,
+      }, { bringToFront: true });
+    }
+  }, [ensureDesktopWindow]);
+
+  const handleRevealDirectory = useCallback((request: FileBrowserRevealRequest) => {
+    // A newer local reveal supersedes any in-flight cross-server deliverable reveal intent
+    // and cancels its bound shared-open / pendingNav so a late response can never overwrite it.
+    cancelDeliverableOpenRemoteIntent();
+    commitRevealDirectory(request);
+  }, [cancelDeliverableOpenRemoteIntent, commitRevealDirectory]);
+
+  const handlePreviewFileRequest = useCallback((
+    request: FileBrowserPreviewRequest,
+    options?: { revealSourceNonce?: number | null },
+  ) => {
     const featureLabel = trans('picker.files');
     if (appUpdateRequiredRef.current) {
       showAppUpdateBlocker(featureLabel);
@@ -12876,6 +13034,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       baseWindowId: DESKTOP_WINDOW_IDS.filePreview,
       preserveExistingOnRestore: request.preview === undefined && request.preferDiff === undefined && request.previewViewMode === undefined,
     });
+    setPreviewFromReveal(
+      options?.revealSourceNonce != null
+        ? { key: result.target.key, nonce: options.revealSourceNonce }
+        : null,
+    );
     filePreviewsRef.current = result.entries;
     setFilePreviews(result.entries);
     focusFilePreviewWindow(result.target.windowId);
@@ -12892,6 +13055,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       removeDesktopWindow(ev.windowId);
       retainedPreviewChangeHandlersRef.current.delete(ev.key);
     }
+    setPreviewFromReveal((cur) => (cur && (cur.key === key || evicted.some((ev) => ev.key === cur.key)) ? null : cur));
     filePreviewsRef.current = entries;
     setFilePreviews(entries);
   }, [removeDesktopWindow]);
@@ -12899,6 +13063,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const restoreFilePreview = useCallback((key: string) => {
     const { entries, target } = restoreFilePreviewEntry(filePreviewsRef.current, key, Date.now());
     if (!target) return;
+    setPreviewFromReveal((cur) => (cur && cur.key === key ? null : cur));
     filePreviewsRef.current = entries;
     setFilePreviews(entries);
     focusFilePreviewWindow(target.windowId);
@@ -12909,6 +13074,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!removed) return;
     removeDesktopWindow(removed.windowId);
     retainedPreviewChangeHandlersRef.current.delete(removed.key);
+    setPreviewFromReveal((cur) => (cur && cur.key === key ? null : cur));
     filePreviewsRef.current = entries;
     setFilePreviews(entries);
   }, [removeDesktopWindow]);
@@ -16659,6 +16825,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     externalRouteInFlightKeyRef.current = null;
     sharedSubProbeSeqRef.current += 1;
     setOpeningSharedEntryId(null);
+    // Any explicit server switch away from a pending cross-server deliverable reveal cancels it
+    // permanently so the stale request can never hijack navigation back after switching.
+    const activeOpenForSwitch = peekPendingDeliverableOpenRemote() ?? dispatchedDeliverableOpenRemoteRef.current;
+    if (activeOpenForSwitch && activeOpenForSwitch.serverId !== serverId) {
+      cancelDeliverableOpenRemoteIntent(activeOpenForSwitch.requestId);
+    }
     autoEntryRunRef.current++;
     setMobileSidebarOpen(false);
     if (options?.dismissOverlays !== false) {
@@ -17288,6 +17460,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setGuideTargetMode(null);
     onboardingRoleOpGenRef.current += 1;
     setShowDesktopFileBrowser(false);
+    setDeliverableFileRevealRequest(null);
+    setDeliverableFileBrowserMaximized(false);
+    setPreviewFromReveal(null);
     setFilePreviews((prev) => {
       const removed = prev.filter((e) => !e.minimized);
       if (removed.length === 0) return prev;
@@ -17541,13 +17716,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       const ws = wsRef.current;
-      const targetSessionName = (req.deliverable.sessionName && sessions.some((s) => s.name === req.deliverable.sessionName))
-        ? req.deliverable.sessionName
-        : (activeSession ?? sessions[0]?.name ?? undefined);
-      const targetSessionObj = targetSessionName
+      const requestedSessionName = req.deliverable.sessionName?.trim() || null;
+      const matchedMain = requestedSessionName
+        ? sessions.find((s) => s.name === requestedSessionName)
+        : undefined;
+      const matchedSub = requestedSessionName
+        ? resolveNavigationSubSession(requestedSessionName, subSessions).sub
+        : undefined;
+      const targetSessionName = matchedMain?.name
+        ?? matchedSub?.sessionName
+        ?? activeSession
+        ?? sessions[0]?.name
+        ?? undefined;
+      const targetMainObj = targetSessionName
         ? sessions.find((s) => s.name === targetSessionName)
-        : (activeSession ? sessions.find((s) => s.name === activeSession) : undefined);
-      const fallbackDir = req.deliverable.projectDir ?? targetSessionObj?.projectDir ?? '~';
+        : undefined;
+      const rawBaseDir = req.deliverable.projectDir ?? matchedMain?.projectDir ?? matchedSub?.cwd ?? targetMainObj?.projectDir ?? null;
+      const fallbackDir = rawBaseDir ?? '~';
+      const resolved = resolveDeliverableRevealPaths(targetPath, req.item.kind, rawBaseDir);
 
       if (req.mode === 'download' && req.item.kind === 'local_file') {
         if (!ws) {
@@ -17563,7 +17749,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ws,
           serverId: req.serverId,
           sessionName: targetSessionName,
-          path: targetPath,
+          path: resolved.resolvedPath,
           offlineMessage: trans('deliverables.serverOffline', { server: req.deliverable.serverName || req.serverId }),
           failedMessage: trans('deliverables.downloadFailed'),
           timeoutMessage: trans('upload.download_timeout'),
@@ -17579,31 +17765,55 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
 
       if (req.mode === 'reveal' || req.item.kind === 'local_dir') {
-        const dir = req.item.kind === 'local_dir'
-          ? targetPath
-          : resolveLocalParentDir(targetPath, fallbackDir);
-        if (isMobileRef.current) {
-          setMobileFileBrowserInitialPath(dir);
-          setShowMobileFileBrowser(true);
-        } else {
-          setDesktopFileBrowserInitialPath(dir);
-          setShowDesktopFileBrowser(true);
-        }
+        const subSharedState = matchedSub
+          ? (managedSharedSubSessionStateById.get(matchedSub.id) ?? managedSharedSubSessionStateById.get(matchedSub.sessionName))
+          : undefined;
+        const targetSharedState = subSharedState ?? matchedMain?.sharedState ?? targetMainObj?.sharedState;
+        const shareTabScoped = Boolean(selectedShareTarget && selectedShareTarget.kind !== 'server')
+          || Boolean(targetSharedState && targetSharedState.targetKind !== 'server');
+        const shareReadOnly = Boolean(targetSharedState && targetSharedState.effectiveRole !== 'participant')
+          || Boolean(selectedShareTarget?.kind === 'subsession' && selectedShareCoverageRole === 'viewer');
+        const shareCanManage = !selectedShareTarget && !isShareScopedState(targetSharedState);
+        commitRevealDirectory({
+          dir: resolved.dir,
+          highlightPath: resolved.highlightPath,
+          sessionName: targetSessionName,
+          rootPath: fallbackDir,
+          serverId: req.serverId,
+          scopeToSessionRoot: shareTabScoped,
+          readOnly: shareReadOnly,
+          canShare: shareCanManage,
+        });
         return;
       }
 
       handlePreviewFileRequest({
-        path: targetPath,
+        path: resolved.resolvedPath,
         sessionName: targetSessionName,
-        rootPath: resolveLocalParentDir(targetPath, fallbackDir),
-        preview: { status: 'loading', path: targetPath },
+        rootPath: resolveLocalParentDir(resolved.resolvedPath, fallbackDir),
+        preview: { status: 'loading', path: resolved.resolvedPath },
         sourcePreviewLive: false,
       });
     };
 
+    const isPendingOpenReady = (req: DeliverableOpenRemoteRequest): boolean => {
+      if (req.serverId !== selectedServerId) return false;
+      if (!sessionsLoaded || !wsRef.current) return false;
+      if (pendingNavRef.current?.serverId === req.serverId) return false;
+      const requestedSession = req.deliverable.sessionName?.trim() || null;
+      if (requestedSession && isSubSessionName(requestedSession)) {
+        // If navigating to a sub-session, wait briefly while WS is still connecting/hydrating.
+        const hasSub = Boolean(resolveNavigationSubSession(requestedSession, subSessions).sub);
+        if (!hasSub && !connected) return false;
+      }
+      return true;
+    };
+
     const handleOpenRemote = (req: DeliverableOpenRemoteRequest) => {
+      const latestPending = peekPendingDeliverableOpenRemote();
+      if (!latestPending || latestPending.requestId !== req.requestId) return;
       if (!req.serverId) {
-        clearPendingDeliverableOpenRemote(req.requestId);
+        cancelDeliverableOpenRemoteIntent(req.requestId);
         emitDeliverableActionNotice({
           message: trans('deliverables.serverMissing'),
           tone: 'error',
@@ -17613,12 +17823,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       if (req.serverId !== selectedServerId) {
-        const dest = servers.find((s) => s.id === req.serverId);
-        if (!dest || dest.status === 'offline') {
-          clearPendingDeliverableOpenRemote(req.requestId);
+        // Never re-dispatch a cross-server reveal that was already dispatched (prevents
+        // stale pendingOpenRemote entries from hijacking a later navigation change).
+        if (dispatchedDeliverableOpenRemoteRef.current?.requestId === req.requestId) return;
+        if (dispatchedDeliverableOpenRemoteRef.current) {
+          cancelDeliverableOpenRemoteIntent(dispatchedDeliverableOpenRemoteRef.current.requestId);
+        }
+        const destUnified = unifiedServersNavRef.current.find((s) => s.id === req.serverId);
+        const destOwned = serversRef.current.find((s) => s.id === req.serverId);
+        const destStatus = destUnified?.status ?? destOwned?.status;
+        const hasActiveShareGrant = sharedEntriesRef.current.some(
+          (entry) => entry.serverId === req.serverId
+            && entry.status === 'active'
+            && !deniedSharedEntryIdsRef.current.has(entry.id),
+        );
+        if (destStatus === 'offline') {
+          cancelDeliverableOpenRemoteIntent(req.requestId);
           emitDeliverableActionNotice({
             message: trans('deliverables.serverOffline', {
-              server: dest?.name || req.deliverable.serverName || req.serverId,
+              server: destUnified?.name || destOwned?.name || req.deliverable.serverName || req.serverId,
             }),
             tone: 'error',
             serverId: selectedServerId,
@@ -17626,24 +17849,99 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           });
           return;
         }
-        void handleSelectServer(dest.id, dest.name, {
-          ...(req.deliverable.sessionName ? { targetSessionName: req.deliverable.sessionName } : {}),
-        });
+        if (!destUnified && !destOwned && !hasActiveShareGrant) {
+          // Inventories may still be loading — wait rather than falsely reporting offline.
+          if (!serversLoadedRef.current || !sharedEntriesLoadedRef.current) return;
+          cancelDeliverableOpenRemoteIntent(req.requestId);
+          emitDeliverableActionNotice({
+            message: trans('deliverables.serverOffline', {
+              server: req.deliverable.serverName || req.serverId,
+            }),
+            tone: 'error',
+            serverId: selectedServerId,
+            sessionName: activeSession,
+          });
+          return;
+        }
+        const prevSharedGen = sharedOpenGenerationRef.current;
+        const prevPendingNavSeq = pendingNavSeqRef.current;
+        const prevWorkspaceOpenSeq = workspaceOpenSeqRef.current;
+        dispatchedDeliverableOpenRemoteRef.current = {
+          requestId: req.requestId,
+          serverId: req.serverId,
+          sharedOpenGeneration: null,
+          pendingNavSeq: null,
+          workspaceOpenReqSeq: null,
+        };
+        navigateToTargetServerAndSessionRef.current(
+          req.serverId,
+          req.deliverable.sessionName ?? undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          {
+            preferWorkspaceAggregate: aggregateViewActiveRef.current,
+          },
+        );
+        if (dispatchedDeliverableOpenRemoteRef.current?.requestId === req.requestId) {
+          dispatchedDeliverableOpenRemoteRef.current = {
+            requestId: req.requestId,
+            serverId: req.serverId,
+            sharedOpenGeneration: sharedOpenGenerationRef.current !== prevSharedGen
+              ? sharedOpenGenerationRef.current
+              : null,
+            pendingNavSeq: pendingNavSeqRef.current !== prevPendingNavSeq
+              ? pendingNavSeqRef.current
+              : null,
+            workspaceOpenReqSeq: workspaceOpenSeqRef.current !== prevWorkspaceOpenSeq
+              ? workspaceOpenSeqRef.current
+              : null,
+          };
+        }
         return;
       }
-      if (!sessionsLoaded || !wsRef.current) return;
-      consumePendingDeliverableOpenRemote(req.serverId);
-      applyRemoteOpen(req);
+      if (!isPendingOpenReady(req)) return;
+      if (
+        dispatchedDeliverableOpenRemoteRef.current
+        && dispatchedDeliverableOpenRemoteRef.current.requestId !== req.requestId
+      ) {
+        cancelDeliverableOpenRemoteIntent(dispatchedDeliverableOpenRemoteRef.current.requestId);
+      }
+      const consumed = consumePendingDeliverableOpenRemote(req.serverId, req.requestId);
+      if (!consumed) return;
+      if (dispatchedDeliverableOpenRemoteRef.current?.requestId === consumed.requestId) {
+        dispatchedDeliverableOpenRemoteRef.current = null;
+      }
+      applyRemoteOpen(consumed);
     };
 
     const unsubscribe = subscribeDeliverableOpenRemote(handleOpenRemote);
     const pending = peekPendingDeliverableOpenRemote();
-    if (pending && pending.serverId === selectedServerId && sessionsLoaded && wsRef.current) {
-      const consumed = consumePendingDeliverableOpenRemote(selectedServerId);
-      if (consumed) applyRemoteOpen(consumed);
+    if (pending) {
+      if (pending.serverId !== selectedServerId) {
+        if (
+          dispatchedDeliverableOpenRemoteRef.current?.requestId !== pending.requestId
+          && serversLoadedRef.current
+          && sharedEntriesLoadedRef.current
+          && !pendingNavRef.current
+        ) {
+          handleOpenRemote(pending);
+        }
+      } else if (isPendingOpenReady(pending)) {
+        const consumed = consumePendingDeliverableOpenRemote(selectedServerId, pending.requestId);
+        if (consumed) {
+          if (dispatchedDeliverableOpenRemoteRef.current?.requestId === consumed.requestId) {
+            dispatchedDeliverableOpenRemoteRef.current = null;
+          }
+          applyRemoteOpen(consumed);
+        }
+      }
     }
     return unsubscribe;
-  }, [activeSession, handlePreviewFileRequest, handleSelectServer, selectedServerId, servers, sessions, sessionsLoaded, trans]);
+  }, [activeSession, cancelDeliverableOpenRemoteIntent, commitRevealDirectory, connected, handlePreviewFileRequest, managedSharedSubSessionStateById, pendingNav, resolveNavigationSubSession, selectedServerId, selectedShareCoverageRole, selectedShareTarget, servers, serversLoaded, sessions, sessionsLoaded, sharedEntries, sharedEntriesLoaded, subSessions, trans]);
 
   // Reactive: once destination server + sessions (and sub-sessions if needed) hydrate, apply pendingNav.
   useEffect(() => {
@@ -17662,6 +17960,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (pendingNav.awaitingAggregateHydration && !workspaceAggregateHydrated) {
         return;
       }
+      const boundReveal = dispatchedDeliverableOpenRemoteRef.current;
+      const isRevealReDispatch = Boolean(boundReveal && boundReveal.pendingNavSeq === pendingNav.navSeq);
+      const prevSharedGen = sharedOpenGenerationRef.current;
+      const prevPendingNavSeq = pendingNavSeqRef.current;
+      const prevWorkspaceOpenSeq = workspaceOpenSeqRef.current;
       updatePendingNav((prev) => (prev === pendingNav ? null : prev));
       navigateToTargetServerAndSessionRef.current(
         pendingNav.serverId,
@@ -17682,6 +17985,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             }
           : undefined,
       );
+      if (isRevealReDispatch && dispatchedDeliverableOpenRemoteRef.current?.requestId === boundReveal!.requestId) {
+        dispatchedDeliverableOpenRemoteRef.current = {
+          requestId: boundReveal!.requestId,
+          serverId: boundReveal!.serverId,
+          sharedOpenGeneration: sharedOpenGenerationRef.current !== prevSharedGen
+            ? sharedOpenGenerationRef.current
+            : boundReveal!.sharedOpenGeneration,
+          pendingNavSeq: pendingNavSeqRef.current !== prevPendingNavSeq
+            ? pendingNavSeqRef.current
+            : null,
+          workspaceOpenReqSeq: workspaceOpenSeqRef.current !== prevWorkspaceOpenSeq
+            ? workspaceOpenSeqRef.current
+            : boundReveal!.workspaceOpenReqSeq,
+        };
+      }
       return;
     }
     if (pendingNav.serverId && workspaceFailedTarget?.serverId === pendingNav.serverId) {
@@ -20210,6 +20528,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || showDesktopFileBrowser
     || showMobileFileBrowser
     || hasActiveFilePreview
+    || deliverableFileRevealRequest !== null
     || renameRequest !== null
     || (remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
     || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
@@ -20494,6 +20813,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setRemoteDesktopWallMinimized(true);
     }
     setShowDesktopFileBrowser(false);
+    setDeliverableFileRevealRequest(null);
+    setDeliverableFileBrowserMaximized(false);
+    setPreviewFromRevealNonce(null);
+    cancelDeliverableOpenRemoteIntent();
     setShowDesktopLocalWebPreview(false);
     setShowDiscussionsPage(false);
     setDiscussionInitialId(null);
@@ -24118,8 +24441,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       serverId: selectedServerId,
       quickData,
       detectedModel: detectedModels.get(activeSessionInfo.name),
+      onRevealDirectory: handleRevealDirectory,
     };
-  }, [activeSessionInfo, connected, detectedModels, quickData, quickDelegationSessions, selectedServerId, subSessionsSlim]);
+  }, [activeSessionInfo, connected, detectedModels, handleRevealDirectory, quickData, quickDelegationSessions, selectedServerId, subSessionsSlim]);
 
   const openShareDialogForServer = useCallback((server: ServerInfo) => {
     setShareDialogTarget({
@@ -24215,6 +24539,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         handlePreviewFileRequest({ ...request, sourcePreviewLive: false });
         onAfterPreview?.();
       },
+      onRevealDirectory: handleRevealDirectory,
       onOpenNodeGroups: openControlledNodes,
       onOpenLocalWebPreview: openLocalWebPreviewFromChat,
       onCloudDocClick: openCloudDocPreview,
@@ -25680,10 +26005,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   setShowMobileFileBrowser(false);
                   setMobileFileBrowserInitialPath(null);
                 }}
-                onRevealDirectory={(dir) => {
-                  setMobileFileBrowserInitialPath(dir);
-                  setShowMobileFileBrowser(true);
-                }}
+                onRevealDirectory={handleRevealDirectory}
                 onOpenNodeGroups={openControlledNodes}
                 pendingPrefillText={pendingPrefills[s.name] ?? null}
                 onPendingPrefillApplied={() => setPendingPrefills((prev) => {
@@ -26442,6 +26764,77 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </FloatingPanel>
       )}
 
+      {/* Standalone deliverable file browser (desktop floating window / mobile fullscreen overlay) */}
+      {deliverableFileRevealRequest && wsRef.current && (() => {
+        const req = deliverableFileRevealRequest;
+        const reqChangesRoot = req.rootPath ?? activeSessionInfo?.projectDir ?? undefined;
+        const reqScopeToSessionRoot = Boolean(req.scopeToSessionRoot) || isTabShare;
+        const reqReadOnly = Boolean(req.readOnly) || mainSharedAccessRole === 'viewer';
+        const reqCanShare = req.canShare !== false && canManageServerFileShares;
+        const revealZIndex = resolveDeliverableFileBrowserZIndex({
+          isMobile,
+          stackZIndex: getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.deliverableFileBrowser, isMobile ? 6540 : 5040),
+          cloudDocsOpen: showCloudDocs,
+          cloudDocsZIndex: getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.cloudDocs, isMobile ? 6520 : 5102),
+          cloudDocsFullViewportMaximized: desktopCloudDocsMaximized,
+          remoteDesktopOpen: remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized,
+          remoteDesktopZIndex: getRemoteOverlayWindowZIndex(REMOTE_DESKTOP_WORKSPACE_WINDOW_ID, isMobile ? 7000 : 5110),
+          remoteDesktopWallOpen: remoteDesktopWallOpen && !remoteDesktopWallMinimized,
+          remoteDesktopWallZIndex: getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.remoteDesktopWall, isMobile ? 7000 : 5105),
+          machineTerminalOpen: machineTerminalState.tabs.length > 0 && (isMobile || !machineTerminalMinimized),
+          machineTerminalZIndex: getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.machineTerminal, isMobile ? 6530 : 5110),
+          controlledNodesOpen: showControlledNodes,
+          controlledNodesZIndex: getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100),
+          enterpriseOverlayActive,
+        });
+        const closeReveal = () => {
+          setDeliverableFileRevealRequest(null);
+          setDeliverableFileBrowserMaximized(false);
+        };
+        return (
+          <DeliverableFileBrowserWindow
+            request={req}
+            ws={wsRef.current}
+            titleLabel={trans('picker.files')}
+            closeLabel={trans('window.close')}
+            serverId={req.serverId ?? selectedServerId ?? undefined}
+            sessionName={req.sessionName ?? activeSession ?? undefined}
+            changesRootPath={reqChangesRoot}
+            scopeToSessionRoot={reqScopeToSessionRoot}
+            readOnly={reqReadOnly}
+            canShare={reqCanShare}
+            isMobile={isMobile}
+            zIndex={revealZIndex}
+            isMaximized={deliverableFileBrowserMaximized}
+            desktopLayoutCapable={desktopLayoutCapable}
+            onFocus={() => {
+              setPreviewFromReveal(null);
+              bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.deliverableFileBrowser);
+            }}
+            onToggleMaximized={() => {
+              setPreviewFromReveal(null);
+              setDeliverableFileBrowserMaximized((prev) => !prev);
+              bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.deliverableFileBrowser);
+            }}
+            getMaximizeBounds={getDesktopMaximizeBounds}
+            onClose={closeReveal}
+            onConfirm={(paths) => {
+              const targetSession = req.sessionName ?? activeSession;
+              const inputEl = targetSession ? inputRefsMap.current.get(targetSession) : null;
+              if (inputEl && paths[0]) {
+                appendContentEditableTextPreservingNewlines(inputEl, `@${paths[0]} `);
+              }
+            }}
+            onPreviewFile={(previewReq) => handlePreviewFileRequest({
+              ...previewReq,
+              rootPath: previewReq.rootPath ?? reqChangesRoot,
+              sourcePreviewLive: false,
+            }, { revealSourceNonce: req.nonce })}
+            onOpenNodeGroups={openControlledNodes}
+          />
+        );
+      })()}
+
       {!nonDeveloperMode && showRepoPage && wsRef.current && repoPanelProjectDir && (
         <FloatingPanel
           id="repo"
@@ -26497,6 +26890,32 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const previewCacheKey = buildFilePreviewCacheKey(entry.serverId, entry.request.sessionName, entry.request.rootPath, entry.request.path);
         const cachedEntry = previewFileCache[previewCacheKey];
         const previewTitle = resolveFilePreviewTitle(entry.request.path, trans('fileBrowser.preview'));
+        const isElevatedOverReveal = deliverableFileRevealRequest !== null
+          && !entry.minimized
+          && previewFromReveal !== null
+          && previewFromReveal.key === entry.key
+          && previewFromReveal.nonce === deliverableFileRevealRequest.nonce;
+        const previewZIndex = resolveFilePreviewOverRevealZIndex(
+          getDesktopWindowZIndex(entry.windowId, isMobile ? 6500 : 5060),
+          resolveDeliverableFileBrowserZIndex({
+            isMobile,
+            stackZIndex: getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.deliverableFileBrowser, isMobile ? 6540 : 5040),
+            cloudDocsOpen: showCloudDocs,
+            cloudDocsZIndex: getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.cloudDocs, isMobile ? 6520 : 5102),
+            cloudDocsFullViewportMaximized: desktopCloudDocsMaximized,
+            remoteDesktopOpen: remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized,
+            remoteDesktopZIndex: getRemoteOverlayWindowZIndex(REMOTE_DESKTOP_WORKSPACE_WINDOW_ID, isMobile ? 7000 : 5110),
+            remoteDesktopWallOpen: remoteDesktopWallOpen && !remoteDesktopWallMinimized,
+            remoteDesktopWallZIndex: getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.remoteDesktopWall, isMobile ? 7000 : 5105),
+            machineTerminalOpen: machineTerminalState.tabs.length > 0 && (isMobile || !machineTerminalMinimized),
+            machineTerminalZIndex: getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.machineTerminal, isMobile ? 6530 : 5110),
+            controlledNodesOpen: showControlledNodes,
+            controlledNodesZIndex: getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100),
+            enterpriseOverlayActive,
+          }),
+          isElevatedOverReveal,
+          isMobile,
+        );
         return (
           <FloatingPanel
             key={entry.mountKey}
@@ -26507,7 +26926,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onClose={() => closeFilePreview(entry.key)}
             defaultW={700}
             defaultH={500}
-            zIndex={getDesktopWindowZIndex(entry.windowId, isMobile ? 6500 : 5060)}
+            zIndex={previewZIndex}
             onFocus={() => bringDesktopWindowToFront(entry.windowId)}
           >
             <FileBrowser
@@ -27274,6 +27693,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   : {}),
               })}
               onPreviewFile={(request) => handlePreviewFileRequest({ ...request, sourcePreviewLive: false })}
+              onRevealDirectory={handleRevealDirectory}
               onOpenLocalWebPreview={openLocalWebPreviewFromChat}
               onCloudDocClick={openCloudDocPreview}
               onRemoteDesktopClick={handleOpenRemoteDesktopRef}

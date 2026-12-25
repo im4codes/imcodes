@@ -22,4 +22,5 @@ export type {
   FileBrowserPreviewState,
   FileBrowserPreviewUpdate,
   FileBrowserProps,
+  FileBrowserRevealRequest,
 } from './FileBrowser.js';

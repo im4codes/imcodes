@@ -32,17 +32,22 @@ import { FileBrowserListHeader, FileBrowserListToolbar } from './FileBrowserList
 import { useNodeGroupsNav } from './node-groups-nav.js';
 import { FileTypeIcon } from './FileTypeIcon.js';
 import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
+import { getDomRectToLayoutScale } from '../ui-scale.js';
 import {
   areFsPathsEqual,
   buildChildFsPath,
   canDropPathIntoDir,
   collectVisibleTreeEntries,
   computeDirGitStatus,
+  detectRootPathStyle,
   getParentDirPath,
   getPathBasename,
   getRenameSelectionRange,
+  hasHiddenPathSegment,
   isPathEqualOrDescendant,
   isValidEntryName,
+  normalizeFsPath,
+  rebaseHighlightPath,
   toRelativeDisplayPath,
   type DirGitStatusKind,
 } from './file-browser-tree-utils.js';
@@ -193,6 +198,17 @@ function isBinaryContent(content: string): boolean {
 
 export type FileBrowserMode = 'dir-only' | 'file-multi' | 'file-single';
 
+export interface FileBrowserRevealRequest {
+  dir: string;
+  highlightPath?: string;
+  sessionName?: string;
+  rootPath?: string;
+  serverId?: string;
+  scopeToSessionRoot?: boolean;
+  readOnly?: boolean;
+  canShare?: boolean;
+}
+
 export interface FileBrowserProps {
   ws: WsClient;
   mode: FileBrowserMode;
@@ -270,6 +286,8 @@ export interface FileBrowserProps {
   onPreviewFile?: (request: FileBrowserPreviewRequest) => void;
   /** Default panel tab — 'files' or 'changes'. Default: 'files' */
   defaultTab?: 'files' | 'changes';
+  /** When true, open on `defaultTab` while ignoring saved `rcc_fb_tab` without overwriting it. */
+  forceDefaultTab?: boolean;
   /**
    * Called when the user explicitly chooses to insert the previewed file's
    * path into the host (usually the chat composer). If provided, the preview
@@ -691,6 +709,7 @@ export function FileBrowser({
   skipAutoPreviewIfLoading = false,
   onPreviewFile,
   defaultTab = 'files',
+  forceDefaultTab = false,
   onInsertPath,
   sessionName,
   scopeToSessionRoot = false,
@@ -747,8 +766,19 @@ export function FileBrowser({
           },
         ]
   ));
+  const normalizedInitialHighlight = highlightPath ? normalizeFsPath(highlightPath) : null;
+  const [activeHighlightPath, setActiveHighlightPath] = useState<string | null>(normalizedInitialHighlight);
+  const activeHighlightPathRef = useRef<string | null>(activeHighlightPath);
+  activeHighlightPathRef.current = activeHighlightPath;
+  const prevHighlightPropRef = useRef<string | null>(normalizedInitialHighlight);
+  const [highlightUserCleared, setHighlightUserCleared] = useState(false);
+  const highlightUserClearedRef = useRef(false);
+  highlightUserClearedRef.current = highlightUserCleared;
+  const scrolledHighlightPathRef = useRef<string | null>(null);
+  const manualScrollAfterRevealRef = useRef(false);
+
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(
-    () => new Set(highlightPath ? [highlightPath] : []),
+    () => new Set(normalizedInitialHighlight ? [normalizedInitialHighlight] : []),
   );
   const [currentLabel, setCurrentLabel] = useState(() => initialMemoryCache?.currentLabel ?? initialTreeSnapshot?.currentLabel ?? startPath);
   // Refs so callbacks/handlers that are defined BEFORE `navigateTo` / read
@@ -796,7 +826,7 @@ export function FileBrowser({
   // the small ⚠ nav-button indicator. Cleared on the next successful fetch
   // and whenever the user dismisses or acts on it.
   const [macosFdaPrompt, setMacosFdaPrompt] = useState<{ requesting: boolean; requestFailed: boolean; target: MacosFullDiskAccessTarget } | null>(null);
-  const [showHidden, setShowHidden] = useState(DEFAULT_SHOW_HIDDEN_FILES);
+  const [showHidden, setShowHidden] = useState(() => DEFAULT_SHOW_HIDDEN_FILES || hasHiddenPathSegment(highlightPath));
   const [preview, setPreview] = useState<FileBrowserPreviewState>(() => initialPreview ?? { status: 'idle' });
   const previewRef = useRef<FileBrowserPreviewState>(preview);
   previewRef.current = preview;
@@ -980,7 +1010,23 @@ export function FileBrowser({
   const navSearchBasePathRef = useRef<string>('');
   const navSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [contextMenu, setContextMenu] = useState<FileContextMenuState | null>(null);
-  const [focusedPath, setFocusedPath] = useState<string | null>(() => highlightPath ?? null);
+  const [focusedPath, setFocusedPath] = useState<string | null>(() => normalizedInitialHighlight ?? null);
+  useEffect(() => {
+    const next = highlightPath ? normalizeFsPath(highlightPath) : null;
+    if (prevHighlightPropRef.current === next) return;
+    prevHighlightPropRef.current = next;
+    activeHighlightPathRef.current = next;
+    setActiveHighlightPath(next);
+    highlightUserClearedRef.current = false;
+    setHighlightUserCleared(false);
+    scrolledHighlightPathRef.current = null;
+    manualScrollAfterRevealRef.current = false;
+    if (next) {
+      if (hasHiddenPathSegment(next)) setShowHidden(true);
+      setSelectedPaths(new Set([next]));
+      setFocusedPath(next);
+    }
+  }, [highlightPath]);
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [draggedPath, setDraggedPath] = useState<string | null>(null);
@@ -1003,6 +1049,7 @@ export function FileBrowser({
     // ignore the shared `rcc_fb_tab` browse preference, which belongs to the
     // sidebar file manager and would otherwise drop us on the Changes tab.
     if (autoPreviewPath) return 'files';
+    if (forceDefaultTab) return defaultTab;
     try {
       const saved = localStorage.getItem('rcc_fb_tab');
       if (saved === 'files' || saved === 'changes') return saved;
@@ -1424,11 +1471,34 @@ export function FileBrowser({
         setError(null);
         setMacosFdaPrompt(null);
 
-        // If highlightPath is under this dir, auto-expand
-        if (highlightPath && (highlightPath.startsWith(resolvedParent + '/') || highlightPath.startsWith(resolvedParent + '\\'))) {
-          const nextSegment = highlightPath.slice(resolvedParent.length + 1).split(/[/\\]/)[0];
-          const child = children.find((c) => c.name === nextSegment && c.isDir);
-          if (child) setTimeout(() => { if (mountedRef.current) fetchDir(child.id); }, 0);
+        // Resolve/normalize highlightPath against resolvedParent and auto-expand ancestor dirs.
+        const currentHighlight = activeHighlightPathRef.current;
+        if (currentHighlight) {
+          const resolvedStyle = detectRootPathStyle(resolvedParent) ?? detectRootPathStyle(currentHighlight) ?? 'posix';
+          const rewritten = rebaseHighlightPath(currentHighlight, nodeId, resolvedParent);
+          const effectiveHighlight = rewritten ?? currentHighlight;
+          const matchedEntry = children.find((c) => c.id === effectiveHighlight)
+            ?? children.find((c) => areFsPathsEqual(c.id, effectiveHighlight, resolvedStyle));
+          const resolvedTarget = matchedEntry ? matchedEntry.id : effectiveHighlight;
+          if (resolvedTarget !== currentHighlight) {
+            activeHighlightPathRef.current = resolvedTarget;
+            setActiveHighlightPath(resolvedTarget);
+            if (!highlightUserClearedRef.current) {
+              setSelectedPaths(new Set([resolvedTarget]));
+              setFocusedPath(resolvedTarget);
+            }
+          }
+          if (!matchedEntry && isPathEqualOrDescendant(resolvedTarget, resolvedParent, resolvedStyle) && !areFsPathsEqual(resolvedTarget, resolvedParent, resolvedStyle)) {
+            const rel = toRelativeDisplayPath(resolvedTarget, resolvedParent, resolvedStyle);
+            const nextSegment = rel.split(resolvedStyle === 'windows' ? /[/\\]/ : /\//).filter(Boolean)[0];
+            if (nextSegment && nextSegment !== '.' && nextSegment !== '..') {
+              const child = children.find((c) => c.isDir && c.name === nextSegment);
+              if (child) {
+                setExpandedPaths((prev) => (prev.has(child.id) ? prev : new Set([...prev, child.id])));
+                setTimeout(() => { if (mountedRef.current) fetchDir(child.id); }, 0);
+              }
+            }
+          }
         }
         return;
       }
@@ -3519,6 +3589,49 @@ export function FileBrowser({
     onCancel: () => setNewEntry(null),
   } : undefined;
 
+  const markUserInteractedWithTreeScroll = useCallback(() => {
+    manualScrollAfterRevealRef.current = true;
+  }, []);
+
+  const handleFocusNode = useCallback((nodeId: string) => {
+    setFocusedPath(nodeId);
+    const active = activeHighlightPathRef.current;
+    if (active && nodeId !== active && !areFsPathsEqual(nodeId, active)) {
+      highlightUserClearedRef.current = true;
+      setHighlightUserCleared(true);
+    }
+  }, []);
+
+  // Scroll the highlighted reveal target into view inside the tree's own scroll container once.
+  useEffect(() => {
+    if (!activeHighlightPath || highlightUserCleared || manualScrollAfterRevealRef.current || panelView !== 'files') return;
+    if (scrolledHighlightPathRef.current === activeHighlightPath) return;
+    const container = treeContainerRef.current;
+    if (!container) return;
+    let targetEl: HTMLElement | null = null;
+    for (const el of container.querySelectorAll<HTMLElement>('[data-path]')) {
+      const attr = el.getAttribute('data-path');
+      if (attr && (attr === activeHighlightPath || areFsPathsEqual(attr, activeHighlightPath))) {
+        targetEl = el;
+        break;
+      }
+    }
+    if (!targetEl) return;
+    scrolledHighlightPathRef.current = activeHighlightPath;
+    const scrollEl = (listView ? container.querySelector<HTMLElement>('.fb-table-scroll') : null) ?? container;
+    const scale = getDomRectToLayoutScale(scrollEl);
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const rowRect = targetEl.getBoundingClientRect();
+    const rowTopInScroll = (rowRect.top - scrollRect.top) * scale + scrollEl.scrollTop;
+    const rowHeight = rowRect.height * scale;
+    const visibleHeight = scrollEl.clientHeight;
+    const maxScrollTop = Math.max(0, scrollEl.scrollHeight - visibleHeight);
+    const targetScrollTop = Math.max(0, Math.min(maxScrollTop, rowTopInScroll - Math.max(0, (visibleHeight - rowHeight) / 2)));
+    scrollEl.scrollTop = targetScrollTop;
+  }, [activeHighlightPath, data, expandedPaths, highlightUserCleared, listView, panelView]);
+
+  const highlightTargetPath = !highlightUserCleared ? activeHighlightPath : null;
+
   const treeRows = effectiveTreeData.map((root) => (
     <FsTreeNode
       key={root.id}
@@ -3528,6 +3641,7 @@ export function FileBrowser({
       expandedPaths={effectiveExpandedPaths}
       selectedPaths={selectedPaths}
       focusedPath={focusedPath}
+      highlightTargetPath={highlightTargetPath}
       alreadySet={alreadySet}
       mode={mode}
       showHidden={showHidden}
@@ -3558,7 +3672,7 @@ export function FileBrowser({
       onDragTargetChange={setDropTargetPath}
       onDropNode={handleDropNodeOnDir}
       onToggleExpand={toggleExpand}
-      onFocusNode={setFocusedPath}
+      onFocusNode={handleFocusNode}
       onSelect={handleSelect}
       onPreview={handlePreview}
       onContextMenu={handleNodeContextMenu}
@@ -3674,7 +3788,13 @@ export function FileBrowser({
         onShowAllColumns={showAllColumns}
         notice={listNotice}
       />
-      <div class="fb-table-scroll" style={{ '--fb-table-min': `${tableMinWidth}px` } as Record<string, string>}>
+      <div
+        class="fb-table-scroll"
+        style={{ '--fb-table-min': `${tableMinWidth}px` } as Record<string, string>}
+        onWheel={markUserInteractedWithTreeScroll}
+        onTouchStart={markUserInteractedWithTreeScroll}
+        onPointerDown={markUserInteractedWithTreeScroll}
+      >
         <FileBrowserListHeader sort={sort} onSortChange={handleSortChange} unavailableReasons={unavailableReasons} hiddenColumns={hiddenColumns} />
         {treeRows}
       </div>
@@ -3685,6 +3805,9 @@ export function FileBrowser({
       tabIndex={0}
       role="tree"
       onKeyDown={handleTreeKeyDown}
+      onWheel={markUserInteractedWithTreeScroll}
+      onTouchStart={markUserInteractedWithTreeScroll}
+      onPointerDown={markUserInteractedWithTreeScroll}
       class={`fb-tree${treePanelClasses}${layout !== 'panel' && hasInlinePreview ? ' fb-tree-split' : ''}`}
     >
       {navSearchTreeBody ?? treeRows}
@@ -5098,6 +5221,7 @@ function FsTreeNode({
   expandedPaths,
   selectedPaths,
   focusedPath,
+  highlightTargetPath,
   alreadySet,
   mode,
   showHidden,
@@ -5137,6 +5261,7 @@ function FsTreeNode({
   expandedPaths: Set<string>;
   selectedPaths: Set<string>;
   focusedPath: string | null;
+  highlightTargetPath: string | null;
   alreadySet: Set<string>;
   mode: FileBrowserMode;
   showHidden: boolean;
@@ -5174,6 +5299,9 @@ function FsTreeNode({
   const isExpanded = expandedPaths.has(node.id) || Boolean(listColumns?.forceExpanded?.has(node.id));
   const isSelected = selectedPaths.has(node.id);
   const isFocused = focusedPath === node.id;
+  const isHighlightTarget = Boolean(
+    highlightTargetPath && (node.id === highlightTargetPath || areFsPathsEqual(node.id, highlightTargetPath)),
+  );
   const isAlready = alreadySet.has(node.id);
   const isMulti = mode === 'file-multi';
   const isDisabled = mode === 'dir-only' && !node.isDir;
@@ -5213,10 +5341,10 @@ function FsTreeNode({
       <div
         role="treeitem"
         aria-expanded={node.isDir ? isExpanded : undefined}
-        aria-selected={isSelected || isFocused}
+        aria-selected={isSelected || isFocused || isHighlightTarget}
         data-path={node.id}
         draggable={canDrag}
-        class={`fb-node${isSelected ? ' selected' : ''}${isFocused ? ' focused' : ''}${isAlready ? ' already' : ''}${isDisabled ? ' disabled' : ''}${isPreviewing ? ' previewing' : ''}${isDragging ? ' is-dragging' : ''}${isDropTarget ? ' drop-target' : ''}${gitClass ? ` git-${gitClass}` : ''}`}
+        class={`fb-node${isSelected ? ' selected' : ''}${isFocused ? ' focused' : ''}${isHighlightTarget ? ' is-highlight-target' : ''}${isAlready ? ' already' : ''}${isDisabled ? ' disabled' : ''}${isPreviewing ? ' previewing' : ''}${isDragging ? ' is-dragging' : ''}${isDropTarget ? ' drop-target' : ''}${gitClass ? ` git-${gitClass}` : ''}`}
         style={{ paddingLeft: 8 + depth * FILE_BROWSER_INDENT_PX }}
         onClick={() => {
           onFocusNode(node.id);
@@ -5409,6 +5537,7 @@ function FsTreeNode({
               expandedPaths={expandedPaths}
               selectedPaths={selectedPaths}
               focusedPath={focusedPath}
+              highlightTargetPath={highlightTargetPath}
               alreadySet={alreadySet}
               mode={mode}
               showHidden={showHidden}

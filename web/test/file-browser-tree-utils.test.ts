@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { resolveFileIconSpec } from '../src/components/FileTypeIcon.js';
 import {
+  areFsPathsEqual,
   buildChildFsPath,
   canDropPathIntoDir,
   collectVisibleTreeEntries,
   computeDirGitStatus,
   getParentDirPath,
+  getPathSeparator,
   getRenameSelectionRange,
+  hasHiddenPathSegment,
   isPathEqualOrDescendant,
   isValidEntryName,
+  rebaseHighlightPath,
   toRelativeDisplayPath,
 } from '../src/components/file-browser-tree-utils.js';
 
@@ -143,5 +147,74 @@ describe('file-browser-tree-utils path and git helpers', () => {
     expect(entries.map((e) => e.node.id)).toEqual(['/repo', '/repo/src', '/repo/src/a.ts', '/repo/collapsed']);
     const withHidden = collectVisibleTreeEntries(roots, new Set(['/repo', '/repo/src']), true);
     expect(withHidden.map((e) => e.node.id)).toContain('/repo/.env');
+  });
+
+  it('detects hidden path segments without misclassifying dot or dot-dot', () => {
+    expect(hasHiddenPathSegment('/repo/.env')).toBe(true);
+    expect(hasHiddenPathSegment('/repo/.config/app.json')).toBe(true);
+    expect(hasHiddenPathSegment('C:\\Users\\k\\.ssh\\config')).toBe(true);
+    expect(hasHiddenPathSegment('/repo/./docs/../a.txt')).toBe(false);
+    expect(hasHiddenPathSegment('/repo/docs/report.pdf')).toBe(false);
+    expect(hasHiddenPathSegment(undefined)).toBe(false);
+  });
+
+  it('rebases highlight paths across ~ aliases, trailing slashes, special chars, and Windows separators', () => {
+    expect(rebaseHighlightPath('~/docs/report "v2" (final) 中文.pdf/', '~/docs/', '/home/alice/docs/'))
+      .toBe('/home/alice/docs/report "v2" (final) 中文.pdf');
+    expect(rebaseHighlightPath('~/docs/sub/a.md', '~', '/home/alice'))
+      .toBe('/home/alice/docs/sub/a.md');
+    expect(rebaseHighlightPath('~/docs', '~', '/home/alice'))
+      .toBe('/home/alice/docs');
+    expect(rebaseHighlightPath('c:/users/k/work/out.txt', 'C:\\users\\k\\work', 'D:\\mirror\\work'))
+      .toBe('D:\\mirror\\work\\out.txt');
+    expect(rebaseHighlightPath('/other/file.ts', '~/docs', '/home/alice/docs')).toBeNull();
+    expect(rebaseHighlightPath('/home/alice/docs/a.ts', '/home/alice/docs', '/home/alice/docs')).toBeNull();
+    // POSIX literal trailing/embedded backslashes remain distinct from stripped or slash variants.
+    expect(rebaseHighlightPath('~/docs/report\\', '~/docs', '/home/alice/docs'))
+      .toBe('/home/alice/docs/report\\');
+    expect(rebaseHighlightPath('~/docs/a\\b.txt', '~/docs', '/home/alice/docs'))
+      .toBe('/home/alice/docs/a\\b.txt');
+    expect(isPathEqualOrDescendant('/repo/docs/a\\b.txt', '/repo/docs/a')).toBe(false);
+    expect(toRelativeDisplayPath('/repo/docs/report\\', '/repo/docs')).toBe('report\\');
+    expect(hasHiddenPathSegment('/repo/docs/dir\\.hidden')).toBe(false);
+    expect(hasHiddenPathSegment('/repo/docs/.hidden')).toBe(true);
+    // Windows UNC roots preserve case-insensitive share matching and symmetric // vs \\ equality.
+    expect(isPathEqualOrDescendant('\\\\SRV\\Share\\sub\\a.txt', '\\\\srv\\share')).toBe(true);
+    expect(isPathEqualOrDescendant('//SRV/Share/sub/a.txt', '\\\\srv\\share')).toBe(true);
+    expect(isPathEqualOrDescendant('\\\\SRV\\Share\\sub\\a.txt', '//srv/share')).toBe(true);
+    expect(areFsPathsEqual('//srv/share/a.txt', '\\\\srv\\share\\a.txt')).toBe(true);
+    expect(areFsPathsEqual('\\\\srv\\share\\a.txt', '//srv/share/a.txt')).toBe(true);
+    expect(toRelativeDisplayPath('\\\\srv\\share\\sub\\a.txt', '\\\\srv\\share')).toBe('sub\\a.txt');
+    expect(toRelativeDisplayPath('//srv/share/sub/a.txt', '\\\\srv\\share')).toBe('sub/a.txt');
+    expect(getParentDirPath('\\\\srv\\share')).toBeNull();
+    expect(getParentDirPath('//srv/share', 'windows')).toBeNull();
+    expect(getParentDirPath('//srv/share')).toBeNull();
+    expect(getParentDirPath('//srv/share/sub/file.txt', 'windows')).toBe('//srv/share/sub');
+    expect(getParentDirPath('//srv/share/file.txt', 'windows')).toBe('//srv/share');
+    expect(getParentDirPath('/srv/share')).toBe('/srv');
+    expect(getParentDirPath('\\\\srv\\share\\sub\\file.txt')).toBe('\\\\srv\\share\\sub');
+    // Windows forward-slash, backslash, and mixed-separator drive paths keep prior semantics.
+    expect(getPathSeparator('C:/work/src')).toBe('/');
+    expect(getPathSeparator('C:\\work\\src')).toBe('\\');
+    expect(getParentDirPath('C:/work/src/file.txt')).toBe('C:/work/src');
+    expect(getParentDirPath('C:/file.txt')).toBe('C:/');
+    expect(getParentDirPath('C:\\work\\src\\file.txt')).toBe('C:\\work\\src');
+    expect(getParentDirPath('C:\\file.txt')).toBe('C:\\');
+    expect(getParentDirPath('C:\\work/src\\file.txt')).toBe('C:\\work/src');
+    expect(getParentDirPath('C:/work\\src/file.txt')).toBe('C:/work\\src');
+    expect(buildChildFsPath('C:/work/src', 'next.txt')).toBe('C:/work/src/next.txt');
+    expect(buildChildFsPath('C:\\work\\src', 'next.txt')).toBe('C:\\work\\src\\next.txt');
+    expect(canDropPathIntoDir('C:/work/src/file.txt', 'C:/work/src')).toBe(false);
+    expect(canDropPathIntoDir('C:/work/src/file.txt', 'C:\\work\\src')).toBe(false);
+    expect(rebaseHighlightPath('C:/work/src/out.txt', 'C:/work', 'D:/mirror')).toBe('D:/mirror/src/out.txt');
+    const winGitMap = computeDirGitStatus(new Map([['C:/work/src/file.txt', 'M']]));
+    expect(winGitMap.get('C:/work/src')).toBe('modified');
+    expect(winGitMap.get('C:/work')).toBe('modified');
+    expect(winGitMap.get('C:/')).toBe('modified');
+    // Symmetric POSIX non-folding guard against literal backslash siblings.
+    expect(areFsPathsEqual('/repo/docs/report\\', '/repo/docs/report')).toBe(false);
+    expect(areFsPathsEqual('/repo/docs/report', '/repo/docs/report\\')).toBe(false);
+    expect(areFsPathsEqual('/repo/docs/a\\b.txt', '/repo/docs/a/b.txt')).toBe(false);
+    expect(areFsPathsEqual('/repo/docs/a/b.txt', '/repo/docs/a\\b.txt')).toBe(false);
   });
 });

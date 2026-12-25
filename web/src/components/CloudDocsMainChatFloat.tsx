@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { useTranslation } from 'react-i18next';
 import { isIncognitoSession } from '@shared/session-incognito-types.js';
 import { ChatView } from './ChatView.js';
+import type { FileBrowserRevealRequest } from './file-browser-lazy.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
 import type { UseQuickDataResult } from './QuickInputPanel.js';
 import type { WsClient } from '../ws-client.js';
@@ -37,6 +38,7 @@ export interface CloudDocsMainChatContext {
   serverId: string;
   quickData: UseQuickDataResult;
   detectedModel?: string;
+  onRevealDirectory?: (request: FileBrowserRevealRequest) => void;
 }
 
 export const DEFAULT_MINI_CHAT_WIDTH = 380;
@@ -1620,6 +1622,7 @@ export function CloudDocsMainChatFloat({
               onQuote={(text) => setExtraQuotes((prev) => [...prev, text])}
               onCloudDocClick={onOpenDoc}
               onRemoteDesktopClick={onRemoteDesktopClick}
+              onRevealDirectory={mainChat.onRevealDirectory}
               agentType={session.agentType}
               onResendFailed={handleResendFailed}
               deliverablesEnabled

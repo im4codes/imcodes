@@ -3338,6 +3338,25 @@ html[data-theme="light"] .fb-node:hover {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .fb-node.selected {
+  background: rgba(79, 70, 229, 0.12);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-node.focused {
+  box-shadow: inset 2px 0 0 rgba(79, 70, 229, 0.55);
+}
+
+html[data-theme="light"] .fb-node.is-highlight-target {
+  background: rgba(79, 70, 229, 0.18);
+  color: #1e1b4b;
+  box-shadow: inset 3px 0 0 #4f46e5;
+}
+
+html[data-theme="light"] .fb-node.is-highlight-target .fb-node-name {
+  font-weight: 600;
+}
+
 html[data-theme="light"] .fb-list-toolbar,
 html[data-theme="light"] .fb-list-header,
 html[data-theme="light"] .fb-footer,

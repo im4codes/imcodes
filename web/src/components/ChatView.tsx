@@ -110,7 +110,7 @@ import { parseUnifiedDiff } from '@shared/unified-diff.js';
 
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { canonicalizeChatFilePath } from '@shared/chat-local-path.js';
-import { FileBrowser, type FileBrowserPreviewRequest } from './file-browser-lazy.js';
+import { FileBrowser, type FileBrowserPreviewRequest, type FileBrowserRevealRequest } from './file-browser-lazy.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import { AgentTodoList } from './AgentTodoList.js';
@@ -196,7 +196,7 @@ import {
   type ChatPathDownloadHandler,
   type ChatRemoteDesktopActionLabels,
 } from '../chat-path-actions.js';
-import { resolveLocalParentDir } from '@shared/chat-local-path.js';
+import { resolveDeliverableRevealPaths } from '../util/deliverable-file-reveal.js';
 import {
   DELIVERABLE_ITEM_KINDS,
   DELIVERABLE_SOURCES,
@@ -339,8 +339,8 @@ interface Props {
   visible?: boolean;
   /** When provided, clicking file paths opens the shared floating preview host. */
   onPreviewFile?: (request: FileBrowserPreviewRequest) => void;
-  /** Optional mobile directory reveal handler when the inline file panel is hidden. */
-  onRevealDirectory?: (dir: string) => void;
+  /** Optional standalone file browser reveal handler for deliverables. */
+  onRevealDirectory?: (request: FileBrowserRevealRequest) => void;
   /** When provided, clicking Cloud Doc links/chips opens that document in Cloud Docs. */
   onCloudDocClick?: (docId: string) => void;
   /** When provided, clicking Remote Desktop citation chips opens that Remote Desktop window. */
@@ -4253,7 +4253,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       tsLocateLoadAttemptRef.current = null;
     };
   }, []);
-  const [filePanelRevealDir, setFilePanelRevealDir] = useState<string | null>(null);
   useEffect(() => {
     setHeaderPopover(null);
     setFocusDeliverableId(null);
@@ -4261,7 +4260,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setPendingDeliverableLocate(null);
     activeLocateScopeRef.current = null;
     tsLocateLoadAttemptRef.current = null;
-    setFilePanelRevealDir(null);
   }, [sessionId, serverId]);
   const deliverableRefreshSignal = useMemo(() => {
     if (!deliverablesEnabled) return '';
@@ -6025,12 +6023,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return;
     }
     const serverInfo = deliverableServers.find((s) => s.id === targetServerId);
-    if (targetServerId !== serverId && (!serverInfo || serverInfo.online === false)) {
-      showDeliverableNotice(t('deliverables.serverOffline', {
-        server: serverInfo?.name || item.serverName || targetServerId,
-      }), 'error');
-      return;
-    }
+    // Only short-circuit when local presence explicitly knows this server is offline;
+    // unknown IDs may be authorized shared/companion servers resolved by app.tsx.
     if (serverInfo && serverInfo.online === false) {
       showDeliverableNotice(t('deliverables.serverOffline', {
         server: serverInfo.name || item.serverName || targetServerId,
@@ -6053,25 +6047,29 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return;
     }
     if (mode === 'reveal' || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR) {
-      const revealDir = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR
-        ? targetPath
-        : resolveLocalParentDir(targetPath, workdir ?? '~');
-      if (canShowFilePanel) {
-        setFilePanelRevealDir(revealDir);
-        setShowFilePanel(true);
+      const revealBaseDir = rec.projectDir ?? workdir ?? null;
+      const resolved = resolveDeliverableRevealPaths(targetPath, item.kind, revealBaseDir);
+      if (onRevealDirectory) {
         setHeaderPopover(null);
-      } else if (onRevealDirectory) {
-        setHeaderPopover(null);
-        onRevealDirectory(revealDir);
-      } else if (item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE) {
-        openFilePreview(targetPath, false);
+        onRevealDirectory({
+          dir: resolved.dir,
+          highlightPath: resolved.highlightPath,
+          sessionName: sessionId ?? undefined,
+          rootPath: rec.projectDir ?? workdir ?? undefined,
+          serverId: targetServerId,
+          scopeToSessionRoot: scopeFilesToSession,
+          readOnly: readOnlyFiles,
+          canShare: canManageFileShares,
+        });
+      } else if (item.kind !== DELIVERABLE_ITEM_KINDS.LOCAL_DIR) {
+        openFilePreview(resolved.resolvedPath, false);
       } else {
         showDeliverableNotice(t('deliverables.fileMissing'), 'error');
       }
       return;
     }
     openFilePreview(targetPath, false);
-  }, [canShowFilePanel, cloudDocClickHandler, deliverableServers, downloadHandler, onRevealDirectory, openFilePreview, serverId, showDeliverableNotice, t, workdir]);
+  }, [canManageFileShares, cloudDocClickHandler, deliverableServers, downloadHandler, onRevealDirectory, openFilePreview, readOnlyFiles, scopeFilesToSession, serverId, sessionId, showDeliverableNotice, t, workdir]);
   const handleJumpToDeliverableSource = useCallback((rec: DeliverableRecord) => {
     if (!rec.sessionName) return;
     // Never substitute the current serverId for a deleted/missing server.
@@ -9782,7 +9780,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               <button onClick={() => { setShowFilePanel(false); try { localStorage.setItem(panelOpenKey(sessionId), '0'); } catch { /* ignore */ } }} style={{ background: 'none', border: 'none', color: 'var(--light-text-muted, #64748b)', cursor: 'pointer', fontSize: 14, padding: '2px 6px' }}>✕</button>
             </div>
             <FileBrowser
-              key={filePanelRevealDir ? `reveal:${filePanelRevealDir}` : 'default'}
+              key="default"
               ws={ws}
               serverId={serverId}
               sessionName={sessionId ?? undefined}
@@ -9791,7 +9789,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               canShare={canManageFileShares}
               mode="file-single"
               layout="panel"
-              initialPath={filePanelRevealDir ?? workdir ?? '~'}
+              initialPath={workdir ?? '~'}
               hideFooter
               changesRootPath={workdir ?? undefined}
               refreshTrigger={filePanelRefreshTrigger}

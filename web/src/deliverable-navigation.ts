@@ -170,9 +170,12 @@ export function peekPendingDeliverableOpenRemote(): DeliverableOpenRemoteRequest
   return pendingOpenRemote;
 }
 
-export function consumePendingDeliverableOpenRemote(serverId: string): DeliverableOpenRemoteRequest | null {
+export function consumePendingDeliverableOpenRemote(
+  serverId: string,
+  expectedRequestId?: string,
+): DeliverableOpenRemoteRequest | null {
   const req = peekPendingDeliverableOpenRemote();
-  if (req && req.serverId === serverId) {
+  if (req && req.serverId === serverId && (!expectedRequestId || req.requestId === expectedRequestId)) {
     pendingOpenRemote = null;
     return req;
   }

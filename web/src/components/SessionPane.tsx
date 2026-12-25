@@ -36,7 +36,7 @@ import { useExecutionCloneLaunch } from '../hooks/useExecutionCloneLaunch.js';
 import { resolveSessionInfoRuntimeType } from '../runtime-type.js';
 import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import { loadLegacyCodexModelPreferenceForModelessSession } from '../codex-model-preference.js';
-import type { FileBrowserPreviewRequest } from './file-browser-lazy.js';
+import type { FileBrowserPreviewRequest, FileBrowserRevealRequest } from './file-browser-lazy.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import { doesTimelineEventMatchSessionInstance, type SessionSwitchBaseline, type SessionSwitchComparable } from '../session-state-updates.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
@@ -158,8 +158,8 @@ export interface SessionPaneProps {
   mobileFileBrowserInitialPath?: string | null;
   /** Mobile: called when the file browser overlay requests close. */
   onMobileFileBrowserClose?: () => void;
-  /** Mobile: reveal a specific directory in the file browser overlay. */
-  onRevealDirectory?: (dir: string) => void;
+  /** Reveal a deliverable file or directory in a standalone file browser window. */
+  onRevealDirectory?: (request: FileBrowserRevealRequest) => void;
   /** Open Controlled Nodes management (forwarded to SessionControls -> FileBrowser -> DocShareDialog). */
   onOpenNodeGroups?: () => void;
   /** Text to prefill into the input when a navigation action carries a quote. */
