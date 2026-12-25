@@ -4576,4 +4576,54 @@ describe('styles.css regression contracts', () => {
     expect(body).toMatch(/overflow-y:\s*auto\s*!important/);
     expect(body).toMatch(/z-index:\s*calc\(var\(--mobile-fullscreen-window-z\)\s*\+\s*10\)\s*!important/);
   });
+
+  it('anchors .deliverables-panel below .chat-titlebar on desktop and mobile instead of fixed top: 52px', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+
+    const barRule = css.match(/\.deliverables-bar\s*\{([^}]*)\}/);
+    expect(barRule).not.toBeNull();
+    expect(barRule![1]).not.toMatch(/position\s*:\s*relative/);
+
+    const triggerRule = css.match(/\.deliverables-trigger\s*\{([^}]*)\}/);
+    expect(triggerRule).not.toBeNull();
+    expect(triggerRule![1]).toMatch(/position\s*:\s*relative/);
+    expect(triggerRule![1]).toMatch(/overflow\s*:\s*visible/);
+
+    const panelRule = css.match(/\.deliverables-panel\s*\{([^}]*)\}/);
+    expect(panelRule).not.toBeNull();
+    expect(panelRule![1]).toMatch(/position\s*:\s*absolute/);
+    expect(panelRule![1]).toMatch(/top\s*:\s*calc\(100%\s*\+\s*4px\)/);
+    expect(panelRule![1]).toMatch(/left\s*:\s*8px/);
+    expect(panelRule![1]).toMatch(/right\s*:\s*8px/);
+    expect(panelRule![1]).toMatch(/max-width\s*:\s*min\(560px,\s*calc\(100%\s*-\s*16px\)\)/);
+    expect(panelRule![1]).toMatch(/--deliverables-panel-max-h/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(css, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    const mobilePanelRule = mobileBlocks.match(/\.deliverables-panel\s*\{([^}]*)\}/);
+    expect(mobilePanelRule).not.toBeNull();
+    expect(mobilePanelRule![1]).toMatch(/position\s*:\s*absolute/);
+    expect(mobilePanelRule![1]).toMatch(/top\s*:\s*calc\(100%\s*\+\s*4px\)/);
+    expect(mobilePanelRule![1]).not.toMatch(/position\s*:\s*fixed/);
+    expect(mobilePanelRule![1]).not.toMatch(/top\s*:\s*52px/);
+    expect(mobilePanelRule![1]).toMatch(/--deliverables-panel-max-h/);
+
+    // Light mode must not override .deliverables-panel positioning back to fixed/top
+    const lightPanelRule = lightCss.match(/html\[data-theme="light"\]\s+\.deliverables-panel\s*\{([^}]*)\}/);
+    expect(lightPanelRule).not.toBeNull();
+    expect(lightPanelRule![1]).not.toMatch(/position\s*:/);
+    expect(lightPanelRule![1]).not.toMatch(/top\s*:/);
+
+    // Header, tabs, filters, and pagination must not squash under tight heights
+    for (const cls of [
+      '\\.deliverables-panel-head',
+      '\\.deliverables-tabs-row',
+      '\\.deliverables-filters',
+      '\\.deliverables-pagination',
+    ]) {
+      const m = css.match(new RegExp(`${cls}\\s*\\{([^}]*)\\}`));
+      expect(m, cls).not.toBeNull();
+      expect(m![1], cls).toMatch(/flex-shrink\s*:\s*0/);
+    }
+  });
 });

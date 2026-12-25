@@ -9850,7 +9850,6 @@ html.pro-unlocked .login-brand-logo {
 .message-pins-count { min-width: 1ch; color: #fde68a; font-size: 10px; font-variant-numeric: tabular-nums; }
 
 .deliverables-bar {
-  position: relative;
   flex: 0 0 auto;
   display: inline-flex;
   overflow: visible;
@@ -9902,10 +9901,12 @@ html.pro-unlocked .login-brand-logo {
 }
 .deliverables-panel {
   position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  width: min(520px, calc(100vw - 16px));
-  max-height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.75), 680px);
+  top: calc(100% + 4px);
+  left: 8px;
+  right: 8px;
+  width: auto;
+  max-width: min(560px, calc(100% - 16px));
+  max-height: var(--deliverables-panel-max-h, min(calc(var(--imcodes-ui-vh, 100vh) * 0.56), 540px));
   z-index: 45;
   display: flex;
   flex-direction: column;
@@ -9918,6 +9919,7 @@ html.pro-unlocked .login-brand-logo {
   font-size: 12px;
 }
 .deliverables-panel-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -9950,6 +9952,7 @@ html.pro-unlocked .login-brand-logo {
   color: #f8fafc;
 }
 .deliverables-tabs-row {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -9988,6 +9991,7 @@ html.pro-unlocked .login-brand-logo {
   background: rgba(146, 64, 14, 0.34);
 }
 .deliverables-filters {
+  flex-shrink: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 6px;
@@ -10286,6 +10290,7 @@ html.pro-unlocked .login-brand-logo {
   justify-content: flex-end;
 }
 .deliverables-pagination {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -10519,16 +10524,14 @@ html.pro-unlocked .login-brand-logo {
 }
 
 @media (max-width: 640px) {
-  .deliverables-bar {
-    position: static;
-  }
   .deliverables-panel {
-    position: fixed;
+    position: absolute;
     left: 8px;
     right: 8px;
-    top: 52px;
+    top: calc(100% + 4px);
     width: auto;
-    max-height: calc(var(--imcodes-ui-vh, 100vh) - 64px);
+    max-width: none;
+    max-height: var(--deliverables-panel-max-h, min(calc(var(--imcodes-ui-vh, 100vh) * 0.52), 460px));
   }
 }
 .chat-session-usage-btn {

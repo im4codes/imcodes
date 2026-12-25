@@ -92,9 +92,10 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
               }), { status: 200, headers: { 'Content-Type': 'application/json' } });
             }
             if (s.includes('/api/deliverables')) {
-              const total = Number(window.__fixtureDeliverableCount ?? 0);
+              const items = Array.isArray(window.__fixtureDeliverableItems) ? window.__fixtureDeliverableItems : [];
+              const total = Number(window.__fixtureDeliverableCount ?? items.length);
               return new Response(JSON.stringify({
-                items: [],
+                items,
                 total,
                 page: 1,
                 pageSize: 20,
@@ -455,6 +456,168 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
 
       for (const vp of viewports) {
         await runCase(vp);
+      }
+
+      // Verify Deliverables popover (.deliverables-panel) never gets occluded by mobile top navbar /
+      // iOS safe-area chrome, stays within .chat-titlebar horizontal bounds on desktop/split panes,
+      // and clamps height inside .chat-main so pagination stays visible in both dark and light themes.
+      const sampleItems = Array.from({ length: 12 }, (_, idx) => ({
+        id: `del_fixture_${idx + 1}`,
+        title: `Deliverable Artifact ${idx + 1}`,
+        summary: `Generated report output #${idx + 1}`,
+        tags: ['report'],
+        pinned: idx === 0,
+        serverId: 'fixture-server',
+        serverName: 'Fixture',
+        projectDir: '/scoped-fixture-project',
+        sessionName: 'fixture-window-0',
+        sourceEventId: null,
+        createdAt: 1700000000000 + idx * 1000,
+        updatedAt: 1700000000000 + idx * 1000,
+        items: [{
+          id: `di_${idx + 1}`,
+          kind: 'url',
+          name: `artifact-${idx + 1}.html`,
+          targetUrl: `https://example.com/artifact-${idx + 1}`,
+        }],
+      }));
+
+      const panelCases: Array<{
+        label: string;
+        width: number;
+        height: number;
+        mobile: boolean;
+        topChromePx: number;
+        theme: 'dark' | 'light';
+      }> = [
+        { label: 'iphone-dark-107', width: 390, height: 844, mobile: true, topChromePx: 107, theme: 'dark' },
+        { label: 'iphone-light-107', width: 390, height: 844, mobile: true, topChromePx: 107, theme: 'light' },
+        { label: 'short-mobile-dark', width: 360, height: 557, mobile: true, topChromePx: 107, theme: 'dark' },
+        { label: 'subsession-offset-light', width: 390, height: 700, mobile: true, topChromePx: 160, theme: 'light' },
+        { label: 'split-680-dark', width: 680, height: 700, mobile: false, topChromePx: 0, theme: 'dark' },
+        { label: 'split-720-light', width: 720, height: 700, mobile: false, topChromePx: 0, theme: 'light' },
+        { label: 'desktop-1280-dark', width: 1280, height: 800, mobile: false, topChromePx: 0, theme: 'dark' },
+        { label: 'desktop-1280-light', width: 1280, height: 800, mobile: false, topChromePx: 0, theme: 'light' },
+      ];
+
+      for (const tc of panelCases) {
+        const context = await browser.newContext({
+          viewport: { width: tc.width, height: tc.height },
+          hasTouch: tc.mobile,
+        });
+        try {
+          const page = await context.newPage();
+          await page.route('https://imcodes.test/**', (route) =>
+            route.fulfill({ contentType: 'text/html', body: htmlWithStyles }),
+          );
+          await page.goto('https://imcodes.test/');
+          await page.addScriptTag({ content: bundleCode });
+          await page.evaluate((arg) => {
+            localStorage.setItem(arg.storageKey, arg.theme);
+            document.documentElement.dataset.theme = arg.theme;
+            (window as any).__fixtureDeliverableItems = arg.items;
+            (window as any).__fixtureDeliverableCount = arg.items.length;
+            if (arg.topChromePx > 0) {
+              const chrome = document.createElement('div');
+              chrome.id = 'simulated-top-chrome';
+              chrome.style.cssText = `position:fixed;top:0;left:0;right:0;height:${arg.topChromePx}px;z-index:100;background:rgba(15,23,42,0.95);`;
+              document.body.appendChild(chrome);
+              const layout = document.getElementById('layout-root')!;
+              layout.style.paddingTop = `${arg.topChromePx}px`;
+              layout.style.boxSizing = 'border-box';
+            }
+            (window as any).__mountTitlebarTest({
+              mobile: arg.mobile,
+              branch: 'dev',
+              events: [{ eventId: 'm1', type: 'assistant.text', ts: 1700000000000, payload: { text: 'hello' } }],
+            });
+          }, {
+            storageKey: APP_THEME_STORAGE_KEY,
+            theme: tc.theme === 'light' ? APP_THEME_MODE.LIGHT : APP_THEME_MODE.DARK,
+            items: sampleItems,
+            topChromePx: tc.topChromePx,
+          });
+
+          await page.waitForSelector('[data-testid="deliverables-trigger"]', { timeout: 5_000 });
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="deliverables-count-sup"]')?.textContent === '12',
+            undefined,
+            { timeout: 5_000 },
+          );
+          await page.click('[data-testid="deliverables-trigger"]');
+          await page.waitForSelector('[data-testid="deliverables-panel"]', { timeout: 5_000 });
+          await page.waitForSelector('[data-testid="deliverables-card"]', { timeout: 5_000 });
+          await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+          const report = await page.evaluate(() => {
+            const titlebar = document.querySelector('.chat-titlebar')!;
+            const chatMain = document.querySelector('.chat-main')!;
+            const panel = document.querySelector('[data-testid="deliverables-panel"]') as HTMLElement;
+            const trigger = document.querySelector('[data-testid="deliverables-trigger"]')!;
+            const sup = document.querySelector('[data-testid="deliverables-count-sup"]');
+            const closeBtn = panel.querySelector('.deliverables-panel-head button[aria-label="common.close"]') as HTMLElement | null;
+            const tabBtn = panel.querySelector('.deliverables-tabs button') as HTMLElement | null;
+            const pagination = panel.querySelector('[data-testid="deliverables-pagination"]') as HTMLElement | null;
+            const topActionBtn = document.querySelector('.chat-top-actions button') as HTMLElement | null;
+
+            const hitInside = (el: Element | null) => {
+              if (!el) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) return false;
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return Boolean(hit && (el === hit || el.contains(hit)));
+            };
+            const rectOf = (el: Element | null) => {
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              return { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+            };
+            return {
+              position: getComputedStyle(panel).position,
+              titlebar: rectOf(titlebar),
+              chatMain: rectOf(chatMain),
+              panel: rectOf(panel),
+              trigger: rectOf(trigger),
+              sup: rectOf(sup),
+              pagination: rectOf(pagination),
+              hits: {
+                closeBtn: hitInside(closeBtn),
+                tabBtn: hitInside(tabBtn),
+                pagination: hitInside(pagination),
+                topActionBtn: hitInside(topActionBtn),
+              },
+            };
+          });
+
+          expect(report.position, `${tc.label}: position`).toBe('absolute');
+          expect(report.panel, tc.label).not.toBeNull();
+          expect(report.titlebar, tc.label).not.toBeNull();
+          expect(report.chatMain, tc.label).not.toBeNull();
+          expect(report.pagination, tc.label).not.toBeNull();
+
+          expect(report.panel!.top, `${tc.label}: top below titlebar`).toBeGreaterThanOrEqual(report.titlebar!.bottom - 0.5);
+          expect(report.panel!.left, `${tc.label}: left inside titlebar`).toBeGreaterThanOrEqual(report.titlebar!.left - 0.5);
+          expect(report.panel!.right, `${tc.label}: right inside titlebar`).toBeLessThanOrEqual(report.titlebar!.right + 0.5);
+          expect(report.panel!.left, `${tc.label}: left inside viewport`).toBeGreaterThanOrEqual(0);
+          expect(report.panel!.right, `${tc.label}: right inside viewport`).toBeLessThanOrEqual(tc.width + 0.5);
+          expect(report.panel!.bottom, `${tc.label}: bottom inside chatMain`).toBeLessThanOrEqual(report.chatMain!.bottom + 0.5);
+          expect(report.pagination!.bottom, `${tc.label}: pagination inside chatMain`).toBeLessThanOrEqual(report.chatMain!.bottom + 0.5);
+          if (!tc.mobile) {
+            expect(report.panel!.width, `${tc.label}: desktop max-width 560`).toBeLessThanOrEqual(560.5);
+          }
+          if (report.sup && report.trigger) {
+            expect(report.sup.left, `${tc.label}: sup left`).toBeGreaterThanOrEqual(report.trigger.left - 0.5);
+            expect(report.sup.right, `${tc.label}: sup right`).toBeLessThanOrEqual(report.trigger.right + 0.5);
+          }
+          expect(report.hits, `${tc.label}: hit tests`).toEqual({
+            closeBtn: true,
+            tabBtn: true,
+            pagination: true,
+            topActionBtn: true,
+          });
+        } finally {
+          await context.close();
+        }
       }
     } finally {
       await browser.close();

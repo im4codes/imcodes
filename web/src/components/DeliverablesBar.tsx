@@ -100,6 +100,7 @@ export function DeliverablesBar({
 }: DeliverablesBarProps) {
   const { t, i18n } = useTranslation();
   const barRef = useRef<HTMLElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const [expandedBundles, setExpandedBundles] = useState<ReadonlySet<string>>(() => new Set());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
@@ -184,6 +185,51 @@ export function DeliverablesBar({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [confirmDeleteId, editingId, expanded, onExpandedChange]);
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!expanded || !panel) return undefined;
+
+    const container = barRef.current?.closest('.chat-main, .chat-view-wrap') as HTMLElement | null;
+    const updateMaxHeight = () => {
+      const containerRect = container?.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+      // Skip in jsdom or hidden layouts where DOM geometry is zero.
+      if (!containerRect || (containerRect.height === 0 && containerRect.bottom === 0)) {
+        panel.style.removeProperty('--deliverables-panel-max-h');
+        return;
+      }
+      const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+      const vvBottom = vv
+        ? vv.offsetTop + vv.height
+        : (typeof window !== 'undefined' ? window.innerHeight : containerRect.bottom);
+      const availableBottom = Math.min(containerRect.bottom, vvBottom);
+      const rawAvailable = Math.floor(availableBottom - panelRect.top - 8);
+      if (rawAvailable <= 0) {
+        panel.style.removeProperty('--deliverables-panel-max-h');
+        return;
+      }
+      panel.style.setProperty('--deliverables-panel-max-h', `${rawAvailable}px`);
+    };
+
+    updateMaxHeight();
+    let ro: ResizeObserver | null = null;
+    if (container && typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(updateMaxHeight);
+      ro.observe(container);
+    }
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    if (typeof window !== 'undefined') window.addEventListener('resize', updateMaxHeight);
+    vv?.addEventListener('resize', updateMaxHeight);
+    vv?.addEventListener('scroll', updateMaxHeight);
+    return () => {
+      ro?.disconnect();
+      if (typeof window !== 'undefined') window.removeEventListener('resize', updateMaxHeight);
+      vv?.removeEventListener('resize', updateMaxHeight);
+      vv?.removeEventListener('scroll', updateMaxHeight);
+      panel.style.removeProperty('--deliverables-panel-max-h');
+    };
+  }, [expanded]);
 
   useEffect(() => {
     if (!expanded || !focusDeliverableId) return undefined;
@@ -629,6 +675,7 @@ export function DeliverablesBar({
 
       {expanded && (
         <div
+          ref={panelRef}
           class="deliverables-panel"
           data-testid="deliverables-panel"
           role="dialog"

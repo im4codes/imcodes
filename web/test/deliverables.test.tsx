@@ -484,6 +484,65 @@ describe('DeliverablesBar', () => {
     expect(view100.getByTestId('deliverables-count-sup').textContent).toBe('99+');
   });
 
+  it('clamps --deliverables-panel-max-h to the visible .chat-main and visualViewport bounds, and cleans up on close/unmount', () => {
+    const props = baseProps();
+    const wrapper = document.createElement('div');
+    wrapper.className = 'chat-main';
+    document.body.appendChild(wrapper);
+
+    const origRect = Element.prototype.getBoundingClientRect;
+    const origVV = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    const vvListeners = new Map<string, Set<EventListener>>();
+    const mockVV = {
+      height: 700,
+      offsetTop: 0,
+      addEventListener: vi.fn((type: string, cb: EventListener) => {
+        if (!vvListeners.has(type)) vvListeners.set(type, new Set());
+        vvListeners.get(type)!.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: EventListener) => {
+        vvListeners.get(type)?.delete(cb);
+      }),
+    };
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: mockVV });
+
+    let containerBottom = 560;
+    Element.prototype.getBoundingClientRect = function mockGetRect() {
+      if (this === wrapper) {
+        return { top: 107, left: 0, right: 390, bottom: containerBottom, width: 390, height: containerBottom - 107, x: 0, y: 107, toJSON: () => {} } as DOMRect;
+      }
+      if ((this as HTMLElement).classList?.contains('deliverables-panel')) {
+        return { top: 147, left: 8, right: 382, bottom: 547, width: 374, height: 400, x: 8, y: 147, toJSON: () => {} } as DOMRect;
+      }
+      return origRect.call(this);
+    };
+
+    try {
+      const view = render(h(DeliverablesBar, { ...props, expanded: true }), { container: wrapper });
+      const panel = view.getByTestId('deliverables-panel') as HTMLElement;
+      // min(560, 700) - 147 - 8 = 405
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('405px');
+
+      // Keyboard opens -> visualViewport shrinks to 360px -> clamps below 180px if needed so pagination never clips
+      mockVV.height = 310;
+      for (const cb of vvListeners.get('resize') ?? []) cb(new Event('resize'));
+      // min(560, 310) - 147 - 8 = 155
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('155px');
+
+      // Closing clears the inline CSS variable and removes visualViewport listeners
+      view.rerender(h(DeliverablesBar, { ...props, expanded: false }));
+      expect(panel.style.getPropertyValue('--deliverables-panel-max-h')).toBe('');
+      expect(mockVV.removeEventListener).toHaveBeenCalled();
+
+      view.unmount();
+    } finally {
+      Element.prototype.getBoundingClientRect = origRect;
+      if (origVV) Object.defineProperty(window, 'visualViewport', origVV);
+      else delete (window as { visualViewport?: unknown }).visualViewport;
+      wrapper.remove();
+    }
+  });
+
   it('fetches and displays focused deliverable when filtered out of current page and disables deleted-server items', async () => {
     const focused = makeDeliverable({ id: 'del_offpage', title: 'Off-page Pack' });
     const deletedServerRec = makeDeliverable({
