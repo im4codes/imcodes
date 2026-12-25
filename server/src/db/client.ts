@@ -107,6 +107,106 @@ export class Database {
     return { changes: result.rowCount ?? 0 };
   }
 
+  /**
+   * Execute a single statement on a dedicated borrowed PoolClient with a strict
+   * wall-clock deadline covering both connection acquisition and query execution.
+   * On timeout, destroys the underlying physical socket and releases the client
+   * with the timeout error so pool slots are reclaimed immediately and retries
+   * never stack wedged queries.
+   */
+  async executeWithTimeout(
+    sql: string,
+    params: unknown[] = [],
+    timeoutMs: number,
+  ): Promise<{ changes: number }> {
+    if (!this.pool) {
+      return this.execute(sql, params);
+    }
+    const effectiveTimeoutMs = Math.max(1, timeoutMs);
+    const deadline = Date.now() + effectiveTimeoutMs;
+    const connectTimeoutErr = new Error(`db_connect_timeout_${effectiveTimeoutMs}ms`);
+    const client = await new Promise<pg.PoolClient>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(connectTimeoutErr);
+      }, effectiveTimeoutMs);
+      timer.unref?.();
+      this.pool!.connect().then(
+        (c) => {
+          if (settled) {
+            try { c.release(connectTimeoutErr); } catch { /* ignore late release error */ }
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          resolve(c);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+
+    let released = false;
+    const destroyClient = (err: Error) => {
+      if (released) return;
+      released = true;
+      try {
+        const stream = (client as unknown as { connection?: { stream?: { destroy?: (e?: Error) => void } } }).connection?.stream;
+        stream?.destroy?.(err);
+      } catch {
+        // ignore stream teardown errors
+      }
+      try {
+        client.release(err);
+      } catch {
+        // ignore release errors
+      }
+    };
+
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const queryPromise = client.query(sql, params);
+    queryPromise.catch(() => {});
+    let queryTimer: ReturnType<typeof setTimeout> | null = null;
+    let queryTimedOut = false;
+    const executeTimeoutErr = new Error(`db_execute_timeout_${effectiveTimeoutMs}ms`);
+    try {
+      const result = await Promise.race([
+        queryPromise,
+        new Promise<never>((_resolve, reject) => {
+          queryTimer = setTimeout(() => {
+            queryTimedOut = true;
+            queryTimer = null;
+            destroyClient(executeTimeoutErr);
+            reject(executeTimeoutErr);
+          }, remainingMs);
+          queryTimer.unref?.();
+        }),
+      ]);
+      return { changes: result.rowCount ?? 0 };
+    } finally {
+      if (queryTimer !== null) clearTimeout(queryTimer);
+      if (!released) {
+        released = true;
+        client.release();
+      }
+      if (queryTimedOut) {
+        await Promise.race([
+          queryPromise.catch(() => {}),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 250);
+            t.unref?.();
+          }),
+        ]);
+      }
+    }
+  }
+
   /** Execute a raw SQL string (used for migrations). */
   async exec(sql: string): Promise<void> {
     await this.queryable.query(sql);

@@ -211,7 +211,18 @@ function dedupeBatchRows(rows: readonly BufferedAuditRow[]): BufferedAuditRow[] 
   return [...byId.values()];
 }
 
-async function flushAuditRowsBatch(db: Database, rows: readonly BufferedAuditRow[]): Promise<void> {
+function canCancelDatabaseWrite(db: Database): boolean {
+  const candidate = db as Database & { executeWithTimeout?: unknown; hasPool?: () => boolean };
+  if (typeof candidate.executeWithTimeout !== 'function') return false;
+  if (typeof candidate.hasPool === 'function') return candidate.hasPool();
+  return true;
+}
+
+async function flushAuditRowsBatch(
+  db: Database,
+  rows: readonly BufferedAuditRow[],
+  timeoutMs?: number,
+): Promise<void> {
   const deduped = dedupeBatchRows(rows);
   if (deduped.length === 0) return;
   const params: unknown[] = [];
@@ -265,7 +276,11 @@ async function flushAuditRowsBatch(db: Database, rows: readonly BufferedAuditRow
          ELSE EXCLUDED.duration_ms
        END,
        updated_at = GREATEST(machine_exec_audit.updated_at, EXCLUDED.updated_at)`;
-  await db.execute(sql, params);
+  if (timeoutMs !== undefined && canCancelDatabaseWrite(db)) {
+    await db.executeWithTimeout(sql, params, timeoutMs);
+  } else {
+    await db.execute(sql, params);
+  }
 }
 
 interface PendingAuditEntry {
@@ -280,6 +295,7 @@ class AuditWriteBuffer {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pendingSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private inFlightFlush: Promise<void> | null = null;
+  private activeUnboundedWrite: Promise<void> | null = null;
   private readonly flushWaiters = new Set<() => void>();
   private lastFlushedTerminalIdsSize = 0;
   private requestedFlushMode: 'none' | 'full_batches' | 'all' = 'none';
@@ -352,9 +368,10 @@ class AuditWriteBuffer {
   }
 
   private scheduleTimer(): void {
-    if (this.timer !== null || this.queue.length === 0) return;
+    if (this.timer !== null || this.queue.length === 0 || this.activeUnboundedWrite !== null) return;
     this.timer = setTimeout(() => {
       this.timer = null;
+      if (this.activeUnboundedWrite !== null) return;
       if (this.sweepStalePending(Date.now()) > 0 || this.queue.length > 0) {
         this.requestBackgroundFlush('all');
       }
@@ -490,7 +507,7 @@ class AuditWriteBuffer {
   /** Request a background drain with O(1) state and zero per-caller Promise callbacks. */
   private requestBackgroundFlush(mode: 'full_batches' | 'all'): void {
     this.upgradeRequestedMode(mode, false);
-    if (this.inFlightFlush !== null) return;
+    if (this.inFlightFlush !== null || this.activeUnboundedWrite !== null) return;
     this.startFlushRunner();
   }
 
@@ -501,9 +518,9 @@ class AuditWriteBuffer {
     for (const wake of waiters) wake();
   }
 
-  /** Wait for the active flush with cancellable self-removal on timeout (zero leaked listeners). */
+  /** Wait for the active flush or unsettled unpooled write with self-removal on timeout. */
   private waitForCurrentFlush(timeoutMs?: number): Promise<void> {
-    if (this.inFlightFlush === null) return Promise.resolve();
+    if (this.inFlightFlush === null && this.activeUnboundedWrite === null) return Promise.resolve();
     return new Promise<void>((resolve) => {
       let done = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -526,6 +543,7 @@ class AuditWriteBuffer {
   }
 
   private startFlushRunner(): void {
+    if (this.activeUnboundedWrite !== null) return;
     this.clearTimer();
     let resolveRunner!: () => void;
     // Assign inFlightFlush synchronously BEFORE any drain/sweep code runs so re-entry is impossible.
@@ -540,7 +558,7 @@ class AuditWriteBuffer {
       })
       .finally(() => {
         this.inFlightFlush = null;
-        if (this.queue.length > 0) {
+        if (this.queue.length > 0 && this.activeUnboundedWrite === null) {
           this.scheduleTimer();
         } else {
           this.clearTimer();
@@ -606,7 +624,34 @@ class AuditWriteBuffer {
       const chunk = stack.pop()!;
       if (chunk.length === 0) continue;
       try {
-        await runWithRejectTimeout(flushAuditRowsBatch(db, chunk), this.writeAttemptTimeoutMs);
+        if (canCancelDatabaseWrite(db)) {
+          await flushAuditRowsBatch(db, chunk, this.writeAttemptTimeoutMs);
+        } else {
+          // Unpooled / non-cancellable Database: NEVER launch a second overlapping execute()
+          // while an earlier write Promise is still unsettled. Track it and wait for settlement
+          // before allowing any retry, while still letting callers/reads time out cleanly.
+          const writePromise = flushAuditRowsBatch(db, chunk);
+          let settled = false;
+          const tracked = writePromise.finally(() => {
+            settled = true;
+            if (this.activeUnboundedWrite === tracked) {
+              this.activeUnboundedWrite = null;
+              if (this.queue.length > 0 && this.inFlightFlush === null) {
+                this.scheduleTimer();
+              }
+              this.notifyFlushWaiters();
+            }
+          });
+          tracked.catch(() => {});
+          try {
+            await runWithRejectTimeout(tracked, this.writeAttemptTimeoutMs);
+          } catch (timeoutOrErr) {
+            if (!settled) {
+              this.activeUnboundedWrite = tracked;
+            }
+            throw timeoutOrErr;
+          }
+        }
         this.flushCount += 1;
         this.lastFlushError = null;
         if (flushedPendingIds !== null) {
@@ -713,6 +758,11 @@ class AuditWriteBuffer {
   flush(options?: { includePending?: boolean; timeoutMs?: number }): Promise<void> {
     const includePending = Boolean(options?.includePending);
     this.sweepStalePending(Date.now());
+    if (this.activeUnboundedWrite !== null) {
+      // An unpooled/non-cancellable write is still in flight: wait boundedly with self-removing
+      // waiter (zero listener leak) instead of stacking another overlapping db.execute() call.
+      return this.waitForCurrentFlush(options?.timeoutMs);
+    }
     if (this.queue.length === 0 && (!includePending || this.pendingIntents.size === 0)) {
       if (this.inFlightFlush) {
         return this.waitForCurrentFlush(options?.timeoutMs);
@@ -731,6 +781,7 @@ class AuditWriteBuffer {
     this.clearTimer();
     this.clearPendingSweepTimer();
     this.notifyFlushWaiters();
+    this.activeUnboundedWrite = null;
     this.requestedFlushMode = 'none';
     this.requestedIncludePending = false;
     this.lastFlushedTerminalIdsSize = 0;

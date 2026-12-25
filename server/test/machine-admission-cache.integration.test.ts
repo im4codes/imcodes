@@ -37,6 +37,7 @@ function instrumentDb(db: Database): {
   const origQuery = db.query.bind(db);
   const origQueryOne = db.queryOne.bind(db);
   const origExecute = db.execute.bind(db);
+  const origExecuteWithTimeout = db.executeWithTimeout.bind(db);
   const classify = (sql: string) => {
     counts.queries += 1;
     const lower = sql.toLowerCase();
@@ -61,6 +62,10 @@ function instrumentDb(db: Database): {
     classify(sql);
     return origExecute(sql, params);
   }) as Database['execute'];
+  wrapped.executeWithTimeout = (async (sql: string, params?: unknown[], timeoutMs?: number) => {
+    classify(sql);
+    return origExecuteWithTimeout(sql, params, timeoutMs ?? 10_000);
+  }) as Database['executeWithTimeout'];
   return { db: wrapped, counts };
 }
 

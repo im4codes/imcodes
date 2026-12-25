@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from '../src/db/client.js';
+import { Database as RealDatabase } from '../src/db/client.js';
 import { MACHINE_ACTION, MACHINE_DENIAL_REASON } from '../../shared/machine-access-policy.js';
 import {
   MACHINE_EXEC_AUDIT_MAX_BATCH_SIZE,
@@ -962,17 +963,29 @@ describe('machine_exec_audit async batch buffer', () => {
 
   it('keeps zero leaked waiters across 50 sequential read timeouts and recovers after hung write times out', async () => {
     let hang = true;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let activeUnsettled = 0;
+    let rejectHung!: (err: Error) => void;
     const fake = createFakeDb({
       onExecute: async (_sql, params) => {
-        if (hang) {
-          return new Promise(() => { /* wedged TCP socket */ });
+        inFlight += 1;
+        activeUnsettled += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (hang) {
+            return await new Promise<never>((_resolve, reject) => { rejectHung = reject; });
+          }
+          const colsPerRow = 18;
+          const rowCount = params.length / colsPerRow;
+          for (let i = 0; i < rowCount; i += 1) {
+            fake.rowsByCorrelation.set(String(params[i * colsPerRow]), { outcome: params[i * colsPerRow + 7] });
+          }
+          return { changes: rowCount };
+        } finally {
+          inFlight -= 1;
+          activeUnsettled -= 1;
         }
-        const colsPerRow = 18;
-        const rowCount = params.length / colsPerRow;
-        for (let i = 0; i < rowCount; i += 1) {
-          fake.rowsByCorrelation.set(String(params[i * colsPerRow]), { outcome: params[i * colsPerRow + 7] });
-        }
-        return { changes: rowCount };
       },
       onQuery: async () => [{
         correlation_id: 'hist-ok',
@@ -992,7 +1005,7 @@ describe('machine_exec_audit async batch buffer', () => {
     configureMachineExecAuditBufferForTests(fake.db, {
       flushIntervalMs: 60_000,
       readFlushTimeoutMs: 5,
-      writeAttemptTimeoutMs: 400,
+      writeAttemptTimeoutMs: 40,
     });
     await recordMachineActionAuthorized(fake.db, {
       correlationId: 'stuck-1',
@@ -1024,9 +1037,16 @@ describe('machine_exec_audit async batch buffer', () => {
       expect(getMachineExecAuditBufferStats(fake.db).activeWaiters).toBe(0);
     }
 
-    // Wait for writeAttemptTimeoutMs to abort the hung attempt and verify DB recovery persists retained rows.
-    await new Promise((r) => setTimeout(r, 200));
+    // Even after writeAttemptTimeoutMs fires, an unpooled non-cancellable execute MUST NOT overlap retries.
+    await new Promise((r) => setTimeout(r, 80));
+    expect(fake.executes).toHaveLength(1);
+    expect(activeUnsettled).toBe(1);
+    expect(maxInFlight).toBe(1);
+
+    // Once the wedged unpooled write actually terminates, recovery flushes retained rows cleanly.
     hang = false;
+    rejectHung(new Error('socket_reset'));
+    await new Promise((r) => setTimeout(r, 20));
     await flushMachineExecAuditBuffer(fake.db);
     expect([...fake.rowsByCorrelation.keys()].sort()).toEqual(['stuck-1', 'stuck-2']);
     expect(getMachineExecAuditBufferStats(fake.db)).toMatchObject({
@@ -1034,5 +1054,120 @@ describe('machine_exec_audit async batch buffer', () => {
       activeWaiters: 0,
     });
     expect(getMachineExecAuditBufferStats(fake.db).failedFlushCount).toBeGreaterThanOrEqual(1);
+    expect(maxInFlight).toBe(1);
+  });
+
+  it('never stacks overlapping executes on an unpooled hanging DB across rapid timer retries (auditor counterexample)', async () => {
+    const fake = createFakeDb({
+      onExecute: () => new Promise(() => { /* never settles */ }),
+    });
+    configureMachineExecAuditBufferForTests(fake.db, {
+      maxBatchSize: 1,
+      flushIntervalMs: 2,
+      writeAttemptTimeoutMs: 8,
+    });
+    await recordMachineActionAuthorized(fake.db, {
+      correlationId: 'single-hung',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('sh_'),
+      commandLength: 2,
+      shell: 'exec',
+      now: 1000,
+    });
+    await new Promise((r) => setTimeout(r, 65));
+    expect(fake.executes).toHaveLength(1);
+    expect(getMachineExecAuditBufferStats(fake.db).failedFlushCount).toBe(1);
+    expect(getMachineExecAuditBufferStats(fake.db).queued).toBe(1);
+  });
+
+  it('destroys timed-out dedicated PoolClient sockets before retrying and drains once healthy', async () => {
+    let hangCount = 2;
+    let activeClients = 0;
+    let maxActiveClients = 0;
+    let activeQueries = 0;
+    let maxActiveQueries = 0;
+    let destroyedClients = 0;
+    const persisted = new Map<string, string>();
+
+    const fakePool = {
+      connect: async () => {
+        activeClients += 1;
+        maxActiveClients = Math.max(maxActiveClients, activeClients);
+        let rejectQuery: ((err: Error) => void) | null = null;
+        let released = false;
+        const client = {
+          connection: {
+            stream: {
+              destroy: (err?: Error) => {
+                rejectQuery?.(err ?? new Error('stream_destroyed'));
+              },
+            },
+          },
+          query: async (_sql: string, params: unknown[] = []) => {
+            activeQueries += 1;
+            maxActiveQueries = Math.max(maxActiveQueries, activeQueries);
+            try {
+              if (hangCount > 0) {
+                hangCount -= 1;
+                return await new Promise<never>((_resolve, reject) => { rejectQuery = reject; });
+              }
+              const rowCount = params.length / 18;
+              for (let i = 0; i < rowCount; i += 1) {
+                persisted.set(String(params[i * 18]), String(params[i * 18 + 7]));
+              }
+              return { rowCount };
+            } finally {
+              activeQueries -= 1;
+            }
+          },
+          release: (err?: Error) => {
+            if (released) return;
+            released = true;
+            if (err) destroyedClients += 1;
+            activeClients -= 1;
+          },
+        };
+        return client;
+      },
+    };
+    const pooledDb = new RealDatabase(fakePool as never, fakePool as never, false);
+    configureMachineExecAuditBufferForTests(pooledDb, {
+      maxBatchSize: 2,
+      flushIntervalMs: 5,
+      writeAttemptTimeoutMs: 15,
+    });
+    await recordMachineActionAuthorized(pooledDb, {
+      correlationId: 'pool-1',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('p1_'),
+      commandLength: 2,
+      shell: 'exec',
+      now: 1000,
+    });
+    await recordMachineActionAuthorized(pooledDb, {
+      correlationId: 'pool-2',
+      userId: 'u',
+      sourceServerId: 's',
+      targetServerId: 't',
+      commandSha256: sha('p2_'),
+      commandLength: 2,
+      shell: 'exec',
+      now: 1001,
+    });
+
+    // Wait across 2 timeouts + 3rd healthy retry.
+    await new Promise((r) => setTimeout(r, 120));
+    await flushMachineExecAuditBuffer(pooledDb);
+    expect(destroyedClients).toBe(2);
+    expect(maxActiveClients).toBe(1);
+    expect(maxActiveQueries).toBe(1);
+    expect(activeClients).toBe(0);
+    expect(activeQueries).toBe(0);
+    expect([...persisted.keys()].sort()).toEqual(['pool-1', 'pool-2']);
+    expect(getMachineExecAuditBufferStats(pooledDb).queued).toBe(0);
   });
 });
