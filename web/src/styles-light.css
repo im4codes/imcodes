@@ -450,6 +450,12 @@ html[data-theme="light"] .dashboard-server-card {
   box-shadow: var(--light-shadow-sm);
 }
 
+html[data-theme="light"] .dashboard-server-card.is-focused {
+  background: #f0f9ff;
+  border-color: #0284c7;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.35), 0 8px 20px rgba(2, 132, 199, 0.14);
+}
+
 html[data-theme="light"] .account-origin-badge {
   background: #e0f2fe;
   border-color: rgba(2, 132, 199, 0.34);

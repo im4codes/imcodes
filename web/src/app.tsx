@@ -7040,7 +7040,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // ── Settings / Admin ────────────────────────────────────────────────────────
   const [showDownloadsModal, setShowDownloadsModalRaw] = useState(false);
   const [showSettingsPage, setShowSettingsPageRaw] = useState(false);
-  const [requestedDashboardTab, setRequestedDashboardTab] = useState<{ tab: DashboardTab; nonce: number } | null>(null);
+  const [requestedDashboardTab, setRequestedDashboardTab] = useState<{
+    tab: DashboardTab;
+    nonce: number;
+    focusServerId?: string | null;
+  } | null>(null);
   const requestedDashboardTabNonceRef = useRef(0);
   const [settingsFocusTarget, setSettingsFocusTarget] = useState<{
     section: 'voice-hotwords';
@@ -20854,7 +20858,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [closeControlledNodes, scheduleMainChatScrollToBottom]);
   const returnToMainWindowRef = useRef(returnToMainWindow);
   returnToMainWindowRef.current = returnToMainWindow;
-  const openDashboardTab = useCallback((tab: DashboardTab) => {
+  const openDashboardTab = useCallback((
+    tab: DashboardTab,
+    options?: { focusServerId?: string | null },
+  ) => {
     setShowWorkspacePicker(false);
     dismissAppLevelNavigationOverlays();
     closeControlledNodes();
@@ -20873,7 +20880,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     handleBackToDashboard();
     closeSidebar();
     requestedDashboardTabNonceRef.current += 1;
-    setRequestedDashboardTab({ tab, nonce: requestedDashboardTabNonceRef.current });
+    setRequestedDashboardTab({
+      tab,
+      nonce: requestedDashboardTabNonceRef.current,
+      focusServerId: options?.focusServerId ?? null,
+    });
   }, [closeControlledNodes, closeSidebar, dismissAppLevelNavigationOverlays, handleBackToDashboard]);
   const handleOpenApiKeys = useCallback(() => {
     openDashboardTab('keys');
@@ -27877,6 +27888,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onRename={isOwned ? () => setRenameServerTarget(serverCtxMenu.server) : undefined}
             onEditRemark={isOwned ? () => setRemarkServerTarget(serverCtxMenu.server) : undefined}
             onShare={isOwned ? () => openShareDialogForServer(serverCtxMenu.server) : undefined}
+            onOpenSettings={isOwned ? () => openDashboardTab('devices', { focusServerId: serverCtxMenu.server.id }) : undefined}
             onUpgrade={isOwned ? () => handleUpgradeDaemon(serverCtxMenu.server) : undefined}
             onUpgradeAll={isOwned && servers.length > 1 ? handleUpgradeAll : undefined}
             onDelete={isOwned ? () => setDeleteTarget(serverCtxMenu.server) : undefined}

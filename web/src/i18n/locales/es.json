@@ -1435,6 +1435,7 @@
     "added_on": "Añadido {{date}}",
     "list_empty": "Aún no hay dispositivos. Añade uno con",
     "delete_error": "No se pudo eliminar el servidor: {{error}}",
+    "settings": "⚙ Configuración",
     "upgrade_daemon": "↑ Actualizar Daemon",
     "upgrade_all": "↑ Actualizar Todos",
     "pin": "📌 Fijar servidor",

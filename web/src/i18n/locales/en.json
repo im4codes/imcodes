@@ -1435,6 +1435,7 @@
     "added_on": "Added {{date}}",
     "list_empty": "No devices yet. Add one with",
     "delete_error": "Failed to delete server: {{error}}",
+    "settings": "⚙ Settings",
     "upgrade_daemon": "↑ Upgrade Daemon",
     "upgrade_all": "↑ Upgrade All Devices",
     "pin": "📌 Pin server",

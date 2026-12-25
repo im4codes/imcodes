@@ -1435,6 +1435,7 @@
     "added_on": "추가 날짜 {{date}}",
     "list_empty": "기기가 없습니다. 다음 명령으로 추가하세요:",
     "delete_error": "서버를 삭제하지 못했습니다: {{error}}",
+    "settings": "⚙ 설정",
     "upgrade_daemon": "↑ Daemon 업그레이드",
     "upgrade_all": "↑ 전체 기기 업그레이드",
     "pin": "📌 서버 고정",

@@ -29628,6 +29628,12 @@ button.quick-agent-delegation-preset.active {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+}
+.dashboard-server-card.is-focused {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.1);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 8px 24px rgba(14, 165, 233, 0.2);
 }
 .dashboard-server-card-top {
   display: flex;

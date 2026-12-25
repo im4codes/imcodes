@@ -1435,6 +1435,7 @@
     "added_on": "新增於 {{date}}",
     "list_empty": "尚無裝置，可使用以下命令新增：",
     "delete_error": "刪除伺服器失敗：{{error}}",
+    "settings": "⚙ 設定",
     "upgrade_daemon": "↑ 升級 Daemon",
     "upgrade_all": "↑ 升級全部裝置",
     "pin": "📌 置頂伺服器",

@@ -1435,6 +1435,7 @@
     "added_on": "追加日 {{date}}",
     "list_empty": "デバイスはまだありません。次のコマンドで追加：",
     "delete_error": "サーバーを削除できませんでした：{{error}}",
+    "settings": "⚙ 設定",
     "upgrade_daemon": "↑ Daemonをアップグレード",
     "upgrade_all": "↑ 全デバイス更新",
     "pin": "📌 サーバーを固定",

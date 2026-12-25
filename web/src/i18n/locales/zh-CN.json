@@ -1435,6 +1435,7 @@
     "added_on": "添加于 {{date}}",
     "list_empty": "暂无设备，可使用以下命令添加：",
     "delete_error": "删除服务器失败：{{error}}",
+    "settings": "⚙ 设置",
     "upgrade_daemon": "↑ 升级 Daemon",
     "upgrade_all": "↑ 升级全部设备",
     "pin": "📌 置顶服务器",
