@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>IM.codes User Guide — 7 Languages</title>
+<meta name="description" content="Complete 12-chapter user guide for IM.codes in English, 简体中文, 繁體中文, 日本語, 한국어, Español, and Русский.">
+<style>
+  :root {
+    --nd-bg: #080b10;
+    --fg: #e2e8f0;
+    --fg-muted: #9aa5b5;
+    --accent: #38bdf8;
+    --accent-2: #34d399;
+    --accent-3: #818cf8;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 32px 20px;
+    background:
+      radial-gradient(960px 540px at 14% -8%, rgba(56, 189, 248, 0.12), transparent 62%),
+      radial-gradient(840px 480px at 88% 2%, rgba(129, 140, 248, 0.11), transparent 60%),
+      var(--nd-bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Inter, 'PingFang SC', 'Hiragino Sans', 'Microsoft YaHei', sans-serif;
+  }
+  .card {
+    max-width: 780px;
+    width: 100%;
+    padding: 36px 32px;
+    border-radius: 22px;
+    background: linear-gradient(155deg, rgba(255, 255, 255, 0.08), rgba(17, 21, 29, 0.9) 46%, rgba(129, 140, 248, 0.06));
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0;
+    font-size: 20px;
+    font-weight: 700;
+    color: #f8fafc;
+    text-decoration: none;
+    margin-bottom: 18px;
+  }
+  .brand img { width: 34px; height: 34px; margin-right: 10px; border-radius: 9px; border: 1px solid rgba(255, 255, 255, 0.22); }
+  .brand span { color: var(--accent); }
+  h1 { font-size: clamp(24px, 3vw, 32px); letter-spacing: -0.025em; margin-bottom: 8px; }
+  p { color: var(--fg-muted); font-size: 14.5px; margin-bottom: 24px; line-height: 1.6; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: 12px;
+  }
+  .lang-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 15px 16px;
+    border-radius: 14px;
+    text-decoration: none;
+    color: var(--fg);
+    background: rgba(17, 21, 29, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    transition: border-color 0.15s, background 0.15s, transform 0.15s;
+  }
+  .lang-card:hover {
+    border-color: rgba(56, 189, 248, 0.6);
+    background: rgba(56, 189, 248, 0.11);
+    transform: translateY(-2px);
+  }
+  .lang-name { font-size: 15.5px; font-weight: 650; color: #f8fafc; }
+  .lang-sub { font-size: 12.5px; color: var(--fg-muted); }
+  .footer {
+    margin-top: 24px;
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    color: var(--fg-muted);
+  }
+  .footer a { color: var(--accent); text-decoration: none; }
+</style>
+<script>
+(function () {
+  var SUPPORTED = ['en', 'zh-CN', 'zh-TW', 'ja', 'ko', 'es', 'ru'];
+  function pickLang() {
+    try {
+      var saved = localStorage.getItem('im_lang');
+      if (saved && SUPPORTED.indexOf(saved) !== -1) return saved;
+    } catch (e) {}
+    var navs = (navigator.languages && navigator.languages.length) ? navigator.languages : [navigator.language || 'en'];
+    for (var i = 0; i < navs.length; i++) {
+      var raw = String(navs[i] || '').toLowerCase();
+      if (raw.indexOf('zh') === 0) {
+        if (raw.indexOf('tw') !== -1 || raw.indexOf('hk') !== -1 || raw.indexOf('mo') !== -1 || raw.indexOf('hant') !== -1) return 'zh-TW';
+        return 'zh-CN';
+      }
+      if (raw.indexOf('ja') === 0) return 'ja';
+      if (raw.indexOf('ko') === 0) return 'ko';
+      if (raw.indexOf('es') === 0) return 'es';
+      if (raw.indexOf('ru') === 0) return 'ru';
+      if (raw.indexOf('en') === 0) return 'en';
+    }
+    return 'en';
+  }
+  var lang = pickLang();
+  var hash = window.location.hash || '';
+  var target = (window.location.protocol === 'file:' ? './' : '/guide/') + lang + '.html' + hash;
+  window.location.replace(target);
+})();
+</script>
+</head>
+<body>
+  <main class="card">
+    <a class="brand" href="../index.html"><img src="/im.png" alt="IM.codes">IM<span>.codes</span></a>
+    <h1>Complete User Guide</h1>
+    <p>Choose your language to read all 12 chapters covering installation, desktop &amp; headless binding, Controlled Nodes, BYOK, Execution Pools, Task Pairs, Aggregated Workspace, 4K AI Desk, AIKVM, Cron, Cloud Docs, and Mobile.</p>
+    <div class="grid">
+      <a class="lang-card" href="/guide/en.html"><span class="lang-name">English</span><span class="lang-sub">Complete User Guide</span></a>
+      <a class="lang-card" href="/guide/zh-CN.html"><span class="lang-name">简体中文</span><span class="lang-sub">完整使用手册（12 章）</span></a>
+      <a class="lang-card" href="/guide/zh-TW.html"><span class="lang-name">繁體中文</span><span class="lang-sub">完整使用手冊（12 章）</span></a>
+      <a class="lang-card" href="/guide/ja.html"><span class="lang-name">日本語</span><span class="lang-sub">完全ユーザーガイド（全 12 章）</span></a>
+      <a class="lang-card" href="/guide/ko.html"><span class="lang-name">한국어</span><span class="lang-sub">완전 사용 가이드 (12장)</span></a>
+      <a class="lang-card" href="/guide/es.html"><span class="lang-name">Español</span><span class="lang-sub">Guía completa (12 capítulos)</span></a>
+      <a class="lang-card" href="/guide/ru.html"><span class="lang-name">Русский</span><span class="lang-sub">Полное руководство (12 глав)</span></a>
+    </div>
+    <div class="footer">
+      <a href="/">← IM.codes Home</a>
+      <a href="https://github.com/im4codes/imcodes">GitHub</a>
+      <a href="https://app.im.codes">app.im.codes</a>
+    </div>
+  </main>
+</body>
+</html>

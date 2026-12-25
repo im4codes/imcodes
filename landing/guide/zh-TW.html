@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="zh-TW" data-guide-lang="zh-TW" data-copied="已複製" data-no-results="找不到符合的章節">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>IM.codes 完整使用手冊（繁體中文）</title>
+<meta name="description" content="IM.codes 完整 12 章繁體中文使用手冊：安裝自架設、桌面端自動綁定與無頭 bind、受控節點與 Remote Computer Use、BYOK、執行池、任務對、聚合工作台、4K AI Desk、AIKVM、排程任務、雲文件與行動端全功能。">
+<link rel="stylesheet" href="./guide.css">
+</head>
+<body>
+<header class="topbar-wrap">
+  <div class="topbar">
+    <div class="topbar-left">
+      <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="展開目錄" aria-expanded="false">&#9776;</button>
+      <a class="brand" href="../index.html"><img src="../im.png" alt="IM.codes">IM<span>.codes</span></a>
+      <span class="guide-badge">使用手冊</span>
+    </div>
+    <div class="topbar-right">
+      <div class="search-wrap">
+        <span class="search-icon" aria-hidden="true">&#128269;</span>
+        <input type="search" class="search-input" id="guide-search" placeholder="搜尋手冊內容…" autocomplete="off" aria-label="搜尋手冊內容…">
+        <div class="search-results" id="search-results" role="listbox"></div>
+      </div>
+      <div class="lang-switch">
+        <select id="guide-lang-select" class="lang-select" aria-label="Language">
+          <option value="en">English</option>
+<option value="zh-CN">简体中文</option>
+<option value="zh-TW" selected>繁體中文</option>
+<option value="ja">日本語</option>
+<option value="ko">한국어</option>
+<option value="es">Español</option>
+<option value="ru">Русский</option>
+        </select>
+        <span class="lang-caret" aria-hidden="true">&#9662;</span>
+      </div>
+      <a class="nav-pill nav-pill-hide-sm" href="../index.html">返回首頁</a>
+      <a class="nav-pill nav-pill-hide-sm" href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">GitHub</a>
+      <a class="nav-pill nav-pill-primary" href="https://app.im.codes" target="_blank" rel="noopener">app.im.codes</a>
+    </div>
+  </div>
+</header>
+
+<div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+<div class="layout">
+  <aside class="sidebar" id="guide-sidebar" aria-label="Table of contents">
+    <div class="toc-header">目錄（12 章）</div>
+    <div class="toc-group open"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch1" data-target="ch1">第 1 章 · 產品全景與核心概念</a></div><div class="toc-sub"><a class="toc-h3" href="#s1-1" data-target="s1-1">1.1 工作台全貌</a>
+<a class="toc-h3" href="#s1-2" data-target="s1-2">1.2 核心術語速查：工作節點 vs 受控節點</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch2" data-target="ch2">第 2 章 · 安裝與自架設部署</a></div><div class="toc-sub"><a class="toc-h3" href="#s2-1" data-target="s2-1">2.1 用戶端下載入口</a>
+<a class="toc-h3" href="#s2-2" data-target="s2-2">2.2 安裝命令列 CLI（無頭 Linux / 自架設伺服端 / 進階情境）</a>
+<a class="toc-h3" href="#s2-3" data-target="s2-3">2.3 三行命令一鍵自架設（推薦）</a>
+<a class="toc-h3" href="#s2-4" data-target="s2-4">2.4 手動 Docker Compose 部署</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch3" data-target="ch3">第 3 章 · 綁定工作節點、啟動新對話與多機接入</a></div><div class="toc-sub"><a class="toc-h3" href="#s3-1" data-target="s3-1">3.1 日常辦公電腦：安裝桌面 App，登入後自動綁定（推薦）</a>
+<a class="toc-h3" href="#s3-2" data-target="s3-2">3.2 啟動新對話（推薦「一專案一主對話」）</a>
+<a class="toc-h3" href="#s3-3" data-target="s3-3">3.3 純無頭 Linux 伺服器：使用 imcodes bind 手動綁定</a>
+<a class="toc-h3" href="#s3-4" data-target="s3-4">3.4 多機接入與單機多系統使用者拆分</a>
+<a class="toc-h3" href="#s3-5" data-target="s3-5">3.5 升級與服務維護</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch4" data-target="ch4">第 4 章 · 本機遠端控制與受控節點（Controlled Nodes &amp; Remote Computer Use）</a></div><div class="toc-sub"><a class="toc-h3" href="#s4-1" data-target="s4-1">4.1 如何啟動本機的遠端控制（三種原生入口）</a>
+<a class="toc-h3" href="#s4-2" data-target="s4-2">4.2 啟用後的系統權限、白名單與隱私開關</a>
+<a class="toc-h3" href="#s4-3" data-target="s4-3">4.3 分組權限與四大日常能力</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch5" data-target="ch5">第 5 章 · 切換模型、BYOK 與執行池設定</a></div><div class="toc-sub"><a class="toc-h3" href="#s5-1" data-target="s5-1">5.1 支援的代理執行期清單</a>
+<a class="toc-h3" href="#s5-2" data-target="s5-2">5.2 會話內秒切模型、思考檔位與內建授權登入</a>
+<a class="toc-h3" href="#s5-3" data-target="s5-3">5.3 BYOK（自訂 API）設定全流程（支援一鍵匯入 / 匯出）</a>
+<a class="toc-h3" href="#s5-4" data-target="s5-4">5.4 設定執行池（開發池 + 經濟池）與 7 天額度均衡</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch6" data-target="ch6">第 6 章 · 派發任務、右側任務欄、全域任務模式與四級身分</a></div><div class="toc-sub"><a class="toc-h3" href="#s6-1" data-target="s6-1">6.1 三種派任務入口</a>
+<a class="toc-h3" href="#s6-2" data-target="s6-2">6.2 跨廠商獨立互審與自動返工</a>
+<a class="toc-h3" href="#s6-3" data-target="s6-3">6.3 進階協作模式：OpenSpec 規範交付與 Team 多模型討論</a>
+<a class="toc-h3" href="#s6-4" data-target="s6-4">6.4 四級身分（四級系統級規範提示詞）</a>
+<a class="toc-h3" href="#s6-5" data-target="s6-5">6.5 `/handoff` 秒清上下文與跨機/跨模型無縫交接</a>
+<a class="toc-h3" href="#s6-6" data-target="s6-6">6.6 輸入框快捷符號與五類內聯引用膠囊</a>
+<a class="toc-h3" href="#s6-7" data-target="s6-7">6.7 頂部交付物欄（Deliverables）</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch7" data-target="ch7">第 7 章 · 聚合工作台、側邊欄固定與多窗高效工作台</a></div><div class="toc-sub"><a class="toc-h3" href="#s7-1" data-target="s7-1">7.1 聚合工作台（跨伺服器 / 多專案一站直達）</a>
+<a class="toc-h3" href="#s7-2" data-target="s7-2">7.2 左側多伺服器側邊欄管理</a>
+<a class="toc-h3" href="#s7-3" data-target="s7-3">7.3 標籤頁固定（防止誤關閉 / 誤停止）</a>
+<a class="toc-h3" href="#s7-4" data-target="s7-4">7.4 多窗分割畫面、Git Diff 與黏性連接埠本機預覽</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch8" data-target="ch8">第 8 章 · 內建 4K 遠端桌面（AIDesk）與 Desktop Wall 遠控牆</a></div><div class="toc-sub"><a class="toc-h3" href="#s8-1" data-target="s8-1">8.1 免公網 IP 的 4K 低延遲直連</a>
+<a class="toc-h3" href="#s8-2" data-target="s8-2">8.2 Desktop Wall 遠控牆（最多 16 台）</a>
+<a class="toc-h3" href="#s8-3" data-target="s8-3">8.3 選用硬體延伸：AIKVM（`~$15` AIKVMbox）</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch9" data-target="ch9">第 9 章 · 排程任務（Cron）與開放自動化</a></div><div class="toc-sub"><a class="toc-h3" href="#s9-1" data-target="s9-1">9.1 排程任務（圖形化面板 + AI 自動建停 + 長任務心跳自監督）</a>
+<a class="toc-h3" href="#s9-2" data-target="s9-2">9.2 本機 imcodes send 三行接入萬物：結合自訂身分與內部訊息系統打通外部世界</a>
+<a class="toc-h3" href="#s9-3" data-target="s9-3">9.3 對話式安裝 MCP 與 Agent Skills</a></div></div>
+<div class="toc-group"><div class="toc-row"><span class="toc-toggle"></span><a class="toc-h2" href="#ch10" data-target="ch10">第 10 章 · 雲文件協同與團隊分享</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch11" data-target="ch11">第 11 章 · 手機端、iPad 與 Apple Watch 指揮中心</a></div><div class="toc-sub"><a class="toc-h3" href="#s11-1" data-target="s11-1">11.1 手機端最常用的三大高頻情境</a>
+<a class="toc-h3" href="#s11-2" data-target="s11-2">11.2 Apple Watch 抬腕指揮與行動端看程式碼</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch12" data-target="ch12">第 12 章 · 排障速查、安全架構與授權條款</a></div><div class="toc-sub"><a class="toc-h3" href="#s12-1" data-target="s12-1">12.1 高頻問題排障速查表</a>
+<a class="toc-h3" href="#s12-2" data-target="s12-2">12.2 安全與資料歸屬</a>
+<a class="toc-h3" href="#s12-3" data-target="s12-3">12.3 開源與授權條款說明</a></div></div>
+  </aside>
+
+  <main class="main">
+    <article class="article">
+      <header class="doc-hero">
+        <h1>IM.codes 完整使用手冊（繁體中文）</h1>
+        <div class="hero-quote"><p><strong>管理多任務、多專案、多 AI，就應該像喝水一樣簡單！</strong></p><p>原始碼公開 · 個人完全免費 · 自架設 AI 指揮與多機協同工作台</p></div>
+        <div class="table-wrap"><table><thead><tr><th>項目</th><th>資訊</th></tr></thead><tbody><tr><td>產品名稱</td><td>IM.codes（內建 AI Desk 4K 遠端桌面）</td></tr><tr><td>官方網站</td><td><a href="https://im.codes" target="_blank" rel="noopener">https://im.codes</a> · <a href="https://aidesk.to" target="_blank" rel="noopener">https://aidesk.to</a> · <a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a></td></tr><tr><td>線上體驗中繼</td><td><a href="https://app.im.codes" target="_blank" rel="noopener">https://app.im.codes</a></td></tr><tr><td>開源倉庫</td><td><a href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">https://github.com/im4codes/imcodes</a></td></tr><tr><td>適用平台</td><td>macOS / Linux / Windows / iOS / iPadOS / Android / Apple Watch / Web</td></tr><tr><td>手冊版本</td><td>v1.0（2026-12）</td></tr></tbody></table></div>
+      </header>
+      <section class="chapter" id="ch1-sec"><h2 id="ch1">第 1 章 · 產品全景與核心概念<a class="heading-anchor" href="#ch1" aria-label="Link">#</a></h2>
+<p>IM.codes 不是又一個 AI 編輯器，也不是簡單的聊天外殼，而是一套運行在你自己機器上的<strong>訊息、記憶、互審、控機與多機排程底座</strong>。它把散落在幾十個黑窗裡的 AI 代理收進同一個即時工作台，讓你離開工位後用一支手機或一隻手錶就能掌控全部任務。</p>
+<figure class="guide-figure"><img src="./assets/zh/00-arch-diagram.webp" alt="IM.codes 三層自架設架構全景" loading="lazy" decoding="async"><figcaption>IM.codes 三層自架設架構全景</figcaption></figure>
+<h3 id="s1-1">1.1 工作台全貌<a class="heading-anchor" href="#s1-1" aria-label="Link">#</a></h3>
+<p>在一個瀏覽器或桌面用戶端視窗裡，你可以同時管理多台伺服器、數十個並行會話、右側任務狀態欄、程式碼 Diff、雲文件與 4K 遠端桌面。</p>
+<figure class="guide-figure"><img src="./assets/zh/01-overview-workbench.webp" alt="IM.codes 主工作台與雙廠商分割畫面互審檢視" loading="lazy" decoding="async"><figcaption>IM.codes 主工作台與雙廠商分割畫面互審檢視</figcaption></figure>
+<h3 id="s1-2">1.2 核心術語速查：工作節點 vs 受控節點<a class="heading-anchor" href="#s1-2" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>概念</th><th>運行元件</th><th>核心定位</th><th>是否運行 AI 會話</th></tr></thead><tbody><tr><td><strong>中繼伺服器 (Server)</strong></td><td>Docker / Node.js + Hono + PostgreSQL (<code>pgvector</code>)</td><td>統一驗證、即時訊息中繼（WsBridge）、全域任務狀態、雲文件、推播通知</td><td>否（僅做中繼路由與持久化）</td></tr><tr><td><strong>工作節點 (Daemon)</strong></td><td>桌面版登入自動綁定；無頭 Linux 機使用 <code>imcodes</code> CLI（Node.js &gt;= 22）</td><td>承載程式碼倉庫與全原生 SDK / ACP 傳輸串流 AI 代理會話</td><td><strong>是</strong></td></tr><tr><td><strong>受控節點 (Controlled Node)</strong></td><td><code>imcodes-edge</code> 輕量原生二進位檔</td><td>接入內網/無公網 IP 電腦，提供受限遠端命令執行、檔案傳輸、連接埠轉發、AI 視覺/UI 樹控機與 4K 遠端桌面</td><td>否（由 AI 或人類遠端操控）</td></tr><tr><td><strong>主視窗 / 子視窗</strong></td><td>同一種一等會話模型（<code>deck_&lt;專案&gt;_&lt;角色&gt;</code>）</td><td>主視窗負責讀上下文、拆任務、定方向與驗收；子視窗擁有完整工具鏈與隔離分支，即時可見、可熱複用</td><td><strong>是</strong></td></tr><tr><td><strong>任務對 (Task Pair)</strong></td><td>執行者 (Executor) + 稽核者 (Auditor)</td><td>實作與異廠商獨立稽核成對協作，未過 <code>PASS</code> 不得合併</td><td><strong>是</strong></td></tr></tbody></table></div>
+<div class="callout tip"><p><strong>提示</strong>：主視窗和子視窗共用完全相同的會話模型——相同的佇列、編輯/復原、時間線與生命週期保障，區別僅在於父子歸屬關係與版面配置。</p></div>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><div></div><a class="pager-card next" href="#ch2"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 2 章 · 安裝與自架設部署</span></a></nav></section>
+<section class="chapter" id="ch2-sec"><h2 id="ch2">第 2 章 · 安裝與自架設部署<a class="heading-anchor" href="#ch2" aria-label="Link">#</a></h2>
+<h3 id="s2-1">2.1 用戶端下載入口<a class="heading-anchor" href="#s2-1" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>平台</th><th>下載與安裝方式</th></tr></thead><tbody><tr><td><strong>Web 工作台</strong></td><td>造訪線上體驗實例 <code>https://app.im.codes</code> 或你自架設的網域（手機與桌面版同樣支援填入該中繼或自架設位址登入）</td></tr><tr><td><strong>iOS / iPadOS / Apple Watch</strong></td><td>App Store 搜尋 <strong>IM.codes</strong>（支援鎖定畫面通知下拉核准與腕上語音回覆）</td></tr><tr><td><strong>Android</strong></td><td>Google Play 版本：<code>https://im.codes/api/downloads/latest/android-with-fcm</code>；無 GMS 版本：<code>https://im.codes/api/downloads/latest/android-without-fcm</code></td></tr><tr><td><strong>macOS 桌面版</strong></td><td>Apple Silicon（<code>.pkg</code>）：<code>https://im.codes/api/downloads/latest/desktop-mac</code>；Intel（<code>.pkg</code>）：<code>https://im.codes/api/downloads/latest/desktop-mac-intel</code></td></tr><tr><td><strong>Windows 桌面版</strong></td><td><code>.exe</code> 安裝檔：<code>https://im.codes/api/downloads/latest/desktop-win</code></td></tr><tr><td><strong>Linux 桌面版</strong></td><td><code>.deb</code>：<code>https://im.codes/api/downloads/latest/desktop-linux-deb</code>；<code>.sh</code>：<code>https://im.codes/api/downloads/latest/desktop-linux-sh</code></td></tr><tr><td><strong>歷史版本</strong></td><td><a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">https://github.com/im4codes/imcodes/releases</a></td></tr></tbody></table></div>
+<div class="callout warn"><p><strong>警告</strong>：共享體驗/中繼實例 <code>https://app.im.codes</code> 僅用於臨時功能試用與快速體驗，不保證在線率且可能限流。任何正式開發、團隊協作或敏感業務，請務必部署到你自己的伺服器上。</p></div>
+<h3 id="s2-2">2.2 安裝命令列 CLI（無頭 Linux / 自架設伺服端 / 進階情境）<a class="heading-anchor" href="#s2-2" aria-label="Link">#</a></h3>
+<div class="callout tip"><p><strong>提示</strong>：日常辦公電腦（macOS / Windows / 桌面 Linux）直接安裝第 2.1 節對應的 <strong>IM.codes 桌面版</strong>並登入即可自動完成工作節點綁定，無須手動安裝 CLI；僅無桌面 Linux 伺服器、自架設中繼伺服器或命令列使用者需要執行以下步驟。</p></div>
+<p><strong>Linux / macOS：</strong></p>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">複製</button></div><pre><code class="lang-bash">curl -fsSL https://im.codes/install.sh | bash
+# 備選安裝方式
+npm install -g imcodes</code></pre></div>
+<p><strong>Windows（PowerShell，無須 WSL）：</strong></p>
+<div class="code-block"><div class="code-head"><span>powershell</span><button type="button" class="copy-btn">複製</button></div><pre><code class="lang-powershell">irm https://im.codes/install.ps1 | iex
+# 備選安裝方式
+npm install -g imcodes</code></pre></div>
+<h3 id="s2-3">2.3 三行命令一鍵自架設（推薦）<a class="heading-anchor" href="#s2-3" aria-label="Link">#</a></h3>
+<p>準備一台已安裝 Docker 且已有網域解析指向的伺服器：</p>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">複製</button></div><pre><code class="lang-bash">curl -fsSL https://im.codes/install.sh | bash
+mkdir imcodes &amp;&amp; cd imcodes
+imcodes setup --domain imc.example.com</code></pre></div>
+<p>該命令會自動完成以下步驟並在末尾印出管理員登入憑證：</p>
+<ol><li>產生 <code>.env</code>（隨機簽章金鑰與資料庫密碼）與 <code>docker-compose.yml</code>；</li><li>啟動 PostgreSQL（<code>pgvector/pgvector:pg18</code>）、IM.codes Server 與自動簽發 HTTPS 憑證的 Caddy；</li><li>建立管理員帳號並自動綁定本機 Daemon。</li></ol>
+<h3 id="s2-4">2.4 手動 Docker Compose 部署<a class="heading-anchor" href="#s2-4" aria-label="Link">#</a></h3>
+<p>如果你需要自訂連接埠、反向代理或資料庫設定：</p>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">複製</button></div><pre><code class="lang-bash">git clone https://github.com/im4codes/imcodes.git &amp;&amp; cd imcodes
+./gen-env.sh imc.example.com    # 自動產生 .env 並印出初始管理員密碼
+docker compose up -d</code></pre></div>
+<p>開啟瀏覽器造訪 <code>https://imc.example.com</code>，使用 <code>admin</code> 與終端機印出的密碼登入，隨後立即在「設定 → 安全」中綁定 Passkey 通行金鑰。</p>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch1"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 1 章 · 產品全景與核心概念</span></a><a class="pager-card next" href="#ch3"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 3 章 · 綁定工作節點、啟動新對話與多機接入</span></a></nav></section>
+<section class="chapter" id="ch3-sec"><h2 id="ch3">第 3 章 · 綁定工作節點、啟動新對話與多機接入<a class="heading-anchor" href="#ch3" aria-label="Link">#</a></h2>
+<p>工作節點（Daemon）運行在你寫程式碼、跑維運腳本或託管 AI 代理的電腦上。日常辦公電腦直接裝桌面版登入即可自動完成，上線後立即就能啟動第一個主對話。</p>
+<h3 id="s3-1">3.1 日常辦公電腦：安裝桌面 App，登入後自動綁定（推薦）<a class="heading-anchor" href="#s3-1" aria-label="Link">#</a></h3>
+<ol><li>按第 2.1 節下載安裝對應系統的 <strong>IM.codes 桌面用戶端</strong>（macOS / Windows / Linux 桌面版）；</li><li>開啟應用，選擇或新增伺服器位址（<code>https://app.im.codes</code> 或你的自架設網域）並登入帳號；</li><li><strong>登入成功後，桌面版會自動將本機綁定為工作節點並註冊背景自啟服務</strong>，無須手動執行命令列，立即就能在左側看到本機並新建 AI 會話；</li><li>如需將本機換綁到其他伺服器或帳號，點擊桌面版頂部選單 <strong>「伺服器 → 重新綁定本機 / 綁定本機…」</strong>（若先前已綁定其他伺服器，彈窗可選擇「保留原有」或「取代」）。</li></ol>
+<h3 id="s3-2">3.2 啟動新對話（推薦「一專案一主對話」）<a class="heading-anchor" href="#s3-2" aria-label="Link">#</a></h3>
+<p>節點上線後，點擊頂部標籤欄或左側伺服器列表旁的 <strong><code>+</code></strong>，開啟 <strong>「啟動新會話」</strong> 彈窗即可新建一個主對話（Main Session / Brain）：</p>
+<ol><li>填寫 <strong>「專案名稱」</strong>，並點擊 <strong>「瀏覽」</strong> 選擇對應的 <strong>「工作目錄」</strong>（如需拉取新倉庫，可直接填寫選用的 <strong>「Git remote 位址」</strong>，守護行程會自動 <code>git clone</code> 到工作目錄後再啟動會話）；</li><li>選擇 <strong>「Agent 類型」</strong>（18 種原生 SDK / ACP 任選，也可綁定第 5.3 節設定的 <strong>API Provider / BYOK 預設</strong>）；</li><li>點擊 <strong>「啟動」</strong>，主對話立即上線並自動關聯該倉庫的專案身分與歷史記憶。</li></ol>
+<div class="callout tip"><p><strong>核心最佳實踐 · 一專案一主對話</strong>：每一個主對話（Brain）<strong>盡量只負責一個獨立專案，或緊密關聯的一組小專案</strong>——這樣工作目錄、專案身分規矩、專案記憶與上下文邊界完全清晰，AI 更專注、不串味，<strong>穩定性最高且最不容易出錯</strong>。如果需要同時管理多個不相關的專案，不要硬塞進同一個主對話，直接點 <strong><code>+</code> 各自啟動獨立的新主對話</strong>，再透過第 7.1 節的<strong>聚合工作台</strong>或<strong>全域任務模式</strong>把多個主對話收進同一視野統一指揮即可。</p></div>
+<h3 id="s3-3">3.3 純無頭 Linux 伺服器：使用 imcodes bind 手動綁定<a class="heading-anchor" href="#s3-3" aria-label="Link">#</a></h3>
+<p>對於沒有圖形介面、專門透過 SSH 跑 AI 代理的 Linux 伺服器或雲端主機，安裝 <code>imcodes</code> CLI（見第 2.2 節）後，在 Web 管理台點擊新增伺服器取得綁定連結並執行：</p>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">複製</button></div><pre><code class="lang-bash"># 綁定到自架設實例（推薦）
+imcodes bind https://imc.example.com/bind/&lt;api-key&gt;
+
+# 或綁定到線上體驗實例
+imcodes bind https://app.im.codes/bind/&lt;api-key&gt;</code></pre></div>
+<div class="callout tip"><p><strong>提示</strong>：綁定成功後會自動註冊系統背景服務並開機自啟；憑證僅儲存在本機 <code>~/.imcodes/server.json</code>，切勿提交到任何程式碼倉庫。</p></div>
+<h3 id="s3-4">3.4 多機接入與單機多系統使用者拆分<a class="heading-anchor" href="#s3-4" aria-label="Link">#</a></h3>
+<ul><li><strong>多台實體機/雲端主機</strong>：有桌面的辦公機直接裝桌面版登入，無頭 Linux 伺服器執行 <code>imcodes bind &lt;連結&gt;</code>，上線後會自動匯入左側多機側邊欄並共用同一專案空間。</li><li><strong>只有一台辦公電腦也能翻倍吞吐</strong>：在同一台電腦上新增多個作業系統使用者（例如 <code>dev-a</code>、<code>dev-b</code>），分別為每個系統使用者登入不同的 AI 帳號並運行獨立的 <code>imcodes bind</code>，即可實現帳號與會話隔離、並行吞吐翻倍。</li></ul>
+<h3 id="s3-5">3.5 升級與服務維護<a class="heading-anchor" href="#s3-5" aria-label="Link">#</a></h3>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">複製</button></div><pre><code class="lang-bash"># 命令列一鍵升級工作節點
+imcodes upgrade
+
+# Windows 自動升級後若守護行程未自啟，重建看門狗與排程工作
+imcodes repair-watchdog</code></pre></div>
+<p>你也可以直接在 Web 工作台中向在線工作節點下發<strong>遠端升級</strong>指令。</p>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch2"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 2 章 · 安裝與自架設部署</span></a><a class="pager-card next" href="#ch4"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 4 章 · 本機遠端控制與受控節點（Controlled Nodes &amp; Remote Computer Use）</span></a></nav></section>
+<section class="chapter" id="ch4-sec"><h2 id="ch4">第 4 章 · 本機遠端控制與受控節點（Controlled Nodes &amp; Remote Computer Use）<a class="heading-anchor" href="#ch4" aria-label="Link">#</a></h2>
+<p>受控節點（<code>imcodes-edge</code>）用於把<strong>本機或位於家庭/機房/公司內網的 Windows、macOS、Linux 電腦</strong>接入你的中繼伺服器（無須公網 IP），供 AI 或你自己直接執行命令、互傳檔案、連接埠轉發、視覺/UI 樹操作螢幕與開啟 4K 遠端桌面。</p>
+<div class="callout"><p><strong>概念區分</strong>：個人工作節點（Daemon）隨桌面版登入自動綁定、負責運行 AI 會話；本機<strong>遠端控制 / 受控節點</strong>屬於系統級遠端存取能力，按需授權提權開啟一次即可，兩者獨立運行互不衝突。</p></div>
+<h3 id="s4-1">4.1 如何啟動本機的遠端控制（三種原生入口）<a class="heading-anchor" href="#s4-1" aria-label="Link">#</a></h3>
+<ol><li><strong>桌面版頂部選單一鍵開啟（推薦）</strong>：<ul><li>登入 IM.codes 桌面用戶端後，點擊頂部選單列 <strong>「伺服器 → 啟用受控節點（管理員權限）…」</strong>；</li><li>確認一次系統管理員授權（macOS 密碼/Touch ID、Windows UAC、Linux <code>pkexec</code>/<code>sudo</code>），用戶端會自動下載、安裝並認領本機；</li><li>完成後選單會顯示 <strong>「受控節點已綁定 (<code>&lt;nodeId&gt;</code>)」</strong>；如切換了伺服器，選單會提示 <strong>「換綁受控節點…」</strong>，點擊 <strong>「提權並換綁」</strong> 即可切換。</li></ul></li><li><strong>對話介面「目標電腦」選單隨用隨開</strong>：<ul><li>在桌面用戶端對話區域點擊 <strong>「目標電腦（預設：Agent 節點）」</strong> → 在 <strong>「這台電腦」</strong> 下直接點擊 <strong>「啟用本機控制」</strong>；</li><li>通過管理員授權並等待「已安裝，正在等待本機上線…」完成後，即可直接點 <strong>「遠端桌面」</strong> 檢視操控本機，或讓 AI 視覺/UI 樹直接控制這台電腦。</li></ul></li><li><strong>Web / 已綁定節點面板遠端開啟（含遠端機與鎖定畫面控制）</strong>：<ul><li>對已接入的工作節點，點擊節點上的 <strong>「遠端控制」→「啟用遠端控制」</strong>，由工作節點自動下載並設定遠桌元件；</li><li>Windows 如需在系統<strong>鎖定畫面 / 登入畫面</strong>也能遠端操作，點擊 <strong>「啟用登入畫面」</strong> 並完成一次管理員授權安裝；</li><li>Linux 若未設定免密 <code>sudo</code>，介面會直接提供 Ubuntu/Debian 與 CentOS/RHEL 的一鍵複製安裝命令；</li><li>如某台內網電腦只需被遠控、不需要跑 AI 會話，直接安裝對應系統的受控節點程式並完成裝置認領即可（僅持裝置級憑證，不保存個人完整權限）。</li></ul></li></ol>
+<h3 id="s4-2">4.2 啟用後的系統權限、白名單與隱私開關<a class="heading-anchor" href="#s4-2" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>作業系統</th><th>必配項</th><th>說明</th></tr></thead><tbody><tr><td><strong>macOS</strong></td><td>螢幕錄製 + 輔助使用（選用完全磁碟取用權）</td><td>在 <strong>系統設定 → 隱私權與安全性</strong> 中同時允許 <strong><code>aiDesk.to by IM.codes</code></strong> 的「螢幕錄製」（僅觀看）與「輔助使用」（解鎖鍵鼠與 UI 樹控制）。<strong>排坑提示</strong>：若已勾選但仍顯示未就緒，請先取消勾選再重新勾選，並重新開啟本機遠端桌面輔助程式（清除舊版應用記錄快取）。</td></tr><tr><td><strong>Windows</strong></td><td>放行 <code>C:\ProgramData\imcodes-node\</code></td><td>如被安全/防毒軟體攔截安裝、運行或自動升級，將該目錄加入信任白名單；如需操控登入/鎖定畫面，按介面提示點 <strong>「啟用登入畫面」</strong> 完成管理員授權。</td></tr><tr><td><strong>Linux</strong></td><td>無頭/桌面環境均支援</td><td>遠端命令執行、檔案傳輸、連接埠轉發在無桌面伺服器同樣可用；圖形化遠桌與遠端 Computer Use 需存在桌面會話或虛擬顯示服務（<code>Xvfb</code>）。</td></tr></tbody></table></div>
+<div class="callout"><p><strong>本機隱私隨時暫停</strong>：任何時候你都可以在本機一鍵<strong>暫停遠端存取</strong>——暫停期間該裝置會拒絕所有新的檢視與控制請求，直到你在本機主動恢復。</p></div>
+<h3 id="s4-3">4.3 分組權限與四大日常能力<a class="heading-anchor" href="#s4-3" aria-label="Link">#</a></h3>
+<p>進入 <strong>「受控節點 → 群組」</strong> 可建立全域群組、管理成員並將多台機器拖入群組：</p>
+<ul><li>群組設定一次後，同時複用於<strong>遠端桌面即時協作</strong>與<strong>雲文件共用權限</strong>；</li><li>隨時可在設定中<strong>停用或撤銷</strong>任意單個受控節點憑證；</li><li>在聊天輸入框中輸入 <code>^</code> 即可選擇並引用目標受控節點——無論是在<strong>輸入框內</strong>還是<strong>聊天記錄中</strong>，系統都會自動將其解析為帶在線狀態與圖示的可互動膠囊（點擊即可開啟遠端桌面或一鍵複製/引用）。</li></ul>
+<figure class="guide-figure"><img src="./assets/zh/03-controlled-nodes-ocu.webp" alt="受控節點管理面板、全域群組、聊天記錄五類解析膠囊與輸入框即時內聯膠囊實錄" loading="lazy" decoding="async"><figcaption>受控節點管理面板、全域群組、聊天記錄五類解析膠囊與輸入框即時內聯膠囊實錄</figcaption></figure>
+<div class="table-wrap"><table><thead><tr><th>工具 / 能力</th><th>典型用法</th></tr></thead><tbody><tr><td><strong><code>exec_remote</code></strong></td><td>在指定受控節點上直接執行 shell/PowerShell 命令並即時回傳結束代碼與輸出</td></tr><tr><td><strong>檔案互傳</strong></td><td><code>send_file_to_machine</code> / <code>fetch_file_from_machine</code> 雙向跨內網安全傳檔案</td></tr><tr><td><strong>連接埠轉發</strong></td><td><code>port_forward_open</code> 將遠端內網連接埠（如資料庫或預覽服務）按需對應至目前環境</td></tr><tr><td><strong>遠端 Computer Use（視覺 + UI 樹）</strong></td><td><code>computer_use_call</code> 結合截圖視覺與系統原生 UI 樹遠端批次操作桌面應用與瀏覽器</td></tr></tbody></table></div>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch3"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 3 章 · 綁定工作節點、啟動新對話與多機接入</span></a><a class="pager-card next" href="#ch5"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 5 章 · 切換模型、BYOK 與執行池設定</span></a></nav></section>
+<section class="chapter" id="ch5-sec"><h2 id="ch5">第 5 章 · 切換模型、BYOK 與執行池設定<a class="heading-anchor" href="#ch5" aria-label="Link">#</a></h2>
+<p>IM.codes 採用<strong>全原生 SDK / ACP 傳輸串流架構</strong>：所有 AI 代理均直接走原生 SDK、ACP 或網路串流協定，原生呈現結構化工具卡片、進度回執與即時串流文字。</p>
+<h3 id="s5-1">5.1 支援的代理執行期清單<a class="heading-anchor" href="#s5-1" aria-label="Link">#</a></h3>
+<p>目前支援 <strong>18 種全原生 Transport SDK / ACP 代理執行期</strong>：</p>
+<div class="table-wrap"><table><thead><tr><th>分類</th><th>執行期識別碼（Agent Type）</th></tr></thead><tbody><tr><td><strong>旗艦 / 國際主流 SDK</strong></td><td><code>agy-sdk</code>（Antigravity CLI）、<code>claude-code-sdk</code>、<code>codex-sdk</code>、<code>copilot-sdk</code>、<code>cursor-headless</code>、<code>grok-sdk</code></td></tr><tr><td><strong>開放與區域生態 SDK &amp; ACP</strong></td><td><code>qoder-sdk</code>、<code>opencode-sdk</code>、<code>kimi-sdk</code>、<code>hermes-acp</code>、<code>deepseek-harness</code>、<code>pi</code>、<code>muse-code-sdk</code>、<code>codebuddy-cn</code>、<code>codebuddy-international</code>、<code>trae-cli</code>、<code>doubao-cli</code>、<code>qwen</code></td></tr></tbody></table></div>
+<h3 id="s5-2">5.2 會話內秒切模型、思考檔位與內建授權登入<a class="heading-anchor" href="#s5-2" aria-label="Link">#</a></h3>
+<ol><li>開啟任意會話頂部的模型選擇器（Quick Switch）；</li><li>選擇目標 SDK 與具體模型（例如將主力視窗設為高推理模型，將文件/小改動切至經濟模型）；</li><li>切換後會話上下文、任務狀態與側邊欄位置保持連續。</li></ol>
+<div class="callout tip"><p><strong>內建 Provider 登入授權</strong>：若所選模型尚未登入，聊天介面會自動彈出 <strong>「登入 <code>&lt;provider&gt;</code>」</strong> 提示卡片——點擊 <strong>「立即登入」</strong>，即可直接用<strong>手機掃碼</strong>、點 <strong>「開啟登入頁面」</strong> 查看<strong>裝置驗證碼</strong>，或在無頭伺服器上將 <code>http://localhost/...</code> 回呼 URL / 授權碼貼回輸入框點擊 <strong>「提交驗證」</strong>；完成後無須重啟終端機即可重發訊息。</p></div>
+<h3 id="s5-3">5.3 BYOK（自訂 API）設定全流程（支援一鍵匯入 / 匯出）<a class="heading-anchor" href="#s5-3" aria-label="Link">#</a></h3>
+<p>如果你想接入自己的中繼站、私有部署大型模型或自訂 Anthropic / OpenAI 相容介面（支援三種協定：<strong>Anthropic 相容 <code>/v1/messages</code></strong>、<strong>OpenAI 相容 <code>/chat/completions</code></strong>、<strong>OpenAI Responses <code>/responses</code></strong>）：</p>
+<ol><li>在工具列或快速切換選單點擊 <strong>「BYOK」</strong>（或 <strong>「管理 BYOK」</strong>），開啟 <strong>「BYOK 設定」</strong> 管理器；</li><li><strong>方式 A · 一鍵匯入設定（推薦，免手動逐項填寫）</strong>：<ul><li>在編輯區點擊匯入入口，直接點 <strong>「從剪貼簿貼上」</strong>，或將現成的 <strong><code>Codex config.toml</code></strong> / <strong><code>Preset JSON</code></strong> 貼入文字框後點擊 <strong>「解析並填入」</strong>；</li><li>系統會自動識別 API 協定、Base URL、API Key、模型名稱、自訂 HTTP 標頭、Review 模型與環境變數；已儲存的預設同樣支援一鍵<strong>匯出 JSON 至剪貼簿</strong>，跨機直接複用。</li></ul></li><li><strong>方式 B · 手動新增 / 編輯</strong>：<ul><li>填寫 <strong>BYOK 名稱</strong>（如 <code>MiniMax</code>）、選擇 <strong>API 協定</strong>、填入 <strong>API Base URL</strong> 與 <strong>API Key</strong>（範例佔位：<code>&lt;api-key&gt;</code>）；</li><li>點擊 <strong>「探索模型」</strong> 可自動拉取遠端可用模型列表，也可按需設定上下文視窗、自訂 HTTP 標頭、環境變數與初始化訊息；</li></ul></li><li>點擊 <strong>「儲存 BYOK」</strong> 寫入目前守護行程本機（<code>~/.imcodes/cc-presets.json</code>；如多端同時編輯，介面會自動重新整理最新列表並提示衝突重試）；</li><li>在模型快切選單中勾選 <strong>「BYOK」篩選開關</strong>（僅顯示支援 BYOK / 自訂 API 的 SDK），選擇設定後點擊 <strong>「切換 BYOK 並重啟」</strong> 即可生效。</li></ol>
+<div class="callout warn"><p><strong>注意</strong>：<code>BYOK</code> 列表按守護行程獨立同步；首次開啟若顯示「正在同步 BYOK 列表…」，請等待重新整理完成後再儲存。另請注意 Codex 僅支援 <strong>OpenAI Responses (<code>/responses</code>)</strong> 或 <strong>Anthropic 相容</strong> 預設，不支援 <code>/chat/completions</code> 協定。</p></div>
+<h3 id="s5-4">5.4 設定執行池（開發池 + 經濟池）與 7 天額度均衡<a class="heading-anchor" href="#s5-4" aria-label="Link">#</a></h3>
+<p>開啟 <strong>「監督與稽核設定（Supervision &amp; Audit Settings）」</strong>，即可為帳號或單台裝置設定雙層執行池：</p>
+<ul><li><strong>開發執行池（Primary）</strong>：勾選高能力模型並指派 <code>executor</code>（執行者）與 <code>auditor</code>（稽核者）角色，建議分屬<strong>不同廠商</strong>以打破單家盲區；</li><li><strong>經濟執行池（Economy）</strong>：用於邊界清晰的小改動、測試夾具、文件摘要與常規排查，降低主力模型消耗；</li><li><strong>裝置級覆寫</strong>：預設繼承帳號級全域設定；如需為某台機器單獨客製，勾選裝置覆寫選項；</li><li><strong>7 天額度自動均衡</strong>：當多台節點在線並共用同一專案時，主控會自動掃描各節點 7 天真實餘量（優先參考 <code>7d</code>，<code>5h</code> 僅作短期突發參考），按餘量充裕度優先派任務。</li></ul>
+<figure class="guide-figure"><img src="./assets/zh/05-execution-pool.webp" alt="開發執行池與經濟執行池多模型角色設定介面" loading="lazy" decoding="async"><figcaption>開發執行池與經濟執行池多模型角色設定介面</figcaption></figure>
+<figure class="guide-figure"><img src="./assets/zh/04-quota-7d-balance.webp" alt="多伺服器 7 天額度自動均衡與跨節點路由檢視" loading="lazy" decoding="async"><figcaption>多伺服器 7 天額度自動均衡與跨節點路由檢視</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch4"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 4 章 · 本機遠端控制與受控節點（Controlled Nodes &amp; Remote Computer Use）</span></a><a class="pager-card next" href="#ch6"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 6 章 · 派發任務、右側任務欄、全域任務模式與四級身分</span></a></nav></section>
+<section class="chapter" id="ch6-sec"><h2 id="ch6">第 6 章 · 派發任務、右側任務欄、全域任務模式與四級身分<a class="heading-anchor" href="#ch6" aria-label="Link">#</a></h2>
+<h3 id="s6-1">6.1 三種派任務入口<a class="heading-anchor" href="#s6-1" aria-label="Link">#</a></h3>
+<ol><li><strong>對話模式自然派任務</strong>：直接在主視窗（Brain）像跟資深搭檔說話一樣描述需求。主視窗會先讀程式碼與日誌、明確方向，再新建或熱複用一等子視窗（<code>pair_create</code>）執行，必要時透過 <code>dependsOn</code> 排定依賴佇列。</li><li><strong>右側任務欄（Task Sidebar）</strong>：在對話介面右側即時追蹤「執行中 / 稽核中 / 返工 / 排隊 / 等待決策」的全部任務，支援展開/收合實作與稽核雙核取方塊清單，並支援<strong>自動摺疊</strong>以騰出閱讀空間。</li><li><strong>全域任務模式（Global Task Mode）</strong>：當你同時推進幾十個跨伺服器任務時，一鍵切換全域任務看板，所有任務以卡片形式按狀態與專案排布，掃一眼即可分辨誰在推進、誰被阻斷、誰待你拍板。</li></ol>
+<figure class="guide-figure"><img src="./assets/zh/06-global-task-mode.webp" alt="全域任務模式：跨 6 台伺服器並行任務看板" loading="lazy" decoding="async"><figcaption>全域任務模式：跨 6 台伺服器並行任務看板</figcaption></figure>
+<h3 id="s6-2">6.2 跨廠商獨立互審與自動返工<a class="heading-anchor" href="#s6-2" aria-label="Link">#</a></h3>
+<p>IM.codes 的核心品質防線是 <strong>Executor（執行）與 Auditor（稽核）雙視窗互審</strong>：</p>
+<ul><li>執行者完成後提交改動與驗證證據，稽核者獨立核查邊界條件與回歸風險；</li><li>發現阻斷級 <code>P0</code> 問題時直接退回 <code>REWORK</code> 並要求補齊反例測試，直到全部清單綠燈才可 <code>PASS</code>；</li><li>若某稽核視窗在授權任務上藉故拖延或卡死，主控可自動呼叫 <code>pair_reassign</code> <strong>換節點繼續推進</strong>，無須你手動盯哨重啟。</li></ul>
+<figure class="guide-figure"><img src="./assets/zh/07-audit-p0-blocking.webp" alt="跨廠商獨立稽核攔截 P0 阻斷缺陷並退回返工實錄" loading="lazy" decoding="async"><figcaption>跨廠商獨立稽核攔截 P0 阻斷缺陷並退回返工實錄</figcaption></figure>
+<h3 id="s6-3">6.3 進階協作模式：OpenSpec 規範交付與 Team 多模型討論<a class="heading-anchor" href="#s6-3" aria-label="Link">#</a></h3>
+<p>除了日常最常用的「任務對（Task Pairs）」，IM.codes 還內建了面向更重、更難工程情境的兩種進階模式，按任務複雜度按需選用：</p>
+<div class="table-wrap"><table><thead><tr><th>模式</th><th>適用情境</th><th>核心用法與實操建議</th></tr></thead><tbody><tr><td><strong>任務對（Task Pairs）</strong></td><td><strong>絕大多數日常與中小開發/維運任務</strong></td><td>輕量高效，主控拆任務 + 隔離 worktree + 跨廠商獨立稽核，<strong>平時中小任務用任務對基本就完全夠了</strong></td></tr><tr><td><strong>OpenSpec 全流程</strong></td><td><strong>長週期、跨模組的複雜功能開發</strong></td><td>支援 <strong>OpenSpec 規範的建立（提案 / 設計 / 規格 / 任務清單）、多輪規範與實作稽核、以及自動化分段交付</strong>，先對齊設計再推進程式碼，避免大工程跑偏</td></tr><tr><td><strong>Team 多模型討論</strong></td><td><strong>超複雜難題 / 一時沒頭緒的硬骨頭</strong></td><td>可拉著<strong>多個模型、多個廠商一起開會討論</strong>（如多輪辯論、方案評審、尋找盲區）；隨著主力模型能力持續增強，<strong>日常開發一般已經很少用到，但遇到實在解決不了、拿不準架構取捨的問題時非常值得一試</strong></td></tr></tbody></table></div>
+<h3 id="s6-4">6.4 四級身分（四級系統級規範提示詞）<a class="heading-anchor" href="#s6-4" aria-label="Link">#</a></h3>
+<p>IM.codes 將長期規矩固化在<strong>四級身分</strong>中——這是<strong>系統級常駐規範提示詞</strong>，不隨對話上下文壓縮而遺失，AI 也不會忽略：</p>
+<div class="table-wrap"><table><thead><tr><th>層級</th><th>作用域</th><th>典型內容</th></tr></thead><tbody><tr><td><strong>使用者身分 (User)</strong></td><td>全域跨專案、跨伺服器</td><td>個人溝通習慣、合規紅線、全域禁止項</td></tr><tr><td><strong>專案身分 (Project)</strong></td><td>目前倉庫（同帳號下跨機自動同步）</td><td>架構鐵律、測試命令、程式碼規範、跨機協作拓撲</td></tr><tr><td><strong>會話身分 (Session)</strong></td><td>僅目前單視窗/單機</td><td><strong>自訂個人化智能體與專屬工作流</strong>：為單一視窗客製專屬角色人設、固定 SOP 步驟與輸出格式（如安全稽核專家、發佈值班官、內容總編或客製自動化工作流），不污染專案/全域規矩</td></tr><tr><td><strong>任務對身分 (Pair)</strong></td><td>僅綁定目前單一任務</td><td>本輪臨時環境限制、關鍵交接結論（任務結束後自動隔離）</td></tr></tbody></table></div>
+<div class="callout tip"><p><strong>提示</strong>：歷史除錯經歷與決策過程寫入「專案記憶（Memory）」按需檢索，活躍硬規矩才放進四級身分，既省 Token 又永不失憶。</p></div>
+<h3 id="s6-5">6.5 <code>/handoff</code> 秒清上下文與跨機/跨模型無縫交接<a class="heading-anchor" href="#s6-5" aria-label="Link">#</a></h3>
+<ul><li><strong><code>/handoff</code>（核心必會命令，比 <code>/compact</code> 壓縮快得多）</strong>：當單視窗對話變長、回應變慢或上下文接近上限時，直接發送 <strong><code>/handoff</code></strong> —— 系統立即新開乾淨上下文，並<strong>基於最近歷史快速完成進度交接</strong>，比等待長歷史壓縮快得多；原有對話仍完整留在時間線中，四級身分自動常駐不遺失，隨時也可透過 <code>session_history</code> 按需回查細節。</li><li><strong>跨 SDK 切換自動交接</strong>：在模型選擇器中跨廠商切換 SDK（<strong>「切換並 Handoff」</strong>）時，同樣自動帶走目前上下文與任務狀態無縫續跑。</li><li><strong>額度用光跨機秒接手</strong>：當某台機器主力帳號觸達上限時，另一台機器或另一個專案的主控可直接呼叫 <code>session_history</code> / <code>collab_send</code> 讀取完整聊天記錄與現場摘要，<strong>零複述無縫接手</strong>繼續推進。</li></ul>
+<h3 id="s6-6">6.6 輸入框快捷符號與五類內聯引用膠囊<a class="heading-anchor" href="#s6-6" aria-label="Link">#</a></h3>
+<p>在桌面版或網頁版輸入框內直接輸入以下符號即可喚起補全選單：</p>
+<div class="table-wrap"><table><thead><tr><th>符號</th><th>用途</th><th>規範標記 / 範例</th></tr></thead><tbody><tr><td><code>/</code></td><td>斜線命令</td><td><strong><code>/handoff</code></strong>（清空上下文秒交接，比壓縮更快）、<code>/compact</code>、<code>/stop</code>、<code>/model</code></td></tr><tr><td><code>#</code></td><td>快捷短語（Snippets）</td><td><code>#review</code>、常用排查範本</td></tr><tr><td><code>@</code></td><td>引用專案檔案 / 派發給 Agent</td><td><code>@src/app.tsx</code>、<code>@@all+</code>（團隊廣播）</td></tr><tr><td><code>;</code></td><td>引用私密別名（全程自動去識別）</td><td><code>;;(prod-eu-01)</code>（僅顯示名稱，絕不暴露密文）</td></tr><tr><td><code>^</code></td><td>引用受控節點 / 遠桌主機</td><td><code>^^(&lt;nodeId&gt;)-(&lt;name&gt;)</code> 或 <code>[RemoteDesktop: …]</code></td></tr><tr><td><code>:</code></td><td>引用伺服器節點</td><td><code>::(&lt;serverId&gt;)-(&lt;name&gt;)</code></td></tr><tr><td><code>$</code></td><td>引用 Agent 技能（Skills）</td><td><code>$$(&lt;skillName&gt;)</code></td></tr><tr><td><code>&amp;</code></td><td>引用雲文件</td><td>選取後自動插入雲文件膠囊（保留文件名稱與 <code>docId</code>）</td></tr><tr><td><code>%</code></td><td>引用任務</td><td>關聯歷史或進行中的任務卡片</td></tr></tbody></table></div>
+<div class="callout tip"><p><strong>聊天記錄與輸入框同款內聯膠囊</strong>：<strong>雲文件、受控節點/遠桌主機、伺服器、Agent 技能、私密別名</strong>這 5 類引用，在<strong>聊天記錄</strong>中會自動解析為可互動膠囊並統一提供「複製 / 引用」按鈕（拖選複製自動還原規範標記）；在<strong>輸入框</strong>內也會即時算繪為同款原子膠囊，按 <code>Backspace</code> / <code>Delete</code> 或行動端退格鍵即可<strong>整塊原子刪除</strong>不留半截殘碼，發送與草稿儲存自動還原完整標記，且不干擾中文輸入法組字輸入。</p></div>
+<h3 id="s6-7">6.7 頂部交付物欄（Deliverables）<a class="heading-anchor" href="#s6-7" aria-label="Link">#</a></h3>
+<p>AI 產出的影片、報告、圖片、壓縮包與雲文件會自動彙總到頂部 <strong>「最近交付物（Recent Deliverables）」</strong>，支援按「全部 / 本機 / 目前專案 / 目前會話」與檔案類型篩選，一鍵<strong>預覽、下載、在資料夾中定位、複製路徑、固定或跳轉來源訊息</strong>。</p>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch5"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 5 章 · 切換模型、BYOK 與執行池設定</span></a><a class="pager-card next" href="#ch7"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 7 章 · 聚合工作台、側邊欄固定與多窗高效工作台</span></a></nav></section>
+<section class="chapter" id="ch7-sec"><h2 id="ch7">第 7 章 · 聚合工作台、側邊欄固定與多窗高效工作台<a class="heading-anchor" href="#ch7" aria-label="Link">#</a></h2>
+<h3 id="s7-1">7.1 聚合工作台（跨伺服器 / 多專案一站直達）<a class="heading-anchor" href="#s7-1" aria-label="Link">#</a></h3>
+<p><strong>聚合工作台（<code>Workspace</code>）</strong> 是 IM.codes 最核心的日常效率入口之一：哪怕你只用一台辦公電腦並行跑多個專案，或是同時管理公司、家裡和雲端的多台伺服器，都<strong>無須在左側伺服器列表來回切換</strong>——把常用的主會話直接收進同一個聚合頂欄標籤，跨機一鍵直達切換。</p>
+<div class="table-wrap"><table><thead><tr><th>操作</th><th>介面入口 / 按鈕</th><th>說明</th></tr></thead><tbody><tr><td><strong>單會話快速加入</strong></td><td>會話選單 → <strong>「加入聚合工作台」</strong></td><td>直接將目前主會話釘入跨服聚合頂欄</td></tr><tr><td><strong>批次檢索勾選</strong></td><td>聚合頂欄 <strong>「新增會話」</strong> → <strong>「新增主會話到聚合工作台」</strong></td><td>支援按伺服器或會話名搜尋勾選；支援收錄他人共用的主會話（帶 <strong>「共用」</strong> 角標），頂部即時顯示 <strong>「已收錄 N 個會話」</strong>，點 <strong>「完成」</strong> 儲存</td></tr><tr><td><strong>調整標籤順序</strong></td><td><strong>「拖曳排序」</strong></td><td>滑鼠直接拖曳調整頂欄標籤順序，觸控端支援長按拖曳</td></tr><tr><td><strong>定位宿主機器</strong></td><td>標籤選單 → <strong>「跳轉至所屬伺服器」</strong></td><td>一鍵切回該會話所在的原始伺服器檢視</td></tr><tr><td><strong>精簡頂欄</strong></td><td>標籤選單 → <strong>「移出聚合工作台」</strong></td><td>僅從聚合檢視移除，不會停止或刪除原會話</td></tr></tbody></table></div>
+<ul><li><strong>離線與重連容錯</strong>：當某台機器臨時離線或正在重啟時，聚合工作台僅在該標籤上標註 <strong>「伺服器離線」</strong> / <strong>「正在連線...」</strong> / <strong>「等待守護行程回應...」</strong> 並提供單標籤 <strong>「重試」</strong> 按鈕，<strong>完全不影響其他在線機器會話正常收發訊息</strong>；若原會話已停止或伺服器不可用，也會明確提示「會話不存在或已停止 / 伺服器不可用」。</li></ul>
+<figure class="guide-figure"><img src="./assets/zh/02-sidebar-cron-tasks.webp" alt="側邊欄隱藏對話列表直看「檔案 → 變更（Git Changes）」、排程任務、固定標籤頁與多機側欄實錄" loading="lazy" decoding="async"><figcaption>側邊欄隱藏對話列表直看「檔案 → 變更（Git Changes）」、排程任務、固定標籤頁與多機側欄實錄</figcaption></figure>
+<h3 id="s7-2">7.2 左側多伺服器側邊欄管理<a class="heading-anchor" href="#s7-2" aria-label="Link">#</a></h3>
+<ul><li><strong>隱藏冗餘對話列表、直看檔案變更</strong>：頂部標籤欄已列出所有活躍會話，點擊左側欄右上角 <strong><code>⊞</code></strong> 按鈕即可一鍵隱藏側邊欄裡的對話列表，將空間全部留給固定在側欄頂部的 <strong>「檔案 → 變更（Git Changes）」</strong>（即時列出所有新增/修改檔案與 <code>+ / -</code> 行數，單擊即看 Diff）與排程任務面板；</li><li><strong>收合 / 展開與全部摺疊</strong>：點擊側邊欄頂部「收合側邊欄」快速聚焦目前對話；</li><li><strong>置頂伺服器</strong>：在伺服器條目選單點擊 <strong>「📌 置頂伺服器」</strong>（或 <strong>「取消置頂伺服器」</strong>），將主力生產/開發機永久鎖定在列表最上方；</li><li><strong>固定到側邊欄</strong>：支援將「檔案 / 變更」、倉庫 CI 或排程任務等常用檢視固定到側欄（「固定到側邊欄」），也可隨時點擊「取消固定」。</li></ul>
+<h3 id="s7-3">7.3 標籤頁固定（防止誤關閉 / 誤停止）<a class="heading-anchor" href="#s7-3" aria-label="Link">#</a></h3>
+<p>在頂部會話標籤欄（<code>SessionTabs</code>）右鍵或展開標籤選單：</p>
+<ul><li>點擊 <strong>「📌 固定」</strong>：該標籤頁會被釘在標籤欄左側，且受到保護——<strong>固定狀態下無法直接停止會話</strong>（介面會提示「請先取消固定標籤頁」），徹底防止誤觸中斷長任務；</li><li>點擊 <strong>「📌 取消固定」</strong>：解除保護與置頂狀態；</li><li>支援<strong>拖曳排序</strong>調整標籤頁順序，按你的工作習慣排列主視窗與常用子視窗。</li></ul>
+<h3 id="s7-4">7.4 多窗分割畫面、Git Diff 與黏性連接埠本機預覽<a class="heading-anchor" href="#s7-4" aria-label="Link">#</a></h3>
+<ul><li><strong>並列檢視</strong>：點擊任務卡的並列按鈕可在同一視野同時監控主視窗與執行/稽核子視窗；</li><li><strong>檔案瀏覽與 Git Diff</strong>：側欄內建專案檔案樹、搜尋與變更 Diff 檢視，審程式碼無須切回編輯器；</li><li><strong>黏性連接埠本機 Web 預覽</strong>：當 AI 在遠端開發機起好本機開發伺服器（如 <code>http://127.0.0.1:19299</code>），點擊聊天中自動辨識的預覽連結即可透過<strong>黏性連接埠代理</strong>直接開啟，重連複用同一通道不跳轉。</li></ul>
+<figure class="guide-figure"><img src="./assets/zh/08-git-diff-preview.webp" alt="Git Diff 審查與黏性連接埠本機網頁預覽並排檢視" loading="lazy" decoding="async"><figcaption>Git Diff 審查與黏性連接埠本機網頁預覽並排檢視</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch6"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 6 章 · 派發任務、右側任務欄、全域任務模式與四級身分</span></a><a class="pager-card next" href="#ch8"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 8 章 · 內建 4K 遠端桌面（AIDesk）與 Desktop Wall 遠控牆</span></a></nav></section>
+<section class="chapter" id="ch8-sec"><h2 id="ch8">第 8 章 · 內建 4K 遠端桌面（AIDesk）與 Desktop Wall 遠控牆<a class="heading-anchor" href="#ch8" aria-label="Link">#</a></h2>
+<h3 id="s8-1">8.1 免公網 IP 的 4K 低延遲直連<a class="heading-anchor" href="#s8-1" aria-label="Link">#</a></h3>
+<p>無須設定路由器連接埠對應或第三方遠桌軟體，只要目標機運行了受控節點，在 Web/桌面/手機端點擊主機即可啟動 <strong>AIDesk</strong>（<a href="https://aidesk.to" target="_blank" rel="noopener">https://aidesk.to</a>）4K WebRTC 遠端桌面：</p>
+<ul><li>優先 P2P 直連，受限網路自動回退中繼通道；</li><li>支援<strong>多螢幕切換、觀看/控制雙模式、符合視窗/實際大小、雙向剪貼簿、檔案傳輸</strong>；</li><li>行動端內建<strong>觸控與模擬滑鼠切換</strong>以及常用快捷按鍵列。</li></ul>
+<figure class="guide-figure"><img src="./assets/zh/09-aidesk-4k-rd.webp" alt="AIDesk 4K 原生低延遲遠端桌面控制檢視" loading="lazy" decoding="async"><figcaption>AIDesk 4K 原生低延遲遠端桌面控制檢視</figcaption></figure>
+<h3 id="s8-2">8.2 Desktop Wall 遠控牆（最多 16 台）<a class="heading-anchor" href="#s8-2" aria-label="Link">#</a></h3>
+<p>點擊受控節點面板右上角的 <strong>「桌面牆」</strong> 按鈕，即可在同一塊螢幕內同時監看並快速切換多台機器的即時畫面：</p>
+<ul><li>系統上限為 <strong><code>16</code> 台主機</strong>（<code>WALL_MAX_HOSTS: 16</code>），涵蓋實驗室、測試機房與多台辦公電腦；</li><li>支援單擊任意格放大接管鍵鼠、最小化停靠與快速回切。</li></ul>
+<h3 id="s8-3">8.3 選用硬體延伸：AIKVM（<code>~$15</code> AIKVMbox）<a class="heading-anchor" href="#s8-3" aria-label="Link">#</a></h3>
+<p>如果遇到系統藍屏、斷網或需要進 BIOS 重灌系統等軟體遠桌無法觸達的實體情境，可選配 <strong><code>AIKVM</code></strong>（<a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a>）開源硬體方案：</p>
+<ul><li>基於約 <strong><code>~$15</code> 的 <code>AIKVMbox</code></strong>（參考 BOM：二手 Amlogic S805 + MS2109 HDMI 擷取棒，單檔靜態程式僅 <code>7.5 MB</code>）；</li><li>核心規格：<strong><code>1080p · Up to 60 FPS</code></strong>、<strong>硬體 H.264</strong> 低延遲傳輸（支援 MJPEG 自動回退恢復）、USB OTG HID 鍵鼠、虛擬光碟（MSD）ISO 掛載重灌系統與選用 ATX 電源硬重啟；</li><li>與 IM.codes 受控節點原生融合，AI 與人都能從開機 BIOS 一路控到作業系統桌面。</li></ul>
+<figure class="guide-figure"><img src="../aikvm-control-h264.png" alt="AIKVMbox 1080p 硬體 H.264 BIOS 級控制畫面" loading="lazy" decoding="async"><figcaption>AIKVMbox 1080p 硬體 H.264 BIOS 級控制畫面</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch7"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 7 章 · 聚合工作台、側邊欄固定與多窗高效工作台</span></a><a class="pager-card next" href="#ch9"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 9 章 · 排程任務（Cron）與開放自動化</span></a></nav></section>
+<section class="chapter" id="ch9-sec"><h2 id="ch9">第 9 章 · 排程任務（Cron）與開放自動化<a class="heading-anchor" href="#ch9" aria-label="Link">#</a></h2>
+<h3 id="s9-1">9.1 排程任務（圖形化面板 + AI 自動建停 + 長任務心跳自監督）<a class="heading-anchor" href="#s9-1" aria-label="Link">#</a></h3>
+<p>開啟左側欄底部的 <strong>「排程任務（Scheduled Tasks）」</strong> 面板，既可手動點擊 <strong>「新增任務」</strong>，也可直接用自然語言讓 AI 全權接管：</p>
+<ul><li><strong>AI 對話自動建立與關閉</strong>：不需要手寫運算式，直接在聊天裡說「每天早上 9 點幫我巡檢 CI 並彙總」或「先把那個夜間巡檢停掉/刪掉」，AI 會自動呼叫內建排程工具（<code>cron_create</code> / <code>cron_pause</code> / <code>cron_resume</code> / <code>cron_delete</code>）完成建立、修改、暫停或關閉；</li><li><strong>長任務自動建心跳 Cron 自監督（完全不用擔心半途卡住）</strong>：面對跨階段、多依賴或通宵執行的大任務，主控 AI 會自動建立 <strong>自監督心跳保活 Cron</strong>（<code>cron_create_self</code>，<code>until_complete</code>）作為兜底保活，定時檢查各階段推進與異常恢復；全部階段驗收交付完畢後，AI 會自動關閉清理該心跳任務（<code>cron_cancel_self</code>）——<strong>真正做到發完任務就能安心去睡覺，醒來直接收成品</strong>；</li><li><strong>視覺化與進階 Cron 雙模式</strong>：面板支援「視覺化選擇」與「進階 (cron)」標準 5 段運算式（<code>分 時 日 月 週</code>，最小間隔 <strong>5 分鐘</strong>）；常用範例：<ul><li><code>0 9 * * 1-5</code> — 工作日上午 9:00 執行每日 CI 與專案狀態彙總；</li></ul><ul><li><code>*/30 * * * *</code> — 每 30 分鐘檢查線上服務健康指標；</li></ul><ul><li><code>0 2 * * *</code> — 每天凌晨 2:00 執行夜間跨系統回歸巡檢；</li></ul></li><li><strong>防堆積保護與稽核</strong>：預設開啟 <strong>「忙時不追加（空閒才發）」</strong> 避免給忙碌會話堆疊指令；支援「持續重複」與「完成後停止（<code>until_complete</code>）」兩種生命週期，並隨時在面板查看「執行歷史」、展開完整最終輸出，或一鍵暫停、恢復、編輯與刪除。</li></ul>
+<h3 id="s9-2">9.2 本機 imcodes send 三行接入萬物：結合自訂身分與內部訊息系統打通外部世界<a class="heading-anchor" href="#s9-2" aria-label="Link">#</a></h3>
+<p><code>imcodes send</code> 用於從任意腳本、Webhook、告警掛鉤或聊天機器人把外部事件直接投遞到<strong>本機任意活躍會話視窗</strong>（跨伺服器通訊則由內部 MCP 工具 <code>collab_send</code> 負責）。IM.codes 本身已原生內建倉庫 PR 與 CI/CD 回呼，而 <strong><code>imcodes send</code> 把自由度徹底放開</strong>——可把 GitHub PR / Issue / Projects 看板、告警、工單或聊天機器人按你自己的規則靈活轉化為即時 AI 任務。請區分結果回傳參數：</p>
+<ul><li><strong><code>--callback &lt;url&gt;</code> + <code>--callback-meta &lt;json&gt;</code>（外部確定性非同步回呼）</strong>：適合接入自建 Webhook / 橋接服務——投遞後立即返回 <code>dispatchId</code> 與 <code>messageId</code>，目標視窗完成本輪處理（或逾時/異常）後由 Daemon 非同步將 JSON 結果 <code>POST</code> 回呼給你的介面，並將 <code>--callback-meta</code>（如 <code>chat_id</code>、<code>msg_id</code>、<code>ticket_id</code>）原樣帶回，支援 <code>--callback-header &quot;Authorization: Bearer ...&quot;</code> 與 <code>--callback-timeout &lt;秒&gt;</code>；</li><li><strong><code>--callback-doc &lt;檔案或文字&gt;</code>（AI 讀文件直接傳參回呼，可獨立使用或與 <code>--callback</code> 組合）</strong>：當外部介面（Slack Blocks、Discord Embeds、Telegram、Jira、發附件等）需要複雜動態參數時，可直接傳入回呼規範文件或說明（支援 <code>@檔案路徑</code>、本機檔案或內聯文字，也可搭配 <code>--callback-meta</code> 傳本次動態參數），注入給目標 AI 按規範直接組裝精確參數回傳，免去額外中繼服務；</li><li><strong><code>--reply</code>（內部會話互回）</strong>：僅用於 IM.codes <strong>內部受管會話之間</strong>互相派任務並自動回覆（必須攜帶 <code>IMCODES_SESSION</code> 標識來源視窗），不用於外部腳本外呼。</li></ul>
+<div class="callout tip"><p><strong>省 Token 最佳實踐（強烈推薦）</strong>：對於<strong>頻繁使用的外部回呼介面</strong>（如 Slack、Discord、Telegram、WhatsApp、LINE、Teams、工單系統的固定呼叫命令與參數格式），<strong>請優先把回呼介面規範寫進該專屬視窗的「會話身分（Session Identity，支援直接綁定本機規範檔）」裡</strong>，不要每次呼叫 <code>imcodes send</code> 都重複塞入整份 <code>--callback-doc</code>。寫在會話身分裡可穩定複用前綴快取（Prompt Cache）、避免每輪訊息重複消耗 Token 與撐大上下文；日常每次 <code>imcodes send</code> 只需帶輕量的動態參數（或在搭配 <code>--callback &lt;url&gt;</code> 時使用 <code>--callback-meta</code>），<strong><code>--callback-doc</code> 僅留給低頻、臨時或跨來源的回呼規範</strong>。</p></div>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">複製</button></div><pre><code class="lang-bash"># 方式 A：確定性 Webhook 回呼 + --callback-meta 原樣透傳本次會話上下文
+imcodes send &quot;Ops&quot; &quot;main 分支測試失敗，日誌位於 /tmp/ci.log，請定位並修復&quot; \
+  --callback &quot;https://hooks.example.com/imcodes/result&quot; \
+  --callback-meta &#x27;{&quot;channel&quot;:&quot;slack&quot;,&quot;thread_ts&quot;:&quot;1735123456.001&quot;,&quot;ticket&quot;:&quot;INC-42&quot;}&#x27; \
+  --callback-header &quot;Authorization: Bearer YOUR_TOKEN&quot;
+
+# 方式 B：獨立使用 --callback-doc，把外部腳本/介面參數規範交給 AI 自行組裝回傳
+imcodes send &quot;Ops&quot; &quot;整理今日告警並把圖表發回 #ops&quot; \
+  --callback-doc @/opt/bots/slack-reply-spec.md \
+  --callback-meta &#x27;{&quot;channel&quot;:&quot;C0123OPS&quot;,&quot;thread_ts&quot;:&quot;1735123456.001&quot;}&#x27;
+
+# 單向廣播通知（無須回傳）
+imcodes send --all &quot;資料庫遷移已完成，請驗證各自分支&quot;
+
+# 內部受管會話之間互發並自動回傳給來源視窗（需設定 IMCODES_SESSION）
+IMCODES_SESSION=deck_myapp_brain \
+  imcodes send &quot;Plan&quot; &quot;檢查 src/api.ts 的改動並輸出評審意見&quot; --reply</code></pre></div>
+<div class="code-block"><div class="code-head"><span>python</span><button type="button" class="copy-btn">複製</button></div><pre><code class="lang-python"># monitor.py — 監聽日誌投遞到專屬身分視窗，並用 --callback + --callback-meta 非同步接收結果
+import json, subprocess, time
+
+while True:
+    with open(&quot;/var/log/app.log&quot;) as f:
+        for line in f:
+            if &quot;ERROR&quot; in line:
+                subprocess.run([
+                    &quot;imcodes&quot;, &quot;send&quot;, &quot;Ops&quot;,
+                    f&quot;偵測到錯誤日誌，請按維運 SOP 排查並給出修復建議：\n{line}&quot;,
+                    &quot;--callback&quot;, &quot;http://127.0.0.1:8080/imcodes/callback&quot;,
+                    &quot;--callback-meta&quot;, json.dumps({&quot;source&quot;: &quot;app.log&quot;, &quot;host&quot;: &quot;prod-1&quot;})
+                ])
+    time.sleep(30)</code></pre></div>
+<div class="callout tip"><p><strong>黃金組合（外部世界 ↔ 專屬 AI 叢集）</strong>：將 <strong><code>imcodes send --callback / --callback-meta / --callback-doc</code>（外部接入與彈性回傳）</strong> + <strong>自訂會話身分（專屬智能體人設、SOP 與固定介面規範）</strong> + <strong>IM.codes 內部訊息系統（同機 <code>send_im_message</code> / <code>--reply</code> / 跨機 <code>collab_send</code> / 任務對協作）</strong> 組合起來，你可以完全個人化地把任何外部系統無縫接進你的 AI 工作台：</p><ol><li><strong>外部接入（事件秒變任務）</strong>：用 3 行程式碼就能把 <strong>GitHub PR / Issue / Projects 看板自動轉化為即時 AI 任務</strong>，也可把 Slack、Discord、Telegram、WhatsApp、LINE、Microsoft Teams、工單系統、郵件、CI Webhook 或伺服器監控告警直接路由進指定視窗；</li><li><strong>專屬身分接單</strong>：目標視窗綁定獨立<strong>會話身分</strong>（例如「值班維運專家」「客服工單助理」「情報研報官」「自動發佈官」），嚴格按你定義的 SOP 自動處理；</li><li><strong>內部聯動並精準回傳</strong>：該視窗透過 IM.codes <strong>內部訊息匯流排</strong>按需呼叫其他專案視窗、跨伺服器節點、受控節點或雲文件協同完成任務，完成後既可由 Daemon 透過 <code>--callback &lt;url&gt;</code> + <code>--callback-meta</code> 確定性回傳，也可由 AI 按 <code>--callback-doc</code> 直接帶齊複雜參數呼叫外部管道——<strong>完全自由客製，零黑盒平台綁架</strong>。</li></ol></div>
+<div class="callout warn"><p><strong>安全前提（自動化批次控機必看）</strong>：如果透過 <code>imcodes send</code> 驅動的 AI 需要<strong>自動化批次操控受控電腦</strong>（執行命令、傳檔案、Remote Computer Use 等），必須在<strong>發起控制的這台工作節點</strong>上明確授權，防止非授權越權操作：</p><ol><li>開啟 <strong>「首頁 → 裝置」</strong>（或在左側伺服器欄右鍵該工作節點 → <strong>「設定」</strong> 快速跳轉至對應裝置卡片）；</li><li>開啟 <strong>「開放 CLI 控制」</strong> 開關，並在 <strong>「授權群組」</strong> 中<strong>僅勾選允許被自動化控制的受控節點群組</strong>；</li><li><strong>預設最小權限保護</strong>：控制範圍嚴格限定在已勾選群組內的受控節點（<strong>未勾選群組與私有未分組電腦預設一律禁止存取</strong>）；如線上授權租約確認失敗會自動保護性暫停（需點擊「重新確認 CLI 控制」恢復）；如需讓 AI 自動解鎖鎖定電腦，須額外勾選 <strong>「允許 MCP 自動解鎖受控電腦」</strong>（僅對授權群組內且本機已開自動解鎖的電腦生效，密碼不離開受控端且每次解鎖均告警並記稽核日誌）。</li></ol></div>
+<h3 id="s9-3">9.3 對話式安裝 MCP 與 Agent Skills<a class="heading-anchor" href="#s9-3" aria-label="Link">#</a></h3>
+<ul><li><strong>MCP 服務</strong>：直接在聊天中告訴 AI 需要安裝/檢視/啟停/解除安裝哪個 MCP 服務，AI 會自動呼叫內建 <code>capability_list</code> / <code>capability_install</code> / <code>capability_status</code> / <code>capability_manage</code> 工具完成設定並同步給本機各支援代理（切勿把私鑰明文寫進倉庫）。</li><li><strong>Agent Skills</strong>：直接使用開源上游 <code>skills</code> CLI 管理：</li></ul>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">複製</button></div><pre><code class="lang-bash">npx skills find &lt;關鍵詞&gt;
+npx skills add &lt;技能源&gt;
+npx skills list
+npx skills update</code></pre></div>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch8"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 8 章 · 內建 4K 遠端桌面（AIDesk）與 Desktop Wall 遠控牆</span></a><a class="pager-card next" href="#ch10"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 10 章 · 雲文件協同與團隊分享</span></a></nav></section>
+<section class="chapter" id="ch10-sec"><h2 id="ch10">第 10 章 · 雲文件協同與團隊分享<a class="heading-anchor" href="#ch10" aria-label="Link">#</a></h2>
+<p>IM.codes 內建雲文件工作區，讓程式設計之外的<strong>方案評審、試算表統計、PPT 簡報與團隊規範</strong>全部跑在同一條任務流水線裡。</p>
+<ul><li><strong>多格式支援</strong>：Word（<code>.docx</code>）、Excel（<code>.xlsx</code>）、PPT（<code>.pptx</code>）、Markdown（<code>.md</code>）與純文字（<code>.txt</code>）；</li><li><strong>AI 原生讀寫與編輯</strong>：AI 可直接透過 <code>cloud_docs</code> 工具（或 <code>imcodes cloud-docs</code> CLI）執行列表、讀取、建立、編輯、結構化修改、格式轉換與上傳下載，並在聊天中直接回鏈引用；</li><li><strong>按受控節點群組共用</strong>：開啟分享彈窗，複用 <strong>「受控節點 → 群組」</strong> 一鍵授予唯讀或編輯權限，無須重複維護成員名單；</li><li><strong>AI 技能索引固定</strong>：對常用的維運規範或部署手冊點擊「固定到 AI 技能索引」，後續會話即可按需自動檢索閱讀。</li></ul>
+<figure class="guide-figure"><img src="./assets/zh/11-clouddocs-collab.webp" alt="雲文件協同編輯、AI 直接讀寫與群組權限共用" loading="lazy" decoding="async"><figcaption>雲文件協同編輯、AI 直接讀寫與群組權限共用</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch9"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 9 章 · 排程任務（Cron）與開放自動化</span></a><a class="pager-card next" href="#ch11"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 11 章 · 手機端、iPad 與 Apple Watch 指揮中心</span></a></nav></section>
+<section class="chapter" id="ch11-sec"><h2 id="ch11">第 11 章 · 手機端、iPad 與 Apple Watch 指揮中心<a class="heading-anchor" href="#ch11" aria-label="Link">#</a></h2>
+<p>IM.codes 手機端與 iPad <strong>擁有桌面版的全部完整功能</strong>——絕不是只能看日誌的閹割版檢視器：多伺服器聚合工作台、模型與 BYOK 切換、<code>/handoff</code> 與五類內聯膠囊、全域任務看板、四級身分、排程任務、檔案變更與 Git Diff、黏性連接埠本機網頁預覽、雲文件協同、交付物下載及受控節點管理一應俱全。</p>
+<p>離開工位後，下面三個高頻情境在手機上最為常用：</p>
+<figure class="guide-figure"><img src="./assets/zh/12-mobile-3stage.webp" alt="手機端三大高頻工作流：看全盤 → 派任務核准 → 免費 4K AI Desk 遠桌" loading="lazy" decoding="async"><figcaption>手機端三大高頻工作流：看全盤 → 派任務核准 → 免費 4K AI Desk 遠桌</figcaption></figure>
+<h3 id="s11-1">11.1 手機端最常用的三大高頻情境<a class="heading-anchor" href="#s11-1" aria-label="Link">#</a></h3>
+<ol><li><strong>即時掌控全部對話與任務</strong>：秒看跨伺服器所有活躍視窗的工具呼叫、串流回執與任務進度，誰在跑、誰卡住、誰完成一目了然。</li><li><strong>語音/文字派任務與鎖定畫面一鍵核准</strong>：直接口述或打字下達新需求；遇到需要拍板的決策時，<strong>iOS 鎖定畫面通知下拉即可一鍵點擊「核准推薦」</strong>，無須解鎖開啟 App 也能推進任務！</li><li><strong>免費 4K AI Desk 遠桌與遠端 Computer Use</strong>：真要親手操作螢幕時，一鍵拉起免公網 IP 的 4K 遠端桌面流暢觸控；更多時候只需發一句話，讓 AI 直接操作內網節點。</li></ol>
+<h3 id="s11-2">11.2 Apple Watch 抬腕指揮與行動端看程式碼<a class="heading-anchor" href="#s11-2" aria-label="Link">#</a></h3>
+<ul><li><strong>Apple Watch</strong>：支援未讀計數檢視、推播提醒與腕上快速語音派任務，出門散步也能隨口安排任務；</li><li><strong>Diff 與本機網頁預覽</strong>：手機端同樣可以直接審查程式碼 Git Diff，並點擊黏性連接埠預覽連結檢驗 AI 剛改好的網頁介面。</li></ul>
+<figure class="guide-figure"><img src="./assets/zh/13-mobile-watch-sync.webp" alt="手機端與 Apple Watch 即時狀態同步與語音派任務" loading="lazy" decoding="async"><figcaption>手機端與 Apple Watch 即時狀態同步與語音派任務</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch10"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 10 章 · 雲文件協同與團隊分享</span></a><a class="pager-card next" href="#ch12"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 12 章 · 排障速查、安全架構與授權條款</span></a></nav></section>
+<section class="chapter" id="ch12-sec"><h2 id="ch12">第 12 章 · 排障速查、安全架構與授權條款<a class="heading-anchor" href="#ch12" aria-label="Link">#</a></h2>
+<h3 id="s12-1">12.1 高頻問題排障速查表<a class="heading-anchor" href="#s12-1" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>現象</th><th>常見原因</th><th>解決方案</th></tr></thead><tbody><tr><td>Windows 提示 <code>imcodes</code> 不是內部或外部命令</td><td>npm 全域目錄不在 <code>PATH</code></td><td>執行 <code>npm prefix -g</code> 取得路徑，運行 <code>setx PATH &quot;&lt;路徑&gt;;%PATH%&quot;</code> 並重開終端機</td></tr><tr><td>Windows 自動升級後 Daemon 停止</td><td>Node.js 版本切換或看門狗腳本過期</td><td>執行 <code>imcodes repair-watchdog</code>，並排查 <code>%USERPROFILE%\.imcodes\watchdog.log</code></td></tr><tr><td>macOS 遠端桌面只能看不能控</td><td>僅授予了「螢幕錄製」權限</td><td>在系統設定 → 隱私權與安全性中同時開啟「輔助使用」權限</td></tr><tr><td>Windows 受控節點元件啟動異常</td><td>安全軟體攔截了執行目錄</td><td>將 <code>C:\ProgramData\imcodes-node\</code> 加入白名單後重試</td></tr><tr><td>標籤頁點擊停止無反應</td><td>標籤頁處於固定保護狀態</td><td>先點擊標籤頁 <strong>「📌 取消固定」</strong>，再執行停止操作</td></tr><tr><td>BYOK 儲存提示衝突或未載入</td><td>多端同時修改或同步未完成</td><td>等待「正在同步 BYOK 列表…」結束，檢查最新列表後重試儲存</td></tr><tr><td>排程任務跳過本次執行</td><td>預設開啟了「忙時不追加」</td><td>正常保護行為；待目標會話空閒後自動執行或按需調整排程頻率</td></tr><tr><td>手機鎖定畫面收不到核准按鈕</td><td>未開啟對應通知分類或推播權限</td><td>在 App <strong>設定 → 通知</strong> 開啟任務/決策推播分類，並檢查系統通知權限</td></tr></tbody></table></div>
+<h3 id="s12-2">12.2 安全與資料歸屬<a class="heading-anchor" href="#s12-2" aria-label="Link">#</a></h3>
+<ul><li><strong>資料私有落盤</strong>：自架設模式下，會話歷史、程式碼倉庫、共用記憶、雲文件與 BYOK 金鑰全部留在你自己的基礎設施上；</li><li><strong>強驗證機制</strong>：支援 WebAuthn <strong>Passkey 通行金鑰</strong>、裝置認領權杖與隨時撤銷受控節點憑證；</li><li><strong>日誌自動去識別</strong>：伺服端日誌自動遞迴去識別 <code>*_token</code>、<code>*_key</code>、<code>*_secret</code> 等敏感欄位；</li><li><strong>執行期隔離</strong>：受管 MCP 由執行期綁定目前使用者/專案/會話身分，AI 代理無法偽造權限範圍。</li></ul>
+<h3 id="s12-3">12.3 開源與授權條款說明<a class="heading-anchor" href="#s12-3" aria-label="Link">#</a></h3>
+<ul><li>IM.codes 原始碼公開，個人開發、學習、自架設與非生產使用永久免費（本專案 100% 由 IM.codes 自舉開發完成）。</li><li>授權條款：Business Source License 1.1（BSL 1.1），詳見倉庫 <code>LICENSE</code>、<code>COMMERCIAL-LICENSE.md</code> 與 <code>THIRD_PARTY_NOTICES.md</code>；小型團隊內部生產使用（活躍席位 <code>&lt;= 5</code> 且組織總人數 <code>&lt;= 50</code>）免費，超出範圍或商業託管服務需取得商業授權（<code>support@im.codes</code>）。每個版本在公開發布 4 年後自動轉為 Apache License 2.0。</li></ul>
+<p>© 2026 <a href="https://im.codes" target="_blank" rel="noopener">IM.codes</a></p>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch11"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 11 章 · 手機端、iPad 與 Apple Watch 指揮中心</span></a><div></div></nav></section>
+      <footer class="guide-footer">
+        <span>原始碼公開 · 個人完全免費 · 100% 自舉開發</span>
+        <span>
+          <a href="../index.html">返回首頁</a> &middot;
+          <a href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">GitHub</a> &middot;
+          <a href="https://app.im.codes" target="_blank" rel="noopener">app.im.codes</a>
+        </span>
+      </footer>
+    </article>
+  </main>
+</div>
+
+<button type="button" class="back-top" id="back-top" aria-label="回到頂部">&uarr;</button>
+
+<div class="lightbox" id="guide-lightbox" role="dialog" aria-modal="true">
+  <button type="button" class="lightbox-close" id="lightbox-close" aria-label="關閉">&times;</button>
+  <img id="lightbox-img" src="" alt="">
+  <div class="lightbox-cap" id="lightbox-cap"></div>
+</div>
+
+<script src="./guide.js" defer></script>
+</body>
+</html>

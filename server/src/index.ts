@@ -1266,6 +1266,19 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     });
     if (direct) return direct;
 
+    // Resolve subdirectory index.html (e.g. /guide and /guide/ -> landing/guide/index.html)
+    const trimmedPath = reqPath.replace(/\/+$/, '');
+    if (trimmedPath && trimmedPath !== '/') {
+      const dirIndexPath = resolveSafeAssetPath(LANDING_DIST, `${trimmedPath}/index.html`);
+      if (dirIndexPath) {
+        const dirIndex = await serveStaticFromCache(c, staticCache, dirIndexPath, {
+          immutable: false,
+          extraHeaders: { ...SECURITY_HEADERS },
+        });
+        if (dirIndex) return dirIndex;
+      }
+    }
+
     const fallback = await serveStaticFromCache(c, staticCache, join(LANDING_DIST, 'index.html'), {
       immutable: false,
       extraHeaders: { ...SECURITY_HEADERS },

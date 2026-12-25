@@ -687,4 +687,53 @@ describe('static asset cache, landing cache, path traversal guard, and OTA strea
     expect(stream416.headers.get('content-range')).toBe(`bytes */${mp4Payload.byteLength}`);
     expect(stream416.headers.get('accept-ranges')).toBe('bytes');
   });
+
+  it('LANDING_HOST resolves subdirectory index.html for /guide, /guide/, /guide//, direct files, and blocks traversal', async () => {
+    const { buildApp } = indexMod;
+    const rootHtml = '<!doctype html><html><body>LANDING_ROOT</body></html>';
+    const guideIndexHtml = '<!doctype html><html><body>GUIDE_INDEX</body></html>';
+    const guideZhHtml = '<!doctype html><html><body>GUIDE_ZH_CN</body></html>';
+    writeFileSync(join(landingDist, 'index.html'), rootHtml);
+    mkdirSync(join(landingDist, 'guide'), { recursive: true });
+    writeFileSync(join(landingDist, 'guide', 'index.html'), guideIndexHtml);
+    writeFileSync(join(landingDist, 'guide', 'zh-CN.html'), guideZhHtml);
+
+    const app = buildApp(makeEnv({ LANDING_HOST: 'im.codes' }) as never);
+
+    for (const p of ['/guide', '/guide/', '/guide//']) {
+      const res = await app.request(`http://im.codes${p}`, { headers: { Host: 'im.codes' } });
+      expect(res.status, p).toBe(200);
+      expect(await res.text(), p).toBe(guideIndexHtml);
+      expect(res.headers.get('x-frame-options')).toBe('DENY');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    }
+
+    const zhRes = await app.request('http://im.codes/guide/zh-CN.html', { headers: { Host: 'im.codes' } });
+    expect(zhRes.status).toBe(200);
+    expect(await zhRes.text()).toBe(guideZhHtml);
+    expect(zhRes.headers.get('x-frame-options')).toBe('DENY');
+
+    // Encoded slash/backslash traversal is rejected outright with 404
+    for (const bad of ['/guide/..%5csecret.txt', '/guide/%5c..%5csecret.txt', '/guide/..%5c..%5csecret.txt', '/guide/..%2f..%2fsecret.txt']) {
+      const res = await app.request(`http://im.codes${bad}`, { headers: { Host: 'im.codes' } });
+      expect(res.status, bad).toBe(404);
+      expect(await res.text(), bad).not.toContain('TOP_SECRET');
+    }
+
+    // Dot-segment URLs are normalized by WHATWG URL before routing and never leak parent files
+    for (const bad of ['/guide/../secret.txt', '/guide/%2e%2e/secret.txt', '/guide/../../etc/passwd']) {
+      const res = await app.request(`http://im.codes${bad}`, { headers: { Host: 'im.codes' } });
+      expect(await res.text(), bad).not.toContain('TOP_SECRET');
+    }
+
+    // Subdirectory index lookup helper rejects traversal directly
+    expect(indexMod.resolveSafeAssetPath(landingDist, '/guide/../../etc/index.html')).toBeNull();
+    expect(indexMod.resolveSafeAssetPath(landingDist, '/guide/..%2findex.html')).toBeNull();
+    expect(indexMod.resolveSafeAssetPath(landingDist, '/guide/..%5cindex.html')).toBeNull();
+
+    // Missing deep path preserves existing fallback contract to root landing index.html
+    const missing = await app.request('http://im.codes/guide/nonexistent-subdir', { headers: { Host: 'im.codes' } });
+    expect(missing.status).toBe(200);
+    expect(await missing.text()).toBe(rootHtml);
+  });
 });

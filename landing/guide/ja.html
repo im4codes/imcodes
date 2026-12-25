@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="ja" data-guide-lang="ja" data-copied="コピー済み" data-no-results="該当するセクションが見つかりません">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>IM.codes 完全ユーザーガイド（日本語）</title>
+<meta name="description" content="IM.codes 全 12 章完全ガイド：インストールとセルフホスト、デスクトップ自動バインドとヘッドレス bind、制御ノードと Remote Computer Use、BYOK、実行プール、タスクペア、ワークスペース、4K AI Desk、AIKVM、スケジュールタスク、クラウドドキュメント、モバイル。">
+<link rel="stylesheet" href="./guide.css">
+</head>
+<body>
+<header class="topbar-wrap">
+  <div class="topbar">
+    <div class="topbar-left">
+      <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="目次を開く" aria-expanded="false">&#9776;</button>
+      <a class="brand" href="../index.html"><img src="../im.png" alt="IM.codes">IM<span>.codes</span></a>
+      <span class="guide-badge">ユーザーガイド</span>
+    </div>
+    <div class="topbar-right">
+      <div class="search-wrap">
+        <span class="search-icon" aria-hidden="true">&#128269;</span>
+        <input type="search" class="search-input" id="guide-search" placeholder="ガイドを検索…" autocomplete="off" aria-label="ガイドを検索…">
+        <div class="search-results" id="search-results" role="listbox"></div>
+      </div>
+      <div class="lang-switch">
+        <select id="guide-lang-select" class="lang-select" aria-label="Language">
+          <option value="en">English</option>
+<option value="zh-CN">简体中文</option>
+<option value="zh-TW">繁體中文</option>
+<option value="ja" selected>日本語</option>
+<option value="ko">한국어</option>
+<option value="es">Español</option>
+<option value="ru">Русский</option>
+        </select>
+        <span class="lang-caret" aria-hidden="true">&#9662;</span>
+      </div>
+      <a class="nav-pill nav-pill-hide-sm" href="../index.html">ホーム</a>
+      <a class="nav-pill nav-pill-hide-sm" href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">GitHub</a>
+      <a class="nav-pill nav-pill-primary" href="https://app.im.codes" target="_blank" rel="noopener">app.im.codes</a>
+    </div>
+  </div>
+</header>
+
+<div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+<div class="layout">
+  <aside class="sidebar" id="guide-sidebar" aria-label="Table of contents">
+    <div class="toc-header">目次（全 12 章）</div>
+    <div class="toc-group open"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch1" data-target="ch1">第 1 章 · 全体像とコアコンセプト</a></div><div class="toc-sub"><a class="toc-h3" href="#s1-1" data-target="s1-1">1.1 統合ワークベンチ</a>
+<a class="toc-h3" href="#s1-2" data-target="s1-2">1.2 主要用語：ワーカーノード vs 制御ノード</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch2" data-target="ch2">第 2 章 · インストールとセルフホスト構築</a></div><div class="toc-sub"><a class="toc-h3" href="#s2-1" data-target="s2-1">2.1 クライアントダウンロード</a>
+<a class="toc-h3" href="#s2-2" data-target="s2-2">2.2 CLI のインストール（ヘッドレス Linux / セルフホスト / 上級者向け）</a>
+<a class="toc-h3" href="#s2-3" data-target="s2-3">2.3 3 行でワンコマンド・セルフホスト（推奨）</a>
+<a class="toc-h3" href="#s2-4" data-target="s2-4">2.4 手動 Docker Compose 構築</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch3" data-target="ch3">第 3 章 · ワーカーノードのバインド、新規セッション開始と複数台構成</a></div><div class="toc-sub"><a class="toc-h3" href="#s3-1" data-target="s3-1">3.1 普段使いの PC：デスクトップアプリでログイン自動バインド（推奨）</a>
+<a class="toc-h3" href="#s3-2" data-target="s3-2">3.2 新規セッション開始（1 プロジェクト = 1 メインセッション推奨）</a>
+<a class="toc-h3" href="#s3-3" data-target="s3-3">3.3 ヘッドレス Linux サーバー：imcodes bind で手動バインド</a>
+<a class="toc-h3" href="#s3-4" data-target="s3-4">3.4 複数台連携と 1 台の PC でのマルチ OS ユーザー運用</a>
+<a class="toc-h3" href="#s3-5" data-target="s3-5">3.5 アップグレードとメンテナンス</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch4" data-target="ch4">第 4 章 · ローカルリモート制御と制御ノード（Controlled Nodes &amp; Remote Computer Use）</a></div><div class="toc-sub"><a class="toc-h3" href="#s4-1" data-target="s4-1">4.1 この PC でリモート制御を有効化する 3 つの方法</a>
+<a class="toc-h3" href="#s4-2" data-target="s4-2">4.2 OS 別必須権限・ホワイトリスト・プライバシー一時停止</a>
+<a class="toc-h3" href="#s4-3" data-target="s4-3">4.3 グループ権限と 4 つの主要機能</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch5" data-target="ch5">第 5 章 · モデル切替・BYOK・実行プール設定</a></div><div class="toc-sub"><a class="toc-h3" href="#s5-1" data-target="s5-1">5.1 対応エージェントランタイム</a>
+<a class="toc-h3" href="#s5-2" data-target="s5-2">5.2 セッション内モデル切替と内蔵認証ログイン</a>
+<a class="toc-h3" href="#s5-3" data-target="s5-3">5.3 BYOK（独自 API キー）設定とワンクリック入出力</a>
+<a class="toc-h3" href="#s5-4" data-target="s5-4">5.4 実行プール（開発プール + エコノミープール）と 7 日クォータ均衡</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch6" data-target="ch6">第 6 章 · タスク配信・タスクサイドバー・グローバルタスクモード・4 層アイデンティティ</a></div><div class="toc-sub"><a class="toc-h3" href="#s6-1" data-target="s6-1">6.1 3 つのタスク起動入口</a>
+<a class="toc-h3" href="#s6-2" data-target="s6-2">6.2 クロスベンダー相互監査と手戻りループ</a>
+<a class="toc-h3" href="#s6-3" data-target="s6-3">6.3 高度な協業モード：OpenSpec と Team 討論</a>
+<a class="toc-h3" href="#s6-4" data-target="s6-4">6.4 4 層アイデンティティ（圧縮されないシステム級規約プロンプト）</a>
+<a class="toc-h3" href="#s6-5" data-target="s6-5">6.5 `/handoff` による高速コンテキストリセットとマシン間引き継ぎ</a>
+<a class="toc-h3" href="#s6-6" data-target="s6-6">6.6 入力欄ショートカットと 5 種のインライン参照カプセル</a>
+<a class="toc-h3" href="#s6-7" data-target="s6-7">6.7 成果物バー（Deliverables）</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch7" data-target="ch7">第 7 章 · ワークスペース・サイドバー固定・マルチウィンドウ効率化</a></div><div class="toc-sub"><a class="toc-h3" href="#s7-1" data-target="s7-1">7.1 ワークスペース（クロスサーバー / マルチプロジェクト統合タブバー）</a>
+<a class="toc-h3" href="#s7-2" data-target="s7-2">7.2 複数サーバー対応サイドバー</a>
+<a class="toc-h3" href="#s7-3" data-target="s7-3">7.3 セッションタブの固定（誤停止防止）</a>
+<a class="toc-h3" href="#s7-4" data-target="s7-4">7.4 分割表示・Git Diff・スティッキーポートローカルプレビュー</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch8" data-target="ch8">第 8 章 · 内蔵 4K リモートデスクトップ（AIDesk）と Desktop Wall</a></div><div class="toc-sub"><a class="toc-h3" href="#s8-1" data-target="s8-1">8.1 ポート開放不要の 4K 低遅延 WebRTC 遠隔デスクトップ</a>
+<a class="toc-h3" href="#s8-2" data-target="s8-2">8.2 Desktop Wall（最大 16 台同時監視）</a>
+<a class="toc-h3" href="#s8-3" data-target="s8-3">8.3 オプションハードウェア：AIKVM（約 `$15` の AIKVMbox）</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch9" data-target="ch9">第 9 章 · スケジュールタスク（Cron）とオープン自動化</a></div><div class="toc-sub"><a class="toc-h3" href="#s9-1" data-target="s9-1">9.1 スケジュールタスク（GUI + AI 自動管理 + 長時間タスク心拍監視）</a>
+<a class="toc-h3" href="#s9-2" data-target="s9-2">9.2 ローカル `imcodes send`：3 行で外部世界とつながるオープン自動化</a>
+<a class="toc-h3" href="#s9-3" data-target="s9-3">9.3 チャットからの MCP 管理と Agent Skills</a></div></div>
+<div class="toc-group"><div class="toc-row"><span class="toc-toggle"></span><a class="toc-h2" href="#ch10" data-target="ch10">第 10 章 · クラウドドキュメントとチーム共有</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch11" data-target="ch11">第 11 章 · スマホ・iPad・Apple Watch コマンドセンター</a></div><div class="toc-sub"><a class="toc-h3" href="#s11-1" data-target="s11-1">11.1 よく使う 3 つのモバイルワークフロー</a>
+<a class="toc-h3" href="#s11-2" data-target="s11-2">11.2 Apple Watch とモバイルコードレビュー</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch12" data-target="ch12">第 12 章 · トラブルシューティング・セキュリティ・ライセンス</a></div><div class="toc-sub"><a class="toc-h3" href="#s12-1" data-target="s12-1">12.1 よくある問題の解決早見表</a>
+<a class="toc-h3" href="#s12-2" data-target="s12-2">12.2 セキュリティとデータ主権</a>
+<a class="toc-h3" href="#s12-3" data-target="s12-3">12.3 オープンソースとライセンス</a></div></div>
+  </aside>
+
+  <main class="main">
+    <article class="article">
+      <header class="doc-hero">
+        <h1>IM.codes 完全ユーザーガイド（日本語）</h1>
+        <div class="hero-quote"><p><strong>いくつものタスク、プロジェクト、AI を自在に操る——呼吸するくらい自然に。</strong></p><p>ソース公開 · 個人利用完全無料 · セルフホスト型 AI 指揮・マルチマシン連携ワークスペース</p></div>
+        <div class="table-wrap"><table><thead><tr><th>項目</th><th>内容</th></tr></thead><tbody><tr><td>製品名</td><td>IM.codes（AI Desk 4K リモートデスクトップ内蔵）</td></tr><tr><td>公式サイト</td><td><a href="https://im.codes" target="_blank" rel="noopener">https://im.codes</a> · <a href="https://aidesk.to" target="_blank" rel="noopener">https://aidesk.to</a> · <a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a></td></tr><tr><td>オンライン体験中継</td><td><a href="https://app.im.codes" target="_blank" rel="noopener">https://app.im.codes</a></td></tr><tr><td>オープンソース倉庫</td><td><a href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">https://github.com/im4codes/imcodes</a></td></tr><tr><td>対応プラットフォーム</td><td>macOS / Linux / Windows / iOS / iPadOS / Android / Apple Watch / Web</td></tr><tr><td>ガイド版</td><td>v1.0（2026-12）</td></tr></tbody></table></div>
+      </header>
+      <section class="chapter" id="ch1-sec"><h2 id="ch1">第 1 章 · 全体像とコアコンセプト<a class="heading-anchor" href="#ch1" aria-label="Link">#</a></h2>
+<p>IM.codes は単なる AI エディタでも簡易チャットラッパーでもありません。自分のマシン上で動作する <strong>メッセージング・記憶・クロスベンダー相互監査・リモート制御・マルチマシン調度基盤</strong> です。数十個のターミナルに散らばった AI エージェントをひとつのリアルタイム・ワークスペースに集約し、デスクを離れてもスマホや Apple Watch ひとつですべてのタスクを指揮できます。</p>
+<figure class="guide-figure"><img src="./assets/en/00-arch-diagram.webp" alt="IM.codes 3 層セルフホスト構成図" loading="lazy" decoding="async"><figcaption>IM.codes 3 層セルフホスト構成図</figcaption></figure>
+<h3 id="s1-1">1.1 統合ワークベンチ<a class="heading-anchor" href="#s1-1" aria-label="Link">#</a></h3>
+<p>1 つのブラウザまたはデスクトップウィンドウから、複数サーバー、並行 AI セッション、右側のタスクサイドバー、Git Diff、クラウドドキュメント、4K リモートデスクトップを一括で管理できます。</p>
+<figure class="guide-figure"><img src="./assets/en/01-overview-workbench.webp" alt="IM.codes マルチマシン統合ワークベンチ" loading="lazy" decoding="async"><figcaption>IM.codes マルチマシン統合ワークベンチ</figcaption></figure>
+<h3 id="s1-2">1.2 主要用語：ワーカーノード vs 制御ノード<a class="heading-anchor" href="#s1-2" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>概念</th><th>実行コンポーネント</th><th>主な役割</th><th>AI セッションを実行？</th></tr></thead><tbody><tr><td><strong>中継サーバー (Server)</strong></td><td>Docker / Node.js + Hono + PostgreSQL (<code>pgvector</code>)</td><td>認証、リアルタイム WebSocket 中継（WsBridge）、全体タスク状態、クラウドドキュメント、プッシュ通知</td><td>いいえ（中継・永続化のみ）</td></tr><tr><td><strong>ワーカーノード (Daemon)</strong></td><td>デスクトップ版ログインで自動バインド；ヘッドレス Linux は <code>imcodes</code> CLI（Node.js &gt;= 22）</td><td>リポジトリと 100% ネイティブ SDK / ACP ストリーミング AI セッションを稼働</td><td><strong>はい</strong></td></tr><tr><td><strong>制御ノード (Controlled Node)</strong></td><td><code>imcodes-edge</code> 軽量ネイティブバイナリ</td><td>NAT 配下 / パブリック IP なしの Windows / macOS / Linux を接続し、リモート実行・ファイル転送・ポートフォワード・視覚/UI ツリー操作・4K リモートデスクトップを提供</td><td>いいえ（AI または人が遠隔操作）</td></tr><tr><td><strong>メイン / サブセッション</strong></td><td>同一のファーストクラスモデル（<code>deck_&lt;project&gt;_&lt;role&gt;</code>）</td><td>メインは文脈読解・分割・方針決定・検収を担当；サブは完全なツール群と分離 worktree で並行実行・再利用可能</td><td><strong>はい</strong></td></tr><tr><td><strong>タスクペア (Task Pair)</strong></td><td>実行者 (Executor) + 監査者 (Auditor)</td><td>実装と別ベンダーによる独立監査をペアで進め、<code>PASS</code> 後のみマージ可能</td><td><strong>はい</strong></td></tr></tbody></table></div>
+<div class="callout tip"><p><strong>ヒント</strong>：メインセッションとサブセッションは完全に同一のモデルを共有しています。キュー制御、タイムライン、編集・取り消し、ライフサイクル保証に差はなく、親子関係と表示レイアウトのみが異なります。</p></div>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><div></div><a class="pager-card next" href="#ch2"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 2 章 · インストールとセルフホスト構築</span></a></nav></section>
+<section class="chapter" id="ch2-sec"><h2 id="ch2">第 2 章 · インストールとセルフホスト構築<a class="heading-anchor" href="#ch2" aria-label="Link">#</a></h2>
+<h3 id="s2-1">2.1 クライアントダウンロード<a class="heading-anchor" href="#s2-1" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>プラットフォーム</th><th>入手先・インストール方法</th></tr></thead><tbody><tr><td><strong>Web アプリ</strong></td><td>体験用インスタンス <code>https://app.im.codes</code> またはセルフホストドメイン</td></tr><tr><td><strong>iOS / iPadOS / Apple Watch</strong></td><td>App Store で <strong>IM.codes</strong> を検索（ロック画面からの承認・腕時計からの音声返信に対応）</td></tr><tr><td><strong>Android</strong></td><td>Google Play 版：<code>https://im.codes/api/downloads/latest/android-with-fcm</code> · GMS なし版：<code>https://im.codes/api/downloads/latest/android-without-fcm</code></td></tr><tr><td><strong>macOS デスクトップ</strong></td><td>Apple Silicon（<code>.pkg</code>）：<code>https://im.codes/api/downloads/latest/desktop-mac</code> · Intel（<code>.pkg</code>）：<code>https://im.codes/api/downloads/latest/desktop-mac-intel</code></td></tr><tr><td><strong>Windows デスクトップ</strong></td><td><code>.exe</code> インストーラー：<code>https://im.codes/api/downloads/latest/desktop-win</code></td></tr><tr><td><strong>Linux デスクトップ</strong></td><td><code>.deb</code>：<code>https://im.codes/api/downloads/latest/desktop-linux-deb</code> · <code>.sh</code>：<code>https://im.codes/api/downloads/latest/desktop-linux-sh</code></td></tr><tr><td><strong>過去リリース</strong></td><td><a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">https://github.com/im4codes/imcodes/releases</a></td></tr></tbody></table></div>
+<div class="callout warn"><p><strong>警告</strong>：共有体験インスタンス <code>https://app.im.codes</code> は評価目的専用であり、稼働率の保証はなくレート制限がかかる場合があります。本番開発・チーム利用・機密案件は必ず自社/自身のサーバーへセルフホストしてください。</p></div>
+<h3 id="s2-2">2.2 CLI のインストール（ヘッドレス Linux / セルフホスト / 上級者向け）<a class="heading-anchor" href="#s2-2" aria-label="Link">#</a></h3>
+<div class="callout tip"><p><strong>ヒント</strong>：普段使いの PC（macOS / Windows / デスクトップ Linux）は 2.1 節の <strong>IM.codes デスクトップアプリ</strong> をインストールしてログインするだけで自動的にワーカーノードとしてバインドされます。CLI 手動導入が必要なのはヘッドレス Linux サーバー、セルフホスト構築、CLI 優先環境のみです。</p></div>
+<p><strong>Linux / macOS：</strong></p>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-bash">curl -fsSL https://im.codes/install.sh | bash
+# 代替インストール方法
+npm install -g imcodes</code></pre></div>
+<p><strong>Windows（PowerShell・WSL 不要）：</strong></p>
+<div class="code-block"><div class="code-head"><span>powershell</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-powershell">irm https://im.codes/install.ps1 | iex
+# 代替インストール方法
+npm install -g imcodes</code></pre></div>
+<h3 id="s2-3">2.3 3 行でワンコマンド・セルフホスト（推奨）<a class="heading-anchor" href="#s2-3" aria-label="Link">#</a></h3>
+<p>Docker 導入済みかつ DNS レコードを向けた Linux サーバーで実行します：</p>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-bash">curl -fsSL https://im.codes/install.sh | bash
+mkdir imcodes &amp;&amp; cd imcodes
+imcodes setup --domain imc.example.com</code></pre></div>
+<p><code>.env</code> と <code>docker-compose.yml</code> の生成、PostgreSQL（<code>pgvector/pgvector:pg18</code>）・IM.codes Server・自動 HTTPS 対応 Caddy の起動、管理者アカウント作成とローカル Daemon バインドまで完了し、最後に認証情報を表示します。</p>
+<h3 id="s2-4">2.4 手動 Docker Compose 構築<a class="heading-anchor" href="#s2-4" aria-label="Link">#</a></h3>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-bash">git clone https://github.com/im4codes/imcodes.git &amp;&amp; cd imcodes
+./gen-env.sh imc.example.com    # ランダム秘密鍵付き .env 生成と管理者パスワード表示
+docker compose up -d</code></pre></div>
+<p><code>https://imc.example.com</code> に <code>admin</code> でログイン後、すぐに <strong>設定 → セキュリティ</strong> から <strong>Passkey</strong> を登録してください。</p>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch1"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 1 章 · 全体像とコアコンセプト</span></a><a class="pager-card next" href="#ch3"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 3 章 · ワーカーノードのバインド、新規セッション開始と複数台構成</span></a></nav></section>
+<section class="chapter" id="ch3-sec"><h2 id="ch3">第 3 章 · ワーカーノードのバインド、新規セッション開始と複数台構成<a class="heading-anchor" href="#ch3" aria-label="Link">#</a></h2>
+<p>ワーカーノード（Daemon）はコード編集や運用スクリプト、AI エージェントを動かすマシン上で動作します。</p>
+<h3 id="s3-1">3.1 普段使いの PC：デスクトップアプリでログイン自動バインド（推奨）<a class="heading-anchor" href="#s3-1" aria-label="Link">#</a></h3>
+<ol><li>2.1 節の <strong>IM.codes デスクトップアプリ</strong>（macOS / Windows / Linux）をインストールします。</li><li>起動してサーバー URL（<code>https://app.im.codes</code> またはセルフホストドメイン）を選択・追加しログインします。</li><li><strong>ログイン完了と同時にこの PC がワーカーノードとして自動バインドされ、自動起動サービスも登録</strong> されます。CLI 操作は不要です。</li><li>後から別サーバーや別アカウントへ切り替えたい場合は、上部メニュー <strong>サーバー → マシンを再バインド / このマシンをバインド…</strong> から「既存を保持」または「置換」を選択します。</li></ol>
+<h3 id="s3-2">3.2 新規セッション開始（1 プロジェクト = 1 メインセッション推奨）<a class="heading-anchor" href="#s3-2" aria-label="Link">#</a></h3>
+<p>ノードがオンラインになったら、上部タブバーまたはサイドバーの <strong><code>+</code></strong> をクリックして <strong>新規セッション開始</strong> を開きます：</p>
+<ol><li><strong>プロジェクト名</strong> を入力し、<strong>参照</strong> から <strong>作業ディレクトリ</strong> を選択します（任意の <strong>Git remote URL</strong> を指定すれば自動 <code>git clone</code> 後に起動）。</li><li><strong>Agent 種別</strong> を選択します（18 種のネイティブ SDK / ACP、および 5.3 節の <strong>API Provider / BYOK プリセット</strong> が利用可能）。</li><li><strong>開始</strong> を押すとメインセッション（Brain）が起動し、該当リポジトリのプロジェクトアイデンティティと記憶が自動接続されます。</li></ol>
+<div class="callout tip"><p><strong>ベストプラクティス · 1 プロジェクト = 1 メインセッション</strong>：各メインセッションは <strong>独立した 1 プロジェクト（または密接に関連する小リポジトリ群）</strong> に専念させてください。ディレクトリ・規約・記憶の境界が明確になり、<strong>安定性と精度が最大化</strong> されます。無関係な複数プロジェクトは <strong><code>+</code> で個別のメインセッションを起動</strong> し、7.1 節の <strong>ワークスペース</strong> や <strong>グローバルタスクモード</strong> で一括管理しましょう。</p></div>
+<h3 id="s3-3">3.3 ヘッドレス Linux サーバー：imcodes bind で手動バインド<a class="heading-anchor" href="#s3-3" aria-label="Link">#</a></h3>
+<p>GUI のない Linux クラウド VM や SSH 専用機では、<code>imcodes</code> CLI 導入後に Web ダッシュボードからバインド URL をコピーして実行します：</p>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-bash"># セルフホスト環境（推奨）
+imcodes bind https://imc.example.com/bind/&lt;api-key&gt;
+
+# オンライン体験インスタンス
+imcodes bind https://app.im.codes/bind/&lt;api-key&gt;</code></pre></div>
+<div class="callout tip"><p><strong>ヒント</strong>：バインド時に OS の自動起動サービスが登録されます。認証情報はローカルの <code>~/.imcodes/server.json</code> に保存されるため、Git リポジトリへコミットしないでください。</p></div>
+<h3 id="s3-4">3.4 複数台連携と 1 台の PC でのマルチ OS ユーザー運用<a class="heading-anchor" href="#s3-4" aria-label="Link">#</a></h3>
+<ul><li><strong>複数台構成</strong>：デスク PC はデスクトップ版ログイン、ヘッドレス Linux は <code>imcodes bind &lt;URL&gt;</code> で接続すると、サイドバーに自動集約されます。</li><li><strong>1 台のオフィス PC でスループット倍増</strong>：OS ユーザーを複数作成（例：<code>dev-a</code>、<code>dev-b</code>）し、別々の AI アカウントと独立した <code>imcodes bind</code> を動かすことでクォータを分離しつつ並列処理量を倍増できます。</li></ul>
+<h3 id="s3-5">3.5 アップグレードとメンテナンス<a class="heading-anchor" href="#s3-5" aria-label="Link">#</a></h3>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-bash"># CLI からワーカーノードをアップグレード
+imcodes upgrade
+
+# Windows アップグレード後に自動起動が止まった場合の復旧
+imcodes repair-watchdog</code></pre></div>
+<p>Web ダッシュボードからもオンラインのワーカーノードへリモートアップグレードを実行できます。</p>
+<figure class="guide-figure"><img src="./assets/en/02-split-view-audit.webp" alt="クロスベンダーセッションを並べた分割ビューワークベンチ" loading="lazy" decoding="async"><figcaption>クロスベンダーセッションを並べた分割ビューワークベンチ</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch2"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 2 章 · インストールとセルフホスト構築</span></a><a class="pager-card next" href="#ch4"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 4 章 · ローカルリモート制御と制御ノード（Controlled Nodes &amp; Remote Computer Use）</span></a></nav></section>
+<section class="chapter" id="ch4-sec"><h2 id="ch4">第 4 章 · ローカルリモート制御と制御ノード（Controlled Nodes &amp; Remote Computer Use）<a class="heading-anchor" href="#ch4" aria-label="Link">#</a></h2>
+<p>制御ノード（<code>imcodes-edge</code>）は、<strong>この PC や自宅・オフィス・データセンターの NAT 配下にある Windows / macOS / Linux マシン</strong> をパブリック IP 不要で中継サーバーに接続します。</p>
+<div class="callout"><p><strong>概念の整理</strong>：ワーカーノード（Daemon）はデスクトップ版ログインで自動バインドされ AI セッションを動かします。<strong>ローカルリモート制御 / 制御ノード</strong> は必要に応じて 1 回だけ管理者権限で有効化するシステム級リモートアクセス機能であり、両者は独立して共存します。</p></div>
+<h3 id="s4-1">4.1 この PC でリモート制御を有効化する 3 つの方法<a class="heading-anchor" href="#s4-1" aria-label="Link">#</a></h3>
+<ol><li><strong>デスクトップ版上部メニュー（推奨・ワンクリック）</strong>：<ul><li><strong>サーバー → 制御ノードを有効化（管理者権限）…</strong> をクリックします。</li><li>OS の管理者承認（macOS パスワード/Touch ID、Windows UAC、Linux <code>pkexec</code>/<code>sudo</code>）を 1 回許可すると、自動でダウンロード・導入・紐付けまで完了します。</li><li>完了後は <strong>制御ノード紐付け済み (<code>&lt;nodeId&gt;</code>)</strong> と表示されます。サーバー切替時は <strong>制御ノードを再バインド… → 権限昇格して再バインド</strong> を使用します。</li></ul></li><li><strong>チャット内の「対象コンピュータ」メニュー</strong>：<ul><li>入力欄付近の <strong>対象コンピュータ（既定：Agent ノード） → このコンピュータ → このコンピュータの制御を有効化</strong> をクリックします。</li><li>オンライン待機完了後、そのまま <strong>リモートデスクトップ</strong> を開くか、AI に視覚＋UI ツリー操作を任せられます。</li></ul></li><li><strong>Web / バインド済みノードカードからリモート有効化</strong>：<ul><li>既存ノードの <strong>リモート制御 → リモート制御を有効化</strong> をクリックします。</li><li>Windows でロック画面 / サインイン画面まで操作したい場合は <strong>ログイン画面を有効化</strong> を管理者承認付きで実行します。</li><li>パスワードなし <code>sudo</code> が無い Linux では Ubuntu/Debian・CentOS/RHEL 向けのコピー用コマンドが表示されます。</li><li>AI セッションを実行せず遠隔操作のみ必要な端末は、制御ノード単体パッケージを導入してデバイス登録します。</li></ul></li></ol>
+<h3 id="s4-2">4.2 OS 別必須権限・ホワイトリスト・プライバシー一時停止<a class="heading-anchor" href="#s4-2" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>OS</th><th>必須設定</th><th>内容</th></tr></thead><tbody><tr><td><strong>macOS</strong></td><td>画面収録 + アクセシビリティ</td><td><strong>システム設定 → プライバシーとセキュリティ</strong> で <strong><code>aiDesk.to by IM.codes</code></strong> の両方を許可します。<strong>注意</strong>：チェック済みなのに未準備と表示される場合は、一度オフにして再度オンにし、補助アプリを開き直してください。</td></tr><tr><td><strong>Windows</strong></td><td><code>C:\ProgramData\imcodes-node\</code> を除外登録</td><td>セキュリティソフトに遮断される場合は信頼リストへ追加します。ロック画面制御は <strong>ログイン画面を有効化</strong> を実行してください。</td></tr><tr><td><strong>Linux</strong></td><td>ヘッドレス / デスクトップ両対応</td><td>リモート実行・ファイル転送・ポートフォワードはヘッドレスでも動作します。4K 遠隔デスクトップと Computer Use にはデスクトップセッションまたは <code>Xvfb</code> が必要です。</td></tr></tbody></table></div>
+<div class="callout warn"><p><strong>ローカルプライバシー一時停止</strong>：ホスト側からいつでもワンクリックでリモートアクセスを一時停止できます。再開するまで新規の閲覧・制御要求はすべて拒否されます。</p></div>
+<h3 id="s4-3">4.3 グループ権限と 4 つの主要機能<a class="heading-anchor" href="#s4-3" aria-label="Link">#</a></h3>
+<p><strong>制御ノード → グループ</strong> でグローバルグループを作成しマシンを割り当てると、<strong>リモートデスクトップ共同作業</strong> と <strong>クラウドドキュメント共有権限</strong> が共通化されます。入力欄で <code>^</code> を入力すると制御ノード候補が開き、<strong>入力欄とチャット履歴の双方</strong> でオンライン状態付きインタラクティブカプセルとして表示されます。</p>
+<figure class="guide-figure"><img src="./assets/en/03-controlled-nodes-ocu.webp" alt="制御ノード管理パネル、グローバルグループ、チャット内カプセルと入力欄アトミックカプセル" loading="lazy" decoding="async"><figcaption>制御ノード管理パネル、グローバルグループ、チャット内カプセルと入力欄アトミックカプセル</figcaption></figure>
+<div class="table-wrap"><table><thead><tr><th>ツール / 機能</th><th>用途</th></tr></thead><tbody><tr><td><strong><code>exec_remote</code></strong></td><td>対象ノードで shell / PowerShell コマンドを実行し、終了コードと出力を即時取得</td></tr><tr><td><strong>ファイル転送</strong></td><td><code>send_file_to_machine</code> / <code>fetch_file_from_machine</code> による NAT 越え双方向転送</td></tr><tr><td><strong>ポートフォワード</strong></td><td><code>port_forward_open</code> で遠隔のローカルポートをオンデマンド公開</td></tr><tr><td><strong>Remote Computer Use（視覚 + UI ツリー）</strong></td><td><code>computer_use_call</code> でスクリーンショットと OS ネイティブ UI ツリーを組み合わせた高精度 GUI 操作</td></tr></tbody></table></div>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch3"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 3 章 · ワーカーノードのバインド、新規セッション開始と複数台構成</span></a><a class="pager-card next" href="#ch5"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 5 章 · モデル切替・BYOK・実行プール設定</span></a></nav></section>
+<section class="chapter" id="ch5-sec"><h2 id="ch5">第 5 章 · モデル切替・BYOK・実行プール設定<a class="heading-anchor" href="#ch5" aria-label="Link">#</a></h2>
+<p>IM.codes は <strong>100% ネイティブ SDK / ACP トランスポート構成</strong> を採用しており、全エージェントが構造化ツールカードと低遅延ストリーミングで動作します。</p>
+<h3 id="s5-1">5.1 対応エージェントランタイム<a class="heading-anchor" href="#s5-1" aria-label="Link">#</a></h3>
+<p>現在 <strong>18 種のネイティブ Transport SDK / ACP プロバイダー</strong> に対応しています：</p>
+<div class="table-wrap"><table><thead><tr><th>区分</th><th>Agent Type</th></tr></thead><tbody><tr><td><strong>主要グローバル SDK</strong></td><td><code>agy-sdk</code>（Antigravity CLI）、<code>claude-code-sdk</code>、<code>codex-sdk</code>、<code>copilot-sdk</code>、<code>cursor-headless</code>、<code>grok-sdk</code></td></tr><tr><td><strong>オープン・地域 SDK &amp; ACP</strong></td><td><code>qoder-sdk</code>、<code>opencode-sdk</code>、<code>kimi-sdk</code>、<code>hermes-acp</code>、<code>deepseek-harness</code>、<code>pi</code>、<code>muse-code-sdk</code>、<code>codebuddy-cn</code>、<code>codebuddy-international</code>、<code>trae-cli</code>、<code>doubao-cli</code>、<code>qwen</code></td></tr></tbody></table></div>
+<h3 id="s5-2">5.2 セッション内モデル切替と内蔵認証ログイン<a class="heading-anchor" href="#s5-2" aria-label="Link">#</a></h3>
+<p>会話上部のクイック切替メニューから、文脈・タスク状態・サイドバー配置を維持したままモデルや推論レベルを即座に切り替えられます。</p>
+<div class="callout"><p><strong>内蔵プロバイダー認証</strong>：未ログインのモデルを選ぶと、チャット内に <strong>「<code>&lt;provider&gt;</code> にログイン」</strong> カードが表示されます。<strong>今すぐログイン</strong> を押し、<strong>スマホで QR コードを読み取る</strong>、<strong>ログインページを開く</strong>（デバイスコード）、または <code>http://localhost/...</code> のコールバック URL / 認証コードを貼り付けて <strong>確認</strong> をクリックすれば完了です。</p></div>
+<h3 id="s5-3">5.3 BYOK（独自 API キー）設定とワンクリック入出力<a class="heading-anchor" href="#s5-3" aria-label="Link">#</a></h3>
+<p><strong>Anthropic 互換 (<code>/v1/messages</code>)</strong>・<strong>OpenAI 互換 (<code>/chat/completions</code>)</strong>・<strong>OpenAI Responses (<code>/responses</code>)</strong> の 3 方式に対応し、Daemon ローカル（<code>~/.imcodes/cc-presets.json</code>）に保存されます：</p>
+<ol><li>ツールバーまたは切替メニューの <strong>BYOK</strong>（または <strong>BYOK を管理</strong>）をクリックします。</li><li><strong>方法 A · ワンクリックインポート（推奨）</strong>：<ul><li>インポート欄から <strong>クリップボードから貼り付け</strong>、または既存の <strong><code>Codex config.toml</code></strong> / <strong><code>Preset JSON</code></strong> を貼り付けて <strong>解析して入力</strong> を押します。</li><li>プロトコル、Base URL、API Key、モデル名、カスタム HTTP ヘッダー、Review モデル、環境変数を自動抽出。保存済みプリセットは JSON としてワンクリックエクスポート可能です。</li></ul></li><li><strong>方法 B · 手動追加 / 編集</strong>：<ul><li><strong>BYOK 名</strong>（例：<code>MiniMax</code>）、<strong>API プロトコル</strong>、<strong>API Base URL</strong>、<strong>API Key</strong>（<code>&lt;api-key&gt;</code>）を入力し、<strong>モデルを検出</strong> で利用可能モデルを自動取得します。</li></ul></li><li><strong>BYOK を保存</strong> をクリックします（他端末で更新された場合は自動再読込し競合を案内）。</li><li>モデル切替メニューで <strong>BYOK フィルター</strong> を有効にし、プリセットを選んで <strong>BYOK を適用して再起動</strong> します。</li></ol>
+<div class="callout warn"><p><strong>注意</strong>：再接続直後は「BYOK 設定を読み込み中…」完了後に保存してください。なお Codex は <strong>OpenAI Responses (<code>/responses</code>)</strong> または <strong>Anthropic 互換</strong> のみ対応し、<code>/chat/completions</code> には非対応です。</p></div>
+<h3 id="s5-4">5.4 実行プール（開発プール + エコノミープール）と 7 日クォータ均衡<a class="heading-anchor" href="#s5-4" aria-label="Link">#</a></h3>
+<p><strong>監督・監査設定</strong> から 2 階層の実行プールを割り当てます：</p>
+<ul><li><strong>開発実行プール（Primary）</strong>：<code>executor</code>（実装）と <code>auditor</code>（監査）に <strong>異なるベンダー</strong> の高性能モデルを配置し、単一モデルの盲点を排除します。</li><li><strong>エコノミープール（Economy）</strong>：小規模修正・テストフィクスチャ・要約・定型確認などの低コスト処理を割り当てます。</li><li><strong>7 日クォータ自動ルーティング</strong>：複数ノードがオンラインで同じリポジトリを共有する場合、<code>7d</code> 残量を優先参照（<code>5h</code> は短期バースト参考）して負荷の低いマシンへ自動配分します。</li><li><strong>停滞の自動入替</strong>：監査が理由なく停滞した場合、メインが <code>pair_reassign</code> で予備ノードへ自動切替します。</li></ul>
+<figure class="guide-figure"><img src="./assets/en/04-execution-pool.webp" alt="開発実行プールとエコノミープールのモデル役割設定" loading="lazy" decoding="async"><figcaption>開発実行プールとエコノミープールのモデル役割設定</figcaption></figure>
+<figure class="guide-figure"><img src="./assets/en/05-quota-7d-balance.webp" alt="マルチサーバー 7 日クォータ自動均衡ビュー" loading="lazy" decoding="async"><figcaption>マルチサーバー 7 日クォータ自動均衡ビュー</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch4"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 4 章 · ローカルリモート制御と制御ノード（Controlled Nodes &amp; Remote Computer Use）</span></a><a class="pager-card next" href="#ch6"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 6 章 · タスク配信・タスクサイドバー・グローバルタスクモード・4 層アイデンティティ</span></a></nav></section>
+<section class="chapter" id="ch6-sec"><h2 id="ch6">第 6 章 · タスク配信・タスクサイドバー・グローバルタスクモード・4 層アイデンティティ<a class="heading-anchor" href="#ch6" aria-label="Link">#</a></h2>
+<h3 id="s6-1">6.1 3 つのタスク起動入口<a class="heading-anchor" href="#s6-1" aria-label="Link">#</a></h3>
+<ol><li><strong>チャットでの自然言語指示</strong>：Brain セッションに目的を伝えるだけで、コード・ログ確認後に一等サブセッション（<code>pair_create</code>）を作成／再利用し、必要な依存関係は <code>dependsOn</code> で直列化します。</li><li><strong>タスクサイドバー</strong>：実行中・監査中・手戻り・待機中・判断待ちの全ペアをチャット横で追跡し、実装/監査の二重チェックリストを確認できます（狭幅では自動折りたたみ）。</li><li><strong>グローバルタスクモード</strong>：複数マシンにまたがる数十件の並行タスクを 1 画面のボードで俯瞰管理します。</li></ol>
+<figure class="guide-figure"><img src="./assets/en/06-global-task-mode.webp" alt="6 台のサーバーにまたがるグローバルタスクモード" loading="lazy" decoding="async"><figcaption>6 台のサーバーにまたがるグローバルタスクモード</figcaption></figure>
+<h3 id="s6-2">6.2 クロスベンダー相互監査と手戻りループ<a class="heading-anchor" href="#s6-2" aria-label="Link">#</a></h3>
+<p>実装者自身が合格判定を出すことはできません。別ベンダーの監査者が受け入れ条件と境界条件を検証し、ブロッキングな <code>P0</code> があれば <code>REWORK</code> で反例テスト付き修正を要求し、全項目クリア後のみ <code>PASS</code> を付与します。</p>
+<figure class="guide-figure"><img src="./assets/en/07-audit-p0-blocking.webp" alt="クロスベンダー独立監査による P0 ブロックと手戻り指示" loading="lazy" decoding="async"><figcaption>クロスベンダー独立監査による P0 ブロックと手戻り指示</figcaption></figure>
+<h3 id="s6-3">6.3 高度な協業モード：OpenSpec と Team 討論<a class="heading-anchor" href="#s6-3" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>モード</th><th>適した場面</th><th>実践ガイド</th></tr></thead><tbody><tr><td><strong>タスクペア (Task Pairs)</strong></td><td><strong>大半の日常・中小規模タスク</strong></td><td>高速・分離 worktree・別ベンダー独立監査。<strong>普段のタスクは基本的にこれだけで十分です</strong></td></tr><tr><td><strong>OpenSpec ワークフロー</strong></td><td><strong>長期・複数モジュールにまたがる大型開発</strong></td><td><strong>提案 / 設計 / 仕様 / タスク分割の作成、仕様・実装の多段階監査、段階的デリバリー</strong> を一貫して支援</td></tr><tr><td><strong>Team マルチモデル討論</strong></td><td><strong>極めて難解な設計・行き詰まり課題</strong></td><td><strong>複数モデル・複数ベンダーで円卓討論</strong> し、トレードオフや盲点を洗い出します。主力モデルが強くなった現在は日常的に使う機会は減りましたが、難局では非常に有効です</td></tr></tbody></table></div>
+<h3 id="s6-4">6.4 4 層アイデンティティ（圧縮されないシステム級規約プロンプト）<a class="heading-anchor" href="#s6-4" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>階層</th><th>適用範囲</th><th>主な内容</th></tr></thead><tbody><tr><td><strong>ユーザー (User)</strong></td><td>全プロジェクト・全サーバー共通</td><td>個人の好み、絶対禁止事項、共通ワークフロー</td></tr><tr><td><strong>プロジェクト (Project)</strong></td><td>リポジトリ単位（同アカウント間で同期）</td><td>設計不変条件、テストコマンド、連携トポロジ</td></tr><tr><td><strong>セッション (Session)</strong></td><td>単一ウィンドウ / 単一マシン限定</td><td><strong>専用エージェント化・独自ワークフロー</strong>：セキュリティ監査役・リリース担当・障害対応係など固有の人格・SOP・出力形式を隔離定義</td></tr><tr><td><strong>ペア (Pair)</strong></td><td>現在の単一タスクペア限定</td><td>一時的な環境制約や引き継ぎメモ（完了後に自動分離）</td></tr></tbody></table></div>
+<p>過去のデバッグ経緯はオンデマンド検索可能な <strong>Memory</strong> に置き、常に適用すべきルールだけをアイデンティティに保ちます。</p>
+<h3 id="s6-5">6.5 <code>/handoff</code> による高速コンテキストリセットとマシン間引き継ぎ<a class="heading-anchor" href="#s6-5" aria-label="Link">#</a></h3>
+<ul><li><strong><code>/handoff</code>（<code>/compact</code> より圧倒的に高速な必須コマンド）</strong>：会話が長くなった時に <strong><code>/handoff</code></strong> を送ると、新しいクリーンなコンテキストを開き <strong>直近の履歴から進捗を即座に引き継ぎ</strong> ます。履歴タイムラインはそのまま残り、4 層アイデンティティも自動維持されます。</li><li><strong>クロス SDK 切替＆引き継ぎ</strong>：別ベンダー SDK へ切り替える際も <strong>切替して Handoff</strong> で作業状態を連続維持できます。</li><li><strong>クォータ上限到達時のマシン間即引き継ぎ</strong>：上限に達した端末の履歴を別マシンが <code>session_history</code> / <code>collab_send</code> で直接参照し、再説明ゼロで続行できます。</li></ul>
+<h3 id="s6-6">6.6 入力欄ショートカットと 5 種のインライン参照カプセル<a class="heading-anchor" href="#s6-6" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>記号</th><th>用途</th><th>記法例</th></tr></thead><tbody><tr><td><code>/</code></td><td>スラッシュコマンド</td><td><strong><code>/handoff</code></strong>（高速リセット＆引き継ぎ）、<code>/compact</code>、<code>/stop</code>、<code>/model</code></td></tr><tr><td><code>#</code></td><td>定型フレーズ（Snippets）</td><td><code>#review</code> など</td></tr><tr><td><code>@</code></td><td>ファイル参照 / エージェント宛て</td><td><code>@src/app.tsx</code>、<code>@@all+</code></td></tr><tr><td><code>;</code></td><td>秘匿エイリアス参照（自動マスク）</td><td><code>;;(prod-eu-01)</code>（秘密値は非公開）</td></tr><tr><td><code>^</code></td><td>制御ノード / 遠隔デスクトップ参照</td><td><code>^^(&lt;nodeId&gt;)-(&lt;name&gt;)</code></td></tr><tr><td><code>:</code></td><td>サーバー参照</td><td><code>::(&lt;serverId&gt;)-(&lt;name&gt;)</code></td></tr><tr><td><code>$</code></td><td>Agent Skills 参照</td><td><code>$$(&lt;skillName&gt;)</code></td></tr><tr><td><code>&amp;</code></td><td>クラウドドキュメント参照</td><td>タイトル＋<code>docId</code> 付きカプセルを自動挿入</td></tr><tr><td><code>%</code></td><td>タスク参照</td><td>過去・進行中タスクとの紐付け</td></tr></tbody></table></div>
+<div class="callout"><p><strong>チャット履歴と入力欄で共通のアトミックカプセル</strong>：<strong>クラウドドキュメント・制御ノード/遠隔ホスト・サーバー・Agent Skills・エイリアス</strong> の 5 種は、チャット履歴上でコピー/引用ボタン付きカプセルに変換され、入力欄でも <code>Backspace</code> / <code>Delete</code> で一括削除できるアトミックカプセルとして動作します（日本語 IME 変換を邪魔しません）。</p></div>
+<h3 id="s6-7">6.7 成果物バー（Deliverables）<a class="heading-anchor" href="#s6-7" aria-label="Link">#</a></h3>
+<p>AI が生成した動画・資料・画像・アーカイブ・クラウドドキュメントは上部の <strong>最近の成果物</strong> に自動集約され、スコープ（すべて / このマシン / このプロジェクト / このセッション）や種別で絞り込み、プレビュー・ダウンロード・フォルダ表示・固定・元メッセージへのジャンプが可能です。</p>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch5"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 5 章 · モデル切替・BYOK・実行プール設定</span></a><a class="pager-card next" href="#ch7"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 7 章 · ワークスペース・サイドバー固定・マルチウィンドウ効率化</span></a></nav></section>
+<section class="chapter" id="ch7-sec"><h2 id="ch7">第 7 章 · ワークスペース・サイドバー固定・マルチウィンドウ効率化<a class="heading-anchor" href="#ch7" aria-label="Link">#</a></h2>
+<h3 id="s7-1">7.1 ワークスペース（クロスサーバー / マルチプロジェクト統合タブバー）<a class="heading-anchor" href="#s7-1" aria-label="Link">#</a></h3>
+<p><strong>ワークスペース（<code>Workspace</code>）</strong> は、IM.codes で毎日最も活躍する中核機能のひとつです。1 台の PC で複数プロジェクトを回す場合も、会社・自宅・クラウドの複数台をまたぐ場合も、<strong>左のサーバー一覧を行き来する必要はありません</strong>。よく使うメインセッションを 1 本の統合タブバーに集約し、ワンクリックで切り替えられます。</p>
+<div class="table-wrap"><table><thead><tr><th>操作</th><th>UI 操作箇所</th><th>動作</th></tr></thead><tbody><tr><td><strong>単一セッション追加</strong></td><td>セッションメニュー → <strong>ワークスペースに追加</strong></td><td>現在のメインセッションを横断タブバーに固定</td></tr><tr><td><strong>検索して一括追加</strong></td><td><strong>セッションを追加</strong> → <strong>ワークスペースにメインセッションを追加</strong></td><td>サーバー・セッション名で検索し、<strong>共有</strong> セッションも含め複数選択して <strong>完了</strong></td></tr><tr><td><strong>並び替え</strong></td><td><strong>ドラッグして並び替え</strong></td><td>マウスドラッグ（タッチ端末は長押しドラッグ）で自由に配置</td></tr><tr><td><strong>所属サーバーへ移動</strong></td><td>タブメニュー → <strong>所属サーバーへ移動</strong></td><td>そのセッションをホストする元サーバー画面へジャンプ</td></tr><tr><td><strong>バーから外す</strong></td><td>タブメニュー → <strong>ワークスペースから削除</strong></td><td>統合バーから外すだけで、セッション自体は停止・削除されません</td></tr></tbody></table></div>
+<ul><li><strong>タブ単位のオフライン隔離</strong>：1 台のマシンが一時オフラインまたは再起動中でも、該当タブにのみ <strong>サーバーオフライン</strong> / <strong>接続中...</strong> / <strong>再試行</strong> が表示され、他マシンの会話はそのまま途切れず利用できます。</li></ul>
+<figure class="guide-figure"><img src="./assets/en/14-workspace-sidebar.webp" alt="⊞ ボタンで会話一覧を隠し、ファイル → 変更（Git Diff）とスケジュールタスクを上部に配置したサイドバー" loading="lazy" decoding="async"><figcaption>⊞ ボタンで会話一覧を隠し、ファイル → 変更（Git Diff）とスケジュールタスクを上部に配置したサイドバー</figcaption></figure>
+<h3 id="s7-2">7.2 複数サーバー対応サイドバー<a class="heading-anchor" href="#s7-2" aria-label="Link">#</a></h3>
+<ul><li><strong>会話一覧を隠して Git 変更を最上部に</strong>：アクティブタブは上部バーに出ているため、左サイドバー右上の <strong><code>⊞</code></strong> を押せば <strong>ファイル → 変更</strong>（追加/変更ファイルと <code>+ / -</code> 行数、クリックで Diff）と <strong>スケジュールタスク</strong> をすぐ使える位置に固定できます。</li><li><strong>折りたたみ・展開</strong>：必要に応じてサイドバーを格納して作業領域を広げられます。</li><li><strong>サーバーのピン留め</strong>：<strong>📌 サーバーを固定</strong> / <strong>固定解除</strong> で主力マシンを常に最上位へ配置。</li><li><strong>サイドバーに固定</strong>：ファイル/変更、CI、スケジュールタスクなど任意のビューを固定・解除できます。</li></ul>
+<h3 id="s7-3">7.3 セッションタブの固定（誤停止防止）<a class="heading-anchor" href="#s7-3" aria-label="Link">#</a></h3>
+<p><code>SessionTabs</code> のタブメニューから：</p>
+<ul><li><strong>📌 固定</strong>：タブを左端へロックし、誤操作による停止を防止（「停止前にタブの固定を解除してください」と保護通知）。</li><li><strong>📌 固定解除</strong>：保護と固定を解除。</li><li><strong>ドラッグ並び替え</strong>：メインとサブセッションを好みの順で整理。</li></ul>
+<h3 id="s7-4">7.4 分割表示・Git Diff・スティッキーポートローカルプレビュー<a class="heading-anchor" href="#s7-4" aria-label="Link">#</a></h3>
+<ul><li>タスクカードの分割ボタンから実行者と監査者を横並び監視。</li><li>エディタへ戻らずプロジェクトファイルと <strong>Git Diff</strong> を直接レビュー。</li><li>AI が起動した開発サーバーリンク（例：<code>http://127.0.0.1:19299</code>）をクリックすると、<strong>スティッキーポート代理</strong> が再接続時も同じ経路でそのまま表示します。</li></ul>
+<figure class="guide-figure"><img src="./assets/en/08-git-diff-preview.webp" alt="Git Diff レビューとスティッキーポートローカルプレビューの並列画面" loading="lazy" decoding="async"><figcaption>Git Diff レビューとスティッキーポートローカルプレビューの並列画面</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch6"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 6 章 · タスク配信・タスクサイドバー・グローバルタスクモード・4 層アイデンティティ</span></a><a class="pager-card next" href="#ch8"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 8 章 · 内蔵 4K リモートデスクトップ（AIDesk）と Desktop Wall</span></a></nav></section>
+<section class="chapter" id="ch8-sec"><h2 id="ch8">第 8 章 · 内蔵 4K リモートデスクトップ（AIDesk）と Desktop Wall<a class="heading-anchor" href="#ch8" aria-label="Link">#</a></h2>
+<h3 id="s8-1">8.1 ポート開放不要の 4K 低遅延 WebRTC 遠隔デスクトップ<a class="heading-anchor" href="#s8-1" aria-label="Link">#</a></h3>
+<p>制御ノードがオンラインの端末をクリックするだけで、ブラウザ・デスクトップ・スマホから <strong>AIDesk</strong>（<a href="https://aidesk.to" target="_blank" rel="noopener">https://aidesk.to</a>）を起動できます：</p>
+<ul><li>到達可能時は WebRTC P2P 直結、制限ネットワークでは自動中継フォールバック。</li><li><strong>マルチモニター切替・閲覧/操作モード・画面合わせ/原寸・双方向クリップボード・ファイル転送</strong> に対応。</li><li>モバイルでは <strong>タッチ/仮想マウス切替</strong> とショートカットキーバーを内蔵。</li></ul>
+<figure class="guide-figure"><img src="./assets/en/09-aidesk-4k-rd.webp" alt="AIDesk 4K 低遅延リモートデスクトップ画面" loading="lazy" decoding="async"><figcaption>AIDesk 4K 低遅延リモートデスクトップ画面</figcaption></figure>
+<h3 id="s8-2">8.2 Desktop Wall（最大 16 台同時監視）<a class="heading-anchor" href="#s8-2" aria-label="Link">#</a></h3>
+<p>制御ノードパネルの <strong>Desktop Wall</strong> から最大 <strong><code>16</code> 台</strong>（<code>WALL_MAX_HOSTS: 16</code>）を 1 画面で同時監視し、ワンクリックで拡大操作・復帰できます。</p>
+<h3 id="s8-3">8.3 オプションハードウェア：AIKVM（約 <code>$15</code> の AIKVMbox）<a class="heading-anchor" href="#s8-3" aria-label="Link">#</a></h3>
+<p>OS フリーズやネットワーク断、BIOS 操作・OS 再インストールなどソフトウェア遠隔操作が届かない物理領域には <strong><code>AIKVM</code></strong>（<a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a>）を追加できます：</p>
+<ul><li>参考構成 <strong><code>~$15</code> の <code>AIKVMbox</code></strong>（Amlogic S805 + MS2109 HDMI キャプチャ、<code>7.5 MB</code> 単一静的バイナリ）。</li><li><strong><code>1080p · Up to 60 FPS</code></strong>、<strong>ハードウェア H.264</strong>（MJPEG 自動フォールバック）、USB OTG HID、仮想 ISO マウント（MSD）、任意 ATX 電源制御に対応。</li></ul>
+<figure class="guide-figure"><img src="../aikvm-control-h264.png" alt="AIKVMbox 1080p ハードウェア H.264 BIOS レベル制御画面" loading="lazy" decoding="async"><figcaption>AIKVMbox 1080p ハードウェア H.264 BIOS レベル制御画面</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch7"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 7 章 · ワークスペース・サイドバー固定・マルチウィンドウ効率化</span></a><a class="pager-card next" href="#ch9"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 9 章 · スケジュールタスク（Cron）とオープン自動化</span></a></nav></section>
+<section class="chapter" id="ch9-sec"><h2 id="ch9">第 9 章 · スケジュールタスク（Cron）とオープン自動化<a class="heading-anchor" href="#ch9" aria-label="Link">#</a></h2>
+<h3 id="s9-1">9.1 スケジュールタスク（GUI + AI 自動管理 + 長時間タスク心拍監視）<a class="heading-anchor" href="#s9-1" aria-label="Link">#</a></h3>
+<p>サイドバーの <strong>スケジュールタスク</strong> から GUI で管理するだけでなく、チャットで自然言語指示を出すこともできます：</p>
+<ul><li><strong>AI による自動作成・停止</strong>：「平日 9 時に CI を確認してまとめて」「夜間チェックを一時停止して」と頼めば、<code>cron_create</code> / <code>cron_pause</code> / <code>cron_resume</code> / <code>cron_delete</code> で自動処理します。</li><li><strong>長時間タスクの自己監視ハートビート Cron</strong>：複数フェーズや徹夜実行の大規模タスクでは、メイン AI が <strong><code>cron_create_self</code>（<code>until_complete</code>）</strong> を自動登録して停滞や異常を検知・復旧し、全工程完了後に <strong><code>cron_cancel_self</code></strong> で自動削除します。安心してタスクを投げて寝て、起きたら成果物を受け取れます。</li><li><strong>ビジュアル選択 / 詳細 cron（5 フィールド・最小間隔 5 分）</strong>：<ul><li><code>0 9 * * 1-5</code> — 平日 9:00 の CI・進捗サマリー</li></ul><ul><li><code>*/30 * * * *</code> — 30 分ごとの死活監視</li></ul><ul><li><code>0 2 * * *</code> — 毎日 2:00 の夜間回帰チェック</li></ul></li><li><strong>滞留防止と実行履歴</strong>：既定の <strong>アイドル時のみ実行</strong> で多忙セッションへの詰め込みを防止し、実行履歴や最終出力の展開、一時停止・再開・削除がワンクリックで行えます。</li></ul>
+<h3 id="s9-2">9.2 ローカル <code>imcodes send</code>：3 行で外部世界とつながるオープン自動化<a class="heading-anchor" href="#s9-2" aria-label="Link">#</a></h3>
+<p><code>imcodes send</code> は任意のスクリプト、Webhook、アラート、チャットボットから <strong>ローカルの任意のアクティブセッション</strong> へイベントを投入できます（サーバー間は <code>collab_send</code>）。リポジトリ PR / CI コールバックは標準内蔵されつつ、<code>imcodes send</code> で GitHub PR / Issue / Projects ボードやチャットボットを自由にリアルタイム AI タスクへ変換できます：</p>
+<ul><li><strong><code>--callback &lt;url&gt;</code> + <code>--callback-meta &lt;json&gt;</code>（確定的な非同期 Webhook 返却）</strong>：投入直後に <code>dispatchId</code> / <code>messageId</code> を返し、ターン終了（またはエラー・タイムアウト）後に Daemon が <code>&lt;url&gt;</code> へ JSON を非同期 <code>POST</code> し、<code>--callback-meta</code> をそのまま返します（<code>--callback-header</code> / <code>--callback-timeout</code> 対応）。</li><li><strong><code>--callback-doc &lt;file-or-text&gt;</code>（AI 駆動の柔軟コールバック・単独／併用可）</strong>：Slack Blocks、Discord Embeds、Telegram Bot、Jira 遷移など複雑なパラメータが必要な API 仕様書（インライン / ファイル / <code>@path</code>）と <code>--callback-meta</code> を渡し、AI に直接呼び出させます。</li><li><strong><code>--reply</code>（内部セッション間返信）</strong>：<code>IMCODES_SESSION</code> を持つ <strong>IM.codes 管理セッション同士</strong> 専用の返信機構です（外部呼び出し不可）。</li></ul>
+<div class="callout"><p><strong>Token 節約のベストプラクティス</strong>：<strong>頻繁に使う外部コールバック仕様</strong>（Slack、Discord、Telegram、WhatsApp、LINE、Teams、Jira 等）は毎回 <code>--callback-doc</code> で送らず、対象ウィンドウの <strong>セッションアイデンティティ（ファイル指定可）</strong> に固定記載してください。Prompt Cache が安定して効き、毎回の入力 Token 消費を抑えられます。</p></div>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-bash"># 方式 A：確定的な Webhook コールバック + --callback-meta で文脈をそのまま引き渡し
+imcodes send &quot;Ops&quot; &quot;main のテストが失敗しました。/tmp/ci.log を確認して修正してください&quot; \
+  --callback &quot;https://hooks.example.com/imcodes/result&quot; \
+  --callback-meta &#x27;{&quot;channel&quot;:&quot;slack&quot;,&quot;thread_ts&quot;:&quot;1735123456.001&quot;,&quot;ticket&quot;:&quot;INC-42&quot;}&#x27; \
+  --callback-header &quot;Authorization: Bearer YOUR_TOKEN&quot;
+
+# 方式 B：--callback-doc 単独利用で外部 API/スクリプトへリッチなパラメータ送信
+imcodes send &quot;Ops&quot; &quot;本日のアラートを集計して #ops に投稿してください&quot; \
+  --callback-doc @/opt/bots/slack-reply-spec.md \
+  --callback-meta &#x27;{&quot;channel&quot;:&quot;C0123OPS&quot;,&quot;thread_ts&quot;:&quot;1735123456.001&quot;}&#x27;
+
+# 同一プロジェクトの全セッションへ一方向ブロードキャスト
+imcodes send --all &quot;マイグレーション完了。各ブランチを確認してください&quot;
+
+# 内部セッション間の自動返信付き送信（IMCODES_SESSION 必須）
+IMCODES_SESSION=deck_myapp_brain \
+  imcodes send &quot;Plan&quot; &quot;src/api.ts の変更点をレビューしてください&quot; --reply</code></pre></div>
+<div class="code-block"><div class="code-head"><span>python</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-python"># monitor.py — ログ監視から専用セッションへ投入し、--callback で非同期に結果受信
+import json, subprocess, time
+
+while True:
+    with open(&quot;/var/log/app.log&quot;) as f:
+        for line in f:
+            if &quot;ERROR&quot; in line:
+                subprocess.run([
+                    &quot;imcodes&quot;, &quot;send&quot;, &quot;Ops&quot;,
+                    f&quot;エラーログを検知しました。運用 SOP に従って調査・修正案を作成してください：\n{line}&quot;,
+                    &quot;--callback&quot;, &quot;http://127.0.0.1:8080/imcodes/callback&quot;,
+                    &quot;--callback-meta&quot;, json.dumps({&quot;source&quot;: &quot;app.log&quot;, &quot;host&quot;: &quot;prod-1&quot;})
+                ])
+    time.sleep(30)</code></pre></div>
+<div class="callout warn"><p><strong>セキュリティ要件（自動バッチマシン制御）</strong>：<code>imcodes send</code> 経由の AI に <strong>制御ノードの自動操作</strong>（リモート実行・ファイル転送・Remote Computer Use）を許可する場合は、<strong>制御元のワーカーノード</strong> で明示的に承認してください：</p><ol><li><strong>ホーム → デバイス</strong>（または左サイドバーで対象サーバーを右クリック → <strong>設定</strong>）を開きます。</li><li><strong>CLI 制御を許可</strong> を有効化し、<strong>許可グループ</strong> に必要なグループだけをチェックします（未選択・未所属のプライベート端末は既定ですべて拒否）。</li><li>オンラインリース確認失敗時は自動で一時停止します。ロック解除の自動化は <strong>MCP による制御 PC の自動ロック解除を許可</strong> を明示的にオンにした場合のみ有効です（パスワードは対象端末外に出ず、毎回警告と監査ログを記録）。</li></ol></div>
+<h3 id="s9-3">9.3 チャットからの MCP 管理と Agent Skills<a class="heading-anchor" href="#s9-3" aria-label="Link">#</a></h3>
+<ul><li><strong>MCP サーバー</strong>：チャットで導入・一覧・有効/無効・アンインストールを依頼すると、内蔵の <code>capability_list</code> / <code>capability_install</code> / <code>capability_status</code> / <code>capability_manage</code> が対応エージェント設定へ自動同期します。</li><li><strong>Agent Skills</strong>：上流オープンソースの <code>skills</code> CLI を直接利用します：</li></ul>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-bash">npx skills find &lt;キーワード&gt;
+npx skills add &lt;ソース&gt;
+npx skills list
+npx skills update</code></pre></div>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch8"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 8 章 · 内蔵 4K リモートデスクトップ（AIDesk）と Desktop Wall</span></a><a class="pager-card next" href="#ch10"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 10 章 · クラウドドキュメントとチーム共有</span></a></nav></section>
+<section class="chapter" id="ch10-sec"><h2 id="ch10">第 10 章 · クラウドドキュメントとチーム共有<a class="heading-anchor" href="#ch10" aria-label="Link">#</a></h2>
+<p>IM.codes にはクラウドドキュメントが内蔵されており、<strong>設計書・表計算・スライド・運用手順書</strong> をコードと同じパイプラインで扱えます：</p>
+<ul><li><strong>Word（<code>.docx</code>）・Excel（<code>.xlsx</code>）・PowerPoint（<code>.pptx</code>）・Markdown（<code>.md</code>）・プレーンテキスト（<code>.txt</code>）</strong> に対応。</li><li>AI が <code>cloud_docs</code> ツール（または <code>imcodes cloud-docs</code> CLI）で直接一覧・閲覧・作成・編集・変換・共有。</li><li><strong>制御ノードグループ単位</strong> で閲覧/編集権限をワンクリック共有し、メンバーリストの二重管理を不要化。</li><li>頻用手順書を <strong>AI スキルインデックスに固定</strong> すると、後続セッションがオンデマンドで自動参照します。</li></ul>
+<figure class="guide-figure"><img src="./assets/en/11-clouddocs-collab.webp" alt="クラウドドキュメント共同編集と AI 直接操作・グループ共有" loading="lazy" decoding="async"><figcaption>クラウドドキュメント共同編集と AI 直接操作・グループ共有</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch9"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 9 章 · スケジュールタスク（Cron）とオープン自動化</span></a><a class="pager-card next" href="#ch11"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 11 章 · スマホ・iPad・Apple Watch コマンドセンター</span></a></nav></section>
+<section class="chapter" id="ch11-sec"><h2 id="ch11">第 11 章 · スマホ・iPad・Apple Watch コマンドセンター<a class="heading-anchor" href="#ch11" aria-label="Link">#</a></h2>
+<p>iOS / iPadOS / Android 版の IM.codes は <strong>デスクトップ版と同等のフル機能</strong> を備えています。ワークスペース、モデル/BYOK 切替、<code>/handoff</code>、5 種のインラインカプセル、グローバルタスクモード、4 層アイデンティティ、スケジュールタスク、Git Diff、スティッキーポートプレビュー、クラウドドキュメント、成果物、制御ノード管理までポケットに収まります。</p>
+<figure class="guide-figure"><img src="./assets/en/12-mobile-3stage.webp" alt="モバイルの代表的な 3 ワークフロー：全チャット・タスク確認、音声指示/承認、無料 4K AI Desk" loading="lazy" decoding="async"><figcaption>モバイルの代表的な 3 ワークフロー：全チャット・タスク確認、音声指示/承認、無料 4K AI Desk</figcaption></figure>
+<h3 id="s11-1">11.1 よく使う 3 つのモバイルワークフロー<a class="heading-anchor" href="#s11-1" aria-label="Link">#</a></h3>
+<ol><li><strong>全チャットとライブタスクの把握</strong>：全接続マシンのツール呼び出し・ストリーミング出力・進捗を数秒で確認。</li><li><strong>音声/テキスト指示とロック画面承認</strong>：移動中でも口頭や入力でタスクを追加でき、判断待ち通知が来たら <strong>iOS ロック画面通知を下に引いて「推奨を承認」</strong> をタップするだけ。</li><li><strong>無料 4K AI Desk 遠隔デスクトップと Remote Computer Use</strong>：必要時はポート開放不要の 4K 遠隔操作を起動、普段は一言伝えて AI に操作させます。</li></ol>
+<h3 id="s11-2">11.2 Apple Watch とモバイルコードレビュー<a class="heading-anchor" href="#s11-2" aria-label="Link">#</a></h3>
+<p>Apple Watch で未読数確認・プッシュ通知・手首からの音声タスク指示が可能。iPhone / iPad 上で <strong>Git Diff</strong> やスティッキーポートプレビューを開き、外出先でも画面と変更点を確認できます。</p>
+<figure class="guide-figure"><img src="./assets/en/13-mobile-watch-strip.webp" alt="iPhone と Apple Watch のリアルタイム同期と音声指示" loading="lazy" decoding="async"><figcaption>iPhone と Apple Watch のリアルタイム同期と音声指示</figcaption></figure>
+<hr>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch10"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 10 章 · クラウドドキュメントとチーム共有</span></a><a class="pager-card next" href="#ch12"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 12 章 · トラブルシューティング・セキュリティ・ライセンス</span></a></nav></section>
+<section class="chapter" id="ch12-sec"><h2 id="ch12">第 12 章 · トラブルシューティング・セキュリティ・ライセンス<a class="heading-anchor" href="#ch12" aria-label="Link">#</a></h2>
+<h3 id="s12-1">12.1 よくある問題の解決早見表<a class="heading-anchor" href="#s12-1" aria-label="Link">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>症状</th><th>主な原因</th><th>対処法</th></tr></thead><tbody><tr><td>Windows で <code>imcodes</code> が認識されない</td><td>npm グローバル先が <code>PATH</code> 未登録</td><td><code>npm prefix -g</code> を確認し <code>setx PATH &quot;&lt;dir&gt;;%PATH%&quot;</code> 後にターミナル再起動</td></tr><tr><td>Windows 更新後に Daemon が停止</td><td>Node 版変更または古い watchdog</td><td><code>imcodes repair-watchdog</code> を実行し <code>%USERPROFILE%\.imcodes\watchdog.log</code> を確認</td></tr><tr><td>macOS 遠隔デスクトップが閲覧専用</td><td>アクセシビリティ権限が未許可</td><td>システム設定 → プライバシーとセキュリティで画面収録とアクセシビリティの両方を許可</td></tr><tr><td>Windows 制御ノードが起動失敗</td><td>セキュリティソフトによる遮断</td><td><code>C:\ProgramData\imcodes-node\</code> を除外リストへ追加して再試行</td></tr><tr><td>タブの停止ボタンが効かない</td><td>タブ固定保護が有効</td><td>先に <strong>📌 固定解除</strong> を押してから停止</td></tr><tr><td>BYOK 保存で競合 / 未読込</td><td>同時編集または同期中</td><td>読み込み完了を待ち最新一覧を確認して再保存</td></tr><tr><td>スケジュール実行がスキップされた</td><td><em>アイドル時のみ</em> 保護が動作中</td><td>実行中セッションがアイドルになった次回枠で自動実行</td></tr><tr><td>ロック画面に承認ボタンが出ない</td><td>通知カテゴリ無効</td><td>アプリの <strong>設定 → 通知</strong> でタスク/判断通知を有効化し OS 許可も確認</td></tr></tbody></table></div>
+<h3 id="s12-2">12.2 セキュリティとデータ主権<a class="heading-anchor" href="#s12-2" aria-label="Link">#</a></h3>
+<ul><li><strong>セルフホスト主権</strong>：会話履歴・リポジトリ・共有記憶・クラウドドキュメント・BYOK キーはすべて自前インフラ内に保持。</li><li><strong>強固な認証</strong>：WebAuthn <strong>Passkey</strong> ログイン、制御ノード専用デバイストークン、即時失効に対応。</li><li><strong>ログ自動マスク</strong>：サーバーログは <code>*_token</code> / <code>*_key</code> / <code>*_secret</code> を再帰的に自動マスク。</li><li><strong>ランタイム境界</strong>：管理対象 MCP のユーザー/プロジェクト/セッション権限はランタイムが束縛し、AI は偽造不可。</li></ul>
+<h3 id="s12-3">12.3 オープンソースとライセンス<a class="heading-anchor" href="#s12-3" aria-label="Link">#</a></h3>
+<ul><li>IM.codes は <strong>ソース公開・個人利用永久無料</strong> です（開発・学習・研究・セルフホスト・非商用利用は無料。IM.codes 自身で 100% セルフブートストラップ開発）。</li><li>ライセンス：Business Source License 1.1（BSL 1.1）。詳細はリポジトリ内の <code>LICENSE</code>、<code>COMMERCIAL-LICENSE.md</code>、<code>THIRD_PARTY_NOTICES.md</code> を参照してください。小規模チーム（アクティブユーザー <code>&lt;= 5</code> かつ組織総人数 <code>&lt;= 50</code>）は社内本番利用も無料です。それを超える利用や商用ホスティングには商用ライセンス（<code>support@im.codes</code>）が必要です。各リリースは公開から 4 年後に Apache License 2.0 へ移行します。</li></ul>
+<p>© 2026 <a href="https://im.codes" target="_blank" rel="noopener">IM.codes</a></p>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch11"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 11 章 · スマホ・iPad・Apple Watch コマンドセンター</span></a><div></div></nav></section>
+      <footer class="guide-footer">
+        <span>ソース公開 · 個人利用無料 · 100% セルフブートストラップ</span>
+        <span>
+          <a href="../index.html">ホーム</a> &middot;
+          <a href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">GitHub</a> &middot;
+          <a href="https://app.im.codes" target="_blank" rel="noopener">app.im.codes</a>
+        </span>
+      </footer>
+    </article>
+  </main>
+</div>
+
+<button type="button" class="back-top" id="back-top" aria-label="トップへ戻る">&uarr;</button>
+
+<div class="lightbox" id="guide-lightbox" role="dialog" aria-modal="true">
+  <button type="button" class="lightbox-close" id="lightbox-close" aria-label="閉じる">&times;</button>
+  <img id="lightbox-img" src="" alt="">
+  <div class="lightbox-cap" id="lightbox-cap"></div>
+</div>
+
+<script src="./guide.js" defer></script>
+</body>
+</html>
