@@ -1184,6 +1184,20 @@ vi.mock('../src/components/SessionPane.js', () => ({
         path: '/home/ai/.imcodes/uploads/392836a75fc67a4ff38c2dcedc9afe32.png',
         sessionName: session.name,
       })}>pane-preview-upload</button>
+      <button onClick={() => onPreviewFile?.({
+        path: '/repo/docs/alpha.html',
+        sessionName: session.name,
+        preferDiff: false,
+        previewViewMode: 'source',
+        preview: { status: 'loading', path: '/repo/docs/alpha.html' },
+      })}>pane-preview-doc-a</button>
+      <button onClick={() => onPreviewFile?.({
+        path: '/repo/docs/beta.md',
+        sessionName: session.name,
+        preferDiff: false,
+        previewViewMode: 'source',
+        preview: { status: 'loading', path: '/repo/docs/beta.md' },
+      })}>pane-preview-doc-b</button>
       <button onClick={() => onOpenLocalWebPreview?.({ port: 8787, path: '/docs?q=1#intro' })}>pane-preview-loopback</button>
     </div>
     );
@@ -1942,9 +1956,11 @@ vi.mock('../src/components/LocalWebPreviewPanel.js', () => ({
   ),
 }));
 vi.mock('../src/components/file-browser-lazy.js', () => ({
-  FileBrowser: ({ autoPreviewPath, onClose, onConfirm, onOpenNodeGroups, onPreviewStateChange, scopeToSessionRoot, readOnly, canShare }: any) => (
+  FileBrowser: ({ autoPreviewPath, initialPreviewViewMode, onClose, onConfirm, onOpenNodeGroups, onPreviewStateChange, scopeToSessionRoot, readOnly, canShare }: any) => (
     <div
       data-testid={autoPreviewPath ? 'file-browser-preview' : 'file-browser'}
+      data-auto-preview-path={autoPreviewPath ?? ''}
+      data-preview-mode={initialPreviewViewMode ?? ''}
       data-scope-to-session-root={String(!!scopeToSessionRoot)}
       data-read-only={String(!!readOnly)}
       data-can-share={String(canShare ?? true)}
@@ -1952,6 +1968,19 @@ vi.mock('../src/components/file-browser-lazy.js', () => ({
       file-browser
       <button onClick={() => onConfirm?.(['/work/alpha/src/index.ts'])}>file-confirm</button>
       <button onClick={() => onPreviewStateChange?.({ path: '/work/alpha/src/index.ts', preview: { status: 'loaded' } })}>file-preview-state</button>
+      {autoPreviewPath && (
+        <button
+          data-testid={`file-preview-set-html-render-${autoPreviewPath.split('/').pop()}`}
+          onClick={() => onPreviewStateChange?.({
+            path: autoPreviewPath,
+            preferDiff: false,
+            previewViewMode: 'html-render',
+            preview: { status: 'ok', path: autoPreviewPath, content: `<h1>${autoPreviewPath}</h1>` },
+          })}
+        >
+          set-html-render
+        </button>
+      )}
       {onOpenNodeGroups && <button onClick={onOpenNodeGroups}>file-open-node-groups</button>}
       <button onClick={onClose}>file-close</button>
     </div>
@@ -31228,7 +31257,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 20_000);
 
-  it('minimizes CloudDocs and file preview to the right-edge dock, restores them intact, and clears both on account switch', async () => {
+  it('minimizes CloudDocs and multiple file previews to the right-edge dock, preserves mode on reopen dedupe, closes single entry, and clears all on account switch', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
@@ -31253,29 +31282,64 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(screen.getByTestId('minimized-doc-dock')).toBeTruthy();
       expect(screen.getByTestId('minimized-doc-dock-item-cloud-docs')).toBeTruthy();
 
-      // Open a file preview while CloudDocs stays minimized in the dock, then minimize it too
-      fireEvent.click(screen.getAllByText('pane-preview-upload')[0]);
-      const filePanel = await screen.findByTestId('floating-panel-file-preview');
-      expect(filePanel.getAttribute('data-minimized')).toBe('false');
-      expect(screen.getByTestId('minimized-doc-dock-item-cloud-docs')).toBeTruthy();
-
+      // Open doc A, switch it to html-render mode, and minimize it
+      fireEvent.click(screen.getAllByText('pane-preview-doc-a')[0]);
+      const filePanelA = await screen.findByTestId('floating-panel-file-preview');
+      expect(filePanelA.getAttribute('data-minimized')).toBe('false');
+      fireEvent.click(screen.getByTestId('file-preview-set-html-render-alpha.html'));
+      await waitFor(() => {
+        expect(filePanelA.querySelector('[data-testid="file-browser-preview"]')?.getAttribute('data-preview-mode')).toBe('html-render');
+      });
       fireEvent.click(screen.getByTestId('floating-mock-min-file-preview'));
       await waitFor(() => {
         expect(screen.getByTestId('floating-panel-file-preview').getAttribute('data-minimized')).toBe('true');
       });
+
+      // Open doc B while CloudDocs and doc A stay minimized, then minimize doc B
+      fireEvent.click(screen.getAllByText('pane-preview-doc-b')[0]);
+      const filePanelB = await screen.findByTestId('floating-panel-file-preview-2');
+      expect(filePanelB.getAttribute('data-minimized')).toBe('false');
       expect(screen.getByTestId('minimized-doc-dock').querySelectorAll('.minimized-doc-dock-item')).toHaveLength(2);
 
-      // Restore CloudDocs from the dock — preserves the exact same mounted panel instance
+      fireEvent.click(screen.getByTestId('floating-mock-min-file-preview-2'));
+      await waitFor(() => {
+        expect(screen.getByTestId('floating-panel-file-preview-2').getAttribute('data-minimized')).toBe('true');
+      });
+      expect(screen.getByTestId('minimized-doc-dock').querySelectorAll('.minimized-doc-dock-item')).toHaveLength(3);
+
+      // Reopen doc A from chat-style default source/loading link -> deduplicates and preserves html-render mode + exact instance
+      fireEvent.click(screen.getAllByText('pane-preview-doc-a')[0]);
+      await waitFor(() => {
+        expect(screen.getByTestId('floating-panel-file-preview').getAttribute('data-minimized')).toBe('false');
+      });
+      expect(screen.getByTestId('floating-panel-file-preview')).toBe(filePanelA);
+      expect(filePanelA.querySelector('[data-testid="file-browser-preview"]')?.getAttribute('data-preview-mode')).toBe('html-render');
+      expect(screen.getByTestId('minimized-doc-dock').querySelectorAll('.minimized-doc-dock-item')).toHaveLength(2);
+
+      // Close ONLY doc B from the dock -> doc A and CloudDocs stay intact
+      const betaClose = screen.getAllByRole('button').find((btn) =>
+        (btn.getAttribute('data-testid') ?? '').includes('/repo/docs/beta.md')
+        && (btn.getAttribute('data-testid') ?? '').startsWith('minimized-doc-dock-close-'),
+      );
+      expect(betaClose).toBeTruthy();
+      fireEvent.click(betaClose!);
+      await waitFor(() => {
+        expect(screen.queryByTestId('floating-panel-file-preview-2')).toBeNull();
+      });
+      expect(screen.getByTestId('floating-panel-file-preview')).toBe(filePanelA);
+      expect(screen.getByTestId('minimized-doc-dock').querySelectorAll('.minimized-doc-dock-item')).toHaveLength(1);
+
+      // Restore CloudDocs from the dock -> preserves the exact same mounted panel instance
       fireEvent.click(screen.getByTestId('minimized-doc-dock-restore-cloud-docs'));
       await waitFor(() => {
         expect(screen.getByTestId('floating-panel-cloud-docs').getAttribute('data-minimized')).toBe('false');
       });
       expect(screen.getByTestId('floating-panel-cloud-docs')).toBe(cloudPanel);
       expect(desktopCloudBtn.getAttribute('aria-pressed')).toBe('true');
-      expect(screen.getByTestId('minimized-doc-dock').querySelectorAll('.minimized-doc-dock-item')).toHaveLength(1);
 
-      // Minimize CloudDocs again, then switch accounts -> ALL minimized previews cleared cleanly
+      // Minimize both again, then switch accounts -> ALL minimized previews cleared cleanly
       fireEvent.click(screen.getByTestId('floating-mock-min-cloud-docs'));
+      fireEvent.click(screen.getByTestId('floating-mock-min-file-preview'));
       await waitFor(() => {
         expect(screen.getByTestId('minimized-doc-dock').querySelectorAll('.minimized-doc-dock-item')).toHaveLength(2);
       });
@@ -31291,5 +31355,50 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     } finally {
       view.unmount();
     }
-  }, 15_000);
+  }, 20_000);
+
+  it('keeps minimized CloudDocs mounted and restores it visibly on mobile even when a MachineTerminal tab exists', async () => {
+    const prevUa = navigator.userAgent;
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      // Open CloudDocs and minimize it
+      const mobileCloudBtn = await screen.findByTestId('mobile-cloud-docs-btn');
+      fireEvent.click(mobileCloudBtn);
+      const cloudPanel = await screen.findByTestId('floating-panel-cloud-docs');
+      fireEvent.click(screen.getByTestId('floating-mock-min-cloud-docs'));
+      await waitFor(() => {
+        expect(screen.getByTestId('floating-panel-cloud-docs').getAttribute('data-minimized')).toBe('true');
+      });
+
+      // Open ControlledNodes on mobile via file-open-node-groups, then open MachineTerminal
+      fireEvent.click(screen.getAllByText('pane-preview-upload')[0]);
+      const openNodeGroupsBtn = await screen.findByText('file-open-node-groups');
+      fireEvent.click(openNodeGroupsBtn);
+      fireEvent.click(screen.getByText('file-close'));
+      const openTermBtn = await screen.findByText('controlled-nodes-terminal');
+      fireEvent.click(openTermBtn);
+      await screen.findByTestId('machine-terminal-panel');
+      expect(screen.getByText('machine-terminal-minimized:false')).toBeTruthy();
+
+      // Restore CloudDocs -> original panel instance stays mounted and becomes visible immediately, and MachineTerminal minimizes
+      fireEvent.click(screen.getByTestId('minimized-doc-dock-restore-cloud-docs'));
+      await waitFor(() => {
+        expect(screen.getByTestId('floating-panel-cloud-docs').getAttribute('data-minimized')).toBe('false');
+      });
+      expect(screen.getByTestId('floating-panel-cloud-docs')).toBe(cloudPanel);
+      expect(screen.getByText('machine-terminal-minimized:true')).toBeTruthy();
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: prevUa });
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth });
+      view.unmount();
+    }
+  }, 20_000);
 });

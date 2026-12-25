@@ -341,10 +341,12 @@ import { clearRepoPageCache } from './repo-page-cache.js';
 import { MinimizedDocDock, type MinimizedDocDockItem } from './components/MinimizedDocDock.js';
 import {
   applyFilePreviewEntryUpdate,
+  buildFilePreviewCacheKey,
   closeFilePreviewEntry,
   minimizeFilePreviewEntry,
   normalizePreviewViewMode,
   openOrRestoreFilePreviewEntry,
+  resolveFilePreviewTitle,
   restoreFilePreviewEntry,
   updateFilePreviewCache,
   type FilePreviewCache,
@@ -7003,6 +7005,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   filePreviewsRef.current = filePreviews;
   const filePreviewMountSeqRef = useRef(0);
   const prevActiveFilePreviewWindowIdsRef = useRef<Set<string>>(new Set());
+  const retainedPreviewChangeHandlersRef = useRef<Map<string, (update: FileBrowserPreviewUpdate) => void>>(new Map());
   const [previewFileCache, setPreviewFileCache] = useState<FilePreviewCache>({});
   const [repoContexts, setRepoContexts] = useState<Map<string, any>>(new Map());
   const repoContextsRef = useRef(repoContexts);
@@ -7145,6 +7148,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     activeTabId: string | null;
   }>({ tabs: [], activeTabId: null });
   const [machineTerminalMinimized, setMachineTerminalMinimized] = useState(false);
+  const machineTerminalTabsLenRef = useRef(machineTerminalState.tabs.length);
+  machineTerminalTabsLenRef.current = machineTerminalState.tabs.length;
   const machineTerminalAuthUserRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
@@ -10344,6 +10349,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     for (const entry of filePreviewsRef.current) {
       removeDesktopWindow(entry.windowId);
     }
+    retainedPreviewChangeHandlersRef.current.clear();
+    filePreviewsRef.current = [];
     setFilePreviews([]);
     setPreviewFileCache({});
     setShowRepoPage(false);
@@ -12831,6 +12838,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!isMobileRef.current) return;
     setRemoteDesktopWorkspaceMinimized((prev) => (remoteDesktopWorkspaceRef.current.open && !prev ? true : prev));
     setRemoteDesktopWallMinimized((prev) => (remoteDesktopWallOpenRef.current && !prev ? true : prev));
+    setMachineTerminalMinimized((prev) => (machineTerminalTabsLenRef.current > 0 && !prev ? true : prev));
   }, []);
   minimizeActiveRemoteSurfacesForCloudDocsRef.current = minimizeActiveRemoteSurfacesForCloudDocs;
 
@@ -12850,7 +12858,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       showAppUpdateBlocker(featureLabel);
       return;
     }
-    const cached = previewFileCache[request.path];
+    const cacheKey = buildFilePreviewCacheKey(selectedServerId, request.sessionName, request.rootPath, request.path);
+    const cached = previewFileCache[cacheKey];
     const previewViewMode = normalizePreviewViewMode(request.previewViewMode ?? cached?.previewViewMode);
     const normalizedRequest = {
       ...request,
@@ -12879,7 +12888,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (entries === prev) return;
     const target = prev.find((e) => e.key === key);
     if (target) removeDesktopWindow(target.windowId);
-    for (const ev of evicted) removeDesktopWindow(ev.windowId);
+    for (const ev of evicted) {
+      removeDesktopWindow(ev.windowId);
+      retainedPreviewChangeHandlersRef.current.delete(ev.key);
+    }
     filePreviewsRef.current = entries;
     setFilePreviews(entries);
   }, [removeDesktopWindow]);
@@ -12896,22 +12908,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const { entries, removed } = closeFilePreviewEntry(filePreviewsRef.current, key);
     if (!removed) return;
     removeDesktopWindow(removed.windowId);
+    retainedPreviewChangeHandlersRef.current.delete(removed.key);
     filePreviewsRef.current = entries;
     setFilePreviews(entries);
   }, [removeDesktopWindow]);
 
   const handlePreviewStateChange = useCallback((update: FileBrowserPreviewUpdate) => {
-    setPreviewFileCache((prev) => updateFilePreviewCache(prev, update));
-    setFilePreviews((prev) => {
-      const target = prev.find((e) => !e.minimized && e.request.path === update.path);
-      return target ? applyFilePreviewEntryUpdate(prev, target.key, update) : prev;
-    });
-  }, []);
+    const cacheKey = buildFilePreviewCacheKey(selectedServerId, activeSession, undefined, update.path);
+    setPreviewFileCache((prev) => updateFilePreviewCache(prev, update, cacheKey));
+  }, [activeSession, selectedServerId]);
 
   const handleRetainedPreviewStateChange = useCallback((key: string, update: FileBrowserPreviewUpdate) => {
-    setPreviewFileCache((prev) => updateFilePreviewCache(prev, update));
+    const entry = filePreviewsRef.current.find((e) => e.key === key);
+    if (entry) {
+      const cacheKey = buildFilePreviewCacheKey(entry.serverId, entry.request.sessionName, entry.request.rootPath, update.path);
+      setPreviewFileCache((prev) => updateFilePreviewCache(prev, update, cacheKey));
+    }
     setFilePreviews((prev) => applyFilePreviewEntryUpdate(prev, key, update));
   }, []);
+
+  const getRetainedPreviewStateChangeHandler = useCallback((key: string) => {
+    let handler = retainedPreviewChangeHandlersRef.current.get(key);
+    if (!handler) {
+      handler = (update: FileBrowserPreviewUpdate) => handleRetainedPreviewStateChange(key, update);
+      retainedPreviewChangeHandlersRef.current.set(key, handler);
+    }
+    return handler;
+  }, [handleRetainedPreviewStateChange]);
 
   /** Generic unpin: remove from pinnedPanels + reopen the source floating window. */
   const unpinPanel = useCallback((panel: PinnedPanel) => {
@@ -13145,7 +13168,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       .filter((entry) => entry.minimized)
       .sort((a, b) => (a.minimizedAt ?? 0) - (b.minimizedAt ?? 0));
     for (const entry of minimizedFiles) {
-      const fileName = entry.request.path.split(/[/\\]/).pop() || entry.request.path || 'Preview';
+      const fileName = resolveFilePreviewTitle(entry.request.path, trans('fileBrowser.preview'));
       items.push({
         key: `file:${entry.key}`,
         kind: 'file',
@@ -13172,6 +13195,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     && ((remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
       || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
       || machineTerminalState.tabs.length > 0);
+  const cloudDocsBlockedByMobileRemote = isMobile
+    && ((remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
+      || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
+      || (machineTerminalState.tabs.length > 0 && !machineTerminalMinimized));
 
   // Open sub-session windows are restored from localStorage, so a reload
   // re-mounts all of them in one render pass — which is why reloading to escape
@@ -15876,6 +15903,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     for (const entry of filePreviewsRef.current) {
       removeDesktopWindow(entry.windowId);
     }
+    retainedPreviewChangeHandlersRef.current.clear();
+    filePreviewsRef.current = [];
     setFilePreviews([]);
     setPreviewFileCache({});
     setMobileSidebarOpen(false);
@@ -26464,44 +26493,49 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
        *  breathing room for any future intermediate tier. Desktop keeps the
        *  5060 fallback while the higher managed desktop stack lifecycle takes
        *  over within one tick. */}
-      {wsRef.current && filePreviews.map((entry) => (
-        <FloatingPanel
-          key={entry.mountKey}
-          id={entry.windowId}
-          title={entry.request.path.split(/[/\\]/).pop() ?? 'Preview'}
-          minimized={entry.minimized}
-          onMinimize={() => minimizeFilePreview(entry.key)}
-          onClose={() => closeFilePreview(entry.key)}
-          defaultW={700}
-          defaultH={500}
-          zIndex={getDesktopWindowZIndex(entry.windowId, isMobile ? 6500 : 5060)}
-          onFocus={() => bringDesktopWindowToFront(entry.windowId)}
-        >
-          <FileBrowser
+      {wsRef.current && filePreviews.map((entry) => {
+        const previewCacheKey = buildFilePreviewCacheKey(entry.serverId, entry.request.sessionName, entry.request.rootPath, entry.request.path);
+        const cachedEntry = previewFileCache[previewCacheKey];
+        const previewTitle = resolveFilePreviewTitle(entry.request.path, trans('fileBrowser.preview'));
+        return (
+          <FloatingPanel
             key={entry.mountKey}
-            ws={wsRef.current!}
-            serverId={entry.serverId || selectedServerId || undefined}
-            sessionName={entry.request.sessionName ?? activeSession ?? undefined}
-            scopeToSessionRoot={isTabShare}
-            readOnly={mainSharedAccessRole === 'viewer'}
-            canShare={canManageServerFileShares}
-            mode="file-single"
-            layout="panel"
-            initialPath={entry.initialPath}
-            changesRootPath={entry.request.rootPath}
-            initialPreview={entry.request.preview ?? previewFileCache[entry.request.path]?.preview}
-            autoPreviewPath={entry.request.path}
-            autoPreviewPreferDiff={!!entry.request.preferDiff}
-            initialPreviewViewMode={normalizePreviewViewMode(entry.request.previewViewMode ?? previewFileCache[entry.request.path]?.previewViewMode)}
-            skipAutoPreviewIfLoading={!!entry.request.sourcePreviewLive}
-            hideFooter
-            onPreviewStateChange={(update) => handleRetainedPreviewStateChange(entry.key, update)}
-            onConfirm={() => {}}
+            id={entry.windowId}
+            title={previewTitle}
+            minimized={entry.minimized}
+            onMinimize={() => minimizeFilePreview(entry.key)}
             onClose={() => closeFilePreview(entry.key)}
-            onOpenNodeGroups={openControlledNodes}
-          />
-        </FloatingPanel>
-      ))}
+            defaultW={700}
+            defaultH={500}
+            zIndex={getDesktopWindowZIndex(entry.windowId, isMobile ? 6500 : 5060)}
+            onFocus={() => bringDesktopWindowToFront(entry.windowId)}
+          >
+            <FileBrowser
+              key={entry.mountKey}
+              ws={wsRef.current!}
+              serverId={entry.serverId || selectedServerId || undefined}
+              sessionName={entry.request.sessionName ?? activeSession ?? undefined}
+              scopeToSessionRoot={isTabShare}
+              readOnly={mainSharedAccessRole === 'viewer'}
+              canShare={canManageServerFileShares}
+              mode="file-single"
+              layout="panel"
+              initialPath={entry.initialPath}
+              changesRootPath={entry.request.rootPath}
+              initialPreview={entry.request.preview ?? cachedEntry?.preview}
+              autoPreviewPath={entry.request.path}
+              autoPreviewPreferDiff={!!entry.request.preferDiff}
+              initialPreviewViewMode={normalizePreviewViewMode(entry.request.previewViewMode ?? cachedEntry?.previewViewMode)}
+              skipAutoPreviewIfLoading={!!entry.request.sourcePreviewLive}
+              hideFooter
+              onPreviewStateChange={getRetainedPreviewStateChangeHandler(entry.key)}
+              onConfirm={() => {}}
+              onClose={() => closeFilePreview(entry.key)}
+              onOpenNodeGroups={openControlledNodes}
+            />
+          </FloatingPanel>
+        );
+      })}
 
       {showDownloadsModal && (
         <ClientDownloadsModal
@@ -26732,7 +26766,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           />
         </FloatingPanel>
       )}
-      {showCloudDocs && (!mobileRemoteSurfaceActive || cloudDocsMinimized) && (
+      {showCloudDocs && (!cloudDocsBlockedByMobileRemote || cloudDocsMinimized) && (
         <FloatingPanel
           id={DESKTOP_WINDOW_IDS.cloudDocs}
           title={cloudDocsPreviewTitle?.trim() || trans('cloud_docs.title', 'Cloud Docs')}

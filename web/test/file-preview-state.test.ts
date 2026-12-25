@@ -3,10 +3,12 @@ import {
   MAX_MINIMIZED_FILE_PREVIEWS,
   applyFilePreviewEntryUpdate,
   applyFilePreviewRequestUpdate,
+  buildFilePreviewCacheKey,
   buildFilePreviewKey,
   closeFilePreviewEntry,
   minimizeFilePreviewEntry,
   openOrRestoreFilePreviewEntry,
+  resolveFilePreviewTitle,
   restoreFilePreviewEntry,
   updateFilePreviewCache,
 } from '../src/file-preview-state.js';
@@ -375,5 +377,141 @@ describe('multi-preview retention and minimized dock state helpers', () => {
     expect(closed.removed?.request.path).toBe('/repo/a.md');
     expect(closed.entries).toHaveLength(1);
     expect(closed.entries[0].request.path).toBe('/repo/b.md');
+  });
+
+  it('preserves minimized html-render mode when reopened from a ChatView-style source/loading link', () => {
+    const openA = openOrRestoreFilePreviewEntry([], {
+      serverId: 'srv-1',
+      request: {
+        path: '/repo/index.html',
+        sessionName: 's1',
+        rootPath: '/repo',
+        preferDiff: false,
+        previewViewMode: 'html-render',
+        preview: { status: 'ok', path: '/repo/index.html', content: '<h1>Rendered</h1>' },
+      },
+      initialPath: '/repo',
+      mountSeq: 1,
+      now: 100,
+    });
+    const minimized = minimizeFilePreviewEntry(openA.entries, openA.target.key, 200).entries;
+
+    // ChatView plain link always sends previewViewMode:'source', preferDiff:false, preview:{status:'loading'}
+    const reopened = openOrRestoreFilePreviewEntry(minimized, {
+      serverId: 'srv-1',
+      request: {
+        path: '/repo/index.html',
+        sessionName: 's1',
+        rootPath: '/repo',
+        preferDiff: false,
+        previewViewMode: 'source',
+        preview: { status: 'loading', path: '/repo/index.html' },
+      },
+      initialPath: '/repo',
+      mountSeq: 2,
+      now: 300,
+    });
+    expect(reopened.reused).toBe(true);
+    expect(reopened.entries).toHaveLength(1);
+    expect(reopened.target.minimized).toBe(false);
+    expect(reopened.target.request.previewViewMode).toBe('html-render');
+    expect(reopened.target.request.preview).toEqual({ status: 'ok', path: '/repo/index.html', content: '<h1>Rendered</h1>' });
+  });
+
+  it('matches current file path after A -> B navigation inside the same window instead of stale initial key', () => {
+    const openA = openOrRestoreFilePreviewEntry([], {
+      serverId: 'srv-1',
+      request: {
+        path: '/repo/a.md',
+        sessionName: 's1',
+        rootPath: '/repo',
+        preview: { status: 'ok', path: '/repo/a.md', content: 'A' },
+      },
+      initialPath: '/repo',
+      mountSeq: 1,
+      now: 100,
+    });
+    // Navigate A -> B inside the same window
+    let entries = applyFilePreviewEntryUpdate(openA.entries, openA.target.key, {
+      path: '/repo/b.md',
+      preferDiff: false,
+      preview: { status: 'loading', path: '/repo/b.md' },
+    });
+    entries = applyFilePreviewEntryUpdate(entries, openA.target.key, {
+      path: '/repo/b.md',
+      preferDiff: false,
+      preview: { status: 'ok', path: '/repo/b.md', content: 'B' },
+    });
+    entries = minimizeFilePreviewEntry(entries, openA.target.key, 200).entries;
+
+    // Reopening A must open a NEW preview for A (never return the window holding B)
+    const reopenA = openOrRestoreFilePreviewEntry(entries, {
+      serverId: 'srv-1',
+      request: {
+        path: '/repo/a.md',
+        sessionName: 's1',
+        rootPath: '/repo',
+        preview: { status: 'loading', path: '/repo/a.md' },
+      },
+      initialPath: '/repo',
+      mountSeq: 2,
+      now: 300,
+    });
+    expect(reopenA.reused).toBe(false);
+    expect(reopenA.entries).toHaveLength(2);
+    expect(reopenA.target.request.path).toBe('/repo/a.md');
+    expect(reopenA.entries[0].request.path).toBe('/repo/b.md');
+    expect(reopenA.entries[0].minimized).toBe(true);
+    expect(reopenA.target.key).not.toBe(reopenA.entries[0].key);
+
+    // Reopening B restores the existing window holding B
+    const reopenB = openOrRestoreFilePreviewEntry(reopenA.entries, {
+      serverId: 'srv-1',
+      request: { path: '/repo/b.md', sessionName: 's1', rootPath: '/repo' },
+      initialPath: '/repo',
+      mountSeq: 3,
+      now: 400,
+    });
+    expect(reopenB.reused).toBe(true);
+    expect(reopenB.target.request.path).toBe('/repo/b.md');
+    expect(reopenB.target.key).toBe(openA.target.key);
+  });
+
+  it('isolates cache keys and entry updates for same absolute path across different sessions', () => {
+    const k1 = buildFilePreviewCacheKey('srv-1', 's1', '/repo', '/repo/same.ts');
+    const k2 = buildFilePreviewCacheKey('srv-1', 's2', '/repo', '/repo/same.ts');
+    expect(k1).not.toBe(k2);
+
+    let cache: FilePreviewCache = {};
+    cache = updateFilePreviewCache(cache, {
+      path: '/repo/same.ts',
+      preferDiff: false,
+      previewViewMode: 'source',
+      preview: { status: 'ok', path: '/repo/same.ts', content: 'source' },
+    }, k1);
+    cache = updateFilePreviewCache(cache, {
+      path: '/repo/same.ts',
+      preferDiff: true,
+      previewViewMode: 'diff',
+      preview: { status: 'ok', path: '/repo/same.ts', content: 'diff', diff: '+x' },
+    }, k2);
+
+    // Re-publishing identical scoped state returns the exact same cache object (no churn)
+    const afterNoop = updateFilePreviewCache(cache, {
+      path: '/repo/same.ts',
+      preferDiff: false,
+      previewViewMode: 'source',
+      preview: { status: 'ok', path: '/repo/same.ts', content: 'source' },
+    }, k1);
+    expect(afterNoop).toBe(cache);
+    expect(cache[k1].previewViewMode).toBe('source');
+    expect(cache[k2].previewViewMode).toBe('diff');
+  });
+
+  it('uses the localized fallback in resolveFilePreviewTitle when path has no filename', () => {
+    expect(resolveFilePreviewTitle('/repo/docs/guide.md', '预览')).toBe('guide.md');
+    expect(resolveFilePreviewTitle('C:\\repo\\notes.txt', '预览')).toBe('notes.txt');
+    expect(resolveFilePreviewTitle('   ', '预览')).toBe('预览');
+    expect(resolveFilePreviewTitle('', 'Vista previa')).toBe('Vista previa');
   });
 });

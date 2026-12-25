@@ -71,11 +71,31 @@ export function filePreviewStatesEqual(a: FileBrowserPreviewState, b: FileBrowse
   }
 }
 
+export function buildFilePreviewCacheKey(
+  serverId: string | null | undefined,
+  sessionName: string | null | undefined,
+  rootPath: string | null | undefined,
+  filePath: string,
+): string {
+  const srv = (serverId ?? '').trim();
+  const sess = (sessionName ?? '').trim();
+  const root = (rootPath ?? '').trim();
+  return JSON.stringify([srv, sess, root, filePath]);
+}
+
+export function resolveFilePreviewTitle(filePath: string, fallback: string): string {
+  const base = filePath.split(/[/\\]/).pop()?.trim();
+  if (base) return base;
+  const trimmed = filePath.trim();
+  return trimmed || fallback;
+}
+
 export function updateFilePreviewCache(
   prev: FilePreviewCache,
   update: FilePreviewUpdateWithViewMode,
+  cacheKey = update.path,
 ): FilePreviewCache {
-  const existing = prev[update.path];
+  const existing = prev[cacheKey];
   const previewViewMode = normalizePreviewViewMode(update.previewViewMode);
   if (
     existing
@@ -87,7 +107,7 @@ export function updateFilePreviewCache(
   }
   return {
     ...prev,
-    [update.path]: {
+    [cacheKey]: {
       preferDiff: update.preferDiff,
       previewViewMode,
       preview: update.preview,
@@ -205,15 +225,20 @@ export function openOrRestoreFilePreviewEntry(
 ): { entries: RetainedFilePreviewEntry[]; target: RetainedFilePreviewEntry; reused: boolean } {
   const serverId = (input.serverId ?? '').trim();
   const key = buildFilePreviewKey(serverId, input.request);
-  const existing = prev.find((e) => e.key === key || buildFilePreviewKey(e.serverId, e.request) === key);
+  // Match strictly against each entry's CURRENT request identity so an instance
+  // that navigated A -> B inside the same window never hijacks a reopen of A.
+  const existing = prev.find((e) => buildFilePreviewKey(e.serverId, e.request) === key);
   if (existing) {
-    const nextRequest: FilePreviewRequestWithViewMode = input.preserveExistingOnRestore
+    // Restoring a minimized entry preserves its live mode/content even when the
+    // caller (e.g. a plain ChatView path click) passes default source/loading values.
+    const preserveLiveState = existing.minimized || input.preserveExistingOnRestore;
+    const nextRequest: FilePreviewRequestWithViewMode = preserveLiveState
       ? existing.request
       : {
           ...existing.request,
           preferDiff: input.request.preferDiff ?? existing.request.preferDiff,
           previewViewMode: normalizePreviewViewMode(input.request.previewViewMode ?? existing.request.previewViewMode),
-          preview: existing.request.preview ?? input.request.preview,
+          preview: input.request.preview ?? existing.request.preview,
         };
     const updated: RetainedFilePreviewEntry = {
       ...existing,
@@ -228,15 +253,17 @@ export function openOrRestoreFilePreviewEntry(
       reused: true,
     };
   }
+  const usedKeys = new Set(prev.map((e) => e.key));
+  const instanceKey = usedKeys.has(key) ? `${key}#${input.mountSeq}` : key;
   const windowId = allocateFilePreviewWindowId(prev, input.baseWindowId);
   const created: RetainedFilePreviewEntry = {
-    key,
+    key: instanceKey,
     serverId,
     request: input.request,
     minimized: false,
     minimizedAt: null,
     lastActiveAt: input.now,
-    mountKey: `${key}#${input.mountSeq}`,
+    mountKey: `${instanceKey}#${input.mountSeq}`,
     initialPath: input.initialPath,
     windowId,
   };
