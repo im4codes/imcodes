@@ -4,6 +4,56 @@ import { parseTaskPairNotification } from '@shared/task-pair-notification.js';
 
 export const MCP_EVENT_ANCHOR_TOLERANCE_MS = 1_500;
 
+export interface LoadedTimelineRange {
+  startTs: number;
+  endTs: number;
+}
+
+export function findCoveringTimelineRange(
+  ts: number,
+  ranges: readonly LoadedTimelineRange[],
+): LoadedTimelineRange | null {
+  for (const r of ranges) {
+    if (ts >= r.startTs && ts <= r.endTs) return r;
+  }
+  return null;
+}
+
+export function isTimestampCoveredByRanges(
+  ts: number,
+  ranges: readonly LoadedTimelineRange[],
+): boolean {
+  return findCoveringTimelineRange(ts, ranges) !== null;
+}
+
+/**
+ * Merge a newly loaded contiguous range into existing ranges WITHOUT ever
+ * bridging across an unloaded gap. Keeps at most `maxFragments` finite ranges
+ * plus any open-ended recent tail (`endTs === Infinity`).
+ */
+export function mergeLoadedTimelineRanges(
+  existing: readonly LoadedTimelineRange[],
+  added: LoadedTimelineRange,
+  maxFragments = 16,
+): LoadedTimelineRange[] {
+  const combined = [...existing, added]
+    .filter((r) => Number.isFinite(r.startTs) && (Number.isFinite(r.endTs) || r.endTs === Number.POSITIVE_INFINITY) && r.startTs <= r.endTs)
+    .sort((a, b) => a.startTs - b.startTs || a.endTs - b.endTs);
+  const merged: LoadedTimelineRange[] = [];
+  for (const r of combined) {
+    const prev = merged[merged.length - 1];
+    if (prev && r.startTs <= prev.endTs) {
+      prev.endTs = Math.max(prev.endTs, r.endTs);
+    } else {
+      merged.push({ startTs: r.startTs, endTs: r.endTs });
+    }
+  }
+  const openTail = merged.filter((r) => r.endTs === Number.POSITIVE_INFINITY);
+  const finite = merged.filter((r) => r.endTs !== Number.POSITIVE_INFINITY);
+  const cappedFinite = finite.length > maxFragments ? finite.slice(finite.length - maxFragments) : finite;
+  return [...cappedFinite, ...openTail];
+}
+
 export function isDeliverableTurnBoundaryEvent(ev: {
   type: string;
   payload?: Record<string, unknown>;
@@ -254,10 +304,15 @@ function pickFallbackBlockForTimestamp(
   anchorTs: number,
   toleranceMs = 0,
   allowSameTurnFallback = false,
+  coveringRange?: LoadedTimelineRange | null,
 ): { key: string; eventId?: string } | null {
   if (turns.length === 0) return null;
   const turn = findTurnForAnchorTs(turns, anchorTs);
   if (!turn) return null;
+
+  const inRange = (b: AssistantBlockAnchor) => (
+    !coveringRange || (b.endTs >= coveringRange.startTs && b.startTs <= coveringRange.endTs)
+  );
 
   if (turn.assistantBlocks.length > 0) {
     // Select the first non-task-pair assistant block in this turn that ends at or after
@@ -265,14 +320,15 @@ function pickFallbackBlockForTimestamp(
     // qualified reply arrives instead of flashing onto an earlier completed message.
     const minEndTs = toleranceMs > 0 ? Math.max(0, anchorTs - toleranceMs) : anchorTs;
     for (const b of turn.assistantBlocks) {
-      if (b.endTs >= minEndTs) return b;
+      if (inRange(b) && b.endTs >= minEndTs) return b;
     }
     // Legacy dual-null MCP records (both sourceEventId and sourceEventTs missing from
     // pre-fix DB rows) keep their same-turn fallback so closed turns never lose capsules.
     if (allowSameTurnFallback) {
       for (let i = turn.assistantBlocks.length - 1; i >= 0; i -= 1) {
-        if (turn.assistantBlocks[i]!.startTs <= anchorTs) {
-          return turn.assistantBlocks[i]!;
+        const b = turn.assistantBlocks[i]!;
+        if (inRange(b) && b.startTs <= anchorTs) {
+          return b;
         }
       }
     }
@@ -296,13 +352,18 @@ function belongsToSession(
  * Manual bookmarks with an explicit `sourceEventId` only match that exact
  * renderable host (staying pending when scrolled out / unloaded).
  */
+export interface DeliverableMatchOptions {
+  hasOlderEvents?: boolean;
+  coveredRanges?: readonly LoadedTimelineRange[];
+}
+
 export function resolveDeliverableAnchorTarget(
   record: DeliverableRecord,
   items: readonly DeliverableTimelineAnchorItem[],
   serverId: string | null | undefined,
   sessionName: string | null | undefined,
   fullEvents?: readonly DeliverableTimelineEventRef[],
-  options?: { hasOlderEvents?: boolean },
+  options?: DeliverableMatchOptions,
 ): DeliverableAnchorResolution | null {
   if (!belongsToSession(record, serverId, sessionName) || items.length === 0) return null;
   const idx = buildTurnsAndIndices(items, fullEvents);
@@ -312,7 +373,7 @@ export function resolveDeliverableAnchorTarget(
 function resolveSingleWithIndices(
   record: DeliverableRecord,
   idx: ReturnType<typeof buildTurnsAndIndices>,
-  options?: { hasOlderEvents?: boolean },
+  options?: DeliverableMatchOptions,
 ): DeliverableAnchorResolution | null {
   const eid = record.sourceEventId?.trim();
   if (eid) {
@@ -382,11 +443,18 @@ function resolveSingleWithIndices(
   if (idx.earliestWindowTs > 0 && anchorTs < idx.earliestWindowTs && options?.hasOlderEvents !== false) {
     return null;
   }
+  // When disjoint context fragments have been merged into the timeline, require the
+  // anchor timestamp and its matched reply to sit inside the same proven contiguous range.
+  let coveringRange: LoadedTimelineRange | null = null;
+  if (options?.coveredRanges && options.coveredRanges.length > 0) {
+    coveringRange = findCoveringTimelineRange(anchorTs, options.coveredRanges);
+    if (!coveringRange) return null;
+  }
   const toleranceMs = record.source === DELIVERABLE_SOURCES.MCP ? MCP_EVENT_ANCHOR_TOLERANCE_MS : 0;
   // Only legacy dual-null MCP records (neither sourceEventId nor sourceEventTs saved)
   // may fall back to an earlier reply in the same turn when no newer reply exists.
   const allowSameTurnFallback = record.source === DELIVERABLE_SOURCES.MCP && !hasExplicitEventTs;
-  const block = pickFallbackBlockForTimestamp(idx.turns, anchorTs, toleranceMs, allowSameTurnFallback);
+  const block = pickFallbackBlockForTimestamp(idx.turns, anchorTs, toleranceMs, allowSameTurnFallback, coveringRange);
   return block ? { itemKey: block.key, eventId: block.eventId } : null;
 }
 
@@ -400,7 +468,7 @@ export function matchDeliverablesToTimelineItems(
   serverId: string | null | undefined,
   sessionName: string | null | undefined,
   fullEvents?: readonly DeliverableTimelineEventRef[],
-  options?: { hasOlderEvents?: boolean },
+  options?: DeliverableMatchOptions,
 ): Map<string, DeliverableRecord[]> {
   const result = new Map<string, DeliverableRecord[]>();
   if (deliverables.length === 0 || items.length === 0) return result;

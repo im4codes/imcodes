@@ -210,8 +210,10 @@ import { useDeliverables } from '../hooks/useDeliverables.js';
 import { DeliverablesBar } from './DeliverablesBar.js';
 import { DeliverableInlineCapsules } from './DeliverableInlineCapsules.js';
 import {
+  isTimestampCoveredByRanges,
   matchDeliverablesToTimelineItems,
   resolveDeliverableAnchorTarget,
+  type LoadedTimelineRange,
 } from '../deliverable-capsule-matching.js';
 import {
   canJumpToDeliverableSource,
@@ -374,6 +376,8 @@ interface Props {
     eventTs: number,
     options?: { shouldCommit?: () => boolean },
   ) => Promise<boolean>;
+  /** Proven contiguous timestamp ranges when disjoint context windows have been merged. */
+  loadedTimelineRanges?: readonly LoadedTimelineRange[];
   /** Compact pinned panels reuse ChatView but intentionally omit message-pin chrome. */
   messagePinsEnabled?: boolean;
   /** Independently enable deliverables chrome & inline capsules (defaults to messagePinsEnabled). */
@@ -4052,7 +4056,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -5910,9 +5914,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       serverId,
       sessionId,
       fullDeliverableEventRefs,
-      { hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory },
+      {
+        hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory,
+        coveredRanges: loadedTimelineRanges,
+      },
     );
-  }, [deliverables.sessionDeliverables, deliverablesEnabled, fullDeliverableAnchorItems, fullDeliverableEventRefs, hasOlderHistory, hasOlderOutsideWindow, serverId, sessionId]);
+  }, [deliverables.sessionDeliverables, deliverablesEnabled, fullDeliverableAnchorItems, fullDeliverableEventRefs, hasOlderHistory, hasOlderOutsideWindow, loadedTimelineRanges, serverId, sessionId]);
   const resolveDeliverablePath = useCallback(
     (path: string) => resolvePreviewPath(path, workdir),
     [workdir],
@@ -6363,7 +6370,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         serverId,
         sessionId,
         locateEventRefs,
-        { hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory },
+        {
+          hasOlderEvents: hasOlderOutsideWindow || hasOlderHistory,
+          coveredRanges: loadedTimelineRanges,
+        },
       );
     }
     const activeLoadForCurrent = tsLocateLoadAttemptRef.current
@@ -6393,7 +6403,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
       // First widen the bounded tail derivation window when rawSourceEvents already
       // contains events at or before anchorTs outside the current derived slice.
-      if (derivedTail.windowStartIndex > 0 && rawSourceEvents.length > 0 && rawSourceEvents[0]!.ts <= anchorTs) {
+      const anchorCoveredByRanges = !loadedTimelineRanges
+        || loadedTimelineRanges.length === 0
+        || isTimestampCoveredByRanges(anchorTs, loadedTimelineRanges);
+      if (anchorCoveredByRanges && derivedTail.windowStartIndex > 0 && rawSourceEvents.length > 0 && rawSourceEvents[0]!.ts <= anchorTs) {
         const targetStartIndex = findTurnStartIndexForTimestamp(rawSourceEvents, anchorTs);
         if (targetStartIndex < derivedTail.windowStartIndex) {
           const neededTailEvents = rawSourceEvents.length - targetStartIndex;
@@ -6414,7 +6427,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       // Next, if history may hold the owning turn/reply, fetch timestamp-bounded context once per request.
       // Bind promise completion strictly to (requestId, sessionScope, mountedRef) rather than effect cleanup
       // so ordinary streaming rerenders never strand an in-flight locate request.
-      if (onLoadMessageContext && (hasOlderHistory || rawSourceEvents.length === 0 || rawSourceEvents[0]!.ts > anchorTs)) {
+      if (onLoadMessageContext && (!anchorCoveredByRanges || hasOlderHistory || rawSourceEvents.length === 0 || rawSourceEvents[0]!.ts > anchorTs)) {
         const priorAttempt = tsLocateLoadAttemptRef.current;
         if (!priorAttempt || priorAttempt.requestId !== requestId || priorAttempt.sessionScope !== sessionScope) {
           const isCurrent = () => (
@@ -6479,7 +6492,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
       showDeliverableNotice(t('deliverables.locateFailed'), 'error');
     }, pendingDeliverableLocate.eventTs ?? undefined);
-  }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, viewItems, workdir]);
+  }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, loadedTimelineRanges, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, viewItems, workdir]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
   const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });

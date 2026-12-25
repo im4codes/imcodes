@@ -3,7 +3,11 @@ import {
   MCP_EVENT_ANCHOR_TOLERANCE_MS,
   isDeliverableTurnBoundaryEvent,
   isQualifiedDeliverableReplyEvent,
+  mergeLoadedTimelineRanges,
+  type LoadedTimelineRange,
 } from '../deliverable-capsule-matching.js';
+
+const loadedRangesByCacheKey = new Map<string, readonly LoadedTimelineRange[]>();
 import {
   clearIncognitoTimelineRegistry,
   isIncognitoTimelineSession,
@@ -2830,6 +2834,7 @@ export function __resetTimelineCacheForTests(): void {
   timelineCacheEpoch += 1;
   prewarmInFlightByKey.clear();
   prewarmSettledEmptyKeys.clear();
+  loadedRangesByCacheKey.clear();
   signalWriteBatcher.cancel();
   cancelPendingTimelineCacheIngests();
   flushPendingTimelineSnapshotWrites();
@@ -3212,6 +3217,8 @@ export interface UseTimelineResult {
     eventTs: number,
     options?: { shouldCommit?: () => boolean },
   ) => Promise<boolean>;
+  /** Proven contiguous timestamp ranges when disjoint context windows have been merged. */
+  loadedTimelineRanges?: readonly LoadedTimelineRange[];
 }
 
 export interface UseTimelineOptions {
@@ -6218,7 +6225,34 @@ export function useTimeline(
           : shared;
         const base = removeReconciledLocalUserMessages(recent, context);
         const result = mergeTimelineEventsForWindow(base, context, maxHistory + context.length);
-        if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, result);
+        const activeKey = cacheKeyRef.current;
+        if (activeKey) {
+          setCachedEvents(activeKey, result);
+          if (context.length > 0) {
+            let contextStartTs = Number.POSITIVE_INFINITY;
+            let contextEndTs = eventTs;
+            for (const ev of context) {
+              if (ev.ts < contextStartTs) contextStartTs = ev.ts;
+              if (ev.ts > contextEndTs) contextEndTs = ev.ts;
+            }
+            const contextRange: LoadedTimelineRange = { startTs: contextStartTs, endTs: contextEndTs };
+            const existingRanges = loadedRangesByCacheKey.get(activeKey);
+            let nextRanges: LoadedTimelineRange[];
+            if (existingRanges && existingRanges.length > 0) {
+              nextRanges = mergeLoadedTimelineRanges(existingRanges, contextRange);
+            } else {
+              const tailStartTs = recent[0]?.ts;
+              nextRanges = typeof tailStartTs === 'number' && Number.isFinite(tailStartTs)
+                ? mergeLoadedTimelineRanges([{ startTs: tailStartTs, endTs: Number.POSITIVE_INFINITY }], contextRange)
+                : [contextRange];
+            }
+            const surviving = nextRanges.filter((r) => (
+              r.endTs === Number.POSITIVE_INFINITY
+              || result.some((ev) => ev.ts >= r.startTs && ev.ts <= r.endTs)
+            ));
+            loadedRangesByCacheKey.set(activeKey, surviving);
+          }
+        }
         return result;
       });
       idbPutEvents(context);
@@ -8734,5 +8768,6 @@ export function useTimeline(
     historyGap,
     forceRefresh,
     loadMessageContext,
+    loadedTimelineRanges: cacheKey ? loadedRangesByCacheKey.get(cacheKey) : undefined,
   };
 }

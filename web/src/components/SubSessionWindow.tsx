@@ -386,6 +386,7 @@ export function SubSessionWindow({
     loadOlderEvents,
     historyGap,
     loadMessageContext,
+    loadedTimelineRanges,
   } = useTimeline(sub.sessionName, ws, serverId, {
     // Exactly one focused/topmost window owns opportunistic recovery. Other
     // visible windows stay subscribed and cache-warm, but must not all launch
@@ -1377,6 +1378,7 @@ export function SubSessionWindow({
             onLoadOlder={loadOlderEvents}
             historyGap={historyGap}
             onLoadMessageContext={loadMessageContext}
+            loadedTimelineRanges={loadedTimelineRanges}
             sessionId={sub.sessionName}
             incognito={isIncognitoSession(effectiveSub)}
             onForceSync={timelineForceRefresh}

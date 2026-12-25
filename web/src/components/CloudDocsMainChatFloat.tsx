@@ -1326,6 +1326,7 @@ export function CloudDocsMainChatFloat({
     loadOlderEvents,
     historyGap,
     loadMessageContext,
+    loadedTimelineRanges,
     addOptimisticUserMessage,
     removeOptimisticMessage,
     markOptimisticFailed,
@@ -1603,6 +1604,7 @@ export function CloudDocsMainChatFloat({
               onLoadOlder={loadOlderEvents}
               historyGap={historyGap}
               onLoadMessageContext={loadMessageContext}
+              loadedTimelineRanges={loadedTimelineRanges}
               onForceSync={timelineForceRefresh}
               sessionId={sessionName}
               incognito={isIncognitoSession(session)}

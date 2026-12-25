@@ -291,6 +291,7 @@ export function SessionPane({
     loadOlderEvents,
     historyGap: timelineHistoryGap,
     loadMessageContext,
+    loadedTimelineRanges,
     forceRefresh: timelineForceRefresh,
   } = useTimeline(sessionName, ws, serverId, {
     incognito: session.incognito,
@@ -612,6 +613,7 @@ export function SessionPane({
           onLoadOlder={loadOlderEvents}
           historyGap={timelineHistoryGap}
           onLoadMessageContext={loadMessageContext}
+          loadedTimelineRanges={loadedTimelineRanges}
           sessionId={sessionName}
           incognito={isIncognitoSession(session)}
           sessions={sessions}

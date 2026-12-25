@@ -2876,4 +2876,39 @@ describe('ChatView deliverable entry-point integration', () => {
     expect(resolveDeliverableAnchorTarget(legacyDualNull, closedTurn, 'srv_1', 'deck_demo_brain')?.eventId).toBe('evt_b0');
     expect(resolveDeliverableAnchorTarget(newTsOnly, closedTurn, 'srv_1', 'deck_demo_brain')).toBeNull();
   });
+
+  it('never bridges unloaded gaps when coveredRanges are supplied for disjoint fragments', async () => {
+    const { mergeLoadedTimelineRanges } = await import('../src/deliverable-capsule-matching.js');
+    const ranges = mergeLoadedTimelineRanges(
+      mergeLoadedTimelineRanges([{ startTs: 20_000, endTs: Number.POSITIVE_INFINITY }], { startTs: 1_000, endTs: 1_500 }),
+      { startTs: 2_000, endTs: 2_500 },
+    );
+    expect(ranges).toEqual([
+      { startTs: 1_000, endTs: 1_500 },
+      { startTs: 2_000, endTs: 2_500 },
+      { startTs: 20_000, endTs: Number.POSITIVE_INFINITY },
+    ]);
+
+    const items = [
+      { key: 'ua', type: 'event' as const, eventId: 'ua', eventType: 'user.message', ts: 1_000, lastTs: 1_000 },
+      { key: 'fa', type: 'assistant-block' as const, eventIds: ['fa'], ts: 1_500, lastTs: 1_500 },
+      { key: 'ur', type: 'event' as const, eventId: 'ur', eventType: 'user.message', ts: 20_000, lastTs: 20_000 },
+      { key: 'r', type: 'assistant-block' as const, eventIds: ['r'], ts: 20_100, lastTs: 20_100 },
+    ];
+    const delivA = makeDeliverable({ id: 'dA', source: DELIVERABLE_SOURCES.MCP, sourceEventId: null, sourceEventTs: 1_200, createdAt: 1_200 });
+    const delivB = makeDeliverable({ id: 'dB', source: DELIVERABLE_SOURCES.MCP, sourceEventId: null, sourceEventTs: 2_200, createdAt: 2_200 });
+    const partialRanges = [
+      { startTs: 1_000, endTs: 1_500 },
+      { startTs: 20_000, endTs: Number.POSITIVE_INFINITY },
+    ];
+    const mapped = matchDeliverablesToTimelineItems([delivA, delivB], items, 'srv_1', 'deck_demo_brain', undefined, {
+      hasOlderEvents: true,
+      coveredRanges: partialRanges,
+    });
+    expect(mapped.get('fa')?.map((d) => d.id)).toEqual(['dA']);
+    expect(resolveDeliverableAnchorTarget(delivB, items, 'srv_1', 'deck_demo_brain', undefined, {
+      hasOlderEvents: true,
+      coveredRanges: partialRanges,
+    })).toBeNull();
+  });
 });
