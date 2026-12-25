@@ -144,5 +144,25 @@ describe('inline-reference-tokens unified scanner', () => {
     ]);
     expect(findInlineReferenceTokenAtOffset(text, text.length, 'backward')?.raw).toBe(valid);
     expect(findInlineReferenceTokenAtOffset(text, 100, 'inside')).toBeNull();
+
+    // Unclosed outer prefix followed by a valid CloudDoc with long leading whitespace
+    const paddedValid = `[CloudDoc:${' '.repeat(1200)}ok.md | id=cdoc_pad1200]`;
+    const withOuter = `[CloudDoc: x ${paddedValid}`;
+    const paddedStart = performance.now();
+    const paddedSegs = splitInlineReferenceTokens(withOuter);
+    expect(performance.now() - paddedStart).toBeLessThan(200);
+    expect(paddedSegs).toEqual([
+      { type: 'text', raw: '[CloudDoc: x ', start: 0, end: '[CloudDoc: x '.length },
+      {
+        type: 'token',
+        kind: 'cloud_doc',
+        raw: paddedValid,
+        label: 'ok.md',
+        id: 'cdoc_pad1200',
+        start: '[CloudDoc: x '.length,
+        end: withOuter.length,
+      },
+    ]);
+    expect(findInlineReferenceTokenAtOffset(withOuter, withOuter.length, 'backward')?.raw).toBe(paddedValid);
   });
 });

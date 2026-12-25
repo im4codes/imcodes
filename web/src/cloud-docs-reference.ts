@@ -301,6 +301,11 @@ export type CloudDocQuoteScanResult =
   | { matched: true; end: number; docId: string; name: string; nextScanFrom: number }
   | { matched: false; nextScanFrom: number };
 
+interface CloudDocWhitespaceCache {
+  start: number;
+  end: number;
+}
+
 function isCloudDocWhitespace(ch: string): boolean {
   if (ch <= ' ') {
     return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v';
@@ -308,12 +313,39 @@ function isCloudDocWhitespace(ch: string): boolean {
   return ch.charCodeAt(0) >= 0x80 && /\s/.test(ch);
 }
 
+function skipCloudDocWhitespace(
+  text: string,
+  pos: number,
+  wsCache?: CloudDocWhitespaceCache,
+): number {
+  let p = pos;
+  if (wsCache && p >= wsCache.start && p < wsCache.end) {
+    return wsCache.end;
+  }
+  while (p < text.length && isCloudDocWhitespace(text[p]!)) {
+    if (wsCache && p >= wsCache.start && p < wsCache.end) {
+      if (pos < wsCache.start) wsCache.start = pos;
+      return wsCache.end;
+    }
+    p += 1;
+  }
+  if (wsCache && p > pos && p - pos >= 16 && p >= wsCache.end) {
+    wsCache.start = pos;
+    wsCache.end = p;
+  }
+  return p;
+}
+
 /**
  * Scan one `[CloudDoc: <name> | id=<docId>]` quote tag starting at `start` in
  * strict O(n) linear time with zero regex backtracking. Malformed/unclosed tags
  * return `matched: false` with a strictly monotonic `nextScanFrom`.
  */
-export function scanCloudDocQuoteTagAt(text: string, start: number): CloudDocQuoteScanResult {
+export function scanCloudDocQuoteTagAt(
+  text: string,
+  start: number,
+  wsCache?: CloudDocWhitespaceCache,
+): CloudDocQuoteScanResult {
   if (!text.startsWith(CLOUD_DOC_CITATION_PREFIX, start)) {
     return { matched: false, nextScanFrom: Math.min(text.length, start + 1) };
   }
@@ -334,10 +366,7 @@ export function scanCloudDocQuoteTagAt(text: string, start: number): CloudDocQuo
     nextScanFrom: firstNestedCandidate !== -1 ? firstNestedCandidate : fallback,
   });
 
-  let p = bodyStart;
-  while (p < text.length && isCloudDocWhitespace(text[p]!)) {
-    p += 1;
-  }
+  const p = skipCloudDocWhitespace(text, bodyStart, wsCache);
   if (p >= text.length) {
     return { matched: false, nextScanFrom: text.length };
   }
@@ -363,11 +392,7 @@ export function scanCloudDocQuoteTagAt(text: string, start: number): CloudDocQuo
   }
   if (pipeIdx === -1) {
     // Allow trailing whitespace past the 300-char non-whitespace name cap before `|`.
-    const trailingWsStart = i;
-    while (i < text.length && isCloudDocWhitespace(text[i]!)) {
-      i += 1;
-    }
-    const skippedTrailingWs = i > trailingWsStart;
+    i = skipCloudDocWhitespace(text, i, wsCache);
     if (i < text.length && text[i] === '|') {
       pipeIdx = i;
     } else if (i < text.length && (text[i] === ']' || text[i] === '\n')) {
@@ -375,13 +400,10 @@ export function scanCloudDocQuoteTagAt(text: string, start: number): CloudDocQuo
     } else if (i >= text.length) {
       return { matched: false, nextScanFrom: text.length };
     } else {
+      // Preserve any nested candidate (including one whose leading whitespace
+      // runs through `i` and therefore does not count toward name length).
+      // The shared whitespace cache avoids rescanning the same whitespace run.
       recordNested(i);
-      // If an unbounded whitespace run past nameScanLimit ended without `|`,
-      // no nested candidate more than CLOUD_DOC_NAME_MAX_CHARS before `i` can
-      // reach past `i` either.
-      if (skippedTrailingWs && (firstNestedCandidate === -1 || i - firstNestedCandidate > CLOUD_DOC_NAME_MAX_CHARS)) {
-        return { matched: false, nextScanFrom: Math.max(bodyStart, i) };
-      }
       return fail(Math.max(bodyStart, i));
     }
   }
@@ -391,10 +413,7 @@ export function scanCloudDocQuoteTagAt(text: string, start: number): CloudDocQuo
     return fail(pipeIdx + 1);
   }
 
-  let q = pipeIdx + 1;
-  while (q < text.length && isCloudDocWhitespace(text[q]!)) {
-    q += 1;
-  }
+  const q = skipCloudDocWhitespace(text, pipeIdx + 1, wsCache);
   if (!text.startsWith('id=', q)) {
     recordNested(q);
     return fail(Math.max(pipeIdx + 1, q));
@@ -477,12 +496,13 @@ export function splitTextByCloudDocQuoteTags(text: string): CloudDocTextSegment[
     return [{ type: 'text', value: text, start: 0, end: text.length }];
   }
   const segments: CloudDocTextSegment[] = [];
+  const wsCache: CloudDocWhitespaceCache = { start: -1, end: -1 };
   let lastEmit = 0;
   let scanFrom = 0;
   while (scanFrom < text.length) {
     const start = text.indexOf(CLOUD_DOC_CITATION_PREFIX, scanFrom);
     if (start === -1) break;
-    const match = scanCloudDocQuoteTagAt(text, start);
+    const match = scanCloudDocQuoteTagAt(text, start, wsCache);
     if (!match.matched) {
       scanFrom = match.nextScanFrom;
       continue;
